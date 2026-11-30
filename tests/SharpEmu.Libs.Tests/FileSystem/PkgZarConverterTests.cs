@@ -11,6 +11,9 @@ namespace SharpEmu.Libs.Tests.FileSystem;
 
 // Synthetic packages only. Each test compares the archive against what Extract writes for the
 // same package, so the converter must list, name and decode exactly what a folder install does.
+// Conversion compresses on several threads and churns the GC for seconds; running it beside the
+// allocation tests invalidated their no-GC regions and charged their thread counters.
+[Collection(PkgZarConversionCollection.Name)]
 public sealed class PkgZarConverterTests : IDisposable
 {
     // Window below one group: every consume batch holds one 1 MiB group.
@@ -659,4 +662,11 @@ public sealed class PkgZarConverterTests : IDisposable
         var pfs = Ps5PkgTests.BuildOuterPfs(0x10000, "PPRPLAIN-NOAUTH!", [("pfs_image.dat", image), ("naps_pkg_layout.dat", naps)], scramble);
         return Ps5PkgTests.AssemblePackage(new Ps5PkgTests.Spec(), pfs, new Dictionary<string, byte[]>()).Bytes;
     }
+}
+
+// Non-parallel collections run alone after the parallel ones, so no allocation measurement overlaps.
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class PkgZarConversionCollection
+{
+    public const string Name = "PkgZarConversion";
 }
