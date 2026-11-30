@@ -24,15 +24,19 @@ public sealed partial class MetalShaderCacheSizeTests
         Assert.Equal(before, Read());
     }
 
+    // Metal keeps the low 32 bits of the value and changes a result above 1 GiB to 1 GiB.
     [Theory]
-    [InlineData("4294967295", false)]
-    [InlineData("3221225472", false)]
-    [InlineData("4294967296", true)]
-    [InlineData("8589934592", true)]
-    [InlineData("not a size", false)]
-    [InlineData(null, false)]
-    public void SizesOfFourGibibytesOrMoreDisableTheShaderCache(string? value, bool disables) =>
-        Assert.Equal(disables, MetalNative.DisablesShaderCache(value));
+    [InlineData(1048576UL, 1048576L)]
+    [InlineData(1073741824UL, 1073741824L)]
+    [InlineData(1073741825UL, 1073741824L)]
+    [InlineData(3221225472UL, 1073741824L)]
+    [InlineData(4294967295UL, 1073741824L)]
+    [InlineData(4294967296UL, 0L)]
+    [InlineData(4296015872UL, 1048576L)]
+    [InlineData(8589934592UL, 0L)]
+    [InlineData(0UL, 0L)]
+    public void MetalUsesTheLowThirtyTwoBitsCappedAtOneGibibyte(ulong requested, long effective) =>
+        Assert.Equal(effective, MetalNative.EffectiveShaderCacheBytes(requested));
 
     private static string? Read() => Marshal.PtrToStringUTF8(getenv("MTL_SHADER_CACHE_SIZE"));
 

@@ -147,20 +147,6 @@ internal static partial class MetalNative
     /// </remarks>
     internal const long ShaderCacheMaximumBytes = 1L << 30;
 
-    /// <summary>
-    /// The smallest MTL_SHADER_CACHE_SIZE that turns the Metal shader cache off: 4 GiB.
-    /// </summary>
-    /// <remarks>
-    /// Measured on macOS 27.2 with a standalone app compiling the same salted DS compute
-    /// shader in two processes: 1, 2, 3 GiB and 4294967295 bytes hit in the second process
-    /// (~1 ms); 4294967296 and 8 GiB compiled cold in both (~760 ms) and never wrote the cache
-    /// file. A 4 GiB default made every SharpEmu start compile every shader cold: the warm
-    /// Demon's Souls boot took 55 s of prewarm and drew its first frame at 154 s
-    /// (run 20261017-031602-ds-main-2). Processes with 3 GiB and with the default size
-    /// share one cache in both directions.
-    /// </remarks>
-    internal const long FirstShaderCacheSizeThatDisablesTheCache = 1L << 32;
-
     private const string ShaderCacheSizeVariable = "MTL_SHADER_CACHE_SIZE";
 
     private static void CheckShaderCacheSize()
@@ -172,18 +158,40 @@ internal static partial class MetalNative
         }
 
         var text = Marshal.PtrToStringUTF8(configured);
-        if (DisablesShaderCache(text))
+        if (!ulong.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var requested))
+        {
+            return;
+        }
+
+        var effective = EffectiveShaderCacheBytes(requested);
+        if (effective == 0)
         {
             Console.Error.WriteLine(
-                $"[METAL][WARN] {ShaderCacheSizeVariable}={text} is 4 GiB or more, which turns macOS's " +
-                "Metal shader cache off: every start compiles every shader again. Use a smaller size.");
+                $"[METAL][WARN] {ShaderCacheSizeVariable}={text} turns macOS's Metal shader cache off: " +
+                $"every start compiles every shader again. Use {ShaderCacheMaximumBytes} (1 GiB) or less.");
+        }
+        else if ((ulong)effective != requested)
+        {
+            Console.Error.WriteLine(
+                $"[METAL][WARN] {ShaderCacheSizeVariable}={text}: Metal uses {effective} bytes instead. " +
+                $"The largest size is {ShaderCacheMaximumBytes} (1 GiB).");
         }
     }
 
-    /// <summary>Whether a MTL_SHADER_CACHE_SIZE value turns the Metal shader cache off.</summary>
-    internal static bool DisablesShaderCache(string? value) =>
-        ulong.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var bytes) &&
-        bytes >= FirstShaderCacheSizeThatDisablesTheCache;
+    /// <summary>
+    /// The size, in bytes, that Metal uses for a MTL_SHADER_CACHE_SIZE value. 0 means that the
+    /// cache is off.
+    /// </summary>
+    /// <remarks>
+    /// Metal keeps only the low 32 bits of the value. It then changes a result above 1 GiB to
+    /// 1 GiB. Thus 4 GiB and each multiple of 4 GiB turn the cache off, and 4 GiB + 1 MiB
+    /// gives 1 MiB. On macOS 27.2.1 a test app wrote the same cache file sizes with 1 MiB and
+    /// with 4 GiB + 1 MiB, and wrote no cache file with 4 GiB. With the cache off, each
+    /// SharpEmu start compiles each shader again: the warm Demon's Souls boot took 55 s of
+    /// prewarm and drew its first frame at 154 s (run 20261017-031602-ds-main-2).
+    /// </remarks>
+    internal static long EffectiveShaderCacheBytes(ulong requested) =>
+        Math.Min(unchecked((uint)requested), ShaderCacheMaximumBytes);
 
     [LibraryImport("/usr/lib/libSystem.dylib", StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint getenv(string name);
