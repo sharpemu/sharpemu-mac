@@ -6,12 +6,12 @@ using Xunit;
 
 namespace SharpEmu.Gpu.Metal.Tests;
 
-// The Metal shader cache reads MTL_SHADER_CACHE_SIZE from the native environment when it
-// first opens; loading the frameworks puts SharpEmu's size there unless one is set.
+// Metal changes each MTL_SHADER_CACHE_SIZE above 1 GiB to 1 GiB, and 1 GiB is its default.
+// SharpEmu reads the variable only to warn about it.
 public sealed partial class MetalShaderCacheSizeTests
 {
     [Fact]
-    public void LoadingTheFrameworksSetsTheShaderCacheSizeInTheNativeEnvironment()
+    public void LoadingTheFrameworksDoesNotChangeTheShaderCacheSize()
     {
         if (!OperatingSystem.IsMacOS())
         {
@@ -21,17 +21,7 @@ public sealed partial class MetalShaderCacheSizeTests
         var before = Read();
         MetalNative.EnsureFrameworksLoaded();
 
-        Assert.Equal(
-            before ?? MetalNative.DefaultShaderCacheBytes.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            Read());
-    }
-
-    // Metal turns its shader cache off at 4 GiB and above, so the default must stay below it.
-    [Fact]
-    public void TheDefaultSizeKeepsTheShaderCacheOn()
-    {
-        var text = MetalNative.DefaultShaderCacheBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        Assert.False(MetalNative.DisablesShaderCache(text));
+        Assert.Equal(before, Read());
     }
 
     [Theory]

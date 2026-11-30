@@ -124,28 +124,28 @@ internal static partial class MetalNative
             return;
         }
 
-        ApplyShaderCacheSize();
+        CheckShaderCacheSize();
         NativeLibrary.Load(QuartzCoreFramework);
         _frameworksLoaded = true;
     }
 
     /// <summary>
-    /// The size SharpEmu gives macOS's per-app Metal shader cache, in bytes, unless
-    /// MTL_SHADER_CACHE_SIZE is already set: 3 GiB.
+    /// The largest size macOS's per-app Metal shader cache can have, in bytes: 1 GiB. It is
+    /// also the size Metal uses when MTL_SHADER_CACHE_SIZE is not set.
     /// </summary>
     /// <remarks>
-    /// The cache keeps the compiled form of every MSL library and evicts the oldest past its
-    /// size, which is about 1 GiB by default for the whole bundle, every title and every
-    /// build together. Filled to that, it dropped Demon's Souls' libraries within half an
-    /// hour of other titles running: the next start compiled the 143 prewarmed computes
-    /// cold (43 s instead of 6 s) and some 50 graphics libraries on the GPU worker at about
-    /// a second each, drawing nothing for 45 s (runs 20261016-174800-ds-base-2,
-    /// 20261016-180157-ds-fixA-1). Metal reads the variable when it first opens the cache,
-    /// so it is set before the first device; Environment.SetEnvironmentVariable would not
-    /// reach the native environment. The size must stay below
-    /// <see cref="FirstShaderCacheSizeThatDisablesTheCache"/>.
+    /// The cache keeps the compiled form of MSL libraries up to its size. The size is for the
+    /// whole bundle: every title and every build share it. When the cache was full, a
+    /// Demon's Souls start after half an hour of other titles compiled the 143 prewarmed
+    /// computes cold (43 s instead of 6 s) and some 50 graphics libraries on the GPU worker at
+    /// about a second each (runs 20261016-174800-ds-base-2, 20261016-180157-ds-fixA-1).
+    /// MTL_SHADER_CACHE_SIZE cannot prevent this. Metal changes each value above 1 GiB to
+    /// 1 GiB, so SharpEmu does not set the variable. On macOS 27.2.1 a test app wrote 25000
+    /// pipelines (about 1.6 GB) into one cache from one process. With the default size and
+    /// with 3 GiB, functions.data stopped at the same 1411055616 bytes. With 512 MiB, it
+    /// stopped at 704577536 bytes.
     /// </remarks>
-    internal const long DefaultShaderCacheBytes = 3L << 30;
+    internal const long ShaderCacheMaximumBytes = 1L << 30;
 
     /// <summary>
     /// The smallest MTL_SHADER_CACHE_SIZE that turns the Metal shader cache off: 4 GiB.
@@ -163,28 +163,20 @@ internal static partial class MetalNative
 
     private const string ShaderCacheSizeVariable = "MTL_SHADER_CACHE_SIZE";
 
-    private static void ApplyShaderCacheSize()
+    private static void CheckShaderCacheSize()
     {
         var configured = getenv(ShaderCacheSizeVariable);
-        if (configured != 0)
+        if (configured == 0)
         {
-            var text = Marshal.PtrToStringUTF8(configured);
-            if (DisablesShaderCache(text))
-            {
-                Console.Error.WriteLine(
-                    $"[METAL][WARN] {ShaderCacheSizeVariable}={text} is 4 GiB or more, which turns macOS's " +
-                    "Metal shader cache off: every start compiles every shader again. Use a smaller size.");
-            }
-
             return;
         }
 
-        var value = DefaultShaderCacheBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        if (setenv(ShaderCacheSizeVariable, value, 0) != 0)
+        var text = Marshal.PtrToStringUTF8(configured);
+        if (DisablesShaderCache(text))
         {
             Console.Error.WriteLine(
-                $"[METAL][WARN] {ShaderCacheSizeVariable} could not be set (errno {Marshal.GetLastPInvokeError()}); " +
-                "the Metal shader cache keeps its default size.");
+                $"[METAL][WARN] {ShaderCacheSizeVariable}={text} is 4 GiB or more, which turns macOS's " +
+                "Metal shader cache off: every start compiles every shader again. Use a smaller size.");
         }
     }
 
@@ -195,9 +187,6 @@ internal static partial class MetalNative
 
     [LibraryImport("/usr/lib/libSystem.dylib", StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint getenv(string name);
-
-    [LibraryImport("/usr/lib/libSystem.dylib", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
-    private static partial int setenv(string name, string value, int overwrite);
 
     [LibraryImport(MetalFramework)]
     public static partial nint MTLCreateSystemDefaultDevice();
