@@ -228,12 +228,18 @@ public sealed partial class MappedPublicationTests
         {
             Assert.True(state.Views.TryWriteBacking(State.Address + 32, bytes, out var busy)); Assert.Null(busy);
         }
-        var before = GC.GetAllocatedBytesForCurrentThread(); var succeeded = true; var noBusy = true;
-        for (var index = 0; index < 10000; index++)
+        // A per-write allocation shows in every round; a one-off runtime allocation (tiering,
+        // lazy runtime state) on a loaded runner lands in one round at most.
+        var allocated = long.MaxValue; var succeeded = true; var noBusy = true;
+        for (var round = 0; round < 5 && allocated != 0; round++)
         {
-            succeeded &= state.Views.TryWriteBacking(State.Address + 32, bytes, out var busy); noBusy &= busy is null;
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var index = 0; index < 10000; index++)
+            {
+                succeeded &= state.Views.TryWriteBacking(State.Address + 32, bytes, out var busy); noBusy &= busy is null;
+            }
+            allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
         }
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.True(succeeded); Assert.True(noBusy); Assert.Equal(0L, allocated);
         Assert.Equal(bytes, state.Bytes().AsSpan(32, bytes.Length).ToArray());
     }
