@@ -132,7 +132,7 @@ internal static unsafe partial class VulkanVideoPresenter
             (5, 1, _) => Format.R16G16SNorm,
             (7, 0, _) => Format.B10G11R11UfloatPack32,
             (12, 0, _) => Format.R16G16B16A16Unorm,
-            (16, 0, _) => Format.B5G6R5UnormPack16,
+            (16, 0, _) => Format.R5G6B5UnormPack16,
             // Packed 16-bit targets take the attachment format TextureTransferLayout.RenderTargetFormat gives them.
             (17, 0, _) => Format.A1R5G5B5UnormPack16,
             (18, 0, _) => Format.R5G5B5A1UnormPack16,
@@ -169,7 +169,7 @@ internal static unsafe partial class VulkanVideoPresenter
         var hostToStorage = dataFormat switch
         {
             9 when componentSwap == 1 => new Gen5ColorComponentMapping(0xC6),
-            17 => new Gen5ColorComponentMapping(0xC6),
+            16 or 17 => new Gen5ColorComponentMapping(0xC6),
             18 or 19 => new Gen5ColorComponentMapping(0x1B),
             10 when componentSwap == 1 && numberType is 0 or 6 or 9 =>
                 new Gen5ColorComponentMapping(0xC6),
