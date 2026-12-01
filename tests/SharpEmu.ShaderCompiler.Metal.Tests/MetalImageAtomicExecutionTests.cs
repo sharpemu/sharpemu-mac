@@ -140,6 +140,117 @@ public sealed class MetalImageAtomicExecutionTests(ITestOutputHelper output)
         Assert.Equal(expected, MetalNative.ReadAtomicUlongTexture(texture, Width, Height));
     }
 
+    // Upstream 8c32abf9dd binds a 32_SINT atomic image (and, as before, a 32_FLOAT one) as uint: the image cache keeps
+    // the guest's own texture (R32Sint, created with the atomic usage; R32Float, which Metal refuses that usage for) and
+    // binds the R32Uint view the request builder asks for. Each atomic runs through that view on the device and leaves
+    // the bits the guest operation gives.
+    [Theory]
+    [InlineData(21u, 54u, "ImageAtomicSmin", 0xFFFFFFF0u, 5u, 0u, 0xFFFFFFF0u)]
+    [InlineData(21u, 54u, "ImageAtomicSmax", 0xFFFFFFF0u, 5u, 0u, 5u)]
+    [InlineData(21u, 54u, "ImageAtomicAdd", 0xFFFFFFF0u, 0x20u, 0u, 0x10u)]
+    [InlineData(21u, 54u, "ImageAtomicSwap", 0xFFFFFFF0u, Replacement, 0u, Replacement)]
+    [InlineData(21u, 54u, "ImageAtomicCmpswap", 0xFFFFFFF0u, Replacement, 0xFFFFFFF0u, Replacement)]
+    [InlineData(21u, 54u, "ImageAtomicCmpswap", 0xFFFFFFF0u, Replacement, 0u, 0xFFFFFFF0u)]
+    [InlineData(22u, 55u, "ImageAtomicFmin", 0x40000000u, 0xBF800000u, 0u, 0xBF800000u)]
+    [InlineData(22u, 55u, "ImageAtomicFmax", 0x40000000u, 0x40800000u, 0u, 0x40800000u)]
+    [InlineData(22u, 55u, "ImageAtomicSwap", 0x40000000u, 0x3F800000u, 0u, 0x3F800000u)]
+    [InlineData(22u, 55u, "ImageAtomicFcmpswap", 0x40000000u, 0x3F800000u, 0x40000000u, 0x3F800000u)]
+    [InlineData(22u, 55u, "ImageAtomicUmax", 0x40000000u, 0x7F000000u, 0u, 0x7F000000u)]
+    public void AnAtomicOnASignedOrFloatImageRunsThroughItsUintView(
+        uint unifiedFormat, uint pixelFormat, string opcode, uint initial, uint data, uint comparator, uint expectedTexel)
+    {
+        Assert.True(
+            Gen5ImageFixtures.TryCompile(
+                opcode,
+                Gen5ImageFixtures.ImageType2D,
+                out var shader,
+                out var error,
+                dmask: 1,
+                unifiedFormat: unifiedFormat,
+                addressValues: [1, 0],
+                storeResults: true,
+                storeValues: [data, comparator],
+                glc: true),
+            error);
+        Assert.Contains("texture2d<uint, access::read_write>", shader!.Source, StringComparison.Ordinal);
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        uint[] seed = [0xFEEDFACE, initial, 0xFEEDFACE, 0xFEEDFACE];
+        var bytes = new byte[Width * 4];
+        for (var index = 0; index < seed.Length; index++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(index * 4), seed[index]);
+        }
+
+        // As MetalImageTransfer.UsageOf creates them: the atomic usage only for R32Sint.
+        var texture = MetalNative.CreateTexture(pixelFormat, Width, Height, 4, bytes,
+            pixelFormat == 54 ? MetalNative.CacheAtomicUsage : MetalNative.CacheUsage);
+        var view = MetalNative.NewView(texture, 53);
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out error), $"{error}\n{shader.Source}");
+        Assert.True(
+            MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[16],
+                new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out var result, out error, view),
+            error);
+
+        Assert.Equal(initial, BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(0)));
+        var after = MetalNative.ReadRawTexture(texture, Width, Height, 4);
+        uint[] expected = [0xFEEDFACE, expectedTexel, 0xFEEDFACE, 0xFEEDFACE];
+        Assert.Equal(expected, Enumerable.Range(0, 4).Select(index => BinaryPrimitives.ReadUInt32LittleEndian(after.AsSpan(index * 4))).ToArray());
+    }
+
+    // 64-bit atomics on 32_32_SINT and 32_32_FLOAT images (upstream 8c32abf9dd): their RG32Sint and RG32Float textures
+    // through the RG32Uint view, which MSL types ulong, compare whole texels.
+    [Theory]
+    [InlineData(63u, 104u, "ImageAtomicUmax", 0x00000005_00001234UL, 0x00000006_00000001UL, 0x00000006_00000001UL)]
+    [InlineData(63u, 104u, "ImageAtomicUmin", 0x00000005_00001234UL, 0x00000004_FFFFFFFFUL, 0x00000004_FFFFFFFFUL)]
+    [InlineData(64u, 105u, "ImageAtomicUmax", 0x00000005_00001234UL, 0x00000005_00001235UL, 0x00000005_00001235UL)]
+    [InlineData(64u, 105u, "ImageAtomicUmin", 0x00000005_00001234UL, 0x00000006_00000001UL, 0x00000005_00001234UL)]
+    public void A64BitAtomicOnASignedOrFloatPairImageRunsThroughItsUintView(
+        uint unifiedFormat, uint pixelFormat, string opcode, ulong initial, ulong data, ulong expectedTexel)
+    {
+        Assert.True(
+            Gen5ImageFixtures.TryCompile(
+                opcode,
+                Gen5ImageFixtures.ImageType2D,
+                out var shader,
+                out var error,
+                dmask: 3,
+                unifiedFormat: unifiedFormat,
+                addressValues: [1, 0],
+                storeResults: true,
+                storeValues: [(uint)data, (uint)(data >> 32)],
+                glc: false),
+            error);
+        Assert.Contains("texture2d<ulong, access::read_write>", shader!.Source, StringComparison.Ordinal);
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        const ulong Untouched = 0xFEEDFACE_DEADBEEF;
+        ulong[] seed = [Untouched, initial, Untouched, Untouched];
+        var bytes = new byte[Width * 8];
+        for (var index = 0; index < seed.Length; index++)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(index * 8), seed[index]);
+        }
+
+        var texture = MetalNative.CreateTexture(pixelFormat, Width, Height, 8, bytes, MetalNative.CacheUsage);
+        var view = MetalNative.NewView(texture, 103);
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out error), $"{error}\n{shader.Source}");
+        Assert.True(
+            MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[16],
+                new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out _, out error, view),
+            error);
+
+        var after = MetalNative.ReadRawTexture(texture, Width, Height, 8);
+        ulong[] expected = [Untouched, expectedTexel, Untouched, Untouched];
+        Assert.Equal(expected, Enumerable.Range(0, 4).Select(index => BinaryPrimitives.ReadUInt64LittleEndian(after.AsSpan(index * 8))).ToArray());
+    }
+
     [Theory]
     [InlineData("ImageAtomicAdd", false)]
     [InlineData("ImageAtomicUmax", true)]

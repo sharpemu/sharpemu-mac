@@ -20,7 +20,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// stores to it or a view reinterprets its format. Device work is behind the exclusive
 /// device gate.
 /// </summary>
-public sealed unsafe class MetalCompressibleTargetTests(ITestOutputHelper output)
+public sealed unsafe partial class MetalCompressibleTargetTests(ITestOutputHelper output)
 {
     private const ulong GuestBase = 0x2_0000_0000;
     private const ulong ImageAddress = GuestBase + 0x10000;

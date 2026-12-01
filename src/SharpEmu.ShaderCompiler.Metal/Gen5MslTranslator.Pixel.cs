@@ -147,6 +147,7 @@ public static partial class Gen5MslTranslator
             var isStorage = imageClass.IsStorage;
             var flags = Gen5ImageOpcodes.FlagsOf(instruction.Opcode);
             var packed = (flags & Gen5ImageOp.Packed) != 0;
+            var packed16Format = Packed16StorageFormat(imageClass, resourceIndex);
             if (packed && image.D16)
             {
                 error = $"{instruction.Opcode} moves raw texel dwords and has no D16 form";
@@ -198,7 +199,32 @@ public static partial class Gen5MslTranslator
                 }
 
                 var components = new string[4];
-                if (packed)
+                if (packed16Format != DescriptorConstants.InvalidFormat)
+                {
+                    // The R16Uint view of a packed 16-bit UNORM image takes the guest's 16-bit word: a _PCK store's
+                    // raw low bits of its first texel dword, any other store its channels packed after the select.
+                    string word;
+                    if (packed)
+                    {
+                        word = (image.Dmask & 1u) != 0 ? $"(v[{image.VectorData}] & 0xFFFFu)" : "0u";
+                    }
+                    else
+                    {
+                        var channels = new string[4];
+                        for (var component = 0; component < 4; component++)
+                        {
+                            var sourceIndex = Gen5ShaderTranslator.GetImageStoreSourceIndex(dstSelect, image.Dmask, component);
+                            channels[component] = sourceIndex < 0
+                                ? "0.0f"
+                                : ImageTexelComponent("float", ImageStoreComponent(image, "float", (uint)sourceIndex));
+                        }
+
+                        word = PackPacked16Texel(channels, packed16Format);
+                    }
+
+                    components = [word, "0u", "0u", "0u"];
+                }
+                else if (packed)
                 {
                     if (!TryUnpackImageTexel(image, kind, packedFormat, out components, out error))
                     {
@@ -319,7 +345,25 @@ public static partial class Gen5MslTranslator
                 }
 
                 sampled = Temp($"vec<{kind}, 4>", $"{texture}.read({arguments})");
-                if (packed)
+                if (packed16Format != DescriptorConstants.InvalidFormat)
+                {
+                    // The guest's 16-bit word through the R16Uint view: a _PCK load returns it as the texel's one
+                    // dword (sign-extended for _SGN), any other load its channels as floats.
+                    if (packed)
+                    {
+                        var word = (flags & Gen5ImageOp.PackedSigned) != 0
+                            ? $"(uint)extract_bits(as_type<int>({sampled}.x), 0u, 16u)"
+                            : $"({sampled}.x & 0xFFFFu)";
+                        sampled = Temp("uint4", $"uint4({word}, 0u, 0u, 0u)");
+                        resultKind = "uint";
+                    }
+                    else
+                    {
+                        sampled = UnpackPacked16Texel($"{sampled}.x", packed16Format);
+                        resultKind = "float";
+                    }
+                }
+                else if (packed)
                 {
                     // DMASK selects texel dwords rather than components.
                     if (!TryPackImageTexel(sampled, kind, packedFormat, (flags & Gen5ImageOp.PackedSigned) != 0, out sampled, out error))
@@ -383,7 +427,7 @@ public static partial class Gen5MslTranslator
                     var high = index + 1 < outputValues.Count ? outputValues[index + 1] : "0u";
                     StoreVector(
                         image.VectorData + (uint)(index / 2),
-                        PackImageD16(kind, low, high));
+                        PackImageD16(resultKind, low, high));
                 }
             }
             else

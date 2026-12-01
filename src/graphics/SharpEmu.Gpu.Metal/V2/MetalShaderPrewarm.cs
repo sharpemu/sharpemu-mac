@@ -928,6 +928,7 @@ internal static class MetalShaderPrewarm
             out error,
             stableImageLimits: stableImageLimits,
             runtimeImageSwizzles: MetalRenderHost.PrewarmRuntimeImageSwizzles,
+            nonUniformSampledImageIndexing: MetalRenderHost.PrewarmNonUniformSampledImageIndexing,
             // As the live dispatch plans it (IShaderPipelineHost.SupportsBindlessHeap): a linked record holds the
             // heap policy it was linked with and is refused under another.
             bindlessHeap: MetalRenderHost.BindlessHeapEnabled);
