@@ -197,12 +197,42 @@ internal static unsafe class GpuHostSandboxProbe
         var url = Send(Class("NSURL"), Sel("fileURLWithPath:"), NsString(path));
         if (SendBool(archive, Sel("serializeToURL:error:"), url, ref error) == 0)
         {
-            return "serialize refused: " + DescribeError(error);
+            return "serialize refused: " + DescribeError(error) + "; " + DescribeDestination(cache, path);
         }
 
         var written = File.Exists(path) && new FileInfo(path).Length > 0;
         File.Delete(path);
         return written ? null : "no archive file";
+    }
+
+    // After a refused serialize: can this (sandboxed) process write a plain file beside the archive, and what did
+    // Metal leave in the folder? A failed control write names the sandbox profile; a successful one leaves Metal
+    // (its compiler service or the archive itself) as the refuser.
+    private static string DescribeDestination(string cache, string path)
+    {
+        string control;
+        try
+        {
+            File.WriteAllText(path + ".control", "probe");
+            File.Delete(path + ".control");
+            control = "plain write beside it ok";
+        }
+        catch (Exception exception)
+        {
+            control = $"plain write beside it failed ({exception.GetType().Name}: {exception.Message})";
+        }
+
+        string[] entries;
+        try
+        {
+            entries = Directory.GetFileSystemEntries(cache).Select(Path.GetFileName).ToArray()!;
+        }
+        catch (Exception exception)
+        {
+            return $"{control}; folder unreadable ({exception.GetType().Name})";
+        }
+
+        return $"{control}; folder holds [{string.Join(", ", entries)}]";
     }
 
     private static string DescribeError(nint error)
