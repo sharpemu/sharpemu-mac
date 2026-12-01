@@ -701,14 +701,14 @@ public sealed class SelfLoader : ISelfLoader
 
         try
         {
-            var probe = SpinNapRuntime.EnsureProbeBytes(SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency);
+            var probe = SpinNapRuntime.EnsureProbeBytes(SpinNapRuntime.ProbeCounterFrequency);
             if (probe.Length == 0)
             {
                 return;
             }
 
             var lockedProbe = SpinNapRuntime.LockedEnabled
-                ? SpinNapRuntime.EnsureLockedProbeBytes(SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency)
+                ? SpinNapRuntime.EnsureLockedProbeBytes(SpinNapRuntime.ProbeCounterFrequency)
                 : [];
             _ = GuestRedZonePatcher.PatchSpinLoops(
                 virtualMemory, physicalMemory, programHeaders, imageBase, imageSize, probe,

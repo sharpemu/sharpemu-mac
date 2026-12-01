@@ -68,7 +68,7 @@ public static partial class KernelRuntimeCompatExports
     private static readonly RdtscDelegate? _rdtscReader = CreateRdtscReader();
     private static readonly ulong _hostTscFrequency = ResolveKernelTscFrequency();
     private static readonly ulong _guestTscMultiplier = ResolveGuestTscMultiplier(_hostTscFrequency);
-    private static readonly ulong _kernelTscFrequency = _guestTscMultiplier != 0 ? GuestTscFrequency : _hostTscFrequency;
+    private static readonly ulong _kernelTscFrequency = SelectGuestVisibleTscFrequency(_hostTscFrequency, _guestTscMultiplier);
     private static readonly ulong _stackChkGuardValue = 0xC0DEC0DECAFEBA00UL;
     private static readonly nint _stackChkGuardObjectAddress =
         HleDataSymbols.TryGetAddress("f7uOxY9mM1U", out var stackChkGuardAddress)
@@ -546,7 +546,24 @@ public static partial class KernelRuntimeCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    /// <summary>
+    /// The rate of the guest-visible TSC: what <c>sceKernelGetTscFrequency</c> and <c>machdep.tsc_freq</c> report, and
+    /// what <see cref="ReadTscCounter"/>, the rewritten guest RDTSC/RDTSCP and the UD2 trap path count at. The console
+    /// rate (<see cref="GuestTscFrequency"/>) while the guest TSC multiplier is on, else <see cref="HostTscFrequency"/>.
+    /// Pair it only with a guest-visible counter value, never with a raw host <c>rdtsc</c>.
+    /// </summary>
     internal static ulong TscFrequency => _kernelTscFrequency;
+
+    /// <summary>
+    /// The rate of the unscaled host counter: what <see cref="TryReadHostTsc"/> returns and what any <c>rdtsc</c> the
+    /// emulator emits for itself counts at (the spin-nap probes, host-side stubs; the red-zone patcher never rewrites
+    /// those). Under Rosetta 2 this is the translated RDTSC, about 1 GHz.
+    /// </summary>
+    internal static ulong HostTscFrequency => _hostTscFrequency;
+
+    /// <summary>The guest-visible TSC rate for a host counter rate and a guest TSC multiplier (0 = off).</summary>
+    internal static ulong SelectGuestVisibleTscFrequency(ulong hostFrequency, ulong multiplier) =>
+        multiplier != 0 ? GuestTscFrequency : hostFrequency;
 
     internal static ulong GuestTscMultiplier => _guestTscMultiplier;
 
@@ -578,7 +595,9 @@ public static partial class KernelRuntimeCompatExports
             ? $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz."
             : string.Equals(setting, "0", StringComparison.Ordinal)
                 ? $"[LOADER][INFO] Guest TSC off (SHARPEMU_GUEST_TSC=0): titles read the host counter at {hostFrequency} Hz."
-                : $"[LOADER][WARN] Guest TSC unavailable (host BMI2={Bmi2.X64.IsSupported}): titles read the host counter at {hostFrequency} Hz.");
+                : $"[LOADER][WARN] Guest TSC unavailable (host BMI2={Bmi2.X64.IsSupported}): titles read the host counter at {hostFrequency} Hz " +
+                  "and sceKernelGetTscFrequency reports that rate, not the console's (the SHARPEMU_GUEST_TSC=0 behaviour; " +
+                  "Rosetta 2 reports BMI2 only when the process starts with ROSETTA_ADVERTISE_AVX=1).");
         return multiplier;
     }
 

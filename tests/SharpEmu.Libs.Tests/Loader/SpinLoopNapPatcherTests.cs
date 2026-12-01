@@ -177,7 +177,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var tscFrequency = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency;
+        var tscFrequency = SpinNapRuntime.ProbeCounterFrequency;
         var probes = new List<byte[]>();
         foreach (var sharedState in new[] { false, true })
         {
@@ -214,7 +214,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var tscFrequency = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency;
+        var tscFrequency = SpinNapRuntime.ProbeCounterFrequency;
         Assert.NotEmpty(SpinNapRuntime.EnsureLockedProbeBytes(1_000_000_000));
         if (SpinNapRuntime.RuntimeLockedSharedState)
             return; // the process built the runtime probe with SHARPEMU_SPIN_NAP_SHARED_STATE=1
@@ -392,7 +392,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var tscFrequency = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency;
+        var tscFrequency = SpinNapRuntime.ProbeCounterFrequency;
         const uint delayNanoseconds = 50_000;
         var probe = SpinNapRuntime.BuildDelayingProbeForTest(tscFrequency, delayNanoseconds, out var stats);
         var page = (byte*)HostMemory.Alloc(
@@ -452,7 +452,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         ];
 
         var probe = SpinNapRuntime.BuildDelayingProbeForTest(
-            SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency, 1_000, out var stats);
+            SpinNapRuntime.ProbeCounterFrequency, 1_000, out var stats);
         using var image = SpinImage.Create(function, probe: probe);
         Assert.Equal(1, image.Result.PatchedSites);
         Assert.Equal(0x11223344u, ((delegate* unmanaged<uint>)image.Base)());
@@ -468,7 +468,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var tscFrequency = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency;
+        var tscFrequency = SpinNapRuntime.ProbeCounterFrequency;
         var probe = SpinNapRuntime.BuildRunnableProbeForTest(
             tscFrequency, SpinNapRuntime.AllocatePauseTableForTest(sharedState: false), sharedState: false,
             thresholdTicks: SpinNapRuntime.TicksFor(200, tscFrequency),
@@ -496,7 +496,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var tscFrequency = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency;
+        var tscFrequency = SpinNapRuntime.ProbeCounterFrequency;
         var probes = new[]
         {
             // Naps from the second call on (threshold 0, a gap that never breaks the streak).
@@ -540,7 +540,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var tscFrequency = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency;
+        var tscFrequency = SpinNapRuntime.ProbeCounterFrequency;
         var table = SpinNapRuntime.AllocatePauseTableForTest(sharedState);
         using var probe = new ExecutableCode(SpinNapRuntime.BuildRunnableProbeForTest(
             tscFrequency, table, sharedState, int.MaxValue, int.MaxValue, 0, 0));
@@ -591,7 +591,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var tscFrequency = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency;
+        var tscFrequency = SpinNapRuntime.ProbeCounterFrequency;
         var table = SpinNapRuntime.AllocateLockedTableForTest(sharedState);
         var generations = (long*)NativeMemory.AllocZeroed(1024, sizeof(long));
         using var tracker = new ExecutableCode(SpinNapRuntime.BuildRunnableLockedProbeForTest(
@@ -648,7 +648,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
 
         var table = SpinNapRuntime.RuntimeLockedTable;
         using var tracker = new ExecutableCode(SpinNapRuntime.BuildRunnableLockedProbeForTest(
-            SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency, table, null, sharedState: false,
+            SpinNapRuntime.ProbeCounterFrequency, table, null, sharedState: false,
             int.MaxValue, int.MaxValue, int.MaxValue, 8));
         var call = (delegate* unmanaged<void>)tracker.Address;
         using var threads = new WorkerThreads();
@@ -742,7 +742,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
             }
 
             Assert.True(highest - MaxThreads * Spacing >= (ulong)block);
-            var tscFrequency = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency;
+            var tscFrequency = SpinNapRuntime.ProbeCounterFrequency;
             const long Calls = 2_000_000;
             var lines = new List<string>();
             foreach (var threads in new[] { 1, 4, MaxThreads })
