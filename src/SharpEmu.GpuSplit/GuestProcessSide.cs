@@ -24,7 +24,9 @@ internal interface ISplitGuestSide
 
     void Input(bool focused, ReadOnlySpan<int> keys, in HostGamepadState gamepad, string? gamepadName);
 
-    int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId);
+    int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId, ulong allocatedId);
+
+    ulong AllocateGpuFlipId(int handle, int bufferIndex);
 
     bool IsFlipDone(int handle, int bufferIndex);
 
@@ -132,8 +134,10 @@ internal sealed class GuestProcessSide : ISplitGuestSide
         }
     }
 
-    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId) =>
-        VideoOutBackendServices.TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued: true, out requestId);
+    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId, ulong allocatedId) =>
+        VideoOutBackendServices.TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued: true, out requestId, allocatedId);
+
+    public ulong AllocateGpuFlipId(int handle, int bufferIndex) => VideoOutBackendServices.AllocateGpuFlipId(handle, bufferIndex);
 
     public bool IsFlipDone(int handle, int bufferIndex) => VideoOutBackendServices.IsFlipDone(handle, bufferIndex);
 

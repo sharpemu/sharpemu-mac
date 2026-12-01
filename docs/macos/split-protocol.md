@@ -31,7 +31,7 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 12; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 13; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
@@ -41,6 +41,10 @@ on attach because their shared layouts differ. Both processes must use revision 
 Revision 12 adds the display refresh-rate notice, the console model in the start record, the PSSR capture call and
 the host compile-stall state in the application block (below). A revision-11 peer is refused on attach (layout) and in
 the hello exchange; both processes must use revision 12.
+
+Revision 13 adds the `AllocateFlipId` reverse call and `ReserveFlipRequest.AllocatedId` (below), for the Metal host's
+posted flips (`SHARPEMU_METAL_V2_ASYNC_FLIP`). The request record grows by eight bytes, so a revision-12 peer is
+refused on attach and in the hello exchange; both processes must use revision 13.
 
 ### Start
 
@@ -113,6 +117,15 @@ completion thread raises interrupts and flip steps in the order the GPU finished
 in that order. `Stopwatch` timestamps cross unchanged: both processes read the same clock. A serves them on four
 threads. A reverse call is never retried (a flip reservation must not happen twice), so it waits as long as A's own
 long calls do.
+
+`AllocateFlipId` (protocol 13) is the command thread's: with `SHARPEMU_METAL_V2_ASYNC_FLIP` (default on) B takes a GPU
+flip's id where it parses the flip and queues the flip's capture to its worker, which later calls `TryReserveFlip`
+with `AllocatedId` set to that id. A records the id under its video-out lock (`VideoOutExports.AllocateGpuFlipId`,
+the buffer counts as flipped for `IsFlipDone` from then on) before the call returns, so the reservation that names
+it, made only after B has the answer, always reaches A after it, whichever of A's threads serves the two calls. A
+reservation naming an id A does not hold (cancelled by `CancelOutstandingFlips`, or never handed out) throws in A and
+B's worker cancels the flip. Completions (`FlipEvent`) are unchanged: the worker queues the flip's end-of-pipe work
+after the capture, so they still reach A in GPU completion order.
 
 ### The rule that keeps the threads apart
 

@@ -90,6 +90,15 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
             Assert.Equal((long)(int)OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY,
                 PssrCapture(session, GpuSplitPssrCapture.Request, contextId: 8, frames: 1));
             Assert.Contains("reserve 1 0 1 11", side.Calls);
+            // Protocol 13, a posted flip across the boundary: A records the id before the reservation that names
+            // it, counts the buffer as flipped in between, and the reservation takes exactly that id.
+            var calls = side.Calls.ToArray();
+            var allocation = Array.FindIndex(calls, call => call.StartsWith("allocate 1 1 ", StringComparison.Ordinal));
+            Assert.True(allocation >= 0, string.Join(" | ", calls));
+            var allocatedId = calls[allocation]["allocate 1 1 ".Length..];
+            var reservation = Array.IndexOf(calls, $"reserve 1 1 1 12 id={allocatedId}");
+            Assert.True(reservation > allocation, string.Join(" | ", calls));
+            Assert.Contains($"allocated={allocatedId} held_done=False posted=0 posted_request={allocatedId} released_done=True", report);
             Assert.Contains((GpuSplitFlipEvent.Presented, 77UL), side.FlipEvents);
             Assert.Contains((9, 3u), side.Interrupts);
             Wait.Until(() => side.Inputs.Any(keys => keys.Contains(42)), "the probe's key");

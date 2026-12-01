@@ -133,10 +133,26 @@ internal sealed class RemoteVideoOutBridge(SplitGpuHost host, string titleId, bo
         return true;
     }
 
-    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId)
+    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId) =>
+        TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued, out requestId, allocatedId: 0);
+
+    // The command thread takes the id where it parses the flip; the capture on the worker reserves it later
+    // (MetalRenderHost's posted flips). The call returns only once A recorded the id, so the reservation that
+    // names it, a call made after this one returned, always reaches A after it.
+    public ulong AllocateGpuFlipId(int handle, int bufferIndex) =>
+        host.CallGuest(GpuRemoteReverseOpcode.AllocateFlipId, new FlipSlotRequest { Handle = handle, BufferIndex = bufferIndex },
+            out ValueResponse answer)
+            ? (ulong)answer.Value
+            : 0;
+
+    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId,
+        ulong allocatedId)
     {
         requestId = 0;
-        var request = new ReserveFlipRequest { Handle = handle, BufferIndex = bufferIndex, FlipMode = flipMode, FlipArgument = flipArg };
+        var request = new ReserveFlipRequest
+        {
+            Handle = handle, BufferIndex = bufferIndex, FlipMode = flipMode, FlipArgument = flipArg, AllocatedId = allocatedId,
+        };
         if (!host.CallGuest(GpuRemoteReverseOpcode.TryReserveFlip, request, out ReserveFlipResponse answer))
         {
             return FailedResult;

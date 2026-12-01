@@ -610,6 +610,9 @@ public struct ReserveFlipRequest
     public int FlipMode;
     public int Reserved;
     public long FlipArgument;
+
+    /// <summary>The id <see cref="GpuRemoteReverseOpcode.AllocateFlipId"/> took for this flip, or zero for a new one.</summary>
+    public ulong AllocatedId;
 }
 
 [StructLayout(LayoutKind.Sequential)]

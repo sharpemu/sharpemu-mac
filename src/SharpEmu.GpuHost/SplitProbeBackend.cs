@@ -120,6 +120,13 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
             GuestGpuMemoryHook.Current?.Pages.AddWatch(address, TrackerLayout.PageBytes, blockReads: false);
             var result = VideoOutBackendServices.TryReserveFlipRequest(1, 0, 1, (long)submissionId, gpuQueued: true, out var request);
             var done = VideoOutBackendServices.IsFlipDone(1, 0);
+            // A posted flip (Metal's SHARPEMU_METAL_V2_ASYNC_FLIP): the id is taken where the stream parses the flip,
+            // the buffer counts as flipped from then on, and the capture reserves the flip under that id later.
+            var allocated = VideoOutBackendServices.AllocateGpuFlipId(1, 1);
+            var heldDone = VideoOutBackendServices.IsFlipDone(1, 1);
+            var posted = VideoOutBackendServices.TryReserveFlipRequest(1, 1, 1, (long)submissionId + 1, gpuQueued: true,
+                out var postedRequest, allocated);
+            var releasedDone = VideoOutBackendServices.IsFlipDone(1, 1);
             var present = VideoOutBackendServices.CanPresentFlip(request, 5);
             var next = VideoOutBackendServices.NextFlipPresentTimestamp(request, 5);
             var buffer = VideoOutBackendServices.TryGetDisplayBufferInfo(1, 0, out var info);
@@ -133,7 +140,8 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
             VideoOutBackendServices.SetSelectedGpuName(string.Create(CultureInfo.InvariantCulture,
                 $"probe result={result} request={request} done={done} present={present} next={next} " +
                 $"buffer={buffer}:0x{info.Address:X} events={events} title={title} read=0x{read:X} " +
-                $"pro={ConsoleHardware.IsPro} capture={PsmlExports.CaptureEnabled}"));
+                $"pro={ConsoleHardware.IsPro} capture={PsmlExports.CaptureEnabled} " +
+                $"allocated={allocated} held_done={heldDone} posted={posted} posted_request={postedRequest} released_done={releasedDone}"));
             Thread.Sleep(StallAfterReportMilliseconds);
         }
         catch (Exception exception)

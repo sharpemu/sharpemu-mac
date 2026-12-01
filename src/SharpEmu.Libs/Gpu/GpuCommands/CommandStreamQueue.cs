@@ -2053,6 +2053,8 @@ public sealed class CommandStreamQueue
         {
             if (_outcome != IdleOutcome.Completed) return;
             _pendingBoundaries--;
+            // WaitDone counts retired tickets: a deferred boundary retires here, not when its slice ends.
+            _boundariesRetired++;
             _doneCount++;
             Monitor.PulseAll(_gate);
         }

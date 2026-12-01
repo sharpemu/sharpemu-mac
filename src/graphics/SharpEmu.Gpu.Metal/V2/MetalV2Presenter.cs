@@ -1385,6 +1385,22 @@ internal static partial class MetalV2Presenter
             }
         }
 
+        // The command thread asks with the flips it posted that the worker has not captured yet: each
+        // publishes one frame here when it is captured, so they count as queued already.
+        public bool HasFlipSlot(int reserved)
+        {
+            lock (_frameGate)
+            {
+                if (_pendingFrames.Count + reserved < MaxPendingFrames)
+                {
+                    return true;
+                }
+
+                _ = TryPromotePendingLocked();
+                return _pendingFrames.Count + reserved < MaxPendingFrames;
+            }
+        }
+
         public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
         {
             // The presenter owns one retain per queued or presented frame.
