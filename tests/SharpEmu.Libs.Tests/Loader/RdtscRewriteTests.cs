@@ -42,6 +42,39 @@ public sealed unsafe class RdtscRewriteTests
         Assert.Equal(output[3], output[4]);
     }
 
+    // A host whose CPUID lacks RDTSCP must not get the instruction back from the rewrite: RDTSC, then TSC_AUX 0, with
+    // EFLAGS kept as RDTSCP keeps them.
+    [Fact]
+    public void WithoutHostRdtscpTheExpansionReadsRdtscAndReportsAuxZero()
+    {
+        var expanded = RdtscRewrite.Expand([Instruction.Create(Code.Rdtscp)], 1UL << 31, hostHasRdtscp: false);
+        Assert.DoesNotContain(expanded, static instruction => instruction.Code == Code.Rdtscp);
+        Assert.Contains(expanded, static instruction => instruction.Code == Code.Rdtsc);
+        Assert.Contains(RdtscRewrite.Expand([Instruction.Create(Code.Rdtscp)], 1UL << 31, hostHasRdtscp: true),
+            static instruction => instruction.Code == Code.Rdtscp);
+        if (!IsSupportedHost) return;
+
+        using var harness = new Harness(Instruction.Create(Code.Rdtscp), 1UL << 31, hostHasRdtscp: false);
+        var before = ReadHostCounter();
+        harness.Run();
+        var after = ReadHostCounter();
+
+        var output = harness.Output;
+        Assert.InRange((output[1] << 32) | output[0], Scale(before, 1UL << 31), Scale(after, 1UL << 31));
+        Assert.Equal(0UL, output[2]);
+        Assert.Equal(output[3], output[4]);
+    }
+
+    [Fact]
+    public void TheHostRdtscpFlagIsWhatCpuidReports()
+    {
+        Assert.Equal(RdtscRewrite.DetectHostRdtscp(), RdtscRewrite.HostHasRdtscp);
+        if (!X86Base.IsSupported)
+        {
+            Assert.False(RdtscRewrite.HostHasRdtscp);
+        }
+    }
+
     [Fact]
     public void OnlyTimeStampCounterReadsAreRewritten()
     {
@@ -80,7 +113,7 @@ public sealed unsafe class RdtscRewriteTests
         private readonly nint _code;
         private readonly ulong* _buffer;
 
-        public Harness(Instruction? read, ulong multiplier)
+        public Harness(Instruction? read, ulong multiplier, bool? hostHasRdtscp = null)
         {
             MemoryOperand Slot(int qword) => new(Register.R11, qword * 8);
             var instructions = new List<Instruction>
@@ -97,7 +130,7 @@ public sealed unsafe class RdtscRewriteTests
             if (read is { } instruction)
             {
                 instruction.IP = 0x1000;
-                instructions.AddRange(RdtscRewrite.Expand([instruction], multiplier));
+                instructions.AddRange(RdtscRewrite.Expand([instruction], multiplier, hostHasRdtscp ?? RdtscRewrite.HostHasRdtscp));
             }
             else
             {

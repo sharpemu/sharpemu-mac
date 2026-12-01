@@ -143,6 +143,7 @@ internal static class DemonsSoulsIdleNapPatch
 
         var idleMicroseconds = ReadMicroseconds(IdleEnvironmentVariable, DefaultIdleMicroseconds);
         var napMicroseconds = ReadMicroseconds(NapEnvironmentVariable, DefaultNapMicroseconds);
+        // The guest-visible rate: the stamps come from the title's own ReadTsc, a guest TSC read the rewrite scales.
         var thresholdTicks = ThresholdTicks(idleMicroseconds, KernelRuntimeCompatExports.TscFrequency);
 
         // Verify before the stub is mapped; the patcher verifies again before writing.

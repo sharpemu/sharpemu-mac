@@ -85,7 +85,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		if (IsMutexStubImport(nid))
 		{
-			return _mutexStubsReady ? EmitGuestMutexStub(nid, _guestFastPathTlsIndex, fallbackTrampoline) : null;
+			return _mutexStubsReady ? EmitGuestMutexStub(nid, _guestFastPathTlsIndex, fallbackTrampoline, _guestStubTlsBlockLoad) : null;
 		}
 
 		if (IsThreadStubImport(nid))

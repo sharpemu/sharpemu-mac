@@ -107,8 +107,8 @@ public enum DirectExecutionCapabilities
     /// Emitted code can load a slot from <see cref="IDirectExecutionPlatform.AllocateTlsSlot"/> straight from the
     /// thread block (the Windows TEB slot array at <c>gs:[0x1480]</c> and its expansion array), which the native
     /// mutex and thread guest stubs (<c>DirectExecutionBackend.MutexStubs.cs</c>) use to find the calling thread's
-    /// fast-path block. A platform without it keeps those stubs off; one whose TLS read differs (the Darwin
-    /// gs-indexed key array behind <see cref="EmittedTlsFastPath"/>) needs its own block load there first.
+    /// fast-path block. A platform with <see cref="EmittedTlsFastPath"/> instead (the Darwin gs-indexed key array)
+    /// gets the mutex stubs through that read; one with neither keeps them off.
     /// </summary>
     EmittedThreadBlockTlsSlots = 1 << 12,
 }

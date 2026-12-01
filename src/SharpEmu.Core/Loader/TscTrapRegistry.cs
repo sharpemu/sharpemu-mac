@@ -108,6 +108,13 @@ internal static unsafe class TscTrapRegistry
     {
         counter = 0;
         aux = 0;
+        if (!RdtscRewrite.HostHasRdtscp)
+        {
+            // The host would fault on RDTSCP in the reader stub itself: read RDTSC and report TSC_AUX 0, as the
+            // rewrite does for such hosts.
+            return KernelRuntimeCompatExports.TryReadHostTsc(out counter);
+        }
+
         var reader = _rdtscpReader;
         if (reader == 0)
         {

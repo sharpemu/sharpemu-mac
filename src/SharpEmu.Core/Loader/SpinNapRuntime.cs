@@ -194,6 +194,13 @@ internal static unsafe class SpinNapRuntime
             _ => PauseDelayNanoseconds != 0,
         };
 
+    /// <summary>
+    /// The rate of the counter the probes read: their own raw <c>rdtsc</c>, which the guest TSC rewrite never touches,
+    /// so the host counter's rate and never the guest-visible (console) rate. Every probe threshold, the pause delay,
+    /// the A/B period and the pause statistics are converted with it.
+    /// </summary>
+    internal static ulong ProbeCounterFrequency => SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.HostTscFrequency;
+
     /// <summary>Builds the shared probe's machine code once and returns it. The probe is
     /// position-independent (absolute imm64 operands, only self-relative branches), so the patcher
     /// copies it into each module's trampoline arena, which keeps it in <c>call rel32</c> reach of
