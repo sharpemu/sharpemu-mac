@@ -163,9 +163,33 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
             $"footprint={sample.ProcessFootprintBytes / MiB} pressure={sample.Pressure} source={MetalHostMemory.PressureSourceInstalled}");
         Assert.True(sample.PhysicalBytes >= 4 * GiB);
         Assert.True(sample.AvailableBytes > 0 && sample.AvailableBytes < sample.PhysicalBytes);
-        Assert.True(sample.ProcessFootprintBytes > 0 && sample.ProcessFootprintBytes < sample.PhysicalBytes);
+        // phys_footprint counts compressed and swapped pages as well as resident ones, so a large test host on a
+        // machine under memory pressure can exceed physical memory (26.8 GiB of 24 GiB was seen); it is not
+        // bounded by it. What makes the reading live is that it follows this process: touching 128 MiB of fresh,
+        // incompressible memory has to show in the next sample.
+        Assert.True(sample.ProcessFootprintBytes > 0);
         Assert.Contains(sample.Pressure, new[] { MetalMemoryPressure.Normal, MetalMemoryPressure.Warn, MetalMemoryPressure.Critical });
         Assert.True(MetalHostMemory.PressureSourceInstalled);
+
+        const int touched = (int)(128 * MiB);
+        var before = MetalHostMemory.Sample().ProcessFootprintBytes;
+        unsafe
+        {
+            var block = (byte*)NativeMemory.Alloc(touched);
+            try
+            {
+                Random.Shared.NextBytes(new Span<byte>(block, touched));
+                var after = MetalHostMemory.Sample().ProcessFootprintBytes;
+                output.WriteLine($"footprint before={before / MiB} after touching {touched / MiB} MiB={after / MiB}");
+                // Half of it, so that the GC returning memory in between cannot hide the growth.
+                Assert.True(after > before && after - before >= (ulong)touched / 2,
+                    $"footprint {before / MiB} -> {after / MiB} MiB after touching {touched / MiB} MiB");
+            }
+            finally
+            {
+                NativeMemory.Free(block);
+            }
+        }
     }
 
     // ---- Cache behaviour on the device -------------------------------------------------
