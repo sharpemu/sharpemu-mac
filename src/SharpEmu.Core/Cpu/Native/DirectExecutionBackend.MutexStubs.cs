@@ -26,7 +26,21 @@ public sealed unsafe partial class DirectExecutionBackend
 	private static readonly bool MutexStubsEnabled =
 		!string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_HLE_FAST_MUTEX"), "0", StringComparison.Ordinal);
 
+	/// <summary>How emitted guest stubs load the calling thread's fast-path block from its TLS slot.</summary>
+	internal enum GuestTlsBlockLoad
+	{
+		/// <summary>The thread block's TLS slot array (the Windows TEB at <c>gs:[0x1480]</c> and its expansion array);
+		/// <see cref="DirectExecutionCapabilities.EmittedThreadBlockTlsSlots"/>.</summary>
+		ThreadBlockSlots,
+
+		/// <summary>A gs-indexed key array, one 8-byte slot per key at <c>gs:[key * 8]</c> (the Darwin pthread
+		/// thread-specific data array); <see cref="DirectExecutionCapabilities.EmittedTlsFastPath"/>, the read the
+		/// fast-path stubs in DirectExecutionBackend.FastPath.cs emit.</summary>
+		GsIndexedKeys,
+	}
+
 	private uint _guestFastPathTlsIndex = uint.MaxValue;
+	private GuestTlsBlockLoad _guestStubTlsBlockLoad;
 	private bool _mutexStubsReady;
 	private bool _threadStubsReady;
 
@@ -37,10 +51,12 @@ public sealed unsafe partial class DirectExecutionBackend
 	{
 		_mutexStubsReady = false;
 		_threadStubsReady = false;
-		// The stubs find the calling thread's fast-path block through a TLS slot read from the thread block.
-		// SYNC-e0a109650 PORT: macOS has no such slot array; native mutex stubs there need a Darwin block load
-		// (the fork's EmittedTlsFastPath read in DirectExecutionBackend.FastPath.cs) before this gate can admit it.
-		if ((ExecutionPlatform.Capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) == 0 ||
+		// The stubs find the calling thread's fast-path block through a TLS slot: read from the thread block's slot
+		// array, or from the gs-indexed key array the fast-path stubs in DirectExecutionBackend.FastPath.cs read.
+		var capabilities = ExecutionPlatform.Capabilities;
+		var threadBlockSlots = (capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) != 0;
+		var gsIndexedKeys = !threadBlockSlots && (capabilities & DirectExecutionCapabilities.EmittedTlsFastPath) != 0;
+		if ((!threadBlockSlots && !gsIndexedKeys) ||
 			RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
 			_logAllImports ||
 			!string.IsNullOrEmpty(_importFilter))
@@ -49,12 +65,36 @@ public sealed unsafe partial class DirectExecutionBackend
 		}
 
 		var mutexStubs = MutexStubsEnabled && KernelPthreadCompatExports.NativeMutexStubsAllowed;
-		var threadStubs = FastPathStubsEnabled && KernelPthreadCompatExports.NativeThreadStubsAllowed;
+		// With the gs-indexed read, pthread_self, pthread_getspecific and pthread_getthreadid already have native
+		// stubs (DirectExecutionBackend.FastPath.cs, installed first) on the same block, so only the mutex stubs come
+		// from here.
+		var threadStubs = threadBlockSlots && FastPathStubsEnabled && KernelPthreadCompatExports.NativeThreadStubsAllowed;
 		if (!mutexStubs && !threadStubs)
 		{
 			return;
 		}
 
+		if (gsIndexedKeys)
+		{
+			// Share the slot ConfigureGuestFastPath armed GuestFastPath with: a block is published once per host
+			// thread, and the owner handle the stubs compare is the one that block carries.
+			if (!_guestFastPathEnabled || _fastPathBlockTlsIndex == uint.MaxValue)
+			{
+				Console.Error.WriteLine(
+					"[LOADER][INFO] Native mutex stubs off: the HLE fast path that publishes their TLS block is off.");
+				return;
+			}
+
+			_guestFastPathTlsIndex = _fastPathBlockTlsIndex;
+			_guestStubTlsBlockLoad = GuestTlsBlockLoad.GsIndexedKeys;
+			KernelPthreadCompatExports.EnableNativeMutexWords();
+			_mutexStubsReady = true;
+			Console.Error.WriteLine(
+				$"[LOADER][INFO] Native mutex stubs enabled: TLS key {_guestFastPathTlsIndex} (gs-indexed; SHARPEMU_HLE_FAST_MUTEX=0 turns them off).");
+			return;
+		}
+
+		_guestStubTlsBlockLoad = GuestTlsBlockLoad.ThreadBlockSlots;
 		if (_guestFastPathTlsIndex == uint.MaxValue)
 		{
 			_guestFastPathTlsIndex = TlsAlloc();
@@ -82,15 +122,27 @@ public sealed unsafe partial class DirectExecutionBackend
 		}
 	}
 
-	internal static List<byte> EmitGuestMutexStub(string nid, uint blockTlsIndex, nint fallbackTrampoline) => nid switch
+	internal static List<byte> EmitGuestMutexStub(
+		string nid, uint blockTlsIndex, nint fallbackTrampoline, GuestTlsBlockLoad load = GuestTlsBlockLoad.ThreadBlockSlots) => nid switch
 	{
-		MutexLockStubNid or PosixMutexLockStubNid => EmitGuestMutexLockStub(blockTlsIndex, fallbackTrampoline),
-		MutexUnlockStubNid or PosixMutexUnlockStubNid => EmitGuestMutexUnlockStub(blockTlsIndex, fallbackTrampoline),
+		MutexLockStubNid or PosixMutexLockStubNid => EmitGuestMutexLockStub(blockTlsIndex, fallbackTrampoline, load),
+		MutexUnlockStubNid or PosixMutexUnlockStubNid => EmitGuestMutexUnlockStub(blockTlsIndex, fallbackTrampoline, load),
 		_ => throw new InvalidOperationException("The import has no mutex stub: " + nid),
 	};
 
-	internal static void EmitGuestFastPathBlockLoad(Assembler a, uint blockTlsIndex, Label slow)
+	internal static void EmitGuestFastPathBlockLoad(
+		Assembler a, uint blockTlsIndex, Label slow, GuestTlsBlockLoad load = GuestTlsBlockLoad.ThreadBlockSlots)
 	{
+		if (load == GuestTlsBlockLoad.GsIndexedKeys)
+		{
+			// mov r10, gs:[key * 8]: the key array is the gs-based thread-specific data array, one load per read.
+			a.db(0x65, 0x4C, 0x8B, 0x14, 0x25);
+			a.dd(checked(blockTlsIndex * 8u));
+			a.test(r10, r10);
+			a.jz(slow);
+			return;
+		}
+
 		if (blockTlsIndex >= WindowsTlsMaximumSlots)
 		{
 			throw new ArgumentOutOfRangeException(nameof(blockTlsIndex));
@@ -113,9 +165,9 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.jz(slow);
 	}
 
-	private static void EmitGuestMutexEntry(Assembler a, uint blockTlsIndex, Label slow)
+	private static void EmitGuestMutexEntry(Assembler a, uint blockTlsIndex, Label slow, GuestTlsBlockLoad load)
 	{
-		if (blockTlsIndex >= WindowsTlsMaximumSlots)
+		if (load == GuestTlsBlockLoad.ThreadBlockSlots && blockTlsIndex >= WindowsTlsMaximumSlots)
 		{
 			throw new ArgumentOutOfRangeException(nameof(blockTlsIndex));
 		}
@@ -128,18 +180,19 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.mov(r10, KernelPthreadCompatExports.NativeMutexMagic);
 		a.cmp(__qword_ptr[rax + KernelPthreadCompatExports.NativeMutexMagicOffset], r10);
 		a.jne(slow);
-		EmitGuestFastPathBlockLoad(a, blockTlsIndex, slow);
+		EmitGuestFastPathBlockLoad(a, blockTlsIndex, slow, load);
 		a.mov(r10, __qword_ptr[r10 + GuestFastPath.BlockOwnerHandleOffset]);
 		a.test(r10, r10);
 		a.jz(slow);
 		a.mov(r11, rax);
 	}
 
-	internal static List<byte> EmitGuestMutexLockStub(uint blockTlsIndex, nint fallbackTrampoline)
+	internal static List<byte> EmitGuestMutexLockStub(
+		uint blockTlsIndex, nint fallbackTrampoline, GuestTlsBlockLoad load = GuestTlsBlockLoad.ThreadBlockSlots)
 	{
 		var a = new Assembler(64);
 		var slow = a.CreateLabel();
-		EmitGuestMutexEntry(a, blockTlsIndex, slow);
+		EmitGuestMutexEntry(a, blockTlsIndex, slow, load);
 		a.xor(eax, eax);
 		a.@lock.cmpxchg(__qword_ptr[r11 + KernelPthreadCompatExports.NativeMutexOwnerOffset], r10);
 		a.jne(slow);
@@ -152,12 +205,13 @@ public sealed unsafe partial class DirectExecutionBackend
 		return AssembleGuestStub(a);
 	}
 
-	internal static List<byte> EmitGuestMutexUnlockStub(uint blockTlsIndex, nint fallbackTrampoline)
+	internal static List<byte> EmitGuestMutexUnlockStub(
+		uint blockTlsIndex, nint fallbackTrampoline, GuestTlsBlockLoad load = GuestTlsBlockLoad.ThreadBlockSlots)
 	{
 		var a = new Assembler(64);
 		var slow = a.CreateLabel();
 		var restore = a.CreateLabel();
-		EmitGuestMutexEntry(a, blockTlsIndex, slow);
+		EmitGuestMutexEntry(a, blockTlsIndex, slow, load);
 		a.cmp(__qword_ptr[r11 + KernelPthreadCompatExports.NativeMutexOwnerOffset], r10);
 		a.jne(slow);
 		a.cmp(__dword_ptr[r11 + KernelPthreadCompatExports.NativeMutexRecursionOffset], 1);

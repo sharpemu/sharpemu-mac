@@ -20,6 +20,8 @@ public sealed unsafe class GuestMutexStubTests
     private const string MutexDestroyNid = "2Of0f+3mhhE";
     private const ulong RecursiveType = 2;
 
+    private const string MutexTrylockNid = "upoVrzMHFeE";
+
     [DllImport("kernel32.dll")]
     private static extern uint TlsAlloc();
 
@@ -28,6 +30,24 @@ public sealed unsafe class GuestMutexStubTests
 
     [DllImport("kernel32.dll")]
     private static extern bool TlsSetValue(uint index, nint value);
+
+    [DllImport("libc", EntryPoint = "pthread_key_create")]
+    private static extern int PthreadKeyCreate(out nuint key, nint destructor);
+
+    [DllImport("libc", EntryPoint = "pthread_key_delete")]
+    private static extern int PthreadKeyDelete(nuint key);
+
+    [DllImport("libc", EntryPoint = "pthread_setspecific")]
+    private static extern int PthreadSetspecific(nuint key, nint value);
+
+    // Windows reads the block from the TEB TLS slots; macOS from the gs-indexed pthread key array, the read the
+    // backend uses there (DirectExecutionCapabilities.EmittedTlsFastPath).
+    private static bool Supported =>
+        (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+
+    private static DirectExecutionBackend.GuestTlsBlockLoad HostLoad => OperatingSystem.IsWindows()
+        ? DirectExecutionBackend.GuestTlsBlockLoad.ThreadBlockSlots
+        : DirectExecutionBackend.GuestTlsBlockLoad.GsIndexedKeys;
 
     private sealed class Fixture : IDisposable
     {
@@ -42,13 +62,33 @@ public sealed unsafe class GuestMutexStubTests
         {
             Manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
             KernelPthreadCompatExports.EnableNativeMutexWords();
-            TlsIndex = TlsAlloc();
-            var index = Math.Min(TlsIndex, DirectExecutionBackend.WindowsTlsMaximumSlots - 1);
-            Lock = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestMutexLockStub(index, fallback));
-            Unlock = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestMutexUnlockStub(index, fallback));
+            if (OperatingSystem.IsWindows())
+            {
+                TlsIndex = TlsAlloc();
+            }
+            else
+            {
+                TlsIndex = PthreadKeyCreate(out var key, 0) == 0 ? checked((uint)key) : uint.MaxValue;
+            }
+
+            var index = OperatingSystem.IsWindows() ? Math.Min(TlsIndex, DirectExecutionBackend.WindowsTlsMaximumSlots - 1) : TlsIndex;
+            Lock = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestMutexLockStub(index, fallback, HostLoad));
+            Unlock = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestMutexUnlockStub(index, fallback, HostLoad));
         }
 
-        public bool Usable => TlsIndex < DirectExecutionBackend.WindowsTlsMaximumSlots;
+        public bool Usable => OperatingSystem.IsWindows() ? TlsIndex < DirectExecutionBackend.WindowsTlsMaximumSlots : TlsIndex != uint.MaxValue;
+
+        private void SetSlot(nint value)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.True(TlsSetValue(TlsIndex, value));
+            }
+            else
+            {
+                Assert.Equal(0, PthreadSetspecific(TlsIndex, value));
+            }
+        }
 
         public ulong BindCurrentThread(bool hostThread = false)
         {
@@ -61,7 +101,7 @@ public sealed unsafe class GuestMutexStubTests
                 _blocks.Add(block);
             }
 
-            Assert.True(TlsSetValue(TlsIndex, block));
+            SetSlot(block);
             return handle;
         }
 
@@ -96,8 +136,15 @@ public sealed unsafe class GuestMutexStubTests
         {
             if (TlsIndex != uint.MaxValue)
             {
-                TlsSetValue(TlsIndex, 0);
-                TlsFree(TlsIndex);
+                SetSlot(0);
+                if (OperatingSystem.IsWindows())
+                {
+                    TlsFree(TlsIndex);
+                }
+                else
+                {
+                    PthreadKeyDelete(TlsIndex);
+                }
             }
 
             foreach (var block in _blocks)
@@ -119,7 +166,7 @@ public sealed unsafe class GuestMutexStubTests
     [Fact]
     public void TheNativeAndManagedPathsShareOneOwner()
     {
-        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!Supported)
         {
             return;
         }
@@ -154,7 +201,7 @@ public sealed unsafe class GuestMutexStubTests
     [Fact]
     public void AHostThreadWithoutAGuestThreadHoldsTheMutexUnderItsOwnHandle()
     {
-        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!Supported)
         {
             return;
         }
@@ -180,7 +227,7 @@ public sealed unsafe class GuestMutexStubTests
     [Fact]
     public void ARecursiveHoldIsReleasedLevelByLevel()
     {
-        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!Supported)
         {
             return;
         }
@@ -208,7 +255,7 @@ public sealed unsafe class GuestMutexStubTests
     [Fact]
     public void AQueuedWaiterTurnsTheNativeReleaseIntoAManagedHandoff()
     {
-        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!Supported)
         {
             return;
         }
@@ -256,7 +303,7 @@ public sealed unsafe class GuestMutexStubTests
     [Fact]
     public void MixedNativeAndManagedLockingStaysMutuallyExclusive()
     {
-        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!Supported)
         {
             return;
         }
@@ -332,6 +379,110 @@ public sealed unsafe class GuestMutexStubTests
         {
             NativeMemory.Free(counter);
         }
+    }
+
+    // A mutex the stub took is held for every path: another thread's trylock sees it busy, the owner's own trylock
+    // on an error-checking mutex reports EBUSY too, and after the native release the trylock takes it.
+    [Fact]
+    public void TrylockSeesANativeHoldAndTakesANativeRelease()
+    {
+        if (!Supported)
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        if (!fixture.Usable)
+        {
+            return;
+        }
+
+        var self = fixture.BindCurrentThread();
+        var mutex = fixture.CreateMutex();
+        Assert.Equal(0UL, fixture.Lock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(self, Owner(mutex));
+        var otherResult = int.MinValue;
+        var other = new Thread(() =>
+        {
+            fixture.BindCurrentThread();
+            otherResult = fixture.Dispatch(MutexTrylockNid, mutex);
+        });
+        other.Start();
+        Assert.True(other.Join(10_000));
+        Assert.NotEqual(0, otherResult);
+        Assert.Equal(self, Owner(mutex));
+        Assert.NotEqual(0, fixture.Dispatch(MutexTrylockNid, mutex));
+        Assert.Equal(0UL, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(0UL, Owner(mutex));
+        Assert.Equal(0, fixture.Dispatch(MutexTrylockNid, mutex));
+        Assert.Equal(self, Owner(mutex));
+        Assert.Equal(1, Recursion(mutex));
+        Assert.Equal(0UL, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(0, fixture.Dispatch(MutexDestroyNid, mutex));
+    }
+
+    // SHARPEMU_MUTEX_HANDOFF=fifo: the managed unlock hands ownership to the parked queue head, and the native lock
+    // stub of a third party cannot barge in between.
+    [Fact]
+    public void AFifoHandoffGoesToTheQueuedWaiterAndTheStubCannotBarge()
+    {
+        if (!Supported)
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        if (!fixture.Usable)
+        {
+            return;
+        }
+
+        var self = fixture.BindCurrentThread();
+        var previousPolicy = KernelPthreadCompatExports.DefaultMutexFifoHandoff;
+        KernelPthreadCompatExports.DefaultMutexFifoHandoff = true;
+        ulong mutex;
+        try
+        {
+            mutex = fixture.CreateMutex();
+        }
+        finally
+        {
+            KernelPthreadCompatExports.DefaultMutexFifoHandoff = previousPolicy;
+        }
+
+        Assert.Equal(0UL, fixture.Lock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(self, Owner(mutex));
+        ulong waiterHandle = 0;
+        var acquired = new ManualResetEventSlim();
+        var release = new ManualResetEventSlim();
+        var waiter = new Thread(() =>
+        {
+            waiterHandle = fixture.BindCurrentThread();
+            Assert.Equal(0, fixture.Dispatch(MutexLockNid, mutex));
+            acquired.Set();
+            release.Wait();
+            Assert.Equal(0, fixture.Dispatch(MutexUnlockNid, mutex));
+        });
+        waiter.Start();
+        var deadline = Environment.TickCount64 + 10_000;
+        while ((Owner(mutex) & KernelPthreadCompatExports.NativeMutexWaitersBit) == 0)
+        {
+            Assert.True(Environment.TickCount64 < deadline, "The waiter never queued.");
+            Thread.Sleep(1);
+        }
+
+        // The native release declines while a waiter is queued; the managed one hands the mutex over.
+        Assert.Equal(Sentinel, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(0, fixture.Dispatch(MutexUnlockNid, mutex));
+        Assert.Equal(waiterHandle, Owner(mutex) & ~KernelPthreadCompatExports.NativeMutexWaitersBit);
+        Assert.Equal(Sentinel, fixture.Lock.Call(mutex, 0, 0, 0, 0));
+        Assert.True(acquired.Wait(10_000));
+        release.Set();
+        Assert.True(waiter.Join(10_000));
+        Assert.Equal(0UL, Owner(mutex));
+        Assert.Equal(0UL, fixture.Lock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(0UL, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(0, fixture.Dispatch(MutexDestroyNid, mutex));
     }
 
     private const string MutexLockNid = DirectExecutionBackend.MutexLockStubNid;
