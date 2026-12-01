@@ -854,6 +854,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     private void WaitForSpace()
     {
+        // The frame waits for the render thread to catch up, as it waits for a pipeline compile (upstream's
+        // Vulkan CommandThread.WaitForSpace scope): a scene that creates and uploads thousands of images keeps it.
+        using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
         lock (_lock)
         {
             // The flag is set before the check: the render thread reads it after it changes what is checked.

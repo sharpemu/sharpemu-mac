@@ -230,7 +230,7 @@ public sealed partial class GuestImageCache
                 throw SubmissionScheduler.Fatal($"A cross-format multisample image copy is not supported: sourceFormat={(int)source.Backing.Format} destinationFormat={(int)destination.Backing.Format} samples={source.Backing.Samples}.");
             }
 
-            destination.CopyThroughBuffer(source, _bufferCache.GetUtilityBuffer(GpuBufferUsage.DeviceLocal));
+            destination.CopyThroughBuffer(source, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, Math.Min(source.Description.Data.Size, destination.Description.Data.Size)));
         }
 
         if (source.IsGpuModified)
@@ -493,10 +493,14 @@ public sealed partial class GuestImageCache
         {
             // An image of a streamed chain's resident levels shares only an identical chain (the
             // same-backing match). It is a copy of guest memory that a lookup recreates cheaply, so
-            // another resource over its range replaces it; a request for resident levels over
-            // another image is a separate texture (the lookup took the whole chain when that image
-            // holds GPU contents).
-            if (cachedInfo.FirstLevel != 0 && !cached.IsGpuModified)
+            // another resource over the levels it holds replaces it; a request for resident levels
+            // over another image is a separate texture (the lookup took the whole chain when that
+            // image holds GPU contents). The levels a streamed chain does not hold lie in memory its
+            // neighbours own, so a neighbour over only those leaves it in place.
+            var requestedHeld = requested.HeldGuestRange;
+            var cachedHeld = cachedInfo.HeldGuestRange;
+            if (cachedInfo.FirstLevel != 0 && !cached.IsGpuModified &&
+                GuestRangeOverlap.Bytes(requestedHeld.Address, requestedHeld.Size, cachedHeld.Address, cachedHeld.Size))
             {
                 cached.Binding.NeedsRebind |= cached.Binding.IsBound || cached.Binding.IsTarget;
                 ReleaseImage(cachedImageIdentifier);
@@ -810,7 +814,7 @@ public sealed partial class GuestImageCache
             record.Backing.MipLevels == 1 && depth.Backing.MipLevels == 1 &&
             record.Backing.Layers == depth.Backing.Layers && SameExtent(record.Backing.Extent.ToNeutral(), depth.Backing.Extent.ToNeutral()))
         {
-            depth.CopyStencilStorage(record, _bufferCache.GetUtilityBuffer(GpuBufferUsage.DeviceLocal), writeBack: true);
+            depth.CopyStencilStorage(record, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, record.Description.Data.Size), writeBack: true);
         }
 
         // Release the former image watch on conversion. Keep an active stencil watch on reuse.

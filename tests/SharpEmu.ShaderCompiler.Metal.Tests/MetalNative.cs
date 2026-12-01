@@ -238,7 +238,8 @@ internal static partial class MetalNative
         Func<DescriptorBindingKind, nint>? textureOfClass = null,
         IReadOnlyList<(uint Index, uint Value)>? constants = null,
         (DeviceTable Elements, DeviceTable Feedback)? heap = null,
-        DeviceTable? callFaults = null)
+        DeviceTable? callFaults = null,
+        Func<int, bool>? nullBuffer = null)
     {
         result = [];
         stepCapHits = 0;
@@ -275,7 +276,9 @@ internal static partial class MetalNative
                 switch (field.FieldKind)
                 {
                     case MslArgumentFieldKind.BufferPointers:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)), address);
+                        // A null V# binds as the host binds it: no address and (below) a length of 0.
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
+                            nullBuffer?.Invoke(element) == true ? 0ul : address);
                         break;
                     case MslArgumentFieldKind.Textures:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
@@ -297,7 +300,8 @@ internal static partial class MetalNative
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), SendULong(heap!.Value.Feedback.Buffer, Selector("gpuAddress")));
                         break;
                     case MslArgumentFieldKind.BufferByteCounts:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 4)), (uint)bufferContents.Length);
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 4)),
+                            nullBuffer?.Invoke(element) == true ? 0u : (uint)bufferContents.Length);
                         break;
                     case MslArgumentFieldKind.StepReport:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), stepReportAddress);

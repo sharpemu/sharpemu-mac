@@ -317,6 +317,21 @@ internal sealed partial class MetalRenderHost :
     internal const bool PrewarmExecGuardElision = true;
     internal const bool PrewarmRuntimeImageSwizzles = true;
 
+    // An argument buffer of tier 2 (every Apple GPU: MTLDevice.argumentBuffersSupport) indexes its texture arrays with a
+    // value that differs between lanes, so the translator may read an indirect candidate's texture through one runtime
+    // element instead of one case per candidate (Gen5MslTranslator.Resources.cs, TryIndexImageCandidates; checked on an
+    // M4 by MetalNonUniformTextureIndexTests). The prewarm asks the same answer of the system device.
+    internal static bool PrewarmNonUniformSampledImageIndexing => ArgumentBuffersTier2.Value;
+
+    private static readonly Lazy<bool> ArgumentBuffersTier2 = new(static () =>
+    {
+        var device = MetalNative.MTLCreateSystemDefaultDevice();
+        // MTLArgumentBuffersTier2 = 1.
+        return device != 0 && MetalV2Native.SendValue(device, MetalNative.Selector("argumentBuffersSupport")) >= 1;
+    });
+
+    public bool NonUniformSampledImageIndexingEnabled => PrewarmNonUniformSampledImageIndexing;
+
     public ShaderPrewarmList? ShaderPrewarm => MetalShaderPrewarm.List;
     public GraphicsPrewarmList? GraphicsPrewarm => MetalShaderPrewarm.Graphics;
 
@@ -626,6 +641,8 @@ internal sealed partial class MetalRenderHost :
         Flush,
         Present,
         Other,
+        // A PSSR dispatch: MetalFX encodes on the command buffer, outside any encoder.
+        SuperResolution,
     }
 
     // The causes' names as the pass profile and union-pass notes take them, made once instead of twice per encoder end.
@@ -3185,7 +3202,7 @@ internal sealed partial class MetalRenderHost :
             (CopiesShareCompute ? $" copies_in_encoder={_copiesInEncoder}" : "") +
             $" alias_writes_discarded={_imageCache.TakeAliasWritesDiscarded()} " +
             SharpEmu.Libs.Gpu.Rendering.RenderRecorderStatistics.TakeInPlaceReport() + " " + TakeReplayHostReport() + " " +
-            TakeIndexedRunReport());
+            TakeIndexedRunReport() + TakeSuperResolutionReport());
         if (_guard is not null)
         {
             Console.Error.WriteLine($"[METAL-V2][GUARD] {_guard.Report()}");
@@ -3318,6 +3335,7 @@ internal sealed partial class MetalRenderHost :
             ReportCallFaults(shutdown: true);
             DisposeStepReport();
             DisposeShaderCalls();
+            DisposeSuperResolution();
         }
         catch (Exception exception)
         {

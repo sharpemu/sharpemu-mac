@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.GpuRemote;
+using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 
 namespace SharpEmu.GpuSplit;
@@ -39,16 +40,27 @@ namespace SharpEmu.GpuSplit;
 /// found nothing to write back or wait for. Until B's cache keeps the summary
 /// (<see cref="PendingLive"/> is 0) every page counts as pending.</para>
 ///
+/// <para><b>Host compile stall.</b> B's <see cref="HostCompileStall"/> (its GPU worker waiting for a
+/// shader or pipeline compile) writes the state of its waits here on every change, and A's reads
+/// it while it holds a long guest sleep (<see cref="HostCompileStall.Remote"/>): the waits are in
+/// B, the sleeps in A, and no message crosses per compile. One writer (B, under its stall's lock)
+/// with a sequence word around each write, odd while it writes; A retries a read that saw it
+/// change. The timestamps are Stopwatch timestamps, which both processes read from one clock.</para>
+///
 /// <para>Layout: the counter at 0 (<see cref="SharedCounter.BlockSize"/> bytes), the pending
-/// summary's live word at <see cref="PendingLiveOffset"/>, the interest summary at
+/// summary's live word at <see cref="PendingLiveOffset"/>, the compile-stall state at
+/// <see cref="CompileStallOffset"/> (sequence, waits in progress, joined start, last end: four
+/// 64-bit words), the interest summary at
 /// <see cref="SummaryOffset"/> and the pending summary at <see cref="PendingOffset"/>,
 /// <see cref="SummaryWords"/> words each (32 MiB of address space in the region apiece, touched only
 /// where watches and GPU-written images are).</para>
 /// </remarks>
-public sealed unsafe class SplitSharedState : IInterestSummary
+public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStallChannel
 {
     public const int PageShift = 12;
     public const int PendingLiveOffset = SharedCounter.BlockSize;
+    public const int CompileStallOffset = 256;
+    private const int MaxCompileStallReadSpins = 10_000;
     public const int SummaryOffset = 4096;
     public const int SummaryWords = (int)(TrackerLayout.SpaceBytes >> PageShift >> 6);
     public const int PendingOffset = SummaryOffset + SummaryWords * sizeof(ulong);
@@ -57,6 +69,7 @@ public sealed unsafe class SplitSharedState : IInterestSummary
     private readonly ulong* _summary;
     private readonly ulong* _pending;
     private readonly long* _pendingLive;
+    private readonly long* _compileStall;
 
     public SplitSharedState(GpuRemoteChannel channel)
     {
@@ -71,6 +84,7 @@ public sealed unsafe class SplitSharedState : IInterestSummary
         _summary = (ulong*)(channel.Application + SummaryOffset);
         _pending = (ulong*)(channel.Application + PendingOffset);
         _pendingLive = (long*)(channel.Application + PendingLiveOffset);
+        _compileStall = (long*)(channel.Application + CompileStallOffset);
     }
 
     /// <summary>The layout of a region that holds this state.</summary>
@@ -102,6 +116,46 @@ public sealed unsafe class SplitSharedState : IInterestSummary
 
     /// <summary>The pending bits of summary word <paramref name="word"/>.</summary>
     public ulong PendingBits(ulong word) => Volatile.Read(ref _pending[word]);
+
+    /// <summary>B: the state of its compile waits (<see cref="HostCompileStall.Publisher"/>; one writer).</summary>
+    public void Publish(in HostCompileStallState state)
+    {
+        var sequence = Volatile.Read(ref _compileStall[0]);
+        Volatile.Write(ref _compileStall[0], sequence + 1);
+        Interlocked.MemoryBarrier();
+        Volatile.Write(ref _compileStall[1], state.Active);
+        Volatile.Write(ref _compileStall[2], state.JoinedStart);
+        Volatile.Write(ref _compileStall[3], state.LastEnd);
+        Volatile.Write(ref _compileStall[0], sequence + 2);
+    }
+
+    /// <summary>A: the last state B published (<see cref="HostCompileStall.Remote"/>).</summary>
+    public HostCompileStallState Read()
+    {
+        var spinner = new SpinWait();
+        while (true)
+        {
+            var before = Volatile.Read(ref _compileStall[0]);
+            if ((before & 1) == 0)
+            {
+                var state = new HostCompileStallState(
+                    Volatile.Read(ref _compileStall[1]), Volatile.Read(ref _compileStall[2]), Volatile.Read(ref _compileStall[3]));
+                Interlocked.MemoryBarrier();
+                if (Volatile.Read(ref _compileStall[0]) == before)
+                {
+                    return state;
+                }
+            }
+
+            // A writer that died inside a write leaves the word odd: its waits are over.
+            if (spinner.Count >= MaxCompileStallReadSpins)
+            {
+                return default;
+            }
+
+            spinner.SpinOnce(sleep1Threshold: -1);
+        }
+    }
 
     private static bool AnyPage(ulong* bitmap, ulong address, ulong size)
     {

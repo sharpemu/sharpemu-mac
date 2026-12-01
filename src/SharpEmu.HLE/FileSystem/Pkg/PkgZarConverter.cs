@@ -38,6 +38,9 @@ public static class PkgZarConverter
 
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("PkgZar");
 
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     public static string PartialPath(string destination) => destination + ".partial";
 
     public static string JournalPath(string destination) => destination + ".journal";
@@ -65,7 +68,7 @@ public static class PkgZarConverter
         {
             try
             {
-                if (string.Equals(Journal.ReadPackagePath(journal), package, StringComparison.Ordinal))
+                if (string.Equals(Journal.ReadPackagePath(journal), package, PathComparison))
                 {
                     return journal[..^".journal".Length];
                 }
@@ -490,7 +493,7 @@ public static class PkgZarConverter
             var state = Journal.Read(journalPath);
             // Released again below unless the conversion takes it over.
             using var pending = new JournalLease(state.Journal);
-            if (!string.Equals(state.Header.PackagePath, package, StringComparison.Ordinal))
+            if (!string.Equals(state.Header.PackagePath, package, PathComparison))
             {
                 throw new InvalidDataException(
                     $"{journalPath} belongs to a conversion of {state.Header.PackagePath}, not {package}. Finish that conversion or remove the journal.");

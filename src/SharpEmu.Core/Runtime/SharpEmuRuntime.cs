@@ -9,6 +9,7 @@ using SharpEmu.Core.Mods;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using SharpEmu.HLE.FileSystem;
+using SharpEmu.HLE.FileSystem.Pkg;
 using SharpEmu.HLE.Host;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.GuestMemory;
@@ -88,6 +89,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             ImportTraceLimit = Math.Max(0, cpuExecutionOptions.ImportTraceLimit),
             DebugHook = cpuExecutionOptions.DebugHook,
             ProcessArguments = cpuExecutionOptions.ProcessArguments,
+            ModeGuestStubs = cpuExecutionOptions.ModeGuestStubs,
         };
         _fileSystem = fileSystem ?? new PhysicalFileSystem();
         _systemLanguage = systemLanguage;
@@ -99,6 +101,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
     {
         Console.Error.WriteLine("[MEDIA][INFO] BINK VIDEO PLAYBACK MODE: " +
             SharpEmu.Libs.Media.HostMovieBridge.GetPlaybackModeName(Environment.GetEnvironmentVariable("SHARPEMU_BINK_MODE")));
+        ConsoleHardware.Configure(options.Ps5Pro);
+        Console.Error.WriteLine($"[LOADER][INFO] Console model: {(options.Ps5Pro ? "PS5 Pro" : "PS5")}");
         var cpuExecutionOptions = new CpuExecutionOptions
         {
             CpuEngine = options.CpuEngine,
@@ -115,6 +119,19 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             preReserveGuestAddressSpace: true,
             adoptStartupAddressReservations: options.AdoptStartupAddressReservations,
             splitLayout: splitLayout);
+        // SYNC-e0a109650: the DLSS address layout is a Windows driver-aperture arrangement
+        // (PrepareForNativeGpuInterop refuses elsewhere); on macOS it would only log a false warning.
+        if (OperatingSystem.IsWindows() && ConsoleHardware.IsPro && SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.WantsDlss)
+        {
+            const ulong driverApertureStart = 0xF4_0000_0000;
+            const ulong driverApertureSize = 0x8_0000_0000;
+            var released = virtualMemory.PrepareForNativeGpuInterop(driverApertureStart, driverApertureSize);
+            Console.Error.WriteLine(released
+                ? $"[LOADER][INFO] DLSS address layout: low guest addresses are held for fixed mappings; 0x{driverApertureStart:X}+0x{driverApertureSize:X} is left to the GPU driver."
+                : "[LOADER][WARN] DLSS address layout could not be prepared; games that map fixed low addresses may fail with DLSS on.");
+        }
+
+        SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionStartup.Begin();
         var moduleManager = new ModuleManager();
         // The compile-time generated registry (SharpEmu.SourceGenerators) is the sole
         // registration source; content tests in SharpEmu.Libs.Tests pin its invariants.
@@ -205,7 +222,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         NpUniversalDataSystemExports.ResetRuntimeState();
         KernelModuleRegistry.Reset();
         var image = LoadImage(normalizedEbootPath, _executableRelativePath is null ? null : app0Root);
-        VideoOutExports.ConfigureApplicationInfo(image.Title, image.TitleId, image.Version);
+        VideoOutExports.ConfigureApplicationInfo(image.Title, image.TitleId, image.Version,
+            proMode: ConsoleHardware.IsPro && image.SupportsPs5Pro);
         KernelMemoryCompatExports.ConfigureApplicationInfo(image.TitleId);
         AddcontEntitlements.ConfigureConceptId(image.ConceptId);
         SaveDataExports.ConfigureApplicationInfo(image.TitleId);
@@ -244,6 +262,9 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             Console.Error.WriteLine("[RUNTIME][WARN] dir_index.snapshot_wait_timed_out");
         }
 
+        // SHARPEMU_SANDBOX=1 on macOS: the process confines itself here, after guest memory, the GPU host and the
+        // loaded modules exist and before the first guest instruction. Throws (and the launch fails) when it cannot.
+        SharpEmu.HLE.Host.Sandbox.SeatbeltSandbox.ConfineGuest();
         var initializerResult = RunAllInitializers(
             image,
             loadedModuleImages,
@@ -454,19 +475,28 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         return result;
     }
 
-    // A .zar holds the whole application folder. Mount it at a cache folder that gets the files host
+    // A .zar, or a PS5 .pkg read in place, holds the whole application folder. Mount it at a cache folder that gets the files host
     // code reads by path (the executable, its modules and sce_sys); everything else is read from the
     // archive when the guest asks for it. The path becomes the cached executable.
     private static ArchiveMountScope? MountArchive(ref string ebootPath)
     {
-        if (!ZArchive.IsArchivePath(ebootPath))
+        IApp0Source archive;
+        var archivePath = Path.GetFullPath(ebootPath);
+        if (ZArchive.IsArchivePath(ebootPath))
+        {
+            archive = ZArchive.Open(archivePath) ??
+                throw new InvalidDataException($"'{archivePath}' is not a valid .zar archive.");
+        }
+        else if (ZArchiveCache.IsPackageFile(ebootPath))
+        {
+            // Refuses PS4 packages, patches and DLC with a message to install them.
+            archive = Ps5PackageSource.Open(archivePath);
+        }
+        else
         {
             return null;
         }
 
-        var archivePath = Path.GetFullPath(ebootPath);
-        var archive = ZArchive.Open(archivePath) ??
-            throw new InvalidDataException($"'{archivePath}' is not a valid .zar archive.");
         if (!archive.IsFile(archive.LookUp("eboot.bin")))
         {
             archive.Dispose();

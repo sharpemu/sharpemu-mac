@@ -320,7 +320,7 @@ public static partial class Gen5MslTranslator
             EmitAuxPositionFields(source, perVertexLayer: false);
             foreach (var location in _vertexOutputs)
             {
-                source.AppendLine($"    float4 param{location} [[user(locn{location})]];");
+                source.AppendLine($"    {ParameterType(location)} param{location} [[user(locn{location})]];");
             }
 
             EmitInterpolantOutputMembers(source);
@@ -355,7 +355,7 @@ public static partial class Gen5MslTranslator
                     for (var vertex = 0u; vertex < 3u; vertex++)
                     {
                         source.AppendLine(
-                            $"    float4 param{location}_v{vertex} [[user({PerVertexInputName(location, vertex)})]];");
+                            $"    {ParameterType(location)} param{location}_v{vertex} [[user({PerVertexInputName(location, vertex)})]];");
                     }
                 }
 
@@ -502,7 +502,7 @@ public static partial class Gen5MslTranslator
             }
             foreach (var location in MeshPerVertexLocations)
             {
-                source.AppendLine($"    threadgroup float4 sharpemu_mesh_param{location}[{mesh.MaxVertices}];");
+                source.AppendLine($"    threadgroup {ParameterType(location)} sharpemu_mesh_param{location}[{mesh.MaxVertices}];");
             }
 
             if (mesh.HasGeometryHalf)
@@ -974,7 +974,7 @@ public static partial class Gen5MslTranslator
 
                 foreach (var location in MeshPerVertexLocations)
                 {
-                    var value = _vertexOutputs.Contains(location) ? $"sharpemu_out.param{location}" : "float4(0.0f)";
+                    var value = _vertexOutputs.Contains(location) ? $"sharpemu_out.param{location}" : $"{ParameterType(location)}(0)";
                     source.AppendLine($"        sharpemu_mesh_param{location}[sharpemu_tg_index] = {value};");
                 }
 
@@ -1145,6 +1145,12 @@ public static partial class Gen5MslTranslator
             {
                 // MRTZ never reaches this stage.
                 return true;
+            }
+
+            if (export.Target != Gen5NggExports.FirstPositionTarget &&
+                IsPackedParameter(export.Target - Gen5NggExports.FirstParameterTarget))
+            {
+                return EmitPackedParameterExport(instruction, export, field);
             }
 
             var values = new string[4];

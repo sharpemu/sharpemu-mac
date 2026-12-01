@@ -122,6 +122,11 @@ public sealed partial class DirectExecutionBackend
 				return -1;
 			}
 			if (exceptionCode == StatusIllegalInstruction &&
+				TryRecoverTscTrap(contextRecord, rip))
+			{
+				return -1;
+			}
+			if (exceptionCode == StatusIllegalInstruction &&
 				TryRecoverIllegalInstruction(contextRecord, rip))
 			{
 				return -1;

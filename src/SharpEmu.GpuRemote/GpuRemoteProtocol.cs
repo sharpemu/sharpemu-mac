@@ -18,8 +18,12 @@ public static class GpuRemoteProtocol
     /// 10: overlay layers (<see cref="GpuRemoteMessage.OverlayLayer"/>, <see cref="GpuRemoteMessage.OverlaySurface"/>)
     /// and typed text (<see cref="GpuSplitControl.TextInput"/>, <see cref="GpuSplitNotice.TypedText"/>).
     /// 11: the pad orientation in <see cref="GamepadStateWire"/>, <see cref="GpuSplitGamepadOutput.ResetOrientation"/>
-    /// and <see cref="GpuSplitGamepadOutput.TiltCorrection"/>.</remarks>
-    public const uint Version = 11;
+    /// and <see cref="GpuSplitGamepadOutput.TiltCorrection"/>.
+    /// 12: <see cref="GpuSplitNotice.DisplayRefreshRate"/>, <see cref="SplitStartMessage.ConsoleFlags"/>,
+    /// <see cref="GpuRemoteSyncOpcode.PssrCapture"/> and the host compile-stall state in the application block.
+    /// 13: <see cref="GpuRemoteReverseOpcode.AllocateFlipId"/> and <see cref="ReserveFlipRequest.AllocatedId"/>
+    /// (the Metal host's posted flip captures).</remarks>
+    public const uint Version = 13;
 
 }
 
@@ -151,6 +155,9 @@ public enum GpuRemoteSyncOpcode : uint
 
     /// <summary><see cref="ResidencyRangeRequest"/> → nothing: a PRT aperture or the AMM area changed in A.</summary>
     ResidencyRange = 12,
+
+    /// <summary>A PSSR capture request or question of the guest's (<see cref="PssrCaptureRequest"/> → <see cref="ValueResponse"/>).</summary>
+    PssrCapture = 13,
 }
 
 /// <summary>Opcodes of the B → A synchronous call table: what B's GPU code asks of A's video-out state.</summary>
@@ -191,6 +198,13 @@ public enum GpuRemoteReverseOpcode : uint
 
     /// <summary><see cref="InterruptMessage"/> → nothing: an end-of-pipe interrupt, delivered before the call returns.</summary>
     TriggerInterrupt = 12,
+
+    /// <summary>
+    /// <see cref="FlipSlotRequest"/> → <see cref="ValueResponse"/> (a flip id, never zero; zero is a refusal): the id
+    /// of a GPU flip the command stream parsed, before its capture reserves it (<see cref="ReserveFlipRequest.AllocatedId"/>).
+    /// A counts the buffer as flipped from this call on.
+    /// </summary>
+    AllocateFlipId = 13,
 }
 
 /// <summary>Handshake record, sent each way.</summary>

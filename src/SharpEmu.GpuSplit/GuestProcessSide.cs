@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Globalization;
 using SharpEmu.GpuRemote;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -23,7 +24,9 @@ internal interface ISplitGuestSide
 
     void Input(bool focused, ReadOnlySpan<int> keys, in HostGamepadState gamepad, string? gamepadName);
 
-    int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId);
+    int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId, ulong allocatedId);
+
+    ulong AllocateGpuFlipId(int handle, int bufferIndex);
 
     bool IsFlipDone(int handle, int bufferIndex);
 
@@ -102,6 +105,17 @@ internal sealed class GuestProcessSide : ISplitGuestSide
             case GpuSplitNotice.TypedText:
                 SystemDialogInput.OnText(text);
                 break;
+            case GpuSplitNotice.DisplayRefreshRate:
+                if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var refreshRate) && refreshRate > 0)
+                {
+                    HostVideoHost.PublishDisplayRefreshRate(refreshRate);
+                }
+                else
+                {
+                    Console.Error.WriteLine($"[GPU-SPLIT][WARN] The GPU process sent a display refresh rate that is not one: '{text}'.");
+                }
+
+                break;
         }
     }
 
@@ -120,8 +134,10 @@ internal sealed class GuestProcessSide : ISplitGuestSide
         }
     }
 
-    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId) =>
-        VideoOutBackendServices.TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued: true, out requestId);
+    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId, ulong allocatedId) =>
+        VideoOutBackendServices.TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued: true, out requestId, allocatedId);
+
+    public ulong AllocateGpuFlipId(int handle, int bufferIndex) => VideoOutBackendServices.AllocateGpuFlipId(handle, bufferIndex);
 
     public bool IsFlipDone(int handle, int bufferIndex) => VideoOutBackendServices.IsFlipDone(handle, bufferIndex);
 

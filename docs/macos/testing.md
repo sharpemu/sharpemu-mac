@@ -43,6 +43,33 @@ The device tests share one default Metal device, so their collections run one at
 a time. Other gating variables, such as `SHARPEMU_TEST_REQUIRE_OWNED_NATIVE`
 for the native host memory workers, are named in the test that reads them.
 
+### Native x64 tests
+
+On Apple silicon a plain `dotnet test` runs an arm64 testhost. Every test that
+executes guest x86-64 code natively then returns early and counts as passed:
+CPU direct execution, the guest TSC rewrite and its UD2 trap through the POSIX
+fault bridge, the native mutex stubs, the spin-nap and red-zone patchers, and
+the native host memory paths. To exercise them, run the suites with an x64 SDK
+under Rosetta 2. Install the x64 SDK (same version as `global.json`) in its own
+directory, for example
+`dotnet-install.sh --version 10.0.103 --architecture x64 --install-dir ~/.dotnet-x64`,
+build with the normal SDK, then:
+
+```sh
+DOTNET_ROOT=$HOME/.dotnet-x64 ~/.dotnet-x64/dotnet test tests/SharpEmu.Libs.Tests -c Release --no-build
+DOTNET_ROOT=$HOME/.dotnet-x64 ~/.dotnet-x64/dotnet test tests/SharpEmu.Host.Memory.Tests -c Release --no-build
+```
+
+`DOTNET_ROOT=$HOME/.dotnet-x64 ~/.dotnet-x64/dotnet --info` must report
+`Architecture: x64`. Expected on the main branch as of 2026-12-01: Libs.Tests about
+12,660 tests with 0 failed and 11 skipped, and Host.Memory.Tests 494 tests with
+0 failed and 6 skipped. A failure here that an arm64 run does not show is real.
+CI runs the native subset
+(`--filter "FullyQualifiedName~Cpu|FullyQualifiedName~Kernel|FullyQualifiedName~Pthread|FullyQualifiedName~Loader"`,
+about 2,675 tests with 6 skipped) this way. Run the full x64 suites before
+changing the loader, CPU direct execution, the kernel or pthread HLE, or host
+memory.
+
 Variables for the conformance suite and the throughput tests:
 
 | Variable | Effect |
@@ -80,7 +107,9 @@ order:
 2. On a macOS runner: `dotnet restore SharpEmu.slnx`, then
    `python3 -m unittest discover -s tests/scripts -v`, then
    `dotnet build SharpEmu.slnx -c Release`, then
-   `dotnet test SharpEmu.slnx -c Release`.
+   `dotnet test SharpEmu.slnx -c Release`, then the native x64 subset of
+   `tests/SharpEmu.Libs.Tests` with an x64 SDK under Rosetta 2 (see
+   [Native x64 tests](#native-x64-tests)).
 3. A CLI publish for `osx-x64`, then `scripts/macos/build-app.sh`, and an upload
    of the app bundle zip.
 

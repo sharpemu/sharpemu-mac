@@ -13,10 +13,12 @@ public static class ShaderPrewarmCompiler
         bool sharedInt64Atomics, bool execGuardElision, bool signedZeroInfNanPreserve, out IGuestCompiledShader? compiled, out BindingLayout? layout, out string error,
         bool hostWave64Supported = false, bool hostComputeSubgroup32 = false, bool imageInt64Atomics = false, bool tableBlocks = false,
         Func<ulong, IShaderFrontend?>? frontendOf = null, bool runtimeImageSwizzles = false,
-        StableImageDescriptorLimits stableImageLimits = default, bool bindlessHeap = false) =>
+        StableImageDescriptorLimits stableImageLimits = default, bool bindlessHeap = false,
+        bool nonUniformSampledImageIndexing = false) =>
         ShaderProgramCache.TryCompilePrewarm(record, code, compiler, sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, out compiled, out layout, out error,
             hostWave64Supported, hostComputeSubgroup32, imageInt64Atomics, bindlessHeap: bindlessHeap, stableImageLimits: stableImageLimits,
-            tableBlocks: tableBlocks, frontendOf: frontendOf, runtimeImageSwizzles: runtimeImageSwizzles);
+            tableBlocks: tableBlocks, frontendOf: frontendOf, runtimeImageSwizzles: runtimeImageSwizzles,
+            nonUniformSampledImageIndexing: nonUniformSampledImageIndexing);
 
     /// <summary>
     /// Translates a recorded graphics program through the shared plan, layout and request builders

@@ -15,7 +15,7 @@ using SharpEmu.Logging;
 
 namespace SharpEmu.Core.Memory;
 
-public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryAllocator, IGuestAddressSpace, IGuestBackedSpace, IDisposable, ICpuMappedCopySource, ICpuMappedReadWatchSource, ICpuMappedPublicationSource, IGuestDerivedProtectionAddressSpace, IGuestMemorySharing
+public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryAllocator, IGuestAddressSpace, IGuestBackedSpace, IHostAddressableMemory, IDisposable, ICpuMappedCopySource, ICpuMappedReadWatchSource, ICpuMappedPublicationSource, IGuestDerivedProtectionAddressSpace, IGuestMemorySharing
 {
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("VMEM");
 
@@ -32,6 +32,8 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     private static CommittedRangeCache? _committedRangeCache;
 
     private long _mappingGeneration;
+    bool IGuestBackedSpace.SupportsDisjointPageOffsetAccess => true;
+
     private const ulong PageSize = 0x1000;
     private const ulong HostAllocationGranularity = 0x10000;
     private const ulong GuestAllocationArenaAddress = GuestMemoryLayout.AllocatorArenaAddress;
@@ -1683,6 +1685,29 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     private bool TryReserveBackingRange(ulong address, ulong size)
     {
         return _backedSpace!.TryReserveFreeRange(address, size);
+    }
+
+    public bool PrepareForNativeGpuInterop(ulong apertureAddress, ulong apertureSize)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        _gate.EnterWriteLock();
+        try
+        {
+            if (!HasBackingOwner())
+            {
+                return false;
+            }
+
+            return _backedSpace!.EnableNativeGpuInterop(apertureAddress, apertureSize);
+        }
+        finally
+        {
+            _gate.ExitWriteLock();
+        }
     }
 
     public bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address)

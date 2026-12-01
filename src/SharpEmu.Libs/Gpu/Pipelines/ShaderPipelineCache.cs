@@ -20,7 +20,8 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 {
     internal bool SupportsParallelResolution => _registry.SupportsParallelResolution;
-    internal long FrontendImageVersion => _registry.FrontendImageVersion;
+    internal long? KnownFrontendImageVersion => _registry.FrontendImageVersion;
+    internal long FrontendImageVersion => KnownFrontendImageVersion ?? 0;
 
     private const uint VertexUserDataBase = 8;
     private const uint MaxPixelInputs = 32;
@@ -274,17 +275,25 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return SourceOf(header, IdentityOf(header, codeAddress, label), stage, userData, userDataBase, geometryPointer);
     }
 
-    private static ShaderSource SourceOf(ShaderHeaderEntry header, ulong hash, ShaderStage stage, uint[] userData, uint userDataBase, ulong geometryPointer)
+    internal static ShaderSource SourceOf(ShaderHeaderEntry header, ulong hash, ShaderStage stage, uint[] userData, uint userDataBase, ulong geometryPointer)
     {
         if (header.Shader.Frontend is { } frontend && userDataBase == VertexUserDataBase)
             userDataBase = frontend.VertexUserDataBase;
         if (stage == ShaderStage.Mesh && header.Shader.IsFused)
         {
+            if (Volatile.Read(ref header.LastSource) is { Stage: ShaderStage.Mesh } mesh &&
+                mesh.Hash == hash && mesh.UserDataBase == 0 && mesh.UserData.Length == VertexUserDataBase + userData.Length &&
+                mesh.UserData[0] == (uint)geometryPointer && mesh.UserData[1] == (uint)(geometryPointer >> 32) &&
+                mesh.UserData.AsSpan(2, (int)VertexUserDataBase - 2).IndexOfAnyExcept(0u) == -1 &&
+                userData.AsSpan().SequenceEqual(mesh.UserData.AsSpan((int)VertexUserDataBase)))
+                return mesh;
             var withPointer = new uint[VertexUserDataBase + userData.Length];
             userData.CopyTo(withPointer.AsSpan((int)VertexUserDataBase));
             withPointer[0] = (uint)geometryPointer;
             withPointer[1] = (uint)(geometryPointer >> 32);
-            return new ShaderSource(header.Shader, hash, withPointer, 0, stage);
+            var meshSource = new ShaderSource(header.Shader, hash, withPointer, 0, stage);
+            Volatile.Write(ref header.LastSource, meshSource);
+            return meshSource;
         }
 
         return new ShaderSource(header.Shader, hash, userData, userDataBase, stage);
@@ -1704,6 +1713,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ShaderSource? pixelSource = null;
         PixelInputInfo? pixelInfo = null;
         Gen5ShaderProgram? decodedPixelProgram = null;
+        var packedParameterMask = 0u;
         Gen5PixelOutputBinding[] pixelOutputs = [];
         var dropUnwritten = false;
         var attributeCount = 0u;
@@ -1750,6 +1760,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             // SPI_PS_INPUT_CNTL can map an input to any parameter export, beyond the input count;
             // the vertex program must declare every location the pixel program reads.
             attributeCount = Math.Max(attributeCount, ReadVertexOutputCount(attributes, pixelInfo));
+            packedParameterMask = Gen5PixelInputMapping.PackedLocations(
+                pixelProgram, pixelInfo.InterpolatorSettings.AsSpan(0, (int)pixelInfo.InputCount));
             pixelInfo.IeeeMode = pixel.Resource1.IeeeMode;
             pixelInfo.FloatMode = pixel.Resource1.FloatMode;
             pixelInfo.Dx10Clamp = pixel.Resource1.Dx10Clamp;
@@ -1816,6 +1828,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             var vertexOptions = _vertexOptions;
             vertexOptions.VertexInfo = vertexInfo;
             vertexOptions.RequiredVertexOutputCount = (int)attributeCount;
+            vertexOptions.PackedParameterMask = packedParameterMask;
             vertexOptions.PrimitiveShader = primitiveShader;
             vertexOptions.Tessellation = tessellation;
             vertexOptions.TessellationInfo = tessellationInfo;
@@ -3790,6 +3803,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             ShaderCacheCounters.CountComputePipeline();
             handle = created;
             return true;
+        }
+    }
+
+    public void StartComputePipeline(ComputeInputInfo input, ShaderProgram program)
+    {
+        if (_host.CompilesComputePipelinesAsynchronously)
+        {
+            TryCreateComputePipeline(input, program, out _);
         }
     }
 

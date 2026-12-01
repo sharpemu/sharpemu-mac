@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE;
 using SharpEmu.HLE.DsTrace;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Fiber;
 using System.Buffers.Binary;
 using System.Collections.Generic;
@@ -53,6 +54,7 @@ public static partial class KernelRuntimeCompatExports
     private const ulong GuestExecutableAddressCeiling = 0x0000000880000000UL;
     private const ulong HostUnwindBoundarySize = 0x10_0000UL;
     private const ulong DefaultKernelTscFrequency = 10_000_000UL;
+    internal const ulong GuestTscFrequency = 1_594_023_850UL;
     private const ulong PrtAreaStartAddress = 0x0000001000000000UL;
     private const ulong PrtAreaSize = 0x000000EC00000000UL;
     private const int AioInitParamSize = 0x3C;
@@ -65,7 +67,10 @@ public static partial class KernelRuntimeCompatExports
     /// <summary>The Stopwatch reading the process-relative clocks count from (native clock stubs subtract it).</summary>
     public static long ProcessStartCounter => _processStartCounter;
     private static readonly RdtscDelegate? _rdtscReader = CreateRdtscReader();
-    private static readonly ulong _kernelTscFrequency = ResolveKernelTscFrequency();
+    private static readonly ulong _hostTscFrequency = ResolveKernelTscFrequency();
+    private static readonly (bool Bmi2, bool TscAuxIsCpuNumber, string Evidence) _tscInstructions = ResolveTscInstructionSupport();
+    private static readonly ulong _guestTscMultiplier = ResolveGuestTscMultiplier(_hostTscFrequency);
+    private static readonly ulong _kernelTscFrequency = SelectGuestVisibleTscFrequency(_hostTscFrequency, _guestTscMultiplier);
     private static readonly ulong _stackChkGuardValue = 0xC0DEC0DECAFEBA00UL;
     private static readonly nint _stackChkGuardObjectAddress =
         HleDataSymbols.TryGetAddress("f7uOxY9mM1U", out var stackChkGuardAddress)
@@ -254,6 +259,7 @@ public static partial class KernelRuntimeCompatExports
 
         var dsUsleep = DsTrace.Sched && DsTrace.Armed;
         var dsEnter = dsUsleep ? Stopwatch.GetTimestamp() : 0;
+        var requested = TimeSpan.FromMicroseconds(micros);
         TraceUsleepSpin(ctx, micros);
         if (micros == 0)
         {
@@ -315,6 +321,7 @@ public static partial class KernelRuntimeCompatExports
             HostTiming.SleepMicroseconds((long)Math.Min(micros, long.MaxValue));
         }
 
+        HostCompileStall.Shared.HoldLongSleep(requested);
         ctx[CpuRegister.Rax] = 0;
         if (dsUsleep)
         {
@@ -541,10 +548,96 @@ public static partial class KernelRuntimeCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    /// <summary>
+    /// The rate of the guest-visible TSC: what <c>sceKernelGetTscFrequency</c> and <c>machdep.tsc_freq</c> report, and
+    /// what <see cref="ReadTscCounter"/>, the rewritten guest RDTSC/RDTSCP and the UD2 trap path count at. The console
+    /// rate (<see cref="GuestTscFrequency"/>) while the guest TSC multiplier is on, else <see cref="HostTscFrequency"/>.
+    /// Pair it only with a guest-visible counter value, never with a raw host <c>rdtsc</c>.
+    /// </summary>
     internal static ulong TscFrequency => _kernelTscFrequency;
 
-    internal static ulong ReadTscCounter() =>
-        TryReadHostTsc(out var counter) ? counter : unchecked((ulong)Math.Max(0, Stopwatch.GetTimestamp()));
+    /// <summary>
+    /// The rate of the unscaled host counter: what <see cref="TryReadHostTsc"/> returns and what any <c>rdtsc</c> the
+    /// emulator emits for itself counts at (the spin-nap probes, host-side stubs; the red-zone patcher never rewrites
+    /// those). Under Rosetta 2 this is the translated RDTSC, about 1 GHz.
+    /// </summary>
+    internal static ulong HostTscFrequency => _hostTscFrequency;
+
+    /// <summary>
+    /// Whether the host executes the rewrite's BMI2 instructions (MULX, RORX): CPUID when it reports BMI2, else what
+    /// the host package established by running them (Rosetta 2 executes them without reporting them).
+    /// </summary>
+    internal static bool HostExecutesTscScaling => _tscInstructions.Bmi2;
+
+    /// <summary>How <see cref="HostExecutesTscScaling"/> was established, for logs and tests.</summary>
+    internal static string TscScalingEvidence => _tscInstructions.Evidence;
+
+    /// <summary>
+    /// Whether the host RDTSCP's TSC_AUX is a CPU number, as the console's is (FreeBSD keeps the CPU id there) and as
+    /// upstream passes it through. False under Rosetta 2, whose TSC_AUX is a constant 0xAAAAAAAB.
+    /// </summary>
+    internal static bool HostTscAuxIsCpuNumber => _tscInstructions.TscAuxIsCpuNumber;
+
+    private static (bool Bmi2, bool TscAuxIsCpuNumber, string Evidence) ResolveTscInstructionSupport()
+    {
+        HostTscInstructionFacts facts;
+        try
+        {
+            facts = HostPlatform.IsInitialized
+                ? HostPlatform.Current.ProbeTscInstructions()
+                : HostTscInstructionFacts.CpuidOnly with { Evidence = "no host platform registered to probe" };
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or PlatformNotSupportedException)
+        {
+            facts = HostTscInstructionFacts.CpuidOnly with { Evidence = "host platform unavailable: " + exception.Message };
+        }
+
+        if (Bmi2.X64.IsSupported)
+        {
+            return (true, facts.TscAuxIsCpuNumber, "reported by CPUID");
+        }
+
+        return (facts.ExecutesBmi2, facts.TscAuxIsCpuNumber, "not reported by CPUID; " + facts.Evidence);
+    }
+
+    /// <summary>The guest-visible TSC rate for a host counter rate and a guest TSC multiplier (0 = off).</summary>
+    internal static ulong SelectGuestVisibleTscFrequency(ulong hostFrequency, ulong multiplier) =>
+        multiplier != 0 ? GuestTscFrequency : hostFrequency;
+
+    internal static ulong GuestTscMultiplier => _guestTscMultiplier;
+
+    internal static bool HostTscIsRdtsc => _rdtscReader is not null;
+
+    internal static ulong ReadTscCounter() => ScaleTsc(
+        TryReadHostTsc(out var counter) ? counter : unchecked((ulong)Math.Max(0, Stopwatch.GetTimestamp())),
+        _guestTscMultiplier);
+
+    internal static ulong ScaleTsc(ulong hostCounter, ulong multiplier) =>
+        multiplier == 0 ? hostCounter : unchecked((ulong)(((UInt128)hostCounter * multiplier) >> 32));
+
+    internal static ulong SelectGuestTscMultiplier(string? setting, bool hostHasBmi2, ulong hostFrequency, ulong guestFrequency)
+    {
+        if (string.Equals(setting, "0", StringComparison.Ordinal) || !hostHasBmi2 || hostFrequency == 0 || guestFrequency == 0)
+        {
+            return 0;
+        }
+
+        var multiplier = (((UInt128)guestFrequency << 32) + hostFrequency / 2) / hostFrequency;
+        return multiplier == UInt128.Zero || multiplier > ulong.MaxValue ? 0 : (ulong)multiplier;
+    }
+
+    private static ulong ResolveGuestTscMultiplier(ulong hostFrequency)
+    {
+        var setting = Environment.GetEnvironmentVariable("SHARPEMU_GUEST_TSC");
+        var multiplier = SelectGuestTscMultiplier(setting, _tscInstructions.Bmi2, hostFrequency, GuestTscFrequency);
+        Console.Error.WriteLine(multiplier != 0
+            ? $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {_tscInstructions.Evidence})."
+            : string.Equals(setting, "0", StringComparison.Ordinal)
+                ? $"[LOADER][INFO] Guest TSC off (SHARPEMU_GUEST_TSC=0): titles read the host counter at {hostFrequency} Hz."
+                : $"[LOADER][WARN] Guest TSC unavailable (BMI2: {_tscInstructions.Evidence}): titles read the host counter at {hostFrequency} Hz " +
+                  "and sceKernelGetTscFrequency reports that rate, not the console's (the SHARPEMU_GUEST_TSC=0 behaviour).");
+        return multiplier;
+    }
 
     [SysAbiExport(
         Nid = "1j3S3n-tTW4",
@@ -2435,7 +2528,7 @@ public static partial class KernelRuntimeCompatExports
         return frequencyHz != 0;
     }
 
-    private static bool TryReadHostTsc(out ulong counter)
+    internal static bool TryReadHostTsc(out ulong counter)
     {
         counter = 0;
         if (_rdtscReader is null)
@@ -2568,6 +2661,7 @@ public static partial class KernelRuntimeCompatExports
             GuestThreadExecution.Scheduler?.Pump(ctx, posix ? "nanosleep" : "sceKernelNanosleep");
             HostTiming.SleepUntil(SharpEmu.Libs.Threading.GuestTime.DeadlineFromRelativeNanoseconds(tvSec, tvNsec));
         }
+        HostCompileStall.Shared.HoldLongSleep(TimeSpan.FromTicks(tvSec * TimeSpan.TicksPerSecond + Math.Max(tvNsec / 100L, 1L)));
 
         WriteRemainingTime(ctx, remainAddress, 0, 0);
         ctx[CpuRegister.Rax] = 0;

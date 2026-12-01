@@ -177,6 +177,34 @@ public static class VideoOutBackendServices
             return bridge.TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued, out requestId);
         return VideoOutExports.TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued, out requestId);
     }
+
+    /// <summary>
+    /// A GPU flip's id, taken where the command stream parses the flip, before the GPU host captures it.
+    /// Until <see cref="TryReserveFlipRequest(int, int, int, long, bool, out ulong, ulong)"/> reserves it
+    /// with this id (or <see cref="CancelFlip"/> drops it), the buffer counts as still being flipped
+    /// (<see cref="IsFlipDone"/> is false). Never zero.
+    /// </summary>
+    public static ulong AllocateGpuFlipId(int handle, int bufferIndex)
+    {
+        if (Bridge is { } bridge)
+            return bridge.AllocateGpuFlipId(handle, bufferIndex);
+        return VideoOutExports.AllocateGpuFlipId(handle, bufferIndex);
+    }
+
+    /// <summary>Reserves a flip under an id <see cref="AllocateGpuFlipId"/> took (nonzero), or a new id (zero).</summary>
+    public static int TryReserveFlipRequest(
+        int handle,
+        int bufferIndex,
+        int flipMode,
+        long flipArg,
+        bool gpuQueued,
+        out ulong requestId,
+        ulong allocatedId)
+    {
+        if (Bridge is { } bridge)
+            return bridge.TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued, out requestId, allocatedId);
+        return VideoOutExports.TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued, out requestId, allocatedId);
+    }
 }
 
 /// <summary>
@@ -231,4 +259,8 @@ public interface IVideoOutBackendBridge
     bool TryGetDisplayBufferInfo(int handle, int bufferIndex, out DisplayBufferInfo info);
 
     int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId);
+
+    ulong AllocateGpuFlipId(int handle, int bufferIndex);
+
+    int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId, ulong allocatedId);
 }

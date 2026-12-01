@@ -178,8 +178,9 @@ public sealed class SelfLoader : ISelfLoader
         }
 
         ulong? flexibleMemorySize = null;
+        bool supportsPs5Pro = false;
         var applicationInfo = readParamJson
-            ? TryLoadParamJson(fs, mountRoot, out flexibleMemorySize)
+            ? TryLoadParamJson(fs, mountRoot, out flexibleMemorySize, out supportsPs5Pro)
             : default;
 
         if (clearVirtualMemory)
@@ -431,15 +432,20 @@ public sealed class SelfLoader : ISelfLoader
             tlsInfo.MemorySize,
             tlsInfo.StaticOffset,
             importedModuleNames,
-            applicationInfo.ConceptId);
+            applicationInfo.ConceptId)
+        {
+            SupportsPs5Pro = supportsPs5Pro,
+        };
     }
 
     private static (string? Title, string? TitleId, string? Version, string? ConceptId) TryLoadParamJson(
         IFileSystem? fs,
         string? mountRoot,
-        out ulong? flexibleMemorySize)
+        out ulong? flexibleMemorySize,
+        out bool supportsPs5Pro)
     {
         flexibleMemorySize = null;
+        supportsPs5Pro = false;
         if (fs == null)
         {
             Console.WriteLine("[LOADER] param.json not found (no filesystem provided).");
@@ -467,7 +473,7 @@ public sealed class SelfLoader : ISelfLoader
         }
         else
         {
-            applicationInfo = Ps5ParamJsonReader.TryReadPs5Param(fs, foundPath);
+            applicationInfo = Ps5ParamJsonReader.TryReadPs5Param(fs, foundPath, out supportsPs5Pro);
             flexibleMemorySize = Ps5ParamJsonReader.TryReadFlexibleMemorySize(fs, foundPath);
             Console.WriteLine($"[LOADER] Loading param.json at {foundPath}");
         }
@@ -695,14 +701,14 @@ public sealed class SelfLoader : ISelfLoader
 
         try
         {
-            var probe = SpinNapRuntime.EnsureProbeBytes(SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency);
+            var probe = SpinNapRuntime.EnsureProbeBytes(SpinNapRuntime.ProbeCounterFrequency);
             if (probe.Length == 0)
             {
                 return;
             }
 
             var lockedProbe = SpinNapRuntime.LockedEnabled
-                ? SpinNapRuntime.EnsureLockedProbeBytes(SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.TscFrequency)
+                ? SpinNapRuntime.EnsureLockedProbeBytes(SpinNapRuntime.ProbeCounterFrequency)
                 : [];
             _ = GuestRedZonePatcher.PatchSpinLoops(
                 virtualMemory, physicalMemory, programHeaders, imageBase, imageSize, probe,

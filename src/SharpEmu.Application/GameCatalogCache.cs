@@ -39,6 +39,8 @@ public static class GameCatalogCache
         public string? CoverPath { get; set; }
         public string? BackgroundPath { get; set; }
         public bool CompatibilityMode { get; set; }
+        public bool NeedsInstall { get; set; }
+        public bool SupportsPs5Pro { get; set; }
     }
 
     private sealed class CacheDocument
@@ -91,7 +93,9 @@ public static class GameCatalogCache
                     cached.SizeBytes,
                     Existing(cached.CoverPath),
                     Existing(cached.BackgroundPath),
-                    cached.CompatibilityMode));
+                    cached.CompatibilityMode,
+                    cached.NeedsInstall,
+                    cached.SupportsPs5Pro));
             }
         }
         catch (Exception exception)
@@ -159,6 +163,8 @@ public static class GameCatalogCache
                     CoverPath = game.CoverPath,
                     BackgroundPath = game.BackgroundPath,
                     CompatibilityMode = game.CompatibilityMode,
+                    NeedsInstall = game.NeedsInstall,
+                    SupportsPs5Pro = game.SupportsPs5Pro,
                 });
             }
 

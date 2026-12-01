@@ -147,6 +147,7 @@ public static partial class Gen5MslTranslator
             var isStorage = imageClass.IsStorage;
             var flags = Gen5ImageOpcodes.FlagsOf(instruction.Opcode);
             var packed = (flags & Gen5ImageOp.Packed) != 0;
+            var packed16Format = Packed16StorageFormat(imageClass, resourceIndex);
             if (packed && image.D16)
             {
                 error = $"{instruction.Opcode} moves raw texel dwords and has no D16 form";
@@ -198,7 +199,32 @@ public static partial class Gen5MslTranslator
                 }
 
                 var components = new string[4];
-                if (packed)
+                if (packed16Format != DescriptorConstants.InvalidFormat)
+                {
+                    // The R16Uint view of a packed 16-bit UNORM image takes the guest's 16-bit word: a _PCK store's
+                    // raw low bits of its first texel dword, any other store its channels packed after the select.
+                    string word;
+                    if (packed)
+                    {
+                        word = (image.Dmask & 1u) != 0 ? $"(v[{image.VectorData}] & 0xFFFFu)" : "0u";
+                    }
+                    else
+                    {
+                        var channels = new string[4];
+                        for (var component = 0; component < 4; component++)
+                        {
+                            var sourceIndex = Gen5ShaderTranslator.GetImageStoreSourceIndex(dstSelect, image.Dmask, component);
+                            channels[component] = sourceIndex < 0
+                                ? "0.0f"
+                                : ImageTexelComponent("float", ImageStoreComponent(image, "float", (uint)sourceIndex));
+                        }
+
+                        word = PackPacked16Texel(channels, packed16Format);
+                    }
+
+                    components = [word, "0u", "0u", "0u"];
+                }
+                else if (packed)
                 {
                     if (!TryUnpackImageTexel(image, kind, packedFormat, out components, out error))
                     {
@@ -318,6 +344,16 @@ public static partial class Gen5MslTranslator
                     arguments += away is null ? $", {mip}" : $", ({away} ? 0u : {mip})";
                 }
 
+                if (packed16Format != DescriptorConstants.InvalidFormat)
+                {
+                    // An image load is a sampled access (MemoryAccessInfo.ImageClass), and the tracker keeps a
+                    // descriptor's sampled and storage resources apart (ResourceTracker.AddImage), so no load reaches
+                    // a packed 16-bit storage resource here or in upstream's SPIR-V translator; refuse one rather
+                    // than read the raw word as a colour.
+                    error = $"an image load reached the packed 16-bit storage image {resourceIndex}";
+                    return false;
+                }
+
                 sampled = Temp($"vec<{kind}, 4>", $"{texture}.read({arguments})");
                 if (packed)
                 {
@@ -383,7 +419,7 @@ public static partial class Gen5MslTranslator
                     var high = index + 1 < outputValues.Count ? outputValues[index + 1] : "0u";
                     StoreVector(
                         image.VectorData + (uint)(index / 2),
-                        PackImageD16(kind, low, high));
+                        PackImageD16(resultKind, low, high));
                 }
             }
             else
@@ -1154,6 +1190,11 @@ public static partial class Gen5MslTranslator
                 return true;
             }
 
+            if (export.Target is >= 32 and < 64 && IsPackedParameter(export.Target - 32))
+            {
+                return EmitPackedParameterExport(instruction, export, field);
+            }
+
             var values = new string[4];
             for (var component = 0; component < 4; component++)
             {
@@ -1299,15 +1340,19 @@ public static partial class Gen5MslTranslator
             }
 
             var destination = instruction.Destinations[0].Value;
-            if (_perVertexAttributes.Contains(interpolation.Attribute))
+            if (_perVertexAttributes.Contains(interpolation.Attribute) || IsFlatPackedAttribute(interpolation.Attribute))
             {
                 return TryEmitInterpolationParameter(instruction, interpolation, destination, out error);
             }
 
+            var packed = IsPackedPixelAttribute(interpolation.Attribute);
+            var channel = packed
+                ? $"as_type<float>({PixelInputField(interpolation.Attribute)}[{interpolation.Channel}])"
+                : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
             if (IsManuallyInterpolated(interpolation.Attribute))
             {
                 // Only feeds a hand interpolation whose result the host's replaces.
-                StoreVector(destination, AsUInt($"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]"));
+                StoreVector(destination, AsUInt(channel));
                 return true;
             }
 
@@ -1326,10 +1371,19 @@ public static partial class Gen5MslTranslator
                 return true;
             }
 
+            if (packed &&
+                (PixelInputControl(interpolation.Attribute) & 0x400u) == 0 &&
+                !_flatParameterAttributes.Contains(interpolation.Attribute))
+            {
+                // A packed param's input is flat uint4: its bits cannot be weighted by fixed-function
+                // interpolation, and only the vertex values give the guest's P1/P2 result.
+                error = $"{instruction.Opcode} of packed FP16 attribute {interpolation.Attribute} needs per-vertex pixel inputs";
+                return false;
+            }
+
             StoreVector(
                 destination,
-                AsUInt(ApplyInterpolationOutputModifiers(
-                    interpolation, $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]")));
+                AsUInt(ApplyInterpolationOutputModifiers(interpolation, channel)));
             return true;
         }
 

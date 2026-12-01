@@ -147,6 +147,198 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // ---- posted flip captures (SHARPEMU_METAL_V2_ASYNC_FLIP, default on) ----
+    //
+    // Upstream #1184's run-ahead flips on this host. A GPU flip's id is taken where the command thread parses
+    // it (VideoOutBackendServices.AllocateGpuFlipId: from then on video-out counts the buffer as flipped, so
+    // WAIT_FLIP and IsFlipDone see it), and the reservation and capture (PrepareFlip's worker half: reserve under
+    // that id, CaptureFlip, which copies the frame in the stream and publishes it) are queued to the worker at
+    // the flip's place in the stream. The parser goes on with the next frame instead of waiting for the worker.
+    // Everything the guest observes keeps its order on the worker: the flip's end-of-pipe completion (labels,
+    // interrupt, CompleteFlipOnGpu) is queued after the capture by the same thread, the next frame's draws are
+    // queued after it, and the frame boundary is acknowledged from the worker after the frame's commit
+    // (TryDeferFrameBoundary). A submission's consumed callback waits for the captures posted before it
+    // (WaitForPendingFlipCapture), as upstream's does. CPU flips (PrepareCpuFlip) still wait.
+    // SHARPEMU_METAL_V2_ASYNC_FLIP=0 waits for the worker at every flip and frame boundary again.
+    internal static readonly bool AsyncFlipEnabled =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ASYNC_FLIP") != "0";
+
+    /// <summary>Whether this host posts flip captures and frame boundaries (tests set it per host).</summary>
+    internal bool AsyncFlip { get; set; } = AsyncFlipEnabled;
+
+    // Ids posted and not yet captured, and how many flips were posted and captured, under the gate. Only the
+    // command thread posts; only the worker captures, in the order posted.
+    private readonly object _postedFlipGate = new();
+    private readonly HashSet<ulong> _uncapturedFlips = new();
+    private long _postedFlipSequence;
+    private long _capturedFlipSequence;
+    private long _postedFlips;
+    private long _deferredFrameBoundaries;
+    private long _uncapturedFlipsCancelled;
+
+    /// <summary>Flip captures the command thread queued without waiting for the worker.</summary>
+    internal long PostedFlips => Interlocked.Read(ref _postedFlips);
+
+    /// <summary>Frame boundaries acknowledged from the worker instead of waited for.</summary>
+    internal long DeferredFrameBoundaries => Interlocked.Read(ref _deferredFrameBoundaries);
+
+    /// <summary>Posted flips the worker never captured, cancelled when the command thread stopped.</summary>
+    internal long UncapturedFlipsCancelled => Interlocked.Read(ref _uncapturedFlipsCancelled);
+
+    /// <summary>Posted flips the worker has not captured yet.</summary>
+    internal int UncapturedFlipCount
+    {
+        get
+        {
+            lock (_postedFlipGate)
+            {
+                return _uncapturedFlips.Count;
+            }
+        }
+    }
+
+    // Command thread.
+    private ulong PostFlipCapture(int handle, int index, int flipMode, long flipArgument)
+    {
+        var request = VideoOutBackendServices.AllocateGpuFlipId(handle, index);
+        if (request == 0)
+        {
+            throw Fatal($"The GPU flip id allocation returned zero: handle={handle} index={index} mode={flipMode} arg={flipArgument}.");
+        }
+
+        long sequence;
+        lock (_postedFlipGate)
+        {
+            _uncapturedFlips.Add(request);
+            sequence = ++_postedFlipSequence;
+        }
+
+        try
+        {
+            _commandThread!.Post(() => CaptureReservedFlip(handle, index, flipMode, flipArgument, request, sequence));
+        }
+        catch
+        {
+            lock (_postedFlipGate)
+            {
+                _uncapturedFlips.Remove(request);
+                _postedFlipSequence--;
+            }
+
+            VideoOutBackendServices.CancelFlip(request);
+            throw;
+        }
+
+        Interlocked.Increment(ref _postedFlips);
+        return request;
+    }
+
+    // Worker, at the flip's place in the stream: what PrepareFlip does on the worker, under the parsed id.
+    private void CaptureReservedFlip(int handle, int index, int flipMode, long flipArgument, ulong request, long sequence)
+    {
+        try
+        {
+            DrainDraws();
+            var result = VideoOutBackendServices.TryReserveFlipRequest(
+                handle, index, flipMode, flipArgument, gpuQueued: true, out var reserved, request);
+            if (result != 0)
+            {
+                throw Fatal(
+                    $"Could not submit the GPU flip: result=0x{result:X8} handle={handle} index={index} mode={flipMode} arg={flipArgument} request={request}.");
+            }
+
+            if (reserved != request)
+            {
+                throw Fatal($"The GPU flip was reserved under request {reserved}, not its parsed id {request}.");
+            }
+
+            CaptureFlip(handle, index, request, flipMode, flipArgument, gpuQueued: true);
+        }
+        catch
+        {
+            VideoOutBackendServices.CancelFlip(request);
+            throw;
+        }
+        finally
+        {
+            // After the frame was published: a slot count read meanwhile sees it twice, never not at all.
+            lock (_postedFlipGate)
+            {
+                _uncapturedFlips.Remove(request);
+                _capturedFlipSequence = sequence;
+                Monitor.PulseAll(_postedFlipGate);
+            }
+
+            CommandStream.NotifyFlipSlotAvailable();
+        }
+    }
+
+    // Command thread: a flip slot counting the posted flips the worker has not captured yet.
+    private bool HasFlipSlotWithPostedFlips()
+    {
+        int reserved;
+        lock (_postedFlipGate)
+        {
+            reserved = _uncapturedFlips.Count;
+        }
+
+        return _flipTarget?.HasFlipSlot(reserved) ?? true;
+    }
+
+    // Command thread: returns once the worker has captured every flip posted so far.
+    private void WaitForPostedFlipCaptures()
+    {
+        if (!OnCommandThread)
+        {
+            return;
+        }
+
+        lock (_postedFlipGate)
+        {
+            var target = _postedFlipSequence;
+            if (_capturedFlipSequence >= target)
+            {
+                return;
+            }
+
+            // The frame waits for the worker as it waits for a compile (MetalRenderHost.CommandThread.cs RunTagged).
+            using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
+            while (_capturedFlipSequence < target)
+            {
+                _commandThread!.ThrowIfFailed();
+                _ = Monitor.Wait(_postedFlipGate, 10);
+            }
+        }
+    }
+
+    // After the command thread stopped and ran its items: a posted flip the worker never reached (it failed
+    // first) still holds its buffer in video-out. Cancelled, loudly.
+    private void CancelUncapturedFlips(string reason)
+    {
+        ulong[] leftover;
+        lock (_postedFlipGate)
+        {
+            if (_uncapturedFlips.Count == 0)
+            {
+                return;
+            }
+
+            leftover = [.. _uncapturedFlips];
+            _uncapturedFlips.Clear();
+            _capturedFlipSequence = _postedFlipSequence;
+            Monitor.PulseAll(_postedFlipGate);
+        }
+
+        foreach (var request in leftover)
+        {
+            VideoOutBackendServices.CancelFlip(request);
+        }
+
+        Interlocked.Add(ref _uncapturedFlipsCancelled, leftover.Length);
+        Console.Error.WriteLine(
+            $"[METAL-V2][WARN] {leftover.Length} posted flip(s) were never captured and are cancelled: {reason}.");
+    }
+
     // RecordEndOfPipe queued the flip's completion: the buffer carrying it is committed (or the
     // completion already ran inline, in which case video-out ignores the late notice).
     private void NoteFlipRecordedIfEligible(ulong requestId)

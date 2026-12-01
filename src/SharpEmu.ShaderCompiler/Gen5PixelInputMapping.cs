@@ -5,6 +5,26 @@ namespace SharpEmu.ShaderCompiler;
 
 public static class Gen5PixelInputMapping
 {
+    public static uint PackedLocations(Gen5ShaderProgram program, ReadOnlySpan<uint> controls)
+    {
+        // Runs on every draw's pixel resolve: the program keeps the attributes its f16 interpolations read, so this
+        // neither allocates nor scans the program.
+        var mask = 0u;
+        var high = program.HighHalfInterpolationAttributes;
+        for (var attributes = program.HalfInterpolationAttributes; attributes != 0; attributes &= attributes - 1)
+        {
+            var attribute = (uint)System.Numerics.BitOperations.TrailingZeroCount(attributes);
+            var control = attribute < (uint)controls.Length ? controls[(int)attribute] : attribute;
+            // SPI_PS_INPUT_CNTL.FP16_INTERP_MODE interprets each exported dword as two halves.
+            if ((high & (1ul << (int)attribute)) != 0 || (control & (1u << 19)) != 0)
+                mask |= 1u << (int)(control & 0x1Fu);
+        }
+        return mask;
+    }
+
+    public static bool IsHalfInterpolation(string opcode) =>
+        opcode is "VInterpP1llF16" or "VInterpP1lvF16" or "VInterpP2F16";
+
     public static uint[] ResolveLocations(
         ReadOnlySpan<uint> controls,
         ReadOnlySpan<uint> activeInputs)

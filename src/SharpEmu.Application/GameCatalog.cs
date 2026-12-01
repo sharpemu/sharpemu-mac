@@ -5,8 +5,17 @@ namespace SharpEmu.Application;
 
 /// <summary>Owned metadata only; image files are loaded by the selected frontend.</summary>
 /// <param name="CompatibilityMode">The executable runs in the PS4 compatibility mode (GnmMode).</param>
+/// <param name="NeedsInstall">A package that cannot run in place (PS4): listed dimmed, launching it offers to install it.</param>
+/// <param name="SupportsPs5Pro">param.json marks the title PS5 Pro enhanced.</param>
 public sealed record CatalogGame(string Name, string? TitleId, string? Version, string Path,
-    long SizeBytes, string? CoverPath, string? BackgroundPath, bool CompatibilityMode = false);
+    long SizeBytes, string? CoverPath, string? BackgroundPath, bool CompatibilityMode = false,
+    bool NeedsInstall = false, bool SupportsPs5Pro = false);
+
+/// <summary>What the frontend read from a game package's header.</summary>
+/// <param name="RunsInPlace">A PS5 package the emulator runs straight from the file, like an archive.</param>
+/// <param name="Title">The package's title, for a package that must be installed first.</param>
+/// <param name="TitleId">The package's title id, for a package that must be installed first.</param>
+public sealed record CatalogPackage(bool RunsInPlace, string? Title = null, string? TitleId = null);
 
 public static class GameCatalog
 {
@@ -18,9 +27,15 @@ public static class GameCatalog
     /// When given, asked about an executable without param.json metadata: it returns the title, title
     /// id and version of a PS4 (compatibility mode) executable, or null when it is not one.
     /// </param>
+    /// <param name="packageInfo">
+    /// When given, game packages (<c>*.pkg</c>) are listed too; it reads a package's header and returns null
+    /// for a patch, DLC or unreadable file, which stay hidden. A package that runs in place has its metadata
+    /// read through <paramref name="archiveMetadataPath"/>; one that cannot is listed to install.
+    /// </param>
     public static List<CatalogGame> ScanFolders(IReadOnlyList<string> folders, IReadOnlySet<string> excludedPaths,
         Func<string, string?>? archiveMetadataPath = null,
-        Func<string, (string? Title, string? TitleId, string? Version)?>? compatibilityInfo = null)
+        Func<string, (string? Title, string? TitleId, string? Version)?>? compatibilityInfo = null,
+        Func<string, CatalogPackage?>? packageInfo = null)
     {
         var games = new List<CatalogGame>();
         var seen = new HashSet<string>(GameLibraryPath.Comparer);
@@ -40,11 +55,17 @@ public static class GameCatalog
 
             try
             {
-                // A game is a folder with eboot.bin or, when the caller can read them, a .zar archive of one.
+                // A game is a folder with eboot.bin or, when the caller can read them, a .zar archive of one
+                // or a PS5 .pkg run in place.
                 var files = Directory.EnumerateFiles(folder, "eboot.bin", enumeration);
                 if (archiveMetadataPath is not null)
                 {
                     files = files.Concat(Directory.EnumerateFiles(folder, "*.zar", enumeration));
+                }
+
+                if (packageInfo is not null)
+                {
+                    files = files.Concat(Directory.EnumerateFiles(folder, "*.pkg", enumeration));
                 }
 
                 foreach (var file in files)
@@ -53,6 +74,16 @@ public static class GameCatalog
                     if (!seen.Add(fullPath) || excludedPaths.Contains(fullPath))
                     {
                         continue;
+                    }
+
+                    CatalogPackage? package = null;
+                    if (packageInfo is not null && fullPath.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
+                    {
+                        package = packageInfo(fullPath);
+                        if (package is null)
+                        {
+                            continue;
+                        }
                     }
 
                     long size = 0;
@@ -68,14 +99,25 @@ public static class GameCatalog
 
                     // An archive's metadata is read from where the caller unpacked it, which stands in
                     // for the game folder.
+                    // A PS4 package cannot run in place. Its name and title id come from the package header;
+                    // with none, the file name stands in.
+                    if (package is { RunsInPlace: false })
+                    {
+                        games.Add(new CatalogGame(
+                            string.IsNullOrWhiteSpace(package.Title) ? Path.GetFileNameWithoutExtension(fullPath) : package.Title,
+                            string.IsNullOrWhiteSpace(package.TitleId) ? null : package.TitleId,
+                            null, fullPath, size, null, null, NeedsInstall: true));
+                        continue;
+                    }
+
                     var metadataPath = fullPath;
                     if (archiveMetadataPath is not null &&
-                        fullPath.EndsWith(".zar", StringComparison.OrdinalIgnoreCase))
+                        (package is not null || fullPath.EndsWith(".zar", StringComparison.OrdinalIgnoreCase)))
                     {
                         metadataPath = archiveMetadataPath(fullPath) ?? fullPath;
                     }
 
-                    var (title, titleId, version) = TryReadParamJson(metadataPath);
+                    var (title, titleId, version, supportsPs5Pro) = ReadParamJson(metadataPath);
                     var compatibilityMode = false;
                     if (title is null && titleId is null && compatibilityInfo?.Invoke(fullPath) is { } compatibility)
                     {
@@ -85,7 +127,8 @@ public static class GameCatalog
 
                     games.Add(new CatalogGame(
                         title ?? GameNameFor(metadataPath), titleId, version, fullPath, size,
-                        FindCoverFor(metadataPath), FindBackgroundFor(metadataPath), compatibilityMode));
+                        FindCoverFor(metadataPath), FindBackgroundFor(metadataPath), compatibilityMode,
+                        SupportsPs5Pro: !compatibilityMode && supportsPs5Pro));
                 }
             }
             catch (Exception exception)
@@ -105,18 +148,27 @@ public static class GameCatalog
     /// </summary>
     public static (string? Title, string? TitleId, string? Version) TryReadParamJson(string ebootPath)
     {
+        var (title, titleId, version, _) = ReadParamJson(ebootPath);
+        return (title, titleId, version);
+    }
+
+    // PS5 Pro enhanced titles set this bit of param.json attribute3 (SharpEmu.Core's Ps5ParamJsonReader.SupportsPs5Pro).
+    private const uint Ps5ProEnhancedFlag = 0x0040_0000;
+
+    private static (string? Title, string? TitleId, string? Version, bool SupportsPs5Pro) ReadParamJson(string ebootPath)
+    {
         try
         {
             var directory = Path.GetDirectoryName(ebootPath);
             if (directory is null)
             {
-                return (null, null, null);
+                return default;
             }
 
             var paramPath = Path.Combine(directory, "sce_sys", "param.json");
             if (!File.Exists(paramPath))
             {
-                return (null, null, null);
+                return default;
             }
 
             // ReadAllText handles a UTF-8 BOM, which JsonDocument rejects in
@@ -175,11 +227,15 @@ public static class GameCatalog
             return (
                 string.IsNullOrWhiteSpace(title) ? null : title,
                 string.IsNullOrWhiteSpace(titleId) ? null : titleId,
-                string.IsNullOrWhiteSpace(version) ? null : version.Trim());
+                string.IsNullOrWhiteSpace(version) ? null : version.Trim(),
+                root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("attribute3", out var attribute) &&
+                attribute.ValueKind == JsonValueKind.Number &&
+                attribute.TryGetUInt32(out var attributeValue) && (attributeValue & Ps5ProEnhancedFlag) != 0);
         }
         catch (Exception)
         {
-            return (null, null, null);
+            return default;
         }
     }
 

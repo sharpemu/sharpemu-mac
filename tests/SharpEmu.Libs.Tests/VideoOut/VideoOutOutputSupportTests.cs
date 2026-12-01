@@ -238,6 +238,56 @@ public sealed class VideoOutOutputSupportTests
         }
     }
 
+    // The 119.88 Hz mode is offered only when the window's screen shows it (the AppKit window publishes its
+    // maximumFramesPerSecond; under the split through the GPU process's notice). In this class: the other tests here
+    // expect the default of no published rate.
+    [Fact]
+    public void HighRefreshModeFollowsThePublishedDisplayRate()
+    {
+        var manager = new ModuleManager();
+        manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+        var context = new CpuContext(new FakeCpuMemory(MemoryBase, 0x1000), Generation.Gen5);
+        Assert.True(manager.TryDispatch(OpenNid, context, out _));
+        var handle = context[CpuRegister.Rax];
+        var previous = HostVideoHost.DisplayRefreshRate;
+        try
+        {
+            HostVideoHost.PublishDisplayRefreshRate(60);
+            Assert.Equal(0UL, DispatchOutputSupport(manager, context, handle, 15));
+            Assert.Equal(1UL, DispatchOutputSupport(manager, context, handle, 1));
+            HostVideoHost.PublishDisplayRefreshRate(120);
+            Assert.Equal(1UL, DispatchOutputSupport(manager, context, handle, 15));
+            HostVideoHost.PublishDisplayRefreshRate(118);
+            Assert.Equal(0UL, DispatchOutputSupport(manager, context, handle, 15));
+        }
+        finally
+        {
+            HostVideoHost.PublishDisplayRefreshRate(previous);
+            context[CpuRegister.Rdi] = handle;
+            _ = manager.TryDispatch(CloseNid, context, out _);
+        }
+    }
+
+    // SHARPEMU_GUEST_REFRESH_RATE wins over the display, in both directions.
+    [Theory]
+    [InlineData(null, 120, true)]
+    [InlineData(null, 60, false)]
+    [InlineData(null, 0, false)]
+    [InlineData("60", 120, false)]
+    [InlineData("59.94", 144, false)]
+    [InlineData("120", 60, true)]
+    [InlineData("119.88", 0, true)]
+    public void TheGuestRefreshRateOverrideWinsOverTheDisplay(string? overrideText, int displayRate, bool expected)
+    {
+        var overrideRate = 0u;
+        if (overrideText is not null)
+        {
+            Assert.True(VideoOutDisplayClock.TryParseRefreshRate(overrideText, out overrideRate));
+        }
+
+        Assert.Equal(expected, VideoOutExports.IsHighRefreshOutputSupported(overrideRate, displayRate));
+    }
+
     private static ulong DispatchOutputSupport(
         ModuleManager manager,
         CpuContext context,

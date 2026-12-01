@@ -11,10 +11,11 @@ namespace SharpEmu.Core.Loader;
 
 internal static partial class GuestRedZonePatcher
 {
-    private const int PatchCacheVersion = 2;
+    private const int PatchCacheVersion = 3;
     private const int MaximumPatchCacheBytes = 32 << 20;
     private sealed record CachedSite(ulong Offset, int Length, bool TerminalBranch);
-    private sealed record CachedPlan(int Version, string Key, PatchResult Scan, CachedSite[] Sites);
+    private sealed record CachedTrap(ulong Offset, int Length, bool IsRdtscp);
+    private sealed record CachedPlan(int Version, string Key, PatchResult Scan, CachedSite[] Sites, CachedTrap[] Trapped);
 
     private static string? PatchCachePath(ReadOnlySpan<byte> imageData, IReadOnlyList<string>? appliedPatchIds,
         bool protectRedZone, bool splitVectorStores, IVirtualMemory memory, IReadOnlyList<ProgramHeader> headers,
@@ -31,8 +32,8 @@ internal static partial class GuestRedZonePatcher
         hash.AppendData(typeof(GuestRedZonePatcher).Module.ModuleVersionId.ToByteArray());
         hash.AppendData(typeof(Iced.Intel.Decoder).Module.ModuleVersionId.ToByteArray());
         hash.AppendData([(byte)PatchCacheVersion, (byte)(protectRedZone ? 1 : 0),
-            (byte)(ShaInstructionRewrite.IsRequired ? 1 : 0), (byte)(Sse4aExtractRewrite.IsRequired ? 1 : 0),
-            (byte)(splitVectorStores ? 1 : 0)]);
+            (byte)(ShaInstructionRewrite.IsRequired ? 1 : 0), (byte)(Sse4aRewrite.IsRequired ? 1 : 0),
+            (byte)(RdtscRewrite.IsRequired ? 1 : 0), (byte)(splitVectorStores ? 1 : 0)]);
         foreach (var id in appliedPatchIds ?? [])
         {
             hash.AppendData(Encoding.UTF8.GetBytes(id));
@@ -75,9 +76,10 @@ internal static partial class GuestRedZonePatcher
 
     private static bool TryReadPatchCache(string path, IVirtualMemory memory,
         IReadOnlyList<ProgramHeader> headers, ulong imageBase, ulong imageSize,
-        out List<PatchSite> sites, out PatchResult scan)
+        out List<PatchSite> sites, out List<TscTrapSite> trapSites, out PatchResult scan)
     {
         sites = [];
+        trapSites = [];
         scan = default;
         try
         {
@@ -91,11 +93,12 @@ internal static partial class GuestRedZonePatcher
                 return false;
             var plan = JsonSerializer.Deserialize<CachedPlan>(payload);
             if (plan is null || plan.Version != PatchCacheVersion || plan.Key != Path.GetFileNameWithoutExtension(path) ||
-                plan.Sites is null || plan.Scan.CandidateSites != plan.Sites.Length)
+                plan.Sites is null || plan.Trapped is null || plan.Scan.CandidateSites != plan.Sites.Length)
                 return false;
             var executableBytes = ExecutableBytes(headers);
             var counts = new[] { plan.Scan.Functions, plan.Scan.RedZoneFunctions, plan.Scan.Instructions,
-                plan.Scan.VectorStoreCount, plan.Scan.ShaInstructionCount, plan.Scan.ExtractCandidates, plan.Scan.UnrelocatableSites,
+                plan.Scan.VectorStoreCount, plan.Scan.ShaInstructionCount, plan.Scan.Sse4aCandidates, plan.Scan.TscCandidates,
+                plan.Scan.TscInstructionCount, plan.Scan.UnrelocatableSites,
                 plan.Scan.ControlFlowRefusals, plan.Scan.BranchTargetRefusals, plan.Scan.StackRefusals,
                 plan.Scan.TooShortRefusals, plan.Scan.IndirectBranchRefusals };
             if ((ulong)plan.Sites.Length > executableBytes / MinimumJumpBytes ||
@@ -139,6 +142,31 @@ internal static partial class GuestRedZonePatcher
                 sites.Add(new PatchSite(address, entry.Length, instructions, coreStart, coreCount, terminalBranch));
                 previousEnd = entry.Offset + (ulong)entry.Length;
             }
+            var trapEnd = 0UL;
+            var trapped = new List<TscTrapSite>(plan.Trapped.Length);
+            Span<byte> original = stackalloc byte[3];
+            foreach (var entry in plan.Trapped)
+            {
+                if (entry is null || entry.Length != (entry.IsRdtscp ? 3 : 2) ||
+                    entry.Offset < trapEnd || entry.Offset > imageSize ||
+                    (ulong)entry.Length > imageSize - entry.Offset || imageBase > ulong.MaxValue - entry.Offset ||
+                    !headers.Any(header => header.HeaderType == ProgramHeaderType.Load &&
+                        (header.Flags & ProgramHeaderFlags.Execute) != 0 && entry.Offset >= header.VirtualAddress &&
+                        entry.Offset - header.VirtualAddress <= header.FileSize &&
+                        (ulong)entry.Length <= header.FileSize - (entry.Offset - header.VirtualAddress)))
+                    return false;
+                // The image is freshly loaded, so the guest bytes must still be the original read.
+                var trapAddress = imageBase + entry.Offset;
+                var bytes = original[..entry.Length];
+                if (!memory.TryRead(trapAddress, bytes) || bytes[0] != 0x0F ||
+                    (entry.IsRdtscp ? bytes[1] != 0x01 || bytes[2] != 0xF9 : bytes[1] != 0x31))
+                    return false;
+                trapped.Add(new TscTrapSite(trapAddress, entry.Length, entry.IsRdtscp));
+                trapEnd = entry.Offset + (ulong)entry.Length;
+            }
+            if (OverlapsAnySpan(trapped, sites.Select(static site => (site.Address, site.Address + (ulong)site.ByteLength))))
+                return false;
+            trapSites = trapped;
             scan = plan.Scan;
             return true;
         }
@@ -148,13 +176,15 @@ internal static partial class GuestRedZonePatcher
         }
     }
 
-    private static void WritePatchCache(string path, ulong imageBase, IReadOnlyList<PatchSite> sites, PatchResult scan)
+    private static void WritePatchCache(string path, ulong imageBase, IReadOnlyList<PatchSite> sites,
+        IReadOnlyList<TscTrapSite> trapSites, PatchResult scan)
     {
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             var plan = new CachedPlan(PatchCacheVersion, Path.GetFileNameWithoutExtension(path), scan,
-                sites.Select(site => new CachedSite(site.Address - imageBase, site.ByteLength, site.TerminalBranch.HasValue)).ToArray());
+                sites.Select(site => new CachedSite(site.Address - imageBase, site.ByteLength, site.TerminalBranch.HasValue)).ToArray(),
+                trapSites.Select(trap => new CachedTrap(trap.Address - imageBase, trap.Length, trap.IsRdtscp)).ToArray());
             var payload = JsonSerializer.SerializeToUtf8Bytes(plan);
             if (payload.Length > MaximumPatchCacheBytes - 32)
                 return;

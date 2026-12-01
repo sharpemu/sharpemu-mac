@@ -25,6 +25,10 @@ public static partial class ResourceMaterializer
 
     private const uint BufferWord1GuardMask = 0xBFFF0000u;
 
+    private static uint BufferGuardKey(ShaderResourcePlan plan, int index, uint[] words) =>
+        (words[3] & BufferGuardFlags(plan, index)) |
+        (plan.Info.Buffers[index].Formatted && PredictsNullBuffer(words) ? 1u << 29 : 0u);
+
     private static SpecializationGuard? CaptureGuard(ShaderResourcePlan plan, MaterializedSnapshot snapshot)
     {
         if (plan.RequiresSpecializationMemory || plan.IndirectImages.Count != 0 || plan.BufferCandidateTables.Count != 0 ||
@@ -37,7 +41,7 @@ public static partial class ResourceMaterializer
         return new SpecializationGuard
         {
             StableImageBindings = plan.StableImageBindings,
-            Buffers = snapshot.Buffers.Select((words, index) => new[] { words[1] & BufferWord1GuardMask, words[3] & BufferGuardFlags(plan, index) }).ToArray(),
+            Buffers = snapshot.Buffers.Select((words, index) => new[] { words[1] & BufferWord1GuardMask, BufferGuardKey(plan, index, words) }).ToArray(),
             Images = snapshot.Images.Select(words => words.ToArray()).ToArray(),
             Samplers = snapshot.Samplers.Select(words => words.ToArray()).ToArray(),
         };
@@ -53,7 +57,7 @@ public static partial class ResourceMaterializer
         {
             var words = snapshot.Buffers[index];
             if (words.Length != 4 || (words[1] & BufferWord1GuardMask) != guard.Buffers[index][0] ||
-                (words[3] & BufferGuardFlags(plan, index)) != guard.Buffers[index][1]) return false;
+                BufferGuardKey(plan, index, words) != guard.Buffers[index][1]) return false;
         }
         for (var index = 0; index < guard.Images.Length; index++)
             if (!snapshot.Images[index].AsSpan().SequenceEqual(guard.Images[index])) return false;

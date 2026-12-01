@@ -41,6 +41,7 @@ internal static class MacVirtualKeyCode
     public const ushort Delete = 0x33;
     public const ushort ForwardDelete = 0x75;
     public const ushort Escape = 0x35;
+    public const ushort F10 = 0x6D;
     public const ushort F11 = 0x67;
     public const ushort F3 = 0x63;
     public const ushort F4 = 0x76;

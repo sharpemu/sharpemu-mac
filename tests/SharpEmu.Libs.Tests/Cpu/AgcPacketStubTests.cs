@@ -638,7 +638,7 @@ public sealed unsafe class AgcPacketStubTests
         Assert.True(DirectExecutionBackend.IsAgcStubAllowed(PayloadAddressNid, packetStubsEnabled: true, patchStubsEnabled: false, all));
         Assert.False(DirectExecutionBackend.IsAgcStubAllowed(PayloadAddressNid, packetStubsEnabled: false, patchStubsEnabled: true, all));
         Assert.False(DirectExecutionBackend.IsAgcStubAllowed(PayloadAddressNid, packetStubsEnabled: true, patchStubsEnabled: true, none));
-        Assert.Equal(DirectExecutionBackend.GuestFastPathStub.AgcPacket, DirectExecutionBackend.ClassifyGuestFastPathStub(PayloadAddressNid));
+        Assert.True(DirectExecutionBackend.IsAgcStubImport(PayloadAddressNid));
 
         Assert.False(DirectExecutionBackend.IsAgcStubAllowed("Ikfdt-rIqCE", packetStubsEnabled: true, patchStubsEnabled: true, all));
     }
@@ -678,11 +678,21 @@ public sealed unsafe class AgcPacketStubTests
     }
 
     [Fact]
+    public void EveryStubbedImportIsClassifiedAsAnAgcStub()
+    {
+        foreach (var nid in Nids().Concat(VariableNids()).Concat(PatchNids()).Select(row => (string)row[0]))
+        {
+            Assert.True(DirectExecutionBackend.IsAgcStubImport(nid), nid);
+        }
+
+        Assert.False(DirectExecutionBackend.IsAgcStubImport("Ikfdt-rIqCE"));
+    }
+
+    [Fact]
     public void EveryStubbedBuilderIsAlsoALeafBuilder()
     {
         foreach (var nid in Nids().Select(row => (string)row[0]))
         {
-            Assert.Equal(DirectExecutionBackend.GuestFastPathStub.AgcPacket, DirectExecutionBackend.ClassifyGuestFastPathStub(nid));
             // sceAgcDcbDrawIndirect is stubbed but not a leaf builder: its export logs every refusal,
             // a leaf's decline included, so it stays on the full path when the stub declines.
             if (nid == DrawIndirectNid)
@@ -694,10 +704,6 @@ public sealed unsafe class AgcPacketStubTests
         }
 
         Assert.True(DirectExecutionBackend.IsAgcBuilderLeafImport("n2fD4A+pb+g"));
-        foreach (var nid in VariableNids().Concat(PatchNids()).Select(row => (string)row[0]))
-        {
-            Assert.Equal(DirectExecutionBackend.GuestFastPathStub.AgcPacket, DirectExecutionBackend.ClassifyGuestFastPathStub(nid));
-        }
     }
 
     /// <summary>A guest "command buffer" in native memory: the buffer structure at +0, the packet area at +0x100.</summary>
@@ -838,7 +844,9 @@ public sealed unsafe class AgcPacketStubTests
         private StubHarness(AgcPacketStubSpec? spec, AgcVariablePacketStub? kind)
             : this(fallback => spec is not null
                 ? DirectExecutionBackend.EmitGuestAgcPacketStub(spec, fallback)
-                : DirectExecutionBackend.EmitGuestAgcVariablePacketStub(kind!.Value, fallback), echoArguments: false)
+                : kind == AgcVariablePacketStub.ShRegisters
+                    ? DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback)
+                    : DirectExecutionBackend.EmitGuestAgcVariablePacketStub(kind!.Value, fallback), echoArguments: false)
         {
         }
 

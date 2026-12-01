@@ -71,6 +71,7 @@ internal static class KernelPthreadState
         }
 
         EnsureCurrentThreadRegistered();
+        GuestFastPath.PublishThreadUniqueId(_currentThreadHandle, _currentThreadUniqueId);
         return _currentThreadUniqueId;
     }
 

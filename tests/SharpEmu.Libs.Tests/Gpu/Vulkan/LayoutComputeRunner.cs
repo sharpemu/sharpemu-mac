@@ -36,7 +36,8 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         : ImageDescriptorBinding.ResourceClass(kind) == ImageResourceClass.Storage ? DescriptorType.StorageImage
         : DescriptorType.StorageBuffer;
 
-    public LayoutComputeRunner(ImageTestHarness harness, ShaderCompileRequest request, byte[] spirv)
+    public LayoutComputeRunner(ImageTestHarness harness, ShaderCompileRequest request, byte[] spirv,
+        Func<ShaderModule, PipelineLayout, uint, Pipeline>? createCompute = null)
     {
         _harness = harness;
         _request = request;
@@ -98,7 +99,11 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
                 SType = StructureType.PipelineShaderStageRequiredSubgroupSizeCreateInfo,
                 RequiredSubgroupSize = 32,
             };
-            var pinSubgroup32 = !IsMesh && request.HostComputeSubgroup32 && harness.Vulkan.CanRequireComputeSubgroup32;
+            // As the presenter does (ComputeRequiredSubgroupSize): a guest wave32 maps to one 32-lane host
+            // subgroup (NativeWave32Lowering), so its pipeline is pinned to 32 lanes whatever the request asks
+            // of a wave64; a driver left to choose runs compute in 64-lane subgroups on RDNA.
+            var pinSubgroup32 = !IsMesh && (request.WaveSize == 32 || request.HostComputeSubgroup32) &&
+                harness.Vulkan.CanRequireComputeSubgroup32;
             var stage = new PipelineShaderStageCreateInfo
             {
                 SType = StructureType.PipelineShaderStageCreateInfo,
@@ -124,6 +129,10 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
                     PRasterizationState = &rasterization,
                 };
                 Require(vk.CreateGraphicsPipelines(device, default, 1, &graphics, null, out _pipeline), "vkCreateGraphicsPipelines");
+            }
+            else if (createCompute is not null)
+            {
+                _pipeline = createCompute(module, _pipelineLayout, pinSubgroup32 ? 32u : 0u);
             }
             else
             {

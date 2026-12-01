@@ -1546,6 +1546,7 @@ public sealed partial class ResourceMaterializationCache
         out ResourceMaterializationFailure failure)
     {
         var missesBefore = Misses;
+        using var independent = new ResourceMaterializer.IndependentReads();
         _outcome = MaterializeOutcome.Failed;
         var timing = new MaterializationTiming(MissDiagnosticsEnabled);
         try
@@ -2312,6 +2313,7 @@ public sealed partial class ResourceMaterializationCache
 
     public bool Revalidate(ResourceSnapshot snapshot, ResidentGuestBytesReader residentReader)
     {
+        using var independent = new ResourceMaterializer.IndependentReads();
         if (snapshot.Origin is not Entry entry || entry.VolatileLookups > 0)
         {
             _totalRevalidateUnlinked.Increment();
@@ -3200,7 +3202,7 @@ public sealed partial class ResourceMaterializationCache
             current[image] = patched;
         }
 
-        return DescriptorBindingAliases.Group(current, entry.Specialization.Images).SequenceEqual(entry.Specialization.ImageDescriptorGroups);
+        return DescriptorBindingAliases.Group(current, entry.Specialization.Images, entry.Plan.Info.Images).SequenceEqual(entry.Specialization.ImageDescriptorGroups);
     }
 
     private static ResourceSnapshot WithMipStatistics(ResourceSnapshot snapshot, uint[] statistics) => new()

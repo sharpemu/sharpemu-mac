@@ -51,7 +51,7 @@ public static partial class Gen5MslRectangleList
     [GeneratedRegex(@"(\w+)\s*$")]
     private static partial Regex TrailingNamePattern();
 
-    [GeneratedRegex(@"^\s*(float4|float|uint)\s+(\w+)\s*\[\[([^\]]*)\]\]\s*(?:\[(\d+)\])?\s*;\s*$")]
+    [GeneratedRegex(@"^\s*(float4|float|uint4|uint)\s+(\w+)\s*\[\[([^\]]*)\]\]\s*(?:\[(\d+)\])?\s*;\s*$")]
     private static partial Regex OutputFieldPattern();
 
     /// <summary>The rectangle-list form of a translated vertex program's source.</summary>
@@ -295,6 +295,31 @@ public static partial class Gen5MslRectangleList
                 if (as_type<uint>(o1) == as_type<uint>(o0)) return o2;
                 if (as_type<uint>(o2) == as_type<uint>(o0)) return o1;
                 return o1 + o2 - o0;
+            }
+
+            // A packed FP16 param (uint4, two f16 halves a dword): the same rule on each half.
+            static inline half sharpemu_rect_corner(half o0, half o1, half o2)
+            {
+                if (as_type<ushort>(o1) == as_type<ushort>(o0)) return o2;
+                if (as_type<ushort>(o2) == as_type<ushort>(o0)) return o1;
+                return (half)((float)o1 + (float)o2 - (float)o0);
+            }
+
+            static inline uint sharpemu_rect_corner(uint o0, uint o1, uint o2)
+            {
+                const half2 a = as_type<half2>(o0);
+                const half2 b = as_type<half2>(o1);
+                const half2 c = as_type<half2>(o2);
+                return as_type<uint>(half2(sharpemu_rect_corner(a.x, b.x, c.x), sharpemu_rect_corner(a.y, b.y, c.y)));
+            }
+
+            static inline uint4 sharpemu_rect_corner(uint4 o0, uint4 o1, uint4 o2)
+            {
+                return uint4(
+                    sharpemu_rect_corner(o0.x, o1.x, o2.x),
+                    sharpemu_rect_corner(o0.y, o1.y, o2.y),
+                    sharpemu_rect_corner(o0.z, o1.z, o2.z),
+                    sharpemu_rect_corner(o0.w, o1.w, o2.w));
             }
 
             static inline float4 sharpemu_rect_corner(float4 o0, float4 o1, float4 o2)

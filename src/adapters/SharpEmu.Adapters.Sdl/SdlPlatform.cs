@@ -18,5 +18,6 @@ public static class SdlPlatform
     {
         SdlDisplayCatalog.Register();
         LauncherGamepad.RegisterProvider(SdlLauncherGamepadProvider.Instance);
+        GamepadBridgeHost.RegisterStarter(() => OperatingSystem.IsWindows() ? SdlGamepadBridgeHost.TryStart() : null);
     }
 }

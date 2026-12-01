@@ -427,6 +427,8 @@ public static partial class Gen5MslTranslator
                 var writes = false;
                 foreach (var resource in binding.Resources)
                 {
+                    // A packed 16-bit UNORM storage image is a uint class like any other (its texel is converted at
+                    // each access: Gen5MslTranslator.PackedImages.cs, PackPacked16Texel).
                     var image = info.Images[(int)resource];
                     reads |= image.Read || image.Atomic || atomic;
                     writes |= image.Written || image.Atomic || atomic;
@@ -2313,10 +2315,16 @@ public static partial class Gen5MslTranslator
         // cases up to +36%, 9-13 cases -11 to -14%, 130 cases -20%), so short lists keep their cases.
         private const int IndexedCandidateMinimum = 8;
 
+        //
+        // The runtime element differs between lanes, which the host allows only when it answers
+        // NonUniformSampledImageIndexingEnabled (ShaderCompileRequest.SupportsNonUniformSampledImageIndexing, as
+        // Gen5SpirvTranslator.TryEmitIndexedImageCases reads it): a Metal argument buffer of tier 2 indexes its texture
+        // arrays with any per-lane value. Without it every candidate keeps its case.
         private bool TryIndexImageCandidates(Gen5ShaderInstruction instruction, string selector, IReadOnlyList<(uint Resource, uint Element)> elements)
         {
             var request = _request;
-            if (!_options.IndexedImageCandidates || elements.Count < IndexedCandidateMinimum ||
+            if (!request.SupportsNonUniformSampledImageIndexing ||
+                !_options.IndexedImageCandidates || elements.Count < IndexedCandidateMinimum ||
                 !request.Memory.TryGetIndex(MemoryPc(instruction.Pc), 0, out var memoryIndex) ||
                 !request.IndirectRootByMemoryIndex.ContainsKey(memoryIndex))
             {
@@ -2337,7 +2345,10 @@ public static partial class Gen5MslTranslator
             foreach (var (resource, _) in elements)
             {
                 var candidate = info.Images[(int)resource];
+                // The conversion format decides how a texel is read and written (a packed 16-bit storage image's word),
+                // so candidates that differ in it keep their cases, as upstream's indexed path compares it.
                 if (ImageDescriptorBinding.ForImage(candidate) != kind || candidate.ShaderSwizzle != first.ShaderSwizzle ||
+                    candidate.ConversionFormat != first.ConversionFormat ||
                     candidate.EmulatedCompareFunction != first.EmulatedCompareFunction ||
                     candidate.PackedFormat != first.PackedFormat || candidate.MipStatistics != first.MipStatistics ||
                     candidate.BindlessSlot != DescriptorConstants.NoIndex)

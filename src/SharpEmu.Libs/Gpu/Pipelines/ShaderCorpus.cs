@@ -33,6 +33,9 @@ public sealed record ShaderCorpusHostFlags
     public StableImageDescriptorLimits ComputeImageLimits { get; init; }
     public StableImageDescriptorLimits GraphicsImageLimits { get; init; }
     public bool PixelSubgroupArithmetic { get; init; }
+    // IShaderPipelineHost.NonUniformSampledImageIndexingEnabled: the translator reads indirect candidates through one
+    // runtime element with it. A record without it was taken with none.
+    public bool NonUniformSampledImageIndexing { get; init; }
 }
 
 // One program as the translator was about to see it. Options is null when the guest code did not

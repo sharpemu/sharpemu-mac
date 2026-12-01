@@ -60,6 +60,7 @@ public sealed class BufferResource
     // A load or a store through the buffer that is not an atomic: without one, every access is an atomic.
     public bool PlainAccess { get; set; }
     public bool Formatted { get; set; }
+    public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
 
     public BufferResource Clone() => (BufferResource)MemberwiseClone();

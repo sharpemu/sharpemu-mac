@@ -84,10 +84,23 @@ public sealed class ApplicationSettings
     // shown outside any game follow it too.
     public string ConsoleLanguage { get; set; } = "EnglishUS";
 
+    public string ConsoleModel { get; set; } = "PS5";
+
+    public string PssrUpscaler { get; set; } = "Auto";
+
     /// <summary>Publish launcher/game status to Discord Rich Presence.</summary>
     public bool DiscordRichPresence { get; set; } = true;
 
     public bool CheckForUpdatesOnStartup { get; set; } = true;
+
+    /// <summary>
+    /// Run games in a sandbox: a Windows AppContainer, or on macOS a Seatbelt profile the game process applies to
+    /// itself (with the GPU in its own process). Off by default; SHARPEMU_SANDBOX=0/1 in the
+    /// environment overrides it (<c>SharpEmu.HLE.Host.Sandbox.SandboxLaunchPolicy</c>).
+    /// </summary>
+    public bool RunInSandbox { get; set; }
+
+    public bool RunInSandboxChosenByUser { get; set; }
 
     /// <summary>
     /// Discord application ID used for Rich Presence; the default is the
@@ -140,6 +153,7 @@ public sealed class ApplicationSettings
         settings.GnmTrophyKey = TryNormalizeTrophyKey(settings.GnmTrophyKey, out var trophyKey)
             ? trophyKey : string.Empty;
         settings.DiscordClientId ??= "1525606762248540221";
+        settings.RunInSandbox &= settings.RunInSandboxChosenByUser;
         settings.LibraryLayout = NormalizeChoice(settings.LibraryLayout, "Carousel", "Grid");
         settings.TitleMusicVolume = double.IsFinite(settings.TitleMusicVolume)
             ? Math.Clamp(settings.TitleMusicVolume, 0.0, 1.0)
@@ -180,6 +194,10 @@ public sealed class ApplicationSettings
             "Vietnamese",
             "Indonesian",
             "Ukrainian");
+        settings.ConsoleModel = NormalizeChoice(settings.ConsoleModel, "PS5", "PS5Pro");
+        // Every OS's values are kept (a file saved on Windows may say Dlss, one saved on macOS MetalFxTemporal);
+        // PssrUpscalerChoices.Effective says what a value acts as on this OS.
+        settings.PssrUpscaler = NormalizeChoice(settings.PssrUpscaler, PssrUpscalerChoices.Auto, [.. PssrUpscalerChoices.All]);
         settings.EmbeddedConsoleHeight = NormalizeConsoleSize(settings.EmbeddedConsoleHeight, 240, 120);
         settings.ConsoleWindowWidth = NormalizeConsoleSize(settings.ConsoleWindowWidth, 980, 520);
         settings.ConsoleWindowHeight = NormalizeConsoleSize(settings.ConsoleWindowHeight, 620, 320);

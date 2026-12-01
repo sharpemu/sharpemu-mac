@@ -148,7 +148,7 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        MetalCachedImage.SwizzleOf(request.View.Mapping, out var identity);
+        MetalCachedImage.SwizzleOf(MetalV2Formats.HostMapping(request.View.Format, request.View.Mapping), out var identity);
         var viewFormat = MetalV2Formats.PixelFormat(request.View.Format);
         var imageFormat = MetalV2Formats.PixelFormat(request.Description.PixelFormat);
         return identity && (viewFormat == imageFormat ||

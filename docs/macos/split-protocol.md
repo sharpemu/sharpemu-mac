@@ -31,18 +31,26 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 10; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 13; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
 the pending-writeback page summary. Independent revisions 4, 5 and 6 are rejected
 on attach because their shared layouts differ. Both processes must use revision 7.
 
+Revision 12 adds the display refresh-rate notice, the console model in the start record, the PSSR capture call and
+the host compile-stall state in the application block (below). A revision-11 peer is refused on attach (layout) and in
+the hello exchange; both processes must use revision 12.
+
+Revision 13 adds the `AllocateFlipId` reverse call and `ReserveFlipRequest.AllocatedId` (below), for the Metal host's
+posted flips (`SHARPEMU_METAL_V2_ASYNC_FLIP`). The request record grows by eight bytes, so a revision-12 peer is
+refused on attach and in the hello exchange; both processes must use revision 13.
+
 ### Start
 
 | Record | Fields | Semantics |
 |---|---|---|
-| `SplitStart` (A → B) | view log sequence, window options, HDR flag, service name, title id | B connects the guest memory (`SplitGuestMemory.Connect`), builds its address space and `GuestGpuMemory`, installs the seams, composes the backend. The title id is fixed before guest code runs and is answered locally in B from then on. |
+| `SplitStart` (A → B) | view log sequence, window options, HDR flag, console flags, service name, title id | B connects the guest memory (`SplitGuestMemory.Connect`), builds its address space and `GuestGpuMemory`, installs the seams, composes the backend. The title id is fixed before guest code runs and is answered locally in B from then on. Console flags bit 0 (`GpuSplitConsoleFlags.Pro`) is A's `ConsoleHardware.IsPro` (the launcher's console model): B configures its own `ConsoleHardware` with it before it composes the backend, so what B decides by the model (PSSR, `PsmlExports.CaptureEnabled`) matches A. |
 | `SplitReady` (B → A) | status, replica base, error text | A attaches its proxies only after this. A throws `GpuProcessException` with B's error text otherwise. |
 
 On attach A replays every span registered so far (`GuestGpuMemory.AttachSpanObserver`), every shader header and every
@@ -79,6 +87,7 @@ many, so they come after A's earlier records.
 | `CpuWrite` | address, size | handled | A managed write before it lands, when both the interest and pending-writeback summaries mark it (all interested pages count as pending until B publishes the pending summary live): B's `MarkCpuWrite` (the cache publishes a GPU-written image before the write lands over it). From A's reverse-call threads and from inside a bracket it is sent as a `CpuWrite` record instead (there B's worker cannot take the writeback: the in-process cache's rule for a store from the worker). No barrier. |
 | `SpanRegister` / `SpanProtect` / `SpanUnregister` | address, size, protection, bracket id | (handled) | B's `GuestGpuMemory` follows A's spans and permission ledger (`IGuestSpanObserver`, `RemoteImageStore.Unregister`). B's page guard owns the host protections of every span: A's `Register` / `NoteProtected` apply none of their own when the call succeeds (A's watch-less guard would hand back, for a moment, rights B's watches took); on a failed call A applies the plain guest protection. An unregistration inside a bracket runs on B's parked worker. B waits for the protections it requested before it answers, so they land before A unmaps, remaps or lets the guest go on. |
 | `Query` | which | value | Performance counters, HDR output support, mesh pipelines. |
+| `PssrCapture` | kind (Request, InProgress), frames, context id | value | The guest's `scePsmlMfsrRequestCapture` (value = the export's result: 0, or busy while a capture is pending) and `scePsmlMfsrIsCaptureInProgress` (value 1/0). The capture state lives in B, where the images are and where the backend's PSSR dispatch takes it (`PsmlExports.BeginCaptureFrame`); A's `PsmlExports.CaptureRelay` sends the calls. A call rather than a `Control` record because the export returns busy and a later in-progress question must see the request. F10 in the game window does not cross: B's `MacHostWindow` calls `PsmlExports.RequestCaptureFromWindow` itself. |
 
 `IsGpuGuestImageAvailable` and `RegisterKnownDisplayBuffer` are constants in Metal v2 and are answered in A.
 `TryCompileProgram` and `GetDepthOnlyFragmentShader` run only in B (the command streams that use them run there).
@@ -90,7 +99,7 @@ many, so they come after A's earlier records.
 | `ProtectRequest` | sequence, address, size, guest access, access, flags | B's `PageGuard` (watch arm/drop, ledger changes). A applies it at once on its inbound thread (`TryApplyDerivedProtection`, skipping memory A no longer registers) and raises the shared protection counter (below). A request that takes rights away waits in B until it is applied; one that gives them back does not (the fault path waits instead). |
 | `Interrupt` | eventId, contextId | `EndOfPipeEvents.Deliver` in A, for an interrupt raised on B's ring thread. Elsewhere interrupts are calls (below). |
 | `FlipEvent` | kind, flipRequestId | Flip steps sent from B's ring thread (a refused `FlipRequest`). Elsewhere flip steps are calls (below). |
-| `VideoOutNotice` | kind, text | CancelOutstandingFlips, PresentationWindowClosed, ReportPresentedFrame, SelectedGpuName, TypedText (`SystemDialogInput.OnText` in A). |
+| `VideoOutNotice` | kind, text | CancelOutstandingFlips, PresentationWindowClosed, ReportPresentedFrame, SelectedGpuName, TypedText (`SystemDialogInput.OnText` in A), DisplayRefreshRate (text: decimal hertz; B's `MacHostWindow` publishes the window screen's `maximumFramesPerSecond` into B's `HostVideoHost`, whose `DisplayRefreshRateChanged` sends it at the start and on every change; A publishes it into its own `HostVideoHost`, so `sceVideoOutIsOutputSupported` offers 119.88 Hz only on a screen of 119 Hz or more, unless `SHARPEMU_GUEST_REFRESH_RATE` overrides). |
 | `OverlaySurface` | width, height | B's drawable size, at the start and on every change: A paints the overlay layers for it. |
 | `Input` | focus, pressed keys, gamepad state and name | B polls its `HostWindowInput` every 4 ms and sends it when it changed; A applies it to its own `HostWindowInput`. |
 
@@ -108,6 +117,15 @@ completion thread raises interrupts and flip steps in the order the GPU finished
 in that order. `Stopwatch` timestamps cross unchanged: both processes read the same clock. A serves them on four
 threads. A reverse call is never retried (a flip reservation must not happen twice), so it waits as long as A's own
 long calls do.
+
+`AllocateFlipId` (protocol 13) is the command thread's: with `SHARPEMU_METAL_V2_ASYNC_FLIP` (default on) B takes a GPU
+flip's id where it parses the flip and queues the flip's capture to its worker, which later calls `TryReserveFlip`
+with `AllocatedId` set to that id. A records the id under its video-out lock (`VideoOutExports.AllocateGpuFlipId`,
+the buffer counts as flipped for `IsFlipDone` from then on) before the call returns, so the reservation that names
+it, made only after B has the answer, always reaches A after it, whichever of A's threads serves the two calls. A
+reservation naming an id A does not hold (cancelled by `CancelOutstandingFlips`, or never handed out) throws in A and
+B's worker cancels the flip. Completions (`FlipEvent`) are unchanged: the worker queues the flip's end-of-pipe work
+after the capture, so they still reach A in GPU completion order.
 
 ### The rule that keeps the threads apart
 
@@ -146,6 +164,14 @@ bridge refuses (and reports) a call from the ring thread.
   to) does not block. `SHARPEMU_SPLIT_STATS=1` adds `ManagedWriteInterest` (writes that hit a set bit),
   `ManagedWriteCall` (the blocking `CpuWrite` calls, with their average time) and `ProtectWait` (confirmation waits,
   average time) to the `[SPLIT-X]` line.
+- **Host compile stall** (offset 256, four 64-bit words: sequence, waits in progress, joined start, last end). B's
+  `HostCompileStall.Shared` (its `Publisher`) writes the state of its compile waits here on every `Begin` and scope
+  end; A's `HostCompileStall.Shared` (its `Remote`) counts them as its own while it holds a long guest sleep (usleep,
+  nanosleep, `sceKernelSleep` of 100 ms or more), polling every 4 ms while it holds one. No message crosses per compile.
+  One writer (B, under its stall's lock): the sequence is odd while it writes and A retries a read that saw it change.
+  The held and released `[KERNEL][INFO][COMPILE_HOLD]` lines and `HostCompileStall.Shared.IsHolding` are A's, so the
+  launcher's banner follows A's log unchanged. `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES=0` (inherited by B) turns both
+  halves off.
 
 ## Teardown and failure
 

@@ -197,17 +197,42 @@ internal sealed class RecordingGuestSide : ISplitGuestSide
     public void Input(bool focused, ReadOnlySpan<int> keys, in HostGamepadState gamepad, string? gamepadName) =>
         Inputs.Enqueue(keys.ToArray());
 
-    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId)
+    // Ids taken for parsed flips and not reserved yet, as video-out keeps them (VideoOutExports.AllocateGpuFlipId).
+    private readonly ConcurrentDictionary<ulong, (int Handle, int BufferIndex)> _unpublished = new();
+    private long _nextFlipId = 500;
+
+    public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, out ulong requestId, ulong allocatedId)
     {
-        Calls.Enqueue($"reserve {handle} {bufferIndex} {flipMode} {flipArg}");
-        requestId = 77;
+        if (allocatedId == 0)
+        {
+            Calls.Enqueue($"reserve {handle} {bufferIndex} {flipMode} {flipArg}");
+            requestId = 77;
+            return 0;
+        }
+
+        Calls.Enqueue($"reserve {handle} {bufferIndex} {flipMode} {flipArg} id={allocatedId}");
+        requestId = 0;
+        if (!_unpublished.TryRemove(allocatedId, out _))
+        {
+            return unchecked((int)0x8029_0001);
+        }
+
+        requestId = allocatedId;
         return 0;
+    }
+
+    public ulong AllocateGpuFlipId(int handle, int bufferIndex)
+    {
+        var id = (ulong)Interlocked.Increment(ref _nextFlipId);
+        _unpublished[id] = (handle, bufferIndex);
+        Calls.Enqueue($"allocate {handle} {bufferIndex} {id}");
+        return id;
     }
 
     public bool IsFlipDone(int handle, int bufferIndex)
     {
         Calls.Enqueue($"done {handle} {bufferIndex}");
-        return true;
+        return !_unpublished.Values.Contains((handle, bufferIndex));
     }
 
     public bool CanPresentFlip(ulong requestId, long timestamp)
