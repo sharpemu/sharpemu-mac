@@ -8,6 +8,7 @@ using System.IO.Hashing;
 using System.Runtime.InteropServices;
 using System.Text;
 using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.ShaderCache;
 using SharpEmu.Libs.VideoOut;
@@ -642,7 +643,7 @@ internal static class MetalStaticPrecompile
             }
 
             descriptor = Descriptor(kind, entry, function, stub, source);
-            return descriptor == 0 ? -1 : archive.StoreLibrary(key, kind, descriptor);
+            return descriptor == 0 ? -1 : archive.StoreLibrary(key, kind, descriptor, out error);
         }
         finally
         {
@@ -701,6 +702,17 @@ internal static class MetalStaticPrecompile
                 else
                 {
                     MetalNative.SendVoid(descriptor, MetalNative.Selector("setVertexFunction:"), function);
+                    if (WritesLayerOrViewport(source))
+                    {
+                        // Metal requires the primitive class for a vertex function that writes
+                        // the layer or viewport index, and the archiver refuses the descriptor
+                        // without it. The class the draw will use is unknown here; the stored
+                        // file is opened as a library (its AIR), so any valid class serves.
+                        MetalV2Native.SendVoidValue(
+                            descriptor,
+                            MetalNative.Selector("setInputPrimitiveTopology:"),
+                            MetalV2Formats.TopologyClass(GpuPrimitiveTopology.TriangleList));
+                    }
                 }
 
                 break;
@@ -708,6 +720,11 @@ internal static class MetalStaticPrecompile
 
         return descriptor;
     }
+
+    /// <summary>Whether a vertex source's outputs carry the layer or viewport index.</summary>
+    internal static bool WritesLayerOrViewport(string vertexSource) =>
+        vertexSource.Contains("[[render_target_array_index]]", StringComparison.Ordinal) ||
+        vertexSource.Contains("[[viewport_array_index]]", StringComparison.Ordinal);
 
     /// <summary>
     /// A vertex function whose outputs are the fragment's interpolated inputs

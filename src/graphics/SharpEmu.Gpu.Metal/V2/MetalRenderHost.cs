@@ -2977,6 +2977,9 @@ internal sealed partial class MetalRenderHost :
             $"prewarm_inflight={MetalCompileScheduler.Shared.PrewarmInFlight} " +
             $"compiles={compiles.Started}/{compiles.Finished} compile_waits={compiles.Deduped} " +
             $"compile_ms={compiles.Milliseconds.ToString("F1", culture)} compiling={PipelinesCompiling} " +
+            // Descriptors the binary archive refused since the start (each logged once as
+            // "could not be archived"): a field Metal validates there but not at creation.
+            $"archive_refused={MetalBinaryArchive.AddsRefused} " +
             // Draws left out while their pipeline compiled, pipelines the worker waited for
             // (a miss it compiled itself, or a draw that could not be left out), and compiles
             // queued or running on the compiler threads now.

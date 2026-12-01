@@ -51,7 +51,8 @@ KV = re.compile(r'(\w+)=(-?\d+(?:\.\d+)?)(?=[\s,\]]|$)')
 PHASE_MS = re.compile(r'(\w+)=([\d.]+)ms/n(\d+)')
 
 # [METAL-V2][PERF] fields that are running totals since launch (image cache counters, submission counts).
-PERF_CUMULATIVE = ('uploads', 'writebacks', 'evictions', 'submissions', 'guest_submissions', 'slices')
+PERF_CUMULATIVE = ('uploads', 'writebacks', 'evictions', 'submissions', 'guest_submissions', 'slices',
+                   'archive_refused')
 # [METAL-V2][CHURN] per-window counters reported per frame.
 CHURN_KEYS = ('up_new', 'up_cpu', 'up_gpu', 'up_other', 'up_alias', 'wb_bind', 'wb_store', 'wb_read', 'wb_copy',
               'wb_overlap', 'wb_release', 'wb_drain', 'wb_fenced', 'drop_overlap', 'drop_budget',

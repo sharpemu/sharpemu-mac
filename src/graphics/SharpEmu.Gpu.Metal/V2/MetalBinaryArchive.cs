@@ -199,6 +199,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     private int _acquires;
     private int _maxSegmentsPerPair;
     private int _pipelinesRefused;
+    // Every descriptor the archiver refused to add, in any archive of the process (each one
+    // logged as "could not be archived"); read by the periodic [METAL-V2][PERF] line.
+    private static int _addsRefused;
     private int _librariesStored;
     private long _libraryBytesStored;
     private long _loadedSegmentBytes;
@@ -261,6 +264,10 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         (Volatile.Read(ref _libraryHits), Volatile.Read(ref _libraryMisses), Volatile.Read(ref _rejected),
             Volatile.Read(ref _librariesWritten), Volatile.Read(ref _pipelineHits), Volatile.Read(ref _pipelineMisses),
             Volatile.Read(ref _pipelinesAdded), Volatile.Read(ref _loadedSegments));
+
+    /// <summary>Descriptors any archive of the process refused to add (validation the live
+    /// creation path does not apply), since the process started.</summary>
+    public static int AddsRefused => Volatile.Read(ref _addsRefused);
 
     /// <summary>The library files <see cref="StoreLibrary"/> wrote and their bytes on disk.</summary>
     public (int Libraries, long Bytes) Stored => (Volatile.Read(ref _librariesStored), Interlocked.Read(ref _libraryBytesStored));
@@ -575,8 +582,15 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     /// of them; the runtime's <see cref="TryLoadLibrary"/> then opens the file as the
     /// library. The bytes written, or -1 when the file was there already or failed.
     /// </summary>
-    public long StoreLibrary(UInt128 key, PipelineKind kind, nint descriptor)
+    public long StoreLibrary(UInt128 key, PipelineKind kind, nint descriptor) =>
+        StoreLibrary(key, kind, descriptor, out _);
+
+    /// <summary>As <see cref="StoreLibrary(UInt128, PipelineKind, nint)"/>; <paramref name="refusal"/>
+    /// is the archiver's reason when it refused the descriptor (null when it was stored or
+    /// skipped).</summary>
+    public long StoreLibrary(UInt128 key, PipelineKind kind, nint descriptor, out string? refusal)
     {
+        refusal = null;
         if (descriptor == 0 || !NeedsLibrary(key) || !_pending.TryAdd(key, 0))
         {
             return -1;
@@ -586,7 +600,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         var archive = NewArchive(null);
         try
         {
-            if (archive == 0 || !Add(archive, kind, descriptor))
+            if (archive == 0 || !Add(archive, kind, descriptor, out refusal))
             {
                 return -1;
             }
@@ -1316,8 +1330,11 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             StringComparison.Ordinal);
     }
 
-    private bool Add(nint archive, PipelineKind kind, nint descriptor)
+    private bool Add(nint archive, PipelineKind kind, nint descriptor) => Add(archive, kind, descriptor, out _);
+
+    private bool Add(nint archive, PipelineKind kind, nint descriptor, out string? refusal)
     {
+        refusal = null;
         var selector = kind switch
         {
             PipelineKind.Compute => "addComputePipelineFunctionsWithDescriptor:error:",
@@ -1330,6 +1347,8 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             return true;
         }
 
+        refusal = $"the archiver refused the {kind} pipeline: {MetalNative.DescribeError(error)}";
+        Interlocked.Increment(ref _addsRefused);
         Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] A {kind} pipeline could not be archived: {MetalNative.DescribeError(error)}");
         return false;
     }
