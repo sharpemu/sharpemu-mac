@@ -893,7 +893,7 @@ public static partial class Gen5MslTranslator
 
             if (_options.BoundedRelativeMoves)
             {
-                _moveRelativeOffsets ??= Ir.Gen5MoveRelativeOffsets.Analyze(_request.Program);
+                _moveRelativeOffsets ??= Ir.Gen5MoveRelativeOffsets.Analyze(_request.Program, VectorWriteCoversRead);
                 if (_moveRelativeOffsets.TryGetValue(instruction.Pc, out var offsets) &&
                     offsets.Length != 0)
                 {
@@ -965,6 +965,33 @@ public static partial class Gen5MslTranslator
         }
 
         private IReadOnlyDictionary<uint, uint[]>? _moveRelativeOffsets;
+
+        private IReadOnlySet<uint>? _writeCoverExecFullPcs;
+        private Ir.Gen5ExecSubsetAnalysis? _execSubsets;
+
+        // Whether a vector register write at writePc set the register in every lane active at readPc, so a
+        // V_READFIRSTLANE of it at readPc reads a value the write produced (Gen5MoveRelativeOffsets bounds the M0 of
+        // a waterfall loop that way, as the SPIR-V translator's VectorWriteCoversRead does): EXEC is full at the write,
+        // or EXEC at the read is a subset of EXEC at the write. Every guest lane here is one thread whose EXEC bit is
+        // the per-thread exec, a fragment's helper lanes included (EXEC starts true in all of them and
+        // V_READFIRSTLANE broadcasts from the first lane of sharpemu_ballot(exec)), so no lane outside the guest EXEC
+        // can take part, which is what the SPIR-V translator's paired-lane and helper-exclusion cases guard against.
+        // Independent of guard elision: this is a proof about the program, not an elision.
+        private bool VectorWriteCoversRead(uint writePc, uint readPc)
+        {
+            _writeCoverExecFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(
+                _request.Program,
+                wave32: _waveLaneCount == 32,
+                trackLaneSpills: _options.ExecLaneSpills,
+                trackWholeWave: _options.ExecWholeWave);
+            if (_writeCoverExecFullPcs.Contains(writePc))
+            {
+                return true;
+            }
+
+            _execSubsets ??= new Ir.Gen5ExecSubsetAnalysis(_request.Program, wave32: _waveLaneCount == 32);
+            return _execSubsets.Covers(writePc, readPc);
+        }
 
         /// <summary>A relative move whose M0 values are known: the source becomes a chain
         /// of selects over constant register numbers and the destination a write per
