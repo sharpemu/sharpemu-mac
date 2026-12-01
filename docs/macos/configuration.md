@@ -171,6 +171,22 @@ undoes an optimization to isolate a miscompile:
 | `SHARPEMU_GUARD_READS_REFUSE_PENDING` | on | A branch predicate word of a shader that writes memory (upstream's branch blocks for writers) is answered from the pending command-processor overlay or pending copy when a GPU write still owes it, and otherwise refused, so the shader keeps both paths of that branch. Counted as `guard_refused` in `clean_under_write`. `0` makes the render thread wait for the GPU and the look-ahead abandon, about 90 waits every 2 s in Demon's Souls. |
 | `SHARPEMU_METAL_V2_POSTED_WORD_COPY_EXACT_IMAGE` | on | A posted word copy is refused for an image only when an image's guest bytes lie in its destination. Sharing a page with an image is not enough (upstream 90d306cb1). `0` refuses any destination an image shares a page with. |
 
+## PSSR upscaling (Pro mode)
+
+A PS5 Pro title (and an MFSR v1 title on a base console) asks for super resolution in its command stream; the Metal
+render host upscales the named colour image into the named output image there. The path taken per dispatch and the
+reason for any lower path are logged once each (`[PSSR]`) and counted in the `pssr=[...]` field of the `[METAL-V2][PERF]`
+line. See [Metal backend](metal-backend.md#pssr-super-resolution).
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SHARPEMU_PSSR_UPSCALER` | `auto` | `auto` or `metalfx` (also `metalfx-temporal`): MetalFX temporal scaling, stepping down to MetalFX spatial scaling for a request it cannot take (no depth or motion vectors, a render offset, a motion-vector offset, view-space depth, a ratio outside 1-3x), then to the basic paths. `metalfx-spatial`: MetalFX spatial scaling first. `basic` (or `off`): upstream's jitter-compensated blit, or a plain scaled blit when the dispatch has no jitter. `dlss`, `fsr` and `xess` do not exist on macOS: they log a warning and use MetalFX temporal. |
+| `SHARPEMU_METAL_V2_METALFX` | on | `0` keeps the Metal backend off MetalFX: every dispatch takes the basic path, whatever `SHARPEMU_PSSR_UPSCALER` says. |
+| `SHARPEMU_PSSR_JITTER_SIGN` | `1,1` | `x,y`; a negative value flips the guest jitter on that axis before any path uses it (upstream's knob). |
+| `SHARPEMU_PSSR_MV_SIGN` | `1,1` | `x,y`; a negative value flips the motion-vector scale on that axis (upstream's knob). |
+| `SHARPEMU_PSSR_EXPOSURE` | packet | `texture` always uses a 1x1 exposure texture, `auto` always lets MetalFX compute exposure; by default the texture is used when it is 1x1 and the packet's auto-exposure flag is clear. |
+| `SHARPEMU_PSSR_CAPTURE` | off | `1` (Pro mode only) lets F10 or the guest's `scePsmlMfsrRequestCapture` dump the inputs and output of the next dispatches as `.bin` + `.json` under `<log dir>/pssr-captures/`. |
+
 ## Diagnostics
 
 | Variable | Effect |

@@ -626,6 +626,8 @@ internal sealed partial class MetalRenderHost :
         Flush,
         Present,
         Other,
+        // A PSSR dispatch: MetalFX encodes on the command buffer, outside any encoder.
+        SuperResolution,
     }
 
     // The causes' names as the pass profile and union-pass notes take them, made once instead of twice per encoder end.
@@ -3185,7 +3187,7 @@ internal sealed partial class MetalRenderHost :
             (CopiesShareCompute ? $" copies_in_encoder={_copiesInEncoder}" : "") +
             $" alias_writes_discarded={_imageCache.TakeAliasWritesDiscarded()} " +
             SharpEmu.Libs.Gpu.Rendering.RenderRecorderStatistics.TakeInPlaceReport() + " " + TakeReplayHostReport() + " " +
-            TakeIndexedRunReport());
+            TakeIndexedRunReport() + TakeSuperResolutionReport());
         if (_guard is not null)
         {
             Console.Error.WriteLine($"[METAL-V2][GUARD] {_guard.Report()}");
@@ -3318,6 +3320,7 @@ internal sealed partial class MetalRenderHost :
             ReportCallFaults(shutdown: true);
             DisposeStepReport();
             DisposeShaderCalls();
+            DisposeSuperResolution();
         }
         catch (Exception exception)
         {

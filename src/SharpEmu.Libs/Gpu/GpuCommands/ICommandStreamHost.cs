@@ -489,8 +489,9 @@ public interface ICommandStreamHost
     {
     }
 
-    // SYNC-e0a109650 PORT: a PSSR (Pro mode super resolution) dispatch. Only the Vulkan presenter runs it; a host that
-    // does not (the Metal backend) leaves the game's upscaled target unwritten, so the first one is reported.
+    // A PSSR (Pro mode super resolution) dispatch: upscale the packet's colour into its output image at this point in
+    // the stream. The Vulkan presenter and the Metal render host run it; a host that does not leaves the game's
+    // upscaled target unwritten, so the first one is reported.
     void DispatchSuperResolution(Upscaling.SuperResolutionDispatch dispatch)
     {
         if (Interlocked.Exchange(ref _superResolutionRefused, 1) == 0)
