@@ -12,8 +12,14 @@ namespace SharpEmu.Logging;
 /// </summary>
 public static class BuildInfo
 {
-    private const string ProjectUrl = "https://github.com/sharpemu/sharpemu";
-    private const string CanonicalRepository = "sharpemu/sharpemu";
+    // The repository this binary belongs to: the SharpEmuRepositorySlug build property, which every assembly
+    // carries as [AssemblyMetadata("SharpEmu.RepositorySlug")] (SharpEmu.Application.ProjectLinks reads the same
+    // one). A build is official only when CI built it from that repository, and the banner links to it.
+    private const string RepositorySlugKey = "SharpEmu.RepositorySlug";
+    private const string FallbackRepositorySlug = "sharpemu/sharpemu-mac";
+
+    private static readonly string CanonicalRepository;
+    private static readonly string ProjectUrl;
 
     /// <summary>Short commit hash the build was produced from, or <c>null</c>.</summary>
     public static string? CommitSha { get; }
@@ -32,8 +38,9 @@ public static class BuildInfo
 
     /// <summary>
     /// Whether this build is an official release: a Release-configuration CI build
-    /// from the canonical repository, produced by a push to <c>main</c> or a manual
-    /// workflow dispatch (matching the CI <c>release</c> job). All other builds
+    /// from the canonical repository, produced by a push to <c>main</c>, a push of a
+    /// version tag (the CI <c>release</c> job publishes those) or a manual workflow
+    /// dispatch. All other builds
     /// (pull requests, forks, feature branches, and local/Debug builds) are
     /// considered unofficial.
     /// </summary>
@@ -42,6 +49,9 @@ public static class BuildInfo
     static BuildInfo()
     {
         var metadata = ReadMetadata();
+
+        CanonicalRepository = Normalize(metadata.GetValueOrDefault(RepositorySlugKey)) ?? FallbackRepositorySlug;
+        ProjectUrl = $"https://github.com/{CanonicalRepository}";
 
         CommitSha = Normalize(metadata.GetValueOrDefault("SharpEmu.BuildSha"));
         if (CommitSha is { Length: > 7 })
@@ -63,14 +73,22 @@ public static class BuildInfo
         var eventName = Normalize(metadata.GetValueOrDefault("SharpEmu.BuildEventName"));
         var gitRef = Normalize(metadata.GetValueOrDefault("SharpEmu.BuildRef"));
 
-        var isReleaseConfig = string.Equals(Configuration, "Release", StringComparison.OrdinalIgnoreCase);
-        var isCanonicalRepo = string.Equals(Repository, CanonicalRepository, StringComparison.OrdinalIgnoreCase);
+        IsOfficialRelease = IsOfficial(Configuration, Repository, CanonicalRepository, eventName, gitRef, CommitSha);
+    }
+
+    internal static bool IsOfficial(string? configuration, string? repository, string canonicalRepository,
+        string? eventName, string? gitRef, string? commitSha)
+    {
+        var isReleaseConfig = string.Equals(configuration, "Release", StringComparison.OrdinalIgnoreCase);
+        var isCanonicalRepo = string.Equals(repository, canonicalRepository, StringComparison.OrdinalIgnoreCase);
+        var isPush = string.Equals(eventName, "push", StringComparison.OrdinalIgnoreCase);
+        // A release is built from its tag (refs/tags/v0.0.8-release.2), not from main.
         var isReleaseTrigger =
             string.Equals(eventName, "workflow_dispatch", StringComparison.OrdinalIgnoreCase) ||
-            (string.Equals(eventName, "push", StringComparison.OrdinalIgnoreCase) &&
-             string.Equals(gitRef, "refs/heads/main", StringComparison.OrdinalIgnoreCase));
+            (isPush && string.Equals(gitRef, "refs/heads/main", StringComparison.OrdinalIgnoreCase)) ||
+            (isPush && gitRef is not null && gitRef.StartsWith("refs/tags/v", StringComparison.Ordinal));
 
-        IsOfficialRelease = isReleaseConfig && isCanonicalRepo && isReleaseTrigger && CommitSha is not null;
+        return isReleaseConfig && isCanonicalRepo && isReleaseTrigger && commitSha is not null;
     }
 
     /// <summary>
@@ -127,7 +145,7 @@ public static class BuildInfo
 
             foreach (var attribute in assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
             {
-                if (attribute.Key.StartsWith("SharpEmu.Build", StringComparison.Ordinal) &&
+                if ((attribute.Key.StartsWith("SharpEmu.Build", StringComparison.Ordinal) || attribute.Key == RepositorySlugKey) &&
                     !result.ContainsKey(attribute.Key) &&
                     attribute.Value is not null)
                 {
