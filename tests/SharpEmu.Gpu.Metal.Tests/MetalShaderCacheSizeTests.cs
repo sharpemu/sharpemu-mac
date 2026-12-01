@@ -44,6 +44,7 @@ public sealed partial class MetalShaderCacheSizeTests
     [InlineData("52428800")]
     [InlineData("0x20000000")]
     [InlineData(" 1048576")]
+    [InlineData("+1048576")]
     public void ASizeMetalUsesAsWrittenGivesNoWarning(string value)
     {
         if (!OperatingSystem.IsMacOS())
@@ -66,6 +67,8 @@ public sealed partial class MetalShaderCacheSizeTests
     [InlineData("512M", "Metal uses 512 bytes instead")]
     // Leading zero: octal.
     [InlineData("010", "Metal uses 8 bytes instead")]
+    [InlineData(" 010", "Metal uses 8 bytes instead")]
+    [InlineData("+010", "Metal uses 8 bytes instead")]
     // Past the range of a long, strtol gives the largest long: low 32 bits above 1 GiB, so the cache stays on.
     [InlineData("9223372036854775808", "Metal uses 1073741824 bytes instead")]
     [InlineData("-1", "Metal uses 1073741824 bytes instead")]

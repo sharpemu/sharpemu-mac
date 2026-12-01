@@ -190,7 +190,9 @@ internal static partial class MetalNative
         }
 
         // A leading zero makes the value octal: "010" is 8 bytes, not the 10 its digits say.
-        var readsAsAnotherNumber = long.TryParse(value, System.Globalization.NumberStyles.None,
+        // strtol skips leading white space and a sign first, so " 010" and "+010" are 8 too.
+        var readsAsAnotherNumber = long.TryParse(value,
+            System.Globalization.NumberStyles.AllowLeadingWhite | System.Globalization.NumberStyles.AllowLeadingSign,
             System.Globalization.CultureInfo.InvariantCulture, out var decimalValue) && decimalValue != parsed;
         if (effective != parsed || !wholeValueRead || readsAsAnotherNumber)
         {
