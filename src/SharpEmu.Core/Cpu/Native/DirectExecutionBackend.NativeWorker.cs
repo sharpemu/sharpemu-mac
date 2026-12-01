@@ -170,6 +170,21 @@ public sealed partial class DirectExecutionBackend
 	private static bool SupportsNativeGuestWorkers =>
 		(ExecutionPlatform.Capabilities & DirectExecutionCapabilities.NativeGuestWorkers) != 0;
 
+	internal const string TbbWorkerThreadName = "tbb_thead";
+
+	// TBB worker threads run on a native worker only where the platform has one: the
+	// Windows execute-fault recovery for them parks that worker (worker-abort stub) and
+	// needs its TLS. A platform without native guest workers runs every guest thread,
+	// whatever its name, on the inline entry path; routing one there would refuse it
+	// after the rent retries and leave it blocked with no continuation (never run,
+	// never joinable).
+	internal static bool RoutesGuestThreadToNativeWorker(string name, DirectExecutionCapabilities capabilities) =>
+		(capabilities & DirectExecutionCapabilities.NativeGuestWorkers) != 0 &&
+		string.Equals(name, TbbWorkerThreadName, StringComparison.Ordinal);
+
+	private static bool RoutesGuestThreadToNativeWorker(string name) =>
+		RoutesGuestThreadToNativeWorker(name, ExecutionPlatform.Capabilities);
+
 	// Whether the wait loop takes the platform's own event handles rather than
 	// the worker events on the execution-platform seam.
 	private static bool UsesWin32WorkerEventHandles =>

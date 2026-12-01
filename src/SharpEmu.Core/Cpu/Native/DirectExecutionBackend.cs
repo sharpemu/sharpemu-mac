@@ -7064,11 +7064,12 @@ public sealed unsafe partial class DirectExecutionBackend :
 			ActiveGuestThreadYieldReason = null;
 			try
 			{
-				// TBB execute-AV recover needs native-worker TLS (eligible/done).
-				// Other guests stay on CallNativeEntry — full native-worker migration
+				// TBB execute-AV recover needs native-worker TLS (eligible/done) where the
+				// platform has native workers. Other guests, and every guest on a platform
+				// without them, stay on CallNativeEntry — full native-worker migration
 				// increased splash hangs / UnmanagedCallersOnly (tLTN/tLTO).
 				ulong nativeReturn;
-				if (name == "tbb_thead")
+				if (RoutesGuestThreadToNativeWorker(name))
 				{
 					nativeReturn = RunGuestEntryStub(ptr, hostRspSlot, requireNativeWorker: true);
 				}
@@ -7136,7 +7137,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			reason = "guest thread stack pointer is zero";
 			return GuestNativeCallExitReason.Exception;
 		}
-		if (_sharedResumeStub && !SupportsSwappableStackBounds && name != "tbb_thead")
+		if (_sharedResumeStub && !SupportsSwappableStackBounds && !RoutesGuestThreadToNativeWorker(name))
 		{
 			return ExecuteGuestContinuationEntryShared(context, entryPoint, returnSlotAddress, out reason);
 		}
@@ -7237,7 +7238,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			try
 			{
 				ulong nativeReturn;
-				if (name == "tbb_thead")
+				if (RoutesGuestThreadToNativeWorker(name))
 				{
 					nativeReturn = RunGuestEntryStub(ptr, hostRspSlot, requireNativeWorker: true);
 				}
