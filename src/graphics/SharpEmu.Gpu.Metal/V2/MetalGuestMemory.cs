@@ -1506,8 +1506,9 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
 
     /// <summary>
     /// Fills a host span with the guest bytes the CPU sees now. A partially mapped range
-    /// still binds: the readable prefix is what the guest shader would have seen, and the
-    /// rest reads as zero.
+    /// still binds: every page that can be read is what the guest shader would have seen,
+    /// wherever the unreadable pages lie, and those read as zero (upstream's
+    /// GuestBufferUploader.TryReadMappedPages).
     /// </summary>
     public void ReadForStaging(ulong gpuVa, Span<byte> span)
     {
@@ -1520,16 +1521,49 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             return;
         }
 
-        span.Clear();
-        for (var offset = 0; offset < span.Length; offset += 4096)
+        var zeroed = ReadReadablePages(_memory, gpuVa, span);
+        Interlocked.Add(ref _stagedZeroedBytes, (long)zeroed);
+        if (Interlocked.Increment(ref _stagedPartialReads) == 1)
         {
-            var chunk = Math.Min(4096, span.Length - offset);
-            if (!_memory.TryRead(gpuVa + (ulong)offset, span.Slice(offset, chunk)))
-            {
-                break;
-            }
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN] staged read of a partly unreadable range: address=0x{gpuVa:X16} size=0x{span.Length:X} " +
+                $"zeroed=0x{zeroed:X} range_backed={_backing.IsBackedRange(gpuVa, (ulong)span.Length)}; " +
+                "unreadable pages stage as zero (first occurrence, later ones are counted).");
         }
     }
+
+    /// <summary>
+    /// Reads a range one guest page at a time: a page that cannot be read stages as zero and every other page is
+    /// copied, so a hole costs only its own pages. Returns the bytes staged as zero.
+    /// </summary>
+    internal static ulong ReadReadablePages(ICpuMemory memory, ulong gpuVa, Span<byte> span)
+    {
+        const ulong pageBytes = 0x1000;
+        var zeroed = 0UL;
+        for (var offset = 0; offset < span.Length;)
+        {
+            var address = gpuVa + (ulong)offset;
+            var length = (int)Math.Min((ulong)(span.Length - offset), pageBytes - (address & (pageBytes - 1)));
+            var piece = span.Slice(offset, length);
+            if (!memory.TryRead(address, piece))
+            {
+                piece.Clear();
+                zeroed += (ulong)length;
+            }
+
+            offset += length;
+        }
+
+        return zeroed;
+    }
+
+    private long _stagedPartialReads;
+    private long _stagedZeroedBytes;
+
+    /// <summary>Staged reads that met an unreadable page, and the bytes they staged as zero.</summary>
+    public long StagedPartialReads => Interlocked.Read(ref _stagedPartialReads);
+
+    public long StagedZeroedBytes => Interlocked.Read(ref _stagedZeroedBytes);
 
     private long _imageReadsResidentBacking;
 
@@ -1545,7 +1579,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// (PRT/AMM) memory whose reserved pages read as zero - or, with SHARPEMU_IMAGE_BACKING_HOLES=1, an unmapped page reads
     /// as zero. Anything else stops the GPU, as upstream does: an image's upload reads only the levels its texture holds
     /// (a streamed texture's resident levels, MetalImageCache.BaseLevel.cs), so an unmapped byte in them is not a level
-    /// to invent, and the readable prefix and zeros <see cref="ReadForStaging"/> gives a binding would hide that.
+    /// to invent, and the readable pages and zeros <see cref="ReadForStaging"/> gives a binding would hide that.
     /// Guest memory outside the shared backing (one process only) is still read through the CPU view first.
     /// </summary>
     public void ReadImageBacking(ulong gpuVa, Span<byte> span)
