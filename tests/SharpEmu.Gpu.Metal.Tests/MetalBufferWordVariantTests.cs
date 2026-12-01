@@ -582,7 +582,10 @@ public sealed unsafe class MetalBufferWordVariantTests(ITestOutputHelper output)
                 }
             }
 
-            archive.Flush(wait: true);
+            // Every capture of the session is queued before the flush: its counters are read once
+            // the writer has done them, however long a loaded machine takes (it took over 30 s,
+            // the default wait, in a full device run under memory pressure: 50 of 66 written).
+            Assert.True(archive.Flush(wait: true, Timeout.InfiniteTimeSpan));
             return session with { Archive = archive.Counters };
         }
         finally
