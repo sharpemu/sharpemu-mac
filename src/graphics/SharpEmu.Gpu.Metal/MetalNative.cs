@@ -149,32 +149,73 @@ internal static partial class MetalNative
 
     private const string ShaderCacheSizeVariable = "MTL_SHADER_CACHE_SIZE";
 
+    // Metal reads this one after MTL_SHADER_CACHE_SIZE and, when it is set, uses it instead.
+    private const string ShaderCacheSizeOverrideVariable = "FS_CACHE_SIZE";
+
     private static void CheckShaderCacheSize()
     {
-        var configured = getenv(ShaderCacheSizeVariable);
+        var name = ShaderCacheSizeOverrideVariable;
+        var configured = getenv(name);
         if (configured == 0)
         {
-            return;
+            name = ShaderCacheSizeVariable;
+            configured = getenv(name);
         }
 
-        var text = Marshal.PtrToStringUTF8(configured);
-        if (!ulong.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var requested))
+        if (configured != 0 && ShaderCacheSizeWarning(name, Marshal.PtrToStringUTF8(configured) ?? string.Empty) is { } warning)
         {
-            return;
+            Console.Error.WriteLine(warning);
         }
+    }
 
-        var effective = EffectiveShaderCacheBytes(requested);
+    /// <summary>
+    /// The warning for a shader cache size variable Metal will not use as written: one that turns the
+    /// cache off, or that gives another size than the text says. Null when Metal uses the size given.
+    /// </summary>
+    /// <remarks>
+    /// Metal reads the value with strtol(value, NULL, 0) and keeps the low 32 bits of the result
+    /// (disassembly of MTLCompilerFSCache's constructor and MTLGetEnvDefault, macOS 27.2.1). So the
+    /// value may be hexadecimal or octal, text that is not a number reads as 0 (cache off), a unit
+    /// suffix is ignored ("512M" is 512 bytes), and a value past the range of a long reads as the
+    /// largest long, whose low 32 bits are above 1 GiB. The same call is made here.
+    /// </remarks>
+    internal static string? ShaderCacheSizeWarning(string name, string value)
+    {
+        var parsed = ParseAsMetalDoes(value, out var wholeValueRead);
+        var effective = EffectiveShaderCacheBytes(unchecked((ulong)parsed));
         if (effective == 0)
         {
-            Console.Error.WriteLine(
-                $"[METAL][WARN] {ShaderCacheSizeVariable}={text} turns macOS's Metal shader cache off: " +
-                $"every start compiles every shader again. Use {ShaderCacheMaximumBytes} (1 GiB) or less.");
+            return $"[METAL][WARN] {name}={value} turns macOS's Metal shader cache off: " +
+                $"every start compiles every shader again. Use {ShaderCacheMaximumBytes} (1 GiB) or less.";
         }
-        else if ((ulong)effective != requested)
+
+        // A leading zero makes the value octal: "010" is 8 bytes, not the 10 its digits say.
+        // strtol skips leading white space and a sign first, so " 010" and "+010" are 8 too.
+        var readsAsAnotherNumber = long.TryParse(value,
+            System.Globalization.NumberStyles.AllowLeadingWhite | System.Globalization.NumberStyles.AllowLeadingSign,
+            System.Globalization.CultureInfo.InvariantCulture, out var decimalValue) && decimalValue != parsed;
+        if (effective != parsed || !wholeValueRead || readsAsAnotherNumber)
         {
-            Console.Error.WriteLine(
-                $"[METAL][WARN] {ShaderCacheSizeVariable}={text}: Metal uses {effective} bytes instead. " +
-                $"The largest size is {ShaderCacheMaximumBytes} (1 GiB).");
+            return $"[METAL][WARN] {name}={value}: Metal uses {effective} bytes instead. " +
+                $"The largest size is {ShaderCacheMaximumBytes} (1 GiB).";
+        }
+
+        return null;
+    }
+
+    private static unsafe long ParseAsMetalDoes(string value, out bool wholeValueRead)
+    {
+        var text = Marshal.StringToCoTaskMemUTF8(value);
+        try
+        {
+            var parsed = strtol(text, out var end, 0);
+            // A number followed by nothing: strtol stops at the first character it cannot use.
+            wholeValueRead = end != text && *(byte*)end == 0;
+            return parsed;
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(text);
         }
     }
 
@@ -183,8 +224,8 @@ internal static partial class MetalNative
     /// cache is off.
     /// </summary>
     /// <remarks>
-    /// Metal keeps only the low 32 bits of the value. It then changes a result above 1 GiB to
-    /// 1 GiB. Thus 4 GiB and each multiple of 4 GiB turn the cache off, and 4 GiB + 1 MiB
+    /// Metal keeps only the low 32 bits of the value it parsed (ShaderCacheSizeWarning). It then
+    /// changes a result above 1 GiB to 1 GiB. Thus 4 GiB and each multiple of 4 GiB turn the cache off, and 4 GiB + 1 MiB
     /// gives 1 MiB. On macOS 27.2.1 a test app wrote the same cache file sizes with 1 MiB and
     /// with 4 GiB + 1 MiB, and wrote no cache file with 4 GiB. With the cache off, each
     /// SharpEmu start compiles each shader again: the warm Demon's Souls boot took 55 s of
@@ -195,6 +236,9 @@ internal static partial class MetalNative
 
     [LibraryImport("/usr/lib/libSystem.dylib", StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint getenv(string name);
+
+    [LibraryImport("/usr/lib/libSystem.dylib")]
+    private static partial nint strtol(nint text, out nint end, int numberBase);
 
     [LibraryImport(MetalFramework)]
     public static partial nint MTLCreateSystemDefaultDevice();
