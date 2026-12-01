@@ -74,7 +74,10 @@ public sealed partial class GpuCommandInterpreter
         if (!_host.TryDrawIndexedRun(SubmitId, in args, offsets[..count])) return 0;
         if (IndexBufferSize == 0) _indexExtentDraws += (uint)count;
         if (IndirectInstanceInherit == IndirectInstanceInheritance.All)
-            DeferInstanceCount(first + offsets[count - 1] + 4, packet.PacketAddress);
+        {
+            // The count is the last draw's, so that draw's packet is the one that left the address.
+            DeferInstanceCount(first + offsets[count - 1] + 4, packet.PacketAddress + ((ulong)(count - 1) * 5 * sizeof(uint)));
+        }
         return count;
     }
 
