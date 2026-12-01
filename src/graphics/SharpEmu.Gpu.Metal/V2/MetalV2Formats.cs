@@ -133,6 +133,35 @@ internal static class MetalV2Formats
     public static bool HasStencil(ulong format) =>
         format is MtlFormat.Depth32FloatStencil8 or MtlFormat.Stencil8 or MtlFormat.X32Stencil8;
 
+    /// <summary>
+    /// Whether a shader can write a texture view of this format (an access::write or access::read_write binding).
+    /// Metal has no per-format query; this is the device's own answer, taken on an M4 (Apple9) under the Metal API
+    /// validation layer for every colour format MtlFormat names: the four packed 16-bit formats are refused ("Non-writeable
+    /// texture format ... bound ... with write access enabled") and every other colour format binds and stores (also
+    /// read_write, whose result matched a read and a write on separate textures for each). Depth, stencil and compressed
+    /// formats are never storage. A guest storage image of a packed 16-bit format is bound through its uint twin,
+    /// <see cref="UintStorageFormat"/> (upstream ViewFormatRules.UintStorageFormat); MetalWriteCapabilityTests pins both.
+    /// </summary>
+    public static bool IsShaderWritable(ulong format) =>
+        format is not (MtlFormat.Invalid or MtlFormat.B5G6R5Unorm or MtlFormat.A1Bgr5Unorm or MtlFormat.Abgr4Unorm or
+            MtlFormat.Bgr5A1Unorm) &&
+        !IsDepthFormat(format) && !HasStencil(format) && !IsBlockCompressed(format);
+
+    // The block-compressed MTLPixelFormat values: BC (130-152), PVRTC (160-167), EAC/ETC2 (170-183), ASTC (186-218,
+    // 222-255 HDR).
+    private static bool IsBlockCompressed(ulong format) => format is >= 130 and <= 255;
+
+    /// <summary>
+    /// The same-size unsigned integer view a storage binding of a format without shader write takes (upstream
+    /// ViewFormatRules.UintStorageFormat, by block size): the shader then moves the texel's bits itself. Invalid for a
+    /// writable format, and for one no uint view of which is valid (depth, stencil, compressed).
+    /// </summary>
+    public static ulong UintStorageFormat(ulong format) => format switch
+    {
+        MtlFormat.B5G6R5Unorm or MtlFormat.A1Bgr5Unorm or MtlFormat.Abgr4Unorm or MtlFormat.Bgr5A1Unorm => MtlFormat.R16Uint,
+        _ => MtlFormat.Invalid,
+    };
+
     // The non-sRGB format with the same bits, for a view that must not convert.
     public static GpuFormat LinearCounterpart(GpuFormat format) => format switch
     {

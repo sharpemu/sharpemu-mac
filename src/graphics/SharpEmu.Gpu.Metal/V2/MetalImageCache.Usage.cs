@@ -64,6 +64,34 @@ internal sealed partial class MetalImageCache
         return image.GetOrCreateView(view);
     }
 
+    private long _unwritableStorageViews;
+
+    /// <summary>Storage bindings whose view format a shader cannot write (MetalV2Formats.IsShaderWritable).</summary>
+    public long UnwritableStorageViews => Interlocked.Read(ref _unwritableStorageViews);
+
+    /// <summary>
+    /// A storage binding needs a view format a shader can write. The request builders give a packed 16-bit image its
+    /// R16Uint twin (ViewFormatRules.PackedStorageFormat, which the translator packs and unpacks), and every other storage
+    /// view format is writable on an Apple GPU, so a view of a format that is not is a bug upstream of the cache: Metal
+    /// leaves the stores undefined (the validation layer refuses the binding). It is counted and reported, naming the uint
+    /// view it should have had; the binding is made as requested. Caller holds the lock.
+    /// </summary>
+    private void NoteStorageViewFormat(MetalCachedImage image, in ImageViewDescription view)
+    {
+        var format = MetalV2Formats.PixelFormat(view.Format);
+        if (MetalV2Formats.IsShaderWritable(format))
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _unwritableStorageViews);
+        MetalV2Diagnostics.WarnOnce(
+            $"unwritable-storage-view:{format}",
+            $"A storage binding asks for a view format no shader can write; its stores are undefined: view={view.Format} " +
+            $"(MTLPixelFormat {format}) image={image.Description.PixelFormat} uint view={MetalV2Formats.UintStorageFormat(format)} " +
+            $"address=0x{image.Description.Data.Address:X16}.");
+    }
+
     /// <summary>Makes sure the image's texture can be bound for a shader store. Caller holds the lock.</summary>
     private void EnsureStorageUsageLocked(MetalCachedImage image) =>
         EnsureTextureUsageLocked(image, Mtl.TextureUsageShaderWrite);

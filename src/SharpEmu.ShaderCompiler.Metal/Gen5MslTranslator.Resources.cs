@@ -427,15 +427,9 @@ public static partial class Gen5MslTranslator
                 var writes = false;
                 foreach (var resource in binding.Resources)
                 {
+                    // A packed 16-bit UNORM storage image is a uint class like any other (its texel is converted at
+                    // each access: Gen5MslTranslator.PackedImages.cs, PackPacked16Texel).
                     var image = info.Images[(int)resource];
-                    // SYNC-e0a109650 PORT: upstream 40d6eee47e binds a packed 16-bit UNORM storage image through a uint
-                    // view and packs/unpacks it in the shader (Gen5SpirvTranslator); this translator does not yet.
-                    if (GuestImageFormat.IsPacked16Unorm(image.ConversionFormat))
-                    {
-                        throw new NotSupportedException(
-                            $"storage image {resource} of packed 16-bit UNORM format {image.ConversionFormat} needs the packed storage emulation");
-                    }
-
                     reads |= image.Read || image.Atomic || atomic;
                     writes |= image.Written || image.Atomic || atomic;
                 }

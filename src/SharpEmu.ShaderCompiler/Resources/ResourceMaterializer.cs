@@ -3697,9 +3697,9 @@ public static partial class ResourceMaterializer
 
             var storage = baseImage.ResourceClass == ImageResourceClass.Storage;
             // Mip statistics eligibility is set in ApplyTo, not specialized (see there).
-            // SYNC-e0a109650 PORT: a packed 16-bit UNORM storage image (5_6_5, 1_5_5_5, 4_4_4_4) keeps its format as the
-            // conversion format and is bound through a uint view, which the shader packs and unpacks (upstream 40d6eee47e,
-            // Gen5SpirvTranslator). The MSL translator refuses such an image until it emulates it.
+            // A packed 16-bit UNORM storage image (5_6_5, 1_5_5_5, 4_4_4_4) keeps its format as the conversion format and
+            // is bound through an R16Uint view, which the shader packs and unpacks (upstream 40d6eee47e: Gen5SpirvTranslator,
+            // and Gen5MslTranslator.PackedImages.cs).
             var conversionFormat = storage && !baseImage.Atomic && GuestImageFormat.IsPacked16Unorm(format)
                 ? format
                 : ImageConversionFormat(format);
