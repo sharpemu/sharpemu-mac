@@ -9,11 +9,13 @@ SPDX-License-Identifier: GPL-2.0-or-later
                  x:Class="SharpEmu.GUI.SandboxWarningDialog"
                  SheetWidth="520">
   <StackPanel Margin="28" Spacing="14">
-    <TextBlock Classes="sheetTitle"
+    <TextBlock x:Name="TitleText"
+               Classes="sheetTitle"
                Text="{Binding [Sandbox.BlockedTitle], Source={x:Static local:Localization.Instance}}"
                TextWrapping="Wrap" />
 
-    <TextBlock Text="{Binding [Sandbox.BlockedMessage], Source={x:Static local:Localization.Instance}}"
+    <TextBlock x:Name="MessageText"
+               Text="{Binding [Sandbox.BlockedMessage], Source={x:Static local:Localization.Instance}}"
                TextWrapping="Wrap" />
 
     <StackPanel Margin="0,8,0,0"

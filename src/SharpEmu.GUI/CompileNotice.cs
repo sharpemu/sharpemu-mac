@@ -128,7 +128,9 @@ internal sealed class CompileNotice : Window
     private void Paint(SKCanvas canvas, Size size) => Draw(canvas, (float)size.Width, _palette, _text, _opacity, _time);
 
     // Draws the banner across the top of a surface width wide, faded in to opacity, its spinner turned for time.
-    internal static void Draw(SKCanvas canvas, float surfaceWidth, OverlayPalette palette, string text, double opacity, double time)
+    // mark: a steady dot in that colour in place of the spinner (the sandbox notice), or null for the spinner.
+    internal static void Draw(SKCanvas canvas, float surfaceWidth, OverlayPalette palette, string text, double opacity, double time,
+        SKColor? mark = null)
     {
         if (opacity <= 0)
         {
@@ -156,8 +158,16 @@ internal sealed class CompileNotice : Window
         painter.Outline(banner, radius, palette.Raised);
 
         var ring = SKRect.Create(banner.Left + pad, banner.MidY - spinner / 2, spinner, spinner);
-        using (var stroke = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = painter.U(2.5f), StrokeCap = SKStrokeCap.Round })
+        if (mark is { } markColor)
         {
+            using var fill = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = markColor };
+            canvas.DrawCircle(ring.MidX, ring.MidY, spinner * 0.32f, fill);
+            using var halo = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = painter.U(2f), Color = markColor.WithAlpha(0x55) };
+            canvas.DrawCircle(ring.MidX, ring.MidY, spinner * 0.5f - painter.U(1f), halo);
+        }
+        else
+        {
+            using var stroke = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = painter.U(2.5f), StrokeCap = SKStrokeCap.Round };
             ring.Inflate(-stroke.StrokeWidth / 2, -stroke.StrokeWidth / 2);
             stroke.Color = palette.Raised;
             canvas.DrawOval(ring, stroke);
@@ -176,9 +186,13 @@ internal sealed class CompileNotice : Window
     {
         _placedAt = _time;
         var width = (int)(Width * RenderScaling);
-        if (GameClientArea(_processId()) is { } client)
+        // macOS: the game window is the GPU host's (a child of the emulator) or the emulator's own.
+        var client = OperatingSystem.IsMacOS()
+            ? MacOverlayWindows.GameWindow(_processId(), RenderScaling)
+            : GameClientArea(_processId());
+        if (client is { } game)
         {
-            Position = new PixelPoint(client.X + (client.Width - width) / 2, client.Y);
+            Position = new PixelPoint(game.X + (game.Width - width) / 2, game.Y);
             return;
         }
 
@@ -229,6 +243,12 @@ internal sealed class CompileNotice : Window
 
     private void MakeClickThrough()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            MacOverlayWindows.MakeOverlay(this);
+            return;
+        }
+
         if (!OperatingSystem.IsWindows() || TryGetPlatformHandle() is not { } handle)
         {
             return;
