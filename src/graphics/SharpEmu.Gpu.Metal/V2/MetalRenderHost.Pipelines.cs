@@ -167,6 +167,10 @@ internal sealed partial class MetalRenderHost
         // When a pipeline was last made from it: only pipeline creation reads the library
         // and the function; a pipeline state keeps what it needs of them.
         public long LastUsedTicks;
+
+        // Compute pipeline builds holding Function on a compiler thread (PinModule): the shader
+        // cache bound keeps the module while there are any (ReleaseModule).
+        public int Builders;
     }
 
     private static readonly nint SelSetAttachmentPixelFormat = MetalNative.Selector("setPixelFormat:");
@@ -1668,12 +1672,57 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    // The library compile is waited for on the compiler thread too, not on the worker.
+    // The library compile is waited for on the compiler thread too, not on the worker. The module is pinned for the
+    // whole build (PinModule): the build reads its function there.
     private Func<MetalPipelineCompiler.Result> ComputePipelineBuild(ShaderProgram program, ulong hash) => () =>
     {
-        var module = RequireModule(program, onWorker: false);
-        return new MetalPipelineCompiler.Result(BuildComputePipelineState(module.Function, hash, module.ArchiveKey));
+        var module = PinModule(program);
+        try
+        {
+            WhileComputePipelineBuilds?.Invoke();
+            return new MetalPipelineCompiler.Result(BuildComputePipelineState(module.Function, hash, module.ArchiveKey));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref module.Builders);
+        }
     };
+
+    /// <summary>Runs in a compute pipeline build once its module is pinned, before its state is made; tests hold it.</summary>
+    internal Action? WhileComputePipelineBuilds { get; set; }
+
+    /// <summary>
+    /// The module of a compute pipeline build, built and kept until the build lowers <see cref="MetalShaderModule.Builders"/>.
+    /// The shader cache bound (TrimShaderCache, on the GPU worker between command buffers) releases modules only when no
+    /// compile is in flight, and that was enough while only the worker started compiles. A compile started where its dispatch
+    /// is resolved (TryStartComputePipeline: the command thread or a deferred dispatch worker) can start after that check
+    /// and read the function on a compiler thread while TrimModules releases it. Threads: the build's compiler thread (or a
+    /// caller that builds it itself, MetalPipelineCompiler.TryWait) raises the count under the module's lock; the worker's
+    /// ReleaseModule reads it under the same lock. Either the release came first, and RequireModule here builds the module
+    /// again (RebuildModule, under that lock as well), or the release sees the count and keeps the module, which a later
+    /// trim releases. The count is lowered without the lock when the build ends. Lock order: the module's lock is taken
+    /// alone here, and under it only what RebuildModule and ReleaseModule already take (the library table's gate); never
+    /// ShaderPipelineCache's gate (TryStartComputePipeline only queues the build) nor the module list's lock (TrimModules
+    /// lets go of it before it releases). The worker's own RequireModule takes nothing new.
+    /// </summary>
+    private MetalShaderModule PinModule(in ShaderProgram program)
+    {
+        var module = LookupModule(program);
+        lock (module)
+        {
+            Interlocked.Increment(ref module.Builders);
+        }
+
+        try
+        {
+            return RequireModule(program, onWorker: false);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref module.Builders);
+            throw;
+        }
+    }
 
     // The shared engine starts a dispatch's compute pipeline compile where it resolves the dispatch
     // (ShaderPipelineCache.StartComputePipeline, upstream e8f959ec4f): the command thread resolves ahead of the GPU worker
