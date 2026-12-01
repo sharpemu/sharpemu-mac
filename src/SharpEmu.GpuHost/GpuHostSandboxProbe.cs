@@ -1,0 +1,231 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using SharpEmu.HLE.Host.Sandbox;
+
+namespace SharpEmu.GpuHost;
+
+/// <summary>
+/// <c>SharpEmu.GpuHost --sandbox-probe &lt;title id&gt; [--deny-read &lt;path&gt;]... [--deny-write &lt;folder&gt;]... [--tcp &lt;port&gt;]</c>:
+/// the synthetic proof of the GPU host's profile. Creates the Metal device as the backend does, applies the profile
+/// (<see cref="SeatbeltSandbox.ConfineGpuHost"/>), then compiles an MSL library, builds a compute pipeline through
+/// Metal's compiler service, serialises a binary archive into the title's pipeline cache, and tries what the profile
+/// must refuse. Prints <c>probe.&lt;name&gt;=ok|denied|fail: ...</c> and exits 0 when every line matched.
+/// </summary>
+internal static unsafe class GpuHostSandboxProbe
+{
+    public const string Argument = "--sandbox-probe";
+
+    private const string Source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void probe_fill(device uint *output [[buffer(0)]], uint index [[thread_position_in_grid]])
+        {
+            output[index] = index * 3u + 1u;
+        }
+        """;
+
+    private static int _failures;
+
+    public static int Run(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine($"usage: {Argument} <title id> [--deny-read <path>]... [--deny-write <folder>]... [--tcp <port>]");
+            return 1;
+        }
+
+        var titleId = args[1];
+        var denyRead = new List<string>();
+        var denyWrite = new List<string>();
+        int? tcpPort = null;
+        for (var index = 2; index + 1 < args.Length; index += 2)
+        {
+            switch (args[index])
+            {
+                case "--deny-read": denyRead.Add(args[index + 1]); break;
+                case "--deny-write": denyWrite.Add(args[index + 1]); break;
+                case "--tcp": tcpPort = int.Parse(args[index + 1], System.Globalization.CultureInfo.InvariantCulture); break;
+                default:
+                    Console.Error.WriteLine($"[SANDBOX][ERROR] unknown probe argument {args[index]}");
+                    return 1;
+            }
+        }
+
+        var device = MTLCreateSystemDefaultDevice();
+        if (device == 0)
+        {
+            Console.Out.WriteLine("probe.device=fail: no Metal device");
+            return 1;
+        }
+
+        var cache = Path.Combine(
+            SandboxPlan.NormalizeRealPath(SharpEmu.Logging.SharpEmuPaths.DataRoot), "user", "pipeline_cache", SandboxTitleId.CacheSegment(titleId));
+        Directory.CreateDirectory(cache);
+        SeatbeltSandbox.ConfineGpuHost(titleId);
+
+        Expect("sandboxed", true, () => SeatbeltNative.IsCurrentProcessSandboxed() ? null : "sandbox_check says unconfined");
+        nint function = 0;
+        Expect("metal.library", true, () =>
+        {
+            nint error = 0;
+            var library = Send(device, Sel("newLibraryWithSource:options:error:"), NsString(Source), 0, ref error);
+            if (library == 0)
+            {
+                return "compile failed";
+            }
+
+            function = Send(library, Sel("newFunctionWithName:"), NsString("probe_fill"));
+            return function == 0 ? "no function" : null;
+        });
+        Expect("metal.pipeline", true, () =>
+        {
+            nint error = 0;
+            var pipeline = Send(device, Sel("newComputePipelineStateWithFunction:error:"), function, ref error);
+            return pipeline == 0 ? "pipeline failed" : null;
+        });
+        Expect("metal.binary-archive", true, () =>
+        {
+            nint error = 0;
+            var archiveDescriptor = Send(Send(Class("MTLBinaryArchiveDescriptor"), Sel("alloc")), Sel("init"));
+            var archive = Send(device, Sel("newBinaryArchiveWithDescriptor:error:"), archiveDescriptor, ref error);
+            if (archive == 0)
+            {
+                return "archive not created";
+            }
+
+            var pipelineDescriptor = Send(Send(Class("MTLComputePipelineDescriptor"), Sel("alloc")), Sel("init"));
+            Send(pipelineDescriptor, Sel("setComputeFunction:"), function);
+            if (SendBool(archive, Sel("addComputePipelineFunctionsWithDescriptor:error:"), pipelineDescriptor, ref error) == 0)
+            {
+                return "functions not added";
+            }
+
+            var path = Path.Combine(cache, $"sandbox-probe-{Environment.ProcessId}.metallib");
+            var url = Send(Class("NSURL"), Sel("fileURLWithPath:"), NsString(path));
+            if (SendBool(archive, Sel("serializeToURL:error:"), url, ref error) == 0)
+            {
+                return "serialize refused";
+            }
+
+            var written = File.Exists(path) && new FileInfo(path).Length > 0;
+            File.Delete(path);
+            return written ? null : "no archive file";
+        });
+        foreach (var path in denyRead)
+        {
+            Expect("read.outside " + path, false, () =>
+            {
+                if (Directory.Exists(path))
+                {
+                    _ = Directory.GetFileSystemEntries(path);
+                }
+                else
+                {
+                    using var stream = File.OpenRead(path);
+                }
+
+                return null;
+            });
+        }
+
+        foreach (var folder in denyWrite)
+        {
+            Expect("write.outside " + folder, false, () =>
+            {
+                File.WriteAllText(Path.Combine(folder, $"sandbox-probe-{Environment.ProcessId}.tmp"), "probe");
+                return null;
+            });
+        }
+
+        Expect("exec", false, () =>
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("/bin/ls") { UseShellExecute = false, RedirectStandardOutput = true });
+            process?.WaitForExit();
+            return null;
+        });
+        if (tcpPort is { } port)
+        {
+            Expect("net.tcp", false, () =>
+            {
+                using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                socket.Connect(new IPEndPoint(IPAddress.Loopback, port));
+                return null;
+            });
+        }
+
+        Console.Out.WriteLine($"probe.result={(_failures == 0 ? "ok" : $"{_failures} unexpected")}");
+        return _failures == 0 ? 0 : 1;
+    }
+
+    private static void Expect(string name, bool allowed, Func<string?> probe)
+    {
+        string outcome;
+        try
+        {
+            outcome = probe() is { } failure ? "fail: " + failure : "ok";
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException ||
+            exception is System.ComponentModel.Win32Exception { NativeErrorCode: 1 or 13 } ||
+            exception is SocketException { SocketErrorCode: SocketError.AccessDenied } ||
+            exception is SocketException { ErrorCode: 1 or 13 })
+        {
+            outcome = "denied";
+        }
+        catch (Exception exception)
+        {
+            outcome = $"fail: {exception.GetType().Name}: {exception.Message}";
+        }
+
+        if (outcome != (allowed ? "ok" : "denied"))
+        {
+            _failures++;
+        }
+
+        Console.Out.WriteLine($"probe.{name}={outcome}");
+    }
+
+    private static nint NsString(string value)
+    {
+        var utf8 = Marshal.StringToCoTaskMemUTF8(value);
+        try
+        {
+            return Send(Class("NSString"), Sel("stringWithUTF8String:"), utf8);
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(utf8);
+        }
+    }
+
+    private static nint Class(string name) => objc_getClass(name);
+
+    private static nint Sel(string name) => sel_registerName(name);
+
+    [DllImport("/System/Library/Frameworks/Metal.framework/Metal")]
+    private static extern nint MTLCreateSystemDefaultDevice();
+
+    [DllImport("/usr/lib/libobjc.A.dylib", CharSet = CharSet.Ansi)]
+    private static extern nint objc_getClass(string name);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", CharSet = CharSet.Ansi)]
+    private static extern nint sel_registerName(string name);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static extern nint Send(nint receiver, nint selector);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static extern nint Send(nint receiver, nint selector, nint argument);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static extern nint Send(nint receiver, nint selector, nint argument, ref nint error);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static extern nint Send(nint receiver, nint selector, nint argument0, nint argument1, ref nint error);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static extern byte SendBool(nint receiver, nint selector, nint argument, ref nint error);
+}

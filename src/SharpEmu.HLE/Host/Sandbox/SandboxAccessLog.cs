@@ -4,7 +4,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.Versioning;
 
-namespace SharpEmu.HLE.Host.Windows;
+namespace SharpEmu.HLE.Host.Sandbox;
 
 /// <summary>
 /// Logs the host paths a sandboxed guest could not access, once per path and for a bounded number of paths. It
@@ -27,7 +27,7 @@ public static class SandboxAccessLog
     /// <summary>Call where an UnauthorizedAccessException on a host path becomes a guest errno.</summary>
     public static void ReportBlocked(string? hostPath)
     {
-        if (string.IsNullOrEmpty(hostPath) || !(SandboxOverride ?? InsideSandbox.Value) || Logged.Count >= MaxLoggedPaths)
+        if (string.IsNullOrEmpty(hostPath) || !(SandboxOverride ?? InsideSandboxNow) || Logged.Count >= MaxLoggedPaths)
         {
             return;
         }
@@ -52,9 +52,17 @@ public static class SandboxAccessLog
         return first >= 0 && last > first + 1 ? message[(first + 1)..last] : message;
     }
 
+    // macOS asks each time until the profile is on: the process confines itself after startup, and the paths it
+    // could not open before that were not blocked by the sandbox.
+    private static bool InsideSandboxNow =>
+        OperatingSystem.IsMacOS() ? SeatbeltSandbox.IsConfined && SeatbeltNative.IsCurrentProcessSandboxed() : InsideSandbox.Value;
+
+    /// <summary>Blocked paths reported so far (each counted once).</summary>
+    public static int BlockedPathCount => Logged.Count;
+
     private static bool DetectSandbox() =>
         OperatingSystem.IsWindows() && IsAppContainer();
 
     [SupportedOSPlatform("windows")]
-    private static bool IsAppContainer() => WindowsAppContainerSandbox.IsCurrentProcessAppContainer();
+    private static bool IsAppContainer() => SharpEmu.HLE.Host.Windows.WindowsAppContainerSandbox.IsCurrentProcessAppContainer();
 }

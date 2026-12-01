@@ -4,7 +4,7 @@
 using System.Text.Json;
 using SharpEmu.HLE.FileSystem;
 
-namespace SharpEmu.HLE.Host.Windows;
+namespace SharpEmu.HLE.Host.Sandbox;
 
 /// <summary>
 /// The title id of the game the launcher is about to start, read the way the runtime reads it (sce_sys/param.json,

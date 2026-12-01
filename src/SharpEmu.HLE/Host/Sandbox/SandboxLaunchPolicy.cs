@@ -1,12 +1,12 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-namespace SharpEmu.HLE.Host.Windows;
+namespace SharpEmu.HLE.Host.Sandbox;
 
 /// <summary>
 /// Whether a GUI launch runs in the sandbox. Precedence: an explicit <c>SHARPEMU_SANDBOX=0</c> / <c>=1</c> in the
 /// environment wins, then the GUI setting (default off). The command line does not use this: for it the sandbox
-/// stays opt-in (<see cref="WindowsAppContainerSandbox.IsRequested"/>).
+/// stays opt-in (<see cref="SharpEmu.HLE.Host.Windows.WindowsAppContainerSandbox.IsRequested"/>).
 /// </summary>
 public static class SandboxLaunchPolicy
 {

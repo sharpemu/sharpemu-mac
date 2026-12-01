@@ -334,7 +334,7 @@ internal static class AmprFileRegistry
             {
                 if (exception is UnauthorizedAccessException denied)
                 {
-                    SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(denied);
+                    SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(denied);
                 }
 
                 // The walk is an opportunistic warm-up reached synchronously from

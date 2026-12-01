@@ -95,7 +95,7 @@ public sealed class ApplicationSettings
 
     /// <summary>
     /// Run games in a Windows AppContainer sandbox (Windows only). Off by default; SHARPEMU_SANDBOX=0/1 in the
-    /// environment overrides it (<c>SharpEmu.HLE.Host.Windows.SandboxLaunchPolicy</c>).
+    /// environment overrides it (<c>SharpEmu.HLE.Host.Sandbox.SandboxLaunchPolicy</c>).
     /// </summary>
     public bool RunInSandbox { get; set; }
 

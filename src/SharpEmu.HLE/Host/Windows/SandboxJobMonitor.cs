@@ -4,6 +4,8 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
+using SharpEmu.HLE.Host.Sandbox;
+
 namespace SharpEmu.HLE.Host.Windows;
 
 /// <summary>

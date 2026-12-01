@@ -8,6 +8,7 @@ using SharpEmu.GnmMode;
 using SharpEmu.HLE;
 using SharpEmu.HLE.FileSystem;
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.Host.Sandbox;
 using SharpEmu.HLE.Host.Windows;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.Logging;
@@ -79,7 +80,8 @@ internal static partial class Program
         // Keep the result for RunEmulator so settings and relative paths are resolved once.
         if (args.Length > 0 &&
             args[0] != SharpEmu.Core.Diagnostics.WindowsCrashCapture.HelperArgument &&
-            args[0] != Updater.ApplyArgument)
+            args[0] != Updater.ApplyArgument &&
+            args[0] != SharpEmu.CLI.SandboxProbe.Argument)
         {
             var launchArgs = NormalizeInternalArguments(args, out _)
                 .Where(argument => !argument.StartsWith(GnmLoadExecSession.ArgumentPrefix, StringComparison.Ordinal))
@@ -111,6 +113,10 @@ internal static partial class Program
 
         if (args.Length > 0 && args[0] == SharpEmu.Core.Diagnostics.WindowsCrashCapture.HelperArgument)
             return SharpEmu.Core.Diagnostics.WindowsCrashCapture.RunHelper(args);
+
+        // --sandbox-probe <eboot> ...: applies the macOS guest sandbox to this process and tests it (SandboxProbe).
+        if (args.Length > 0 && args[0] == SharpEmu.CLI.SandboxProbe.Argument)
+            return SharpEmu.CLI.SandboxProbe.Run(args);
 
         if (startupGc is not null && _preparedLaunch is not null)
         {
@@ -178,13 +184,34 @@ internal static partial class Program
     private static extern unsafe int Execve(string executable, nint* arguments, nint* environment);
 
     // --sandbox-cleanup: revokes what SHARPEMU_SANDBOX=1 launches granted to the AppContainer profile and deletes it.
+    // On macOS nothing persists (a Seatbelt profile lives and dies with its process): only the sandbox temp folder goes.
     private static int RunSandboxCleanup()
     {
         EnsureCliConsole();
         UseUtf8ConsoleOutput();
+        if (OperatingSystem.IsMacOS())
+        {
+            var temp = SharpEmu.Logging.SharpEmuPaths.UserPath("sandbox-temp");
+            try
+            {
+                if (Directory.Exists(temp))
+                {
+                    Directory.Delete(temp, recursive: true);
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"[SANDBOX][ERROR] Could not delete {temp}: {exception.Message}");
+                return 1;
+            }
+
+            Console.Out.WriteLine($"The macOS sandbox keeps no grants or profiles on disk; removed {temp}.");
+            return 0;
+        }
+
         if (!OperatingSystem.IsWindows())
         {
-            Console.Error.WriteLine("[SANDBOX][ERROR] The sandbox exists on Windows only.");
+            Console.Error.WriteLine("[SANDBOX][ERROR] The sandbox exists on Windows and macOS only.");
             return 1;
         }
 
@@ -465,8 +492,47 @@ internal static partial class Program
 
         Log.Debug("Creating runtime...");
 
+        // SHARPEMU_SANDBOX=1 on macOS: plan the launch now, before the runtime reads any path; the profile goes on in
+        // SharpEmuRuntime.Run, after the GPU host started and before the first guest instruction.
+        if (OperatingSystem.IsMacOS() && SeatbeltSandbox.IsRequested)
+        {
+            try
+            {
+                SeatbeltSandbox.PrepareGuest(SeatbeltSandbox.GuestInputs(ebootPath, logFilePath));
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine($"[SANDBOX][ERROR] Could not set up the sandbox: {exception.Message}");
+                return 5;
+            }
+
+            if (debugServerEnabled)
+            {
+                Console.Error.WriteLine("[SANDBOX][WARN] The sandbox refuses network access: the debug server accepts no connection once the game runs.");
+            }
+
+#if SHARPEMU_GPU_METAL
+            // The guest profile refuses process starts: the GPU host must be running before it goes on.
+            SeatbeltSandbox.BeforeGuestConfine = static () =>
+            {
+                _ = SharpEmu.Libs.Gpu.GuestGpu.Current;
+                if (SharpEmu.GpuSplit.SplitGpuComposition.Session is not { IsAlive: true })
+                {
+                    throw new InvalidOperationException("the GPU host is not running, and the sandbox cannot start it later");
+                }
+            };
+#endif
+        }
+
         // The crash helper is a second process, which the sandbox job refuses (and reports as a blocked game action).
-        if (OperatingSystem.IsWindows() && WindowsAppContainerSandbox.IsCurrentProcessAppContainer())
+        if (OperatingSystem.IsMacOS() && SeatbeltSandbox.IsRequested)
+        {
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CRASH_CAPTURE") == "1")
+            {
+                Console.Error.WriteLine("[CRASH][WARN] Crash capture is not available in the sandbox; launch without SHARPEMU_SANDBOX=1 to capture dumps.");
+            }
+        }
+        else if (OperatingSystem.IsWindows() && WindowsAppContainerSandbox.IsCurrentProcessAppContainer())
         {
             if (Environment.GetEnvironmentVariable("SHARPEMU_CRASH_CAPTURE") == "1")
             {
@@ -710,10 +776,22 @@ internal static partial class Program
             Environment.GetEnvironmentVariable("SHARPEMU_SANDBOX"), "1", StringComparison.Ordinal);
         if (!OperatingSystem.IsWindows())
         {
-            if (sandboxRequested)
+            // macOS: this process confines itself (SeatbeltSandbox), with the GPU in its own process: the guest
+            // profile has no window server or GPU in it.
+            if (sandboxRequested && OperatingSystem.IsMacOS() &&
+                !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GPU_PROCESS"), "1", StringComparison.Ordinal))
             {
                 childExitCode = 5;
-                Console.Error.WriteLine("[ERROR] SHARPEMU_SANDBOX=1 needs Windows; refusing to run without the sandbox.");
+                Console.Error.WriteLine(
+                    "[SANDBOX][ERROR] SHARPEMU_SANDBOX=1 needs the GPU in its own process (SHARPEMU_GPU_PROCESS=1, the default on " +
+                    "Apple silicon with the GPU host beside the emulator); refusing to run without the sandbox.");
+                return true;
+            }
+
+            if (sandboxRequested && !OperatingSystem.IsMacOS())
+            {
+                childExitCode = 5;
+                Console.Error.WriteLine("[ERROR] SHARPEMU_SANDBOX=1 needs Windows or macOS; refusing to run without the sandbox.");
                 return true;
             }
 

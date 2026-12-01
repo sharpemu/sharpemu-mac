@@ -6,7 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using SharpEmu.HLE.FileSystem;
 
-namespace SharpEmu.HLE.Host.Windows;
+namespace SharpEmu.HLE.Host.Sandbox;
 
 public enum SandboxAccess
 {
@@ -17,6 +17,23 @@ public enum SandboxAccess
     /// granted subfolders (user/savedata) answer "exists" instead of "access denied" when the runtime creates it.
     /// </summary>
     AttributesOnly = -1,
+    /// <summary>
+    /// Nothing at or below this folder, although a folder above it is granted; entries the plan lists inside it are
+    /// reachable again. Seatbelt plans only (its rules are ordered, the last match wins): the fork keeps every title's
+    /// devkit mounts under the writable logs folder, and this keeps the other titles' ones out of reach.
+    /// </summary>
+    Hidden = -2,
+}
+
+/// <summary>
+/// How the plan is enforced. An AppContainer (Windows) is granted per object through access control entries and gets
+/// the game archive as an inherited handle; Seatbelt (macOS) matches resolved paths, so the plan names real paths,
+/// grants the archive by path and points <c>TMPDIR</c> at the sandbox temp folder.
+/// </summary>
+public enum SandboxConfinement
+{
+    AppContainer,
+    Seatbelt,
 }
 
 /// <summary>One path the sandboxed emulator may touch and how. A file entry covers that file alone.</summary>
@@ -30,6 +47,7 @@ public sealed record SandboxFolder(
     {
         SandboxAccess.ReadWrite => "RW+Low",
         SandboxAccess.AttributesOnly => "attrs",
+        SandboxAccess.Hidden => "hidden",
         _ => "RX",
     };
 }
@@ -41,13 +59,20 @@ public sealed record SandboxFolder(
 /// <param name="LogFilePath">The log file the child mirrors its console into, when it opens one.</param>
 /// <param name="Arguments">The child's command line, searched for the GNM session file.</param>
 /// <param name="GetVariable">Reads the environment variables the child will inherit.</param>
+/// <param name="Confinement">The mechanism that enforces the plan.</param>
+/// <param name="RuntimeDirectories">
+/// Folders of the .NET runtime the process loads from when it is not inside the emulator folder (a framework-dependent
+/// development build). Read and execute.
+/// </param>
 public sealed record SandboxInputs(
     string ExecutableDirectory,
     string DataRoot,
     string? EbootPath,
     string? LogFilePath,
     IReadOnlyList<string> Arguments,
-    Func<string, string?> GetVariable);
+    Func<string, string?> GetVariable,
+    SandboxConfinement Confinement = SandboxConfinement.AppContainer,
+    IReadOnlyList<string>? RuntimeDirectories = null);
 
 /// <summary>
 /// The folders an AppContainer child gets and the environment that makes it use exactly those folders. Inside the
@@ -76,7 +101,12 @@ public sealed record SandboxPlan(
         ("SHARPEMU_SHADER_ANALYSIS_CACHE_PATH", "shader analysis cache"),
         ("SHARPEMU_AMPR_INDEX_CACHE", "APR index cache"),
         ("__GL_SHADER_DISK_CACHE_PATH", "driver shader cache"),
+        ("SHARPEMU_SHADER_MSL_DUMP_DIR", "MSL dumps"),
+        ("SHARPEMU_METAL_V2_FLIP_THUMB_DIR", "flip thumbnails"),
     ];
+
+    /// <summary>The folder named by <c>TMPDIR</c> (Seatbelt) or <c>TEMP</c>/<c>TMP</c> (AppContainer).</summary>
+    public const string SeatbeltTempVariable = "TMPDIR";
 
     /// <summary>
     /// The launch error when the game the launcher was given does not exist, else null. Without it a missing .zar would
@@ -95,8 +125,12 @@ public sealed record SandboxPlan(
 
     public static SandboxPlan Build(SandboxInputs inputs)
     {
-        var executableDirectory = Normalize(inputs.ExecutableDirectory);
-        var dataRoot = Normalize(inputs.DataRoot);
+        var seatbelt = inputs.Confinement == SandboxConfinement.Seatbelt;
+        // Seatbelt compares the resolved path of the file being opened, so every planned path is resolved first
+        // (/tmp is /private/tmp, a games folder may be a link to another volume).
+        Func<string, string> normalize = seatbelt ? NormalizeRealPath : Normalize;
+        var executableDirectory = normalize(inputs.ExecutableDirectory);
+        var dataRoot = normalize(inputs.DataRoot);
         var userDirectory = System.IO.Path.Combine(dataRoot, "user");
         var tempDirectory = System.IO.Path.Combine(userDirectory, "sandbox-temp");
         var builder = new Builder();
@@ -104,14 +138,32 @@ public sealed record SandboxPlan(
 
         var inheritedFiles = new List<string>();
         builder.Add(executableDirectory, SandboxAccess.ReadExecute, "emulator folder");
-        var game = AddGame(builder, inputs, executableDirectory, inheritedFiles);
+        if (seatbelt)
+        {
+            // Inside SharpEmu.app the executable folder is Contents/MacOS: the bundle's resources and frameworks are
+            // read too. A framework-dependent build loads the runtime from the dotnet folder.
+            if (FindBundleRoot(executableDirectory) is { } bundle)
+            {
+                builder.Add(bundle, SandboxAccess.ReadExecute, "app bundle");
+            }
+
+            foreach (var runtime in inputs.RuntimeDirectories ?? [])
+            {
+                if (!string.IsNullOrWhiteSpace(runtime))
+                {
+                    builder.Add(normalize(runtime), SandboxAccess.ReadExecute, ".NET runtime");
+                }
+            }
+        }
+
+        var game = AddGame(builder, inputs, normalize, inheritedFiles);
 
         // Everything the emulator keeps (settings read, saves, caches, logs, mods, temp) lives under user/. The data
         // root itself is not granted: it may be the emulator folder (read-only here) or a folder of the user's own.
         // The folders keyed by title id are granted for the launched game only, so a game cannot read or damage the
         // saves of another one; without a title id the whole folder is granted, as before.
         var userWarnings = new List<string>();
-        AddUserFolders(builder, inputs, userDirectory, game, userWarnings);
+        AddUserFolders(builder, inputs, userDirectory, game, userWarnings, normalize);
         if (!string.Equals(dataRoot, executableDirectory, StringComparison.OrdinalIgnoreCase) &&
             System.IO.Path.Combine(dataRoot, "gui-settings.json") is { } settingsFile && File.Exists(settingsFile))
         {
@@ -120,10 +172,13 @@ public sealed record SandboxPlan(
 
         foreach (var (name, purpose) in WritableDirectoryVariables)
         {
-            var value = inputs.GetVariable(name);
-            if (!string.IsNullOrWhiteSpace(value) && value != "0")
+            var value = inputs.GetVariable(name)?.Trim();
+            // The dump switches also take on/off words, which name no folder (on means a folder under logs).
+            if (!string.IsNullOrWhiteSpace(value) && value is not ("0" or "1") &&
+                !value.Equals("true", StringComparison.OrdinalIgnoreCase) && !value.Equals("false", StringComparison.OrdinalIgnoreCase) &&
+                !value.Equals("on", StringComparison.OrdinalIgnoreCase) && !value.Equals("off", StringComparison.OrdinalIgnoreCase))
             {
-                builder.Add(Normalize(value), SandboxAccess.ReadWrite, $"{name}: {purpose}");
+                builder.Add(normalize(value), SandboxAccess.ReadWrite, $"{name}: {purpose}");
             }
         }
 
@@ -131,7 +186,7 @@ public sealed record SandboxPlan(
         // siblings sit beside it.
         if (inputs.GetVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH") is { } cachePath && !string.IsNullOrWhiteSpace(cachePath))
         {
-            var directory = System.IO.Path.GetDirectoryName(Normalize(System.Environment.ExpandEnvironmentVariables(cachePath)));
+            var directory = System.IO.Path.GetDirectoryName(normalize(System.Environment.ExpandEnvironmentVariables(cachePath)));
             if (!string.IsNullOrEmpty(directory))
             {
                 builder.Add(directory, SandboxAccess.ReadWrite, "SHARPEMU_VK_PIPELINE_CACHE_PATH: pipeline cache");
@@ -139,7 +194,7 @@ public sealed record SandboxPlan(
         }
 
         if (!string.IsNullOrWhiteSpace(inputs.LogFilePath) &&
-            System.IO.Path.GetDirectoryName(Normalize(inputs.LogFilePath)) is { Length: > 0 } logDirectory)
+            System.IO.Path.GetDirectoryName(normalize(inputs.LogFilePath)) is { Length: > 0 } logDirectory)
         {
             builder.Add(logDirectory, SandboxAccess.ReadWrite, "log file");
         }
@@ -150,14 +205,22 @@ public sealed record SandboxPlan(
         {
             const string sessionPrefix = "--gnm-session=";
             if (argument.StartsWith(sessionPrefix, StringComparison.Ordinal) &&
-                System.IO.Path.GetDirectoryName(Normalize(argument[sessionPrefix.Length..])) is { Length: > 0 } sessionDirectory)
+                System.IO.Path.GetDirectoryName(normalize(argument[sessionPrefix.Length..])) is { Length: > 0 } sessionDirectory)
             {
                 builder.Add(sessionDirectory, SandboxAccess.ReadWrite, "GNM LoadExec session");
             }
         }
 
-        environment["TEMP"] = tempDirectory;
-        environment["TMP"] = tempDirectory;
+        if (seatbelt)
+        {
+            environment[SeatbeltTempVariable] = tempDirectory;
+        }
+        else
+        {
+            environment["TEMP"] = tempDirectory;
+            environment["TMP"] = tempDirectory;
+        }
+
         environment[UserDirectoryVariable] = dataRoot;
         // Without it the child would look for the cache in %LOCALAPPDATA%, which the container hides.
         if (string.IsNullOrWhiteSpace(inputs.GetVariable("SHARPEMU_AMPR_INDEX_CACHE")))
@@ -174,17 +237,95 @@ public sealed record SandboxPlan(
 
         if (inputs.GetVariable("SHARPEMU_CRASH_CAPTURE") == "1")
         {
-            warnings.Add("SHARPEMU_CRASH_CAPTURE=1: the crash helper process cannot start under the one-process job limit");
+            warnings.Add(seatbelt
+                ? "SHARPEMU_CRASH_CAPTURE=1: the crash helper process cannot start, the sandbox refuses every process start"
+                : "SHARPEMU_CRASH_CAPTURE=1: the crash helper process cannot start under the one-process job limit");
         }
 
         return new SandboxPlan(builder.Folders, environment, tempDirectory, warnings, inheritedFiles);
+    }
+
+    /// <summary>
+    /// The plan of the GPU host (process B of the split, Seatbelt only). It renders guest-controlled command streams
+    /// and shaders, so it gets its own, smaller set: no game files and no save data, its executable and runtime, the
+    /// title's shader caches, the logs, the sandbox temp folder and the Metal compiler's cache.
+    /// </summary>
+    public static SandboxPlan BuildGpuHost(
+        SandboxInputs inputs, string? titleId, IReadOnlyList<string> metalCacheDirectories, string? executablePath = null)
+    {
+        var executableDirectory = NormalizeRealPath(inputs.ExecutableDirectory);
+        var userDirectory = System.IO.Path.Combine(NormalizeRealPath(inputs.DataRoot), "user");
+        var tempDirectory = System.IO.Path.Combine(userDirectory, "sandbox-temp");
+        var builder = new Builder();
+        builder.Add(executableDirectory, SandboxAccess.ReadExecute, "GPU host folder");
+        // The host may run through a copy of its apphost named after the game (user/launchers/<title>), whose app
+        // path points back at the folder above.
+        if (!string.IsNullOrWhiteSpace(executablePath) &&
+            System.IO.Path.GetDirectoryName(NormalizeRealPath(executablePath)) is { Length: > 0 } launcherDirectory)
+        {
+            builder.Add(launcherDirectory, SandboxAccess.ReadExecute, "GPU host launcher");
+        }
+
+        if (FindBundleRoot(executableDirectory) is { } bundle)
+        {
+            builder.Add(bundle, SandboxAccess.ReadExecute, "app bundle");
+        }
+
+        foreach (var runtime in inputs.RuntimeDirectories ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(runtime))
+            {
+                builder.Add(NormalizeRealPath(runtime), SandboxAccess.ReadExecute, ".NET runtime");
+            }
+        }
+
+        var cacheSegment = titleId is { Length: > 0 } ? SandboxTitleId.CacheSegment(titleId) : null;
+        builder.Add(
+            cacheSegment is null ? System.IO.Path.Combine(userDirectory, "pipeline_cache")
+                : System.IO.Path.Combine(userDirectory, "pipeline_cache", cacheSegment),
+            SandboxAccess.ReadWrite,
+            cacheSegment is null ? "pipeline caches" : $"pipeline cache of {titleId}");
+        builder.Add(System.IO.Path.Combine(userDirectory, "shader_seeds"), SandboxAccess.ReadWrite, "shader seeds");
+        var logsRoot = inputs.GetVariable("SHARPEMU_LOG_DIR") is { } logDirectory && !string.IsNullOrWhiteSpace(logDirectory)
+            ? NormalizeRealPath(logDirectory)
+            : System.IO.Path.Combine(userDirectory, "logs");
+        builder.Add(System.IO.Path.Combine(logsRoot, "game_logs"), SandboxAccess.Hidden, "game logs (guest process only)");
+        builder.Add(logsRoot, SandboxAccess.ReadWrite, "logs");
+        builder.Add(tempDirectory, SandboxAccess.ReadWrite, "sandbox temp");
+        foreach (var metalCache in metalCacheDirectories)
+        {
+            builder.Add(NormalizeRealPath(metalCache), SandboxAccess.ReadWrite, "Metal compiler cache");
+        }
+
+        if (!string.IsNullOrWhiteSpace(inputs.LogFilePath) &&
+            System.IO.Path.GetDirectoryName(NormalizeRealPath(inputs.LogFilePath)) is { Length: > 0 } logFileDirectory)
+        {
+            builder.Add(logFileDirectory, SandboxAccess.ReadWrite, "log file");
+        }
+
+        foreach (var (name, purpose) in WritableDirectoryVariables)
+        {
+            if (name is "SHARPEMU_SHADER_ANALYSIS_CACHE_PATH" or "SHARPEMU_SHADER_MSL_DUMP_DIR" or "SHARPEMU_METAL_V2_FLIP_THUMB_DIR" &&
+                inputs.GetVariable(name)?.Trim() is { Length: > 1 } value &&
+                !value.Equals("true", StringComparison.OrdinalIgnoreCase) && !value.Equals("on", StringComparison.OrdinalIgnoreCase) &&
+                !value.Equals("off", StringComparison.OrdinalIgnoreCase) && !value.Equals("false", StringComparison.OrdinalIgnoreCase))
+            {
+                builder.Add(NormalizeRealPath(value), SandboxAccess.ReadWrite, $"{name}: {purpose}");
+            }
+        }
+
+        var environment = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [SeatbeltTempVariable] = tempDirectory,
+        };
+        return new SandboxPlan(builder.Folders, environment, tempDirectory, builder.Warnings, []);
     }
 
     public string Describe()
     {
         var text = new StringBuilder();
         text.Append(string.Join("; ", Folders.Select(folder => folder.Describe())));
-        text.Append("; TEMP=TMP=").Append(TempDirectory);
+        text.Append(Environment.ContainsKey(SeatbeltTempVariable) ? "; TMPDIR=" : "; TEMP=TMP=").Append(TempDirectory);
         foreach (var file in InheritedFiles)
         {
             text.Append("; handle ").Append(file).Append(" (game archive, opened by the launcher)");
@@ -203,11 +344,23 @@ public sealed record SandboxPlan(
 
     // Folders of user/ the runtime writes (or reads) directly. Each one is created by the launcher when it is writable.
     private static void AddUserFolders(
-        Builder builder, SandboxInputs inputs, string userDirectory, GameInfo game, List<string> warnings)
+        Builder builder, SandboxInputs inputs, string userDirectory, GameInfo game, List<string> warnings,
+        Func<string, string> normalize)
     {
+        var seatbelt = inputs.Confinement == SandboxConfinement.Seatbelt;
+        // The fork keeps every log, trace and dump under one logs folder (SharpEmuPaths.LogsRoot), the per-title
+        // devkit mounts (/hostapp, /devlog, /host) included: <logs>/game_logs/<title>.
+        var logsRoot = inputs.GetVariable("SHARPEMU_LOG_DIR") is { } logDirectory && !string.IsNullOrWhiteSpace(logDirectory)
+            ? normalize(logDirectory)
+            : System.IO.Path.Combine(userDirectory, "logs");
         if (game.TitleId is not { } titleId)
         {
             builder.Add(userDirectory, SandboxAccess.ReadWrite, "user data: saves, caches, logs, mods, temp");
+            if (!IsUnder(userDirectory, logsRoot))
+            {
+                builder.Add(logsRoot, SandboxAccess.ReadWrite, "logs");
+            }
+
             warnings.Add("The title id of the game could not be read (no sce_sys/param.json with a titleId): " +
                 "the whole user folder is writable, so the saves of other games are reachable");
             return;
@@ -232,12 +385,34 @@ public sealed record SandboxPlan(
             builder.Add(User("pipeline_cache", cacheSegment), SandboxAccess.ReadWrite, $"pipeline cache of {titleId}");
         }
 
-        builder.Add(User("game_logs", cacheSegment), SandboxAccess.ReadWrite, $"game logs of {titleId}");
+        var gameLogs = System.IO.Path.Combine(logsRoot, "game_logs");
+        if (seatbelt)
+        {
+            builder.Add(gameLogs, SandboxAccess.Hidden, "game logs of other titles");
+        }
+
+        builder.Add(System.IO.Path.Combine(gameLogs, cacheSegment), SandboxAccess.ReadWrite, $"game logs of {titleId}");
         builder.Add(User("temp", game.AppName ?? "default"), SandboxAccess.ReadWrite, "per-game scratch (/download0)");
-        builder.Add(User("logs"), SandboxAccess.ReadWrite, "logs");
+        builder.Add(logsRoot, SandboxAccess.ReadWrite, "logs");
         builder.Add(User("sandbox-temp"), SandboxAccess.ReadWrite, "sandbox temp");
         builder.Add(User("ampr-index"), SandboxAccess.ReadWrite, "APR index cache");
         builder.Add(User("redzone_cache"), SandboxAccess.ReadWrite, "patched code cache");
+        if (seatbelt)
+        {
+            // The GPU process's static shader plan, and the overlay layouts the in-game editor saves.
+            builder.Add(User("shader_seeds"), SandboxAccess.ReadWrite, "shader seeds");
+            builder.Add(User("overlay"), SandboxAccess.ReadWrite, "overlay layouts");
+            // Per-game settings the runtime reads (custom_configs/<title>.json, game_defaults.json).
+            if (Directory.Exists(User("custom_configs")))
+            {
+                builder.Add(User("custom_configs"), SandboxAccess.ReadExecute, "per-game settings");
+            }
+
+            if (File.Exists(User("game_defaults.json")))
+            {
+                builder.Add(User("game_defaults.json"), SandboxAccess.ReadExecute, "per-game defaults", isFile: true);
+            }
+        }
 
         // Read by the runtime, written by the launcher.
         foreach (var directory in new[] { User("mods"), User("patches") })
@@ -255,20 +430,31 @@ public sealed record SandboxPlan(
     }
 
     private static GameInfo AddGame(
-        Builder builder, SandboxInputs inputs, string executableDirectory, List<string> inheritedFiles)
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, List<string> inheritedFiles)
     {
+        var seatbelt = inputs.Confinement == SandboxConfinement.Seatbelt;
+        var dataRoot = normalize(inputs.DataRoot);
         string? app0Root = null;
         string? archiveName = null;
         if (!string.IsNullOrWhiteSpace(inputs.EbootPath))
         {
-            var ebootPath = System.IO.Path.GetFullPath(inputs.EbootPath);
-            if (ZArchive.IsArchivePath(ebootPath))
+            var ebootPath = seatbelt ? normalize(inputs.EbootPath) : System.IO.Path.GetFullPath(inputs.EbootPath);
+            if (ZArchive.IsArchivePath(ebootPath) || (seatbelt && ZArchiveCache.IsMountablePath(ebootPath)))
             {
-                // The launcher opens the archive and the child reads it through the inherited handle: no ACE, so it
-                // works on any drive. The runtime mounts it at a folder under user/zar-cache beside the executable.
-                inheritedFiles.Add(ebootPath);
+                // AppContainer: the launcher opens the archive and the child reads it through the inherited handle (no
+                // ACE, so it works on any drive). Seatbelt matches paths on any file system: the archive is granted by
+                // path. The runtime mounts it at a folder under the data root's user/zar-cache (ZArchiveCache).
+                if (seatbelt)
+                {
+                    builder.Add(ebootPath, SandboxAccess.ReadExecute, "game archive", isFile: true, isGame: true);
+                }
+                else
+                {
+                    inheritedFiles.Add(ebootPath);
+                }
+
                 archiveName = System.IO.Path.GetFileNameWithoutExtension(ebootPath);
-                builder.Add(System.IO.Path.Combine(executableDirectory, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
+                builder.Add(System.IO.Path.Combine(dataRoot, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
             }
             else if (System.IO.Path.GetDirectoryName(ebootPath) is { Length: > 0 } gameDirectory)
             {
@@ -287,7 +473,7 @@ public sealed record SandboxPlan(
 
         if (inputs.GetVariable("SHARPEMU_APP0_DIR") is { } configuredApp0 && !string.IsNullOrWhiteSpace(configuredApp0))
         {
-            app0Root = Normalize(configuredApp0);
+            app0Root = normalize(configuredApp0);
             builder.Add(app0Root, SandboxAccess.ReadExecute, "SHARPEMU_APP0_DIR", isGame: true);
         }
 
@@ -295,10 +481,10 @@ public sealed record SandboxPlan(
         var addcont = inputs.GetVariable("SHARPEMU_ADDCONT_DIR");
         if (!string.IsNullOrWhiteSpace(addcont))
         {
-            builder.Add(Normalize(addcont), SandboxAccess.ReadExecute, "SHARPEMU_ADDCONT_DIR");
+            builder.Add(normalize(addcont), SandboxAccess.ReadExecute, "SHARPEMU_ADDCONT_DIR");
         }
         else if (app0Root is not null &&
-            Normalize(System.IO.Path.Combine(app0Root, "..", "addcont")) is { } sibling && Directory.Exists(sibling))
+            normalize(System.IO.Path.Combine(app0Root, "..", "addcont")) is { } sibling && Directory.Exists(sibling))
         {
             builder.Add(sibling, SandboxAccess.ReadExecute, "add-on content");
         }
@@ -320,6 +506,46 @@ public sealed record SandboxPlan(
 
     private static string Normalize(string path) =>
         System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(path));
+
+    /// <summary>
+    /// The full path with every link resolved, as the kernel sees it when Seatbelt checks an access. A path that does
+    /// not exist yet is resolved up to its deepest existing folder and the rest appended.
+    /// </summary>
+    public static string NormalizeRealPath(string path)
+    {
+        var full = Normalize(path);
+        var missing = new Stack<string>();
+        var existing = full;
+        while (!Directory.Exists(existing) && !File.Exists(existing) &&
+            System.IO.Path.GetDirectoryName(existing) is { Length: > 0 } parent)
+        {
+            missing.Push(System.IO.Path.GetFileName(existing));
+            existing = parent;
+        }
+
+        var resolved = SeatbeltNative.RealPath(existing) ?? existing;
+        while (missing.Count > 0)
+        {
+            resolved = System.IO.Path.Combine(resolved, missing.Pop());
+        }
+
+        return System.IO.Path.TrimEndingDirectorySeparator(resolved);
+    }
+
+    // SharpEmu.app/Contents/MacOS (or a folder below it) -> SharpEmu.app.
+    private static string? FindBundleRoot(string executableDirectory)
+    {
+        for (var directory = executableDirectory; !string.IsNullOrEmpty(directory); directory = System.IO.Path.GetDirectoryName(directory))
+        {
+            if (directory.EndsWith(".app", StringComparison.OrdinalIgnoreCase) &&
+                Directory.Exists(System.IO.Path.Combine(directory, "Contents")))
+            {
+                return directory;
+            }
+        }
+
+        return null;
+    }
 
     internal static bool IsUnder(string parent, string child) =>
         child.StartsWith(parent + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
@@ -357,7 +583,8 @@ public sealed record SandboxPlan(
 
                 // A folder grant covers what lies inside it when it gives the same or more; an attributes-only entry
                 // covers nothing below it.
-                if (!existing.IsFile && existing.Access != SandboxAccess.AttributesOnly && IsUnder(existing.Path, path) &&
+                if (!existing.IsFile && existing.Access is not (SandboxAccess.AttributesOnly or SandboxAccess.Hidden) &&
+                    access != SandboxAccess.Hidden && IsUnder(existing.Path, path) && !HiddenBetween(existing.Path, path) &&
                     (existing.Access == SandboxAccess.ReadWrite || access != SandboxAccess.ReadWrite))
                 {
                     if (existing.Access == SandboxAccess.ReadWrite && access == SandboxAccess.ReadExecute)
@@ -372,7 +599,9 @@ public sealed record SandboxPlan(
             if (!isFile)
             {
                 foreach (var inside in _folders
-                    .Where(folder => IsUnder(path, folder.Path) && access != SandboxAccess.AttributesOnly &&
+                    .Where(folder => IsUnder(path, folder.Path) &&
+                        access is not (SandboxAccess.AttributesOnly or SandboxAccess.Hidden) &&
+                        folder.Access != SandboxAccess.Hidden && !HiddenBetween(path, folder.Path) &&
                         (access == SandboxAccess.ReadWrite || folder.Access != SandboxAccess.ReadWrite))
                     .ToArray())
                 {
@@ -386,6 +615,11 @@ public sealed record SandboxPlan(
 
             _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame));
         }
+
+        // A hidden folder at or above path and below outer: outer's grant does not reach path.
+        private bool HiddenBetween(string outer, string path) =>
+            _folders.Any(folder => folder.Access == SandboxAccess.Hidden && IsUnder(outer, folder.Path) &&
+                (IsUnder(folder.Path, path) || string.Equals(folder.Path, path, StringComparison.OrdinalIgnoreCase)));
     }
 }
 

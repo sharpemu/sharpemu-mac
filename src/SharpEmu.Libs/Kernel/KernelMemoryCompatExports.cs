@@ -6104,7 +6104,7 @@ public static partial class KernelMemoryCompatExports
                 // try blocks).
                 if (ex is UnauthorizedAccessException)
                 {
-                    SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(current);
+                    SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(current);
                 }
 
                 return true;
@@ -7799,7 +7799,7 @@ public static partial class KernelMemoryCompatExports
                 }
                 catch (UnauthorizedAccessException)
                 {
-                    SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+                    SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
                     size = -1;
                 }
             }
@@ -8202,7 +8202,7 @@ public static partial class KernelMemoryCompatExports
         }
         catch (UnauthorizedAccessException)
         {
-            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(cachePath);
+            SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(cachePath);
             return false;
         }
         catch
@@ -8250,7 +8250,7 @@ public static partial class KernelMemoryCompatExports
         }
         catch (UnauthorizedAccessException)
         {
-            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+            SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
             return false;
         }
         catch
@@ -8471,7 +8471,7 @@ public static partial class KernelMemoryCompatExports
         }
         catch (UnauthorizedAccessException)
         {
-            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+            SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
         }
 
         var children = onDisk

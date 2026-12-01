@@ -9,6 +9,8 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 using SharpEmu.HLE.FileSystem;
 
+using SharpEmu.HLE.Host.Sandbox;
+
 namespace SharpEmu.HLE.Host.Windows;
 
 /// <summary>
