@@ -215,15 +215,34 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
             Flip(pm4, 0, flip + 1);
         }
 
+        // The worker is held inside its first capture until the parser has posted every flip. Only the worker
+        // captures, so what the test sees there does not depend on how far the worker's step got: one Step runs
+        // the command thread's items for up to 10 ms, which on a fast host is long enough to capture all 12
+        // flips once they are posted, and a check after the step raced it.
+        var held = false;
+        var postedWhileHeld = 0L;
+        var uncapturedWhileHeld = -1;
+        var flipDoneWhileHeld = true;
+        session.Target.OnPublish = () =>
+        {
+            if (held) return;
+            held = true;
+            SpinWait.SpinUntil(() => session.Rig.Host.PostedFlips == flips, 10_000);
+            postedWhileHeld = session.Rig.Host.PostedFlips;
+            uncapturedWhileHeld = session.Rig.Host.UncapturedFlipCount;
+            flipDoneWhileHeld = session.VideoOut.IsFlipDone(Handle, 0);
+        };
         session.Rig.Enqueue(pm4.ToArray());
-        // One worker pass starts the command thread; the worker then stays away. The parser posts every flip
-        // without waiting for it (the blocking path would park on the first flip's capture).
+        // One worker pass starts the command thread. The parser posts every flip without waiting for the worker
+        // (the blocking path would park on the first flip's capture, so the hold above would time out).
         session.Rig.Step();
-        Assert.True(SpinWait.SpinUntil(() => session.Rig.Host.PostedFlips == flips, 10_000),
-            $"posted {session.Rig.Host.PostedFlips} of {flips}");
-        Assert.True(session.Rig.Host.UncapturedFlipCount > 0);
+        Assert.True(held, "the worker's step captured no flip");
+        Assert.True(postedWhileHeld == flips, $"posted {postedWhileHeld} of {flips} while the worker held its first capture");
+        // A capture leaves the uncaptured set after its frame is published, so all of them are still in it.
+        Assert.Equal(flips, uncapturedWhileHeld);
         // Every posted buffer is still being flipped for video-out.
-        Assert.False(session.VideoOut.IsFlipDone(Handle, 0));
+        Assert.False(flipDoneWhileHeld);
+        session.Target.OnPublish = null;
 
         // The worker's shutdown: the stream stops, the command thread's items run to the end.
         var host = session.Rig.Host;
