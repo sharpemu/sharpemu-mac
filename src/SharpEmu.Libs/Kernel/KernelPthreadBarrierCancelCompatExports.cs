@@ -340,6 +340,7 @@ public static class KernelPthreadBarrierCancelCompatExports
             HostTiming.SleepMicroseconds(seconds * 1_000_000L);
         }
 
+        HostCompileStall.Shared.HoldLongSleep(TimeSpan.FromSeconds(seconds));
         return 0;
     }
 

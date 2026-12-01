@@ -64,8 +64,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _backing = backing;
         _readbackLinearImages = readbackLinearImages;
         _blit = new ColorToMultisampleDepthBlit(device, scheduler);
-        _tiler = new GpuTiler(device, scheduler, bufferCache.GetUtilityBuffer(GpuBufferUsage.Stream));
+        _tiler = new GpuTiler(device, scheduler, size => bufferCache.GetTransferRing(GpuBufferUsage.Stream, size));
         _backingPool = ImageBackingPool.Enabled ? new ImageBackingPool(device) : null;
+        device.ReleaseIdleMemory = ReleaseIdleMemoryOnAllocationFailure;
     }
 
     public ulong TotalUsedMemory => _totalUsedMemory;
@@ -109,6 +110,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         _disposed = true;
+        if (_device.ReleaseIdleMemory == ReleaseIdleMemoryOnAllocationFailure)
+            _device.ReleaseIdleMemory = null;
         if (ImageClearTrace.Enabled) _volumeTraceStates.WriteTo(Console.Error, "VolumeImageHistory");
         PrintRangeResourceHistory();
         _slots.ForEach((_, image) => image.Dispose());
@@ -505,7 +508,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         return image;
     }
 
-    public ImageView AcquireTextureView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    public ImageView AcquireTextureView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request) =>
+        AcquireTextureView(imageIdentifier, request, out _);
+
+    internal ImageView AcquireTextureView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageViewDescription description)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -523,7 +529,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         AcquireTextureCore(imageIdentifier, image, in request);
-        return image.GetOrCreateView(request.View);
+        return image.GetOrCreateView(request.View, out description);
     }
 
     private void AcquireTextureCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request)
@@ -914,6 +920,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageCreate);
         var imageIdentifier = _slots.Insert(new CachedImage(_device, _scheduler, _backing, description, _backingPool, _reportAllocationFailure));
         _createdImageCount++;
+        if (_slots[imageIdentifier].Backing.InSystemMemory)
+        {
+            _systemMemoryImages.Add(imageIdentifier);
+        }
+
         ReportLargeImageCreation(_slots[imageIdentifier], creationPath);
         ReportImageLifetime(_slots[imageIdentifier], "recreate");
         if (RenderPhaseProfile.Enabled)

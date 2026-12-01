@@ -94,14 +94,108 @@ public sealed class Gen5MslLaneSlotLdsTests(ITestOutputHelper output)
         Assert.Contains("    thread uint sharpemu_lds[2048];", source, StringComparison.Ordinal);
     }
 
+    // s_cbranch_execz to the s_endpgm right after the M0 write: the spills sit on the branch's fall-through.
+    private static uint[] SpillWordsAfterAConditionalBranch()
+    {
+        var words = SpillWords(MovkM0Zero).ToList();
+        words.Insert(1, 0xBF880000u | (uint)(words.Count - 2));
+        return [.. words];
+    }
+
+    [Fact]
+    public void AConditionalBranchKeepsTheBaseOnItsFallThrough()
+    {
+        // Upstream 7457b7dc3b / 9ac1a63078: s_movk_i32 m0, 0; v_mov_b32 v10, 1.0; ds_write_addtid_b32 v10
+        // offset:256; s_cbranch_execz +2; ds_read_addtid_b32 v4 offset:256; s_endpgm.
+        uint[] words =
+        [
+            MovkM0Zero,
+            0x7E1402FF, 0x3F800000,
+            0xDAC00100, 0x00000A00,
+            0xBF880002,
+            0xDAC40100, 0x04000000,
+            0xBF810000,
+        ];
+        var source = Compile(words, structured: true).Source;
+        Assert.Contains("    thread uint sharpemu_lds[1];", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("sharpemu_lane << 2u", source, StringComparison.Ordinal);
+
+        source = Compile(SpillWordsAfterAConditionalBranch(), structured: true).Source;
+        Assert.Contains("    thread uint sharpemu_lds[2];", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SlotsCloserThanALaneSpanKeepTheFullArray()
+    {
+        // Upstream 9ac1a63078: ADDTID writes at offsets 0 and 4 under M0 = 0 put lane L of the second base on
+        // lane L + 1's dword of the first, which one dword per slot cannot express.
+        uint[] words =
+        [
+            MovkM0Zero,
+            0x7E1402FF, 0x3F800000,
+            0xDAC00000, 0x00000A00,
+            0xDAC00004, 0x00000A00,
+            0xDAC40000, 0x04000000,
+            0xBF810000,
+        ];
+        var source = Compile(words, structured: true).Source;
+        Assert.Contains("    thread uint sharpemu_lds[2048];", source, StringComparison.Ordinal);
+        Assert.Contains("sharpemu_lane << 2u", source, StringComparison.Ordinal);
+    }
+
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void SpilledLaneValuesComeBack(bool structured)
+    [InlineData(0x40u, true)]   // 64 dwords apart: one row each, slots
+    [InlineData(0x3Fu, false)]  // 63 dwords apart: lanes overlap
+    [InlineData(0x7C1u, false)] // 1985 dwords apart: 63 apart across the array's wrap
+    [InlineData(0x7C0u, true)]  // 1984 dwords apart: 64 apart across the wrap
+    public void SlotsAreAtLeastALaneRowApartAcrossTheWrap(uint secondDword, bool slots)
+    {
+        // ds_write_addtid_b32 v10 at dword 0 and at secondDword (M0 = secondDword * 4, offset 0).
+        uint[] words =
+        [
+            MovkM0Zero,
+            0x7E1402FF, 0x3F800000,
+            0xDAC00000, 0x00000A00,
+            0xB07C0000 | (secondDword * 4),
+            0xDAC00000, 0x00000A00,
+            0xBF810000,
+        ];
+        var source = Compile(words, structured: true).Source;
+        Assert.Contains(
+            slots ? "    thread uint sharpemu_lds[2];" : "    thread uint sharpemu_lds[2048];",
+            source,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AddressesInOneDwordShareASlot()
+    {
+        // M0 = 0 offset 4 and M0 = 2 offset 2 name the same dword of the per-invocation array
+        // (address bits 1:0 are dropped), so they are one slot, as there.
+        uint[] words =
+        [
+            MovkM0Zero,
+            0x7E1402FF, 0x3F800000,
+            0xDAC00004, 0x00000A00,
+            0xB07C0002,
+            0xDAC40002, 0x04000000,
+            0xBF810000,
+        ];
+        var source = Compile(words, structured: true).Source;
+        Assert.Contains("    thread uint sharpemu_lds[1];", source, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void SpilledLaneValuesComeBack(bool structured, bool conditionalBranch)
     {
         if (SkipWithoutMetalDevice("the lane-slot LDS execution test")) return;
 
-        var shader = Compile(SpillWords(MovkM0Zero), structured);
+        var shader = Compile(conditionalBranch ? SpillWordsAfterAConditionalBranch() : SpillWords(MovkM0Zero), structured);
+        Assert.Contains("    thread uint sharpemu_lds[2];", shader.Source, StringComparison.Ordinal);
         Assert.True(
             MetalNative.TryCompileLibrary(shader.Source + VertexSource, out var library, out var error),
             $"Metal rejected the lane-slot LDS MSL: {error}\n{shader.Source}");

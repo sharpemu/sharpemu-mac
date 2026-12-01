@@ -39,7 +39,16 @@ public static class MetalGpuBackend
         SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CompiledTransactions = CompiledTransactionsDefault();
         SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.SpecializationGuards = false;
         SharpEmu.ShaderCompiler.Resources.ResourceTracker.UnvalidatedAddressWordsAreMemory = false;
+        // A null formatted V# (no address or no records) takes the format of its formatted siblings (upstream 8c32abf9dd,
+        // ResourceMaterializer.PredictNullFormattedBuffers), so it does not specialize a program of its own. Metal binds such
+        // a buffer with no address and a length of 0 (MetalRenderHost.BindStageStorageBuffer), and the translator bounds
+        // every formatted access by that length, so its loads read zero and its stores land nowhere, whatever format
+        // (MslNullFormattedBufferTests). SHARPEMU_METAL_NULL_BUFFER_FORMATS=0 keeps each null V# its own specialization.
+        SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.PredictNullBufferFormats = PredictNullBufferFormats;
     }
+
+    internal static readonly bool PredictNullBufferFormats =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_NULL_BUFFER_FORMATS") != "0";
 
     // Compiled resource transactions are back on for the titles below. Grand Theft Auto V's draws
     // write new pointers into their user data every frame, so a materialization misses its cache

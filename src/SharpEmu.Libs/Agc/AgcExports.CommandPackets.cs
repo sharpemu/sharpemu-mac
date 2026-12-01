@@ -290,7 +290,7 @@ public static partial class AgcExports
         var header = Pm4(packetDwords, ItNop, packetRegister);
         var addressLow = (uint)address & (size == 0 ? ~0x3u : ~0x7u);
         var addressHigh = (uint)(address >> 32) & 0x3FFFFu;
-        // One write for the whole packet, as DcbWaitRegMem does.
+        // One write for the whole packet: each guest write is checked against the GPU caches.
         var emitted = size == 0
             ? TryEmitCommandDwords(
                 ctx, commandBufferAddress, out var commandAddress,
@@ -568,10 +568,8 @@ public static partial class AgcExports
             return ReturnPointer(ctx, 0);
         }
 
-        // The packet is assembled here and stored with one write. Every guest-memory write
-        // is checked against the GPU caches over its bytes (images, staged copies, DCC
-        // metadata), under their locks; dword by dword that was most of the RHI thread's
-        // time in Black Myth: Wukong, and held the image cache from the GPU worker.
+        // The packet is assembled here and stored with one write. Every guest-memory write is checked against the
+        // GPU caches over its bytes; dword by dword that was most of the RHI thread's time in Black Myth: Wukong.
         var packetBytes = (int)packetDwords * sizeof(uint);
         var rented = packetBytes > 1024 ? System.Buffers.ArrayPool<byte>.Shared.Rent(packetBytes) : null;
         try
@@ -687,32 +685,30 @@ public static partial class AgcExports
 
         var packetDwords = size == 0 ? 7u : 9u;
         var packetRegister = size == 0 ? RWaitMem32 : RWaitMem64;
-        // One write for the whole packet and the NOP that pads it to the native size
-        // sceAgcDcbWaitOnAddressGetSize reports: each guest write is checked against the GPU caches.
-        Span<uint> dwords = stackalloc uint[(int)(9u + WaitOnAddressPadDwords)];
-        dwords = dwords[..(int)(packetDwords + WaitOnAddressPadDwords)];
-        dwords.Clear();
-        dwords[0] = Pm4(packetDwords, ItNop, packetRegister);
-        dwords[1] = (uint)address & (size == 0 ? ~0x3u : ~0x7u);
-        dwords[2] = (uint)(address >> 32) & 0x3FFFFu;
-        dwords[3] = (uint)mask;
+        // One write for the packet and its pad: each guest write is checked against the GPU caches.
+        Span<uint> packet = stackalloc uint[(int)(9u + WaitOnAddressPadDwords)];
+        packet.Clear();
+        packet[0] = Pm4(packetDwords, ItNop, packetRegister);
+        packet[1] = (uint)address & (size == 0 ? ~0x3u : ~0x7u);
+        packet[2] = (uint)(address >> 32) & 0x3FFFFu;
+        packet[3] = (uint)mask;
         if (size == 0)
         {
-            dwords[4] = (uint)reference;
-            dwords[5] = EncodeWaitRegMem32Control(compareFunction, operation, cachePolicy);
-            dwords[6] = EncodeWaitRegMemPoll(pollCycles);
+            packet[4] = (uint)reference;
+            packet[5] = EncodeWaitRegMem32Control(compareFunction, operation, cachePolicy);
+            packet[6] = EncodeWaitRegMemPoll(pollCycles);
         }
         else
         {
-            dwords[4] = (uint)(mask >> 32);
-            dwords[5] = (uint)reference;
-            dwords[6] = (uint)(reference >> 32);
-            dwords[7] = EncodeWaitRegMem64Control(compareFunction, operation, cachePolicy);
-            dwords[8] = EncodeWaitRegMemPoll(pollCycles);
+            packet[4] = (uint)(mask >> 32);
+            packet[5] = (uint)reference;
+            packet[6] = (uint)(reference >> 32);
+            packet[7] = EncodeWaitRegMem64Control(compareFunction, operation, cachePolicy);
+            packet[8] = EncodeWaitRegMemPoll(pollCycles);
         }
 
-        dwords[(int)packetDwords] = Pm4(WaitOnAddressPadDwords, ItNop, RZero);
-        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, dwords))
+        packet[(int)packetDwords] = Pm4(WaitOnAddressPadDwords, ItNop, RZero);
+        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, packet[..(int)(packetDwords + WaitOnAddressPadDwords)]))
         {
             return ReturnPointer(ctx, 0);
         }

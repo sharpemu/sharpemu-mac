@@ -390,6 +390,11 @@ public interface IShaderPipelineProvider
         refusal = ComputePrefetchRefusal.Unsupported;
         return null;
     }
+
+    // Starts the pipeline's compile without waiting for it, for a provider that compiles asynchronously.
+    void StartComputePipeline(ComputeInputInfo input, ShaderProgram program)
+    {
+    }
 }
 
 /// <summary>See <see cref="IShaderPipelineProvider.ProgramState"/>.</summary>

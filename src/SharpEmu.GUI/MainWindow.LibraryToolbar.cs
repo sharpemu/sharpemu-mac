@@ -115,7 +115,69 @@ public partial class MainWindow
             return;
         }
 
-        if (!TryReadPackageInfo(pkgPath, out var titleId, out var folderName, out var isGame, out var category))
+        await InstallPkgFileAsync(pkgPath);
+    }
+
+    // Launching a package that cannot run in place (a PS4 .pkg) offers to install that one package:
+    // name, needed disk space and format choice first, then the folder picker and install sheet.
+    private async Task OfferInstallPackageAsync(GameEntry game)
+    {
+        if (_isRunning || _isClosing || Sheets.Top is not null)
+        {
+            return;
+        }
+
+        if (PkgZarConverter.FindPendingDestination(game.Path) is { } pending)
+        {
+            await ResumePendingConversionAsync(game.Path, pending);
+            return;
+        }
+
+        var neededBytes = await Task.Run(() =>
+        {
+            try
+            {
+                using var package = GamePackage.Open(game.Path);
+                return package.GetInstalledSize();
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                return game.SizeBytes;
+            }
+        });
+
+        var confirm = new PkgConfirmDialog(
+            Localization.Instance.Format(
+                "Library.Pkg.PromptMessage",
+                game.Name,
+                (neededBytes / (1024.0 * 1024 * 1024)).ToString("0.0", System.Globalization.CultureInfo.CurrentCulture)),
+            offerFormat: true,
+            canConsume: !_isRunning);
+        if (await Sheets.ShowAsync(confirm) is true)
+        {
+            await InstallConfirmedPkgFileAsync(game.Path, confirm.AsZar, confirm.ConsumeSource);
+        }
+    }
+
+    // Installs a package listed in the library: "Install PKG" from its context menu.
+    private async Task InstallSelectedPkgAsync()
+    {
+        if (!_isRunning && GameList.SelectedItem is GameEntry { IsPackage: true } game)
+        {
+            await InstallPkgFileAsync(game.Path);
+        }
+    }
+
+    private async Task InstallPkgFileAsync(string pkgPath)
+    {
+        // A paused consuming conversion may have cut the package short, so it is not read first.
+        if (PkgZarConverter.FindPendingDestination(pkgPath) is { } pending)
+        {
+            await ResumePendingConversionAsync(pkgPath, pending);
+            return;
+        }
+
+        if (!TryReadPackageInfo(pkgPath, out _, out var folderName, out var isGame, out var category))
         {
             return;
         }
@@ -126,9 +188,39 @@ public partial class MainWindow
             return;
         }
 
+        var format = new PkgConfirmDialog(
+            Localization.Instance.Format("Library.Pkg.ConfirmOne", Path.GetFileName(pkgPath)),
+            offerFormat: true,
+            canConsume: !_isRunning);
+        if (await Sheets.ShowAsync(format) is not true)
+        {
+            return;
+        }
+
+        await FinishPkgInstallAsync(pkgPath, folderName, format.AsZar, format.ConsumeSource);
+    }
+
+    private async Task InstallConfirmedPkgFileAsync(string pkgPath, bool asZar, bool consumeSource)
+    {
+        if (!TryReadPackageInfo(pkgPath, out _, out var folderName, out var isGame, out var category))
+        {
+            return;
+        }
+
+        if (!isGame)
+        {
+            ReportSkippedNotGame(pkgPath, category);
+            return;
+        }
+
+        await FinishPkgInstallAsync(pkgPath, folderName, asZar, consumeSource);
+    }
+
+    private async Task FinishPkgInstallAsync(string pkgPath, string folderName, bool asZar, bool consumeSource)
+    {
         var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
         {
-            Title = loc.Get("Dialog.ChoosePkgInstallFolder"),
+            Title = Localization.Instance.Get("Dialog.ChoosePkgInstallFolder"),
             AllowMultiple = false,
         });
         var parent = folders.FirstOrDefault()?.TryGetLocalPath();
@@ -137,7 +229,10 @@ public partial class MainWindow
             return;
         }
 
-        if (!await InstallPackageIntoAsync(pkgPath, parent, folderName))
+        var succeeded = asZar
+            ? await ConvertPackageToZarAsync(pkgPath, Path.Combine(parent, folderName + ".zar"), consumeSource)
+            : await InstallPackageIntoAsync(pkgPath, parent, folderName);
+        if (!succeeded)
         {
             return;
         }
@@ -145,165 +240,56 @@ public partial class MainWindow
         await RescanLibraryAsync(addingFolder: true);
     }
 
-    // A folder picked by "Add folder" may hold downloaded .pkg files instead of extracted games.
-    // Walk it recursively with the same depth limit as the library scan, install every package
-    // under the chosen root (named after the game's title) and let the caller's rescan pick them all
-    // up. Packages whose game is already extracted anywhere under the root are left alone.
-    private async Task InstallPackagesInFolderAsync(string folder)
+    // Offers to pick an unfinished consuming conversion up again. The package is partly consumed,
+    // so starting over is not possible; declining leaves it paused.
+    private async Task ResumePendingConversionAsync(string pkgPath, string destination)
     {
-        string[] packages;
-        try
+        var confirm = PkgConfirmDialog.ForResume(
+            Localization.Instance.Format("Library.Pkg.ResumeMessage", Path.GetFileName(pkgPath), destination));
+        if (await Sheets.ShowAsync(confirm) is true &&
+            await ConvertPackageToZarAsync(pkgPath, destination, consumeSource: true, resuming: true))
         {
-            packages = Directory.EnumerateFiles(folder, "*.pkg", new EnumerationOptions
-            {
-                IgnoreInaccessible = true,
-                RecurseSubdirectories = true,
-                MaxRecursionDepth = 8,
-                MatchCasing = MatchCasing.CaseInsensitive,
-            }).ToArray();
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            AppendConsoleLine(Localization.Instance.Format("Library.Pkg.Failed", exception.Message), ErrorLineBrush);
-            return;
-        }
-
-        var installed = await Task.Run(() => FindInstalledTitles(folder));
-
-        // Patches and DLC share the base game's title id and the emulator cannot overlay them, so
-        // only base games are installed.
-        var installable = new List<(string Path, string FolderName)>();
-        foreach (var pkgPath in packages)
-        {
-            if (!TryReadPackageInfo(pkgPath, out var titleId, out var folderName, out var isGame, out var category))
-            {
-                continue;
-            }
-
-            if (!isGame)
-            {
-                ReportSkippedNotGame(pkgPath, category);
-                continue;
-            }
-
-            // The game may already sit elsewhere under the root (next to its package, or from an
-            // earlier manual install): installing it again would show two versions.
-            var key = string.IsNullOrWhiteSpace(titleId) ? Path.GetFileNameWithoutExtension(pkgPath) : titleId;
-            if (installed.TryGetValue(key, out var existing))
-            {
-                AppendConsoleLine(Localization.Instance.Format("Library.Pkg.AlreadyInstalled", Path.GetFileName(pkgPath), existing), DimLineBrush);
-                continue;
-            }
-
-            if (!File.Exists(Path.Combine(Path.Combine(folder, folderName), "eboot.bin")))
-            {
-                installable.Add((pkgPath, folderName));
-                installed[key] = Path.Combine(folder, folderName);
-            }
-        }
-
-        if (installable.Count == 0)
-        {
-            return;
-        }
-
-        long neededBytes = 0;
-        await Task.Run(() =>
-        {
-            foreach (var (pkgPath, _) in installable)
-            {
-                try
-                {
-                    using var package = GamePackage.Open(pkgPath);
-                    neededBytes += package.GetInstalledSize();
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
-                {
-                    // The install itself reports the problem; the estimate just misses this package.
-                }
-            }
-        });
-
-        var confirm = new PkgConfirmDialog(
-            Localization.Instance.Format(
-                "Library.Pkg.ConfirmMessage",
-                installable.Count,
-                (neededBytes / (1024.0 * 1024 * 1024)).ToString("0.0", System.Globalization.CultureInfo.CurrentCulture)));
-        if (await Sheets.ShowAsync(confirm) is not true)
-        {
-            return;
-        }
-
-        foreach (var (pkgPath, folderName) in installable)
-        {
-            // Cancelling one package stops the batch; later packages stay untouched.
-            if (!await InstallPackageIntoAsync(pkgPath, folder, folderName))
-            {
-                return;
-            }
+            await RescanLibraryAsync(addingFolder: true);
         }
     }
 
-    // Title id -> folder of every game already extracted under `root` (a folder with eboot.bin and
-    // sce_sys/param.sfo or param.json), searched as deep as the package scan.
-    private static Dictionary<string, string> FindInstalledTitles(string root)
+    // Shows the conversion sheet for one package. The caller owns the library rescan.
+    private async Task<bool> ConvertPackageToZarAsync(string pkgPath, string destination, bool consumeSource, bool resuming = false)
     {
-        var titles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        try
+        var loc = Localization.Instance;
+        if (!resuming && (File.Exists(destination) || File.Exists(PkgZarConverter.JournalPath(destination))))
         {
-            foreach (var eboot in Directory.EnumerateFiles(root, "eboot.bin", new EnumerationOptions
-            {
-                IgnoreInaccessible = true,
-                RecurseSubdirectories = true,
-                MaxRecursionDepth = 8,
-                MatchCasing = MatchCasing.CaseInsensitive,
-            }))
-            {
-                var directory = Path.GetDirectoryName(eboot)!;
-                if (ReadInstalledTitleId(directory) is { } titleId)
-                {
-                    titles.TryAdd(titleId, directory);
-                }
-            }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
+            AppendConsoleLine(loc.Format("Library.Pkg.AlreadyInstalled", Path.GetFileName(pkgPath), destination), DimLineBrush);
+            return false;
         }
 
-        return titles;
+        // A running game may hold files of the package open, so it is never consumed then.
+        consumeSource &= !_isRunning;
+        var gameName = resuming ? Path.GetFileNameWithoutExtension(destination) : Path.GetFileName(pkgPath);
+        var dialog = new PkgZarDialog(gameName, pkgPath, destination, consumeSource, resuming);
+        if (await Sheets.ShowAsync(dialog) is not true)
+        {
+            if (dialog.ErrorMessage is { } error)
+            {
+                AppendConsoleLine(loc.Format("Library.PkgZar.Failed", error), ErrorLineBrush);
+            }
+
+            return false;
+        }
+
+        AppendConsoleLine(loc.Format("Status.ConvertedZar", destination), SuccessLineBrush);
+        AddInstalledArchiveToLibrary(destination);
+        return true;
     }
 
-    // TITLE_ID of an extracted game: sce_sys/param.sfo for PS4, sce_sys/param.json for PS5.
-    internal static string? ReadInstalledTitleId(string gameDirectory)
+    // A .zar is listed through the folder it sits in, so that folder joins the library unless a
+    // library folder already covers it.
+    private void AddInstalledArchiveToLibrary(string archive)
     {
-        var sceSys = Path.Combine(gameDirectory, "sce_sys");
-        try
+        if (Path.GetDirectoryName(Path.GetFullPath(archive)) is { } folder)
         {
-            var sfoPath = Path.Combine(sceSys, "param.sfo");
-            if (File.Exists(sfoPath) &&
-                PkgParamSfo.ReadString(File.ReadAllBytes(sfoPath), "TITLE_ID") is { Length: > 0 } sfoTitleId)
-            {
-                return sfoTitleId;
-            }
-
-            var jsonPath = Path.Combine(sceSys, "param.json");
-            if (File.Exists(jsonPath))
-            {
-                using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(jsonPath));
-                if (document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object &&
-                    document.RootElement.TryGetProperty("titleId", out var titleId) &&
-                    titleId.ValueKind == System.Text.Json.JsonValueKind.String &&
-                    titleId.GetString() is { Length: > 0 } jsonTitleId)
-                {
-                    return jsonTitleId;
-                }
-            }
+            AddInstalledGameToLibrary(folder);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-        {
-        }
-
-        return null;
     }
 
     private void ReportSkippedNotGame(string pkgPath, string? category) =>

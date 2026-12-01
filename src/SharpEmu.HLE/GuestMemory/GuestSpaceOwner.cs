@@ -19,6 +19,8 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
     internal static Action<string> OnFatal = message => Environment.FailFast(message);
 
     public const ulong GuestPage = 0x4000;
+    private const ulong LowFixedAddressStart = 0x1_0000_0000;
+    private const ulong LowFixedAddressEnd = 0x7_0000_0000;
     private const ulong UserAddressStart = 0x10_0000_0000;
     private const ulong UserAddressEnd = 0xFC_0000_0000;
     private const ulong MinimumPreReservedRange = 0x0100_0000;
@@ -26,7 +28,13 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
     private readonly IHostViewMemory _host;
     private readonly SharedBackingViews _views;
     private readonly object _mappingLock = new();
-    private readonly object[] _protectionLocks = CreateProtectionLocks();
+    private long _mappingVersion;
+    private sealed class ProtectionStripe
+    {
+        public long Version;
+        public ulong Begin, End;
+    }
+    private readonly ProtectionStripe[] _protectionLocks = CreateProtectionLocks();
     private readonly SortedList<ulong, ulong> _free = new();
     private readonly OwnedRangeTree _mapped = new();
     private readonly SortedList<ulong, ulong> _owned = new();
@@ -36,6 +44,8 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
     private Exception? _disposeFailure;
     private bool _disposeComplete;
     private readonly HostAddressRange? _startupReservation;
+    private bool _holdLowFixedAddresses;
+    private HostAddressRange? _driverAperture;
 
     public GuestSpaceOwner(IHostViewMemory host, ulong backingSize, bool preReserveGuestAddressSpace = false,
         HostAddressRange? startupReservation = null)
@@ -445,7 +455,13 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
         return SetAccessLocked(address, size, derivedHostAccess, guestAccess, ordinaryEnrollment);
     }
 
-    private MappingLockScope EnterMappingLock() => new(_mappingLock, _protectionLocks);
+    private MappingLockScope EnterMappingLock()
+    {
+        var scope = new MappingLockScope(_mappingLock, _protectionLocks);
+        // Every potential view mutation holds all stripes. Readers validate under their stripe.
+        _mappingVersion++;
+        return scope;
+    }
 
     // Mapping changes own every address lock before they inspect or change the range tables.
     // Transient protection needs only its address locks and does not allocate reader state.
@@ -481,10 +497,10 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
     private const int ProtectionLockCount = 256;
     private const int ProtectionBlockShift = 22;
 
-    private static object[] CreateProtectionLocks()
+    private static ProtectionStripe[] CreateProtectionLocks()
     {
-        var protectionLocks = new object[ProtectionLockCount];
-        for (var index = 0; index < protectionLocks.Length; index++) protectionLocks[index] = new object();
+        var protectionLocks = new ProtectionStripe[ProtectionLockCount];
+        for (var index = 0; index < protectionLocks.Length; index++) protectionLocks[index] = new ProtectionStripe();
         return protectionLocks;
     }
 
@@ -706,7 +722,8 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
             foreach (var (address, size) in _owned)
             {
-                if (_startupReservation is { } startupRange && address == startupRange.Address && size == startupRange.Size)
+                if (_startupReservation is { } startupRange && address >= startupRange.Address &&
+                    address + size <= startupRange.Address + startupRange.Size)
                 {
                     if (!_host.JoinHoles(address, size))
                         OnFatal($"Could not restore the startup guest reservation at 0x{address:X16}.");
@@ -726,12 +743,85 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
         }
     }
 
+    public bool EnableNativeGpuInterop(ulong apertureAddress, ulong apertureSize)
+    {
+        if (!IsValidRange(apertureAddress, apertureSize) || apertureAddress % Granularity != 0 || apertureSize % Granularity != 0)
+        {
+            return false;
+        }
+
+        using (EnterMappingLock())
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            if (!_holdLowFixedAddresses)
+            {
+                _holdLowFixedAddresses = true;
+                ReserveFreeRanges(LowFixedAddressStart, LowFixedAddressEnd);
+            }
+
+            if (_driverAperture is not null)
+            {
+                return true;
+            }
+
+            if (!TryReleaseOwnedRangeLocked(apertureAddress, apertureSize))
+            {
+                return false;
+            }
+
+            _driverAperture = new HostAddressRange(apertureAddress, apertureSize);
+            return true;
+        }
+    }
+
+    private bool TryReleaseOwnedRangeLocked(ulong address, ulong size)
+    {
+        var ownedIndex = RangeSearch.FindLastIndexAtOrBelow(_owned, address);
+        if (ownedIndex < 0)
+        {
+            return false;
+        }
+
+        var ownedStart = _owned.Keys[ownedIndex];
+        var ownedEnd = ownedStart + _owned.Values[ownedIndex];
+        if (address + size > ownedEnd || !TryTakeFreeRange(address, size) || !_host.FreeHole(address, size))
+        {
+            return false;
+        }
+
+        _owned.Remove(ownedStart);
+        if (address > ownedStart)
+        {
+            _owned.Add(ownedStart, address - ownedStart);
+        }
+
+        if (address + size < ownedEnd)
+        {
+            _owned.Add(address + size, ownedEnd - address - size);
+        }
+
+        return true;
+    }
+
     private void PreReserveGuestAddressSpace()
     {
+        if (_holdLowFixedAddresses)
+        {
+            ReserveFreeRanges(LowFixedAddressStart, LowFixedAddressEnd);
+        }
+
         if (_startupReservation is { } retainedRange)
         {
-            _owned.Add(retainedRange.Address, retainedRange.Size);
-            AddFreeRange(retainedRange.Address, retainedRange.Size);
+            foreach (var (address, size) in ExcludeDriverAperture(retainedRange.Address, retainedRange.Address + retainedRange.Size))
+            {
+                _owned.Add(address, size);
+                AddFreeRange(address, size);
+            }
+
             return;
         }
 
@@ -740,7 +830,35 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
             return;
         }
 
-        foreach (var range in _host.ReserveFreeAddressRanges(UserAddressStart, UserAddressEnd, MinimumPreReservedRange))
+        foreach (var (address, size) in ExcludeDriverAperture(UserAddressStart, UserAddressEnd))
+        {
+            ReserveFreeRanges(address, address + size);
+        }
+    }
+
+    private IEnumerable<(ulong Address, ulong Size)> ExcludeDriverAperture(ulong start, ulong end)
+    {
+        if (_driverAperture is not { } aperture || aperture.Address >= end || aperture.Address + aperture.Size <= start)
+        {
+            yield return (start, end - start);
+            yield break;
+        }
+
+        if (aperture.Address > start)
+        {
+            yield return (start, aperture.Address - start);
+        }
+
+        var apertureEnd = aperture.Address + aperture.Size;
+        if (apertureEnd < end)
+        {
+            yield return (apertureEnd, end - apertureEnd);
+        }
+    }
+
+    private void ReserveFreeRanges(ulong start, ulong end)
+    {
+        foreach (var range in _host.ReserveFreeAddressRanges(start, end, MinimumPreReservedRange))
         {
             _owned.Add(range.Address, range.Size);
             AddFreeRange(range.Address, range.Size);
@@ -820,6 +938,15 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
         if (_disposed) return false;
         var end = address + size;
         if (size == 0) return true;
+        // A transient range owns at least the stripe of its first byte. A mapping operation owns them all.
+        var hint = _protectionLocks[(address >> ProtectionBlockShift) % ProtectionLockCount];
+        if (hint.Version == _mappingVersion && hint.Begin <= address && end <= hint.End)
+        {
+            using var profile = GpuMemoryAccessProfile.MeasureHostProtectionCall(size);
+            return originalGuestAccess.HasValue && _host is IHostDerivedProtectionMemory hintedHost
+                ? hintedHost.ChangeDerivedAccess(address, size, originalGuestAccess.Value, protection, ordinaryEnrollment)
+                : _host.ChangeAccess(address, size, protection);
+        }
         var range = FindMappedRangeAtOrBelow(address);
         if (range.Size == 0 || range.Address + range.Size <= address)
             range = _mapped.FindAtOrAbove(address);
@@ -836,6 +963,15 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
                 if (!changed) return false;
                 // A shareable backing logs it for the process that replicates its views.
                 if (range.Kind == RangeKind.Backed) _views.ViewTable?.Protect(start, stop - start, protection);
+                // SYNC-e0a109650: upstream's range hint skips the walk next time; a backed range whose
+                // protection the view table replicates is never hinted, so the log above stays complete.
+                if (stop == end && (range.Kind != RangeKind.Backed || _views.ViewTable is null))
+                {
+                    hint.Begin = range.Address;
+                    hint.End = range.Address + range.Size;
+                    hint.Version = _mappingVersion;
+                    return true;
+                }
             }
             range = _mapped.FindAtOrAbove(range.Address + range.Size);
         }

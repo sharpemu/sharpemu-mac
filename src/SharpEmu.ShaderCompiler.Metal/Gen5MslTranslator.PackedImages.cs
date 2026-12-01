@@ -161,5 +161,46 @@ public static partial class Gen5MslTranslator
 
             return true;
         }
+
+        // A packed 16-bit UNORM storage image (5_6_5, 1_5_5_5, 4_4_4_4; ResourceMaterializer keeps the format as its
+        // conversion format) is bound through an R16Uint view of its texture: Metal cannot write the packed formats
+        // (Apple GPUs list no shader write for B5G6R5Unorm, A1BGR5Unorm, ABGR4Unorm, BGR5A1Unorm, and the validation
+        // layer refuses the binding), but an R16Uint view of them is valid and holds the same bits. The texel is
+        // converted here, with the layout and rounding of Gen5SpirvTranslator.TryGetPackedImageConversion (upstream
+        // 40d6eee47e): each component a field of the 16-bit word, read as bits * (1 / max) and written as
+        // round(clamp(x, 0, 1) * max).
+        private static bool TryGetPacked16Layout(uint format, out uint[] bits, out uint[] offsets)
+        {
+            (bits, offsets) = format switch
+            {
+                GuestImageFormat.Format5x6x5Unorm => (new uint[] { 5, 6, 5 }, new uint[] { 0, 5, 11 }),
+                GuestImageFormat.Format5x3x1Unorm => (new uint[] { 5, 5, 5, 1 }, new uint[] { 11, 6, 1, 0 }),
+                GuestImageFormat.Format4x4Unorm => (new uint[] { 4, 4, 4, 4 }, new uint[] { 12, 8, 4, 0 }),
+                _ => ([], []),
+            };
+            return bits.Length != 0;
+        }
+
+        // The conversion format of a storage image bound through the R16Uint view, or InvalidFormat.
+        private uint Packed16StorageFormat(MslImageClass imageClass, int resourceIndex) =>
+            imageClass.IsStorage && resourceIndex >= 0 && resourceIndex < _request.Resources.Info.Images.Count &&
+            GuestImageFormat.IsPacked16Unorm(_request.Resources.Info.Images[resourceIndex].ConversionFormat)
+                ? _request.Resources.Info.Images[resourceIndex].ConversionFormat
+                : DescriptorConstants.InvalidFormat;
+
+        // The four float channels of a store as the 16-bit word written through the view.
+        private string PackPacked16Texel(IReadOnlyList<string> channels, uint format)
+        {
+            TryGetPacked16Layout(format, out var bits, out var offsets);
+            var parts = new string[bits.Length];
+            for (var component = 0; component < bits.Length; component++)
+            {
+                var maximum = (1u << (int)bits[component]) - 1u;
+                var quantized = $"(uint)round(clamp({channels[component]}, 0.0f, 1.0f) * {maximum}.0f)";
+                parts[component] = offsets[component] == 0 ? $"({quantized})" : $"(({quantized}) << {offsets[component]}u)";
+            }
+
+            return Temp("uint", string.Join(" | ", parts));
+        }
     }
 }

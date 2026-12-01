@@ -25,4 +25,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <ItemGroup Condition="'$(_SharpEmuTargetsMac)' != 'true'">
     <ProjectReference Include="..\graphics\SharpEmu.Gpu.Vulkan\SharpEmu.Gpu.Vulkan.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SharpEmu.Libs.Tests" />
+  </ItemGroup>
 </Project>

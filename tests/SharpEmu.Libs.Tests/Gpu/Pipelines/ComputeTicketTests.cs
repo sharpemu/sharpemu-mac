@@ -263,6 +263,13 @@ public sealed class ComputeTicketTests
         {
             Assert.Throws<SerialResolveRequiredException>(() => guest.Programs.TryGetProgram(
                 source, PipelineTestGuest.ComputeOptions(32), false, ref cursor, out _, out _, out _));
+            var entry = Assert.IsType<ProgramSourceEntry>(ShaderProgramCache.LastEntry);
+            var options = PipelineTestGuest.ComputeOptions(32);
+            bool TryRebind() => guest.Programs.TryGetProgramForEntry(entry, source, options, false, ref cursor, out _, out _, out _);
+            // The fork signals the refusal by SerialResolveRequiredException, not upstream's false return (#1184): a
+            // false return means "pending" to RebindComputeProgram's hold loop, and the sharded resolvers and ticket
+            // workers take the exception as the serial-resolve request.
+            Assert.Throws<SerialResolveRequiredException>(() => TryRebind());
         }
         finally
         {

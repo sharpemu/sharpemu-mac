@@ -1571,6 +1571,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         if (request.Role == ImageRole.StorageImage)
         {
+            NoteStorageViewFormat(image, in request.View);
             PromoteLinearView(image);
             EnsureStorageUsageLocked(image);
             EnsureSparseBacked(image);

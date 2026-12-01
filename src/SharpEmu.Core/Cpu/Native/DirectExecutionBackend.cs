@@ -1504,6 +1504,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		_entryPoint = entryPoint;
 		_cpuContext = context;
 		_debugHook = executionOptions.DebugHook;
+		_modeGuestStubs = executionOptions.ModeGuestStubs;
 		_returnFallbackTarget = context[CpuRegister.Rsi];
 		Volatile.Write(ref _globalFallbackTarget, _returnFallbackTarget);
 		Volatile.Write(ref _globalUnresolvedReturnStub, (ulong)_unresolvedReturnStub);
@@ -1670,6 +1671,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 		Console.Error.WriteLine($"[LOADER][INFO] Setting up {importStubs.Count} import stubs...");
 		ClearImportHandlerTrampolines();
 		ConfigureGuestFastPath();
+		_guestStubCount = 0;
+		ConfigureGuestStubs();
 		_importEntries = new ImportStubEntry[importStubs.Count];
 		HashSet<ulong> hashSet = new HashSet<ulong>(importStubs.Keys);
 		int num = 0;
@@ -1736,9 +1739,15 @@ public sealed unsafe partial class DirectExecutionBackend :
 				LastError = "Failed to create import trampoline for NID " + text2;
 				return false;
 			}
+			// The fork's fast-path stubs (Darwin TLS block, Rosetta-tuned copies, host clocks) answer first;
+			// upstream's guest stubs take the imports they do not cover.
 			if (TryCreateGuestFastPathStub(text2, num5, out var fastPathStub))
 			{
 				num5 = fastPathStub;
+			}
+			else if (TryCreateGuestStub(text2, num5, out var guestStub))
+			{
+				num5 = guestStub;
 			}
 			if (_logAllImports)
 			{
@@ -1752,7 +1761,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			num2++;
 			num++;
 		}
-		Console.Error.WriteLine($"[LOADER][INFO] Setup {num2}/{importStubs.Count} import stubs (direct bridge, lle_redirects={num3}, fast_path_stubs={_guestFastPathStubCount})");
+		Console.Error.WriteLine($"[LOADER][INFO] Setup {num2}/{importStubs.Count} import stubs (direct bridge, lle_redirects={num3}, fast_path_stubs={_guestFastPathStubCount}, guest_stubs={_guestStubCount})");
 		// A thunked import never reaches the gateway, so it never appears in the
 		// import profile. Say how many were thunked, or a profile comparison
 		// would read the missing rows as calls that stopped happening.
@@ -1848,6 +1857,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 				{
 					trampoline = runtimeFastPathStub;
 				}
+				else if (trampoline != 0 && TryCreateGuestStub(nid, trampoline, out var runtimeGuestStub))
+				{
+					trampoline = runtimeGuestStub;
+				}
 				if (trampoline == 0 || !PatchImportStub((nint)(long)address, trampoline))
 				{
 					error = $"failed to install runtime import trampoline at 0x{address:X16}";
@@ -1886,13 +1899,25 @@ public sealed unsafe partial class DirectExecutionBackend :
 			return false;
 		}
 
+		var tscMultiplier = KernelRuntimeCompatExports.GuestTscMultiplier;
 		ReadOnlySpan<byte> code = nid switch
 		{
+			"-2IRUCO--PM" when !KernelRuntimeCompatExports.HostTscIsRdtsc => default,
+			"-2IRUCO--PM" when tscMultiplier == 0 =>
+			[
+				0x0F, 0x31,
+				0x48, 0xC1, 0xE2, 0x20,
+				0x48, 0x09, 0xD0,
+				0xC3,
+			],
 			"-2IRUCO--PM" =>
 			[
 				0x0F, 0x31,
 				0x48, 0xC1, 0xE2, 0x20,
 				0x48, 0x09, 0xD0,
+				0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				0x48, 0xF7, 0xE1,
+				0x48, 0x0F, 0xAC, 0xD0, 0x20,
 				0xC3,
 			],
 			"fgxnMeTNUtY" =>
@@ -2136,6 +2161,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 		if (nid == "fgxnMeTNUtY")
 		{
 			*(nint*)((byte*)memory + 11) = _queryPerformanceCounterAddress;
+		}
+		else if (nid == "-2IRUCO--PM" && tscMultiplier != 0)
+		{
+			*(ulong*)((byte*)memory + 11) = tscMultiplier;
 		}
 		uint oldProtect = 0;
 		if (!VirtualProtect(memory, intrinsicAllocationSize, 32u, &oldProtect))
@@ -7952,7 +7981,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				{
 					lastPeriodicSnapshot = Stopwatch.GetTimestamp();
 					Console.Error.WriteLine("[LOADER][ERROR] --- periodic snapshot ---");
-					LogStallWatchdogSnapshot();
+					LogStallWatchdogSnapshot("ERROR");
 					Console.Error.Flush();
 				}
 				long num2 = Stopwatch.GetTimestamp() - Volatile.Read(ref _lastProgressTimestamp);
@@ -7964,7 +7993,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] No import progress for {stallWatchdogSeconds}s, but a guest thread is ready; dispatcher will resume it.");
-					LogStallWatchdogSnapshot();
+					LogStallWatchdogSnapshot("WARN");
 					Console.Error.Flush();
 					MarkExecutionProgress();
 					continue;
@@ -7973,7 +8002,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] No import progress for {stallWatchdogSeconds}s while waiting in {blockingName} ({blockingNid}); continuing.");
-					LogStallWatchdogSnapshot();
+					LogStallWatchdogSnapshot("WARN");
 					Console.Error.Flush();
 					MarkExecutionProgress();
 					continue;
@@ -7982,7 +8011,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] No import progress for {stallWatchdogSeconds}s, but every live guest thread is parked in an expected blocking primitive; continuing.");
-					LogStallWatchdogSnapshot();
+					LogStallWatchdogSnapshot("WARN");
 					Console.Error.Flush();
 					MarkExecutionProgress();
 					continue;
@@ -7999,7 +8028,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				LastError = $"Execution stalled with no import progress for {num2 / (double)Stopwatch.Frequency:F0}s " +
 					$"(period={stallWatchdogSeconds}s load_factor={loadFactor:F1} imports={Volatile.Read(ref _importDispatchCount)}).";
 				Console.Error.WriteLine("[LOADER][ERROR] " + LastError);
-				LogStallWatchdogSnapshot();
+				LogStallWatchdogSnapshot("ERROR");
 				Console.Error.Flush();
 				Environment.Exit(4);
 			}
@@ -8053,7 +8082,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 			return nid is
 				"Op8TBGY5KHg" or // pthread_cond_wait
 				"27bAgiJmOh0" or // pthread_cond_timedwait
-				"fzyMKs9kim0";   // sceKernelWaitEqueue
+				"fzyMKs9kim0" or // sceKernelWaitEqueue
+				"Vo5V8KAwCmk";   // sceSystemServiceHideSplashScreen: held while the shader prewarm runs
 		}
 
 		return false;
@@ -8306,7 +8336,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 		return false;
 	}
 
-	private void LogStallWatchdogSnapshot()
+	// Logged at the level of the report it follows: a wait the watchdog recognizes as expected warns, a stall is an error.
+	private void LogStallWatchdogSnapshot(string level)
 	{
 		try
 		{
@@ -8327,7 +8358,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				rip = live.Rip;
 				rsp = live.Rsp;
 				Console.Error.WriteLine(
-					$"[LOADER][ERROR] Stall snapshot: rip=0x{rip:X16} rsp=0x{rsp:X16} rbp=0x{live.Rbp:X16} " +
+					$"[LOADER][{level}] Stall snapshot: rip=0x{rip:X16} rsp=0x{rsp:X16} rbp=0x{live.Rbp:X16} " +
 					$"rax=0x{live.Rax:X16} rbx=0x{live.Rbx:X16} rcx=0x{live.Rcx:X16} rdx=0x{live.Rdx:X16} " +
 					$"source=live host_tid={executingHostThreadId} entry_rip=0x{cpuContext.Rip:X16}");
 			}
@@ -8336,7 +8367,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				rip = cpuContext.Rip;
 				rsp = cpuContext[CpuRegister.Rsp];
 				Console.Error.WriteLine(
-					$"[LOADER][ERROR] Stall snapshot: rip=0x{rip:X16} rsp=0x{rsp:X16} rbp=0x{cpuContext[CpuRegister.Rbp]:X16} " +
+					$"[LOADER][{level}] Stall snapshot: rip=0x{rip:X16} rsp=0x{rsp:X16} rbp=0x{cpuContext[CpuRegister.Rbp]:X16} " +
 					$"rax=0x{cpuContext[CpuRegister.Rax]:X16} rbx=0x{cpuContext[CpuRegister.Rbx]:X16} " +
 					$"rcx=0x{cpuContext[CpuRegister.Rcx]:X16} rdx=0x{cpuContext[CpuRegister.Rdx]:X16} " +
 					$"rsi=0x{cpuContext[CpuRegister.Rsi]:X16} rdi=0x{cpuContext[CpuRegister.Rdi]:X16} " +
@@ -8353,26 +8384,26 @@ public sealed unsafe partial class DirectExecutionBackend :
 				string text = _importEntries[i].Nid;
 				if (_moduleManager.TryGetExport(text, out ExportedFunction export))
 				{
-					Console.Error.WriteLine($"[LOADER][ERROR] Stall import-stub: rip=0x{num:X16} nid={text} -> {export.LibraryName}:{export.Name}");
+					Console.Error.WriteLine($"[LOADER][{level}] Stall import-stub: rip=0x{num:X16} nid={text} -> {export.LibraryName}:{export.Name}");
 				}
 				else
 				{
-					Console.Error.WriteLine($"[LOADER][ERROR] Stall import-stub: rip=0x{num:X16} nid={text}");
+					Console.Error.WriteLine($"[LOADER][{level}] Stall import-stub: rip=0x{num:X16} nid={text}");
 				}
 				break;
 			}
 			Span<byte> destination = stackalloc byte[16];
 			if (cpuContext.Memory.TryRead(rip, destination))
 			{
-				Console.Error.WriteLine($"[LOADER][ERROR] Stall bytes @rip: {BitConverter.ToString(destination.ToArray()).Replace("-", " ")}");
+				Console.Error.WriteLine($"[LOADER][{level}] Stall bytes @rip: {BitConverter.ToString(destination.ToArray()).Replace("-", " ")}");
 			}
 			else if (cpuContext.Memory.TryRead(num, destination))
 			{
-				Console.Error.WriteLine($"[LOADER][ERROR] Stall bytes @rip_align: {BitConverter.ToString(destination.ToArray()).Replace("-", " ")}");
+				Console.Error.WriteLine($"[LOADER][{level}] Stall bytes @rip_align: {BitConverter.ToString(destination.ToArray()).Replace("-", " ")}");
 			}
 			if (rsp != 0 && cpuContext.TryReadUInt64(rsp, out var value) && cpuContext.TryReadUInt64(rsp + 8, out var value2))
 			{
-				Console.Error.WriteLine($"[LOADER][ERROR] Stall stack: [rsp]=0x{value:X16} [rsp+8]=0x{value2:X16}");
+				Console.Error.WriteLine($"[LOADER][{level}] Stall stack: [rsp]=0x{value:X16} [rsp+8]=0x{value2:X16}");
 				// Two words name the wait, not who waits: the guest image addresses further up the
 				// stack are the caller chain (return-address candidates, so a few are stale).
 				var chain = new System.Text.StringBuilder();
@@ -8392,11 +8423,11 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 				if (chain.Length != 0)
 				{
-					Console.Error.WriteLine($"[LOADER][ERROR] Stall stack chain:{chain}");
+					Console.Error.WriteLine($"[LOADER][{level}] Stall stack chain:{chain}");
 				}
 			}
 
-			LogMainThreadStallContext();
+			LogMainThreadStallContext(level);
 			LogSnapshotPeeks();
 			var threads = SnapshotGuestThreads();
 			if (threads.Length != 0)
@@ -8419,7 +8450,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 					}
 
 					Console.Error.WriteLine(
-						$"[LOADER][ERROR] Stall guest-thread: handle=0x{thread.ThreadHandle:X16} name='{thread.Name}' " +
+						$"[LOADER][{level}] Stall guest-thread: handle=0x{thread.ThreadHandle:X16} name='{thread.Name}' " +
 						$"state={thread.State} imports={Interlocked.Read(ref thread.ImportCount)} " +
 						$"nid={Volatile.Read(ref thread.LastImportNid) ?? "none"} ret=0x{Volatile.Read(ref thread.LastReturnRip):X16} " +
 						$"rdi=0x{Volatile.Read(ref thread.LastImportRdi):X16} rsi=0x{Volatile.Read(ref thread.LastImportRsi):X16} " +
@@ -8427,7 +8458,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 					logged++;
 					if (logged >= SnapshotMaxThreads && threads.Length > logged)
 					{
-						Console.Error.WriteLine($"[LOADER][ERROR] Stall guest-thread: ... {threads.Length - logged} more");
+						Console.Error.WriteLine($"[LOADER][{level}] Stall guest-thread: ... {threads.Length - logged} more");
 						break;
 					}
 				}

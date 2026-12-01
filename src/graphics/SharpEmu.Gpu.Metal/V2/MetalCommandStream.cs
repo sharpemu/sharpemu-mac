@@ -119,6 +119,32 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             return;
         }
 
+        FlushFrameOnWorker();
+    }
+
+    // SHARPEMU_METAL_V2_ASYNC_FLIP (MetalRenderHost.FlipCopy.cs): the boundary's commit is queued behind the
+    // frame's work and the queue acknowledges the boundary from the worker once the frame is recorded, so the
+    // guest's Done still returns only after it (CommandStreamQueue.WaitDone) while the parser reads on.
+    bool ICommandStreamHost.TryDeferFrameBoundary(Action acknowledge)
+    {
+        if (!AsyncFlip || !OnCommandThread)
+        {
+            return false;
+        }
+
+        _commandThread!.Post(() =>
+        {
+            FlushFrameOnWorker();
+            acknowledge();
+        });
+        Interlocked.Increment(ref _deferredFrameBoundaries);
+        return true;
+    }
+
+    void ICommandStreamHost.WaitForPendingFlipCapture() => WaitForPostedFlipCaptures();
+
+    private void FlushFrameOnWorker()
+    {
         DrainDraws();
         _frameBoundaries++;
         CommitStream("stream-frame");
@@ -3057,6 +3083,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     {
         if (OnCommandThread)
         {
+            if (AsyncFlip)
+            {
+                // The flips posted and not yet captured will each take a slot when the worker reaches them.
+                return HasFlipSlotWithPostedFlips();
+            }
+
             var hasSlot = false;
             RunTagged(() => hasSlot = HasFlipSlot());
             return hasSlot;
@@ -3088,6 +3120,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     {
         if (OnCommandThread)
         {
+            if (AsyncFlip)
+            {
+                // The capture is queued at the flip's place in the stream; the parser goes on (FlipCopy.cs).
+                return PostFlipCapture(handle, index, flipMode, flipArgument);
+            }
+
             var request = 0UL;
             RunTagged(() => request = PrepareFlip(handle, index, flipMode, flipArgument));
             return request;
@@ -3148,6 +3186,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         Interlocked.Increment(ref _flipAttempts);
         Interlocked.Increment(ref FlipsCaptured);
         NoteFlipForCompilingDraws();
+        NoteSuperResolutionFlip();
         // The one point in the frame that is outside a flush, so the safe place to read
         // back everything the passes since the last flip wrote.
         DrainPendingDumps();
@@ -3578,6 +3617,10 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 internal interface IMetalFlipTarget
 {
     bool HasFlipSlot();
+
+    // Whether a slot is free once <paramref name="reserved"/> more frames, flips posted to the worker and not
+    // yet captured, have been published (SHARPEMU_METAL_V2_ASYNC_FLIP). Zero answers as HasFlipSlot().
+    bool HasFlipSlot(int reserved);
 
     // The texture is presented once the submission serial completes; the presenter
     // retains it until the frame it belongs to has been shown.

@@ -24,4 +24,5 @@ public enum HostRuntimeFunction
     GetStandardErrorHandle,
     WriteFile,
     FlushFileBuffers,
+    GetSystemTimePreciseAsFileTime,
 }

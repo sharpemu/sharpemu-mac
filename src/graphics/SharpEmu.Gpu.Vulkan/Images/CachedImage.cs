@@ -79,6 +79,9 @@ public sealed class ImageBacking
     public List<ImageAccessState>? SubresourceStates;
     public DeviceMemory Memory;
     public ulong AllocationSize;
+    internal uint MemoryHeap = uint.MaxValue;
+    internal GpuResidency.Entry? Residency;
+    public bool InSystemMemory;
 
     public bool Exists => Handle.Handle != 0;
 }
@@ -89,7 +92,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     private readonly GpuDeviceInfo _device;
     private readonly SubmissionScheduler _scheduler;
     private readonly IGuestBackedSpace _guestBacking;
-    private readonly ImageBackingPool? _pool;
+    private ImageBackingPool? _pool;
     private ImageBackingPool.Key _poolKey;
     private ulong _maybeCpuHash;
     private bool _cpuDirty;
@@ -131,7 +134,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     public bool DimensionTwinStale;
 
     public CachedImage(GpuDeviceInfo device, SubmissionScheduler scheduler, IGuestBackedSpace guestBacking, in ImageDescription description,
-        ImageBackingPool? pool = null, Action? reportAllocationFailure = null)
+        ImageBackingPool? pool = null, Action? reportAllocationFailure = null, bool deviceLocalOnly = false)
     {
         _device = device;
         _scheduler = scheduler;
@@ -180,8 +183,10 @@ public sealed unsafe partial class CachedImage : IDisposable
         Backing.Usage = create.Usage;
 
         _poolKey = ImageBackingPool.KeyOf(create);
-        if (_pool is not null && _pool.TryTake(_poolKey, out Backing.Handle, out Backing.Memory, out Backing.AllocationSize))
+        if (_pool is not null && _pool.TryTake(_poolKey, out Backing.Handle, out Backing.Memory, out Backing.AllocationSize, out Backing.MemoryHeap))
         {
+            Backing.Residency = device.Residency?.Find(Backing.Memory);
+            TouchResidency();
             return;
         }
 
@@ -203,7 +208,8 @@ public sealed unsafe partial class CachedImage : IDisposable
         var allocationAttempted = false;
         // Device-local memory first. When it is exhausted, any other type the image allows: system memory the device reads
         // over the bus is slow but keeps the run going, as GpuBuffer.RankMemoryTypes does for buffers.
-        for (var deviceLocalPass = 1; deviceLocalPass >= 0 && allocated != Result.Success; deviceLocalPass--)
+        var lastPass = deviceLocalOnly ? 1 : 0;
+        for (var deviceLocalPass = 1; deviceLocalPass >= lastPass && allocated != Result.Success; deviceLocalPass--)
         {
             for (uint index = 0; index < device.MemoryTypeCount; index++)
             {
@@ -215,17 +221,28 @@ public sealed unsafe partial class CachedImage : IDisposable
 
                 allocateInfo.MemoryTypeIndex = index;
                 allocationAttempted = true;
-                allocated = device.AllocateMemory(allocateInfo, out Backing.Memory);
+                allocated = device.AllocateMemory(allocateInfo, out Backing.Memory, GpuResidency.Role.Texture);
                 if (allocated == Result.Success)
                 {
+                    Backing.MemoryHeap = device.GetMemoryHeapIndex(index);
                     if (!deviceLocal)
                     {
+                        Backing.InSystemMemory = true;
+                        device.NoteDeviceLocalExhausted();
                         ReportSystemMemoryImage(create, requirements.Size, index);
                     }
 
                     break;
                 }
             }
+        }
+
+        if (deviceLocalOnly && allocated != Result.Success)
+        {
+            vk.DestroyImage(device.Device, Backing.Handle, null);
+            Backing.Handle = default;
+            Backing.Memory = default;
+            return;
         }
 
         var bindingResult = allocated == Result.Success
@@ -244,7 +261,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
 
         Backing.AllocationSize = requirements.Size;
+        Backing.Residency = device.Residency?.Find(Backing.Memory);
     }
+
+    internal void TouchResidency() => Backing.Residency?.Use(Uses.DepthTarget || (Description.IsDepth && IsGpuModified)
+        ? GpuResidency.Role.Depth : Uses.RenderTarget ? GpuResidency.Role.Color :
+        IsGpuModified ? GpuResidency.Role.WrittenImage : GpuResidency.Role.Texture);
 
     private static int _systemMemoryImageReports;
 
@@ -395,6 +417,12 @@ public sealed unsafe partial class CachedImage : IDisposable
             }
             : ViewFormatRules.SrgbStorageFormat(description.PixelFormat);
         var storageFeatures = storageFormat == GpuFormat.Undefined ? features : device.GetFormatProperties(storageFormat.ToVk()).OptimalTilingFeatures;
+        if ((storageFeatures & FormatFeatureFlags.StorageImageBit) == 0 &&
+            ViewFormatRules.UintStorageFormat(description.PixelFormat) is var uintFormat and not GpuFormat.Undefined)
+        {
+            storageFeatures = device.GetFormatProperties(uintFormat.ToVk()).OptimalTilingFeatures;
+        }
+
         if (description.Samples == 1 && (storageFeatures & FormatFeatureFlags.StorageImageBit) != 0)
         {
             usage |= ImageUsageFlags.StorageBit;
@@ -408,10 +436,13 @@ public sealed unsafe partial class CachedImage : IDisposable
     internal ulong LastCpuWriteAddress { get; private set; }
     internal ulong LastCpuWriteSize { get; private set; }
 
-    // A byte overlap makes the image definitely dirty; a page-only overlap makes it maybe dirty.
+    // A byte overlap makes the image definitely dirty; a page-only overlap makes it maybe dirty. Only
+    // the range the image's levels occupy counts: a streamed texture's missing levels lie in memory
+    // that neighbouring textures own, and their writes do not change it.
     public void InvalidateCpuWrite(ulong address, ulong size)
     {
-        if (GuestRangeOverlap.Bytes(Description.Data.Address, Description.Data.Size, address, size))
+        var held = Description.HeldGuestRange;
+        if (GuestRangeOverlap.Bytes(held.Address, held.Size, address, size))
         {
             if (SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled)
             {
@@ -422,7 +453,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             _maybeCpuDirty = false;
             _maybeHashValid = false;
         }
-        else if (GuestRangeOverlap.Pages(Description.Data.Address, Description.Data.Size, address, size))
+        else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
         {
             _maybeCpuDirty = true;
         }
@@ -523,6 +554,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     {
         RawWriteAfterGpuWrite = false;
         _gpuModified = true;
+        TouchResidency();
         if (DimensionTwin is { } twin)
         {
             twin.DimensionTwinStale = true;
@@ -669,10 +701,12 @@ public sealed unsafe partial class CachedImage : IDisposable
     }
 
     // Returns the cached view for the normalized description, creating it on first use.
-    public ImageView GetOrCreateView(in ImageViewDescription requested)
+    public ImageView GetOrCreateView(in ImageViewDescription requested) => GetOrCreateView(requested, out _);
+
+    internal ImageView GetOrCreateView(in ImageViewDescription requested, out ImageViewDescription normalized)
     {
         var image = Backing;
-        var normalized = requested;
+        normalized = requested;
         var isStorage = (normalized.Usage & GpuImageUsage.StorageBit) != 0;
         var imageAspect = ViewFormatRules.FullAspects(image.Format.ToNeutral());
         if ((imageAspect & GpuImageAspect.DepthBit) != 0 && ViewFormatRules.IsDepthCompatible(normalized.Format))
@@ -688,7 +722,8 @@ public sealed unsafe partial class CachedImage : IDisposable
         normalized = normalized with { Usage = isStorage ? GpuImageUsage.StorageBit : 0 };
         normalized = ClampToHostLevels(normalized, image.MipLevels, Description.Resources.Levels);
         var formatCompatible = normalized.Format != GpuFormat.Undefined && ViewFormatRules.AreImageViewFormatsCompatible(image.Format.ToNeutral(), normalized.Format, image.Flags.ToNeutral());
-        var usageValid = !isStorage || (image.Usage & ImageUsageFlags.StorageBit) != 0;
+        var usageValid = !isStorage || ((image.Usage & ImageUsageFlags.StorageBit) != 0 &&
+            (_device.GetFormatProperties(normalized.Format.ToVk()).OptimalTilingFeatures & FormatFeatureFlags.StorageImageBit) != 0);
         var sliceView = image.ImageType == ImageType.Type3D && normalized.Type is GpuImageViewType.Type2D or GpuImageViewType.Type2DArray;
         var levelsValid = normalized.LevelCount != 0 && normalized.BaseLevel < image.MipLevels && normalized.LevelCount <= image.MipLevels - normalized.BaseLevel;
         var viewLayers = sliceView && levelsValid ? Math.Max(image.Extent.Depth >> (int)normalized.BaseLevel, 1) : image.Layers;
@@ -763,19 +798,22 @@ public sealed unsafe partial class CachedImage : IDisposable
         return view;
     }
 
+    internal void DiscardBackingOnRetirement() => _pool = null;
+
     // Immediate destruction; the owner waits for GPU work before disposing.
     public void Dispose()
     {
         Volatile.Write(ref _viewSnapshot, []);
         foreach (var cached in Views)
         {
+            _device.InvalidateDescriptorResources();
             _device.Vk.DestroyImageView(_device.Device, cached.View, null);
         }
 
         Views.Clear();
         if (Backing.Exists)
         {
-            if (_pool is null || !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize))
+            if (Backing.InSystemMemory || _pool is null || !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize, Backing.MemoryHeap))
             {
                 _device.Vk.DestroyImage(_device.Device, Backing.Handle, null);
                 _device.FreeMemory(Backing.Memory);
@@ -783,6 +821,34 @@ public sealed unsafe partial class CachedImage : IDisposable
 
             Backing.Handle = default;
             Backing.Memory = default;
+            Backing.Residency = null;
+            Backing.InSystemMemory = false;
         }
+    }
+
+    internal void ExchangeBacking(CachedImage other)
+    {
+        (Backing.Handle, other.Backing.Handle) = (other.Backing.Handle, Backing.Handle);
+        (Backing.Memory, other.Backing.Memory) = (other.Backing.Memory, Backing.Memory);
+        (Backing.AllocationSize, other.Backing.AllocationSize) = (other.Backing.AllocationSize, Backing.AllocationSize);
+        (Backing.MemoryHeap, other.Backing.MemoryHeap) = (other.Backing.MemoryHeap, Backing.MemoryHeap);
+        (Backing.Residency, other.Backing.Residency) = (other.Backing.Residency, Backing.Residency);
+        (Backing.InSystemMemory, other.Backing.InSystemMemory) = (other.Backing.InSystemMemory, Backing.InSystemMemory);
+        (Backing.State, other.Backing.State) = (other.Backing.State, Backing.State);
+        (Backing.SubresourceStates, other.Backing.SubresourceStates) = (other.Backing.SubresourceStates, Backing.SubresourceStates);
+        lock (Views)
+        {
+            lock (other.Views)
+            {
+                other.Views.AddRange(Views);
+                Views.Clear();
+                Volatile.Write(ref other._viewSnapshot, other.Views.ToArray());
+                Volatile.Write(ref _viewSnapshot, []);
+            }
+        }
+
+        _device.InvalidateDescriptorResources();
+        TouchResidency();
+        HeapChanged?.Invoke(this);
     }
 }

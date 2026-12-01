@@ -55,7 +55,12 @@ internal sealed unsafe class SceneRig : IDisposable
         return address;
     }
 
-    public SceneRig(nint device)
+    public SceneRig(nint device) : this(device, null)
+    {
+    }
+
+    /// <summary>A rig whose flips publish to <paramref name="flipTarget"/> (none: a target that keeps nothing).</summary>
+    public SceneRig(nint device, IMetalFlipTarget? flipTarget)
     {
         _savedBackend = BackendFields.Select(field => field.GetValue(null)).ToArray();
         // A loud refusal ends the process in the emulator; here it fails the scene instead.
@@ -88,7 +93,7 @@ internal sealed unsafe class SceneRig : IDisposable
         }
         Host = new MetalRenderHost(device, _queue, Memory, Memory, _pages, _relay);
         _relay.BindCurrentThread();
-        Host.InitializeCommandStream(new FlipTarget());
+        Host.InitializeCommandStream(flipTarget ?? new FlipTarget());
     }
 
     public SceneMemory Memory { get; } = new();
@@ -161,6 +166,9 @@ internal sealed unsafe class SceneRig : IDisposable
         Host.RunPendingCommands();
         Host.RunCommandStreamSlices(64);
     }
+
+    /// <summary>One pass of the worker loop (the command thread starts on the first).</summary>
+    public void Step() => RunWorkerStep();
 
     /// <summary>Records all queued packets without waiting for their GPU work to finish.</summary>
     public void RecordPending()
@@ -274,6 +282,8 @@ internal sealed unsafe class SceneRig : IDisposable
     private sealed class FlipTarget : IMetalFlipTarget
     {
         public bool HasFlipSlot() => true;
+
+        public bool HasFlipSlot(int reserved) => true;
 
         public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
         {

@@ -332,43 +332,47 @@ public sealed class PthreadRwlockBarrierCancelTests
     [Fact]
     public void CancelStateAndTypeValidateAndReportTheOldValue()
     {
-        var memory = NewMemory(0x7_2007_0000);
-        const ulong oldAddress = 0x7_2007_0100;
-        var ctx = NewContext(memory, 1); // DISABLE
-        ctx[CpuRegister.Rsi] = oldAddress;
-        Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcancelstate(ctx));
-        Assert.True(ctx.TryReadUInt32(oldAddress, out var old));
-        Assert.Equal(0u, old);
+        // Leaves a pending cancel behind; keep it off the shared xUnit worker threads.
+        FreshHostThread.Run(() =>
+        {
+            var memory = NewMemory(0x7_2007_0000);
+            const ulong oldAddress = 0x7_2007_0100;
+            var ctx = NewContext(memory, 1); // DISABLE
+            ctx[CpuRegister.Rsi] = oldAddress;
+            Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcancelstate(ctx));
+            Assert.True(ctx.TryReadUInt32(oldAddress, out var old));
+            Assert.Equal(0u, old);
 
-        // Cancelled while disabled: testcancel does nothing.
-        var self = KernelPthreadState.GetCurrentThreadHandle();
-        var cancelContext = NewContext(memory, self);
-        Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadCancel(cancelContext));
-        Assert.False(KernelPthreadBarrierCancelCompatExports.IsCancelPending(self));
-        Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadTestcancel(ctx));
+            // Cancelled while disabled: testcancel does nothing.
+            var self = KernelPthreadState.GetCurrentThreadHandle();
+            var cancelContext = NewContext(memory, self);
+            Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadCancel(cancelContext));
+            Assert.False(KernelPthreadBarrierCancelCompatExports.IsCancelPending(self));
+            Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadTestcancel(ctx));
 
-        ctx[CpuRegister.Rdi] = 0; // ENABLE: now pending
-        Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcancelstate(ctx));
-        Assert.True(ctx.TryReadUInt32(oldAddress, out old));
-        Assert.Equal(1u, old);
-        Assert.True(KernelPthreadBarrierCancelCompatExports.IsCancelPending(self));
+            ctx[CpuRegister.Rdi] = 0; // ENABLE: now pending
+            Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcancelstate(ctx));
+            Assert.True(ctx.TryReadUInt32(oldAddress, out old));
+            Assert.Equal(1u, old);
+            Assert.True(KernelPthreadBarrierCancelCompatExports.IsCancelPending(self));
 
-        ctx[CpuRegister.Rdi] = 5;
-        Assert.Equal(EINVAL, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcancelstate(ctx));
-        ctx[CpuRegister.Rdi] = 1;
-        Assert.Equal(EINVAL, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcanceltype(ctx));
-        ctx[CpuRegister.Rdi] = 2; // ASYNCHRONOUS
-        Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcanceltype(ctx));
+            ctx[CpuRegister.Rdi] = 5;
+            Assert.Equal(EINVAL, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcancelstate(ctx));
+            ctx[CpuRegister.Rdi] = 1;
+            Assert.Equal(EINVAL, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcanceltype(ctx));
+            ctx[CpuRegister.Rdi] = 2; // ASYNCHRONOUS
+            Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcanceltype(ctx));
 
-        Assert.Equal(ESRCH, KernelPthreadBarrierCancelCompatExports.PosixPthreadCancel(NewContext(memory, 0)));
-        Assert.NotEqual(0, KernelPthreadBarrierCancelCompatExports.PthreadCancel(NewContext(memory, 0)));
+            Assert.Equal(ESRCH, KernelPthreadBarrierCancelCompatExports.PosixPthreadCancel(NewContext(memory, 0)));
+            Assert.NotEqual(0, KernelPthreadBarrierCancelCompatExports.PthreadCancel(NewContext(memory, 0)));
 
-        // Leave this host thread with cancellation disabled again.
-        ctx[CpuRegister.Rdi] = 1;
-        ctx[CpuRegister.Rsi] = 0;
-        Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcancelstate(ctx));
-        ctx[CpuRegister.Rdi] = 0;
-        Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcanceltype(ctx));
+            // Leave cancellation disabled so the pending cancel stays inert until the thread exits.
+            ctx[CpuRegister.Rdi] = 1;
+            ctx[CpuRegister.Rsi] = 0;
+            Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcancelstate(ctx));
+            ctx[CpuRegister.Rdi] = 0;
+            Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.PosixPthreadSetcanceltype(ctx));
+        });
     }
 
     [Fact]

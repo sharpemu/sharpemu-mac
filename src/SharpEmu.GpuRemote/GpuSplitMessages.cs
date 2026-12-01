@@ -63,6 +63,32 @@ public enum GpuSplitNotice : uint
 
     /// <summary>The text is what the user typed into the window (<c>SystemDialogInput.OnText</c>).</summary>
     TypedText = 5,
+
+    /// <summary>
+    /// The text is the highest refresh rate in hertz (decimal) of the screen the window is on, at the start and on
+    /// every change (<c>HostVideoHost.PublishDisplayRefreshRate</c>).
+    /// </summary>
+    DisplayRefreshRate = 6,
+}
+
+/// <summary>Bits of <see cref="SplitStartMessage.ConsoleFlags"/>.</summary>
+[Flags]
+public enum GpuSplitConsoleFlags : uint
+{
+    None = 0,
+
+    /// <summary>The emulated console is a PS5 Pro (<c>ConsoleHardware.IsPro</c>).</summary>
+    Pro = 1,
+}
+
+/// <summary>The kinds of <see cref="GpuRemoteSyncOpcode.PssrCapture"/>.</summary>
+public enum GpuSplitPssrCapture : uint
+{
+    /// <summary><c>scePsmlMfsrRequestCapture</c>: the answer is the export's result (0 or an error code).</summary>
+    Request = 1,
+
+    /// <summary><c>scePsmlMfsrIsCaptureInProgress</c>: the answer is 1 while a capture for the context is pending.</summary>
+    InProgress = 2,
 }
 
 /// <summary>What a <see cref="GpuRemoteSyncOpcode.Query"/> asks.</summary>
@@ -158,6 +184,11 @@ public struct SplitStartMessage
 
     /// <summary>A's <c>IsHdrOutputRequested</c> at the start; flips keep B's copy current.</summary>
     public uint HdrRequested;
+
+    /// <summary><see cref="GpuSplitConsoleFlags"/>: the console model, fixed before guest code runs.</summary>
+    public uint ConsoleFlags;
+
+    public uint Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -541,6 +572,21 @@ public struct ResidencyRangeRequest
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public struct PssrCaptureRequest
+{
+    /// <summary><see cref="GpuSplitPssrCapture"/>.</summary>
+    public uint Kind;
+
+    /// <summary>Dispatches to capture (<see cref="GpuSplitPssrCapture.Request"/>).</summary>
+    public uint Frames;
+
+    /// <summary>The PSML context the capture is for (the window's F10 is handled in B and does not cross).</summary>
+    public uint ContextId;
+
+    public uint Reserved;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public struct QueryRequest
 {
     public uint Which;
@@ -564,6 +610,9 @@ public struct ReserveFlipRequest
     public int FlipMode;
     public int Reserved;
     public long FlipArgument;
+
+    /// <summary>The id <see cref="GpuRemoteReverseOpcode.AllocateFlipId"/> took for this flip, or zero for a new one.</summary>
+    public ulong AllocatedId;
 }
 
 [StructLayout(LayoutKind.Sequential)]

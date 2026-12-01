@@ -166,6 +166,21 @@ Memory limits:
 Other cache behaviours (DCC metadata, depth twins, kernel fills, alias handling)
 are in the other `MetalImageCache.*.cs` files.
 
+## PSSR super resolution
+
+A PSSR dispatch (`SuperResolutionPacket`, PM4 NOP marker 0xE5A) reaches `ICommandStreamHost.DispatchSuperResolution`
+(`MetalRenderHost.SuperResolution.cs`) and runs on the worker in stream order. The output image is bound as a storage
+image (which takes GPU ownership and marks it written, as a guest compute write does), the inputs as textures; the open
+pass ends (`PassEndCause.SuperResolution`) because MetalFX encodes on the command buffer. `MetalSuperResolution.cs`
+then takes the first path that fits: MetalFX temporal scaling, MetalFX spatial scaling (on the colour sampled where the
+jitter moved it), upstream's jitter-compensated blit, a plain scaled blit (`MetalJitterBlit.cs`). MetalFX works on
+scaler-owned private textures: a compute pass that waits on the host's encoder fence copies the inputs in, MetalFX's
+encoders follow it through Metal's tracking of those textures, and a second compute pass copies the result into the
+guest output and updates the fence. Scalers are rebuilt when the context, input or output size, colour precision,
+exposure mode or reactive mask change, and start without history; they are released after 120 flips without a
+dispatch. MetalFX takes the guest jitter as it is and the guest motion-vector scale as it is (both pinned by
+`MetalSuperResolutionDeviceTests`). The capture dump (`MetalSuperResolutionCapture.cs`) writes upstream's file layout.
+
 ## Synchronization
 
 Each committed command buffer gets a serial. The serial is signalled on one

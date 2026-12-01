@@ -169,6 +169,7 @@ public static class HostVideoHost
     private static Func<HostVideoOptions, bool>? _configurePresenter;
     private static Func<bool> _queryHdrOutputSupport = static () => false;
     private static bool _autoHdrAllowed = true;
+    private static int _displayRefreshRate;
 
     public static HostVideoOptions CurrentOptions => Volatile.Read(ref _currentOptions);
 
@@ -207,6 +208,25 @@ public static class HostVideoHost
     public static byte[]? SplashFont => Volatile.Read(ref _splashFont);
 
     internal static bool AutoHdrAllowed => Volatile.Read(ref _autoHdrAllowed);
+
+    /// <summary>The highest refresh rate in hertz of the display the game window is on; 0 until a window publishes it.</summary>
+    public static int DisplayRefreshRate => Volatile.Read(ref _displayRefreshRate);
+
+    /// <summary>
+    /// Raised with the new rate when <see cref="PublishDisplayRefreshRate"/> changes it: the split's GPU process,
+    /// which has the window, sends it on to the guest process, which answers the video-out exports from it.
+    /// </summary>
+    public static event Action<int>? DisplayRefreshRateChanged;
+
+    // Public for the SDL adapter (and a host presenter) that knows the display the window is on.
+    public static void PublishDisplayRefreshRate(int refreshRate)
+    {
+        if (Interlocked.Exchange(ref _displayRefreshRate, refreshRate) != refreshRate)
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] Host display refresh rate: {refreshRate} Hz.");
+            DisplayRefreshRateChanged?.Invoke(refreshRate);
+        }
+    }
 
     internal static bool IsVideoConfigured => Volatile.Read(ref _videoConfigured);
 

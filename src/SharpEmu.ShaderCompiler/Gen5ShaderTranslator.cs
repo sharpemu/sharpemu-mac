@@ -1483,6 +1483,7 @@ public static partial class Gen5ShaderTranslator
             : opcode switch
         {
             0x0B5 => "VCmpxNeI64",
+            // VOP3-encoded VOP2 (opcode + 0x100), named as the VOP2 decode names them.
             0x101 => "VCndmaskB32",
             0x103 => "VAddF32",
             0x104 => "VSubF32",
@@ -1571,7 +1572,7 @@ public static partial class Gen5ShaderTranslator
             0x173 => "VMqsadPkU16U8",
             0x174 => "VTrigPreopF64",
             0x175 => "VMqsadU32U8",
-            // VOP3-encoded VOP1 (opcode + 0x180).
+            // VOP3-encoded VOP1 (opcode + 0x180), named as the VOP1 decode names them.
             0x181 => "VMovB32",
             0x183 => "VCvtI32F64",
             0x184 => "VCvtF64I32",
@@ -1829,6 +1830,8 @@ public static partial class Gen5ShaderTranslator
             0x09 => "DsAndB32",
             0x0A => "DsOrB32",
             0x0B => "DsXorB32",
+            // DS_MSKOR_B32: lds = (lds & ~DATA0) | DATA1. Its operands and translation exist; the decode was missing,
+            // and Black Myth: Wukong's first level stopped on a mesh program using it (word 0xD8300144).
             0x0C => "DsMskorB32",
             0x0D => "DsWriteB32",
             0x0E => "DsWrite2B32",
@@ -3018,10 +3021,14 @@ public static partial class Gen5ShaderTranslator
                         "VInterpP1lvF16" or "VInterpP2F16" => [sources[1], sources[2]],
                         _ => [sources[1]],
                     };
-                    control = new Gen5InterpolationControl(extra & 0x3F, (extra >> 6) & 0x3)
+                    // OPSEL[3] (word bit 14) writes the f16 forms' high destination half.
+                    control = new Gen5InterpolationControl(
+                        extra & 0x3F,
+                        (extra >> 6) & 0x3,
+                        ((extra >> 8) & 1) != 0,
+                        ((word >> 14) & 1) != 0)
                     {
                         Parameter = opcode == "VInterpMovF32" ? parameter : 0,
-                        High = ((extra >> 8) & 1) != 0,
                         Modifiers = new Gen5Vop3Control(
                             (word >> 8) & 0x7,
                             (extra >> 29) & 0x7,

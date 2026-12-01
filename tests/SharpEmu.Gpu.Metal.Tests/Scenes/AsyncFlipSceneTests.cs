@@ -1,0 +1,665 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.VideoOut;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace SharpEmu.Gpu.Metal.Tests.Scenes;
+
+/// <summary>
+/// SHARPEMU_METAL_V2_ASYNC_FLIP (MetalRenderHost.FlipCopy.cs), the Metal counterpart of upstream's AsyncFlipTests:
+/// a GPU flip's id is taken on the command thread and its capture is posted to the worker at the flip's place in
+/// the stream, so the parser reads on; frame boundaries are acknowledged from the worker. Every case runs the
+/// whole stack (PM4 flip packets through the interpreter, the command thread, the worker, the image cache, the
+/// flip copy) against a recorded video-out (the backend bridge, as the GPU process of the split sees video-out)
+/// and a flip target that reads each published frame back once the GPU finished it.
+/// </summary>
+public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+{
+    private const int Handle = 1;
+    private const uint Side = 128; // one 64 KiB render-target block of 32-bit texels
+    private const uint DisplayBytes = Side * Side * 4;
+    private const ulong DisplayFormat = 0x8000000022000000UL;
+
+    private static readonly Lazy<nint> Device = new(MetalNative.MTLCreateSystemDefaultDevice);
+
+    // Frame f's draw colour: distinct per frame, exact in 8-bit unorm.
+    private static (byte R, byte G, byte B) Shade(int frame) =>
+        ((byte)(51 * (frame % 6)), (byte)(255 - 51 * ((frame + 2) % 6)), (byte)(51 * ((frame + 4) % 6)));
+
+    // The frame f fill: distinct per frame, opaque.
+    private static uint Color(int frame) => 0xFF000000u | ((uint)(frame + 1) * 0x0013_3757u & 0x00FF_FFFFu);
+
+    [Fact]
+    public void EachFlipCapturesItsFrameAndTheSwitchDoesNotChangeTheImage()
+    {
+        const int frames = 6;
+        var blocking = RunFrames(asyncFlip: false, frames, out var blockingPosts);
+        if (blocking is null) return;
+        var posted = RunFrames(asyncFlip: true, frames, out var postedFlips)!;
+        Assert.Equal(frames, postedFlips);
+        Assert.Equal(0, blockingPosts);
+        Assert.Equal(frames, posted.Count);
+        Assert.Equal(frames, blocking.Count);
+        for (var frame = 0; frame < frames; frame++)
+        {
+            Assert.Equal(blocking[frame], posted[frame]);
+        }
+    }
+
+    // Each frame draws a full-screen quad into the display buffer (a 64KB_R_X colour target over it, as a game
+    // renders its frame) and flips it, and the next frame's draw into the same buffer follows the flip at once in
+    // the same submission. The captured frame must be the draw before its flip, pixel for pixel.
+    private List<byte[]>? RunFrames(bool asyncFlip, int frames, out long postedFlips)
+    {
+        postedFlips = -1;
+        using var session = Open(asyncFlip);
+        if (session is null) return null;
+        // A slow worker: the parser runs ahead of the captures whenever it can.
+        session.Target.DelayMilliseconds = 20;
+        var state = new SceneState(Side, Side).ColorTarget(0, session.Display, Side, Side, format: 10, tileMode: 27);
+        var pm4 = new ScenePm4();
+        for (var frame = 0; frame <= frames; frame++)
+        {
+            var (r, g, b) = Shade(frame);
+            session.Rig.DrawMesh(pm4, state, SceneDraws.Quad(0.5f, r / 255f, g / 255f, b / 255f));
+            if (frame < frames) Flip(pm4, 0, frame + 1);
+        }
+
+        session.Rig.Submit(pm4);
+
+        var published = session.Target.Frames;
+        Assert.Equal(frames, published.Count);
+        var reservations = session.VideoOut.Reservations;
+        Assert.Equal(Enumerable.Range(1, frames).Select(argument => (long)argument), reservations.Select(r => r.Argument));
+        Assert.Equal(reservations.Select(r => r.Id), published.Select(frame => frame.RequestId));
+        Assert.True(published.Zip(published.Skip(1)).All(pair => pair.First.RequestId < pair.Second.RequestId));
+        for (var frame = 0; frame < frames; frame++)
+        {
+            // The texture keeps the target's channel order (R,G,B,A or B,G,R,A in memory, per the view): the
+            // frame's own colour either way, the same order for every frame.
+            var (r, g, b) = Shade(frame);
+            var bytes = published[frame].Bytes;
+            byte[] rgba = [r, g, b, 0xFF];
+            byte[] bgra = [b, g, r, 0xFF];
+            var expected = bytes.AsSpan(0, 4).SequenceEqual(bgra) ? bgra : rgba;
+            for (var texel = 0; texel < bytes.Length; texel += 4)
+            {
+                if (!bytes.AsSpan(texel, 4).SequenceEqual(expected))
+                {
+                    Assert.Fail($"async={asyncFlip} frame {frame} texel {texel / 4}: " +
+                        $"{Convert.ToHexString(bytes, texel, 4)}, expected {Convert.ToHexString(expected)} (frame {frame}'s draw).");
+                }
+            }
+        }
+
+        AssertEveryFlipCompletedOnceInOrder(session, frames);
+        postedFlips = session.Rig.Host.PostedFlips;
+        if (asyncFlip)
+        {
+            // The ids came from the command thread; the reservations and captures ran on the worker.
+            Assert.All(session.VideoOut.Allocations, allocation => Assert.NotEqual(session.WorkerThread, allocation.Thread));
+            Assert.All(reservations, reservation => Assert.Equal(session.WorkerThread, reservation.Thread));
+        }
+        else
+        {
+            Assert.Empty(session.VideoOut.Allocations);
+        }
+
+        Output.WriteLine($"async={asyncFlip} posted={postedFlips} most_uncaptured_at_a_slot_check={session.Target.MostReserved}");
+        return published.Select(frame => frame.Bytes).ToList();
+    }
+
+    [Fact]
+    public void ABurstOfPostedFlipsCompletesEveryFlipOnceInOrder()
+    {
+        const int flips = 24;
+        using var session = Open(asyncFlip: true);
+        if (session is null) return;
+        session.Target.ReadBack = false;
+        var pm4 = new ScenePm4();
+        for (var flip = 0; flip < flips; flip++)
+        {
+            Fill(pm4, session.Display, DisplayBytes, Color(flip));
+            Flip(pm4, 0, flip + 1);
+        }
+
+        // What the guest polls (the flip status' count) never goes back and ends at every flip.
+        var observed = new List<int>();
+        using var stop = new ManualResetEventSlim();
+        var poller = new Thread(() =>
+        {
+            var last = -1;
+            while (!stop.IsSet)
+            {
+                var count = session.VideoOut.CompletedCount;
+                if (count != last)
+                {
+                    observed.Add(count);
+                    last = count;
+                }
+
+                Thread.SpinWait(64);
+            }
+
+            var final = session.VideoOut.CompletedCount;
+            if (final != last) observed.Add(final);
+        }) { IsBackground = true };
+        poller.Start();
+        session.Rig.Submit(pm4);
+        stop.Set();
+        Assert.True(poller.Join(10_000));
+
+        Assert.Equal(flips, session.Rig.Host.PostedFlips);
+        Assert.Equal(flips, session.Target.Frames.Count);
+        AssertEveryFlipCompletedOnceInOrder(session, flips);
+        Assert.True(observed.Zip(observed.Skip(1)).All(pair => pair.First < pair.Second), string.Join(",", observed));
+        Assert.Equal(flips, observed[^1]);
+        Assert.True(session.VideoOut.IsFlipDone(Handle, 0));
+        Assert.Equal(0, session.Rig.Host.UncapturedFlipCount);
+        Output.WriteLine($"polled counts: {string.Join(",", observed)}; most uncaptured at a slot check: {session.Target.MostReserved}");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void EachFrameBoundaryRetiresOnceAfterItsFrame(bool asyncFlip)
+    {
+        const int frames = 5;
+        using var session = Open(asyncFlip);
+        if (session is null) return;
+        session.Target.ReadBack = false;
+        var queue = session.Rig.Host.CommandStream;
+        var startFrame = queue.FrameNumber;
+        var tickets = new List<long>();
+        for (var frame = 0; frame < frames; frame++)
+        {
+            var pm4 = new ScenePm4();
+            Fill(pm4, session.Display, DisplayBytes, Color(frame));
+            Flip(pm4, 0, frame + 1);
+            session.Rig.Enqueue(pm4.ToArray());
+            Assert.Equal(IdleOutcome.Completed, queue.BeginDone(out var ticket));
+            Assert.NotEqual(0, ticket);
+            tickets.Add(ticket);
+        }
+
+        // The guest's half of Done, on a thread of its own as the guest calls it.
+        IdleOutcome[]? outcomes = null;
+        var guest = new Thread(() => outcomes = tickets.Select(queue.WaitDone).ToArray()) { IsBackground = true };
+        guest.Start();
+        session.Rig.Drain();
+        Assert.True(guest.Join(TimeSpan.FromSeconds(20)), "a frame boundary was never retired");
+        Assert.All(outcomes!, outcome => Assert.Equal(IdleOutcome.Completed, outcome));
+        Assert.Equal(startFrame + frames, queue.FrameNumber);
+        Assert.Equal(asyncFlip ? frames : 0, session.Rig.Host.DeferredFrameBoundaries);
+        Assert.Equal(frames, session.Target.Frames.Count);
+    }
+
+    [Fact]
+    public void ThePostingParserRunsAheadOfAnIdleWorkerAndShutdownDrainsItsFlips()
+    {
+        const int flips = 12;
+        using var session = Open(asyncFlip: true);
+        if (session is null) return;
+        session.Target.ReadBack = false;
+        var pm4 = new ScenePm4();
+        for (var flip = 0; flip < flips; flip++)
+        {
+            Fill(pm4, session.Display, DisplayBytes, Color(flip));
+            Flip(pm4, 0, flip + 1);
+        }
+
+        session.Rig.Enqueue(pm4.ToArray());
+        // One worker pass starts the command thread; the worker then stays away. The parser posts every flip
+        // without waiting for it (the blocking path would park on the first flip's capture).
+        session.Rig.Step();
+        Assert.True(SpinWait.SpinUntil(() => session.Rig.Host.PostedFlips == flips, 10_000),
+            $"posted {session.Rig.Host.PostedFlips} of {flips}");
+        Assert.True(session.Rig.Host.UncapturedFlipCount > 0);
+        // Every posted buffer is still being flipped for video-out.
+        Assert.False(session.VideoOut.IsFlipDone(Handle, 0));
+
+        // The worker's shutdown: the stream stops, the command thread's items run to the end.
+        var host = session.Rig.Host;
+        host.CommandStream.StopAccepting();
+        host.CommandStream.DiscardAll();
+        var stopwatch = Stopwatch.StartNew();
+        host.StopCommandThread();
+        host.FlushAndWaitForGpu();
+        host.PollGpuCompletions();
+        Output.WriteLine($"stopped in {stopwatch.Elapsed.TotalMilliseconds:F1} ms; cancelled={host.UncapturedFlipsCancelled}");
+        Assert.Equal(0, host.UncapturedFlipCount);
+        Assert.Empty(session.VideoOut.Unpublished);
+        // Each posted id ended exactly once: captured (reserved) or cancelled, none both, none lost.
+        var allocated = session.VideoOut.Allocations.Select(allocation => allocation.Id).ToHashSet();
+        var reserved = session.VideoOut.Reservations.Select(reservation => reservation.Id).ToHashSet();
+        var cancelled = session.VideoOut.Cancelled.ToHashSet();
+        Assert.Equal(flips, allocated.Count);
+        Assert.Empty(reserved.Intersect(cancelled));
+        Assert.True(allocated.SetEquals(reserved.Union(cancelled)));
+        Assert.Equal(reserved.Count, session.Target.Frames.Count);
+    }
+
+    // Upstream's command-thread HostCompileStall scope (CommandThread.Run): a command thread waiting for the
+    // worker counts as a frame waiting for a compile, so the guest's long sleeps are held meanwhile.
+    [Fact]
+    public void ACommandThreadWaitingForTheWorkerOpensACompileStallScope()
+    {
+        using var session = Open(asyncFlip: false);
+        if (session is null) return;
+        var recorder = new StallRecorder();
+        var previous = HostCompileStall.Shared.Publisher;
+        HostCompileStall.Shared.Publisher = recorder;
+        try
+        {
+            long activeDuringCapture = -1;
+            // With the switch off the command thread waits in PrepareFlip while the worker captures.
+            session.Target.OnPublish = () => activeDuringCapture = recorder.Last.Active;
+            var pm4 = new ScenePm4();
+            Fill(pm4, session.Display, DisplayBytes, Color(0));
+            Flip(pm4, 0, 1);
+            session.Rig.Submit(pm4);
+            Assert.True(activeDuringCapture >= 1, $"active={activeDuringCapture}");
+            Assert.Equal(0, recorder.Last.Active);
+        }
+        finally
+        {
+            HostCompileStall.Shared.Publisher = previous;
+        }
+    }
+
+    /// <summary>
+    /// The only throughput evidence without a title: a recorded stream of frames (draws into an offscreen target,
+    /// a fill and a flip of the display buffer, a frame boundary) timed with the switch on and off, alternating.
+    /// A synthetic stream's wall time, not a game's frame rate. SHARPEMU_BENCH_ASYNC_FLIP=1 runs it.
+    /// </summary>
+    [Fact]
+    public void PostedFlipThroughputBench()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_BENCH_ASYNC_FLIP") != "1")
+        {
+            Output.WriteLine("SHARPEMU_BENCH_ASYNC_FLIP=1 runs the timed stream.");
+            return;
+        }
+
+        const int frames = 60;
+        const int drawsPerFrame = 24;
+        const int runsPerArm = 6;
+        var times = new Dictionary<bool, List<double>> { [true] = [], [false] = [] };
+        for (var run = -1; run < runsPerArm; run++)
+        {
+            foreach (var asyncFlip in run % 2 == 0 ? new[] { true, false } : new[] { false, true })
+            {
+                var milliseconds = TimeStream(asyncFlip, frames, drawsPerFrame);
+                if (milliseconds < 0) return;
+                if (run >= 0) times[asyncFlip].Add(milliseconds); // run -1 warms both arms
+            }
+        }
+
+        foreach (var (asyncFlip, list) in times)
+        {
+            list.Sort();
+            var mean = list.Average();
+            var spread = Math.Sqrt(list.Sum(value => (value - mean) * (value - mean)) / (list.Count - 1));
+            Output.WriteLine(
+                $"async={(asyncFlip ? "on " : "off")} runs={list.Count} frames={frames} draws/frame={drawsPerFrame} " +
+                $"mean={mean:F2} ms sd={spread:F2} min={list[0]:F2} median={list[list.Count / 2]:F2} max={list[^1]:F2} " +
+                $"per_frame={mean / frames:F3} ms all=[{string.Join(", ", list.Select(value => value.ToString("F1")))}]");
+        }
+    }
+
+    private double TimeStream(bool asyncFlip, int frames, int drawsPerFrame)
+    {
+        using var session = Open(asyncFlip);
+        if (session is null) return -1;
+        session.Target.ReadBack = false;
+        var rig = session.Rig;
+        var target = rig.ColorTarget(Side, Side);
+        var state = new SceneState(Side, Side).ColorTarget(0, target, Side, Side);
+        var frame = new ScenePm4();
+        for (var draw = 0; draw < drawsPerFrame; draw++)
+        {
+            var shade = draw / (float)drawsPerFrame;
+            rig.DrawMesh(frame, state, SceneDraws.Quad(0.5f, shade, 1 - shade, 0.25f));
+        }
+
+        Fill(frame, session.Display, DisplayBytes, Color(0));
+        Flip(frame, 0, 1);
+        var words = frame.ToArray();
+        // Warm the programs and pipelines outside the timed part.
+        rig.Submit(words);
+        var queue = rig.Host.CommandStream;
+        var stopwatch = Stopwatch.StartNew();
+        for (var index = 0; index < frames; index++)
+        {
+            rig.Enqueue(words);
+            Assert.Equal(IdleOutcome.Completed, queue.BeginDone(out _));
+        }
+
+        rig.Drain();
+        var elapsed = stopwatch.Elapsed.TotalMilliseconds;
+        Assert.Equal(frames + 1, session.Target.Frames.Count);
+        return elapsed;
+    }
+
+    private static void AssertEveryFlipCompletedOnceInOrder(Session session, int flips)
+    {
+        var completions = session.VideoOut.Completions;
+        Assert.Equal(flips, completions.Count);
+        Assert.Equal(flips, completions.Select(completion => completion.Id).Distinct().Count());
+        Assert.Equal(session.VideoOut.Reservations.Select(reservation => reservation.Id), completions.Select(completion => completion.Id));
+        Assert.True(completions.Zip(completions.Skip(1)).All(pair => pair.First.Timestamp <= pair.Second.Timestamp));
+    }
+
+    private static void Fill(ScenePm4 pm4, ulong address, uint bytes, uint value) =>
+        pm4.Packet(0x50, 2u << 29, value, 0u, (uint)address, (uint)(address >> 32), bytes);
+
+    private static void Flip(ScenePm4 pm4, int index, long argument) =>
+        pm4.Raw(PacketHeader.Make(6, PacketOpcode.Nop, PacketCustomCode.Flip),
+            (uint)Handle, (uint)index, 1u, (uint)argument, (uint)((ulong)argument >> 32));
+
+    private Session? Open(bool asyncFlip)
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            Output.WriteLine("Scenes run on the device only behind the exclusive device gate (SHARPEMU_TEST_REQUIRE_DEVICE=1).");
+            return null;
+        }
+
+        Assert.True(OperatingSystem.IsMacOS());
+        Assert.NotEqual(0, Device.Value);
+        return new Session(Device.Value, asyncFlip);
+    }
+
+    private sealed class Session : IDisposable
+    {
+        private readonly IVideoOutBackendBridge? _previousBridge;
+
+        public Session(nint device, bool asyncFlip)
+        {
+            _previousBridge = VideoOutBackendServices.Bridge;
+            Target = new RecordingFlipTarget(device);
+            Rig = new SceneRig(device, Target);
+            Rig.Host.AsyncFlip = asyncFlip;
+            Target.Host = Rig.Host;
+            Display = Rig.Memory.Allocate(DisplayBytes, 0x10000);
+            VideoOut = new RecordedVideoOut(Display);
+            VideoOutBackendServices.Bridge = VideoOut;
+            WorkerThread = Environment.CurrentManagedThreadId;
+        }
+
+        public SceneRig Rig { get; }
+
+        public RecordingFlipTarget Target { get; }
+
+        public RecordedVideoOut VideoOut { get; }
+
+        public ulong Display { get; }
+
+        // The rig runs the worker on the test's thread.
+        public int WorkerThread { get; }
+
+        public void Dispose()
+        {
+            try
+            {
+                Rig.Dispose();
+            }
+            finally
+            {
+                VideoOutBackendServices.Bridge = _previousBridge;
+            }
+        }
+    }
+
+    private sealed class StallRecorder : IHostCompileStallChannel
+    {
+        private HostCompileStallState _last;
+
+        public HostCompileStallState Last => _last;
+
+        public void Publish(in HostCompileStallState state) => _last = state;
+
+        public HostCompileStallState Read() => _last;
+    }
+
+    /// <summary>The presenter's seam: each published frame is read back once the GPU finished the copy.</summary>
+    internal sealed class RecordingFlipTarget(nint device) : IMetalFlipTarget
+    {
+        private readonly object _gate = new();
+        private readonly List<(ulong RequestId, byte[] Bytes)> _frames = [];
+
+        public MetalRenderHost? Host { get; set; }
+
+        public bool ReadBack { get; set; } = true;
+
+        public int DelayMilliseconds { get; set; }
+
+        public Action? OnPublish { get; set; }
+
+        public int MostReserved { get; private set; }
+
+        public List<(ulong RequestId, byte[] Bytes)> Frames
+        {
+            get
+            {
+                lock (_gate) return [.. _frames];
+            }
+        }
+
+        public bool HasFlipSlot() => true;
+
+        public bool HasFlipSlot(int reserved)
+        {
+            lock (_gate) MostReserved = Math.Max(MostReserved, reserved);
+            return true;
+        }
+
+        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
+        {
+            OnPublish?.Invoke();
+            if (DelayMilliseconds > 0) Thread.Sleep(DelayMilliseconds);
+            var bytes = Array.Empty<byte>();
+            if (ReadBack)
+            {
+                // The copy is in the committed buffer of this serial: read it once that finished, before the worker
+                // records anything after the flip.
+                var deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
+                while (Host!.Completions.SignaledValue < serial)
+                {
+                    Assert.True(Stopwatch.GetTimestamp() < deadline, $"serial {serial} never completed");
+                    Thread.Yield();
+                }
+
+                bytes = ReadTexture(device, texture, width, height);
+            }
+
+            lock (_gate) _frames.Add((requestId, bytes));
+        }
+    }
+
+    /// <summary>Video-out as the backend bridge reaches it: every flip step recorded, with its thread.</summary>
+    internal sealed class RecordedVideoOut(ulong display) : IVideoOutBackendBridge
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<ulong, (int Handle, int Index)> _unpublished = [];
+        private readonly Dictionary<ulong, (int Handle, int Index)> _pending = [];
+        private readonly List<(ulong Id, int Thread)> _allocations = [];
+        private readonly List<(ulong Id, long Argument, int Thread)> _reservations = [];
+        private readonly List<(ulong Id, long Timestamp)> _completions = [];
+        private readonly List<ulong> _cancelled = [];
+        private ulong _next = 1000;
+        private int _completed;
+
+        public int CompletedCount => Volatile.Read(ref _completed);
+
+        public List<(ulong Id, int Thread)> Allocations { get { lock (_gate) return [.. _allocations]; } }
+
+        public List<(ulong Id, long Argument, int Thread)> Reservations { get { lock (_gate) return [.. _reservations]; } }
+
+        public List<(ulong Id, long Timestamp)> Completions { get { lock (_gate) return [.. _completions]; } }
+
+        public List<ulong> Cancelled { get { lock (_gate) return [.. _cancelled]; } }
+
+        public List<ulong> Unpublished { get { lock (_gate) return [.. _unpublished.Keys]; } }
+
+        public bool IsHdrOutputRequested => false;
+
+        public bool CanPresentFlip(ulong requestId, long timestamp) => true;
+
+        public long NextFlipPresentTimestamp(ulong requestId, long timestamp) => timestamp;
+
+        public void CancelFlip(ulong requestId)
+        {
+            lock (_gate)
+            {
+                var known = _unpublished.Remove(requestId) | _pending.Remove(requestId);
+                if (known) _cancelled.Add(requestId);
+            }
+        }
+
+        public void CancelOutstandingFlips()
+        {
+            lock (_gate)
+            {
+                _cancelled.AddRange(_unpublished.Keys);
+                _cancelled.AddRange(_pending.Keys);
+                _unpublished.Clear();
+                _pending.Clear();
+            }
+        }
+
+        public void CompleteFlip(ulong requestId) => CompleteFlipOnGpu(requestId);
+
+        public void CompleteFlipOnGpu(ulong requestId)
+        {
+            lock (_gate)
+            {
+                _pending.Remove(requestId);
+                _completions.Add((requestId, Stopwatch.GetTimestamp()));
+                _completed++;
+            }
+        }
+
+        public void DiscardFlip(ulong requestId)
+        {
+            lock (_gate) _pending.Remove(requestId);
+        }
+
+        public string GetApplicationTitleId() => "TEST00000";
+
+        public int GetFlipEventCount(ulong requestId) => 0;
+
+        public string GetWindowTitle() => "test";
+
+        public bool IsFlipDone(int handle, int bufferIndex)
+        {
+            lock (_gate)
+            {
+                return !_unpublished.ContainsValue((handle, bufferIndex)) && !_pending.ContainsValue((handle, bufferIndex));
+            }
+        }
+
+        public bool IsFlipPresentationPending(ulong requestId) => false;
+
+        public void MarkFlipPresented(ulong requestId)
+        {
+        }
+
+        public void NoteFlipRecorded(ulong requestId)
+        {
+        }
+
+        public void NotifyPresentationWindowClosed()
+        {
+        }
+
+        public bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) => bufferIndex == -1;
+
+        public void ReportPresentedFrame()
+        {
+        }
+
+        public void SetSelectedGpuName(string gpuName)
+        {
+        }
+
+        public void TraceGpuFlip(int handle, int bufferIndex, int flipMode, long flipArg, ulong address, ulong requestId)
+        {
+        }
+
+        public bool TryGetDisplayBufferInfo(int handle, int bufferIndex, out VideoOutExports.DisplayBufferInfo info)
+        {
+            info = new VideoOutExports.DisplayBufferInfo(display, DisplayFormat, 0, Side, Side, Side);
+            return handle == Handle && bufferIndex == 0;
+        }
+
+        public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId) =>
+            TryReserveFlipRequest(handle, bufferIndex, flipMode, flipArg, gpuQueued, out requestId, 0);
+
+        public ulong AllocateGpuFlipId(int handle, int bufferIndex)
+        {
+            lock (_gate)
+            {
+                var id = ++_next;
+                _unpublished.Add(id, (handle, bufferIndex));
+                _allocations.Add((id, Environment.CurrentManagedThreadId));
+                return id;
+            }
+        }
+
+        public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId,
+            ulong allocatedId)
+        {
+            lock (_gate)
+            {
+                requestId = 0;
+                if (allocatedId != 0 && !_unpublished.Remove(allocatedId))
+                {
+                    return unchecked((int)0x8029_0001);
+                }
+
+                requestId = allocatedId != 0 ? allocatedId : ++_next;
+                _pending.Add(requestId, (handle, bufferIndex));
+                _reservations.Add((requestId, flipArg, Environment.CurrentManagedThreadId));
+                return 0;
+            }
+        }
+    }
+
+    private static byte[] ReadTexture(nint device, nint texture, uint width, uint height)
+    {
+        var bytes = (nuint)(width * height * 4);
+        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var buffer = MetalNative.SendNewBuffer(device, MetalNative.Selector("newBufferWithLength:options:"), bytes, 0);
+        try
+        {
+            var commandBuffer = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
+            var blit = MetalNative.Send(commandBuffer, MetalNative.Selector("blitCommandEncoder"));
+            MetalNative.SendCopyTextureToBufferOptions(
+                blit,
+                MetalNative.Selector(
+                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
+                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+                texture, 0, 0, default, new MtlSize { Width = width, Height = height, Depth = 1 },
+                buffer, 0, width * 4, bytes, 0);
+            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+            MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
+            MetalNative.SendVoid(commandBuffer, MetalNative.Selector("waitUntilCompleted"));
+            var result = new byte[bytes];
+            Marshal.Copy(MetalNative.Send(buffer, MetalNative.Selector("contents")), result, 0, result.Length);
+            return result;
+        }
+        finally
+        {
+            MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+            MetalNative.SendVoid(queue, MetalNative.Selector("release"));
+        }
+    }
+}

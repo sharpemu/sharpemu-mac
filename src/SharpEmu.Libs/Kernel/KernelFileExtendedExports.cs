@@ -598,6 +598,11 @@ public static partial class KernelMemoryCompatExports
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (ex is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             return KernelErrno.Sce(HostExceptionToErrno(ex));
         }
 
@@ -712,6 +717,12 @@ public static partial class KernelMemoryCompatExports
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (ex is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(fromHost);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(toHost);
+            }
+
             return HostExceptionToErrno(ex);
         }
     }
