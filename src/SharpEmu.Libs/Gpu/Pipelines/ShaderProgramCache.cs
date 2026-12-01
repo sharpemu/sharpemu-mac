@@ -2119,6 +2119,10 @@ internal sealed partial class ShaderProgramCache
                 }
 
                 AddTessellationState(options.Tessellation, state);
+                // Last, and only when set: everything before it is length-prefixed, and keys without packed
+                // interpolants stay what they were. The mask comes from the paired pixel shader, so one
+                // vertex shader can be built for several.
+                if (options.PackedParameterMask != 0) state.Add(options.PackedParameterMask);
                 break;
             case ShaderStage.TessellationEvaluation:
                 StageStaticKey.Build(options.VertexInfo ?? throw new ArgumentException("The vertex lookup has no vertex input info."), options.RequiredVertexOutputCount, state);
