@@ -38,6 +38,50 @@ public sealed partial class MetalShaderCacheSizeTests
     public void MetalUsesTheLowThirtyTwoBitsCappedAtOneGibibyte(ulong requested, long effective) =>
         Assert.Equal(effective, MetalNative.EffectiveShaderCacheBytes(requested));
 
+    // Metal parses the value with strtol(value, NULL, 0): sizes it uses as written give no warning.
+    [Theory]
+    [InlineData("1073741824")]
+    [InlineData("52428800")]
+    [InlineData("0x20000000")]
+    [InlineData(" 1048576")]
+    public void ASizeMetalUsesAsWrittenGivesNoWarning(string value)
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        Assert.Null(MetalNative.ShaderCacheSizeWarning("MTL_SHADER_CACHE_SIZE", value));
+    }
+
+    [Theory]
+    [InlineData("0", "turns macOS's Metal shader cache off")]
+    [InlineData("4294967296", "turns macOS's Metal shader cache off")]
+    [InlineData("0x100000000", "turns macOS's Metal shader cache off")]
+    [InlineData("", "turns macOS's Metal shader cache off")]
+    [InlineData("one gigabyte", "turns macOS's Metal shader cache off")]
+    [InlineData("3221225472", "Metal uses 1073741824 bytes instead")]
+    [InlineData("4296015872", "Metal uses 1048576 bytes instead")]
+    // A unit is not read: 512 bytes.
+    [InlineData("512M", "Metal uses 512 bytes instead")]
+    // Leading zero: octal.
+    [InlineData("010", "Metal uses 8 bytes instead")]
+    // Past the range of a long, strtol gives the largest long: low 32 bits above 1 GiB, so the cache stays on.
+    [InlineData("9223372036854775808", "Metal uses 1073741824 bytes instead")]
+    [InlineData("-1", "Metal uses 1073741824 bytes instead")]
+    public void ASizeMetalChangesIsNamedInTheWarning(string value, string expected)
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var warning = MetalNative.ShaderCacheSizeWarning("FS_CACHE_SIZE", value);
+        Assert.NotNull(warning);
+        Assert.Contains(expected, warning);
+        Assert.Contains($"FS_CACHE_SIZE={value}", warning);
+    }
+
     private static string? Read() => Marshal.PtrToStringUTF8(getenv("MTL_SHADER_CACHE_SIZE"));
 
     [LibraryImport("/usr/lib/libSystem.dylib", StringMarshalling = StringMarshalling.Utf8)]
