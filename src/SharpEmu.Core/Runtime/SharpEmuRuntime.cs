@@ -262,6 +262,9 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             Console.Error.WriteLine("[RUNTIME][WARN] dir_index.snapshot_wait_timed_out");
         }
 
+        // SHARPEMU_SANDBOX=1 on macOS: the process confines itself here, after guest memory, the GPU host and the
+        // loaded modules exist and before the first guest instruction. Throws (and the launch fails) when it cannot.
+        SharpEmu.HLE.Host.Sandbox.SeatbeltSandbox.ConfineGuest();
         var initializerResult = RunAllInitializers(
             image,
             loadedModuleImages,

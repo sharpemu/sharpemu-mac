@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using SharpEmu.HLE.Host.Sandbox;
 using SharpEmu.HLE.Host.Windows;
 using SharpEmu.Libs.Pad;
 using Xunit;

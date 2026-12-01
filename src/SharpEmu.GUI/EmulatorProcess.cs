@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using SharpEmu.HLE.Host.Sandbox;
 using SharpEmu.HLE.Host.Windows;
 using SharpEmu.HLE.Diagnostics;
 
@@ -297,6 +298,10 @@ internal sealed class EmulatorProcess : IDisposable
         if (OperatingSystem.IsMacOS())
         {
             startInfo.Environment[OwnerPidEnvironment] = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
+            // The macOS child confines itself (SeatbeltSandbox): it only needs to be told. It refuses to run when it
+            // cannot apply the profile, so the setting never ends in an unconfined game.
+            startInfo.Environment[SandboxLaunchPolicy.Variable] =
+                SandboxLaunchPolicy.ShouldSandbox(SandboxEnabled, Environment.GetEnvironmentVariable(SandboxLaunchPolicy.Variable)) ? "1" : "0";
         }
 
         var process = Process.Start(startInfo)

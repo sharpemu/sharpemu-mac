@@ -5,6 +5,8 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 
+using SharpEmu.HLE.Host.Sandbox;
+
 namespace SharpEmu.HLE.Host.Windows;
 
 /// <summary>A volume as the sandbox needs it: its file system and whether it stores ACLs (FAT, FAT32 and exFAT do not).</summary>

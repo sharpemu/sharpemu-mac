@@ -146,7 +146,7 @@ public static class SaveDataStorage
             {
                 if (exception is UnauthorizedAccessException)
                 {
-                    SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                    SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
                 }
 
                 // Fall through to defaults on a corrupt or unreadable metadata file.

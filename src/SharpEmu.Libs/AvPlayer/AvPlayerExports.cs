@@ -1869,7 +1869,7 @@ public static class AvPlayerExports
         }
         catch (UnauthorizedAccessException)
         {
-            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(materializedPath);
+            SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(materializedPath);
             return false;
         }
         finally
@@ -2822,7 +2822,7 @@ public static class AvPlayerExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(app0);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(app0);
             }
 
             return null;

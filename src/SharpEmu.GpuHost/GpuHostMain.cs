@@ -41,6 +41,12 @@ public static class GpuHostMain
             return GpuProcessClient.ExitUsage;
         }
 
+        // --sandbox-probe <title> ...: applies this process's sandbox profile and tests it (GpuHostSandboxProbe).
+        if (args.Length > 0 && args[0] == GpuHostSandboxProbe.Argument)
+        {
+            return GpuHostSandboxProbe.Run(args);
+        }
+
         string? region = null;
         var parent = 0;
         var spin = GpuProcessClient.DefaultSpinNanoseconds;
@@ -102,7 +108,7 @@ public static class GpuHostMain
             // Not disposed: the process exits with the backend still holding guest memory.
             var service = new SplitGpuHost(client.Channel, client.OutboundLock, new SplitGpuHostOptions
             {
-                ComposeBackend = probe ? SplitProbeBackend.Compose : ComposeMetal,
+                ComposeBackend = probe ? ConfinedAfter(SplitProbeBackend.Compose) : ConfinedAfter(ComposeMetal),
                 ConfigureVideo = probe ? null : static options => HostVideoHost.TryConfigureVideo(options),
                 QueryHdrOutputSupport = probe ? null : static () => HostVideoHost.IsHdrOutputSupported,
             });
@@ -138,6 +144,16 @@ public static class GpuHostMain
             return exitCode;
         }
     }
+
+    // SHARPEMU_SANDBOX=1 (inherited from the guest process): once the backend, the device and the window exist,
+    // this process applies its own Seatbelt profile. A refused profile fails the start, which the guest reports.
+    private static Func<SplitGpuEnvironment, IGuestGpuBackend> ConfinedAfter(Func<SplitGpuEnvironment, IGuestGpuBackend> compose) =>
+        environment =>
+        {
+            var backend = compose(environment);
+            SharpEmu.HLE.Host.Sandbox.SeatbeltSandbox.ConfineGpuHost(VideoOutBackendServices.GetApplicationTitleId());
+            return backend;
+        };
 
     // The Metal backend as SharpEmu.CLI composes it in one process, over the shared guest memory
     // SplitGpuHost attached as the GPU memory manager.

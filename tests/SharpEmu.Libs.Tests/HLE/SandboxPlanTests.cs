@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.FileSystem;
+using SharpEmu.HLE.Host.Sandbox;
 using SharpEmu.HLE.Host.Windows;
 using Xunit;
 
@@ -234,7 +235,9 @@ public sealed class SandboxPlanTests : IDisposable
 
         Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(user, "savedata", "PPSA00001")).Access);
         Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(user, "pipeline_cache", "PPSA00001")).Access);
-        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(user, "game_logs", "PPSA00001")).Access);
+        // The fork keeps the per-title devkit mounts under the logs folder (SharpEmuPaths.LogsPath("game_logs", ...)),
+        // which the plan grants whole; only a Seatbelt plan hides the other titles' ones (SandboxPlanMacTests).
+        Assert.True(Reaches(plan, Path.Combine(user, "logs", "game_logs", "PPSA00001")));
         Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(user, "temp", "PPSA00001-app")).Access);
         foreach (var shared in new[] { "logs", "sandbox-temp", "ampr-index", "redzone_cache" })
         {
@@ -243,7 +246,6 @@ public sealed class SandboxPlanTests : IDisposable
 
         Assert.False(Reaches(plan, Path.Combine(user, "savedata", "PPSA00002")));
         Assert.False(Reaches(plan, Path.Combine(user, "pipeline_cache", "PPSA00002")));
-        Assert.False(Reaches(plan, Path.Combine(user, "game_logs", "PPSA00002")));
         Assert.DoesNotContain(plan.Folders, folder => string.Equals(folder.Path, user, StringComparison.OrdinalIgnoreCase));
         // The save root answers "exists" (sceSaveDataInitialize creates it) but gives no listing and nothing below it.
         Assert.Equal(SandboxAccess.AttributesOnly, Find(plan, Path.Combine(user, "savedata")).Access);

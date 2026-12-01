@@ -298,7 +298,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             return SetReturn(ctx, OrbisSaveDataErrorInternal);
@@ -413,7 +413,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             return SetReturn(ctx, OrbisSaveDataErrorInternal);
@@ -495,7 +495,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             return SetReturn(ctx, OrbisSaveDataErrorInternal);
@@ -582,7 +582,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             return SetReturn(ctx, OrbisSaveDataErrorInternal);
@@ -607,7 +607,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             // Report zero on an unreadable tree rather than fail the query.
@@ -695,7 +695,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             // Report zero on an unreadable tree.
@@ -880,7 +880,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             return 0;
@@ -897,7 +897,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             return DateTime.UtcNow;
@@ -922,7 +922,7 @@ public static class SaveDataExports
         }
         catch (UnauthorizedAccessException unauthorized)
         {
-            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(unauthorized);
+            SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(unauthorized);
             return SetReturn(ctx, OrbisSaveDataErrorInternal);
         }
     }
@@ -1026,7 +1026,7 @@ public static class SaveDataExports
         }
         catch (UnauthorizedAccessException unauthorized)
         {
-            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(unauthorized);
+            SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(unauthorized);
             return SetReturn(ctx, OrbisSaveDataErrorInternal);
         }
     }
@@ -1199,7 +1199,7 @@ public static class SaveDataExports
         }
         catch (UnauthorizedAccessException unauthorized)
         {
-            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(unauthorized);
+            SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(unauthorized);
             return SetReturn(ctx, OrbisSaveDataErrorInternal);
         }
         catch (ArgumentException)
@@ -1636,7 +1636,7 @@ public static class SaveDataExports
             {
                 if (exception is UnauthorizedAccessException)
                 {
-                    SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                    SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
                 }
 
                 TraceSaveData($"migration_failed root='{root}' error='{exception.Message}'");
@@ -1823,7 +1823,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             return null;
@@ -1868,7 +1868,7 @@ public static class SaveDataExports
         {
             if (exception is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)exception);
             }
 
             return false;
@@ -2009,7 +2009,7 @@ public static class SaveDataExports
         {
             if (ex is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)ex);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)ex);
             }
 
             return ctx.SetReturn(OrbisSaveDataErrorInternal);
@@ -2160,7 +2160,7 @@ public static class SaveDataExports
         {
             if (ex is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)ex);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked((UnauthorizedAccessException)ex);
             }
 
             return ctx.SetReturn(OrbisSaveDataErrorInternal);

@@ -205,7 +205,7 @@ public static class LibcStdioExports
         {
             if (ex is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
             }
 
             if (_traceStdio)
@@ -1139,7 +1139,7 @@ public static class LibcStdioExports
         {
             if (ex is UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
             }
 
             if (_traceStdio)
