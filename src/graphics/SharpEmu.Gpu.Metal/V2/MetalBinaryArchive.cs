@@ -69,8 +69,11 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// (the directory or the UUID file was removed meanwhile) the serializing thread retains a freed
 /// object and the process dies in objc_retain (macOS 27.2, -[_MTLBinaryArchive
 /// airntSerializeToURL:options:error:]+432). So <see cref="Dispose"/> returns only once no
-/// serialization of this archive is running, and <see cref="Prepare"/> leaves files and
-/// directories written within <see cref="LiveWriteGrace"/>, which a live writer may own.
+/// serialization of this archive is running, and <see cref="Prepare"/> leaves files written
+/// within <see cref="LiveWriteGrace"/>, which a live writer may own, and removes another
+/// build's directory only when no open archive holds its lease (<see cref="LeaseName"/>: a
+/// file every open archive keeps locked shared in its directory, so one idle for longer than
+/// the grace keeps its directory too) and nothing in it was written within the grace.
 /// </summary>
 internal sealed partial class MetalBinaryArchive : IDisposable
 {
@@ -106,6 +109,10 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     // for the length of one serialization (seconds), and a live archive's directory is written
     // whenever it serializes. Older strays are what an interrupted write left.
     internal static readonly TimeSpan LiveWriteGrace = TimeSpan.FromMinutes(10);
+
+    // The lease file of a directory: held open with a shared lock from Prepare to the end of
+    // Dispose. A start removing another build's directory must lock it exclusively first.
+    internal const string LeaseName = "live.lock";
     private const uint TrailerMagic = 0x41424553; // "SEBA"
     private const uint IndexMagic = 0x58444953; // "SIDX"
     private const int FlushAfterPipelines = 64;
@@ -196,6 +203,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     private int _capturesSkippedAtClose;
     private static long _temporarySerial;
 
+    // This archive's hold on its directory's lease file; null when it could not be taken.
+    private FileStream? _lease;
+
     // The writer thread's own.
     private nint _segment;
     private int _segmentSequence;
@@ -283,6 +293,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
     /// <summary>Queued captures the writer dropped because the archive was closing, for tests.</summary>
     internal int CapturesSkippedAtClose => Volatile.Read(ref _capturesSkippedAtClose);
+
+    /// <summary>Whether Dispose has told the writer when to stop writing queued captures, for tests.</summary>
+    internal bool Closing => Volatile.Read(ref _drainDeadline) != 0;
 
     /// <summary>The descriptors the archiver is taken to refuse, for tests: the real refusals
     /// cannot be made on demand.</summary>
@@ -805,6 +818,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             _segmentsByPair.Clear();
         }
 
+        // Nothing of this archive writes any more: another start may take the directory.
+        Interlocked.Exchange(ref _lease, null)?.Dispose();
+
         var (hits, misses, rejected, written, pipelineHits, pipelineMisses, added, segments) = Counters;
         Console.Error.WriteLine(
             $"[METAL-V2][ARCHIVE] closed library_hits={hits} library_misses={misses} rejected={rejected} " +
@@ -866,15 +882,13 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     // what no start used for _maxUnused, then lists the libraries on disk.
     private void Prepare()
     {
-        System.IO.Directory.CreateDirectory(_libraries);
+        TakeLease();
         var liveBefore = DateTime.UtcNow - LiveWriteGrace;
         foreach (var other in System.IO.Directory.EnumerateDirectories(_root))
         {
-            // Another build or OS of a process still running may be serializing into it.
-            if (!string.Equals(Path.GetFullPath(other), Path.GetFullPath(_directory), StringComparison.Ordinal) &&
-                !WrittenSince(other, liveBefore))
+            if (!string.Equals(Path.GetFullPath(other), Path.GetFullPath(_directory), StringComparison.Ordinal))
             {
-                TryDeleteDirectory(other);
+                RemoveUnlessLive(other, liveBefore);
             }
         }
 
@@ -885,8 +899,11 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         {
             if (!file.Name.EndsWith(Extension, StringComparison.Ordinal))
             {
-                // A fresh one may be a live serialization's (another start of the title).
-                if (file.LastWriteTimeUtc < liveBefore)
+                // A fresh one may be a live serialization's (another start of the title); the
+                // lease file is the open archives' own.
+                if (file.LastWriteTimeUtc < liveBefore &&
+                    !(string.Equals(file.Name, LeaseName, StringComparison.Ordinal) &&
+                      string.Equals(file.DirectoryName, Path.GetFullPath(_directory), StringComparison.Ordinal)))
                 {
                     TryDelete(file.FullName);
                 }
@@ -1936,6 +1953,63 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             // Another start may hold it; the next trim tries again.
+        }
+    }
+
+    // Creates this archive's directory and holds its lease shared. A start removing the
+    // directory holds the lease exclusively for the moment it takes, so the open is tried again
+    // (and the directory made again) until that start is done.
+    private void TakeLease()
+    {
+        const int Attempts = 40;
+        Exception? last = null;
+        for (var attempt = 0; attempt < Attempts; attempt++)
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(_libraries);
+                _lease = new FileStream(Path.Combine(_directory, LeaseName), FileMode.OpenOrCreate, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                last = exception;
+                Thread.Sleep(25);
+            }
+        }
+
+        // Without it only LiveWriteGrace keeps another build's start from removing the directory.
+        Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] The directory's lease could not be taken: {last?.Message}");
+        System.IO.Directory.CreateDirectory(_libraries);
+    }
+
+    // Removes another build's or OS's directory unless an open archive holds its lease or
+    // something in it was written since liveBefore (the lease of a build that takes none, or
+    // of a file system that locks nothing).
+    private static void RemoveUnlessLive(string other, DateTime liveBefore)
+    {
+        FileStream? lease = null;
+        try
+        {
+            var path = Path.Combine(other, LeaseName);
+            if (File.Exists(path))
+            {
+                // Exclusive: fails while any open archive holds it shared.
+                lease = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }
+
+            if (!WrittenSince(other, liveBefore))
+            {
+                TryDeleteDirectory(other);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Held, or gone meanwhile: not this start's to remove.
+        }
+        finally
+        {
+            lease?.Dispose();
         }
     }
 
