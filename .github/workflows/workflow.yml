@@ -313,12 +313,27 @@ jobs:
             range="${RELEASE_TAG}"
           fi
 
+          # The launcher's update check (SharpEmu.Application/Updater.cs) takes the release's commit from the
+          # words "commit <sha>" in this text, so both forms below spell it that way, without Markdown around it.
+          # Hand-written notes for a version live in docs/macos/releases/<tag>.md and replace the commit list.
+          notes_file="docs/macos/releases/${RELEASE_TAG}.md"
+          if [ -f "${notes_file}" ]; then
+            {
+              cat "${notes_file}"
+              printf '\n---\n\nBuilt from commit %s (%s/commit/%s).\n\n' "${SHORT_SHA}" "${REPO_URL}" "${GITHUB_SHA}"
+              if [ -n "${previous_tag}" ]; then
+                printf '**Full changelog**: %s/compare/%s...%s\n' "${REPO_URL}" "${previous_tag}" "${RELEASE_TAG}"
+              fi
+            } > release-notes.md
+            cat release-notes.md
+            exit 0
+          fi
+
           git log --no-merges --reverse --pretty=tformat:"%H%x1f%h%x1f%s" "${range}" > commits.txt
           total="$(wc -l < commits.txt)"
 
           {
-            # shellcheck disable=SC2016 # literal Markdown backticks
-            printf 'Automated SharpEmu v%s build for commit [`%s`](%s/commit/%s).\n\n' \
+            printf 'Automated SharpEmu v%s build from commit %s (%s/commit/%s).\n\n' \
               "${VERSION}" "${SHORT_SHA}" "${REPO_URL}" "${GITHUB_SHA}"
 
             if [ -n "${previous_tag}" ]; then

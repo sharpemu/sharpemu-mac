@@ -17,6 +17,7 @@ import sys
 
 MAX_SPIN = 96
 MAX_LOCKED = 256
+PREFIXES = ("lock", "rep", "repz", "repnz", "bnd", "notrack")
 
 
 def disasm(path):
@@ -28,10 +29,15 @@ def disasm(path):
             cur = m.group(2)
             funcs[cur] = []
             continue
-        m = re.match(r"^\s+([0-9a-f]+):\t(\S.*)$", line)
+        # GNU objdump: "  187e:\tlock cmpxchg ..."; LLVM's (macOS /usr/bin/objdump) pads after the colon, separates
+        # the operands with a tab, and prints a prefix such as lock on a line of its own.
+        m = re.match(r"^\s+([0-9a-f]+):\s+(\S.*)$", line)
         if m and cur:
-            text = m.group(2).strip()
-            funcs[cur].append([int(m.group(1), 16), text])
+            text = " ".join(m.group(2).split())
+            if funcs[cur] and funcs[cur][-1][1] in PREFIXES:
+                funcs[cur][-1][1] += " " + text
+            else:
+                funcs[cur].append([int(m.group(1), 16), text])
     # Fill in NextIP (next instruction address; the last one gets +1, it never matters).
     res = {}
     for name, ins in funcs.items():
@@ -39,7 +45,7 @@ def disasm(path):
         for i, (addr, text) in enumerate(ins):
             nxt = ins[i + 1][0] if i + 1 < len(ins) else addr + 1
             mn = text.split()[0]
-            if mn in ("lock", "rep", "repz", "repnz", "bnd", "notrack") and len(text.split()) > 1:
+            if mn in PREFIXES and len(text.split()) > 1:
                 mn = text.split()[0] + " " + text.split()[1]
             rows.append(dict(ip=addr, nxt=nxt, text=text, mn=mn))
         res[name] = rows
@@ -47,7 +53,7 @@ def disasm(path):
 
 
 def target(row):
-    m = re.match(r"^(?:j\w+|loop\w*)\s+([0-9a-f]+)\b", row["text"])
+    m = re.match(r"^(?:j\w+|loop\w*)\s+(?:0x)?([0-9a-f]+)\b", row["text"])
     return int(m.group(1), 16) if m else None
 
 
