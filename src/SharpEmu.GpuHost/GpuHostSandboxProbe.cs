@@ -87,34 +87,7 @@ internal static unsafe class GpuHostSandboxProbe
             var pipeline = Send(device, Sel("newComputePipelineStateWithFunction:error:"), function, ref error);
             return pipeline == 0 ? "pipeline failed" : null;
         });
-        Expect("metal.binary-archive", true, () =>
-        {
-            nint error = 0;
-            var archiveDescriptor = Send(Send(Class("MTLBinaryArchiveDescriptor"), Sel("alloc")), Sel("init"));
-            var archive = Send(device, Sel("newBinaryArchiveWithDescriptor:error:"), archiveDescriptor, ref error);
-            if (archive == 0)
-            {
-                return "archive not created";
-            }
-
-            var pipelineDescriptor = Send(Send(Class("MTLComputePipelineDescriptor"), Sel("alloc")), Sel("init"));
-            Send(pipelineDescriptor, Sel("setComputeFunction:"), function);
-            if (SendBool(archive, Sel("addComputePipelineFunctionsWithDescriptor:error:"), pipelineDescriptor, ref error) == 0)
-            {
-                return "functions not added";
-            }
-
-            var path = Path.Combine(cache, $"sandbox-probe-{Environment.ProcessId}.metallib");
-            var url = Send(Class("NSURL"), Sel("fileURLWithPath:"), NsString(path));
-            if (SendBool(archive, Sel("serializeToURL:error:"), url, ref error) == 0)
-            {
-                return "serialize refused";
-            }
-
-            var written = File.Exists(path) && new FileInfo(path).Length > 0;
-            File.Delete(path);
-            return written ? null : "no archive file";
-        });
+        Expect("metal.binary-archive", true, () => SerializeProbeArchive(device, cache));
         foreach (var path in denyRead)
         {
             Expect("read.outside " + path, false, () =>
@@ -186,6 +159,61 @@ internal static unsafe class GpuHostSandboxProbe
         }
 
         Console.Out.WriteLine($"probe.{name}={outcome}");
+    }
+
+    // Compiles the probe kernel, adds it to a new binary archive and serializes that into the title's pipeline
+    // cache folder. Null on success, else what failed with Metal's error text.
+    private static string? SerializeProbeArchive(nint device, string cache)
+    {
+        nint error = 0;
+        var library = Send(device, Sel("newLibraryWithSource:options:error:"), NsString(Source), 0, ref error);
+        if (library == 0)
+        {
+            return "compile failed: " + DescribeError(error);
+        }
+
+        var function = Send(library, Sel("newFunctionWithName:"), NsString("probe_fill"));
+        if (function == 0)
+        {
+            return "no function";
+        }
+
+        error = 0;
+        var archiveDescriptor = Send(Send(Class("MTLBinaryArchiveDescriptor"), Sel("alloc")), Sel("init"));
+        var archive = Send(device, Sel("newBinaryArchiveWithDescriptor:error:"), archiveDescriptor, ref error);
+        if (archive == 0)
+        {
+            return "archive not created: " + DescribeError(error);
+        }
+
+        var pipelineDescriptor = Send(Send(Class("MTLComputePipelineDescriptor"), Sel("alloc")), Sel("init"));
+        Send(pipelineDescriptor, Sel("setComputeFunction:"), function);
+        if (SendBool(archive, Sel("addComputePipelineFunctionsWithDescriptor:error:"), pipelineDescriptor, ref error) == 0)
+        {
+            return "functions not added: " + DescribeError(error);
+        }
+
+        var path = Path.Combine(cache, $"sandbox-probe-{Environment.ProcessId}.metallib");
+        var url = Send(Class("NSURL"), Sel("fileURLWithPath:"), NsString(path));
+        if (SendBool(archive, Sel("serializeToURL:error:"), url, ref error) == 0)
+        {
+            return "serialize refused: " + DescribeError(error);
+        }
+
+        var written = File.Exists(path) && new FileInfo(path).Length > 0;
+        File.Delete(path);
+        return written ? null : "no archive file";
+    }
+
+    private static string DescribeError(nint error)
+    {
+        if (error == 0)
+        {
+            return "no error object";
+        }
+
+        var description = Send(Send(error, Sel("description")), Sel("UTF8String"));
+        return Marshal.PtrToStringUTF8(description) ?? "error without a description";
     }
 
     private static nint NsString(string value)
