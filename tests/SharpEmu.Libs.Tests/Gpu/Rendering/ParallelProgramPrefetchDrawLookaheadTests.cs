@@ -277,11 +277,20 @@ public sealed class ParallelProgramPrefetchDrawLookaheadTests : IDisposable
         ParallelProgramPrefetch.Job? job = null;
         var stateWhenTheInterruptRan = -1;
         var done = 0;
+        // The producer may run the posted interrupt before the barrier has assigned the job two lines
+        // later, so the interrupt waits for the assignment. The job cannot start meanwhile: this
+        // interrupt is a gated item before its gate.
+        using var jobAssigned = new ManualResetEventSlim(false);
         Assert.True(queue.TryEnqueueControlBarrier(() =>
         {
-            producer.Post(() => stateWhenTheInterruptRan = job!.State, ParallelProgramPrefetch.GateItemKind.Event);
+            producer.Post(() =>
+            {
+                Assert.True(jobAssigned.Wait(TimeSpan.FromSeconds(10)));
+                stateWhenTheInterruptRan = job!.State;
+            }, ParallelProgramPrefetch.GateItemKind.Event);
             producer.EnqueueDeferredDispatch(new Work(), hasJob: false);
             job = _prefetch.SubmitDrawAhead(Banks().Snapshot(), producer.DispatchGate, producer.Gate);
+            jobAssigned.Set();
             producer.EnqueueDeferred(new Work(), isDraw: true);
             producer.Post(() => Volatile.Write(ref done, 1));
         }, () => { }));
