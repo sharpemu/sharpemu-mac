@@ -373,14 +373,19 @@ internal static class MetalShaderPrewarm
 
         var linkedDirectory = Path.Combine(directory, "linked");
         // The hold-until-done and precompile modes hold the guest for every record, linked ones too (upstream's
-        // SHARPEMU_PREWARM_LINKED=all): their phase counts every record as held.
-        var ordered = HoldFirstLinkedLast(pending, HoldsForEveryCompute ? null : list.ReadFirstFrameComputes(),
-            HoldsForEveryCompute ? static _ => false : LinkedPrewarmOrder.IsLinked,
+        // SHARPEMU_PREWARM_LINKED=all); the default holds for every other record and compiles the linked ones behind
+        // the game (OrderComputes).
+        var ordered = OrderComputes(pending, Precompile, list.ReadFirstFrameComputes, LinkedPrewarmOrder.IsLinked,
             linked => LinkedPrewarmOrder.Order(linked, static item => item.Record, list, linkedDirectory), out var heldComputes);
         var orderedGraphics = HoldFirstGraphics(
             graphics, HoldsForEveryCompute ? null : _graphics?.ReadFirstFrame(), out var heldGraphics);
         var held = heldComputes + heldGraphics;
         var total = pending.Count + graphics.Count;
+        // The default mode with linked records pending: the guest goes once the rest is compiled and the library list
+        // after it (ReleaseHeld), not once the linked records are done too; Finish then only logs (see ReleasesBeforeFinish).
+        var releasesBeforeFinish = ReleasesBeforeFinish(Precompile, held, total);
+        Volatile.Write(ref _linkedBehind, releasesBeforeFinish ? total - held : 0);
+        Volatile.Write(ref _releasesBeforeFinish, releasesBeforeFinish);
         // What the guest is held for first, then what the game needs soonest: the graphics
         // libraries of its scenes, then the computes it was not held for.
         var work = new ConcurrentQueue<PrewarmWork>(
@@ -395,17 +400,26 @@ internal static class MetalShaderPrewarm
         Gate.SetPrograms(heldComputes, heldGraphics);
         if (Precompile.HoldsUntilComplete)
         {
-            Precompile.BeginPhase("programs", total);
+            // Counts what the guest is held for, as Advance does: every record in the hold-until-done and precompile-only
+            // modes, every one but the linked records in the default.
+            Precompile.BeginPhase("programs", held);
         }
 
         Console.Error.WriteLine(
             $"[LOADER][INFO] Shader prewarm started: compute={pending.Count} graphics={graphics.Count} held={held} " +
             $"resumed={resumed} workers={workerCount}");
-        Gate.SetRunning(held > 0);
-        if (held == 0)
+        if (held > 0)
         {
+            Gate.SetRunning(true);
+        }
+        else if (!releasesBeforeFinish)
+        {
+            Gate.SetRunning(false);
             MetalLibraryPrewarm.Begin();
         }
+
+        // else: the default mode with only linked records pending; the gate stays undecided (held) until ReleaseHeld
+        // below, after the workers start, has compiled the library list.
 
         var threads = new MetalCompileThread[workerCount];
         for (var index = 0; index < workerCount; index++)
@@ -442,7 +456,10 @@ internal static class MetalShaderPrewarm
                             YieldToTheGame();
                         }
 
-                        PrewarmComputePipeline(item.Compute!, item.Code!, compiler, device);
+                        // A linked record the guest is not held for is background work: it waits for the
+                        // admission of linked compiles (MetalLinkedCompileAdmission); a held one does not.
+                        PrewarmComputePipeline(item.Compute!, item.Code!, compiler, device,
+                            backgroundLinked: !item.Held && LinkedPrewarmOrder.IsLinked(item.Compute!));
                         _completed.Enqueue(ShaderPrewarmList.Identity(item.Compute!));
                     }
 
@@ -463,16 +480,30 @@ internal static class MetalShaderPrewarm
                         Precompile.Advance();
                     }
 
+                    // Exactly once: only the worker whose Advance reaches held gets here.
                     if (item.Held && Gate.Advance() == held && held < total)
                     {
-                        Gate.SetRunning(false);
-                        // The graphics libraries of past sessions go ahead of the computes
-                        // the guest was not held for (see YieldToTheGame).
-                        MetalLibraryPrewarm.Begin();
-                        Console.Error.WriteLine(string.Create(
-                            System.Globalization.CultureInfo.InvariantCulture,
-                            $"[LOADER][INFO] Shader prewarm: the {held} programs of the first frame are ready after " +
-                            $"{Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s; the other {total - held} compile while the game runs."));
+                        if (releasesBeforeFinish)
+                        {
+                            // The default mode: the linked records left compile behind the game on the other workers,
+                            // at Utility and after the library list (YieldToTheGame); Finish, once they are done, only logs.
+                            Console.Error.WriteLine(string.Create(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                $"[LOADER][INFO] Shader prewarm: the {held} recorded programs are ready after " +
+                                $"{Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s; the other {total - held} (linked) compile while the game runs."));
+                            ReleaseHeld();
+                        }
+                        else
+                        {
+                            Gate.SetRunning(false);
+                            // The graphics libraries of past sessions go ahead of the computes
+                            // the guest was not held for (see YieldToTheGame).
+                            MetalLibraryPrewarm.Begin();
+                            Console.Error.WriteLine(string.Create(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                $"[LOADER][INFO] Shader prewarm: the {held} programs of the first frame are ready after " +
+                                $"{Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s; the other {total - held} compile while the game runs."));
+                        }
                     }
 
                     if (Interlocked.Increment(ref done) % PrewarmProgressBatch == 0)
@@ -493,6 +524,13 @@ internal static class MetalShaderPrewarm
         foreach (var thread in threads)
         {
             thread.Start();
+        }
+
+        if (held == 0 && releasesBeforeFinish)
+        {
+            // Nothing but linked records pending: the library list holds the guest, then it goes. Finish may already
+            // have run (it only logs then).
+            ReleaseHeld();
         }
 
         return true;
@@ -655,11 +693,57 @@ internal static class MetalShaderPrewarm
     /// <summary>
     /// Every recorded compute and graphics program holds the guest unless
     /// SHARPEMU_SHADER_PREWARM_HOLD=first (MetalShaderPrecompile): then only those of the
-    /// first frame do.
+    /// first frame do. Linked computes hold it only in the hold-until-done and precompile-only
+    /// modes (MetalShaderPrecompile.HoldsForLinked, OrderComputes).
     /// </summary>
     private static readonly bool HoldsForEveryCompute = MetalShaderPrecompile.Current.HoldsUntilComplete;
 
     private static MetalShaderPrecompile Precompile => MetalShaderPrecompile.Current;
+
+    // Set by StartCore before its workers start: the default mode's linked records compile behind the game, so the guest
+    // goes before Finish (ReleaseHeld), and how many records that leaves behind it.
+    private static bool _releasesBeforeFinish;
+    private static int _linkedBehind;
+
+    /// <summary>
+    /// The pending computes in the order the prewarm compiles them and which hold the guest, as the mode asks: in the
+    /// default every record but the linked ones (those compile last, in the linked lane's order, the guest not held for
+    /// them), in the hold-until-done and precompile-only modes every record, and with SHARPEMU_SHADER_PREWARM_HOLD=first
+    /// those of the first frame (read only in that mode) but the linked ones.
+    /// </summary>
+    internal static List<(ComputePrewarmRecord Record, ShaderCodeCapture Code, bool Held)> OrderComputes(
+        IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code)> pending,
+        MetalShaderPrecompile precompile,
+        Func<IReadOnlyList<ulong>?> firstFrame,
+        Func<ComputePrewarmRecord, bool> isLinked,
+        Func<IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code)>, IEnumerable<(ComputePrewarmRecord Record, ShaderCodeCapture Code)>> orderLinked,
+        out int held) =>
+        HoldFirstLinkedLast(pending, precompile.HoldsUntilComplete ? null : firstFrame(),
+            precompile.HoldsForLinked ? static _ => false : isLinked, orderLinked, out held);
+
+    /// <summary>
+    /// Whether the guest goes once the <paramref name="held"/> records and the library list after them are compiled,
+    /// before the rest of the <paramref name="total"/> (the linked records) and Finish: the default mode with linked
+    /// records pending. The hold-until-done and precompile-only modes hold for every record (held equals total there), and
+    /// SHARPEMU_SHADER_PREWARM_HOLD=first lets the guest go at its first frame's records with the library list behind it.
+    /// </summary>
+    internal static bool ReleasesBeforeFinish(MetalShaderPrecompile precompile, int held, int total) =>
+        precompile.HoldsUntilComplete && !precompile.HoldsForLinked && held < total;
+
+    /// <summary>
+    /// The default mode's release, once what it holds the guest for is compiled: the library list compiled while the guest
+    /// is still held (BeginLibraries), the summary, then the guest goes. Called once per session: by Finish, or, with linked
+    /// records pending (ReleasesBeforeFinish), by the worker that compiled the last held record (or StartCore when none is
+    /// held), and Finish then does not.
+    /// </summary>
+    private static void ReleaseHeld()
+    {
+        BeginLibraries();
+        if (!CompletePrecompile())
+        {
+            Gate.SetRunning(false);
+        }
+    }
 
     /// <summary>
     /// Starts the library list behind the game, or, in the hold-until-done and precompile-only
@@ -706,7 +790,8 @@ internal static class MetalShaderPrewarm
             $"computes={Volatile.Read(ref _compiled)} compute_failed={Volatile.Read(ref _failed)} " +
             $"graphics_libraries={Volatile.Read(ref _graphicsCompiled)} graphics_failed={Volatile.Read(ref _graphicsFailed)} " +
             $"graphics_stale={Volatile.Read(ref _graphicsStale)} compute_stale={Volatile.Read(ref _computeStale)} " +
-            $"libraries_held={MetalLibraryPrewarm.HeldLibraries} {MetalStaticPrecompile.Describe()}");
+            $"libraries_held={MetalLibraryPrewarm.HeldLibraries} linked_behind={Volatile.Read(ref _linkedBehind)} " +
+            $"{MetalStaticPrecompile.Describe()}");
     }
 
     /// <summary>
@@ -937,7 +1022,8 @@ internal static class MetalShaderPrewarm
         ComputePrewarmRecord record,
         ShaderCodeCapture code,
         IGuestGpuBackend compiler,
-        nint device)
+        nint device,
+        bool backgroundLinked = false)
     {
         if (!TryCompileCompute(record, code, compiler, MetalStableImageLimits.Of(device), out var compiled, out var error))
         {
@@ -971,6 +1057,16 @@ internal static class MetalShaderPrewarm
             archive.IsStored(MetalBinaryArchive.LibraryKey(metal.Shader.Source, metal.Shader.UsesPerVertexInputs)))
         {
             Interlocked.Increment(ref _archived);
+            return;
+        }
+
+        // A background linked compile first waits for its admission (retried until admitted or the prewarm stops), before
+        // it takes a prewarm slot, and releases it once its compile is done.
+        using var linkedAdmission = backgroundLinked && MetalLinkedCompileAdmission.Enabled
+            ? MetalLinkedCompileAdmission.Shared.Enter(record.Hash, metal.Shader.Source.Length, static () => _stopping)
+            : MetalLinkedCompileAdmission.Ticket.NotAsked;
+        if (!linkedAdmission.Entered)
+        {
             return;
         }
 
@@ -1122,12 +1218,12 @@ internal static class MetalShaderPrewarm
             $"runtime_compute_modules={runtime.Count} matched={matched}";
         if (Precompile.HoldsUntilComplete)
         {
-            // The library list compiles to completion before the guest goes, or the session closes.
+            // The library list compiles to completion before the guest goes, or the session closes; with linked records
+            // behind the game that already happened (or happens on StartCore's thread) and the guest is not held again.
             Console.Error.WriteLine(summary);
-            BeginLibraries();
-            if (!CompletePrecompile())
+            if (!Volatile.Read(ref _releasesBeforeFinish))
             {
-                Gate.SetRunning(false);
+                ReleaseHeld();
             }
 
             return;

@@ -2541,13 +2541,19 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return false;
         }
 
-        if (cached.Type != requested.Type && !SameExtent(requested.Extent, new GpuExtent3D(1, 1, 1)))
+        // A 1D description and a 2D one of the same single row are one texture (MetalV2Formats.TextureType), so a T# and
+        // a shader that disagree about the dimension share the image instead of replacing it on each lookup.
+        if (TextureClass(cached.Type) != TextureClass(requested.Type) && !SameExtent(requested.Extent, new GpuExtent3D(1, 1, 1)))
         {
             return false;
         }
 
         return !exactFormat || cached.PixelFormat == requested.PixelFormat;
     }
+
+    // The type of texture the cache makes for a description type: a 1D image is a 2D texture of height 1.
+    private static GuestImageType TextureClass(GuestImageType type) =>
+        type == GuestImageType.Color1D ? GuestImageType.Color2D : type;
 
     private readonly record struct OverlapResolution(ResourceSlotIdentifier Image, int Mip = -1, int Layer = -1);
 

@@ -349,6 +349,13 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_METAL_SHADER_CLOCK_STEP=0 steps by 1 again.</summary>
     public bool ShaderClockWideStep { get; init; } = true;
 
+    /// <summary>Each structured loop charges the step cap against a counter of its own, set to zero each time the
+    /// loop is entered, as upstream's SPIR-V does (378277e5d8): the budget neither carries from one loop to the next
+    /// nor lets an inner loop reset its parent's count, so nested and consecutive loops that together run more than
+    /// the cap complete. The PC dispatcher keeps its one counter. SHARPEMU_SHADER_MAX_STEPS_PER_LOOP=0 charges every
+    /// structured loop of an invocation against one shared counter again.</summary>
+    public bool PerLoopStepCounters { get; init; } = true;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -411,6 +418,7 @@ public sealed record Gen5MslCodegenOptions(
         IndexedImageCandidates = Environment.GetEnvironmentVariable("SHARPEMU_MSL_INDEXED_CANDIDATES") != "0",
         SharedCallBodies = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHARED_CALL_BODIES") != "0",
         ShaderClockWideStep = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHADER_CLOCK_STEP") != "0",
+        PerLoopStepCounters = Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS_PER_LOOP") != "0",
         MeshDeviceLdsThresholdBytes = uint.TryParse(
             Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_LDS_THRESHOLD"), out var threshold)
                 ? Math.Min(threshold, 16384u) : 12288u,

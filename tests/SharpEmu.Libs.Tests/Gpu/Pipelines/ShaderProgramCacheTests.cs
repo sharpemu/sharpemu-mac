@@ -227,6 +227,31 @@ public sealed class ShaderProgramCacheTests : IDisposable
         Assert.Equal(new[] { false, true }, _guest.Compiler.Requests.Select(request => request.PixelEarlyDepth));
     }
 
+    // The paired pixel shader chooses which vertex outputs are packed FP16 (exported as uint4), so one
+    // vertex shader drawn with two pixel shaders is two programs.
+    [Theory]
+    [InlineData(ShaderStage.Vertex)]
+    [InlineData(ShaderStage.TessellationEvaluation)]
+    public void PackedParameterMasksHaveSeparateProgramKeys(ShaderStage stage)
+    {
+        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.EndProgram);
+        var source = _guest.Source(CodeA, stage, new uint[8]);
+        var cursor = 0u;
+        ShaderProgram Compile(uint mask) => _guest.Programs.GetOrCompile(source, new StageCompileOptions
+        {
+            VertexInfo = new VertexInputInfo(), PackedParameterMask = mask,
+        }, ref cursor, out _);
+
+        var plain = Compile(0);
+        var packedOne = Compile(0b0010);
+        var packedTwo = Compile(0b0110);
+        Assert.NotEqual(plain, packedOne);
+        Assert.NotEqual(packedOne, packedTwo);
+        Assert.Equal(plain, Compile(0));
+        Assert.Equal(packedOne, Compile(0b0010));
+        Assert.Equal(new uint[] { 0, 0b0010, 0b0110 }, _guest.Compiler.Requests.Select(request => request.PackedParameterMask));
+    }
+
     [Fact]
     public void PixelOutputModesHaveSeparateProgramKeys()
     {

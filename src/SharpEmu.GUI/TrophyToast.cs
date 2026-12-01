@@ -197,6 +197,12 @@ internal sealed class TrophyToast : Window
 
     private void MakeClickThrough()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            MacOverlayWindows.MakeOverlay(this);
+            return;
+        }
+
         if (!OperatingSystem.IsWindows() || TryGetPlatformHandle() is not { } handle)
         {
             return;
@@ -221,6 +227,11 @@ internal sealed class TrophyToast : Window
 
     private static bool ReducedMotion()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            return MacOverlayWindows.ReduceMotion() == true;
+        }
+
         if (!OperatingSystem.IsWindows())
         {
             return false;

@@ -102,6 +102,12 @@ internal static unsafe class GpuProcessLauncher
     private const string Gen0SizeVariable = "DOTNET_GCgen0size";
     private const string HostGen0Size = "0x4000000";
 
+    // gen0size is the minimum budget; the runtime grows it from there, and a larger budget makes each collection
+    // pause longer. Upstream caps it at the same 64 MB for its game processes (7a25bbea34, GcFootprint), which this
+    // host does not go through. A cap the user set (DOTNET_GCgen0MaxBudget, 0 = none) is kept.
+    private const string Gen0MaxBudgetVariable = "DOTNET_GCgen0MaxBudget";
+    private const string HostGen0MaxBudget = "0x4000000";
+
     // Server GC for the GPU host, 4 heaps: its gen0 collections (some 10 a second in Grand Theft Auto V's street,
     // ~650 MB/s allocated) stop every host thread, the render worker with them, and a workstation collection took
     // ~4.7 ms there (~4.5% of wall time paused). Server GC collects in parallel: 25-40 ms paused per 10 s instead of
@@ -116,6 +122,7 @@ internal static unsafe class GpuProcessLauncher
     {
         var block = new List<string>();
         var gen0Set = false;
+        var gen0MaxSet = false;
         var serverSet = false;
         var heapCountSet = false;
         foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
@@ -123,6 +130,7 @@ internal static unsafe class GpuProcessLauncher
             block.Add($"{entry.Key}={entry.Value}");
             var key = entry.Key as string;
             gen0Set |= string.Equals(key, Gen0SizeVariable, StringComparison.OrdinalIgnoreCase);
+            gen0MaxSet |= string.Equals(key, Gen0MaxBudgetVariable, StringComparison.OrdinalIgnoreCase);
             serverSet |= string.Equals(key, ServerGcVariable, StringComparison.OrdinalIgnoreCase);
             heapCountSet |= string.Equals(key, HeapCountVariable, StringComparison.OrdinalIgnoreCase);
         }
@@ -130,6 +138,11 @@ internal static unsafe class GpuProcessLauncher
         if (!gen0Set)
         {
             block.Add($"{Gen0SizeVariable}={HostGen0Size}");
+        }
+
+        if (!gen0MaxSet)
+        {
+            block.Add($"{Gen0MaxBudgetVariable}={HostGen0MaxBudget}");
         }
 
         if (!serverSet)

@@ -76,7 +76,138 @@ public sealed class MetalComputeCompileWaitTests(ITestOutputHelper output)
         }
     }
 
-    private static ComputePipelineDescription Description(MetalRenderHost host, ulong hash)
+    // A dispatch resolved ahead of the worker starts its pipeline's compile (ShaderPipelineCache.StartComputePipeline,
+    // TryStartComputePipeline): a second resolve of it starts nothing more, and the worker's request, whether the compile
+    // is still running or done, takes that one compile.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AResolvedDispatchStartsItsCompileAndTheWorkersRequestTakesIt(bool finishedBeforeTheWorker)
+    {
+        if (!RequireDevice()) return;
+        using var gate = new ManualResetEventSlim(false);
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        IShaderPipelineHost pipelines = host;
+        var description = Description(host, finishedBeforeTheWorker ? 0x5EF1UL : 0x5EF0UL);
+        host.StartsComputePipelinesAtResolve = true;
+        Assert.True(pipelines.CompilesComputePipelinesAsynchronously);
+        host.PipelineCompiler.Gate = gate;
+        _ = host.TakeCompilerCounters();
+
+        Assert.True(pipelines.TryStartComputePipeline(description));
+        Assert.True(pipelines.TryStartComputePipeline(description));
+        Assert.Equal(1, host.PipelinesCompiling);
+        var completion = pipelines.GetComputePipelineCompletion(description.Program);
+        Assert.NotNull(completion);
+        if (!finishedBeforeTheWorker)
+        {
+            // The worker reaches the dispatch while it compiles: it finds that compile and starts none.
+            Assert.False(host.TryCreateComputePipeline(description, out _));
+            Assert.Equal(1, host.PipelinesCompiling);
+        }
+
+        gate.Set();
+        Assert.True(completion!.Wait(TimeSpan.FromSeconds(60)), "The compute compile never finished.");
+        Assert.True(host.TryCreateComputePipeline(description, out var handle));
+        Assert.NotEqual(0L, (long)handle.Pipeline);
+        var (started, finished, _, _) = host.TakeCompilerCounters();
+        Assert.Equal((1L, 1L), (started, finished));
+    }
+
+    // SHARPEMU_METAL_V2_RESOLVE_COMPUTE_PIPELINES=0: the host no longer opts in, a resolve starts nothing, and the
+    // worker's request starts the compile as before.
+    [Fact]
+    public void WithTheResolveStartOffTheWorkerStartsTheCompile()
+    {
+        if (!RequireDevice()) return;
+        using var gate = new ManualResetEventSlim(false);
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        IShaderPipelineHost pipelines = host;
+        var description = Description(host, 0x5EF2);
+        host.StartsComputePipelinesAtResolve = false;
+        host.PipelineCompiler.Gate = gate;
+        _ = host.TakeCompilerCounters();
+
+        Assert.False(pipelines.CompilesComputePipelinesAsynchronously);
+        Assert.False(pipelines.TryStartComputePipeline(description));
+        Assert.Equal(0, host.PipelinesCompiling);
+        Assert.Null(pipelines.GetComputePipelineCompletion(description.Program));
+
+        Assert.False(host.TryCreateComputePipeline(description, out _));
+        Assert.Equal(1, host.PipelinesCompiling);
+        gate.Set();
+        Assert.True(pipelines.GetComputePipelineCompletion(description.Program)!.Wait(TimeSpan.FromSeconds(60)));
+        Assert.True(host.TryCreateComputePipeline(description, out _));
+        Assert.Equal(1L, host.TakeCompilerCounters().Started);
+    }
+
+    // The shader cache bound releases idle modules only with no compile in flight (TrimShaderCache), a check made on the
+    // worker; a compile started where its dispatch is resolved (TryStartComputePipeline) can start just after it. Its build
+    // pins its module (PinModule): the trim keeps the module while the build holds its function, and a later trim releases it.
+    [Fact]
+    public void AComputeCompileStartedAfterTheTrimsCheckKeepsItsModuleUntilItsBuildEnds()
+    {
+        if (!RequireDevice()) return;
+        using var building = new ManualResetEventSlim(false);
+        using var trimmed = new ManualResetEventSlim(false);
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        IShaderPipelineHost pipelines = host;
+        var description = Description(host, 0x5EF3);
+        host.StartsComputePipelinesAtResolve = true;
+        // Its library is compiled and nothing compiles: the trim would release the module.
+        host.AwaitProgramsBeforePreparation(description.Program, default);
+        Assert.Equal(0, host.PipelinesCompiling);
+        Assert.Equal(1, host.ShaderCacheCounters.ResidentModules);
+
+        var releaseEverything = new MetalShaderCacheLimits(0, 1, 0, 1, 0);
+        var anHourFromNow = System.Diagnostics.Stopwatch.GetTimestamp() + 3600 * System.Diagnostics.Stopwatch.Frequency;
+        var releasedUnderTheBuild = false;
+        host.WhileComputePipelineBuilds = () =>
+        {
+            building.Set();
+            trimmed.Wait(TimeSpan.FromSeconds(60));
+            // A trim that released the module took the function this build is about to hand the driver: stop here.
+            releasedUnderTheBuild = host.ShaderCacheCounters.ResidentModules == 0;
+            if (releasedUnderTheBuild)
+            {
+                throw new InvalidOperationException("The trim released the module of a build in flight.");
+            }
+        };
+        host.AfterModuleTrimCheck = () =>
+        {
+            // The resolving thread starts the compile after the worker found none in flight, and its build has its module.
+            Assert.True(pipelines.TryStartComputePipeline(description));
+            Assert.True(building.Wait(TimeSpan.FromSeconds(60)), "The compute pipeline build never reached its module.");
+        };
+
+        int modules;
+        try
+        {
+            (_, modules) = host.TrimShaderCache(host.CompletedSerial, anHourFromNow, releaseEverything);
+        }
+        finally
+        {
+            host.AfterModuleTrimCheck = null;
+            trimmed.Set();
+        }
+
+        Assert.Equal(0, modules);
+        Assert.True(pipelines.GetComputePipelineCompletion(description.Program)!.Wait(TimeSpan.FromSeconds(60)));
+        Assert.False(releasedUnderTheBuild);
+        Assert.True(host.TryCreateComputePipeline(description, out var handle));
+        Assert.NotEqual(0L, (long)handle.Pipeline);
+        Assert.Equal(0, host.ShaderCacheCounters.ModuleRebuilds);
+
+        // Its build done, the module is released by the next trim.
+        host.WhileComputePipelineBuilds = null;
+        Assert.Equal(1, host.TrimShaderCache(host.CompletedSerial, anHourFromNow, releaseEverything).Modules);
+        Assert.Equal(0, host.ShaderCacheCounters.ResidentModules);
+    }
+
+    internal static ComputePipelineDescription Description(MetalRenderHost host, ulong hash)
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(Gen5ComputeFixtures.ExecStore);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var compiled, out var error), error);

@@ -111,6 +111,18 @@ public sealed class MacLauncherPortTests
     }
 
     [Fact]
+    public void TheReduceMotionSettingIsReadFromTheSharedWorkspace()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        // Null would mean the class or the shared workspace was not found; a wrong selector aborts the process.
+        Assert.NotNull(MacOverlayWindows.ReduceMotion());
+    }
+
+    [Fact]
     public void TheUnifiedLogRecordsEventMessageIsRead()
     {
         const string record = "{\"messageType\":\"Error\",\"senderImagePath\":\"\\/System\\/Library\\/Extensions\\/Sandbox.kext\\/Contents\\/MacOS\\/Sandbox\"," +

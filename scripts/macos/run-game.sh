@@ -257,8 +257,9 @@ shot() {
 
 (
   cd "$APP_DIR" || exit 1
-  # Same gen0 budget the app bundle's Info.plist sets (GCgen0size is environment-only).
+  # Same gen0 budget and cap the app bundle's Info.plist sets (both are environment-only).
   export DOTNET_GCgen0size="${DOTNET_GCgen0size:-0x4000000}"
+  export DOTNET_GCgen0MaxBudget="${DOTNET_GCgen0MaxBudget:-0x4000000}"
   for e in "$@"; do export "${e?}"; done
   # Per-flip timestamps for ds-metrics.py; an ENV=VALUE argument above may name another path.
   export SHARPEMU_FRAME_TIMES="${SHARPEMU_FRAME_TIMES:-$OUT/frame-times.txt}"

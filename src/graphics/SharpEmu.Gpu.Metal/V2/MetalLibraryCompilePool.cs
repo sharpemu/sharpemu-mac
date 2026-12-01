@@ -65,7 +65,11 @@ internal sealed class MetalLibraryCompilePool
                 // them, on a thread that may have no pool: each unit of work frees its own.
                 using (MetalAutoreleasePool.Enter())
                 {
-                    work();
+                    // Its outcome is the module's for good (MetalShaderModule.Compiling), whoever runs it: a
+                    // speculative pipeline build that runs it inline (RequireModule off the worker, inside
+                    // GpuFatal.Speculatively) must not store an abandoned failure that every later request,
+                    // speculative or not, then rethrows instead of reporting. It fails as on a pool thread.
+                    SharpEmu.Libs.Gpu.Scheduling.GpuFatal.NotSpeculatively(work);
                 }
 
                 _done.SetResult();
