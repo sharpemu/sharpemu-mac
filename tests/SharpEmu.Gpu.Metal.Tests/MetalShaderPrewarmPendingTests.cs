@@ -154,6 +154,50 @@ public sealed class MetalShaderPrewarmPendingTests : IDisposable
         Assert.Equal(new[] { true, true, false, false, false }, ordered.Select(item => item.Held));
     }
 
+    // What each mode holds the guest for: the default every record but the linked ones, which compile last behind the
+    // game; the hold-until-done and precompile-only modes every record, linked ones too, in pending order; first the first
+    // frame's records but the linked ones, as before.
+    [Theory]
+    [InlineData((int)MetalPrecompileMode.Recorded, new ulong[] { 0x2000, 0x4000, 0x5000, 0x3000, 0x1000 }, new[] { true, true, false, false, false }, true)]
+    [InlineData((int)MetalPrecompileMode.Hold, new ulong[] { 0x1000, 0x2000, 0x3000, 0x4000, 0x5000 }, new[] { true, true, true, true, true }, false)]
+    [InlineData((int)MetalPrecompileMode.Exit, new ulong[] { 0x1000, 0x2000, 0x3000, 0x4000, 0x5000 }, new[] { true, true, true, true, true }, false)]
+    [InlineData((int)MetalPrecompileMode.Off, new ulong[] { 0x4000, 0x2000, 0x5000, 0x3000, 0x1000 }, new[] { true, false, false, false, false }, false)]
+    public void EachModeHoldsForLinkedRecordsOnlyWhenItHoldsUntilEverythingIsDone(
+        int mode, ulong[] expectedOrder, bool[] expectedHeld, bool releasesBeforeFinish)
+    {
+        using (var list = Open())
+        {
+            Record(list, 0x4000);
+            Record(list, 0x1000);
+            list.WriteFirstFrameComputes();
+            Record(list, 0x2000);
+            Record(list, 0x3000);
+            Record(list, 0x5000);
+        }
+
+        using var reopened = Open();
+        var precompile = new MetalShaderPrecompile((MetalPrecompileMode)mode, () => { }, () => (1, 1));
+        var linked = new HashSet<ulong> { 0x1000, 0x3000, 0x5000 };
+        var firstFrameReads = 0;
+        var pending = reopened.LoadedComputes().OrderBy(item => item.Record.Address).ToList();
+        var ordered = MetalShaderPrewarm.OrderComputes(pending, precompile,
+            () =>
+            {
+                firstFrameReads++;
+                return reopened.ReadFirstFrameComputes();
+            },
+            record => linked.Contains(record.Address), records => records.OrderByDescending(item => item.Record.Address),
+            out var held);
+
+        Assert.Equal(expectedOrder, ordered.Select(item => item.Record.Address));
+        Assert.Equal(expectedHeld, ordered.Select(item => item.Held));
+        Assert.Equal(expectedHeld.Count(static value => value), held);
+        // Only the first-frame mode reads the first-frame list.
+        Assert.Equal(mode == (int)MetalPrecompileMode.Off ? 1 : 0, firstFrameReads);
+        // Only the default lets the guest go before the linked records are done, after the rest and the library list.
+        Assert.Equal(releasesBeforeFinish, MetalShaderPrewarm.ReleasesBeforeFinish(precompile, held, ordered.Count));
+    }
+
     [Fact]
     public void AFirstFrameBeforeAnyComputeHoldsForNone()
     {

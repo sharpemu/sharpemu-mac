@@ -1244,8 +1244,10 @@ internal sealed class MetalCachedImage : IDisposable
         return view.Type switch
         {
             GpuImageViewType.Type3D => type == Mtl.TextureType3D,
+            // A 1D view is a 2D view of a single row (MetalV2Formats.ViewTextureType): the texture of a 1D image or of
+            // a 2D image of height 1 serves it, whichever the T# described.
             GpuImageViewType.Type1D or GpuImageViewType.Type1DArray =>
-                type is Mtl.TextureType1D or Mtl.TextureType1DArray,
+                type is Mtl.TextureType2D or Mtl.TextureType2DArray && Description.Extent.Height == 1,
             // A volume serves a flat view too: Vulkan makes a 2D-array view of a 3D
             // image to render it slice by slice, and Metal names the slice with the
             // attachment's depth plane. Refusing it would drop and recreate the volume

@@ -167,6 +167,10 @@ internal sealed partial class MetalRenderHost
         // When a pipeline was last made from it: only pipeline creation reads the library
         // and the function; a pipeline state keeps what it needs of them.
         public long LastUsedTicks;
+
+        // Compute pipeline builds holding Function on a compiler thread (PinModule): the shader
+        // cache bound keeps the module while there are any (ReleaseModule).
+        public int Builders;
     }
 
     private static readonly nint SelSetAttachmentPixelFormat = MetalNative.Selector("setPixelFormat:");
@@ -1572,10 +1576,27 @@ internal sealed partial class MetalRenderHost
     private static bool SynchronousPipelines => !AsynchronousPipelines;
 
     private MetalPipelineCompiler? _compiler;
+    private readonly object _compilerCreation = new();
 
-    private MetalPipelineCompiler Compiler => _compiler ??= new MetalPipelineCompiler(
-        () => _commandStream?.NotifyPipelineReady(),
-        Math.Max(2, Environment.ProcessorCount / 2));
+    // Created once under a lock: the resolving threads (TryStartComputePipeline) and the worker may ask for it first at
+    // the same time, and a second pool would split the pending compiles.
+    private MetalPipelineCompiler Compiler
+    {
+        get
+        {
+            if (Volatile.Read(ref _compiler) is { } compiler)
+            {
+                return compiler;
+            }
+
+            lock (_compilerCreation)
+            {
+                return _compiler ??= new MetalPipelineCompiler(
+                    () => _commandStream?.NotifyPipelineReady(),
+                    Math.Max(2, Environment.ProcessorCount / 2));
+            }
+        }
+    }
 
     /// <summary>Compiles that have been started, finished, shared and their time.</summary>
     public (long Started, long Finished, long Deduped, double Milliseconds) TakeCompilerCounters() =>
@@ -1618,12 +1639,7 @@ internal sealed partial class MetalRenderHost
         handle = default;
         var program = description.Program;
         var hash = description.Stage.Hash;
-        // The library compile is waited for on the compiler thread too, not on the worker.
-        Func<MetalPipelineCompiler.Result> build = () =>
-        {
-            var module = RequireModule(program, onWorker: false);
-            return new MetalPipelineCompiler.Result(BuildComputePipelineState(module.Function, hash, module.ArchiveKey));
-        };
+        var build = ComputePipelineBuild(program, hash);
         if (_prefetchingPipeline)
         {
             // Asked for ahead of its dispatch, from registers that may yet change: a failure only
@@ -1640,14 +1656,109 @@ internal sealed partial class MetalRenderHost
                 return false;
             }
         }
-        catch (GpuFatal.AbandonedWorkException) when (!_prefetchingPipeline)
+        catch (GpuFatal.AbandonedWorkException)
         {
-            // A compile asked for ahead failed; this dispatch's own compile reports why.
-            _ = Compiler.TryTake(program.Id, build, out _, $"cs=0x{hash:X16}");
+            // A compile asked for ahead (a prefetch, or the dispatch's resolve: TryStartComputePipeline) failed; the
+            // dispatch's own compile reports why. A prefetch leaves that compile to the dispatch.
+            if (!_prefetchingPipeline)
+            {
+                _ = Compiler.TryTake(program.Id, build, out _, $"cs=0x{hash:X16}");
+            }
+
             return false;
         }
 
         handle = RegisterComputePipeline(description, LookupModule(program), compiled!.State);
+        return true;
+    }
+
+    // The library compile is waited for on the compiler thread too, not on the worker. The module is pinned for the
+    // whole build (PinModule): the build reads its function there.
+    private Func<MetalPipelineCompiler.Result> ComputePipelineBuild(ShaderProgram program, ulong hash) => () =>
+    {
+        var module = PinModule(program);
+        try
+        {
+            WhileComputePipelineBuilds?.Invoke();
+            return new MetalPipelineCompiler.Result(BuildComputePipelineState(module.Function, hash, module.ArchiveKey));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref module.Builders);
+        }
+    };
+
+    /// <summary>Runs in a compute pipeline build once its module is pinned, before its state is made; tests hold it.</summary>
+    internal Action? WhileComputePipelineBuilds { get; set; }
+
+    /// <summary>
+    /// The module of a compute pipeline build, built and kept until the build lowers <see cref="MetalShaderModule.Builders"/>.
+    /// The shader cache bound (TrimShaderCache, on the GPU worker between command buffers) releases modules only when no
+    /// compile is in flight, and that was enough while only the worker started compiles. A compile started where its dispatch
+    /// is resolved (TryStartComputePipeline: the command thread or a deferred dispatch worker) can start after that check
+    /// and read the function on a compiler thread while TrimModules releases it. Threads: the build's compiler thread (or a
+    /// caller that builds it itself, MetalPipelineCompiler.TryWait) raises the count under the module's lock; the worker's
+    /// ReleaseModule reads it under the same lock. Either the release came first, and RequireModule here builds the module
+    /// again (RebuildModule, under that lock as well), or the release sees the count and keeps the module, which a later
+    /// trim releases. The count is lowered without the lock when the build ends. Lock order: the module's lock is taken
+    /// alone here, and under it only what RebuildModule and ReleaseModule already take (the library table's gate); never
+    /// ShaderPipelineCache's gate (TryStartComputePipeline only queues the build) nor the module list's lock (TrimModules
+    /// lets go of it before it releases). The worker's own RequireModule takes nothing new.
+    /// </summary>
+    private MetalShaderModule PinModule(in ShaderProgram program)
+    {
+        var module = LookupModule(program);
+        lock (module)
+        {
+            Interlocked.Increment(ref module.Builders);
+        }
+
+        try
+        {
+            return RequireModule(program, onWorker: false);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref module.Builders);
+            throw;
+        }
+    }
+
+    // The shared engine starts a dispatch's compute pipeline compile where it resolves the dispatch
+    // (ShaderPipelineCache.StartComputePipeline, upstream e8f959ec4f): the command thread resolves ahead of the GPU worker
+    // that records it, so the compile runs while earlier work is recorded instead of starting when the worker reaches the
+    // dispatch. SHARPEMU_METAL_V2_RESOLVE_COMPUTE_PIPELINES=0 leaves the compile to the worker, as before. Only with
+    // asynchronous pipelines: a synchronous host would compile on the resolving thread.
+    private static readonly bool ResolveTimeComputePipelines =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RESOLVE_COMPUTE_PIPELINES") != "0";
+
+    public bool CompilesComputePipelinesAsynchronously => AsynchronousPipelines && StartsComputePipelinesAtResolve;
+
+    /// <summary>Whether a resolved dispatch starts its pipeline's compile; tests turn it off.</summary>
+    internal bool StartsComputePipelinesAtResolve { get; set; } = ResolveTimeComputePipelines;
+
+    /// <summary>
+    /// Starts the compile TryCreateComputePipeline would start for a dispatch just resolved, and takes nothing.
+    /// Thread: whichever resolves the dispatch (the command thread, a deferred dispatch worker, or the GPU worker with the
+    /// command thread off), under ShaderPipelineCache's gate. It touches only the compile pool (created under its own lock;
+    /// Start is a concurrent dictionary's add and a blocking queue's add) and the program and hash the build captures; the
+    /// pipeline entry table, the identifier counter and the module table, which only the worker writes, are left to the
+    /// dispatch's own TryCreateComputePipeline, which takes this compile by the same key (program id): one compile, and
+    /// none when one is already pending or finished and not taken. The build is speculative: a failure abandons it, not the
+    /// process, and the dispatch's own request then compiles again and reports what it finds (TryCreateComputePipeline).
+    /// </summary>
+    public bool TryStartComputePipeline(ComputePipelineDescription description)
+    {
+        if (SynchronousPipelines || !StartsComputePipelinesAtResolve)
+        {
+            return false;
+        }
+
+        var hash = description.Stage.Hash;
+        var build = ComputePipelineBuild(description.Program, hash);
+        // True even when the pool is disposed (teardown) and nothing starts: the cache must not then ask
+        // TryCreateComputePipeline on this thread, which would build and register here.
+        _ = Compiler.Start(description.Program.Id, () => GpuFatal.Speculatively(build), $"cs=0x{hash:X16}");
         return true;
     }
 

@@ -615,7 +615,6 @@ static inline void sharpemu_note_step_cap(device atomic_uint* report)
     bool vcc = false;
     bool scc = false;
     bool active = true;
-    uint steps = 0u;
     device uint* b0 = sharpemu_resources.buffers[0];
     s8 = sharpemu_push_data[0];
     s9 = sharpemu_push_data[1];
@@ -643,6 +642,7 @@ static inline void sharpemu_note_step_cap(device atomic_uint* report)
         uint t1 = 0u;
         v1 = t1;
     }
+    uint sharpemu_loop_steps_1 = 0u;
     while (true)
     {
         {
@@ -659,7 +659,7 @@ static inline void sharpemu_note_step_cap(device atomic_uint* report)
         }
         if (scc)
         {
-            if (++steps >= 100000u)
+            if (++sharpemu_loop_steps_1 >= 100000u)
             {
                 sharpemu_note_step_cap(sharpemu_resources.step_report);
                 return;

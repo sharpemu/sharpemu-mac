@@ -1816,6 +1816,11 @@ public static partial class KernelMemoryCompatExports
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (ex is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             if (_logOpen)
             {
                 LogOpenTrace($"_open fail path='{guestPath}' host='{hostPath}' flags=0x{flags:X8} ex={ex.GetType().Name}: {ex.Message}");
@@ -2616,6 +2621,11 @@ public static partial class KernelMemoryCompatExports
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (ex is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             return KernelErrno.Sce(HostExceptionToErrno(ex));
         }
     }
@@ -2698,6 +2708,11 @@ public static partial class KernelMemoryCompatExports
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (ex is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             return KernelErrno.Sce(HostExceptionToErrno(ex));
         }
     }
@@ -2788,6 +2803,11 @@ public static partial class KernelMemoryCompatExports
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (ex is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             return KernelErrno.Sce(HostExceptionToErrno(ex));
         }
     }
@@ -9366,6 +9386,11 @@ public static partial class KernelMemoryCompatExports
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            if (exception is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             LogOpenTrace($"utimes failed path='{guestPath}' host='{hostPath}' error={exception.Message}");
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
         }

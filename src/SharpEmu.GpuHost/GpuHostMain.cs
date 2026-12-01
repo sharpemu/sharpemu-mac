@@ -81,6 +81,8 @@ public static class GpuHostMain
         PerfOverlay.SetGuestProcessId(parent);
         // The guest's font services live in the other process; the overlay draws its text here.
         PerfOverlay.SetFontFactory(new SharpEmu.Fonts.CoreTextMac.CoreTextFontFactory());
+        // The shader warm-up splash is drawn here too; the CLI's call configures only the guest process.
+        ConfigureSplashFont();
 
         // Before anything can post the window: the presenter runs it on this thread.
         HostMainThread.Enable();
@@ -143,6 +145,20 @@ public static class GpuHostMain
             _ = ring.Join(TimeSpan.FromSeconds(5));
             return exitCode;
         }
+    }
+
+    // The CLI reads Inter from Avalonia's font package, which this process does not ship; SharpEmu.Libs
+    // embeds Inter for the overlay.
+    private static void ConfigureSplashFont()
+    {
+        using var font = typeof(HostVideoHost).Assembly.GetManifestResourceStream("SharpEmu.Overlay.Fonts.Inter-Regular.ttf");
+        if (font is null)
+        {
+            Console.Error.WriteLine("[GPUHOST][WARN] The splash font cannot be loaded: SharpEmu.Libs has no Inter-Regular.ttf.");
+            return;
+        }
+
+        HostVideoHost.ConfigureSplashFont(font);
     }
 
     // SHARPEMU_SANDBOX=1 (inherited from the guest process): once the backend, the device and the window exist,

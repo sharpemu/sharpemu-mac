@@ -43,10 +43,11 @@ public sealed class MetalSuperResolutionDeviceTests(ITestOutputHelper output)
     {
         private readonly SuperResolutionRig _rig;
 
-        public Sequence(SuperResolutionRig rig, SuperResolutionBackend backend, uint outputSize = Out, ulong colorFormat = SuperResolutionRig.Rgba16Float)
+        public Sequence(SuperResolutionRig rig, SuperResolutionBackend backend, uint outputSize = Out, ulong colorFormat = SuperResolutionRig.Rgba16Float,
+            bool cancelMotionJitter = true)
         {
             _rig = rig;
-            Upscaler = new MetalSuperResolution(rig.Device, backend);
+            Upscaler = new MetalSuperResolution(rig.Device, backend) { CancelMotionJitter = cancelMotionJitter };
             ColorFormat = colorFormat;
             Color = rig.Texture(colorFormat, Render, Render);
             Depth = rig.Texture(SuperResolutionRig.R32Float, Render, Render);
@@ -70,7 +71,7 @@ public sealed class MetalSuperResolutionDeviceTests(ITestOutputHelper output)
         public uint OutputSize { get; }
 
         public MetalSuperResolutionFrame Frame((float X, float Y) jitter, float motionScale = Render, bool reset = false,
-            bool depth = true, bool motion = true, uint renderX = 0, uint? outputWidth = null) => new()
+            bool depth = true, bool motion = true, uint renderX = 0, uint? outputWidth = null, bool jitteredMotion = false) => new()
         {
             ContextId = 1,
             Output = Output,
@@ -97,6 +98,7 @@ public sealed class MetalSuperResolutionDeviceTests(ITestOutputHelper output)
             MotionScaleY = motionScale,
             UseExposureTexture = true,
             Reset = reset,
+            MotionVectorsJittered = jitteredMotion,
         };
 
         /// <summary>Draws the scene for a frame: the pattern shifted by <paramref name="shift"/> output pixels, at the true jitter.</summary>
@@ -169,6 +171,55 @@ public sealed class MetalSuperResolutionDeviceTests(ITestOutputHelper output)
         Assert.True(upstream.Last < basicError * 0.85, "the temporal scaler does not beat the jitter-compensated blit");
         Assert.True(negated.Last > upstream.Last * 1.15, "a negated jitter is not measurably worse: the jitter sign is not pinned");
         Assert.True(swapped.Last > upstream.Last * 1.15, "a swapped jitter is not measurably worse: the jitter axes are not pinned");
+    }
+
+    private enum MotionFeed { Zero, Jittered, JitteredUncorrected }
+
+    // A static jittered scene whose motion vectors are zero, or carry the jitter change (previous - current
+    // render pixels, flagged as jittered) with the correction on or off: the error of the last frame.
+    private static double ConvergeWithMotion(SuperResolutionRig rig, MotionFeed feed, int frames = 32)
+    {
+        using var sequence = new Sequence(rig, SuperResolutionBackend.MetalFxTemporal, cancelMotionJitter: feed != MotionFeed.JitteredUncorrected);
+        var motion = new Half[Render * Render * 2];
+        var previous = SuperResolutionScene.Jitter(0);
+        var error = 0.0;
+        for (var frame = 0; frame < frames; frame++)
+        {
+            var jitter = SuperResolutionScene.Jitter(frame);
+            sequence.Draw(SuperResolutionScene.Gratings, jitter, (0, 0));
+            if (feed != MotionFeed.Zero)
+            {
+                // Texture values in UV units of the render image (scaled by the render size): a static point
+                // moves by the jitter change, from where this frame drew it to where the previous one did.
+                var delta = (X: (Half)((previous.X - jitter.X) / Render), Y: (Half)((previous.Y - jitter.Y) / Render));
+                for (var at = 0; at < motion.Length; at += 2)
+                {
+                    motion[at] = delta.X;
+                    motion[at + 1] = delta.Y;
+                }
+
+                rig.Upload(sequence.Motion, motion, Render, Render, 2);
+            }
+
+            Assert.Equal(MetalSuperResolutionPath.Temporal, sequence.Run(sequence.Frame(jitter, jitteredMotion: feed != MotionFeed.Zero)));
+            error = sequence.Error(SuperResolutionScene.Gratings, (0, 0));
+            previous = jitter;
+        }
+
+        return error;
+    }
+
+    [Fact]
+    public void JitteredMotionVectorsConvergeAsWellAsZeroMotionOnAStaticScene()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new SuperResolutionRig(Device.Value);
+        var zero = ConvergeWithMotion(rig, MotionFeed.Zero);
+        var corrected = ConvergeWithMotion(rig, MotionFeed.Jittered);
+        var uncorrected = ConvergeWithMotion(rig, MotionFeed.JitteredUncorrected);
+        output.WriteLine(FormattableString.Invariant($"rms: zero motion={zero:F4} jittered corrected={corrected:F4} jittered uncorrected={uncorrected:F4}"));
+        Assert.True(corrected < zero * 1.05, "jittered motion vectors with the correction do not converge as well as zero motion");
+        Assert.True(uncorrected > corrected * 1.15, "uncorrected jittered motion vectors are not measurably worse: the correction is not pinned");
     }
 
     // A scene scrolling by (1.0, 0.5) output pixels a frame, with the right or the negated motion-vector scale.

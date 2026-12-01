@@ -159,7 +159,9 @@ internal sealed class MetalSuperResolutionFrame
 /// <summary>
 /// Upstream's PSSR tuning knobs (SuperResolutionTuning in the Vulkan backend, which the macOS build
 /// does not reference), read the same way: SHARPEMU_PSSR_JITTER_SIGN / SHARPEMU_PSSR_MV_SIGN ("x,y", a
-/// negative value flips that axis) and SHARPEMU_PSSR_EXPOSURE (auto|texture).
+/// negative value flips that axis), SHARPEMU_PSSR_EXPOSURE (auto|texture) and SHARPEMU_PSSR_HDR (1|0,
+/// unset: from the colour format). SHARPEMU_PSSR_MV_JITTER_CANCEL=0 is the macOS off-switch for removing
+/// the jitter from motion vectors that include it (upstream's FSR/XeSS flags, on by default).
 /// </summary>
 internal static class MetalSuperResolutionTuning
 {
@@ -168,6 +170,20 @@ internal static class MetalSuperResolutionTuning
     public static readonly float MotionSignX = Sign("SHARPEMU_PSSR_MV_SIGN", 0);
     public static readonly float MotionSignY = Sign("SHARPEMU_PSSR_MV_SIGN", 1);
     public static readonly string? Exposure = Environment.GetEnvironmentVariable("SHARPEMU_PSSR_EXPOSURE")?.Trim().ToLowerInvariant();
+    public static readonly bool CancelMotionJitter = Environment.GetEnvironmentVariable("SHARPEMU_PSSR_MV_JITTER_CANCEL")?.Trim() != "0";
+    public static readonly string? Hdr = ReadHdr();
+
+    private static string? ReadHdr()
+    {
+        var value = Environment.GetEnvironmentVariable("SHARPEMU_PSSR_HDR")?.Trim();
+        if (value is { Length: > 0 } and not "0" and not "1")
+        {
+            Console.Error.WriteLine(
+                $"[PSSR][WARN] SHARPEMU_PSSR_HDR={value} is not 0 or 1; the HDR colour handling is chosen from the colour format.");
+        }
+
+        return value;
+    }
 
     public static Matrix4x4 Projection(SuperResolutionDispatch dispatch) => new(
         dispatch.Projection(0, 0), dispatch.Projection(0, 1), dispatch.Projection(0, 2), dispatch.Projection(0, 3),
@@ -247,6 +263,27 @@ internal sealed class MetalSuperResolution : IDisposable
     internal const float TemporalJitterSign = 1f;
     internal const float TemporalMotionSign = 1f;
 
+    /// <summary>
+    /// The value added to staged motion-texture values that include the camera jitter (a v900 packet's
+    /// flag), so that MetalFX, which takes motion without jitter, reprojects its history to the right place.
+    /// </summary>
+    /// <remarks>
+    /// FSR's MotionJitterCancellation and XeSS's JitteredMotion flags (what upstream sets for the flag)
+    /// subtract the jitter change from the vector: FSR computes (previousJitter - jitter) / renderSize and
+    /// subtracts it from the vector in UV units (value * motionVectorScale / renderSize). In the frame's
+    /// conventions (the raster is displaced by +jitter; value * motionScale is the render-pixel offset from
+    /// the current position to the previous one) a static point moves by previousJitter - jitter, so
+    /// <code>unjittered = value * motionScale - (previousJitter - jitter)</code>
+    /// and, staged in texture units before MetalFX applies the scale,
+    /// <code>bias = (jitter - previousJitter) / motionScale</code> per axis.
+    /// Null when the scale cannot carry it (zero or not finite).
+    /// </remarks>
+    internal static Vector2? MotionJitterBias(Vector2 previousJitter, Vector2 jitter, Vector2 motionScale)
+    {
+        var bias = (jitter - previousJitter) / motionScale;
+        return motionScale.X != 0 && motionScale.Y != 0 && float.IsFinite(bias.X) && float.IsFinite(bias.Y) ? bias : null;
+    }
+
     private const ulong UsageShaderRead = 1;
     private const ulong UsageShaderWrite = 2;
     private const ulong StorageModePrivate = 2;
@@ -286,6 +323,9 @@ internal sealed class MetalSuperResolution : IDisposable
     }
 
     public SuperResolutionBackend Backend => _backend;
+
+    // Whether jittered motion vectors have the jitter removed (SHARPEMU_PSSR_MV_JITTER_CANCEL; tests set it).
+    internal bool CancelMotionJitter { get; init; } = MetalSuperResolutionTuning.CancelMotionJitter;
 
     public long PathCount(MetalSuperResolutionPath path) => Interlocked.Read(ref _paths[(int)path]);
 
@@ -495,6 +535,9 @@ internal sealed class MetalSuperResolution : IDisposable
         public nint Reactive;
         public bool Fresh = true;
 
+        // The jitter of the last frame encoded into this scaler's history (none before its first frame).
+        public Vector2? PreviousJitter;
+
         public void Release()
         {
             foreach (var handle in (ReadOnlySpan<nint>)[Scaler, Color, Depth, Motion, Output, Exposure, Reactive])
@@ -541,20 +584,43 @@ internal sealed class MetalSuperResolution : IDisposable
         var motionScaleY = frame.MotionScaleY;
         if (frame.DisplayMotion)
         {
+            motionScaleX *= (float)frame.RenderWidth / frame.OutputWidth;
+            motionScaleY *= (float)frame.RenderHeight / frame.OutputHeight;
+        }
+
+        // A reset or a fresh scaler starts a new history: its first frame has no previous jitter to remove.
+        var reset = frame.Reset || state.Fresh;
+        var jitter = new Vector2(frame.JitterX, frame.JitterY);
+        var motionBias = Vector2.Zero;
+        if (frame.MotionVectorsJittered && CancelMotionJitter && !reset && state.PreviousJitter is { } previousJitter)
+        {
+            if (MotionJitterBias(previousJitter, jitter, new Vector2(motionScaleX, motionScaleY)) is { } bias)
+            {
+                motionBias = bias;
+            }
+            else
+            {
+                LogOnce("jittered-motion-scale", FormattableString.Invariant(
+                    $"[PSSR][WARN] The jitter cannot be removed from motion vectors with the scale {motionScaleX},{motionScaleY}; they reach MetalFX with it."));
+            }
+        }
+
+        state.PreviousJitter = jitter;
+        if (frame.DisplayMotion)
+        {
             // MetalFX takes render-resolution motion: resample the output-sized vectors and rescale them.
             kernels.Stage(encoder, frame.Motion, state.Motion, new MetalStageParameters(
                 Vector2.Zero,
                 new Vector2((float)frame.OutputWidth / frame.RenderWidth, (float)frame.OutputHeight / frame.RenderHeight),
                 Vector2.Zero, Vector2.One / new Vector2(frame.MotionWidth, frame.MotionHeight),
-                frame.RenderWidth, frame.RenderHeight, 1, 1), false, inputWidth, inputHeight);
-            motionScaleX *= (float)frame.RenderWidth / frame.OutputWidth;
-            motionScaleY *= (float)frame.RenderHeight / frame.OutputHeight;
+                frame.RenderWidth, frame.RenderHeight, 1, 1, motionBias), false, inputWidth, inputHeight);
             LogOnce("display-motion", "[PSSR][INFO] The motion vectors are display-resolution; they are resampled to the render resolution for MetalFX.");
         }
         else
         {
             kernels.Stage(encoder, frame.Motion, state.Motion,
-                MetalStageParameters.Exact(0, 0, frame.RenderWidth, frame.RenderHeight, frame.MotionWidth, frame.MotionHeight, replicate: true),
+                MetalStageParameters.Exact(0, 0, frame.RenderWidth, frame.RenderHeight, frame.MotionWidth, frame.MotionHeight, replicate: true)
+                    with { Bias = motionBias },
                 false, inputWidth, inputHeight);
         }
 
@@ -571,8 +637,9 @@ internal sealed class MetalSuperResolution : IDisposable
         CloseCompute(encoder, ending);
         if (frame.MotionVectorsJittered)
         {
-            LogOnce("jittered-motion",
-                "[PSSR][WARN] The guest's motion vectors include the jitter (v900 packet); MetalFX has no jitter-cancellation flag and takes them as they are.");
+            LogOnce("jittered-motion", CancelMotionJitter
+                ? "[PSSR][INFO] The guest's motion vectors include the jitter (v900 packet); the jitter change since the previous frame is removed from them for MetalFX."
+                : "[PSSR][WARN] The guest's motion vectors include the jitter (v900 packet); SHARPEMU_PSSR_MV_JITTER_CANCEL=0 passes them to MetalFX as they are.");
         }
 
         var scaler = state.Scaler;
@@ -594,7 +661,6 @@ internal sealed class MetalSuperResolution : IDisposable
         MetalFxNative.SendVoidFloat(scaler, MetalFxNative.SelSetMotionScaleY, TemporalMotionSign * motionScaleY);
         MetalFxNative.SendVoidFloat(scaler, MetalFxNative.SelSetPreExposure, frame.PreExposure);
         MetalNative.SendVoidBool(scaler, MetalFxNative.SelSetDepthReversed, frame.DepthReversed);
-        var reset = frame.Reset || state.Fresh;
         MetalNative.SendVoidBool(scaler, MetalFxNative.SelSetReset, reset);
         if (reset)
         {
@@ -682,11 +748,18 @@ internal sealed class MetalSuperResolution : IDisposable
 
     // What the spatial scaler is told the colour holds. The staging copy reads through the guest view,
     // so an sRGB image arrives decoded (linear); a UNORM image holds display-referred values.
-    internal static nuint SpatialProcessingMode(ulong guestColorFormat) => guestColorFormat switch
+    // SHARPEMU_PSSR_HDR (upstream's knob) forces HDR handling on (1) or off (0, LDR: linear when an sRGB
+    // view decoded it, perceptual otherwise); unset, the format decides.
+    internal static nuint SpatialProcessingMode(ulong guestColorFormat) =>
+        SpatialProcessingMode(guestColorFormat, MetalSuperResolutionTuning.Hdr);
+
+    internal static nuint SpatialProcessingMode(ulong guestColorFormat, string? hdr) => (hdr, guestColorFormat) switch
     {
-        MtlFormat.Rgba8UnormSrgb or MtlFormat.Bgra8UnormSrgb or MtlFormat.R8UnormSrgb or MtlFormat.Rg8UnormSrgb => MetalFxNative.SpatialLinear,
-        MtlFormat.Rgba8Unorm or MtlFormat.Bgra8Unorm or MtlFormat.Rgb10A2Unorm or MtlFormat.Bgr10A2Unorm or
-            MtlFormat.Rgba16Unorm => MetalFxNative.SpatialPerceptual,
+        ("1", _) => MetalFxNative.SpatialHdr,
+        (_, MtlFormat.Rgba8UnormSrgb or MtlFormat.Bgra8UnormSrgb or MtlFormat.R8UnormSrgb or MtlFormat.Rg8UnormSrgb) => MetalFxNative.SpatialLinear,
+        ("0", _) => MetalFxNative.SpatialPerceptual,
+        (_, MtlFormat.Rgba8Unorm or MtlFormat.Bgra8Unorm or MtlFormat.Rgb10A2Unorm or MtlFormat.Bgr10A2Unorm or
+            MtlFormat.Rgba16Unorm) => MetalFxNative.SpatialPerceptual,
         _ => MetalFxNative.SpatialHdr,
     };
 

@@ -104,6 +104,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_TRANSLATION_CACHE` | on | `0` stops keeping translated shaders on disk. By default each translation (MSL and its reflection) is kept in `pipeline_cache/<title ID>/metal-v2/translations`, up to 8 GiB per game, and a later session of the same build takes it from there instead of translating the program again. A new build, translator switch, device or OS uses a new folder. |
 | `SHARPEMU_SHADER_ANALYSIS_CACHE_PATH` | per game | Folder of the scalar-graph cache of shader planning. By default `pipeline_cache/<title ID>/metal-v2/analysis`; `0` turns the cache off. |
 | `SHARPEMU_METAL_V2_ASYNC_PIPELINES` | on | `0` builds pipeline states on the GPU worker thread. |
+| `SHARPEMU_METAL_V2_RESOLVE_COMPUTE_PIPELINES` | on | A dispatch's compute pipeline starts compiling when the command stream resolves the dispatch, while earlier work is still being recorded, and the GPU worker takes that compile when it reaches the dispatch (upstream's resolve-time start). A failure of that early compile is not fatal: the worker compiles again and reports its own result. `0` starts the compile when the worker reaches the dispatch, as before. Only with `SHARPEMU_METAL_V2_ASYNC_PIPELINES` on. |
 | `SHARPEMU_METAL_COMPUTE_COMPILE_WAIT` | on | A dispatch that must have its compute pipeline, and a linked module's bounded wait, wait on the compile still running for it (as upstream's host hands it out) instead of polling every millisecond. `0` polls as before. |
 | `SHARPEMU_METAL_V2_ASYNC_LIBRARIES` | on | `0` compiles each shader library on the thread that needs it, not on the compile pool. |
 | `SHARPEMU_METAL_V2_GRAPHICS_WAIT_OFF_CACHE` | on | A draw that cannot be left out while its pipeline compiles waits for the compile outside the shared pipeline cache's lock, so other draws' programs keep resolving. `0` builds the pipeline under the lock, as before. Only with `SHARPEMU_METAL_V2_ASYNC_GRAPHICS` on. |
@@ -117,7 +118,8 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_SHADER_LEARN` | off | `on` writes `user/shader_seeds/<title ID>.seed` when the session ends. CLI: `--shader-learn=on\|off`. |
 | `SHARPEMU_SHADER_PREWARM` | on | `0` disables the prewarm and the background compile. |
 | `SHARPEMU_SHADER_PREWARM_WAIT` | on | `0` stops the prewarm from holding the guest at its first frame. |
-| `SHARPEMU_SHADER_PREWARM_HOLD` | unset | `complete` holds the guest until every recorded shader is compiled. CLI: `--shader-prewarm-hold`. |
+| `SHARPEMU_SHADER_PREWARM_HOLD` | unset | `complete` holds the guest until every recorded shader is compiled, linked computes too (by default those compile behind the game, as upstream's background linked lane). CLI: `--shader-prewarm-hold`. |
+| `SHARPEMU_METAL_V2_LINKED_ADMISSION` | on | A linked compute record the shader prewarm compiles behind the game (not one the guest is held for) waits for upstream's linked compile admission before it compiles, and is retried until admitted, not dropped; the log names a deferral (`[METAL-V2][LINKED_ADMISSION]`, at most one line per 10 s). macOS has no commit limit, so the admission runs one such compile at a time. `0` lets every prewarm thread compile a linked record at once again. |
 | `SHARPEMU_SHADER_PRECOMPILE_ONLY` | off | `1` holds the guest, compiles everything, then exits. CLI: `--precompile-only`. |
 | `SHARPEMU_SHADER_PRECOMPILE_JOBS` | `2` | Threads of the background compile, 1 to 16. |
 | `SHARPEMU_SHADER_PRECOMPILE_BUDGET` | `3000` | New libraries one session may store. |
@@ -126,6 +128,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_PREWARM_PROGRESS` | on | `0` hides the progress bar drawn over the splash during the prewarm. |
 | `SHARPEMU_SHADER_MAX_STEPS` | `100000` | Step limit per translated shader invocation, so a wrong loop stops instead of hanging the GPU. `0` removes it. |
 | `SHARPEMU_SHADER_MAX_STEPS_GRAPHICS` | off | `1` also applies the limit to loops in structured vertex and pixel programs. |
+| `SHARPEMU_SHADER_MAX_STEPS_PER_LOOP` | on | Each structured loop counts its own steps from zero each time it is entered, so the limit applies to one loop at a time. `0` counts every loop of an invocation against one shared limit. |
 
 The translator's code generation switches are read once per process. Each one
 undoes an optimization to isolate a miscompile:
@@ -192,6 +195,8 @@ line. See [Metal backend](metal-backend.md#pssr-super-resolution).
 | `SHARPEMU_METAL_V2_METALFX` | on | `0` keeps the Metal backend off MetalFX: every dispatch takes the basic path, whatever `SHARPEMU_PSSR_UPSCALER` says. |
 | `SHARPEMU_PSSR_JITTER_SIGN` | `1,1` | `x,y`; a negative value flips the guest jitter on that axis before any path uses it (upstream's knob). |
 | `SHARPEMU_PSSR_MV_SIGN` | `1,1` | `x,y`; a negative value flips the motion-vector scale on that axis (upstream's knob). |
+| `SHARPEMU_PSSR_MV_JITTER_CANCEL` | on | When the guest says its motion vectors include the camera jitter (v900 packet), the temporal path removes the jitter change since the previous frame from every vector before MetalFX, which takes motion without jitter (what upstream asks FSR and XeSS to do with their jittered-motion flags). The first frame after a reset or a new scaler has no previous jitter and is left as is. `0` passes the vectors through unchanged. |
+| `SHARPEMU_PSSR_HDR` | format | `1` tells the MetalFX spatial scaler the colour is HDR, `0` that it is not (linear when an sRGB image was decoded, perceptual otherwise); unset, the colour format decides (upstream's knob; other values log a warning and use the format). The temporal scaler has no such setting. |
 | `SHARPEMU_PSSR_EXPOSURE` | packet | `texture` always uses a 1x1 exposure texture, `auto` always lets MetalFX compute exposure; by default the texture is used when it is 1x1 and the packet's auto-exposure flag is clear. |
 | `SHARPEMU_PSSR_CAPTURE` | off | `1` (Pro mode only) lets F10 or the guest's `scePsmlMfsrRequestCapture` dump the inputs and output of the next dispatches as `.bin` + `.json` under `<log dir>/pssr-captures/` (F10: the next four dispatches of any context; the export: the frames it asks for, of its context). Under the two-process split the capture is kept and dumped in the GPU process, where the window and the images are: F10 is handled there, the guest's request and its `scePsmlMfsrIsCaptureInProgress` question cross as the `PssrCapture` call (`split-protocol.md`), and the GPU process learns the console model from the start record. The GPU process inherits the variable, so set it once for the emulator. |
 

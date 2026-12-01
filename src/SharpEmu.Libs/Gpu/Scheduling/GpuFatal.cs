@@ -50,6 +50,26 @@ public static class GpuFatal
     }
 
     /// <summary>
+    /// Runs shared work that is not ahead of need with <see cref="ThrowOnFatal"/> cleared, on a thread that may be inside
+    /// <see cref="Speculatively{T}"/>: work queued for everyone that a speculative caller happens to run itself (a backend's
+    /// queued shader library compile, run inline instead of waiting for a pool thread) fails for real, as it would on the
+    /// thread it was queued for, instead of being abandoned and keeping the abandonment as its outcome for every later caller.
+    /// </summary>
+    public static void NotSpeculatively(Action work)
+    {
+        var previous = ThrowOnFatal;
+        ThrowOnFatal = false;
+        try
+        {
+            work();
+        }
+        finally
+        {
+            ThrowOnFatal = previous;
+        }
+    }
+
+    /// <summary>
     /// Run once on this thread before a fatal ends the process. <see cref="OnFatal"/> fails
     /// fast, so neither an exception filter nor a catch above the throw ever sees the fatal;
     /// the command stream worker registers what it has to print while it runs a slice.

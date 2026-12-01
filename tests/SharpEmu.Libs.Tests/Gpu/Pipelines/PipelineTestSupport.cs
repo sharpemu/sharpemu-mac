@@ -207,6 +207,25 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     // standing in for the host shader compiler running on a worker thread.
     public Dictionary<ulong, int> PendingComputeCompiles { get; } = new();
 
+    public bool CompilesComputePipelinesAsynchronously { get; set; }
+
+    // Whether TryStartComputePipeline starts a compile (true) or leaves the start to TryCreateComputePipeline (false),
+    // and the descriptions it was asked to start.
+    public bool StartsComputePipelines { get; set; }
+
+    public List<ComputePipelineDescription> ComputePipelineStarts { get; } = new();
+
+    public bool TryStartComputePipeline(ComputePipelineDescription description)
+    {
+        if (!StartsComputePipelines)
+        {
+            return false;
+        }
+
+        ComputePipelineStarts.Add(description);
+        return true;
+    }
+
     // Answers resident reads from the fake memory, as a host whose GPU owns nothing does.
     public bool ResidentReadsEnabled { get; set; }
 

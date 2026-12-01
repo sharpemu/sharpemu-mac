@@ -726,11 +726,12 @@ public sealed class MslTranslationTests
         // The step cap rides on the back edge now that there is no dispatcher to
         // charge per block, so a loop carries it and straight-line code does not.
         var looping = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.Loop);
-        Assert.Contains("if (++steps >=", looping.Source, StringComparison.Ordinal);
+        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >=", looping.Source);
         Assert.Contains("sharpemu_note_step_cap(", looping.Source, StringComparison.Ordinal);
 
         var straightLine = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.Fmac);
         Assert.DoesNotContain("++steps", straightLine.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain("sharpemu_loop_steps_", straightLine.Source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -740,7 +741,7 @@ public sealed class MslTranslationTests
         // work, so its trip count follows the whole dispatch. Cutting it off early leaves
         // the queue it shares with later dispatches corrupt.
         var persistent = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.PersistentQueueLoop).Source;
-        Assert.Contains("if (++steps >= 6400000u)", persistent, StringComparison.Ordinal);
+        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 6400000u\)", persistent);
 
         // Any other loop that polls keeps the plain cap: one whose wait never ends (GTA V has
         // one) would otherwise hold the queue 64 times as long on every dispatch.
@@ -758,10 +759,10 @@ public sealed class MslTranslationTests
             StoreScalarResourceBase: 8,
             StoreBackingBytes: 256);
         var pollingSource = Gen5ComputeFixtures.CompileRequestOrThrow(polling).Source;
-        Assert.Contains("if (++steps >= 100000u)", pollingSource, StringComparison.Ordinal);
+        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 100000u\)", pollingSource);
 
         var plain = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.Loop).Source;
-        Assert.Contains("if (++steps >= 100000u)", plain, StringComparison.Ordinal);
+        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 100000u\)", plain);
     }
 
     [Fact]

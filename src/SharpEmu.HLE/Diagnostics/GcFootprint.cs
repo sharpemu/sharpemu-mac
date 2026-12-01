@@ -20,7 +20,7 @@ public static class GcFootprint
 
     // Windows: GlobalMemoryStatusEx. macOS: hw.memsize and host_statistics64 free + file-backed pages
     // (HostSystemInfo). Only the decision reads it there; ChildDefaults stays unused on macOS, whose GC settings come
-    // from the bundle's LSEnvironment and GpuProcessLauncher.
+    // from the bundle's LSEnvironment and GpuProcessLauncher (the gen0 cap of Defaults is set in both).
     public static HostMemoryAvailability ReadMemory()
     {
         if (!OperatingSystem.IsLinux()) return HostSystemInfo.GetMemoryAvailability();
@@ -64,7 +64,8 @@ public static class GcFootprint
     private static IEnumerable<(string, string)> Defaults(bool compact)
     {
         // CoreCLR reads these hexadecimal values at startup. gen0size is the minimum budget per heap.
-        yield return ("GCgen0size", compact ? "4000000" : "10000000");
+        yield return ("GCgen0size", "4000000");
+        yield return ("GCgen0MaxBudget", "4000000");
         yield return ("GCGen1MaxBudget", "8000000");
         if (compact) yield return ("GCConserveMemory", "5");
     }

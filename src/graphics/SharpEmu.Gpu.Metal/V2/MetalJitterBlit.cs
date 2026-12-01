@@ -46,10 +46,13 @@ internal readonly record struct MetalBlitParameters(
 /// the texel that position falls in; 1 samples bilinearly (a jitter offset or a resample).
 /// Replicate = 1 fills the whole destination, repeating the rectangle's last row and column past
 /// its extent: a scaler filters past the content rectangle it is given, and must find the edge there.
+/// Bias is added to the value's first two channels (zero except for the motion vectors, where it
+/// removes the camera jitter from vectors that include it).
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct MetalStageParameters(
-    Vector2 Origin, Vector2 Step, Vector2 Offset, Vector2 InverseSize, uint Width, uint Height, uint Sampled, uint Replicate = 0)
+    Vector2 Origin, Vector2 Step, Vector2 Offset, Vector2 InverseSize, uint Width, uint Height, uint Sampled, uint Replicate = 0,
+    Vector2 Bias = default)
 {
     public static MetalStageParameters Exact(
         uint x, uint y, uint width, uint height, uint sourceWidth, uint sourceHeight, bool replicate = false) =>
@@ -65,7 +68,7 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
         using namespace metal;
 
         struct BlitParameters { float2 firstSample; float2 step; float2 minimum; float2 maximum; uint2 outputSize; };
-        struct StageParameters { float2 origin; float2 step; float2 offset; float2 inverseSize; uint2 extent; uint sampled; uint replicate; };
+        struct StageParameters { float2 origin; float2 step; float2 offset; float2 inverseSize; uint2 extent; uint sampled; uint replicate; float2 bias; };
 
         constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
 
@@ -90,6 +93,7 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
             float4 value = p.sampled != 0
                 ? source.sample(linearClamp, position * p.inverseSize, level(0.0))
                 : source.read(uint2(clamp(position, float2(0.0), float2(source.get_width() - 1, source.get_height() - 1))));
+            value.xy += p.bias;
             destination.write(value, pixel);
         }
 

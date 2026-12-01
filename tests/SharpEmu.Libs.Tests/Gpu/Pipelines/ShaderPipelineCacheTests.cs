@@ -689,6 +689,39 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Assert.Equal(1, cache.ComputePipelineCount);
     }
 
+    // A resolved dispatch's start: a host that starts compiles without taking them is asked to start (and nothing is
+    // created or cached on the resolving thread), not again once the pipeline is cached; a host without such a start is
+    // asked TryCreateComputePipeline as before; a host that compiles synchronously is asked nothing.
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public void StartComputePipeline_StartsTheHostCompileWithoutTakingIt(bool asynchronous, bool starts)
+    {
+        var guest = new PipelineTestGuest();
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var input = ComputeProgram().Input;
+        var program = new ShaderProgram(7, 1);
+        guest.Host.CompilesComputePipelinesAsynchronously = asynchronous;
+        guest.Host.StartsComputePipelines = starts;
+        guest.Host.PendingComputeCompiles[program.Id] = 1;
+
+        cache.StartComputePipeline(input, program);
+        Assert.Equal(starts ? 1 : 0, guest.Host.ComputePipelineStarts.Count);
+        Assert.Equal(asynchronous && !starts ? 0 : 1, guest.Host.PendingComputeCompiles[program.Id]);
+        Assert.Empty(guest.Host.ComputePipelines);
+        Assert.Equal(0, cache.ComputePipelineCount);
+
+        // The dispatch's own request takes the pipeline; a later start finds it cached and asks the host nothing.
+        while (!cache.TryCreateComputePipeline(input, program, out _))
+        {
+        }
+
+        cache.StartComputePipeline(input, program);
+        Assert.Equal(starts ? 1 : 0, guest.Host.ComputePipelineStarts.Count);
+        Assert.Single(guest.Host.ComputePipelines);
+    }
+
     [Fact]
     public void GraphicsPipelines_AreCachedByTheirKey()
     {
