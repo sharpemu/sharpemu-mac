@@ -326,9 +326,29 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <Target Name="FetchFfmpegRuntime"
     BeforeTargets="Publish;Build"
     Condition="'$(RuntimeIdentifier)' != '' And '$(FfmpegRuntimePackage)' != ''">
+    <!-- Three attempts: GitHub's release storage now and then answers the signed download with
+         "618 (jwt:expired)", which failed two CI builds in a day, and the task's own Retries
+         covers only the status codes it knows. A new request gets a new signature; the first two
+         attempts only warn, the last one fails the build. -->
     <DownloadFile
       SourceUrl="https://github.com/sharpemu/ffmpeg-core/releases/download/$(FfmpegRuntimeTag)/$(FfmpegRuntimePackage)"
       DestinationFolder="$(FfmpegRuntimeDir)"
+      Retries="2"
+      RetryDelayMilliseconds="3000"
+      ContinueOnError="WarnAndContinue"
+      Condition="!Exists('$(FfmpegRuntimeArchive)')" />
+    <DownloadFile
+      SourceUrl="https://github.com/sharpemu/ffmpeg-core/releases/download/$(FfmpegRuntimeTag)/$(FfmpegRuntimePackage)"
+      DestinationFolder="$(FfmpegRuntimeDir)"
+      Retries="2"
+      RetryDelayMilliseconds="3000"
+      ContinueOnError="WarnAndContinue"
+      Condition="!Exists('$(FfmpegRuntimeArchive)')" />
+    <DownloadFile
+      SourceUrl="https://github.com/sharpemu/ffmpeg-core/releases/download/$(FfmpegRuntimeTag)/$(FfmpegRuntimePackage)"
+      DestinationFolder="$(FfmpegRuntimeDir)"
+      Retries="2"
+      RetryDelayMilliseconds="3000"
       Condition="!Exists('$(FfmpegRuntimeArchive)')" />
     <Unzip
       SourceFiles="$(FfmpegRuntimeArchive)"
