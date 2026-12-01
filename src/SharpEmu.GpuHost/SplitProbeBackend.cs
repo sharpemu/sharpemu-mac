@@ -8,7 +8,9 @@ using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Pad;
+using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 
@@ -33,6 +35,8 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
 {
     public const uint ProbeQueue = 0xEE;
     public const int ProbeKey = 42;
+    public const int ProbeRefreshRate = 120;
+    public const int StallAfterReportMilliseconds = 300;
 
     private long _submissions;
     private long _controls;
@@ -107,8 +111,12 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
 
     private static void RunProbe(ICpuMemory memory, ulong address, uint dwordCount, ulong submissionId)
     {
+        // A compile wait for the whole probe and a while after its report (the guest process reads it from the shared block).
+        using var stall = HostCompileStall.Shared.Begin();
         try
         {
+            // The window's screen, as the AppKit window publishes it: crosses as a notice.
+            HostVideoHost.PublishDisplayRefreshRate(ProbeRefreshRate);
             GuestGpuMemoryHook.Current?.Pages.AddWatch(address, TrackerLayout.PageBytes, blockReads: false);
             var result = VideoOutBackendServices.TryReserveFlipRequest(1, 0, 1, (long)submissionId, gpuQueued: true, out var request);
             var done = VideoOutBackendServices.IsFlipDone(1, 0);
@@ -124,7 +132,9 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
             var read = memory.TryRead(address, word) ? BitConverter.ToUInt64(word) : 0;
             VideoOutBackendServices.SetSelectedGpuName(string.Create(CultureInfo.InvariantCulture,
                 $"probe result={result} request={request} done={done} present={present} next={next} " +
-                $"buffer={buffer}:0x{info.Address:X} events={events} title={title} read=0x{read:X}"));
+                $"buffer={buffer}:0x{info.Address:X} events={events} title={title} read=0x{read:X} " +
+                $"pro={ConsoleHardware.IsPro} capture={PsmlExports.CaptureEnabled}"));
+            Thread.Sleep(StallAfterReportMilliseconds);
         }
         catch (Exception exception)
         {

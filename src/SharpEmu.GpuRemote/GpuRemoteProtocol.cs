@@ -18,8 +18,10 @@ public static class GpuRemoteProtocol
     /// 10: overlay layers (<see cref="GpuRemoteMessage.OverlayLayer"/>, <see cref="GpuRemoteMessage.OverlaySurface"/>)
     /// and typed text (<see cref="GpuSplitControl.TextInput"/>, <see cref="GpuSplitNotice.TypedText"/>).
     /// 11: the pad orientation in <see cref="GamepadStateWire"/>, <see cref="GpuSplitGamepadOutput.ResetOrientation"/>
-    /// and <see cref="GpuSplitGamepadOutput.TiltCorrection"/>.</remarks>
-    public const uint Version = 11;
+    /// and <see cref="GpuSplitGamepadOutput.TiltCorrection"/>.
+    /// 12: <see cref="GpuSplitNotice.DisplayRefreshRate"/>, <see cref="SplitStartMessage.ConsoleFlags"/>,
+    /// <see cref="GpuRemoteSyncOpcode.PssrCapture"/> and the host compile-stall state in the application block.</remarks>
+    public const uint Version = 12;
 
 }
 
@@ -151,6 +153,9 @@ public enum GpuRemoteSyncOpcode : uint
 
     /// <summary><see cref="ResidencyRangeRequest"/> → nothing: a PRT aperture or the AMM area changed in A.</summary>
     ResidencyRange = 12,
+
+    /// <summary>A PSSR capture request or question of the guest's (<see cref="PssrCaptureRequest"/> → <see cref="ValueResponse"/>).</summary>
+    PssrCapture = 13,
 }
 
 /// <summary>Opcodes of the B → A synchronous call table: what B's GPU code asks of A's video-out state.</summary>

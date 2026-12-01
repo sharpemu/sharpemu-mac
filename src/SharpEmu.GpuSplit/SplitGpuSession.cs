@@ -12,7 +12,9 @@ using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Host.MacOS;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Pad;
+using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 
@@ -207,6 +209,7 @@ public sealed class SplitGpuSession : IDisposable
             ServiceNameLength = (uint)service.Length,
             TitleIdLength = (uint)title.Length,
             HdrRequested = _guest.IsHdrOutputRequested ? 1u : 0u,
+            ConsoleFlags = (uint)(ConsoleHardware.IsPro ? GpuSplitConsoleFlags.Pro : GpuSplitConsoleFlags.None),
         };
         if (!Writer.Write(GpuRemoteMessage.SplitStart, in start, [.. service, .. title]))
         {
@@ -270,8 +273,39 @@ public sealed class SplitGpuSession : IDisposable
         SystemDialogInput.WantsTextChanged += SendWantsText;
         SendWantsText(SystemDialogInput.WantsText);
         MirrorResidencyRanges();
+        // The GPU process's compile waits hold this process's long guest sleeps (its held lines are written here).
+        HostCompileStall.Shared.Remote = _state;
+        // The PSSR capture is kept there, with the images; the guest's requests and questions go there.
+        PsmlExports.CaptureRelay = new PssrCaptureRelay(this);
         _globalsInstalled = true;
     }
+
+    /// <summary>The shared application block (tests read the compile-stall state the GPU process publishes).</summary>
+    internal SplitSharedState SharedState => _state;
+
+    private sealed class PssrCaptureRelay(SplitGpuSession session) : IPssrCaptureRelay
+    {
+        public int RequestCapture(uint contextId, int frames) =>
+            Ask(GpuSplitPssrCapture.Request, contextId, frames) is { } answer ? (int)answer : PssrCaptureLost;
+
+        public bool IsCaptureInProgress(uint contextId) => Ask(GpuSplitPssrCapture.InProgress, contextId, 0) == 1;
+
+        private long? Ask(GpuSplitPssrCapture kind, uint contextId, int frames)
+        {
+            if (session.Call(GpuRemoteSyncOpcode.PssrCapture,
+                    new PssrCaptureRequest { Kind = (uint)kind, ContextId = contextId, Frames = (uint)frames },
+                    out ValueResponse response, CallNanoseconds))
+            {
+                return response.Value;
+            }
+
+            session.Report($"The GPU process did not answer the PSSR capture call {kind} for context {contextId}.");
+            return null;
+        }
+    }
+
+    // The capture could not be handed to the GPU process.
+    private const int PssrCaptureLost = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY;
 
     /// <summary>
     /// Sends the kernel's PRT apertures and AMM area to the GPU process, the current ones now and every change from
@@ -818,6 +852,15 @@ public sealed class SplitGpuSession : IDisposable
             TessellationRings.Observer = null;
             Gen5ShaderTranslator.FusedProgramObserver = null;
             SystemDialogInput.WantsTextChanged -= SendWantsText;
+            if (ReferenceEquals(HostCompileStall.Shared.Remote, _state))
+            {
+                HostCompileStall.Shared.Remote = null;
+            }
+
+            if (PsmlExports.CaptureRelay is PssrCaptureRelay)
+            {
+                PsmlExports.CaptureRelay = null;
+            }
         }
     }
 

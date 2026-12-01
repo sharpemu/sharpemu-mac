@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using SharpEmu.Libs.Pad;
+using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.Libs.VideoOut.Overlay;
 using SharpEmu.Platform.MacOS.Input;
@@ -107,6 +108,10 @@ public sealed class MacHostWindow : IMetalHostWindow
     private MacSize _layerSize;
     private string _baseTitle;
     private string _titleSummary = string.Empty;
+    private nint _refreshScreen;
+    private long _refreshCheckedAt;
+    private bool _refreshUnsupportedReported;
+    private static readonly long RefreshRecheckTicks = Stopwatch.Frequency / 2;
 
     /// <summary>Creates and shows the window, wiring input into the host seam.</summary>
     public MacHostWindow(string title, HostVideoOptions options, Action? toggleBackendHud = null)
@@ -124,6 +129,7 @@ public sealed class MacHostWindow : IMetalHostWindow
         {
             SetUpApplication();
             CreateWindow();
+            PublishScreenRefreshRate(force: true);
             PerfOverlay.Configure(_options);
             ApplyConfiguredMode(_options.WindowMode);
             HostWindowInput.Connect(_gamepad);
@@ -560,6 +566,54 @@ public sealed class MacHostWindow : IMetalHostWindow
         }
 
         SyncLayerGeometry(force: false);
+        PublishScreenRefreshRate(force: false);
+    }
+
+    /// <summary>
+    /// Publishes the highest refresh rate of the screen the window is on (HostVideoHost.PublishDisplayRefreshRate), so
+    /// the video-out exports offer the 119.88 Hz mode only on a screen that shows it. Read again when the window moves
+    /// to another screen, and every half second for a change of the screen's own mode (System Settings, ProMotion
+    /// turned off); the polled window has no delegate to be told.
+    /// </summary>
+    private void PublishScreenRefreshRate(bool force)
+    {
+        if (_window == 0)
+        {
+            return;
+        }
+
+        var screen = MacObjC.Send(_window, MacObjC.Selector("screen"));
+        var now = Stopwatch.GetTimestamp();
+        if (!force && screen == _refreshScreen && now - _refreshCheckedAt < RefreshRecheckTicks)
+        {
+            return;
+        }
+
+        _refreshScreen = screen;
+        _refreshCheckedAt = now;
+        if (screen == 0)
+        {
+            screen = MacObjC.Send(MacObjC.Class("NSScreen"), MacObjC.Selector("mainScreen"));
+        }
+
+        var maximumFramesPerSecond = MacObjC.Selector("maximumFramesPerSecond");
+        if (screen == 0 || !MacObjC.SendBool(screen, MacObjC.Selector("respondsToSelector:"), maximumFramesPerSecond))
+        {
+            if (!_refreshUnsupportedReported)
+            {
+                _refreshUnsupportedReported = true;
+                Console.Error.WriteLine(
+                    "[LOADER][WARN] The window's screen does not report its refresh rate; the 119.88 Hz output mode stays unoffered.");
+            }
+
+            return;
+        }
+
+        var rate = (int)MacObjC.SendInt(screen, maximumFramesPerSecond);
+        if (rate > 0)
+        {
+            HostVideoHost.PublishDisplayRefreshRate(rate);
+        }
     }
 
     /// <summary>
@@ -727,6 +781,10 @@ public sealed class MacHostWindow : IMetalHostWindow
                     return true;
                 case MacVirtualKeyCode.F11:
                     ToggleFullscreen();
+                    return true;
+                // PSSR capture of the next four dispatches (Pro mode with SHARPEMU_PSSR_CAPTURE=1); the guest keeps F10 otherwise.
+                case MacVirtualKeyCode.F10 when PsmlExports.CaptureEnabled:
+                    PsmlExports.RequestCaptureFromWindow();
                     return true;
             }
         }

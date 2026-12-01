@@ -35,19 +35,25 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
         using var memory = new GuestGpuMemory(space);
         GpuProcessHost process;
         var previous = Environment.GetEnvironmentVariable("SHARPEMU_GPU_HOST_BACKEND");
+        var previousCapture = Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE");
         try
         {
             Environment.SetEnvironmentVariable("SHARPEMU_GPU_HOST_BACKEND", "probe");
+            // The GPU process inherits it; it captures only as a Pro, which the start record tells it.
+            Environment.SetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE", "1");
             process = GpuProcessHost.Start(new GpuProcessHostOptions { Layout = SplitSharedState.Layout });
         }
         finally
         {
             Environment.SetEnvironmentVariable("SHARPEMU_GPU_HOST_BACKEND", previous);
+            Environment.SetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE", previousCapture);
         }
 
         var session = new SplitGpuSession(process.Channel, process.SyncRoot, memory, guest.Table, side, process, server);
+        var wasPro = SharpEmu.Libs.Kernel.ConsoleHardware.IsPro;
         try
         {
+            SharpEmu.Libs.Kernel.ConsoleHardware.Configure(true);
             session.Begin(service, new HostVideoOptions(), "PPSA09999", installGlobals: false);
             output.WriteLine($"GPU host {process.Peer} up in {process.StartupTime.TotalMilliseconds:F0} ms");
 
@@ -69,6 +75,20 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
             Assert.Contains("result=0 request=77 done=True present=True next=105 buffer=True:0x5000 events=2", report);
             Assert.Contains("title=SharpEmu · test window", report);
             Assert.Contains($"read=0x{Marker:X}", report);
+
+            // Protocol 12: the console model reached the GPU process (and with it PSSR capture), the screen's refresh
+            // rate came back as a notice, and the probe's compile wait is in the shared block until it ends.
+            Assert.Contains("pro=True capture=True", report);
+            Assert.True(session.SharedState.Read().Active > 0, "the probe's compile wait is published while it lasts");
+            Wait.Until(() => side.Notices.Contains((GpuSplitNotice.DisplayRefreshRate, "120")), "the refresh-rate notice");
+            Wait.Until(() => session.SharedState.Read() is { Active: 0, LastEnd: not 0 }, "the end of the probe's compile wait");
+
+            // The guest's PSSR capture calls are answered by the GPU process, which keeps the capture.
+            Assert.Equal(0, PssrCapture(session, GpuSplitPssrCapture.Request, contextId: 7, frames: 4));
+            Assert.Equal(1, PssrCapture(session, GpuSplitPssrCapture.InProgress, contextId: 7));
+            Assert.Equal(0, PssrCapture(session, GpuSplitPssrCapture.InProgress, contextId: 8));
+            Assert.Equal((long)(int)OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY,
+                PssrCapture(session, GpuSplitPssrCapture.Request, contextId: 8, frames: 1));
             Assert.Contains("reserve 1 0 1 11", side.Calls);
             Assert.Contains((GpuSplitFlipEvent.Presented, 77UL), side.FlipEvents);
             Assert.Contains((9, 3u), side.Interrupts);
@@ -110,10 +130,19 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
         }
         finally
         {
+            SharpEmu.Libs.Kernel.ConsoleHardware.Configure(wasPro);
             session.Dispose();
         }
 
         Assert.True(process.HasExited);
         Assert.Equal(GpuProcessClient.ExitClean, process.ExitCode);
+    }
+
+    private static long PssrCapture(SplitGpuSession session, GpuSplitPssrCapture kind, uint contextId, int frames = 0)
+    {
+        Assert.True(session.Call(GpuRemoteSyncOpcode.PssrCapture,
+            new PssrCaptureRequest { Kind = (uint)kind, ContextId = contextId, Frames = (uint)frames },
+            out ValueResponse response, SplitGpuSession.CallNanoseconds));
+        return response.Value;
     }
 }

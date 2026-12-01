@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Globalization;
 using SharpEmu.GpuRemote;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -101,6 +102,17 @@ internal sealed class GuestProcessSide : ISplitGuestSide
                 break;
             case GpuSplitNotice.TypedText:
                 SystemDialogInput.OnText(text);
+                break;
+            case GpuSplitNotice.DisplayRefreshRate:
+                if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var refreshRate) && refreshRate > 0)
+                {
+                    HostVideoHost.PublishDisplayRefreshRate(refreshRate);
+                }
+                else
+                {
+                    Console.Error.WriteLine($"[GPU-SPLIT][WARN] The GPU process sent a display refresh rate that is not one: '{text}'.");
+                }
+
                 break;
         }
     }
