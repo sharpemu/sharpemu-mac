@@ -196,7 +196,13 @@ public sealed unsafe partial class DirectExecutionBackend
 		}
 
 		var tlsIndex = _fastPathBlockTlsIndex;
-		GuestFastPath.Enable(block => TlsSetValue(tlsIndex, block));
+		// The same per-thread publish also hands the thread its guest CPU number for rewritten RDTSCPs (see
+		// RdtscRewrite.TscAuxSource.ThreadKey).
+		GuestFastPath.Enable(block =>
+		{
+			TlsSetValue(tlsIndex, block);
+			SharpEmu.Core.Loader.RdtscRewrite.PublishThreadTscAux(TlsSetValue);
+		});
 		_guestFastPathEnabled = true;
 	}
 

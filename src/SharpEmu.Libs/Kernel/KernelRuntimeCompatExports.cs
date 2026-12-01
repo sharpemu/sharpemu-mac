@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE;
 using SharpEmu.HLE.DsTrace;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Fiber;
 using System.Buffers.Binary;
 using System.Collections.Generic;
@@ -67,6 +68,7 @@ public static partial class KernelRuntimeCompatExports
     public static long ProcessStartCounter => _processStartCounter;
     private static readonly RdtscDelegate? _rdtscReader = CreateRdtscReader();
     private static readonly ulong _hostTscFrequency = ResolveKernelTscFrequency();
+    private static readonly (bool Bmi2, bool TscAuxIsCpuNumber, string Evidence) _tscInstructions = ResolveTscInstructionSupport();
     private static readonly ulong _guestTscMultiplier = ResolveGuestTscMultiplier(_hostTscFrequency);
     private static readonly ulong _kernelTscFrequency = SelectGuestVisibleTscFrequency(_hostTscFrequency, _guestTscMultiplier);
     private static readonly ulong _stackChkGuardValue = 0xC0DEC0DECAFEBA00UL;
@@ -561,6 +563,43 @@ public static partial class KernelRuntimeCompatExports
     /// </summary>
     internal static ulong HostTscFrequency => _hostTscFrequency;
 
+    /// <summary>
+    /// Whether the host executes the rewrite's BMI2 instructions (MULX, RORX): CPUID when it reports BMI2, else what
+    /// the host package established by running them (Rosetta 2 executes them without reporting them).
+    /// </summary>
+    internal static bool HostExecutesTscScaling => _tscInstructions.Bmi2;
+
+    /// <summary>How <see cref="HostExecutesTscScaling"/> was established, for logs and tests.</summary>
+    internal static string TscScalingEvidence => _tscInstructions.Evidence;
+
+    /// <summary>
+    /// Whether the host RDTSCP's TSC_AUX is a CPU number, as the console's is (FreeBSD keeps the CPU id there) and as
+    /// upstream passes it through. False under Rosetta 2, whose TSC_AUX is a constant 0xAAAAAAAB.
+    /// </summary>
+    internal static bool HostTscAuxIsCpuNumber => _tscInstructions.TscAuxIsCpuNumber;
+
+    private static (bool Bmi2, bool TscAuxIsCpuNumber, string Evidence) ResolveTscInstructionSupport()
+    {
+        HostTscInstructionFacts facts;
+        try
+        {
+            facts = HostPlatform.IsInitialized
+                ? HostPlatform.Current.ProbeTscInstructions()
+                : HostTscInstructionFacts.CpuidOnly with { Evidence = "no host platform registered to probe" };
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or PlatformNotSupportedException)
+        {
+            facts = HostTscInstructionFacts.CpuidOnly with { Evidence = "host platform unavailable: " + exception.Message };
+        }
+
+        if (Bmi2.X64.IsSupported)
+        {
+            return (true, facts.TscAuxIsCpuNumber, "reported by CPUID");
+        }
+
+        return (facts.ExecutesBmi2, facts.TscAuxIsCpuNumber, "not reported by CPUID; " + facts.Evidence);
+    }
+
     /// <summary>The guest-visible TSC rate for a host counter rate and a guest TSC multiplier (0 = off).</summary>
     internal static ulong SelectGuestVisibleTscFrequency(ulong hostFrequency, ulong multiplier) =>
         multiplier != 0 ? GuestTscFrequency : hostFrequency;
@@ -590,14 +629,13 @@ public static partial class KernelRuntimeCompatExports
     private static ulong ResolveGuestTscMultiplier(ulong hostFrequency)
     {
         var setting = Environment.GetEnvironmentVariable("SHARPEMU_GUEST_TSC");
-        var multiplier = SelectGuestTscMultiplier(setting, Bmi2.X64.IsSupported, hostFrequency, GuestTscFrequency);
+        var multiplier = SelectGuestTscMultiplier(setting, _tscInstructions.Bmi2, hostFrequency, GuestTscFrequency);
         Console.Error.WriteLine(multiplier != 0
-            ? $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz."
+            ? $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {_tscInstructions.Evidence})."
             : string.Equals(setting, "0", StringComparison.Ordinal)
                 ? $"[LOADER][INFO] Guest TSC off (SHARPEMU_GUEST_TSC=0): titles read the host counter at {hostFrequency} Hz."
-                : $"[LOADER][WARN] Guest TSC unavailable (host BMI2={Bmi2.X64.IsSupported}): titles read the host counter at {hostFrequency} Hz " +
-                  "and sceKernelGetTscFrequency reports that rate, not the console's (the SHARPEMU_GUEST_TSC=0 behaviour; " +
-                  "Rosetta 2 reports BMI2 only when the process starts with ROSETTA_ADVERTISE_AVX=1).");
+                : $"[LOADER][WARN] Guest TSC unavailable (BMI2: {_tscInstructions.Evidence}): titles read the host counter at {hostFrequency} Hz " +
+                  "and sceKernelGetTscFrequency reports that rate, not the console's (the SHARPEMU_GUEST_TSC=0 behaviour).");
         return multiplier;
     }
 
