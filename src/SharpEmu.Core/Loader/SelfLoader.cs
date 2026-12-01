@@ -378,6 +378,9 @@ public sealed class SelfLoader : ISelfLoader
             var spinNapArena = SpinNapRuntime.IsEnabled
                 ? GuestRedZonePatcher.ReserveSpinNapArena(patchableMemory, imageBase, totalImageSize)
                 : null;
+            // Built once from the code before the red-zone pass rewrites it, and shared: both passes see the same
+            // function boundaries. Without the spin pass the red-zone pass builds it itself, only on a cache miss.
+            var functionMap = BuildFunctionMap(virtualMemory, programHeaders, imageBase);
             _ = GuestRedZonePatcher.Patch(
                 virtualMemory,
                 patchableMemory,
@@ -385,8 +388,10 @@ public sealed class SelfLoader : ISelfLoader
                 imageBase,
                 totalImageSize,
                 imageData,
-                appliedPatchIds);
-            ApplySpinLoopNap(virtualMemory, patchableMemory, programHeaders, imageBase, totalImageSize, applicationInfo.Title, spinNapArena);
+                appliedPatchIds,
+                functionMap: functionMap);
+            ApplySpinLoopNap(
+                virtualMemory, patchableMemory, programHeaders, imageBase, totalImageSize, applicationInfo.Title, spinNapArena, functionMap);
         }
 
         Console.WriteLine($"[LOADER] ELF e_entry: 0x{elfHeader.EntryPoint:X16}");
@@ -681,6 +686,33 @@ public sealed class SelfLoader : ISelfLoader
         }
     }
 
+    /// <summary>The executable's function boundaries for the red-zone and spin-nap passes, when the spin-nap pass
+    /// will run on this host (see <see cref="GuestRedZonePatcher.FunctionMap"/>).</summary>
+    private static GuestRedZonePatcher.FunctionMap? BuildFunctionMap(
+        IVirtualMemory virtualMemory,
+        IReadOnlyList<ProgramHeader> programHeaders,
+        ulong imageBase)
+    {
+        if (!SpinNapRuntime.IsEnabled || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return null;
+        }
+
+        try
+        {
+            var functionMap = GuestRedZonePatcher.BuildFunctionMap(virtualMemory, programHeaders, imageBase);
+            Console.Error.WriteLine(functionMap is null
+                ? "[LOADER][WARN] function map: no usable .eh_frame_hdr table."
+                : $"[LOADER] function map: {functionMap.Describe()}.");
+            return functionMap;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            Console.Error.WriteLine($"[LOADER][WARN] function map failed: {exception.Message}");
+            return null;
+        }
+    }
+
     /// <summary>Redirects the main executable's spin-wait <c>pause</c> sites through the generic
     /// spin-nap trampoline so a thread that polls for longer than the idle threshold sleeps instead
     /// of burning a core; see <see cref="SpinNapRuntime"/>. Title-agnostic, off with
@@ -692,7 +724,8 @@ public sealed class SelfLoader : ISelfLoader
         ulong imageBase,
         ulong imageSize,
         string? title,
-        GuestRedZonePatcher.SpinNapArena? reservedArena)
+        GuestRedZonePatcher.SpinNapArena? reservedArena,
+        GuestRedZonePatcher.FunctionMap? functionMap)
     {
         if (!SpinNapRuntime.IsEnabled)
         {
@@ -712,7 +745,7 @@ public sealed class SelfLoader : ISelfLoader
                 : [];
             _ = GuestRedZonePatcher.PatchSpinLoops(
                 virtualMemory, physicalMemory, programHeaders, imageBase, imageSize, probe,
-                string.IsNullOrEmpty(title) ? "guest" : title, lockedProbe, reservedArena);
+                string.IsNullOrEmpty(title) ? "guest" : title, lockedProbe, reservedArena, functionMap);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
