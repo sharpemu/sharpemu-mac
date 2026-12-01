@@ -202,11 +202,11 @@ internal static class MetalV2Formats
         _ => format,
     };
 
+    // A guest 1D image is a 2D texture of height 1 (a 2D array for a 1D array), as the shader translator declares it
+    // (Gen5MslArgumentLayout.TextureType): a native 1D texture is the wrong type for that binding and has no mip levels.
     public static ulong TextureType(GpuImageType type, uint layers, uint samples) => (type, layers, samples) switch
     {
         (GpuImageType.Type3D, _, _) => Mtl.TextureType3D,
-        (GpuImageType.Type1D, 1, _) => Mtl.TextureType1D,
-        (GpuImageType.Type1D, _, _) => Mtl.TextureType1DArray,
         (_, 1, 1) => Mtl.TextureType2D,
         (_, 1, _) => Mtl.TextureType2DMultisample,
         (_, _, 1) => Mtl.TextureType2DArray,
@@ -214,11 +214,12 @@ internal static class MetalV2Formats
     };
 
     // The texture type a shader view asks for. Guest cube maps bind as 2D arrays
-    // (see Gen5MslArgumentLayout.TextureType), so no cube type is produced here.
+    // (see Gen5MslArgumentLayout.TextureType), so no cube type is produced here, and
+    // a 1D view is a 2D (1D array: 2D-array) view of the image's height-1 texture.
     public static ulong ViewTextureType(GpuImageViewType type, uint samples) => type switch
     {
-        GpuImageViewType.Type1D => Mtl.TextureType1D,
-        GpuImageViewType.Type1DArray => Mtl.TextureType1DArray,
+        GpuImageViewType.Type1D => Mtl.TextureType2D,
+        GpuImageViewType.Type1DArray => Mtl.TextureType2DArray,
         GpuImageViewType.Type3D => Mtl.TextureType3D,
         GpuImageViewType.Type2D => samples > 1 ? Mtl.TextureType2DMultisample : Mtl.TextureType2D,
         _ => samples > 1 ? Mtl.TextureType2DMultisampleArray : Mtl.TextureType2DArray,

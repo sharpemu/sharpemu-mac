@@ -682,12 +682,8 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             return MtlTextureType.Type3D;
         }
 
+        // A 1D description (height 1) makes a 2D texture, the type the translated shader binds (MetalV2Formats.TextureType).
         var arrayed = description.Resources.Layers > 1;
-        if (description.Type == GuestImageType.Color1D)
-        {
-            return arrayed ? MtlTextureType.Type1DArray : MtlTextureType.Type1D;
-        }
-
         if (description.Samples > 1)
         {
             return arrayed ? MtlTextureType.Type2DMultisampleArray : MtlTextureType.Type2DMultisample;
