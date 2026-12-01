@@ -21,6 +21,33 @@ public sealed class GcFootprintTests
             (long)availableGiB << 30, (long)totalGiB << 30)));
     }
 
+    // macOS readings: hw.memsize total, free + file-backed pages available, no commit figure (-1).
+    [Theory]
+    [InlineData(16L << 30, 6L << 30, true)]
+    [InlineData(8L << 30, 3L << 30, true)]
+    [InlineData(24L << 30, 6L << 30, false)]
+    [InlineData(24L << 30, 3L << 29, true)]
+    [InlineData(24L << 30, -1L, false)]
+    public void MacHostsAreCompactAtSixteenGigabytesOrWhenLittleIsAvailable(long total, long available, bool expected)
+    {
+        Assert.Equal(expected, GcFootprint.Constrained(new HostMemoryAvailability(-1, available, total)));
+    }
+
+    [Fact]
+    public void OnMacOSTheDecisionReadsTheHost()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var memory = GcFootprint.ReadMemory();
+        Assert.True(memory.TotalPhysicalBytes > 0);
+        Assert.InRange(memory.AvailablePhysicalBytes, 1, memory.TotalPhysicalBytes);
+        Assert.Equal(memory.TotalPhysicalBytes <= GcFootprint.SmallHostBytes || memory.AvailablePhysicalBytes <= 2L << 30,
+            GcFootprint.Constrained(memory));
+    }
+
     [Theory]
     [InlineData(false, "10000000")]
     [InlineData(true, "4000000")]
