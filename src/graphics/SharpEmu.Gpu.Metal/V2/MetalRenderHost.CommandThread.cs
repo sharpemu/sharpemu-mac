@@ -187,6 +187,7 @@ internal sealed partial class MetalRenderHost
         }
 
         thread.Stop(() => thread.RunBatch(long.MaxValue, int.MaxValue, _betweenCommandItems ?? (() => { })));
+        CancelUncapturedFlips("the command thread stopped");
     }
 
     // Host work for the worker, queued behind the work before it when called on the command thread.
@@ -271,6 +272,9 @@ internal sealed partial class MetalRenderHost
         [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
         _syncSites.AddOrUpdate($"{member}:{line}", 1, static (_, count) => count + 1);
+        // The frame waits for everything queued before the call, as it waits for a pipeline compile (upstream's
+        // Vulkan CommandThread.Run scope): a scene that creates and uploads thousands of images keeps it for seconds.
+        using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
         _commandThread!.Run(action);
     }
 
