@@ -171,25 +171,36 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
         Assert.Contains(sample.Pressure, new[] { MetalMemoryPressure.Normal, MetalMemoryPressure.Warn, MetalMemoryPressure.Critical });
         Assert.True(MetalHostMemory.PressureSourceInstalled);
 
+        // The other tests of this host run beside this one and free and allocate hundreds of MiB (a pool
+        // released while the block was touched once hid the whole growth), so one round can miss it. A reading
+        // that does not follow the process misses it in every round.
         const int touched = (int)(128 * MiB);
-        var before = MetalHostMemory.Sample().ProcessFootprintBytes;
-        unsafe
+        const int rounds = 5;
+        var seen = new List<string>(rounds);
+        var grew = false;
+        for (var round = 0; round < rounds && !grew; round++)
         {
-            var block = (byte*)NativeMemory.Alloc(touched);
-            try
+            unsafe
             {
-                Random.Shared.NextBytes(new Span<byte>(block, touched));
-                var after = MetalHostMemory.Sample().ProcessFootprintBytes;
-                output.WriteLine($"footprint before={before / MiB} after touching {touched / MiB} MiB={after / MiB}");
-                // Half of it, so that the GC returning memory in between cannot hide the growth.
-                Assert.True(after > before && after - before >= (ulong)touched / 2,
-                    $"footprint {before / MiB} -> {after / MiB} MiB after touching {touched / MiB} MiB");
-            }
-            finally
-            {
-                NativeMemory.Free(block);
+                var before = MetalHostMemory.Sample().ProcessFootprintBytes;
+                var block = (byte*)NativeMemory.Alloc(touched);
+                try
+                {
+                    Random.Shared.NextBytes(new Span<byte>(block, touched));
+                    var after = MetalHostMemory.Sample().ProcessFootprintBytes;
+                    seen.Add($"{before / MiB} -> {after / MiB}");
+                    // Half of it, so that the GC returning memory in between cannot hide the growth.
+                    grew = after > before && after - before >= (ulong)touched / 2;
+                }
+                finally
+                {
+                    NativeMemory.Free(block);
+                }
             }
         }
+
+        output.WriteLine($"footprint MiB before -> after touching {touched / MiB} MiB, per round: {string.Join(", ", seen)}");
+        Assert.True(grew, $"footprint MiB per round after touching {touched / MiB} MiB: {string.Join(", ", seen)}");
     }
 
     // ---- Cache behaviour on the device -------------------------------------------------
