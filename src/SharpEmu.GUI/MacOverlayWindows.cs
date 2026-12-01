@@ -109,6 +109,19 @@ internal static class MacOverlayWindows
         SendLong(nsWindow, Selector("setLevel:"), OverlayWindowLevel);
     }
 
+    /// <summary>The system's Reduce Motion setting; null when AppKit has no shared workspace to ask.</summary>
+    [SupportedOSPlatform("macos")]
+    internal static bool? ReduceMotion()
+    {
+        // The launcher has AppKit loaded already; a process without a window (the tests) does not.
+        NativeLibrary.Load(AppKit);
+        var type = objc_getClass("NSWorkspace");
+        var workspace = type == 0 ? 0 : Send(type, Selector("sharedWorkspace"));
+        return workspace == 0
+            ? null
+            : SendReturningBool(workspace, Selector("accessibilityDisplayShouldReduceMotion")) != 0;
+    }
+
     [SupportedOSPlatform("macos")]
     private static List<WindowInfo> OnScreenWindows()
     {
@@ -180,6 +193,7 @@ internal static class MacOverlayWindows
     private const string CoreGraphics = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
     private const string CoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
     private const string ObjC = "/usr/lib/libobjc.A.dylib";
+    private const string AppKit = "/System/Library/Frameworks/AppKit.framework/AppKit";
 
     [DllImport(CoreGraphics)] private static extern nint CGWindowListCopyWindowInfo(uint option, uint relativeToWindow);
     [DllImport(CoreGraphics)] [return: MarshalAs(UnmanagedType.U1)]
@@ -192,7 +206,10 @@ internal static class MacOverlayWindows
     [DllImport(CoreFoundation)] private static extern void CFRelease(nint value);
     [DllImport("/usr/lib/libSystem.B.dylib")] private static extern int proc_listpids(uint type, uint typeInfo, int[] buffer, int bufferSize);
     [DllImport(ObjC)] private static extern nint sel_registerName(string name);
+    [DllImport(ObjC)] private static extern nint objc_getClass(string name);
     [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern nint Send(nint receiver, nint selector);
+    // An Objective-C BOOL comes back in the low byte of the return register.
+    [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern byte SendReturningBool(nint receiver, nint selector);
     [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern void SendBool(nint receiver, nint selector, byte value);
     [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern void SendLong(nint receiver, nint selector, nint value);
 }
