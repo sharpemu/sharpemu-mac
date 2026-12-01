@@ -156,6 +156,15 @@ internal sealed class MetalCachedImage : IDisposable
     public long SyncedContent;
     public byte SyncedKind;
 
+    /// <summary>
+    /// The image of the other dimension (1D or 2D) over the same single-row bytes, while both are cached
+    /// (MetalImageCache.DimensionTwin.cs). Caller holds the cache lock.
+    /// </summary>
+    public MetalCachedImage? DimensionTwin;
+
+    /// <summary>Whether the texture is one-dimensional (1D or 1D array).</summary>
+    public bool IsOneDimensional => Shape.TextureType is Mtl.TextureType1D or Mtl.TextureType1DArray;
+
     public MetalCachedImage(in ImageDescription description, in MetalTextureShape shape, nint texture)
     {
         Description = description;

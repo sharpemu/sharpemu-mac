@@ -305,6 +305,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
+        // A 1D or 2D view the image of that backing cannot give is served by its twin of the other type
+        // (MetalImageCache.DimensionTwin.cs).
+        if (DimensionTwins && (!result.IsValid || !_slots[result].SupportsViewType(request.View)) &&
+            FindDimensionTwinLocked(in candidates, in request, result.IsValid ? _slots[result] : null, exactFormat) is
+                { IsValid: true } dimensionTwin)
+        {
+            result = dimensionTwin;
+        }
+
         var viewMip = -1;
         var viewLayer = -1;
         if (!result.IsValid)
@@ -355,6 +364,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             // refuses or warns on the view as before (MetalCachedImage.GetOrCreateView, the bindless heap's check).
             var wrongViewType = !resolved.SupportsViewType(request.View) &&
                 (request.View.Type != GpuImageViewType.Type3D || request.Description.IsVolume);
+            // Only the view's dimension in the way: the image stays, and a twin of the other type serves the view.
+            if (wrongViewType && !formatMismatch && !fewerResources && viewMip < 0 && viewLayer < 0 &&
+                InsertDimensionTwinLocked(result, in request, gpuContents) is { IsValid: true } insertedTwin)
+            {
+                result = insertedTwin;
+                wrongViewType = false;
+            }
+
             if (formatMismatch || fewerResources || wrongViewType)
             {
                 var cause = formatMismatch
@@ -2318,6 +2335,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.Description.Data.Size != other.Description.Data.Size)
         {
             RefuseAliasTransition("range-or-owner");
+            return false;
+        }
+
+        // The device copies between aliases are blits and kernels of two-dimensional textures: a 1D texture and a 2D one
+        // (dimension twins, MetalImageCache.DimensionTwin.cs) hand over through guest memory.
+        if (image.IsOneDimensional != other.IsOneDimensional)
+        {
+            RefuseAliasTransition("dimension");
             return false;
         }
 

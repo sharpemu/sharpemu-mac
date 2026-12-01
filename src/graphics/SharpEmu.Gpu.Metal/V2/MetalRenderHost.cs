@@ -3136,6 +3136,7 @@ internal sealed partial class MetalRenderHost :
         var causes = _imageCache.TakeTransferCauses();
         var subRange = _imageCache.TakePartialTransfers();
         var aliases = _imageCache.AliasCounters;
+        var dimensionTwins = _imageCache.TakeDimensionTwinCounters();
         var lockedCpuWrites = _imageCache.TakeLockedCpuWrites();
         Console.Error.WriteLine(
             $"[METAL-V2][CHURN] up_new={causes.Created} up_cpu={causes.CpuWrite} up_gpu={causes.GpuWrite} " +
@@ -3148,6 +3149,7 @@ internal sealed partial class MetalRenderHost :
             $"alias_fallback={_imageCache.TakeAliasFallbacks()} " +
             $"linear_views={_imageCache.LinearViewCount} linear_view_promotions={_imageCache.TakeLinearViewPromotions()} " +
             $"usage_promotions={_imageCache.TakeUsagePromotions()} " +
+            $"dimension_twins={dimensionTwins.Created} dimension_twin_hits={dimensionTwins.Found} " +
             $"alias_on_device={_imageCache.TakeDeviceAliasPublishes()} " +
             $"stencil_planes={_imageCache.TakeStencilPlanePublishes()} stencil_device={_imageCache.TakeStencilDeviceHandOvers()} stencil_to_color={_imageCache.TakeStencilColorCopies()} " +
             $"alias_reused={_imageCache.TakeDeviceAliasReuses()} alias_syncs_skipped={_imageCache.TakeAliasSyncsSkipped()} untested_depth_writes={TakeUntestedDepthWrites()} " +
