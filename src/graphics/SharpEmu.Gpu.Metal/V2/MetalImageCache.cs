@@ -305,15 +305,6 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
-        // A 1D or 2D view the image of that backing cannot give is served by its twin of the other type
-        // (MetalImageCache.DimensionTwin.cs).
-        if (DimensionTwins && (!result.IsValid || !_slots[result].SupportsViewType(request.View)) &&
-            FindDimensionTwinLocked(in candidates, in request, result.IsValid ? _slots[result] : null, exactFormat) is
-                { IsValid: true } dimensionTwin)
-        {
-            result = dimensionTwin;
-        }
-
         var viewMip = -1;
         var viewLayer = -1;
         if (!result.IsValid)
@@ -364,14 +355,6 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             // refuses or warns on the view as before (MetalCachedImage.GetOrCreateView, the bindless heap's check).
             var wrongViewType = !resolved.SupportsViewType(request.View) &&
                 (request.View.Type != GpuImageViewType.Type3D || request.Description.IsVolume);
-            // Only the view's dimension in the way: the image stays, and a twin of the other type serves the view.
-            if (wrongViewType && !formatMismatch && !fewerResources && viewMip < 0 && viewLayer < 0 &&
-                InsertDimensionTwinLocked(result, in request, gpuContents) is { IsValid: true } insertedTwin)
-            {
-                result = insertedTwin;
-                wrongViewType = false;
-            }
-
             if (formatMismatch || fewerResources || wrongViewType)
             {
                 var cause = formatMismatch
@@ -2338,14 +2321,6 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return false;
         }
 
-        // The device copies between aliases are blits and kernels of two-dimensional textures: a 1D texture and a 2D one
-        // (dimension twins, MetalImageCache.DimensionTwin.cs) hand over through guest memory.
-        if (image.IsOneDimensional != other.IsOneDimensional)
-        {
-            RefuseAliasTransition("dimension");
-            return false;
-        }
-
         // Nothing has touched either texture since the last copy between them: the alias
         // already holds what the copy would put there. A depth target that only tests
         // depth (soft particles) leaves its version alone, so every draw after the first
@@ -2566,13 +2541,19 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return false;
         }
 
-        if (cached.Type != requested.Type && !SameExtent(requested.Extent, new GpuExtent3D(1, 1, 1)))
+        // A 1D description and a 2D one of the same single row are one texture (MetalV2Formats.TextureType), so a T# and
+        // a shader that disagree about the dimension share the image instead of replacing it on each lookup.
+        if (TextureClass(cached.Type) != TextureClass(requested.Type) && !SameExtent(requested.Extent, new GpuExtent3D(1, 1, 1)))
         {
             return false;
         }
 
         return !exactFormat || cached.PixelFormat == requested.PixelFormat;
     }
+
+    // The type of texture the cache makes for a description type: a 1D image is a 2D texture of height 1.
+    private static GuestImageType TextureClass(GuestImageType type) =>
+        type == GuestImageType.Color1D ? GuestImageType.Color2D : type;
 
     private readonly record struct OverlapResolution(ResourceSlotIdentifier Image, int Mip = -1, int Layer = -1);
 

@@ -104,7 +104,6 @@ internal sealed partial class MetalImageCache
         SingleCopy?.OnImageReleased(image, cause);
 
         ForgetDeferredRefreshesLocked(image);
-        UnlinkDimensionTwin(image);
 
         if (image.IsWindowLinearView)
         {

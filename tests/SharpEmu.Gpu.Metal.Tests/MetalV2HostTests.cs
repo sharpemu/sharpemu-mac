@@ -327,7 +327,12 @@ public sealed class MetalV2HostTests
         Assert.Equal(Mtl.TextureType2D, MetalV2Formats.TextureType(GpuImageType.Type2D, 1, 1));
         Assert.Equal(Mtl.TextureType2DArray, MetalV2Formats.TextureType(GpuImageType.Type2D, 6, 1));
         Assert.Equal(Mtl.TextureType3D, MetalV2Formats.TextureType(GpuImageType.Type3D, 1, 1));
-        Assert.Equal(Mtl.TextureType1D, MetalV2Formats.TextureType(GpuImageType.Type1D, 1, 1));
+        // A guest 1D image is a 2D texture of height 1 (a 2D array for a 1D array), as the translator declares it,
+        // and a 1D view is a 2D view of it.
+        Assert.Equal(Mtl.TextureType2D, MetalV2Formats.TextureType(GpuImageType.Type1D, 1, 1));
+        Assert.Equal(Mtl.TextureType2DArray, MetalV2Formats.TextureType(GpuImageType.Type1D, 4, 1));
+        Assert.Equal(Mtl.TextureType2D, MetalV2Formats.ViewTextureType(GpuImageViewType.Type1D, 1));
+        Assert.Equal(Mtl.TextureType2DArray, MetalV2Formats.ViewTextureType(GpuImageViewType.Type1DArray, 1));
         Assert.Equal(Mtl.TextureType2DMultisample, MetalV2Formats.TextureType(GpuImageType.Type2D, 1, 4));
         // A guest cube binds as a 2D array: the shader resolves the face itself.
         Assert.Equal(
