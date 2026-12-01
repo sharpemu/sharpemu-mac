@@ -358,5 +358,19 @@ public sealed class SplitHookTests : IDisposable
             requestId = 77;
             return 0;
         }
+
+        public ulong AllocateGpuFlipId(int handle, int bufferIndex)
+        {
+            Calls.Add($"allocate {handle} {bufferIndex}");
+            return 88;
+        }
+
+        public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId,
+            ulong allocatedId)
+        {
+            Calls.Add($"reserve {handle} {bufferIndex} {flipMode} {flipArg} {gpuQueued} id={allocatedId}");
+            requestId = allocatedId;
+            return 0;
+        }
     }
 }

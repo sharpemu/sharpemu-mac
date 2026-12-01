@@ -686,7 +686,8 @@ public sealed class SplitGpuSession : IDisposable
                 case GpuRemoteReverseOpcode.TryReserveFlip:
                 {
                     var call = GpuSplitWire.Read<ReserveFlipRequest>(request);
-                    var result = _guest.TryReserveFlipRequest(call.Handle, call.BufferIndex, call.FlipMode, call.FlipArgument, out var requestId);
+                    var result = _guest.TryReserveFlipRequest(call.Handle, call.BufferIndex, call.FlipMode, call.FlipArgument, out var requestId,
+                        call.AllocatedId);
                     return GpuSplitWire.Write(response, new ReserveFlipResponse
                     {
                         Result = result,
@@ -696,6 +697,12 @@ public sealed class SplitGpuSession : IDisposable
                             ? SplitConvert.ToWire(info)
                             : default,
                     });
+                }
+
+                case GpuRemoteReverseOpcode.AllocateFlipId:
+                {
+                    var call = GpuSplitWire.Read<FlipSlotRequest>(request);
+                    return Value(response, (long)_guest.AllocateGpuFlipId(call.Handle, call.BufferIndex));
                 }
 
                 case GpuRemoteReverseOpcode.IsFlipDone:
