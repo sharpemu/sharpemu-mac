@@ -15,8 +15,9 @@ internal enum MetalPrecompileMode
 
     /// <summary>
     /// The default: holds the guest, with the progress on the splash, until every recorded
-    /// compute, graphics program and listed library is compiled; the static precompile of
-    /// programs not drawn yet runs behind the game.
+    /// compute, graphics program and listed library is compiled, but the linked computes
+    /// (<see cref="MetalShaderPrecompile.HoldsForLinked"/>); those and the static precompile of
+    /// programs not drawn yet run behind the game.
     /// </summary>
     Recorded,
 
@@ -85,6 +86,13 @@ internal sealed class MetalShaderPrecompile(
 
     /// <summary>Whether the guest is held for the static precompile of every file too.</summary>
     public bool HoldsForStatic => mode is MetalPrecompileMode.Hold or MetalPrecompileMode.Exit;
+
+    /// <summary>
+    /// Whether the guest is held for the recorded linked computes too (upstream's SHARPEMU_PREWARM_LINKED=all): only in
+    /// the hold-until-done and precompile-only modes. A linked permutation is a whole-module compile that can take
+    /// minutes, so the default compiles them behind the game, as upstream's background linked lane does.
+    /// </summary>
+    public bool HoldsForLinked => mode is MetalPrecompileMode.Hold or MetalPrecompileMode.Exit;
 
     /// <summary>Whether <see cref="Complete"/> ran.</summary>
     public bool Completed => Volatile.Read(ref _completed) != 0;
