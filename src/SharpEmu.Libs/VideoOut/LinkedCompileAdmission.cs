@@ -11,14 +11,14 @@ namespace SharpEmu.Libs.VideoOut;
 // skipped meanwhile. So a compile starts when the free commit, less the estimates of the linked compiles already
 // running, still holds its own estimate (0.7 GB per MB of SPIR-V) plus a margin. A compile whose estimate reaches the
 // margin starts only while no other one that large runs, and while the free commit cannot be read, one compile runs at
-// a time.
-internal sealed class LinkedCompileAdmission(Func<HostMemoryAvailability> readMemory)
+// a time. Public so the Metal backend's background linked prewarm keeps to it too (MetalLinkedCompileAdmission).
+public sealed class LinkedCompileAdmission(Func<HostMemoryAvailability> readMemory)
 {
-    internal enum Result { Admitted, Wait, WaitForRam }
-    internal enum Source { Demand, BootPrewarm, BackgroundPrewarm }
+    public enum Result { Admitted, Wait, WaitForRam }
+    public enum Source { Demand, BootPrewarm, BackgroundPrewarm }
 
-    internal const long BytesPerSpirvByte = 700;
-    internal const long MarginBytes = 4L << 30;
+    public const long BytesPerSpirvByte = 700;
+    public const long MarginBytes = 4L << 30;
 
     private readonly object _gate = new();
     private long _reserved;
@@ -26,7 +26,7 @@ internal sealed class LinkedCompileAdmission(Func<HostMemoryAvailability> readMe
     private bool _largeRunning;
     private bool _lowRam;
 
-    internal static long Estimate(long spirvBytes) => Math.Max(0, spirvBytes) * BytesPerSpirvByte;
+    public static long Estimate(long spirvBytes) => Math.Max(0, spirvBytes) * BytesPerSpirvByte;
 
     // A speculative worker can wait before entering the driver. The first compile and demand work still make progress
     // under the usual commit guard. Both the pressure decision and the reservation use the same admission lock.

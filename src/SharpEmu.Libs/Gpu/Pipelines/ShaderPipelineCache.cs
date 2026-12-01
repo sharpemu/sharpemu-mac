@@ -3808,10 +3808,32 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     public void StartComputePipeline(ComputeInputInfo input, ShaderProgram program)
     {
-        if (_host.CompilesComputePipelinesAsynchronously)
+        if (!_host.CompilesComputePipelinesAsynchronously)
         {
-            TryCreateComputePipeline(input, program, out _);
+            return;
         }
+
+        if (program.IsValid && input.Stage.Program is { } stage)
+        {
+            var key = new ComputePipelineKey(program.Id);
+            if (_computePipelines.ContainsKey(key))
+            {
+                return;
+            }
+
+            // Under the gate, as TryCreateComputePipeline takes and stores a finished pipeline: a start here sees either the
+            // stored handle or the compile still pending in the host, never the gap between them.
+            lock (_gate)
+            {
+                if (_computePipelines.ContainsKey(key) ||
+                    _host.TryStartComputePipeline(new ComputePipelineDescription { Input = input, Program = program, Stage = stage }))
+                {
+                    return;
+                }
+            }
+        }
+
+        TryCreateComputePipeline(input, program, out _);
     }
 
     public Task? GetComputePipelineCompletion(ShaderProgram program)

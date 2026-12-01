@@ -73,6 +73,21 @@ public sealed class MetalShaderPrecompileTests(ITestOutputHelper output)
         Assert.Equal(0, exits);
     }
 
+    // Linked computes hold the guest only in the hold-until-done and precompile-only modes; the default and first compile
+    // them behind the game, and with nothing else left the default still lets the guest go before them, once.
+    [Theory]
+    [InlineData((int)MetalPrecompileMode.Off, false)]
+    [InlineData((int)MetalPrecompileMode.Recorded, false)]
+    [InlineData((int)MetalPrecompileMode.Hold, true)]
+    [InlineData((int)MetalPrecompileMode.Exit, true)]
+    public void OnlyTheModesThatHoldForEverythingHoldForLinkedComputes(int mode, bool holdsForLinked)
+    {
+        var precompile = new MetalShaderPrecompile((MetalPrecompileMode)mode, () => { }, () => (1, 1));
+        Assert.Equal(holdsForLinked, precompile.HoldsForLinked);
+        Assert.Equal(mode == (int)MetalPrecompileMode.Recorded, MetalShaderPrewarm.ReleasesBeforeFinish(precompile, 0, 3));
+        Assert.False(MetalShaderPrewarm.ReleasesBeforeFinish(precompile, 3, 3));
+    }
+
     [Fact]
     public void WithoutAModeNothingIsHeldOrClosed()
     {

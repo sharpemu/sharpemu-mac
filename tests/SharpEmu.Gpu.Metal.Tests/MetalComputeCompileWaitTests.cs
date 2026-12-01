@@ -76,6 +76,73 @@ public sealed class MetalComputeCompileWaitTests(ITestOutputHelper output)
         }
     }
 
+    // A dispatch resolved ahead of the worker starts its pipeline's compile (ShaderPipelineCache.StartComputePipeline,
+    // TryStartComputePipeline): a second resolve of it starts nothing more, and the worker's request, whether the compile
+    // is still running or done, takes that one compile.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AResolvedDispatchStartsItsCompileAndTheWorkersRequestTakesIt(bool finishedBeforeTheWorker)
+    {
+        if (!RequireDevice()) return;
+        using var gate = new ManualResetEventSlim(false);
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        IShaderPipelineHost pipelines = host;
+        var description = Description(host, finishedBeforeTheWorker ? 0x5EF1UL : 0x5EF0UL);
+        host.StartsComputePipelinesAtResolve = true;
+        Assert.True(pipelines.CompilesComputePipelinesAsynchronously);
+        host.PipelineCompiler.Gate = gate;
+        _ = host.TakeCompilerCounters();
+
+        Assert.True(pipelines.TryStartComputePipeline(description));
+        Assert.True(pipelines.TryStartComputePipeline(description));
+        Assert.Equal(1, host.PipelinesCompiling);
+        var completion = pipelines.GetComputePipelineCompletion(description.Program);
+        Assert.NotNull(completion);
+        if (!finishedBeforeTheWorker)
+        {
+            // The worker reaches the dispatch while it compiles: it finds that compile and starts none.
+            Assert.False(host.TryCreateComputePipeline(description, out _));
+            Assert.Equal(1, host.PipelinesCompiling);
+        }
+
+        gate.Set();
+        Assert.True(completion!.Wait(TimeSpan.FromSeconds(60)), "The compute compile never finished.");
+        Assert.True(host.TryCreateComputePipeline(description, out var handle));
+        Assert.NotEqual(0L, (long)handle.Pipeline);
+        var (started, finished, _, _) = host.TakeCompilerCounters();
+        Assert.Equal((1L, 1L), (started, finished));
+    }
+
+    // SHARPEMU_METAL_V2_RESOLVE_COMPUTE_PIPELINES=0: the host no longer opts in, a resolve starts nothing, and the
+    // worker's request starts the compile as before.
+    [Fact]
+    public void WithTheResolveStartOffTheWorkerStartsTheCompile()
+    {
+        if (!RequireDevice()) return;
+        using var gate = new ManualResetEventSlim(false);
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        IShaderPipelineHost pipelines = host;
+        var description = Description(host, 0x5EF2);
+        host.StartsComputePipelinesAtResolve = false;
+        host.PipelineCompiler.Gate = gate;
+        _ = host.TakeCompilerCounters();
+
+        Assert.False(pipelines.CompilesComputePipelinesAsynchronously);
+        Assert.False(pipelines.TryStartComputePipeline(description));
+        Assert.Equal(0, host.PipelinesCompiling);
+        Assert.Null(pipelines.GetComputePipelineCompletion(description.Program));
+
+        Assert.False(host.TryCreateComputePipeline(description, out _));
+        Assert.Equal(1, host.PipelinesCompiling);
+        gate.Set();
+        Assert.True(pipelines.GetComputePipelineCompletion(description.Program)!.Wait(TimeSpan.FromSeconds(60)));
+        Assert.True(host.TryCreateComputePipeline(description, out _));
+        Assert.Equal(1L, host.TakeCompilerCounters().Started);
+    }
+
     private static ComputePipelineDescription Description(MetalRenderHost host, ulong hash)
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(Gen5ComputeFixtures.ExecStore);

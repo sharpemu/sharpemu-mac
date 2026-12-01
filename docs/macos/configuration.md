@@ -105,6 +105,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_TRANSLATION_CACHE` | on | `0` stops keeping translated shaders on disk. By default each translation (MSL and its reflection) is kept in `pipeline_cache/<title ID>/metal-v2/translations`, up to 8 GiB per game, and a later session of the same build takes it from there instead of translating the program again. A new build, translator switch, device or OS uses a new folder. |
 | `SHARPEMU_SHADER_ANALYSIS_CACHE_PATH` | per game | Folder of the scalar-graph cache of shader planning. By default `pipeline_cache/<title ID>/metal-v2/analysis`; `0` turns the cache off. |
 | `SHARPEMU_METAL_V2_ASYNC_PIPELINES` | on | `0` builds pipeline states on the GPU worker thread. |
+| `SHARPEMU_METAL_V2_RESOLVE_COMPUTE_PIPELINES` | on | A dispatch's compute pipeline starts compiling when the command stream resolves the dispatch, while earlier work is still being recorded, and the GPU worker takes that compile when it reaches the dispatch (upstream's resolve-time start). A failure of that early compile is not fatal: the worker compiles again and reports its own result. `0` starts the compile when the worker reaches the dispatch, as before. Only with `SHARPEMU_METAL_V2_ASYNC_PIPELINES` on. |
 | `SHARPEMU_METAL_COMPUTE_COMPILE_WAIT` | on | A dispatch that must have its compute pipeline, and a linked module's bounded wait, wait on the compile still running for it (as upstream's host hands it out) instead of polling every millisecond. `0` polls as before. |
 | `SHARPEMU_METAL_V2_ASYNC_LIBRARIES` | on | `0` compiles each shader library on the thread that needs it, not on the compile pool. |
 | `SHARPEMU_METAL_V2_GRAPHICS_WAIT_OFF_CACHE` | on | A draw that cannot be left out while its pipeline compiles waits for the compile outside the shared pipeline cache's lock, so other draws' programs keep resolving. `0` builds the pipeline under the lock, as before. Only with `SHARPEMU_METAL_V2_ASYNC_GRAPHICS` on. |
@@ -118,7 +119,8 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_SHADER_LEARN` | off | `on` writes `user/shader_seeds/<title ID>.seed` when the session ends. CLI: `--shader-learn=on\|off`. |
 | `SHARPEMU_SHADER_PREWARM` | on | `0` disables the prewarm and the background compile. |
 | `SHARPEMU_SHADER_PREWARM_WAIT` | on | `0` stops the prewarm from holding the guest at its first frame. |
-| `SHARPEMU_SHADER_PREWARM_HOLD` | unset | `complete` holds the guest until every recorded shader is compiled. CLI: `--shader-prewarm-hold`. |
+| `SHARPEMU_SHADER_PREWARM_HOLD` | unset | `complete` holds the guest until every recorded shader is compiled, linked computes too (by default those compile behind the game, as upstream's background linked lane). CLI: `--shader-prewarm-hold`. |
+| `SHARPEMU_METAL_V2_LINKED_ADMISSION` | on | A linked compute record the shader prewarm compiles behind the game (not one the guest is held for) waits for upstream's linked compile admission before it compiles, and is retried until admitted, not dropped; the log names a deferral (`[METAL-V2][LINKED_ADMISSION]`, at most one line per 10 s). macOS has no commit limit, so the admission runs one such compile at a time. `0` lets every prewarm thread compile a linked record at once again. |
 | `SHARPEMU_SHADER_PRECOMPILE_ONLY` | off | `1` holds the guest, compiles everything, then exits. CLI: `--precompile-only`. |
 | `SHARPEMU_SHADER_PRECOMPILE_JOBS` | `2` | Threads of the background compile, 1 to 16. |
 | `SHARPEMU_SHADER_PRECOMPILE_BUDGET` | `3000` | New libraries one session may store. |

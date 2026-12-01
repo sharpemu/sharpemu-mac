@@ -306,4 +306,11 @@ public interface IShaderPipelineHost
 
     // Whether TryCreateComputePipeline returns while the compile runs on another thread.
     bool CompilesComputePipelinesAsynchronously => false;
+
+    // Starts the compile TryCreateComputePipeline would start for this pipeline, without waiting for it and without taking
+    // its result, for a dispatch the command stream has just resolved (ShaderPipelineCache.StartComputePipeline, under the
+    // cache's gate, on the resolving thread: the command thread, a deferred dispatch worker or the GPU worker). The later
+    // TryCreateComputePipeline of the dispatch takes the compile it started. False when the host has no such start: the
+    // cache then asks TryCreateComputePipeline itself, which may take and register a finished pipeline on that thread.
+    bool TryStartComputePipeline(ComputePipelineDescription description) => false;
 }
