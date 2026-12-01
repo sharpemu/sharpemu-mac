@@ -13,9 +13,12 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// upstream's fields once the GPU has finished.
 /// </summary>
 /// <remarks>
-/// Requesting a capture is <see cref="SharpEmu.Libs.Psml.PsmlExports.RequestCaptureFromHost"/>: the
-/// capture state lives with the PSML exports, and the render host asks it for a frame path on every
-/// dispatch (BeginCaptureFrame).
+/// A capture is requested in the process that runs the dispatches: F10 in the game window
+/// (<see cref="SharpEmu.Libs.Psml.PsmlExports.RequestCaptureFromWindow"/>), the guest's own
+/// scePsmlMfsrRequestCapture in one process, or that export relayed from the split's guest process
+/// (<see cref="SharpEmu.Libs.Psml.PsmlExports.RequestCaptureForContext"/>). The capture state lives
+/// with the PSML exports, and the render host asks it for a frame path on every dispatch
+/// (BeginCaptureFrame).
 /// </remarks>
 internal sealed class MetalSuperResolutionCapture : IDisposable
 {

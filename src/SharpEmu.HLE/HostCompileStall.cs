@@ -36,6 +36,14 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
         TimeSpan.FromMilliseconds(5),
         TimeSpan.FromSeconds(5));
 
+    /// <summary>The longest a sleep is held when the stall is made without a maxHold of its own.</summary>
+    public static readonly TimeSpan DefaultMaxHold = TimeSpan.FromSeconds(5);
+
+    // Every hold is bounded: a stall made without maxHold (or with a non-positive one) holds at most DefaultMaxHold. An
+    // unbounded hold waited forever when the waits it counted could not end (the holding thread itself had one open, or
+    // the process that publishes them died with one open).
+    private readonly TimeSpan _maxHold = maxHold > TimeSpan.Zero ? maxHold : DefaultMaxHold;
+
     private readonly object _gate = new();
     // Waits in progress.
     private int _active;
@@ -111,7 +119,7 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
         return new Scope(this);
     }
 
-    // Returns once no compile has held a frame for the grace period, or after maxHold (unless it is zero). A sleep shorter
+    // Returns once no compile has held a frame for the grace period, or after maxHold (DefaultMaxHold if none). A sleep shorter
     // than longSleep returns at once.
     public void HoldLongSleep(TimeSpan requested)
     {
@@ -168,16 +176,13 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
                         remaining = untilCounted == Timeout.InfiniteTimeSpan || graceLeft < untilCounted ? graceLeft : untilCounted;
                     }
 
-                    if (maxHold > TimeSpan.Zero)
+                    var holdLeft = _maxHold - Stopwatch.GetElapsedTime(heldSince);
+                    if (holdLeft <= TimeSpan.Zero)
                     {
-                        var holdLeft = maxHold - Stopwatch.GetElapsedTime(heldSince);
-                        if (holdLeft <= TimeSpan.Zero)
-                        {
-                            return;
-                        }
-
-                        remaining = remaining == Timeout.InfiniteTimeSpan || holdLeft < remaining ? holdLeft : remaining;
+                        return;
                     }
+
+                    remaining = remaining == Timeout.InfiniteTimeSpan || holdLeft < remaining ? holdLeft : remaining;
 
                     if (!holding)
                     {

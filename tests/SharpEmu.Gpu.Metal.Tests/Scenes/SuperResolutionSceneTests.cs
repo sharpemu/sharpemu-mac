@@ -4,6 +4,9 @@
 using System.Buffers.Binary;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.Libs.Gpu.Upscaling;
+using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Psml;
+using SharpEmu.Logging;
 using SharpEmu.Libs.VideoOut.Upscaling;
 using Xunit;
 using Xunit.Abstractions;
@@ -113,5 +116,106 @@ public sealed class SuperResolutionSceneTests(ITestOutputHelper output) : SceneT
 
         Output.WriteLine($"{backendName}: worst gradient error {worst:F4}; {upscaler.Report()}");
         Assert.True(worst < 0.03, $"the output is not the upscaled colour (worst error {worst:F4})");
+    }
+
+    // The two ways a capture reaches the Metal dump (MetalSuperResolutionCapture) in the process that runs the
+    // dispatches: F10 in the game window (RequestCaptureFromWindow: any context, four dispatches) and the guest's
+    // scePsmlMfsrRequestCapture, which the split's guest process relays (RequestCaptureForContext). Each captured
+    // dispatch writes <frame>-<input>.bin + .json for every input and the output; the capture then reads as finished
+    // and a second request is accepted.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ACaptureRequestReachesTheMetalDumpAndFinishes(bool fromWindow)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.SuperResolutionBackendChoice = SuperResolutionBackend.Basic;
+        const uint contextId = 3;
+        var wasPro = ConsoleHardware.IsPro;
+        var previousCapture = Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE");
+        var captures = SharpEmuPaths.LogsPath("pssr-captures");
+        var before = Directory.Exists(captures) ? Directory.GetDirectories(captures).ToHashSet() : [];
+        var created = new List<string>();
+        try
+        {
+            ConsoleHardware.Configure(true);
+            Environment.SetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE", "1");
+            Assert.True(PsmlExports.CaptureEnabled);
+            var dispatches = 1;
+            if (fromWindow)
+            {
+                PsmlExports.RequestCaptureFromWindow();
+                dispatches = 4;
+            }
+            else
+            {
+                Assert.Equal(0, PsmlExports.RequestCaptureForContext(contextId, 1));
+            }
+
+            Assert.Equal(!fromWindow, PsmlExports.IsCaptureInProgressForContext(contextId));
+            for (var dispatch = 0; dispatch < dispatches; dispatch++)
+            {
+                SubmitPssr(rig, contextId);
+            }
+
+            created.AddRange(Directory.GetDirectories(captures).Where(directory => !before.Contains(directory)));
+            var directory = Assert.Single(created);
+            foreach (var input in new[] { "Color", "Depth", "MotionVectors", "OutputColor" })
+            {
+                var frames = Directory.GetFiles(directory, $"frame-*-{input}.bin");
+                Assert.Equal(dispatches, frames.Length);
+                foreach (var frame in frames)
+                {
+                    var manifest = File.ReadAllText(Path.ChangeExtension(frame, ".json"));
+                    Assert.Contains("\"Width\":", manifest);
+                    Assert.Contains("\"BytesPerPixel\":", manifest);
+                    Assert.True(new FileInfo(frame).Length > 0, $"{frame} is empty");
+                }
+            }
+
+            var output = File.ReadAllText(Directory.GetFiles(directory, "frame-*-OutputColor.json")[0]);
+            Assert.Contains($"\"Width\":{Out},\"Height\":{Out}", output);
+            Output.WriteLine($"{(fromWindow ? "F10" : "relayed export")}: {Directory.GetFiles(directory).Length} files in {directory}");
+
+            // Finished: nothing pending, and the next request is taken (and used up, so no capture is left behind).
+            Assert.False(PsmlExports.IsCaptureInProgressForContext(contextId));
+            Assert.Equal(0, PsmlExports.RequestCaptureForContext(contextId, 1));
+            SubmitPssr(rig, contextId);
+            created.AddRange(Directory.GetDirectories(captures).Where(other => !before.Contains(other) && !created.Contains(other)));
+            Assert.False(PsmlExports.IsCaptureInProgressForContext(contextId));
+        }
+        finally
+        {
+            ConsoleHardware.Configure(wasPro);
+            Environment.SetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE", previousCapture);
+            foreach (var directory in created)
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    // One PSSR packet: a 64x64 colour, depth and motion upscaled into a 128x128 output.
+    private static void SubmitPssr(SceneRig rig, uint contextId)
+    {
+        var colorAddress = rig.LinearImage(Render, Render, 8, new byte[Render * Render * 8]);
+        var depthAddress = rig.LinearImage(Render, Render, 4, new byte[Render * Render * 4]);
+        var motionAddress = rig.LinearImage(Render, Render, 4, new byte[Render * Render * 4]);
+        var outputAddress = rig.LinearImage(Out, Out, 8, new byte[Out * Out * 8]);
+        var textures = new uint[SuperResolutionPacket.TextureCount * SuperResolutionPacket.TextureDwords];
+        void Slot(SuperResolutionInput input, uint[] words) => words.CopyTo(textures, (int)input * SuperResolutionPacket.TextureDwords);
+        Slot(SuperResolutionInput.OutputColor, Descriptors.Texture(outputAddress, Float16x4, Out, Out));
+        Slot(SuperResolutionInput.Color, Descriptors.Texture(colorAddress, Float16x4, Render, Render));
+        Slot(SuperResolutionInput.MotionVectors, Descriptors.Texture(motionAddress, Float16x2, Render, Render));
+        Slot(SuperResolutionInput.Depth, Descriptors.Texture(depthAddress, Float32, Render, Render));
+        var mask = (1u << (int)SuperResolutionInput.OutputColor) | (1u << (int)SuperResolutionInput.Color) |
+            (1u << (int)SuperResolutionInput.MotionVectors) | (1u << (int)SuperResolutionInput.Depth);
+        var parameters = new byte[SuperResolutionPacket.ParameterBytes];
+        BinaryPrimitives.WriteUInt32LittleEndian(parameters.AsSpan(0xF0 - SuperResolutionPacket.ParameterOffset), Render);
+        BinaryPrimitives.WriteUInt32LittleEndian(parameters.AsSpan(0xF4 - SuperResolutionPacket.ParameterOffset), Render);
+        var packet = new uint[SuperResolutionPacket.Dwords];
+        SuperResolutionPacket.Write(packet, contextId, Out, Out, mask, false, textures, parameters);
+        rig.Submit(packet);
     }
 }
