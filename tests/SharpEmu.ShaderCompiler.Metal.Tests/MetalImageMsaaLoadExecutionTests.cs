@@ -49,6 +49,30 @@ public sealed class MetalImageMsaaLoadExecutionTests(ITestOutputHelper output)
         }
     }
 
+    // IMAGE_LOAD of a multisampled array clamps its layer to the last one like any sampled
+    // image read (upstream's ClampFetchLayer covers multisampled arrays), and keeps the sample.
+    [Theory]
+    [InlineData(2u, 1u, 3u, 1u, 2u, 1u)]
+    [InlineData(2u, 7u, 0u, 2u, 3u, 1u)]
+    [InlineData(2u, 0xFFFFFFFFu, 1u, 0u, 0u, 1u)]
+    public void ImageLoadOfAMultisampledArrayPastTheLastLayerReadsTheLastLayer(
+        uint layers, uint layer, uint x, uint y, uint sample, uint expectedLayer)
+    {
+        Assert.True(Gen5ImageFixtures.TryCompile("ImageLoad", Gen5ImageFixtures.ImageType2DMsaaArray, out var shader,
+            out var error, addressValues: [x, y, layer, sample], storeResults: true), error);
+        if (!DeviceGate())
+        {
+            return;
+        }
+
+        var result = Execute(shader!, layers, 4);
+        for (uint component = 0; component < 4; component++)
+        {
+            Assert.Equal(Value(expectedLayer, sample, x, y) + component,
+                BitConverter.UInt32BitsToSingle(BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan((int)component * 4))));
+        }
+    }
+
     [Fact]
     public void D16MsaaLoadPacksFourHalvesIntoTwoRegisters()
     {

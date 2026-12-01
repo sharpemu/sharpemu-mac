@@ -91,7 +91,6 @@ public sealed class MetalImageExecutionTests(ITestOutputHelper output)
     [Theory]
     [InlineData(9u, 2u, 4u, 1u, 1u, 4u, 0u, 0u)]
     [InlineData(9u, 2u, 4u, 1u, 1u, 0xFFFFFFFFu, 0u, 0u)]
-    [InlineData(13u, 3u, 4u, 3u, 1u, 0u, 0u, 3u)]
     [InlineData(10u, 7u, 4u, 1u, 4u, 0u, 0u, 4u)]
     public void OutOfBoundsLoadsReturnZeroRatherThanTheEdgeTexel(uint guestType, uint metalType,
         uint height, uint layers, uint depth, uint x, uint y, uint extra)
@@ -105,6 +104,62 @@ public sealed class MetalImageExecutionTests(ITestOutputHelper output)
         Assert.True(MetalNative.TryCompileLibrary(shader!.Source, out var library, out error), error + shader.Source);
         Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[16],
             new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out var result, out error, texture), error);
+        Assert.Equal(new byte[16], result);
+    }
+
+    // The hardware clamps the slice of an image read to the T#'s last layer (upstream's
+    // ClampFetchLayer, 7cf0ac5687): a load past the last layer reads the last layer, and a
+    // one-layer view (a 2D texture an array read is bound to, ResourceMaterializer.SampledArrayRead)
+    // reads its only layer at any slice.
+    [Theory]
+    [InlineData("ImageLoad", 13u, 3u, 4u, 1u, 1u, 0u, 0u)]
+    [InlineData("ImageLoad", 13u, 3u, 4u, 1u, 0xFFFFFFFFu, 0u, 0u)]
+    [InlineData("ImageLoad", 13u, 3u, 4u, 3u, 3u, 0u, 2u)]
+    [InlineData("ImageLoad", 13u, 3u, 4u, 3u, 1000u, 0u, 2u)]
+    [InlineData("ImageLoad", 12u, 3u, 1u, 2u, 5u, 0u, 1u)]
+    [InlineData("ImageLoadMip", 13u, 3u, 4u, 3u, 7u, 1u, 2u)]
+    [InlineData("ImageLoadMip", 13u, 3u, 4u, 1u, 1u, 1u, 0u)]
+    public void ALoadPastTheLastLayerReadsTheLastLayer(string opcode, uint guestType, uint metalType,
+        uint height, uint layers, uint layer, uint mip, uint expectedLayer)
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1") return;
+        Assert.True(MetalNative.IsAvailable);
+        var oneDimensional = guestType == 12;
+        uint[] coords = (oneDimensional, opcode) switch
+        {
+            (true, "ImageLoad") => [1, layer],
+            (true, _) => [1, layer, mip],
+            (false, "ImageLoad") => [1, 0, layer],
+            _ => [1, 0, layer, mip],
+        };
+        Assert.True(Gen5ImageFixtures.TryCompile(opcode, guestType, out var shader, out var error,
+            addressValues: coords, storeResults: true), error);
+        var mipBytes = Enumerable.Range(0, 2).Select(level => Texels(4, height, layers, 1, (uint)level)).ToArray();
+        var texture = MetalNative.CreateFloatTexture(metalType, 4, height, layers, 1, mipBytes);
+        Assert.True(MetalNative.TryCompileLibrary(shader!.Source, out var library, out error), error + shader.Source);
+        Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[16],
+            new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out var result, out error, texture), error);
+        var expected = Value(mip, expectedLayer, 1, 0, 0);
+        for (var component = 0; component < 4; component++)
+            Assert.Equal(F(expected + component), BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(component * 4)));
+    }
+
+    // A null texture has no layer to clamp to: an arrayed load from one still reads zero.
+    [Theory]
+    [InlineData("ImageLoad", 0u)]
+    [InlineData("ImageLoad", 3u)]
+    [InlineData("ImageLoadMip", 1u)]
+    public void AnArrayedLoadFromANullTextureReadsZero(string opcode, uint layer)
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1") return;
+        Assert.True(MetalNative.IsAvailable);
+        uint[] coords = opcode == "ImageLoad" ? [1, 0, layer] : [1, 0, layer, 0];
+        Assert.True(Gen5ImageFixtures.TryCompile(opcode, 13u, out var shader, out var error,
+            addressValues: coords, storeResults: true), error);
+        Assert.True(MetalNative.TryCompileLibrary(shader!.Source, out var library, out error), error + shader.Source);
+        var sentinel = Enumerable.Repeat((byte)0xA5, 16).ToArray();
+        Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, sentinel,
+            new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out var result, out error), error);
         Assert.Equal(new byte[16], result);
     }
 
