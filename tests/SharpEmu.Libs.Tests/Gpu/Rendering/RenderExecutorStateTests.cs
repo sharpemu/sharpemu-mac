@@ -631,12 +631,15 @@ public sealed class RenderExecutorStateTests : IDisposable
             Sequence();
             Sequence();
             var baselineReads = _host.GuestReads;
-            var baselineBytes = AllocationMeasurementCollection.Measure(Sequence);
+            Sequence();
             var readsPerSequence = _host.GuestReads - baselineReads;
-            var measuredBytes = AllocationMeasurementCollection.Measure(Sequence);
+            Sequence();
+            var secondReads = _host.GuestReads - baselineReads - readsPerSequence;
+            var baselineBytes = AllocationMeasurement.LeastOnCurrentThread(Sequence);
+            var measuredBytes = AllocationMeasurement.LeastOnCurrentThread(Sequence);
 
             Assert.Equal(0, readsPerSequence);
-            Assert.Equal(readsPerSequence, _host.GuestReads - baselineReads - readsPerSequence);
+            Assert.Equal(readsPerSequence, secondReads);
             Assert.True(measuredBytes <= baselineBytes, $"allocated {measuredBytes} bytes against a baseline of {baselineBytes}");
         }
         finally
