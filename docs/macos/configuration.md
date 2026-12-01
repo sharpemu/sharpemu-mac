@@ -119,6 +119,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_SHADER_PREWARM` | on | `0` disables the prewarm and the background compile. |
 | `SHARPEMU_SHADER_PREWARM_WAIT` | on | `0` stops the prewarm from holding the guest at its first frame. |
 | `SHARPEMU_SHADER_PREWARM_HOLD` | unset | `complete` holds the guest until every recorded shader is compiled, linked computes too (by default those compile behind the game, as upstream's background linked lane). CLI: `--shader-prewarm-hold`. |
+| `SHARPEMU_METAL_V2_LINKED_ADMISSION` | on | A linked compute record the shader prewarm compiles behind the game (not one the guest is held for) waits for upstream's linked compile admission before it compiles, and is retried until admitted, not dropped; the log names a deferral (`[METAL-V2][LINKED_ADMISSION]`, at most one line per 10 s). macOS has no commit limit, so the admission runs one such compile at a time. `0` lets every prewarm thread compile a linked record at once again. |
 | `SHARPEMU_SHADER_PRECOMPILE_ONLY` | off | `1` holds the guest, compiles everything, then exits. CLI: `--precompile-only`. |
 | `SHARPEMU_SHADER_PRECOMPILE_JOBS` | `2` | Threads of the background compile, 1 to 16. |
 | `SHARPEMU_SHADER_PRECOMPILE_BUDGET` | `3000` | New libraries one session may store. |

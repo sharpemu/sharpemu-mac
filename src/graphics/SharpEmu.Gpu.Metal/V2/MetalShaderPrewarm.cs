@@ -456,7 +456,10 @@ internal static class MetalShaderPrewarm
                             YieldToTheGame();
                         }
 
-                        PrewarmComputePipeline(item.Compute!, item.Code!, compiler, device);
+                        // A linked record the guest is not held for is background work: it waits for the
+                        // admission of linked compiles (MetalLinkedCompileAdmission); a held one does not.
+                        PrewarmComputePipeline(item.Compute!, item.Code!, compiler, device,
+                            backgroundLinked: !item.Held && LinkedPrewarmOrder.IsLinked(item.Compute!));
                         _completed.Enqueue(ShaderPrewarmList.Identity(item.Compute!));
                     }
 
@@ -1019,7 +1022,8 @@ internal static class MetalShaderPrewarm
         ComputePrewarmRecord record,
         ShaderCodeCapture code,
         IGuestGpuBackend compiler,
-        nint device)
+        nint device,
+        bool backgroundLinked = false)
     {
         if (!TryCompileCompute(record, code, compiler, MetalStableImageLimits.Of(device), out var compiled, out var error))
         {
@@ -1053,6 +1057,16 @@ internal static class MetalShaderPrewarm
             archive.IsStored(MetalBinaryArchive.LibraryKey(metal.Shader.Source, metal.Shader.UsesPerVertexInputs)))
         {
             Interlocked.Increment(ref _archived);
+            return;
+        }
+
+        // A background linked compile first waits for its admission (retried until admitted or the prewarm stops), before
+        // it takes a prewarm slot, and releases it once its compile is done.
+        using var linkedAdmission = backgroundLinked && MetalLinkedCompileAdmission.Enabled
+            ? MetalLinkedCompileAdmission.Shared.Enter(record.Hash, metal.Shader.Source.Length, static () => _stopping)
+            : MetalLinkedCompileAdmission.Ticket.NotAsked;
+        if (!linkedAdmission.Entered)
+        {
             return;
         }
 
