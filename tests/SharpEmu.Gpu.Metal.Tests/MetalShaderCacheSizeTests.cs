@@ -6,12 +6,12 @@ using Xunit;
 
 namespace SharpEmu.Gpu.Metal.Tests;
 
-// The Metal shader cache reads MTL_SHADER_CACHE_SIZE from the native environment when it
-// first opens; loading the frameworks puts SharpEmu's size there unless one is set.
+// Metal changes each MTL_SHADER_CACHE_SIZE above 1 GiB to 1 GiB, and 1 GiB is its default.
+// SharpEmu reads the variable only to warn about it.
 public sealed partial class MetalShaderCacheSizeTests
 {
     [Fact]
-    public void LoadingTheFrameworksSetsTheShaderCacheSizeInTheNativeEnvironment()
+    public void LoadingTheFrameworksDoesNotChangeTheShaderCacheSize()
     {
         if (!OperatingSystem.IsMacOS())
         {
@@ -21,28 +21,22 @@ public sealed partial class MetalShaderCacheSizeTests
         var before = Read();
         MetalNative.EnsureFrameworksLoaded();
 
-        Assert.Equal(
-            before ?? MetalNative.DefaultShaderCacheBytes.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            Read());
+        Assert.Equal(before, Read());
     }
 
-    // Metal turns its shader cache off at 4 GiB and above, so the default must stay below it.
-    [Fact]
-    public void TheDefaultSizeKeepsTheShaderCacheOn()
-    {
-        var text = MetalNative.DefaultShaderCacheBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        Assert.False(MetalNative.DisablesShaderCache(text));
-    }
-
+    // Metal keeps the low 32 bits of the value and changes a result above 1 GiB to 1 GiB.
     [Theory]
-    [InlineData("4294967295", false)]
-    [InlineData("3221225472", false)]
-    [InlineData("4294967296", true)]
-    [InlineData("8589934592", true)]
-    [InlineData("not a size", false)]
-    [InlineData(null, false)]
-    public void SizesOfFourGibibytesOrMoreDisableTheShaderCache(string? value, bool disables) =>
-        Assert.Equal(disables, MetalNative.DisablesShaderCache(value));
+    [InlineData(1048576UL, 1048576L)]
+    [InlineData(1073741824UL, 1073741824L)]
+    [InlineData(1073741825UL, 1073741824L)]
+    [InlineData(3221225472UL, 1073741824L)]
+    [InlineData(4294967295UL, 1073741824L)]
+    [InlineData(4294967296UL, 0L)]
+    [InlineData(4296015872UL, 1048576L)]
+    [InlineData(8589934592UL, 0L)]
+    [InlineData(0UL, 0L)]
+    public void MetalUsesTheLowThirtyTwoBitsCappedAtOneGibibyte(ulong requested, long effective) =>
+        Assert.Equal(effective, MetalNative.EffectiveShaderCacheBytes(requested));
 
     private static string? Read() => Marshal.PtrToStringUTF8(getenv("MTL_SHADER_CACHE_SIZE"));
 
