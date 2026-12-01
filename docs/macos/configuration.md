@@ -36,6 +36,8 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_USER_DIR` | unset | Alternative data root, used when `SHARPEMU_DATA_ROOT` is unset. |
 | `SHARPEMU_SAVEDATA_DIR` | `<data root>/user/savedata` | Save data directory. |
 | `SHARPEMU_LOG_DIR` | `<data root>/user/logs` | Folder for every log, trace, crash dump and dump below. The dump variables that name a folder accept `1` for their default subfolder there. |
+| `SHARPEMU_SANDBOX` | unset (launcher setting "Run games in a sandbox", off by default) | `1` runs the game in the [game sandbox](sandbox.md): each process of the split confines itself with a Seatbelt profile (game and emulator read-only, its own save, cache, log and temp folders writable, no other user files, no program start, no network). A profile that cannot be applied fails the launch (exit 5 or 3). `0` forces it off over the launcher setting. Needs the GPU process (`SHARPEMU_GPU_PROCESS=1`, the default on Apple silicon). |
+| `SHARPEMU_SANDBOX_SELFTEST` | unset | `spawn`: right after confining itself, the guest process tries to start `/usr/bin/true` once and logs `[SANDBOX][WARN] blocked process start`. |
 | `SHARPEMU_OVERLAY` | unset | `0` starts the [performance display](../performance-overlay.md) hidden. |
 | `SHARPEMU_GUEST_BACKING` | chunked | `shm` backs guest memory with one POSIX shared-memory object instead of 2 MiB purgeable memory objects. The default allows memory the guest frees to return to the OS. |
 | `SHARPEMU_GUEST_BACKING_SHAREABLE` | unset | `1` makes the guest backing shareable with another process, and keeps a shared table and log of guest views. This is groundwork for the two-process split (`SHARPEMU_GPU_PROCESS=1` sets it too). See [Guest memory for the two-process split](split-shared-memory.md). |
