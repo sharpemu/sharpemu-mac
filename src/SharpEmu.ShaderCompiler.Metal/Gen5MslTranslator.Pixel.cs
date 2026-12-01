@@ -284,12 +284,19 @@ public static partial class Gen5MslTranslator
             {
                 // A storage element is its own mip view; multisampled textures
                 // carry a sample operand rather than a mip level.
-                // The guest reads a zero texel, through the view's swizzle, anywhere outside
-                // the image. Metal does the same for a coordinate past the extent, but a mip,
-                // layer or sample past the last one is undefined - garbage, or a GPU fault, for
-                // UE5's passes that march off a volume. So those are clamped, and a read they
-                // would have taken out of range goes past the extent instead, where Metal
-                // returns the swizzled zero the guest gets (an edge texel is not).
+                // The guest reads a zero texel, through the view's swizzle, outside the image's
+                // extent, mips and samples. Metal does the same for a coordinate past the extent,
+                // but a mip, layer or sample past the last one is undefined - garbage, or a GPU
+                // fault, for UE5's passes that march off a volume. So those are clamped, and a
+                // read they would have taken out of range goes past the extent instead, where
+                // Metal returns the swizzled zero the guest gets (an edge texel is not).
+                // The layer of a sampled image is the exception: the hardware clamps the slice
+                // of an image read to the T#'s last layer, so a read past it reads the last
+                // layer, as upstream's SPIR-V does (ClampFetchLayer, 7cf0ac5687). A 2D texture
+                // an array read is bound to (ResourceMaterializer.SampledArrayRead) is a
+                // one-layer view, so a nonzero slice reads its only layer. A null texture has
+                // no layer to clamp to and still reads zero. A storage image's layer past the
+                // last one reads zero, as upstream leaves it.
                 var readsMip = !isStorage && imageClass.SupportsMipLevels && !imageClass.Multisampled;
                 var outside = new List<string>();
                 var mip = readsMip ? Temp("uint", mipLevel) : null;
@@ -300,12 +307,19 @@ public static partial class Gen5MslTranslator
                     outside.Add($"{mip} >= {texture}.get_num_mip_levels()");
                 }
 
-                var layer = imageClass.Arrayed
-                    ? Temp("uint", BuildIntegerLayer(image, imageClass.SpatialComponents, texture))
-                    : null;
-                if (layer is not null)
+                string? layer = null;
+                if (imageClass.Arrayed && isStorage)
                 {
+                    layer = Temp("uint", BuildIntegerLayer(image, imageClass.SpatialComponents, texture));
                     outside.Add($"{layer} >= {texture}.get_array_size()");
+                }
+                else if (imageClass.Arrayed)
+                {
+                    var layers = Temp("uint", $"{texture}.get_array_size()");
+                    outside.Add($"{layers} == 0u");
+                    layer = Temp(
+                        "uint",
+                        $"min({BuildIntegerLayer(image, imageClass.SpatialComponents, texture)}, max({layers}, 1u) - 1u)");
                 }
 
                 // 2DMsaa/2DMsaaArray take a sample index where a mip level would go; it is
@@ -756,8 +770,9 @@ public static partial class Gen5MslTranslator
             return Temp("uint", $"min({layer}, {texture}.get_array_size() - 1u)");
         }
 
-        // Integer layer accesses retain invalid values so the native read returns
-        // zero rather than reading the nearest layer. Cube layers are raw here.
+        // The raw integer layer of an access. A sampled image load clamps it to the last layer;
+        // a storage load keeps an invalid value so the read returns zero rather than reading the
+        // nearest layer. Cube layers are raw here.
         private string BuildIntegerLayer(Gen5ImageControl image, int component, string texture) =>
             Temp("uint", ImageIntegerAddress(image, component));
 

@@ -127,6 +127,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_PREWARM_PROGRESS` | on | `0` hides the progress bar drawn over the splash during the prewarm. |
 | `SHARPEMU_SHADER_MAX_STEPS` | `100000` | Step limit per translated shader invocation, so a wrong loop stops instead of hanging the GPU. `0` removes it. |
 | `SHARPEMU_SHADER_MAX_STEPS_GRAPHICS` | off | `1` also applies the limit to loops in structured vertex and pixel programs. |
+| `SHARPEMU_SHADER_MAX_STEPS_PER_LOOP` | on | Each structured loop counts its own steps from zero each time it is entered, so the limit applies to one loop at a time. `0` counts every loop of an invocation against one shared limit. |
 
 The translator's code generation switches are read once per process. Each one
 undoes an optimization to isolate a miscompile:
