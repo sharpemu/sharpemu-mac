@@ -888,7 +888,7 @@ internal static class Gen5ComputeFixtures
         uint meshPerVertexParameterMask = 0, IReadOnlyList<uint>? vertexInterpolants = null,
         Gen5TessellationLaunch? tessellation = null, bool pixelEarlyDepth = false, bool supportsDrawParameters = false,
         int baseVertexUserData = -1, int startInstanceUserData = -1, bool? graphicsPartialSubgroupLanes = null,
-        bool subgroupArithmetic = false)
+        bool subgroupArithmetic = false, uint packedParameterMask = 0)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, userDataBase, UserDataCount,
             excludedUserDataRegisters: excludedUserDataRegisters);
@@ -919,6 +919,7 @@ internal static class Gen5ComputeFixtures
             RequiredVertexOutputCount = requiredVertexOutputCount,
             PrimitiveShader = primitiveShader,
             MeshPerVertexParameterMask = meshPerVertexParameterMask,
+            PackedParameterMask = packedParameterMask,
             VertexInterpolants = vertexInterpolants ?? [],
             ScratchDwords = scratchDwords,
             LocalDataShareDwords = localDataShareDwords,

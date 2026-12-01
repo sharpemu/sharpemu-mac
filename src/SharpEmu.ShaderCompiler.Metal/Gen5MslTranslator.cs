@@ -993,7 +993,7 @@ public static partial class Gen5MslTranslator
                 EmitAuxPositionFields(source, perVertexLayer: true);
                 foreach (var location in _vertexOutputs)
                 {
-                    source.AppendLine($"    float4 param{location} [[user(locn{location})]];");
+                    source.AppendLine($"    {ParameterType(location)} param{location} [[user(locn{location})]];");
                 }
 
                 EmitInterpolantOutputMembers(source);

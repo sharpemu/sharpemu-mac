@@ -71,7 +71,9 @@ public static partial class Gen5MslTranslator
                             return;
                         }
 
-                        var address = (known & 0xFFFFu) + control.SingleOffsetBytes;
+                        // The dword the per-invocation array would index for lane 0 (LdsIndex): two
+                        // addresses in one dword, or a whole array apart, are one slot.
+                        var address = (((known & 0xFFFFu) + control.SingleOffsetBytes) >> 2) & (PrivateLdsDwordCount - 1);
                         if (!slotsByAddress.TryGetValue(address, out var slot))
                         {
                             slot = slotsByAddress.Count;
@@ -88,13 +90,35 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            if (slotsByPc.Count == 0)
+            if (slotsByPc.Count == 0 || !LaneSlotsApart(slotsByAddress.Keys))
             {
                 return;
             }
 
             _ldsLaneSlots = slotsByPc;
             _ldsLaneSlotCount = slotsByAddress.Count;
+        }
+
+        /// <summary>
+        /// Whether every two slots are at least a 64-lane row apart, also across the wrap of the
+        /// array (the SPIR-V translator's LaneLdsSlotsApart). ADDTID lane L of a base touches
+        /// dword base + L, so bases closer than that share dwords between lanes: the guest is
+        /// exchanging values between lanes through LDS rather than spilling, and the program
+        /// keeps the full array.
+        /// </summary>
+        private static bool LaneSlotsApart(IEnumerable<uint> slots)
+        {
+            const uint LaneSpanDwords = 64;
+            var ordered = slots.Order().ToArray();
+            for (var index = 1; index < ordered.Length; index++)
+            {
+                if (ordered[index] - ordered[index - 1] < LaneSpanDwords)
+                {
+                    return false;
+                }
+            }
+
+            return ordered.Length < 2 || ordered[0] + PrivateLdsDwordCount - ordered[^1] >= LaneSpanDwords;
         }
 
         /// <summary>
