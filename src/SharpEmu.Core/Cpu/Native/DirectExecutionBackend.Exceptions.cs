@@ -493,6 +493,14 @@ public sealed partial class DirectExecutionBackend
 			return false;
 		}
 
+		// The recovery parks the thread's native worker. Where the platform has none, a
+		// TBB worker runs on the inline path like every other guest thread, and its
+		// execute fault is reported like theirs instead of being turned into a return.
+		if (!SupportsNativeGuestWorkers)
+		{
+			return false;
+		}
+
 		// Prefer ThreadStatic active state; fall back to host-thread name when
 		// concurrent TBB AVs race logging (tLT61: recover skipped, then Fatal).
 		GuestThreadState? activeThread = _activeGuestThreadState;
