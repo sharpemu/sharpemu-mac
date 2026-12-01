@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Text;
@@ -14,8 +15,10 @@ using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Overlay;
 using SharpEmu.Libs.Pad;
+using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 
@@ -316,6 +319,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             var serviceName = Encoding.UTF8.GetString(payload.Slice(textStart, (int)start.ServiceNameLength));
             var titleId = Encoding.UTF8.GetString(payload.Slice(textStart + (int)start.ServiceNameLength, (int)start.TitleIdLength));
             var video = start.HasVideoOptions != 0 ? SplitConvert.FromWire(start.Video) : null;
+            var pro = ((GpuSplitConsoleFlags)start.ConsoleFlags & GpuSplitConsoleFlags.Pro) != 0;
 
             // A region made without the split's block (a plain GPU host start) cannot carry it.
             _state = new SplitSharedState(_channel);
@@ -342,6 +346,12 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 OverlayLayerOutput.Source = GuestOverlayLayers;
                 OverlayLayerOutput.SurfaceChanged += SendOverlaySurface;
                 HostWindowInput.TextForwarder = SendTypedText;
+                // The console model the guest process runs, for what the backend decides by it (PSSR, its capture).
+                ConsoleHardware.Configure(pro);
+                // The window here reads the screen's refresh rate; the video-out exports there answer from it.
+                HostVideoHost.DisplayRefreshRateChanged += SendDisplayRefreshRate;
+                // The GPU worker's compile waits hold the guest process's long sleeps (SplitSharedState).
+                HostCompileStall.Shared.Publisher = _state;
                 _globalsInstalled = true;
             }
 
@@ -351,12 +361,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             {
                 var (width, height) = OverlayLayerOutput.Surface;
                 SendOverlaySurface(width, height);
+                SendDisplayRefreshRate(HostVideoHost.DisplayRefreshRate);
             }
 
             StartInputPoll();
             StartReplicaFollower();
             Console.Error.WriteLine(
-                $"[GPU-SPLIT][INFO] GPU process ready: {_backend.BackendName}, title {titleId}, guest memory {serviceName}.");
+                $"[GPU-SPLIT][INFO] GPU process ready: {_backend.BackendName}, title {titleId}, guest memory {serviceName}, " +
+                $"console {(pro ? "PS5 Pro" : "PS5")}.");
             SendReady(GpuSplitStatus.Ok, null);
         }
         catch (Exception exception)
@@ -623,6 +635,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 case GpuRemoteSyncOpcode.Query:
                     return Query(GpuSplitWire.Read<QueryRequest>(request), response);
 
+                case GpuRemoteSyncOpcode.PssrCapture:
+                    return PssrCapture(GpuSplitWire.Read<PssrCaptureRequest>(request), response, out status);
+
                 default:
                     status = GpuSplitStatus.UnknownOpcode;
                     return 0;
@@ -720,6 +735,28 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         return GpuSplitWire.Write(response, answer);
     }
 
+    // The guest's PSSR capture calls: the capture is kept here, where the images are (the backend's dispatch takes it).
+    private static int PssrCapture(in PssrCaptureRequest call, Span<byte> response, out int status)
+    {
+        status = GpuSplitStatus.Ok;
+        switch ((GpuSplitPssrCapture)call.Kind)
+        {
+            case GpuSplitPssrCapture.Request:
+                return GpuSplitWire.Write(response, new ValueResponse
+                {
+                    Value = PsmlExports.RequestCaptureForContext(call.ContextId, (int)call.Frames),
+                });
+            case GpuSplitPssrCapture.InProgress:
+                return GpuSplitWire.Write(response, new ValueResponse
+                {
+                    Value = PsmlExports.IsCaptureInProgressForContext(call.ContextId) ? 1 : 0,
+                });
+            default:
+                status = GpuSplitStatus.Malformed;
+                return 0;
+        }
+    }
+
     // Waits until the ring thread has handled as many split records as the guest had written.
     private bool WaitForRecords(ulong barrier, TimeSpan timeout)
     {
@@ -813,6 +850,15 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         {
             _ = _writer.Write(
                 GpuRemoteMessage.OverlaySurface, new OverlaySurfaceMessage { Width = (uint)width, Height = (uint)height });
+        }
+    }
+
+    /// <summary>The refresh rate of the window's screen, for the guest process's video-out exports.</summary>
+    internal void SendDisplayRefreshRate(int refreshRate)
+    {
+        if (refreshRate > 0)
+        {
+            SendNotice(GpuSplitNotice.DisplayRefreshRate, refreshRate.ToString(CultureInfo.InvariantCulture));
         }
     }
 
@@ -1057,6 +1103,12 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             HostWindowInput.TextForwarder = null;
             HostWindowInput.SetPeerWantsText(false);
+            HostVideoHost.DisplayRefreshRateChanged -= SendDisplayRefreshRate;
+            if (ReferenceEquals(HostCompileStall.Shared.Publisher, _state))
+            {
+                HostCompileStall.Shared.Publisher = null;
+            }
+
             EndOfPipeEvents.Redirect = null;
             VideoOutBackendServices.Bridge = null;
             if (ReferenceEquals(GuestGpuMemoryHook.Current, _memory))

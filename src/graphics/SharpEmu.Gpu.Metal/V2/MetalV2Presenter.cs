@@ -669,6 +669,15 @@ internal static partial class MetalV2Presenter
             new CGSize { Width = pixelWidth, Height = pixelHeight });
     }
 
+    /// <summary>
+    /// How long the loop sleeps when it has no new frame to present: half a refresh of the window's screen, so a new
+    /// frame waits at most that long for the next look. With a fixed 8 ms (half a 60 Hz refresh) a 120 Hz guest's frames,
+    /// 8.3 ms apart, were found up to a whole refresh late, and one was replaced unseen whenever a present and the sleep
+    /// after it together outlasted a refresh.
+    /// </summary>
+    internal static int ReusedFrameSleepMilliseconds(int displayRefreshRate) =>
+        displayRefreshRate <= 0 ? 8 : Math.Clamp(500 / displayRefreshRate, 1, 8);
+
     private static void PresentFrame()
     {
         if (Volatile.Read(ref _closeRequested))
@@ -755,7 +764,7 @@ internal static partial class MetalV2Presenter
                 {
                     ReportPresentationStatistics(presented: false);
                     // nextDrawable normally paces this loop; skipping it must not spin.
-                    Thread.Sleep(8);
+                    Thread.Sleep(ReusedFrameSleepMilliseconds(HostVideoHost.DisplayRefreshRate));
                     return;
                 }
 

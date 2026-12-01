@@ -62,11 +62,15 @@ public static partial class VideoOutExports
     private const uint HighOutputRefreshRate = 120;
     private static int _reportedHighRefreshSupport = -1;
 
+    // The override (SHARPEMU_GUEST_REFRESH_RATE) wins over the display the window is on.
+    internal static bool IsHighRefreshOutputSupported(uint guestRefreshRateOverride, int displayRefreshRate) =>
+        guestRefreshRateOverride != 0
+            ? VideoOutDisplayClock.NominalHz(guestRefreshRateOverride) >= 119
+            : displayRefreshRate >= 119;
+
     private static bool IsHighRefreshOutputSupported()
     {
-        var supported = GuestRefreshRateOverride != 0
-            ? VideoOutDisplayClock.NominalHz(GuestRefreshRateOverride) >= 119
-            : HostVideoHost.DisplayRefreshRate >= 119;
+        var supported = IsHighRefreshOutputSupported(GuestRefreshRateOverride, HostVideoHost.DisplayRefreshRate);
         if (Interlocked.Exchange(ref _reportedHighRefreshSupport, supported ? 1 : 0) != (supported ? 1 : 0))
         {
             Console.Error.WriteLine(
