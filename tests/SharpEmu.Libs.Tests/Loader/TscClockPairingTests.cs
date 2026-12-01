@@ -95,6 +95,14 @@ public sealed unsafe class TscClockPairingTests(ITestOutputHelper output)
         var translated = IsTranslated();
         output.WriteLine($"translated (Rosetta 2): {translated}");
         output.WriteLine($"CPUID RDTSCP: {RdtscRewrite.HostHasRdtscp}; CPUID BMI2: {Bmi2.X64.IsSupported}; AVX2: {Avx2.IsSupported}");
+        output.WriteLine($"rewrite instructions: {KernelRuntimeCompatExports.HostExecutesTscScaling} (BMI2: {KernelRuntimeCompatExports.TscScalingEvidence}); " +
+            $"host TSC_AUX is a CPU number: {KernelRuntimeCompatExports.HostTscAuxIsCpuNumber}; RDTSCP TSC_AUX source: {RdtscRewrite.AuxSource}");
+        if (translated)
+        {
+            // Rosetta 2 runs MULX/RORX whether or not it reports BMI2, so the guest TSC is on by default.
+            Assert.True(KernelRuntimeCompatExports.HostExecutesTscScaling);
+            Assert.False(KernelRuntimeCompatExports.HostTscAuxIsCpuNumber);
+        }
 
         if (RdtscRewrite.HostHasRdtscp)
         {
@@ -103,7 +111,7 @@ public sealed unsafe class TscClockPairingTests(ITestOutputHelper output)
             Assert.InRange(counter, before, after);
         }
 
-        var multiplierExpected = Bmi2.X64.IsSupported && KernelRuntimeCompatExports.HostTscIsRdtsc &&
+        var multiplierExpected = KernelRuntimeCompatExports.HostExecutesTscScaling && KernelRuntimeCompatExports.HostTscIsRdtsc &&
             !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GUEST_TSC"), "0", StringComparison.Ordinal);
         Assert.Equal(multiplierExpected, KernelRuntimeCompatExports.GuestTscMultiplier != 0);
         Assert.Equal(multiplierExpected, RdtscRewrite.IsRequired);
@@ -114,6 +122,34 @@ public sealed unsafe class TscClockPairingTests(ITestOutputHelper output)
         output.WriteLine($"RDTSC rate: {rate:F0} Hz against Stopwatch ({Stopwatch.Frequency} Hz); HostTscFrequency {KernelRuntimeCompatExports.HostTscFrequency} Hz");
         AssertRate(KernelRuntimeCompatExports.HostTscFrequency, rate);
     }
+
+#if SHARPEMU_HOST_MACOS
+    // The macOS probe runs exactly the bytes the rewrite emits after its read, and under Rosetta 2 they execute.
+    [NativeX64Fact]
+    public void TheMacOsProbeRunsTheRewritesOwnScalingSequence()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        const ulong multiplier = 6_846_154_924;
+        var assembler = new Iced.Intel.Assembler(64);
+        RdtscRewrite.EmitExpansion(assembler, Iced.Intel.Instruction.Create(Iced.Intel.Code.Rdtsc), multiplier);
+        var writer = new ByteWriter();
+        assembler.Assemble(writer, 0);
+        Assert.Equal([0x0F, 0x31, .. SharpEmu.Host.MacOS.MacTscInstructionProbe.ScalingSequence(multiplier)], writer.Bytes);
+        var (executed, detail) = SharpEmu.Host.MacOS.MacTscInstructionProbe.RunScalingSequence();
+        output.WriteLine($"probe: executed {executed} ({detail}); translated {SharpEmu.Host.MacOS.MacTscInstructionProbe.IsTranslated()}");
+        if (SharpEmu.Host.MacOS.MacTscInstructionProbe.IsTranslated())
+        {
+            Assert.True(executed, detail);
+        }
+    }
+
+    private sealed class ByteWriter : Iced.Intel.CodeWriter
+    {
+        public List<byte> Bytes { get; } = new();
+
+        public override void WriteByte(byte value) => Bytes.Add(value);
+    }
+#endif
 
     private static void AssertRate(ulong expected, double measured) =>
         Assert.InRange(measured, expected * (1 - Tolerance), expected * (1 + Tolerance));

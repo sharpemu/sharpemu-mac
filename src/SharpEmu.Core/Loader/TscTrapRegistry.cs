@@ -108,10 +108,11 @@ internal static unsafe class TscTrapRegistry
     {
         counter = 0;
         aux = 0;
-        if (!RdtscRewrite.HostHasRdtscp)
+        if (RdtscRewrite.AuxSource != RdtscRewrite.TscAuxSource.HostRdtscp)
         {
-            // The host would fault on RDTSCP in the reader stub itself: read RDTSC and report TSC_AUX 0, as the
-            // rewrite does for such hosts.
+            // No host RDTSCP, or one whose TSC_AUX is no CPU number (Rosetta 2's constant 0xAAAAAAAB): read RDTSC and
+            // report the guest CPU number, as the console reports its CPU id and the rewrite does on such hosts.
+            aux = RdtscRewrite.AuxSource == RdtscRewrite.TscAuxSource.Zero ? 0 : RdtscRewrite.GuestTscAux();
             return KernelRuntimeCompatExports.TryReadHostTsc(out counter);
         }
 

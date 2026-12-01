@@ -1167,7 +1167,9 @@ public sealed unsafe class SpinLoopNapPatcherTests
     // a callee-saved register, and the bounds check is a 64-bit compare of the zero-extended selector. The
     // dispatch is only recognised by the wide-shape rule. `clobberAfterEpiloguePop` adds a second write of r12
     // (a mov after the pop), which must make the pass distrust the hoisted base.
-    private static (byte[] Code, byte[] Table) HoistedSwitchSpinLoop(bool clobberAfterEpiloguePop = false)
+    private static (byte[] Code, byte[] Table) HoistedSwitchSpinLoop(
+        bool clobberAfterEpiloguePop = false,
+        bool rewriteInLoop = false)
     {
         var code = new List<byte>();
         code.AddRange([0x41, 0x54]);                                // push r12
@@ -1183,8 +1185,19 @@ public sealed unsafe class SpinLoopNapPatcherTests
         code.AddRange([0x4C, 0x01, 0xE0]);                          // add rax, r12
         code.AddRange([0xFF, 0xE0]);                                // jmp rax
         var case0 = code.Count;
-        var case0Jump = code.Count;
-        code.AddRange([0xEB, 0x00]);                                // case 0: jmp short exit
+        var case0Jump = -1;
+        if (rewriteInLoop)
+        {
+            // case 0 (never taken at run time): xor r12d, r12d; jmp short loop. A second definition reaches the dispatch.
+            code.AddRange([0x45, 0x31, 0xE4]);
+            code.AddRange([0xEB, unchecked((byte)(loop - (code.Count + 2)))]);
+        }
+        else
+        {
+            case0Jump = code.Count;
+            code.AddRange([0xEB, 0x00]);                            // case 0: jmp short exit
+        }
+
         var case1 = code.Count;
         code.AddRange([0xFF, 0xC9]);                                // case 1: dec ecx
         var exitBranch = code.Count;
@@ -1203,11 +1216,14 @@ public sealed unsafe class SpinLoopNapPatcherTests
 
         code.Add(0xC3);                                             // ret
         code[boundsBranch + 1] = (byte)(exit - (boundsBranch + 2));
-        code[case0Jump + 1] = (byte)(exit - (case0Jump + 2));
+        if (case0Jump >= 0)
+        {
+            code[case0Jump + 1] = (byte)(exit - (case0Jump + 2));
+        }
         code[exitBranch + 1] = (byte)(exit - (exitBranch + 2));
         var bytes = code.ToArray();
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(tableLoad + 3), HoistedTableOffset - (tableLoad + 7));
-        Assert.Equal(HoistedPauseOffset, pause);
+        Assert.Equal(HoistedPauseOffset + (rewriteInLoop ? 3 : 0), pause);
         var table = new byte[2 * sizeof(int)];
         BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(0), case0 - HoistedTableOffset);
         BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(4), case1 - HoistedTableOffset);
@@ -1228,13 +1244,28 @@ public sealed unsafe class SpinLoopNapPatcherTests
         Assert.Equal(0x11223344u, ((delegate* unmanaged<uint>)image.Base)());
     }
 
+    // A write of the table register that only runs after the loop's exit (here behind the epilogue pop) never reaches
+    // the dispatch; the data-flow table resolver sees the lea as the one reaching definition and the patch is sound.
+    [Fact]
+    public void PatchesTheSpinLoopWhenTheHoistedTableRegisterIsOnlyWrittenAfterTheLoop()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var (code, table) = HoistedSwitchSpinLoop(clobberAfterEpiloguePop: true);
+        using var image = SpinImage.Create(code, readOnlyData: (HoistedTableOffset, table));
+        Assert.Equal(1, image.Result.PatchedSites);
+        Assert.Equal(0xE9, image.ReadByte(HoistedPauseOffset));
+        Assert.Equal(0x11223344u, ((delegate* unmanaged<uint>)image.Base)());
+    }
+
     [Fact]
     public void LeavesTheSpinLoopAloneWhenTheHoistedTableRegisterIsWrittenAgain()
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var (code, table) = HoistedSwitchSpinLoop(clobberAfterEpiloguePop: true);
+        var (code, table) = HoistedSwitchSpinLoop(rewriteInLoop: true);
         using var image = SpinImage.Create(code, readOnlyData: (HoistedTableOffset, table));
         Assert.Equal(0, image.Result.PatchedSites);
         Assert.Equal(1, image.Result.UnrelocatableSites);

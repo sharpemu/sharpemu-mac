@@ -109,6 +109,8 @@ public sealed unsafe class TscPosixSignalTests : IDisposable
         }
 
         ArmBridge();
+        // What the backend's fast-path block publish does on each guest thread: the guest CPU number for RDTSCP.
+        RdtscRewrite.PublishThreadTscAux(static (key, value) => SharpEmu.Core.Cpu.Native.Platform.DirectExecutionPlatform.Current.SetTlsValue(key, value));
         var caller = BuildCaller(image.Base);
         var output = (ulong*)NativeMemory.AlignedAlloc(8 * 4, 64);
         byte* previous = stackalloc byte[Layout.SigactionSize];
@@ -167,6 +169,11 @@ public sealed unsafe class TscPosixSignalTests : IDisposable
         {
             Assert.NotEqual(RcxMarker, output[2]);
             Assert.Equal(0UL, output[2] >> 32);
+            if (RdtscRewrite.IsRequired && RdtscRewrite.AuxSource != RdtscRewrite.TscAuxSource.HostRdtscp)
+            {
+                // Not Rosetta's constant: the guest CPU number, rewritten (TLS key) or trapped (managed) alike.
+                Assert.Equal(RdtscRewrite.AuxSource == RdtscRewrite.TscAuxSource.Zero ? 0UL : RdtscRewrite.GuestTscAux(), output[2]);
+            }
         }
         else
         {

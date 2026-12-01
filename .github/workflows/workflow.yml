@@ -182,6 +182,24 @@ jobs:
           --logger "trx;LogFilePrefix=test-results"
           --results-directory "$TEST_RESULTS_DIR"
 
+      # The runner is arm64, so the step above runs an arm64 testhost and every
+      # test that executes guest x86-64 code natively (CPU direct execution,
+      # TSC rewrite and trap, native mutex stubs, spin-nap patcher) returns
+      # early. An x64 SDK in its own directory runs those tests under Rosetta 2
+      # without repointing PATH or DOTNET_ROOT for the steps that follow; the
+      # step fails if the host it gets is not x64, so it cannot pass vacuously.
+      - name: Run native x64 tests under Rosetta 2
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          x64_root="$RUNNER_TEMP/dotnet-x64"
+          curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+          bash "$RUNNER_TEMP/dotnet-install.sh" --version 10.0.103 --architecture x64 --install-dir "$x64_root" --no-path
+          DOTNET_ROOT="$x64_root" "$x64_root/dotnet" --info | grep -E '^\s+Architecture:\s+x64$'
+          DOTNET_ROOT="$x64_root" "$x64_root/dotnet" test tests/SharpEmu.Libs.Tests -c Release --no-build \
+            --filter "FullyQualifiedName~Cpu|FullyQualifiedName~Kernel|FullyQualifiedName~Pthread|FullyQualifiedName~Loader" \
+            --logger "trx;LogFilePrefix=test-results-x64" --results-directory "$TEST_RESULTS_DIR"
+
       # Both steps run after a failed test step too, so a red build says which
       # tests failed without opening the raw log.
       - name: Summarize test results

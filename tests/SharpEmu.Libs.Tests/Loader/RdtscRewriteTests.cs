@@ -65,6 +65,43 @@ public sealed unsafe class RdtscRewriteTests
         Assert.Equal(output[3], output[4]);
     }
 
+    // Where the host's TSC_AUX is no CPU number (Rosetta 2: 0xAAAAAAAB), a rewritten RDTSCP reports the guest CPU
+    // number from the thread's TLS key, as the console reports its CPU id; a thread with nothing published reads 0.
+    [Fact]
+    public void AThreadKeyRdtscpReportsTheGuestCpuNumberAndKeepsFlags()
+    {
+        if (!IsSupportedHost || !OperatingSystem.IsMacOS()) return;
+        Assert.Equal(0, PthreadKeyCreate(out var key, 0));
+        try
+        {
+            using var harness = new Harness(Instruction.Create(Code.Rdtscp), 1UL << 31, aux: (RdtscRewrite.TscAuxSource.ThreadKey, (uint)key));
+            harness.Run();
+            Assert.Equal(0UL, harness.Output[2]);
+            Assert.Equal(0, PthreadSetspecific(key, 11));
+            var before = ReadHostCounter();
+            harness.Run();
+            var after = ReadHostCounter();
+            var output = harness.Output;
+            Assert.Equal(11UL, output[2]);
+            Assert.InRange((output[1] << 32) | output[0], Scale(before, 1UL << 31), Scale(after, 1UL << 31));
+            Assert.Equal(output[3], output[4]);
+        }
+        finally
+        {
+            PthreadSetspecific(key, 0);
+            PthreadKeyDelete(key);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "pthread_key_create")]
+    private static extern int PthreadKeyCreate(out nuint key, nint destructor);
+
+    [DllImport("libc", EntryPoint = "pthread_key_delete")]
+    private static extern int PthreadKeyDelete(nuint key);
+
+    [DllImport("libc", EntryPoint = "pthread_setspecific")]
+    private static extern int PthreadSetspecific(nuint key, nint value);
+
     [Fact]
     public void TheHostRdtscpFlagIsWhatCpuidReports()
     {
@@ -98,8 +135,9 @@ public sealed unsafe class RdtscRewriteTests
     private static ulong Scale(ulong counter, ulong multiplier) =>
         (ulong)(((UInt128)counter * multiplier) >> 32);
 
+    // MULX/RORX must execute: CPUID, or the host package's probe (Rosetta 2 runs them without reporting BMI2).
     private static bool IsSupportedHost =>
-        RuntimeInformation.ProcessArchitecture == Architecture.X64 && Bmi2.X64.IsSupported;
+        RuntimeInformation.ProcessArchitecture == Architecture.X64 && SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.HostExecutesTscScaling;
 
     private static ulong ReadHostCounter()
     {
@@ -113,7 +151,8 @@ public sealed unsafe class RdtscRewriteTests
         private readonly nint _code;
         private readonly ulong* _buffer;
 
-        public Harness(Instruction? read, ulong multiplier, bool? hostHasRdtscp = null)
+        public Harness(Instruction? read, ulong multiplier, bool? hostHasRdtscp = null,
+            (RdtscRewrite.TscAuxSource Source, uint Key)? aux = null)
         {
             MemoryOperand Slot(int qword) => new(Register.R11, qword * 8);
             var instructions = new List<Instruction>
@@ -130,7 +169,9 @@ public sealed unsafe class RdtscRewriteTests
             if (read is { } instruction)
             {
                 instruction.IP = 0x1000;
-                instructions.AddRange(RdtscRewrite.Expand([instruction], multiplier, hostHasRdtscp ?? RdtscRewrite.HostHasRdtscp));
+                instructions.AddRange(aux is { } source
+                    ? RdtscRewrite.Expand([instruction], multiplier, source.Source, source.Key)
+                    : RdtscRewrite.Expand([instruction], multiplier, hostHasRdtscp ?? RdtscRewrite.HostHasRdtscp));
             }
             else
             {

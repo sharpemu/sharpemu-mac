@@ -21,4 +21,6 @@ internal sealed class MacOSHostPlatform : IHostPlatform
     public IHostAudioOutput Audio { get; }
 
     public IHostInput Input { get; } = new WindowHostInput();
+
+    public HostTscInstructionFacts ProbeTscInstructions() => MacTscInstructionProbe.Facts;
 }
