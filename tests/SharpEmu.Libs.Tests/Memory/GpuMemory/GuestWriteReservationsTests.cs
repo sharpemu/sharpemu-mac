@@ -11,6 +11,17 @@ public sealed class GuestWriteReservationsTests
     private const ulong Address = 0x10000;
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(10);
 
+    // Participants run on their own threads. They block (on the reservation gate or on the
+    // test's release event), and a blocked thread-pool task holds a pool thread: in a full
+    // run under load the pool injects threads slowly, so the next participant could wait
+    // seconds just to start. Their release events are set in a finally that covers them, so
+    // they wait for the event, not for a clock that would expire while the test is slow.
+    private static Task Start(Action body) =>
+        Task.Factory.StartNew(body, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    private static Task<T> Start<T>(Func<T> body) =>
+        Task.Factory.StartNew(body, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
     [Fact]
     public void StaleCopiedTokenCannotReleaseOrReserveANewerAttempt()
     {
@@ -39,7 +50,7 @@ public sealed class GuestWriteReservationsTests
         var current = owner.BeginGpuClaim(Address, 16);
         var blocked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         owner.CpuAttemptWaitingForTest = () => blocked.TrySetResult(true);
-        var cpu = Task.Run(() =>
+        var cpu = Start(() =>
         {
             using var attempt = owner.BeginCpuAttempt(Address, 16);
             return attempt.TryReserve();
@@ -101,22 +112,23 @@ public sealed class GuestWriteReservationsTests
         var reserved = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseCpu = new ManualResetEventSlim();
         owner.GpuClaimWaitingForTest = () => blocked.TrySetResult(true);
-        var cpu = Task.Run(() =>
+        var cpu = Start(() =>
         {
             using var attempt = owner.BeginCpuAttempt(Address + 7, 1);
             Assert.True(attempt.TryReserve());
             reserved.TrySetResult(true);
-            if (!releaseCpu.Wait(Deadline)) throw new TimeoutException("The test did not release the CPU reservation.");
+            releaseCpu.Wait();
         });
-        await reserved.Task.WaitAsync(Deadline);
         var admitted = false;
-        var gpu = Task.Run(() =>
-        {
-            using var claim = owner.BeginGpuClaim(Address + 2048, 1);
-            admitted = true;
-        });
+        Task? gpu = null;
         try
         {
+            await reserved.Task.WaitAsync(Deadline);
+            gpu = Start(() =>
+            {
+                using var claim = owner.BeginGpuClaim(Address + 2048, 1);
+                admitted = true;
+            });
             await blocked.Task.WaitAsync(Deadline);
             Assert.False(gpu.IsCompleted);
             Assert.False(admitted);
@@ -125,7 +137,7 @@ public sealed class GuestWriteReservationsTests
         {
             releaseCpu.Set();
             await cpu.WaitAsync(Deadline);
-            await gpu.WaitAsync(Deadline);
+            if (gpu is not null) await gpu.WaitAsync(Deadline);
             owner.GpuClaimWaitingForTest = null;
         }
         Assert.True(admitted);
@@ -139,20 +151,21 @@ public sealed class GuestWriteReservationsTests
         var admitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cpuBlocked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         owner.CpuAttemptWaitingForTest = () => cpuBlocked.TrySetResult(true);
-        var gpu = Task.Run(() =>
+        var gpu = Start(() =>
         {
             using var claim = owner.BeginGpuClaim(Address, 64);
             admitted.TrySetResult(true);
-            if (!release.Wait(Deadline)) throw new TimeoutException("The test did not release the GPU claim.");
+            release.Wait();
         });
-        await admitted.Task.WaitAsync(Deadline);
-        var cpu = Task.Run(() =>
-        {
-            using var attempt = owner.BeginCpuAttempt(Address, 64);
-            return attempt.TryReserve();
-        });
+        Task<bool>? cpu = null;
         try
         {
+            await admitted.Task.WaitAsync(Deadline);
+            cpu = Start(() =>
+            {
+                using var attempt = owner.BeginCpuAttempt(Address, 64);
+                return attempt.TryReserve();
+            });
             await cpuBlocked.Task.WaitAsync(Deadline);
             Assert.False(cpu.IsCompleted);
             release.Set();
@@ -163,7 +176,7 @@ public sealed class GuestWriteReservationsTests
         {
             release.Set();
             await gpu.WaitAsync(Deadline);
-            await cpu.WaitAsync(Deadline);
+            if (cpu is not null) await cpu.WaitAsync(Deadline);
         }
     }
 
@@ -210,16 +223,16 @@ public sealed class GuestWriteReservationsTests
             new TaskCompletionSource<GuestWriteReservations.GpuClaim>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
         var reserved = Enumerable.Range(0, 2).Select(_ =>
             new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
-        var workers = Enumerable.Range(0, 2).Select(index => Task.Run(() =>
+        var workers = Enumerable.Range(0, 2).Select(index => Start(() =>
         {
             var address = Address + (ulong)index * TrackerLayout.PageBytes;
             using var claim = owner.BeginGpuClaim(address, 16);
             claims[index].TrySetResult(claim);
-            if (!startCpu.Wait(Deadline)) throw new TimeoutException("The test did not start the CPU premarks.");
+            startCpu.Wait();
             using var attempt = owner.BeginCpuAttempt(address, 16);
             Assert.True(attempt.TryReserve());
             reserved[index].TrySetResult(true);
-            if (!releaseCpu.Wait(Deadline)) throw new TimeoutException("The test did not release the CPU copies.");
+            releaseCpu.Wait();
         })).ToArray();
         try
         {
@@ -249,7 +262,7 @@ public sealed class GuestWriteReservationsTests
         owner.GpuClaimWaitingForTest = () => blocked.TrySetResult(true);
         var attempt = owner.BeginCpuAttempt(boundary - 16, 32);
         Assert.True(attempt.TryReserve());
-        var gpu = Task.Run(() =>
+        var gpu = Start(() =>
         {
             using var claim = owner.BeginGpuClaim(boundary + 64, 16);
         });
@@ -289,7 +302,7 @@ public sealed class GuestWriteReservationsTests
         var claimed = new int[pages];
         var violations = 0;
         var stop = DateTime.UtcNow + TimeSpan.FromSeconds(1.5);
-        var writers = Enumerable.Range(0, 4).Select(seed => Task.Run(() =>
+        var writers = Enumerable.Range(0, 4).Select(seed => Start(() =>
         {
             var random = new System.Random(seed);
             while (DateTime.UtcNow < stop)
@@ -308,7 +321,7 @@ public sealed class GuestWriteReservationsTests
                 }
             }
         })).ToArray();
-        var claimer = Task.Run(() =>
+        var claimer = Start(() =>
         {
             var random = new System.Random(99);
             while (DateTime.UtcNow < stop)
@@ -336,17 +349,17 @@ public sealed class GuestWriteReservationsTests
         var owner = new GuestWriteReservations();
         var reserved = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
-        var first = Task.Run(() =>
+        var first = Start(() =>
         {
             using var attempt = owner.BeginCpuAttempt(Address, 16);
             Assert.True(attempt.TryReserve());
             reserved.TrySetResult(true);
-            if (!release.Wait(Deadline)) throw new TimeoutException("The test did not release the first write.");
+            release.Wait();
         });
         try
         {
             await reserved.Task.WaitAsync(Deadline);
-            var second = await Task.Run(() =>
+            var second = await Start(() =>
             {
                 using var attempt = owner.BeginCpuAttempt(Address + 8, 16);
                 return attempt.TryReserve();
@@ -370,22 +383,23 @@ public sealed class GuestWriteReservationsTests
         var reserved = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseCpu = new ManualResetEventSlim();
         owner.GpuClaimWaitingForTest = () => blocked.TrySetResult(true);
-        var cpu = Task.Run(() =>
+        var cpu = Start(() =>
         {
             using var attempt = owner.BeginCpuAttempt(Address, 16);
             Assert.True(attempt.TryReserve());
             reserved.TrySetResult(true);
-            if (!releaseCpu.Wait(Deadline)) throw new TimeoutException("The test did not release the CPU reservation.");
+            releaseCpu.Wait();
         });
-        await reserved.Task.WaitAsync(Deadline);
         var admitted = false;
-        var gpu = Task.Run(() =>
-        {
-            using var claim = owner.BeginGpuClaim(Address + 5 * TrackerLayout.PageBytes, 16);
-            admitted = true;
-        });
+        Task? gpu = null;
         try
         {
+            await reserved.Task.WaitAsync(Deadline);
+            gpu = Start(() =>
+            {
+                using var claim = owner.BeginGpuClaim(Address + 5 * TrackerLayout.PageBytes, 16);
+                admitted = true;
+            });
             await blocked.Task.WaitAsync(Deadline);
             Assert.False(gpu.IsCompleted);
             Assert.False(admitted);
@@ -394,7 +408,7 @@ public sealed class GuestWriteReservationsTests
         {
             releaseCpu.Set();
             await cpu.WaitAsync(Deadline);
-            await gpu.WaitAsync(Deadline);
+            if (gpu is not null) await gpu.WaitAsync(Deadline);
             owner.GpuClaimWaitingForTest = null;
         }
         Assert.True(admitted);
@@ -413,7 +427,7 @@ public sealed class GuestWriteReservationsTests
         var claimed = new int[chunks];
         var violations = 0;
         var stop = DateTime.UtcNow + TimeSpan.FromSeconds(1.5);
-        var writers = Enumerable.Range(0, 4).Select(seed => Task.Run(() =>
+        var writers = Enumerable.Range(0, 4).Select(seed => Start(() =>
         {
             var random = new System.Random(seed);
             while (DateTime.UtcNow < stop)
@@ -432,7 +446,7 @@ public sealed class GuestWriteReservationsTests
                 }
             }
         })).ToArray();
-        var claimer = Task.Run(() =>
+        var claimer = Start(() =>
         {
             var random = new System.Random(99);
             var clock = System.Diagnostics.Stopwatch.StartNew();
