@@ -150,6 +150,12 @@ undoes an optimization to isolate a miscompile:
 | `SHARPEMU_METAL_V2_BUFFER_WORD_COMPUTE` | on | The same variants for compute pipelines: a dispatch runs the generic pipeline until a background compile has made the one with its words folded in (same results). Off whenever `SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS=0`. `0` keeps every compute dispatch on its generic pipeline while draws keep their variants, so the two can be measured apart; it does not change the MSL. The periodic counter line reports `buffer_words_compute=[...]` (`generic_off` counts dispatches the switch kept generic). |
 | `SHARPEMU_LOD_STATS` | guarded | `always` compiles the LOD statistics counters into every pixel pipeline. |
 
+## Guest sleeps during host compiles
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES` | on | While the GPU worker waits for a shader translation, library or pipeline compile of 50 ms or more, and for 5 s after the last such wait, a guest sleep of 100 ms or more (`sceKernelUsleep`, `nanosleep`, `sceKernelSleep`) that has run its time does not return yet, so a game's watchdog sees one long sleep instead of a hang; each held sleep returns after at most 5 s all the same. The launcher's banner follows the `[KERNEL][INFO][COMPILE_HOLD]` held/released lines. Under the two-process split the waits are in the GPU process and the sleeps in the guest process: the GPU process publishes its waits in the shared block and the guest process holds its sleeps and writes the lines (`split-protocol.md`, application block). The GPU process inherits the variable. `0` turns both halves off. |
+
 ## GPU command stream
 
 | Variable | Default | Effect |
@@ -186,7 +192,7 @@ line. See [Metal backend](metal-backend.md#pssr-super-resolution).
 | `SHARPEMU_PSSR_JITTER_SIGN` | `1,1` | `x,y`; a negative value flips the guest jitter on that axis before any path uses it (upstream's knob). |
 | `SHARPEMU_PSSR_MV_SIGN` | `1,1` | `x,y`; a negative value flips the motion-vector scale on that axis (upstream's knob). |
 | `SHARPEMU_PSSR_EXPOSURE` | packet | `texture` always uses a 1x1 exposure texture, `auto` always lets MetalFX compute exposure; by default the texture is used when it is 1x1 and the packet's auto-exposure flag is clear. |
-| `SHARPEMU_PSSR_CAPTURE` | off | `1` (Pro mode only) lets F10 or the guest's `scePsmlMfsrRequestCapture` dump the inputs and output of the next dispatches as `.bin` + `.json` under `<log dir>/pssr-captures/`. |
+| `SHARPEMU_PSSR_CAPTURE` | off | `1` (Pro mode only) lets F10 or the guest's `scePsmlMfsrRequestCapture` dump the inputs and output of the next dispatches as `.bin` + `.json` under `<log dir>/pssr-captures/` (F10: the next four dispatches of any context; the export: the frames it asks for, of its context). Under the two-process split the capture is kept and dumped in the GPU process, where the window and the images are: F10 is handled there, the guest's request and its `scePsmlMfsrIsCaptureInProgress` question cross as the `PssrCapture` call (`split-protocol.md`), and the GPU process learns the console model from the start record. The GPU process inherits the variable, so set it once for the emulator. |
 
 ## Diagnostics
 

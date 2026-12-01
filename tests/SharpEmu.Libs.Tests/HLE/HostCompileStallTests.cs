@@ -246,17 +246,48 @@ public sealed class HostCompileStallTests
     public void WaitsFartherApartThanTheJoinGapHoldNothing()
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, joinGap: JoinGap);
+        // Each wait a quarter of the minimum: joined they would have lasted more than it (25 + 100 + 25 ms), apart
+        // neither has. (75 ms each left a 25 ms margin that a loaded run's sleep overshot, and the hold then counted.)
         using (stall.Begin())
         {
-            Thread.Sleep(MinimumWait / 2 + Quick / 2);
+            Thread.Sleep(MinimumWait / 4);
         }
 
         Thread.Sleep(JoinGap + Quick);
         using (stall.Begin())
         {
-            Thread.Sleep(MinimumWait / 2 + Quick / 2);
+            Thread.Sleep(MinimumWait / 4);
             Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
         }
+    }
+
+    // WaitsFartherApartThanTheJoinGapHoldNothing hung a loaded full run for 12 minutes: when its 75 ms sleep inside the
+    // second wait overshot the 100 ms minimum, the wait counted while the test thread itself held it open, and with no
+    // maxHold the sleep waited for an end that only it could bring. A hold is bounded however it is built: a stall made
+    // without maxHold uses DefaultMaxHold.
+    [Fact]
+    public void AHoldInsideACountedWaitThatNeverEndsIsStillBounded()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait);
+        using (stall.Begin())
+        {
+            Thread.Sleep(MinimumWait + Quick);
+            var held = Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1)));
+            Assert.InRange(held, HostCompileStall.DefaultMaxHold - Quick, HostCompileStall.DefaultMaxHold + TimeSpan.FromSeconds(1));
+        }
+    }
+
+    // The GPU process died (or hung) with a wait open: the remote state says a compile runs forever. Each held sleep still
+    // returns after maxHold.
+    [Fact]
+    public void ARemoteWaitThatNeverEndsIsBoundedByTheLongestHold()
+    {
+        var maxHold = TimeSpan.FromMilliseconds(150);
+        var remote = new FakeChannel();
+        remote.Publish(new HostCompileStallState(1, Stopwatch.GetTimestamp() - Stopwatch.Frequency, 0));
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, maxHold: maxHold) { Remote = remote };
+        // Bounded is the point: a loaded run may wake late, so the upper bound is generous.
+        Assert.InRange(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))), maxHold - TimeSpan.FromMilliseconds(5), maxHold + TimeSpan.FromSeconds(1));
     }
 
     // A stall of minutes still lets each held sleep return after maxHold, so the guest's own long sleepers move on.

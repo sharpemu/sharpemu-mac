@@ -339,6 +339,11 @@ public static partial class PsmlExports
             return 0;
         }
 
+        if (frames <= 0)
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
         lock (Gate)
         {
             return RequestCapture(contextId, frames);
@@ -364,27 +369,6 @@ public static partial class PsmlExports
         lock (Gate)
         {
             _ = RequestCapture(contextId: null, frames: 4);
-        }
-    }
-
-    // A capture asked for from outside the guest's own export: the host window's F10 or, under the
-    // two-process split, a scePsmlMfsrRequestCapture the guest process forwarded to the GPU process
-    // (which runs the dispatches and dumps them). frames > 0; contextId null captures any context.
-    public static int RequestCaptureFromHost(uint? contextId, int frames)
-    {
-        if (!CaptureEnabled)
-        {
-            return 0;
-        }
-
-        if (frames <= 0)
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
-
-        lock (Gate)
-        {
-            return RequestCapture(contextId, frames);
         }
     }
 
