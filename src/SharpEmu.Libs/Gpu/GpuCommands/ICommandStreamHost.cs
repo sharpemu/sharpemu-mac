@@ -171,6 +171,10 @@ public interface ICommandStreamHost
     // write, unlike the packets themselves. A host that defers work completes it first.
     bool TryReadGuestOperand(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
 
+    // What the host knows about a guest range a read of the stream could not read (mapped, unmapped since, private),
+    // for the fatal that ends the stream. Diagnostics only.
+    string DescribeGuestRead(ulong address, ulong size) => string.Empty;
+
     // Reads the label a wait polls. A stale value only suspends the wait until a retry, so a host
     // that runs work behind the stream need not complete it first.
     bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) => TryReadGuestOperand(address, destination);

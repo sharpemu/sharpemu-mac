@@ -2117,6 +2117,8 @@ internal sealed partial class MetalRenderHost :
             $"{operation} submit={submitId} args=({argument0},{argument1},{argument2},{argument3}) address=0x{argument4:X16}");
     }
 
+    public string DescribeGuestRead(ulong address, ulong size) => _memory.DescribeReadRange(address, size);
+
     public bool TryReadGuest(ulong address, Span<byte> destination)
     {
         if (destination.IsEmpty)

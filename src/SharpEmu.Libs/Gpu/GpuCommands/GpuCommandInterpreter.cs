@@ -293,7 +293,7 @@ public sealed partial class GpuCommandInterpreter
         {
             if (_deferredInstanceCountAddress != 0)
             {
-                _instanceCount = ReadDword(_deferredInstanceCountAddress);
+                _instanceCount = ReadDeferredInstanceCount();
                 _deferredInstanceCountAddress = 0;
             }
 
@@ -383,6 +383,8 @@ public sealed partial class GpuCommandInterpreter
         UserDataMarker = 0;
         DrawIndirectArgumentsBase = 0;
         DispatchIndirectArgumentsBase = 0;
+        _drawIndirectBaseSetBy = default;
+        _dispatchIndirectBaseSetBy = default;
         Array.Clear(_constantRam);
         if (Rendering.ScissorTrace.Instance is { Active: true } trace)
             trace.ContextOperation(SubmitId, QueueId, 0, "Reset", TypedRegisters, before);
@@ -1256,7 +1258,7 @@ public sealed partial class GpuCommandInterpreter
             : _host.TryReadGuestOperand(address, bytes);
         if (!read)
         {
-            throw _host.Fatal($"The command stream cannot read guest memory: address=0x{address:X16} size=4.");
+            throw GuestReadFatal(address, sizeof(uint));
         }
 
         return BinaryPrimitives.ReadUInt32LittleEndian(bytes);
@@ -1268,7 +1270,7 @@ public sealed partial class GpuCommandInterpreter
         Span<byte> bytes = stackalloc byte[sizeof(ulong)];
         if (!_host.TryReadGuestOperand(address, bytes))
         {
-            throw _host.Fatal($"The command stream cannot read guest memory: address=0x{address:X16} size=8.");
+            throw GuestReadFatal(address, sizeof(ulong));
         }
 
         return BinaryPrimitives.ReadUInt64LittleEndian(bytes);
@@ -1302,7 +1304,7 @@ public sealed partial class GpuCommandInterpreter
             : _host.TryReadGuestWaitOperand(address, bytes[..size], allowStale: true, out stale);
         if (!read)
         {
-            throw _host.Fatal($"The command stream cannot read guest memory: address=0x{address:X16} size={size}.");
+            throw GuestReadFatal(address, (ulong)size);
         }
 
         return is64Bit ? BinaryPrimitives.ReadUInt64LittleEndian(bytes) : BinaryPrimitives.ReadUInt32LittleEndian(bytes);
@@ -1360,7 +1362,7 @@ public sealed partial class GpuCommandInterpreter
         RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.Other, destination.Length);
         if (!_host.TryReadGuestOperand(address, destination))
         {
-            throw _host.Fatal($"The command stream cannot read guest memory: address=0x{address:X16} size={destination.Length}.");
+            throw GuestReadFatal(address, (ulong)destination.Length);
         }
     }
 

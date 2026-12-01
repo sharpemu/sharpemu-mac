@@ -43,6 +43,8 @@ public class ManagedCommandStreamHost : ICommandStreamHost
 
     public virtual bool TryReadGuest(ulong address, Span<byte> destination) => Memory.TryRead(address, destination);
 
+    public virtual string DescribeGuestRead(ulong address, ulong size) => Memory.DescribeReadRange(address, size);
+
     public virtual bool TryWriteGuest(ulong address, ReadOnlySpan<byte> source, string kind = "WRITE_BYTES") => Memory.TryWrite(address, source);
     public virtual void ExecuteGuestMemoryOperation(Action operation, string kind = "MEMORY_OPERATION", ulong address = 0, ulong bytes = 0, ulong value = 0) => operation();
     public virtual void ExecuteCommandMemoryOperation(CommandMemoryOperation operation) =>
