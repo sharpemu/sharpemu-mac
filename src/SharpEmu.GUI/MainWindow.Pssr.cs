@@ -14,14 +14,14 @@ public partial class MainWindow
         LocalizedChoice.FromKey("PS5Pro", "Options.Console.Model.Ps5Pro"),
     ];
 
-    private readonly LocalizedChoice[] _pssrUpscalerChoices =
-    [
-        LocalizedChoice.FromKey("Auto", "Options.Pssr.Upscaler.Auto"),
-        LocalizedChoice.FromKey("Dlss", "Options.Pssr.Upscaler.Dlss"),
-        LocalizedChoice.FromKey("Fsr", "Options.Pssr.Upscaler.Fsr"),
-        LocalizedChoice.FromKey("Xess", "Options.Pssr.Group.Xess"),
-        LocalizedChoice.FromKey("Basic", "Options.Pssr.Upscaler.Basic"),
-    ];
+    // The upscalers this OS has (PssrUpscalerChoices.For): MetalFX and basic on macOS, DLSS/FSR/XeSS and basic elsewhere.
+    private readonly LocalizedChoice[] _pssrUpscalerChoices = PssrUpscalerChoices.For(OperatingSystem.IsMacOS())
+        .Select(value => LocalizedChoice.FromKey(value, value switch
+        {
+            PssrUpscalerChoices.Xess => "Options.Pssr.Group.Xess",
+            _ => "Options.Pssr.Upscaler." + value,
+        }))
+        .ToArray();
 
     private void InitializePssrControls()
     {
@@ -35,9 +35,15 @@ public partial class MainWindow
         };
         PssrUpscalerBox.SelectionChanged += (_, _) =>
         {
-            _settings.PssrUpscaler = SelectedComboText(PssrUpscalerBox, "Auto");
+            // A value saved on another OS is shown as what it acts as here; it is only replaced when the user picks.
+            var selected = SelectedComboText(PssrUpscalerBox, PssrUpscalerChoices.Auto);
+            if (!string.Equals(selected, PssrUpscalerChoices.Effective(_settings.PssrUpscaler, OperatingSystem.IsMacOS()), StringComparison.Ordinal))
+            {
+                _settings.PssrUpscaler = selected;
+                ScheduleSettingsSave();
+            }
+
             UpdatePssrAutoChoice();
-            ScheduleSettingsSave();
         };
         DlssInstallButton.Click += async (_, _) => await InstallUpscalerAsync(SuperResolutionBackend.Dlss);
         StreamlineDownloadButton.Click += (_, _) => OpenWebPage(DlssRuntimeFiles.StreamlineReleasesUrl);
@@ -64,6 +70,17 @@ public partial class MainWindow
             UpdateXessFilesStatus();
         };
         DlssInstallButton.IsVisible = FsrInstallButton.IsVisible = XessInstallButton.IsVisible = UpscalerInstaller.IsSupported;
+        // macOS has MetalFX, built into the OS: no DLSS/FSR/XeSS runtimes to find, download or install.
+        var vendorRuntimes = !OperatingSystem.IsMacOS();
+        PssrDlssHeader.IsVisible = PssrDlssGroup.IsVisible = vendorRuntimes;
+        PssrFsrHeader.IsVisible = PssrFsrGroup.IsVisible = vendorRuntimes;
+        PssrXessHeader.IsVisible = PssrXessGroup.IsVisible = vendorRuntimes;
+        if (OperatingSystem.IsMacOS())
+        {
+            PssrUpscalerRow.Bind(SettingRow.DescriptionProperty, LocalizedBinding("Options.Pssr.Upscaler.Desc.Mac"));
+            PssrAutoChoiceRow.Bind(SettingRow.LabelProperty, LocalizedBinding("Options.Pssr.AutoChoice.Label.Mac"));
+        }
+
         UpdateUpscalerInstallButtons();
     }
 
@@ -74,7 +91,9 @@ public partial class MainWindow
     private void ApplyPssrSettingsToControls()
     {
         ConsoleModelBox.SelectedIndex = ChoiceIndex(_settings.ConsoleModel, _consoleModelChoices.Select(choice => choice.Value).ToArray());
-        PssrUpscalerBox.SelectedIndex = ChoiceIndex(_settings.PssrUpscaler, _pssrUpscalerChoices.Select(choice => choice.Value).ToArray());
+        PssrUpscalerBox.SelectedIndex = ChoiceIndex(
+            PssrUpscalerChoices.Effective(_settings.PssrUpscaler, OperatingSystem.IsMacOS()),
+            _pssrUpscalerChoices.Select(choice => choice.Value).ToArray());
         UpdatePssrAvailability();
         UpdateDlssFilesStatus();
         UpdateFsrFilesStatus();
@@ -95,6 +114,22 @@ public partial class MainWindow
         var localization = Localization.Instance;
         var gpu = SharpEmu.Logging.HostSystemInfo.GpuName;
         var vendor = SharpEmu.Logging.HostSystemInfo.GpuVendor;
+        if (OperatingSystem.IsMacOS())
+        {
+            // The Metal backend's own choice for Auto (SuperResolutionSettings.Choose with metal: true): MetalFX
+            // temporal, or basic when SHARPEMU_METAL_V2_METALFX=0. Every Apple silicon GPU has MetalFX.
+            var metalBackend = SuperResolutionSettings.Choose(SuperResolutionUpscaler.Auto, vendor, metal: true, SuperResolutionSettings.MetalFxAllowed);
+            var known = !string.IsNullOrWhiteSpace(gpu) && !string.Equals(gpu, "unknown", StringComparison.OrdinalIgnoreCase);
+            PssrAutoChoiceRow.Description = metalBackend == SuperResolutionBackend.MetalFxTemporal
+                ? localization.Format("Options.Pssr.AutoChoice.MetalFx", known ? gpu : "Apple silicon")
+                : localization.Get("Options.Pssr.AutoChoice.MetalFxOff");
+            PssrAutoChoiceIcon.Text = metalBackend == SuperResolutionBackend.MetalFxTemporal ? "check_circle" : "info";
+            PssrAutoChoiceIcon.Foreground = metalBackend == SuperResolutionBackend.MetalFxTemporal ? SuccessLineBrush : WarningLineBrush;
+            PssrAutoChoiceIcon.IsVisible = true;
+            DlssVendorNotice.IsVisible = false;
+            return;
+        }
+
         var backend = SuperResolutionSettings.Choose(SuperResolutionUpscaler.Auto, vendor);
         // An Apple GPU means macOS, where Auto is MetalFX; there is no DLSS/FSR sentence for it.
         PssrAutoChoiceRow.Description = vendor is SharpEmu.Logging.HostGpuVendor.Unknown or SharpEmu.Logging.HostGpuVendor.Apple
@@ -114,6 +149,7 @@ public partial class MainWindow
         PssrProOnlyNotice.IsVisible = !pro;
         PssrGeneralGroup.IsEnabled = pro;
         PssrDlssGroup.IsEnabled = pro;
+        PssrDlssHeader.Opacity = PssrFsrHeader.Opacity = PssrXessHeader.Opacity = pro ? 1 : 0.5;
         PssrFsrGroup.IsEnabled = pro;
         PssrXessGroup.IsEnabled = pro;
         PssrGeneralGroup.Opacity = pro ? 1 : 0.5;

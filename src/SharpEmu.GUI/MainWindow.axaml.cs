@@ -416,10 +416,7 @@ public partial class MainWindow : Window
             _settings.CheckForUpdatesOnStartup = AutoUpdateToggle.IsChecked == true;
             ScheduleSettingsSave();
         };
-        SandboxRow.IsVisible = OperatingSystem.IsWindows();
-        SandboxToggle.IsCheckedChanged += (_, _) => OnSandboxToggleChanged();
-        SandboxCleanupRow.IsVisible = OperatingSystem.IsWindows();
-        SandboxCleanupButton.Click += (_, _) => OnSandboxCleanupClicked();
+        InitializeSandboxControls();
         InitializeThemeControls();
         ConsoleLanguageBox.SelectionChanged += (_, _) =>
         {
@@ -3143,6 +3140,7 @@ public partial class MainWindow : Window
         FlushPendingConsoleLines();
         FlushAllPendingConsoleLines();
         CompileNotice.Dismiss();
+        var sandboxExplained = EndSandboxRun(exitCode);
         _isRunning = false;
         _isStopping = false;
         _emulator?.Dispose();
@@ -3172,7 +3170,8 @@ public partial class MainWindow : Window
         CloseFileLogSoon();
 
         // With the console out of sight, a failure would otherwise pass without a word.
-        if (exitCode != 0 && !stoppedByUser && !ConsolePanel.IsVisible && _consoleWindow is null)
+        // A launch the sandbox refused has its own sheet (EndSandboxRun).
+        if (exitCode != 0 && !stoppedByUser && !sandboxExplained && !ConsolePanel.IsVisible && _consoleWindow is null)
         {
             ShowLaunchFailed(_runningGameName ?? string.Empty, exitCode, meaning);
         }
@@ -3206,6 +3205,7 @@ public partial class MainWindow : Window
         process.OutputReceived += OnEmulatorOutput;
         process.Exited += code => Dispatcher.UIThread.Post(() => OnEmulatorExited(code));
         process.SandboxActionBlocked += () => Dispatcher.UIThread.Post(ShowSandboxBlockedWarning);
+        BeginSandboxRun(launch, process.SandboxEnabled);
 
         try
         {
@@ -3227,6 +3227,7 @@ public partial class MainWindow : Window
             AppendConsoleLine(
                 Localization.Instance.Format("Launch.Command", launch.EbootPath),
                 DimLineBrush);
+            StartSandboxDenyMonitor(process.ProcessId);
         }
         catch (Exception exception)
         {
@@ -3278,6 +3279,8 @@ public partial class MainWindow : Window
             var ebootPath = _runningEbootPath;
             Dispatcher.UIThread.Post(() => ShowTrophyToast(notice, ebootPath));
         }
+
+        ObserveSandboxLine(line);
 
         if (SharpEmu.HLE.HostCompileStallLog.TryParse(line, out var held))
         {

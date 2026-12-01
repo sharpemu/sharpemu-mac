@@ -14,14 +14,17 @@ namespace SharpEmu.GUI;
 /// </summary>
 public static class EmulatorLaunchVariables
 {
-    public static IReadOnlyDictionary<string, string?> Build(GuiSettings settings) =>
+    public static IReadOnlyDictionary<string, string?> Build(GuiSettings settings) => Build(settings, OperatingSystem.IsMacOS());
+
+    // macOS: the value the Metal backend acts on (a DLSS/FSR/XeSS choice saved on another OS runs as MetalFX temporal);
+    // elsewhere a MetalFX choice saved on a Mac runs as Auto, as the Vulkan backend reads it.
+    internal static IReadOnlyDictionary<string, string?> Build(GuiSettings settings, bool macOS) =>
         new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
             [LaunchConfiguration.DefaultProfileVariable] = GuiSettings.NormalizeDefaultProfile(settings.DefaultProfile),
             [OverlayPalette.EnvironmentVariable] = LauncherThemes.EmulatorPalette(settings),
             [OverlayText.LanguageVariable] = EmulatorOverlayText.Language(settings),
             [OverlayText.StringsVariable] = EmulatorOverlayText.Strings(settings),
-            // ApplicationSettings.Load normalizes the choice to Auto/Dlss/Fsr/Xess/Basic.
-            [SuperResolutionSettings.UpscalerVariable] = settings.PssrUpscaler.ToLowerInvariant(),
+            [SuperResolutionSettings.UpscalerVariable] = PssrUpscalerChoices.VariableValue(settings.PssrUpscaler, macOS),
         };
 }

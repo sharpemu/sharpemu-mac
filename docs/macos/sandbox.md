@@ -51,7 +51,14 @@ logged once as `[SANDBOX][WARN] blocked access to <path>`, up to 50 paths (`Sand
 logs every denial to the unified log:
 `log stream --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "SharpEmu"'`.
 
-`--sandbox-cleanup` only removes `user/sandbox-temp`. Seatbelt writes no grants or profiles to disk, so nothing else
+The launcher reads both for a sandboxed game. It streams the unified log (no extra privileges needed) for the
+emulator process and its children, and lists each refusal once in its console, up to 50. A program the game could
+not start, and the first file the game itself was refused, each raise a short notice over the game window, once per
+run. The game keeps running. At exit the console gives the count. A launch that fails because of the sandbox gets a
+sheet that names the cause: exit 5 (the plan could not be set up, or `SHARPEMU_GPU_PROCESS=0`) or exit 3 (macOS
+refused the profile, or the GPU host was not running when the game was confined).
+
+`--sandbox-cleanup` only removes `user/sandbox-temp`. The launcher's "Clear sandbox files" button runs it. Seatbelt writes no grants or profiles to disk, so nothing else
 is left behind.
 
 ## Proof without a game

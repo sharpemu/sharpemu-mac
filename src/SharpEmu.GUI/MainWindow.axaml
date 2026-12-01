@@ -1624,11 +1624,17 @@ SPDX-License-Identifier: GPL-2.0-or-later
                       <local:SettingRow x:Name="PssrAutoChoiceRow"
                                         Classes="optionRow"
                                         Label="{Binding [Options.Pssr.AutoChoice.Label], Source={x:Static local:Localization.Instance}}"
-                                        Description="" />
+                                        Description="">
+                        <!-- macOS: whether Auto gets MetalFX here (shown by MainWindow.Pssr.cs). -->
+                        <TextBlock x:Name="PssrAutoChoiceIcon"
+                                   Classes="materialSymbol"
+                                   IsVisible="False"
+                                   VerticalAlignment="Center" />
+                      </local:SettingRow>
                     </StackPanel>
                   </Border>
 
-                  <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Dlss], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                  <TextBlock x:Name="PssrDlssHeader" Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Dlss], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
                   <Border x:Name="PssrDlssGroup" Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow x:Name="DlssFilesRow"
@@ -1683,7 +1689,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                     </StackPanel>
                   </Border>
 
-                  <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Fsr], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                  <TextBlock x:Name="PssrFsrHeader" Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Fsr], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
                   <Border x:Name="PssrFsrGroup" Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow Classes="optionRow"
@@ -1715,7 +1721,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                     </StackPanel>
                   </Border>
 
-                  <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Xess], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                  <TextBlock x:Name="PssrXessHeader" Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Xess], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
                   <Border x:Name="PssrXessGroup" Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow Classes="optionRow"
@@ -2136,7 +2142,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                       IsChecked="True" />
                       </local:SettingRow>
 
-                      <!-- Windows only: IsVisible is cleared in code-behind elsewhere. -->
+                      <!-- Windows and macOS: hidden in code-behind elsewhere. Label and description are swapped for the
+                           macOS wording in MainWindow.Sandbox.cs. -->
                       <local:SettingRow x:Name="SandboxRow"
                                         Classes="optionRow"
                                         Label="{Binding [Options.Sandbox.Label], Source={x:Static local:Localization.Instance}}"
@@ -2151,8 +2158,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                         Label="{Binding [Options.SandboxCleanup.Label], Source={x:Static local:Localization.Instance}}"
                                         Description="{Binding [Options.SandboxCleanup.Desc], Source={x:Static local:Localization.Instance}}">
                         <Button x:Name="SandboxCleanupButton"
-                                Classes="ghost"
-                                Content="{Binding [Options.SandboxCleanup.Button], Source={x:Static local:Localization.Instance}}" />
+                                Classes="optionAction">
+                          <TextBlock Text="{Binding [Options.SandboxCleanup.Button], Source={x:Static local:Localization.Instance}}"
+                                     VerticalAlignment="Center" />
+                        </Button>
                       </local:SettingRow>
                     </StackPanel>
                   </Border>
