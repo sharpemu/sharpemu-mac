@@ -96,7 +96,8 @@ public partial class MainWindow
         var gpu = SharpEmu.Logging.HostSystemInfo.GpuName;
         var vendor = SharpEmu.Logging.HostSystemInfo.GpuVendor;
         var backend = SuperResolutionSettings.Choose(SuperResolutionUpscaler.Auto, vendor);
-        PssrAutoChoiceRow.Description = vendor == SharpEmu.Logging.HostGpuVendor.Unknown
+        // An Apple GPU means macOS, where Auto is MetalFX; there is no DLSS/FSR sentence for it.
+        PssrAutoChoiceRow.Description = vendor is SharpEmu.Logging.HostGpuVendor.Unknown or SharpEmu.Logging.HostGpuVendor.Apple
             ? localization.Get("Options.Pssr.AutoChoice.Unknown")
             : localization.Format(backend == SuperResolutionBackend.Dlss ? "Options.Pssr.AutoChoice.Dlss" : "Options.Pssr.AutoChoice.Fsr", gpu);
         var nvidiaMissing = vendor is SharpEmu.Logging.HostGpuVendor.Amd or SharpEmu.Logging.HostGpuVendor.Intel;

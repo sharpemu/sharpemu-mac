@@ -124,6 +124,121 @@ public sealed class MeshIndexAssemblyTests
         Assert.Equal(values.Where(value => value != restartIndex).Select(value => value + 2u).ToArray(), output.AsSpan(0, count).ToArray());
     }
 
+    public static TheoryData<int, int> PathsAndLengths()
+    {
+        var data = new TheoryData<int, int>();
+        // Around the 128-bit (8 ushort / 4 uint) and 256-bit (16 / 8) widths, and a length that runs every loop:
+        // 256-bit body, one 128-bit step, scalar tail.
+        int[] lengths = [0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 63, 64, 65, 16 + 8 + 3, 1000];
+        foreach (var path in Enum.GetValues<WidenPath>())
+        {
+            foreach (var length in lengths)
+            {
+                data.Add((int)path, length);
+            }
+        }
+
+        return data;
+    }
+
+    // Every path runs on any host: a path the JIT does not accelerate still computes in software, so the arm64 test
+    // host checks the 256-bit loop's results too. PreferredPath is the one the draw path takes on this host.
+    [Theory]
+    [MemberData(nameof(PathsAndLengths))]
+    public void EveryWideningPathMatchesTheScalarResult(int pathValue, int length)
+    {
+        // WidenPath is internal, so the theory carries it as an int.
+        var path = (WidenPath)pathValue;
+        var random = new System.Random(length * 31 + (int)path);
+        var shorts = new ushort[length];
+        var words = new uint[length];
+        for (var index = 0; index < length; index++)
+        {
+            shorts[index] = (ushort)random.Next(0, 65536);
+            words[index] = (uint)random.NextInt64(0, 1L << 32);
+        }
+
+        foreach (var bias in new[] { 0u, 5u, unchecked((uint)-3), 0x8000_0000u })
+        {
+            var widened = Enumerable.Repeat(0xDEADBEEFu, length + 1).ToArray();
+            MeshIndexAssembly.WidenShorts(shorts, widened, bias, path);
+            Assert.Equal(shorts.Select(value => unchecked(value + bias)).Append(0xDEADBEEFu).ToArray(), widened);
+
+            var biased = Enumerable.Repeat(0xDEADBEEFu, length + 1).ToArray();
+            MeshIndexAssembly.AddBias(words, biased, bias, path);
+            Assert.Equal(words.Select(value => unchecked(value + bias)).Append(0xDEADBEEFu).ToArray(), biased);
+        }
+    }
+
+    [Fact]
+    public void ThisHostTakesAHardwareVectorPath()
+    {
+        var expected = System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated ? WidenPath.Vector256 :
+            System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated ? WidenPath.Vector128 : WidenPath.Scalar;
+        Assert.Equal(expected, MeshIndexAssembly.PreferredPath);
+        // Apple silicon (NEON) and x64 under Rosetta 2 (SSE, no AVX) both accelerate 128-bit vectors.
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.Equal(WidenPath.Vector128, MeshIndexAssembly.PreferredPath);
+        }
+    }
+
+    public static TheoryData<uint, int, bool> WidthsLengthsAndRestarts()
+    {
+        var data = new TheoryData<uint, int, bool>();
+        foreach (var width in new[] { 2u, 4u })
+        {
+            foreach (var length in new[] { 3, 6, 9, 12, 15, 18, 24, 27, 33, 48, 51, 66, 300 })
+            {
+                data.Add(width, length, false);
+                data.Add(width, length, true);
+            }
+        }
+
+        return data;
+    }
+
+    // The public entry points: restart-free lists take the vector pass, a restart value anywhere sends the whole list
+    // to the scalar loop. Both must agree with a straightforward reference.
+    [Theory]
+    [MemberData(nameof(WidthsLengthsAndRestarts))]
+    public void ListsAroundTheVectorWidthsMatchTheReference(uint width, int length, bool withRestart)
+    {
+        var restartIndex = width == 2 ? ushort.MaxValue : uint.MaxValue;
+        var values = Values(length + 1);
+        if (withRestart)
+        {
+            values[length / 2] = restartIndex;
+        }
+
+        var bytes = Encode(values, width);
+        var kept = values.Where(value => value != restartIndex).Select(value => unchecked(value - 7u)).ToArray();
+
+        var points = new uint[values.Length];
+        var count = MeshIndexAssembly.ExpandPoints(bytes, points, width, -7, true, restartIndex);
+        Assert.Equal(kept, points.AsSpan(0, count).ToArray());
+
+        var expectedTriangles = new List<uint>();
+        var segment = new List<uint>();
+        foreach (var value in values)
+        {
+            if (value == restartIndex)
+            {
+                segment.Clear();
+                continue;
+            }
+
+            segment.Add(unchecked(value - 7u));
+            if (segment.Count == 3)
+            {
+                expectedTriangles.AddRange(segment);
+                segment.Clear();
+            }
+        }
+
+        Assert.Equal(expectedTriangles, ExpandTriangles(bytes, width, -7, false, true, restartIndex));
+    }
+
     private static uint[] Values(int count) =>
         Enumerable.Range(0, count).Select(index => (uint)(index * 7919 % 60000)).ToArray();
 

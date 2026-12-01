@@ -137,14 +137,28 @@ internal static class MeshIndexAssembly
         return false;
     }
 
-    private static void WidenShorts(ReadOnlySpan<ushort> source, Span<uint> destination, uint bias)
+    // The widest path the JIT lowers to hardware here: AVX2 on a native x64 host, NEON on arm64 (the GPU host) and
+    // SSE under Rosetta 2, which has no AVX. Each wider path finishes with the narrower ones, then the scalar tail.
+    internal static WidenPath PreferredPath =>
+        Vector256.IsHardwareAccelerated ? WidenPath.Vector256 :
+        Vector128.IsHardwareAccelerated ? WidenPath.Vector128 : WidenPath.Scalar;
+
+    private static void WidenShorts(ReadOnlySpan<ushort> source, Span<uint> destination, uint bias) =>
+        WidenShorts(source, destination, bias, PreferredPath);
+
+    private static void AddBias(ReadOnlySpan<uint> source, Span<uint> destination, uint bias) =>
+        AddBias(source, destination, bias, PreferredPath);
+
+    internal static void WidenShorts(ReadOnlySpan<ushort> source, Span<uint> destination, uint bias, WidenPath path)
     {
+        if (destination.Length < source.Length)
+            throw new ArgumentException("The index output is too small.", nameof(destination));
         var index = 0;
-        if (Vector256.IsHardwareAccelerated)
+        ref var input = ref MemoryMarshal.GetReference(source);
+        ref var result = ref MemoryMarshal.GetReference(destination);
+        if (path == WidenPath.Vector256)
         {
             var offset = Vector256.Create(bias);
-            ref var input = ref MemoryMarshal.GetReference(source);
-            ref var result = ref MemoryMarshal.GetReference(destination);
             for (; index <= source.Length - Vector256<ushort>.Count; index += Vector256<ushort>.Count)
             {
                 var (lower, upper) = Vector256.Widen(Vector256.LoadUnsafe(ref input, (nuint)index));
@@ -153,23 +167,14 @@ internal static class MeshIndexAssembly
             }
         }
 
-        for (; index < source.Length; index++)
+        if (path >= WidenPath.Vector128)
         {
-            destination[index] = unchecked(source[index] + bias);
-        }
-    }
-
-    private static void AddBias(ReadOnlySpan<uint> source, Span<uint> destination, uint bias)
-    {
-        var index = 0;
-        if (Vector256.IsHardwareAccelerated)
-        {
-            var offset = Vector256.Create(bias);
-            ref var input = ref MemoryMarshal.GetReference(source);
-            ref var result = ref MemoryMarshal.GetReference(destination);
-            for (; index <= source.Length - Vector256<uint>.Count; index += Vector256<uint>.Count)
+            var offset = Vector128.Create(bias);
+            for (; index <= source.Length - Vector128<ushort>.Count; index += Vector128<ushort>.Count)
             {
-                (Vector256.LoadUnsafe(ref input, (nuint)index) + offset).StoreUnsafe(ref result, (nuint)index);
+                var (lower, upper) = Vector128.Widen(Vector128.LoadUnsafe(ref input, (nuint)index));
+                (lower + offset).StoreUnsafe(ref result, (nuint)index);
+                (upper + offset).StoreUnsafe(ref result, (nuint)(index + Vector128<uint>.Count));
             }
         }
 
@@ -178,4 +183,42 @@ internal static class MeshIndexAssembly
             destination[index] = unchecked(source[index] + bias);
         }
     }
+
+    internal static void AddBias(ReadOnlySpan<uint> source, Span<uint> destination, uint bias, WidenPath path)
+    {
+        if (destination.Length < source.Length)
+            throw new ArgumentException("The index output is too small.", nameof(destination));
+        var index = 0;
+        ref var input = ref MemoryMarshal.GetReference(source);
+        ref var result = ref MemoryMarshal.GetReference(destination);
+        if (path == WidenPath.Vector256)
+        {
+            var offset = Vector256.Create(bias);
+            for (; index <= source.Length - Vector256<uint>.Count; index += Vector256<uint>.Count)
+            {
+                (Vector256.LoadUnsafe(ref input, (nuint)index) + offset).StoreUnsafe(ref result, (nuint)index);
+            }
+        }
+
+        if (path >= WidenPath.Vector128)
+        {
+            var offset = Vector128.Create(bias);
+            for (; index <= source.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                (Vector128.LoadUnsafe(ref input, (nuint)index) + offset).StoreUnsafe(ref result, (nuint)index);
+            }
+        }
+
+        for (; index < source.Length; index++)
+        {
+            destination[index] = unchecked(source[index] + bias);
+        }
+    }
+}
+
+internal enum WidenPath
+{
+    Scalar,
+    Vector128,
+    Vector256,
 }

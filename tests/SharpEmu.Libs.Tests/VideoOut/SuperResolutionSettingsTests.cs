@@ -24,7 +24,7 @@ public sealed class SuperResolutionSettingsTests
         Assert.Equal(expected, SuperResolutionSettings.Parse(SuperResolutionSettings.ToVariableValue(expected)));
     }
 
-    // Apple GPUs report no PC vendor (HostGpuVendor.Unknown): on Metal, auto must not become DLSS.
+    // On Metal (an Apple GPU, or an unknown vendor), auto must not become DLSS.
     [Theory]
     [InlineData(SuperResolutionUpscaler.Auto, SuperResolutionBackend.MetalFxTemporal)]
     [InlineData(SuperResolutionUpscaler.MetalFxTemporal, SuperResolutionBackend.MetalFxTemporal)]
@@ -36,6 +36,7 @@ public sealed class SuperResolutionSettingsTests
     public void OnMetalTheChoiceIsMetalFxOrBasic(SuperResolutionUpscaler requested, SuperResolutionBackend expected)
     {
         Assert.Equal(expected, SuperResolutionSettings.Choose(requested, HostGpuVendor.Unknown, metal: true));
+        Assert.Equal(expected, SuperResolutionSettings.Choose(requested, HostGpuVendor.Apple, metal: true));
     }
 
     [Theory]
@@ -54,6 +55,7 @@ public sealed class SuperResolutionSettingsTests
     [InlineData(HostGpuVendor.Nvidia, SuperResolutionBackend.Dlss)]
     [InlineData(HostGpuVendor.Amd, SuperResolutionBackend.Fsr)]
     [InlineData(HostGpuVendor.Intel, SuperResolutionBackend.Fsr)]
+    [InlineData(HostGpuVendor.Apple, SuperResolutionBackend.Fsr)]
     public void ElsewhereAutoKeepsUpstreamsVendorChoiceAndAMetalFxChoiceIsReadAsAuto(HostGpuVendor vendor, SuperResolutionBackend expected)
     {
         Assert.Equal(expected, SuperResolutionSettings.Choose(SuperResolutionUpscaler.Auto, vendor, metal: false));

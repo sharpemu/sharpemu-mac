@@ -18,6 +18,9 @@ public static class GcFootprint
         memory.TotalPhysicalBytes is > 0 and <= SmallHostBytes ||
         memory.AvailablePhysicalBytes is >= 0 and <= LowAvailableBytes;
 
+    // Windows: GlobalMemoryStatusEx. macOS: hw.memsize and host_statistics64 free + file-backed pages
+    // (HostSystemInfo). Only the decision reads it there; ChildDefaults stays unused on macOS, whose GC settings come
+    // from the bundle's LSEnvironment and GpuProcessLauncher.
     public static HostMemoryAvailability ReadMemory()
     {
         if (!OperatingSystem.IsLinux()) return HostSystemInfo.GetMemoryAvailability();
