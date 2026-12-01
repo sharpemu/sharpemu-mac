@@ -282,12 +282,15 @@ public class MacControllerAudioDeviceTests
         using (stream)
         {
             // 200 ms of silence: past the 60 ms default cap, well under the 682 ms this cap allows, so it queues
-            // without waiting.
+            // without waiting. Whether a submission waited is read from the stream: elapsed time said it only by a
+            // 150 ms bound that a loaded runner overran (222 ms) without any wait, and that a 60 ms cap (a ~140 ms
+            // drain) would have met.
+            var core = Assert.IsType<MacCoreAudioStream>(stream);
+            Assert.Equal(256 * 1024 / (2 * sizeof(float)), core.MaximumQueuedFrames);
             var silence = new byte[48000 / 5 * 2 * sizeof(float)];
-            var watch = Stopwatch.StartNew();
             Assert.True(stream.Submit(silence));
             Assert.True(stream.Submit(silence));
-            Assert.True(watch.ElapsedMilliseconds < 150, $"submits waited {watch.ElapsedMilliseconds} ms");
+            Assert.Equal(0, core.WaitedSubmissions);
             Assert.True(stream.QueuedMilliseconds > 150, $"queued {stream.QueuedMilliseconds} ms");
         }
     }

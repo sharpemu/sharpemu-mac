@@ -62,16 +62,19 @@ internal sealed unsafe class MetalPassRig : IDisposable
 
     public static bool IsInteger(GpuFormat format) => format == GpuFormat.R32Uint;
 
-    public Target MakeTarget(ulong address, GpuFormat format, uint width, uint height)
+    /// <summary>A linear colour target; with <paramref name="layers"/> above one, a 2D array whose
+    /// layers follow each other in guest memory, bound whole as a layered attachment.</summary>
+    public Target MakeTarget(ulong address, GpuFormat format, uint width, uint height, uint layers = 1)
     {
-        var bytes = width * height * BytesPerPixel(format);
+        var layerBytes = width * height * BytesPerPixel(format);
+        var bytes = layerBytes * layers;
         var description = ImageDescription.Create();
         description.Data = new GuestSpan(address, bytes);
         description.PixelFormat = format;
         description.GuestFormat = GuestFormat(format);
         description.Type = GuestImageType.Color2D;
         description.Extent = new GpuExtent3D(width, height, 1);
-        description.Resources = new SubresourceCount(1, 1);
+        description.Resources = new SubresourceCount(1, layers);
         description.Pitch = width;
         description.BytesPerBlock = (uint)BytesPerPixel(format);
         description.Samples = 1;
@@ -80,9 +83,9 @@ internal sealed unsafe class MetalPassRig : IDisposable
         var view = ImageViewDescription.Default with
         {
             Format = format,
-            Type = GpuImageViewType.Type2D,
+            Type = layers > 1 ? GpuImageViewType.Type2DArray : GpuImageViewType.Type2D,
             Aspect = GpuImageAspect.ColorBit,
-            LayerCount = 1,
+            LayerCount = layers,
             Usage = GpuImageUsage.ColorAttachmentBit,
         };
         var request = new ImageRequest(description, view, ImageRole.ColorTarget);
@@ -103,15 +106,16 @@ internal sealed unsafe class MetalPassRig : IDisposable
     /// the geometry engine's merged stages draw.
     /// <paramref name="discardWhen"/>, an MSL condition on <c>in.position</c>, discards the
     /// fragments it holds for.
+    /// With <paramref name="layer"/> the vertex program writes that render target array index.
     public PipelineHandle Pipeline(
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
-        string? discardWhen = null) =>
-        Host.CreateGraphicsPipeline(PipelineDescription(formats, outputs, left, right, knownPositions, mesh, discardWhen));
+        string? discardWhen = null, uint? layer = null) =>
+        Host.CreateGraphicsPipeline(PipelineDescription(formats, outputs, left, right, knownPositions, mesh, discardWhen, layer));
 
     /// <summary>The description <see cref="Pipeline"/> creates, with its programs' modules made.</summary>
     public GraphicsPipelineDescription PipelineDescription(
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
-        string? discardWhen = null)
+        string? discardWhen = null, uint? layer = null)
     {
         var id = _nextProgram;
         _nextProgram += 2;
@@ -121,6 +125,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
             struct Gen5VsOut
             {
                 float4 sharpemu_position [[position]];
+            {{(layer is null ? string.Empty : "    uint sharpemu_layer [[render_target_array_index]];")}}
             };
 
             vertex Gen5VsOut gen5_vs(uint sharpemu_vertex_id [[vertex_id]], uint sharpemu_instance_id [[instance_id]])
@@ -130,6 +135,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
                     float2({{F(left)}}, 1.0f), float2({{F(right)}}, -1.0f), float2({{F(right)}}, 1.0f) };
                 Gen5VsOut sharpemu_out = {};
                 sharpemu_out.sharpemu_position = float4(corners[sharpemu_vertex_id], 0.5f, 1.0f);
+                {{(layer is null ? string.Empty : $"sharpemu_out.sharpemu_layer = {layer}u;")}}
                 return sharpemu_out;
             }
             """;
@@ -207,7 +213,8 @@ internal sealed unsafe class MetalPassRig : IDisposable
         var vertex = new ShaderProgram(id, Host.CreateShaderModule(
             new MetalCompiledGuestShader(new Gen5MslShader(
                 vertexSource, mesh ? "gen5_ms" : "gen5_vs", mesh ? Gen5MslStage.Mesh : Gen5MslStage.Vertex, 1,
-                MeshInfo: mesh ? new Gen5MslMeshInfo(32, 1, 6, 2, 3, Gen5MslMeshTopology.Triangle, 0, 0, 1, false) : null)
+                MeshInfo: mesh ? new Gen5MslMeshInfo(32, 1, 6, 2, 3, Gen5MslMeshTopology.Triangle, 0, 0, 1, false) : null,
+                WritesLayer: layer is not null)
             {
                 ConstantPositions = knownPositions
                     ? [left, -1f, 0.5f, 1f, right, -1f, 0.5f, 1f, left, 1f, 0.5f, 1f,
@@ -256,7 +263,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
     /// binds what else the draw needs (vertex buffers, the stages a variant lookup reads) after the reset.</summary>
     public void Draw(
         PipelineHandle pipeline, ReadOnlySpan<Target> targets, MetalRenderHost.MetalStageBindings? stage = null,
-        Action<MetalRenderHost>? bind = null)
+        Action<MetalRenderHost>? bind = null, uint layers = 1)
     {
         var host = Host;
         host.ResetBindings();
@@ -278,7 +285,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
         {
             Width = targets[0].Width,
             Height = targets[0].Height,
-            Layers = 1,
+            Layers = layers,
             ColorAttachmentCount = (uint)targets.Length,
             Samples = 1,
         };

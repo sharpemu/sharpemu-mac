@@ -32,7 +32,8 @@ internal static partial class GuestRedZonePatcher
         int UnrelocatableSites,
         int NonLoopSites,
         int LockedSites = 0,
-        int LockedNonLoopSites = 0);
+        int LockedNonLoopSites = 0,
+        int JumpTableBudgetRefusals = 0);
 
     /// <summary>
     /// A trampoline range reserved for the spin-nap pass before the red-zone pass runs
@@ -70,15 +71,22 @@ internal static partial class GuestRedZonePatcher
         ReadOnlySpan<byte> probeCode,
         string moduleName,
         ReadOnlySpan<byte> lockedProbeCode = default,
-        SpinNapArena? reservedArena = null)
+        SpinNapArena? reservedArena = null,
+        FunctionMap? functionMap = null)
     {
         ArgumentNullException.ThrowIfNull(memory);
         ArgumentNullException.ThrowIfNull(physicalMemory);
         ArgumentNullException.ThrowIfNull(programHeaders);
-        if (probeCode.IsEmpty ||
-            RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
-            !TryDecodeFunctionStarts(memory, programHeaders, imageBase, out var functionStarts))
+        if (probeCode.IsEmpty || RuntimeInformation.ProcessArchitecture != Architecture.X64)
         {
+            return default;
+        }
+
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        functionMap ??= BuildFunctionMap(memory, programHeaders, imageBase);
+        if (functionMap is null)
+        {
+            Console.Error.WriteLine($"[LOADER][WARN] {moduleName} spin-nap skipped: no usable .eh_frame_hdr table.");
             return default;
         }
 
@@ -86,9 +94,11 @@ internal static partial class GuestRedZonePatcher
         var wideShapes = SpinNapRuntime.WideShapesEnabled;
         var lockedAddresses = new HashSet<ulong>();
         var sites = CollectSpinSites(
-            memory, programHeaders, imageBase, functionStarts, includeLocked, wideShapes, lockedAddresses, out var result);
+            memory, functionMap, programHeaders, imageBase, includeLocked, wideShapes, lockedAddresses, out var result,
+            new Progress($"{moduleName} spin-nap scan", functionMap.Total));
         if (sites.Count == 0)
         {
+            LogSpinResult(moduleName, result, null, includeLocked, 0, functionMap, started);
             return result;
         }
 
@@ -106,7 +116,9 @@ internal static partial class GuestRedZonePatcher
         {
             Console.Error.WriteLine(
                 $"[LOADER][WARN] {moduleName} spin-nap: no trampoline range for {sites.Count} sites.");
-            return result with { FailedSites = sites.Count };
+            result = result with { FailedSites = sites.Count };
+            LogSpinResult(moduleName, result, null, includeLocked, 0, functionMap, started);
+            return result;
         }
 
         var arenaAddress = cursor;
@@ -115,7 +127,9 @@ internal static partial class GuestRedZonePatcher
         if (!memory.TryWrite(cursor, probeCode))
         {
             Console.Error.WriteLine($"[LOADER][WARN] {moduleName} spin-nap: could not place the probe.");
-            return result with { FailedSites = sites.Count };
+            result = result with { FailedSites = sites.Count };
+            LogSpinResult(moduleName, result, arenaAddress, includeLocked, 0, functionMap, started);
+            return result;
         }
 
         cursor = AlignUp(cursor + (ulong)probeCode.Length, 16);
@@ -126,7 +140,9 @@ internal static partial class GuestRedZonePatcher
             if (!memory.TryWrite(cursor, lockedProbeCode))
             {
                 Console.Error.WriteLine($"[LOADER][WARN] {moduleName} spin-nap: could not place the locked-op probe.");
-                return result with { FailedSites = sites.Count };
+                result = result with { FailedSites = sites.Count };
+                LogSpinResult(moduleName, result, arenaAddress, includeLocked, 0, functionMap, started);
+                return result;
             }
 
             cursor = AlignUp(cursor + (ulong)lockedProbeCode.Length, 16);
@@ -155,25 +171,54 @@ internal static partial class GuestRedZonePatcher
         }
 
         result = result with { PatchedSites = patched, FailedSites = failed };
+        LogSpinResult(moduleName, result, arenaAddress, includeLocked, lockedPatched, functionMap, started);
+        return result;
+    }
+
+    // Printed on every outcome, with the time the pass took, so a stall or a slow scan shows in the log.
+    private static void LogSpinResult(
+        string moduleName, SpinPatchResult result, ulong? arenaAddress, bool includeLocked, int lockedPatched,
+        FunctionMap functionMap, long started)
+    {
         Console.Error.WriteLine(
             $"[LOADER] {moduleName} spin-nap: functions={result.Functions} pause_sites={result.PauseSites} " +
             $"patched={result.PatchedSites} failed={result.FailedSites} unrelocatable={result.UnrelocatableSites} " +
-            $"non_loop={result.NonLoopSites} arena=0x{arenaAddress:X}" +
+            $"non_loop={result.NonLoopSites} jump_table_budget={result.JumpTableBudgetRefusals} " +
+            $"arena={(arenaAddress is { } arena ? $"0x{arena:X}" : "none")}" +
             (includeLocked
-                ? $" locked_sites={result.LockedSites} locked_patched={lockedPatched} locked_non_loop={result.LockedNonLoopSites}."
-                : "."));
+                ? $" locked_sites={result.LockedSites} locked_patched={lockedPatched} locked_non_loop={result.LockedNonLoopSites}"
+                : "") +
+            $" scanned={functionMap.Total} ms={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}.");
+    }
+
+    // Offline measurement hook: runs the spin pass's site scan (no patching) with the eh_frame starts passed through
+    // thinStarts. Used by the opt-in loader harness test.
+    internal static SpinPatchResult ScanSpinSitesForTest(
+        IVirtualMemory memory, IReadOnlyList<ProgramHeader> programHeaders, ulong imageBase, Func<ulong[], ulong[]>? thinStarts,
+        out int siteCount)
+    {
+        siteCount = 0;
+        if (BuildFunctionMap(memory, programHeaders, imageBase, thinStarts) is not { } functionMap)
+        {
+            return default;
+        }
+
+        var sites = CollectSpinSites(memory, functionMap, programHeaders, imageBase, false, SpinNapRuntime.WideShapesEnabled,
+            new HashSet<ulong>(), out var result);
+        siteCount = sites.Count;
         return result;
     }
 
     private static List<PatchSite> CollectSpinSites(
         IVirtualMemory memory,
+        FunctionMap functionMap,
         IReadOnlyList<ProgramHeader> programHeaders,
         ulong imageBase,
-        IReadOnlyList<ulong> functionStarts,
         bool includeLocked,
         bool wideShapes,
         HashSet<ulong> lockedAddresses,
-        out SpinPatchResult result)
+        out SpinPatchResult result,
+        Progress? progress = null)
     {
         var sites = new List<PatchSite>();
         var functionCount = 0;
@@ -182,32 +227,14 @@ internal static partial class GuestRedZonePatcher
         var nonLoop = 0;
         var lockedSites = 0;
         var lockedNonLoop = 0;
+        var budgetRefusals = 0;
+        var scanned = 0;
         var decoded = new List<DecodedInstruction>();
         var branchTargets = new HashSet<ulong>();
 
-        foreach (var header in programHeaders)
+        foreach (var (segmentStart, segmentEnd, segmentFunctions) in functionMap.Segments)
         {
-            if (header.HeaderType != ProgramHeaderType.Load ||
-                (header.Flags & ProgramHeaderFlags.Execute) == 0 ||
-                header.FileSize == 0 ||
-                header.FileSize > int.MaxValue)
-            {
-                continue;
-            }
-
-            var segmentStart = imageBase + header.VirtualAddress;
-            var segmentEnd = segmentStart + header.FileSize;
-            var segmentFunctions = functionStarts
-                .Where(address => address >= segmentStart && address < segmentEnd)
-                .Distinct()
-                .Order()
-                .ToArray();
-            if (segmentFunctions.Length == 0)
-            {
-                continue;
-            }
-
-            var segmentBytes = GC.AllocateUninitializedArray<byte>((int)header.FileSize);
+            var segmentBytes = GC.AllocateUninitializedArray<byte>(checked((int)(segmentEnd - segmentStart)));
             if (!memory.TryRead(segmentStart, segmentBytes))
             {
                 continue;
@@ -215,11 +242,13 @@ internal static partial class GuestRedZonePatcher
 
             for (var functionIndex = 0; functionIndex < segmentFunctions.Length; functionIndex++)
             {
+                progress?.Report(scanned++);
                 var functionStart = segmentFunctions[functionIndex];
                 var functionEnd = functionIndex + 1 < segmentFunctions.Length
                     ? segmentFunctions[functionIndex + 1]
                     : segmentEnd;
-                if (functionEnd <= functionStart || functionEnd - functionStart > int.MaxValue)
+                if (functionEnd <= functionStart || functionEnd - functionStart > int.MaxValue ||
+                    (!includeLocked && !MayHoldPause(segmentBytes, (int)(functionStart - segmentStart), (int)(functionEnd - functionStart))))
                 {
                     continue;
                 }
@@ -250,8 +279,13 @@ internal static partial class GuestRedZonePatcher
                 // CollectBranchTargets accumulates (the red-zone scan collects across functions).
                 branchTargets.Clear();
                 CollectBranchTargets(decoded, branchTargets);
+                var budget = AnalysisBudget.ForFunction(decoded.Count);
                 var canBorrow = TryCollectJumpTableTargets(
-                    memory, programHeaders, imageBase, decoded, functionStart, functionEnd, branchTargets, wideShapes);
+                    memory, programHeaders, imageBase, decoded, functionStart, functionEnd, branchTargets, budget, wideShapes);
+                if (budget.Exhausted)
+                {
+                    budgetRefusals++;
+                }
 
                 var lastSiteEnd = 0UL;
                 for (var index = 0; index < decoded.Count; index++)
@@ -304,8 +338,35 @@ internal static partial class GuestRedZonePatcher
             }
         }
 
-        result = new SpinPatchResult(functionCount, pauseSites, 0, 0, unrelocatable, nonLoop, lockedSites, lockedNonLoop);
+        result = new SpinPatchResult(functionCount, pauseSites, 0, 0, unrelocatable, nonLoop, lockedSites, lockedNonLoop, budgetRefusals);
         return sites;
+    }
+
+    // Whether the bytes could encode a `pause` (F3 90, with up to 13 other prefixes between): a 90 with an F3 in the
+    // 14 bytes before it. A superset test on the raw bytes, so a function it rules out has no pause to decode.
+    private static bool MayHoldPause(byte[] bytes, int offset, int length)
+    {
+        var span = bytes.AsSpan(offset, length);
+        var from = 0;
+        while (from < span.Length)
+        {
+            var hit = span[from..].IndexOf((byte)0x90);
+            if (hit < 0)
+            {
+                return false;
+            }
+
+            var opcode = from + hit;
+            var window = Math.Min(opcode, 14);
+            if (span.Slice(opcode - window, window).Contains((byte)0xF3))
+            {
+                return true;
+            }
+
+            from = opcode + 1;
+        }
+
+        return false;
     }
 
     // `xchg r,mem` (implicitly locked) or any lock-prefixed read-modify-write.

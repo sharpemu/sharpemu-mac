@@ -3,11 +3,134 @@
 
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using SharpEmu.Libs.VideoOut;
 
 namespace SharpEmu.Libs.Gpu.GpuCommands;
 
 public sealed partial class GpuCommandInterpreter
 {
+    // The SET_BASE packet that set each indirect arguments base, and the submission it ran in (diagnostics only: a base
+    // set by another submission than the draw's names memory that submission's owner may since have unmapped or reused).
+    private (ulong Packet, ulong Submit) _drawIndirectBaseSetBy;
+    private (ulong Packet, ulong Submit) _dispatchIndirectBaseSetBy;
+
+    private string DescribeIndirectBase(bool dispatch)
+    {
+        var (packet, submit) = dispatch ? _dispatchIndirectBaseSetBy : _drawIndirectBaseSetBy;
+        return $"base=0x{(dispatch ? DispatchIndirectArgumentsBase : DrawIndirectArgumentsBase):X16} " +
+            $"base_set_by=0x{packet:X16} base_set_in_submit={submit} submit={SubmitId} queue={QueueId}";
+    }
+
+    // Which buffer the packet is in: the top-level stream (depth 1) or a buffer it calls or chains to, innermost last.
+    private string DescribeCursors()
+    {
+        if (_execution is not { IsEmpty: false } execution)
+        {
+            return " cursors=none";
+        }
+
+        var text = new System.Text.StringBuilder($" depth={execution.Depth} cursors=[");
+        for (var index = 0; index < execution.Depth; index++)
+        {
+            var frame = execution.At(index);
+            text.Append(index == 0 ? "" : ", ").Append(
+                $"{DescribeCursorKind(execution, index)} 0x{frame.Address:X16}+{frame.DwordCount}dw@0x{frame.Offset:X5}");
+        }
+
+        return text.Append(']').ToString();
+    }
+
+    // The packet's dwords as the handler got them, and what guest memory holds there now. A word that changed proves the
+    // guest rewrote the packet after the stream read it; equal words mean the guest wrote these bytes as they are.
+    private string DescribePacketReread(ulong packetAddress, uint header, ReadOnlySpan<uint> payload)
+    {
+        if (payload.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        Span<uint> now = stackalloc uint[payload.Length + 1];
+        var reread = _host.TryReadGuest(packetAddress, MemoryMarshal.AsBytes(now));
+        var text = new System.Text.StringBuilder(" dwords=");
+        var changed = 0;
+        for (var index = 0; index <= payload.Length; index++)
+        {
+            var parsed = index == 0 ? header : payload[index - 1];
+            text.Append(index == 0 ? "" : ",").Append($"{parsed:X8}");
+            // The handler's header has bit 0 (the predicate bit) cleared.
+            var current = index == 0 ? now[0] & ~1u : now[index];
+            if (reread && current != parsed)
+            {
+                changed++;
+                text.Append($"->{current:X8}");
+            }
+        }
+
+        return text.Append(!reread ? " reread=unreadable" : changed == 0 ? " reread=same" : $" reread=changed({changed})").ToString();
+    }
+
+    private Exception IndirectInitiatorFatal(ulong packetAddress, uint opcode, uint drawInitiator, bool indexed, ReadOnlySpan<uint> payload)
+    {
+        DumpPacketTrace();
+        var header = PacketHeader.Make((uint)payload.Length + 1, opcode);
+        return _host.Fatal(
+            $"The indirect draw initiator is not supported: initiator=0x{drawInitiator:X8} address=0x{packetAddress:X16}. " +
+            $"indexed={indexed} {DescribeIndirectBase(dispatch: false)}{DescribeCursors()}{DescribePacketReread(packetAddress, header, payload)}");
+    }
+
+    // An indirect draw or dispatch reads its whole argument record as the packet executes.
+    private void ReadIndirectArguments(ulong packetAddress, ulong argumentsAddress, uint drawIndex, bool dispatch, Span<uint> record)
+    {
+        var bytes = MemoryMarshal.AsBytes(record);
+        RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.Operand32, bytes.Length);
+        if (_host.TryReadGuestOperand(argumentsAddress, bytes))
+        {
+            return;
+        }
+
+        DumpPacketTrace();
+        var argumentsBase = dispatch ? DispatchIndirectArgumentsBase : DrawIndirectArgumentsBase;
+        throw _host.Fatal(
+            $"The indirect {(dispatch ? "dispatch" : "draw")} arguments cannot be read: arguments=0x{argumentsAddress:X16} size={bytes.Length} " +
+            $"offset=0x{argumentsAddress - argumentsBase:X} draw={drawIndex} {DescribeIndirectBase(dispatch)} address=0x{packetAddress:X16}." +
+            $"{DescribeCursors()} {_host.DescribeGuestRead(argumentsAddress, (ulong)bytes.Length)}");
+    }
+
+    // The instance count an earlier indirect draw left in guest memory (InstanceCount), read at a later draw that needs
+    // NUM_INSTANCES, possibly in a later submission: the fatal names the draw that left it, since its memory may have
+    // been unmapped or reused since.
+    private uint ReadDeferredInstanceCount()
+    {
+        Span<uint> count = stackalloc uint[1];
+        var bytes = MemoryMarshal.AsBytes(count);
+        RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.Operand32, bytes.Length);
+        if (_host.TryReadGuestOperand(_deferredInstanceCountAddress, bytes))
+        {
+            return count[0];
+        }
+
+        DumpPacketTrace();
+        throw _host.Fatal(
+            $"The instance count an earlier indirect draw left cannot be read: address=0x{_deferredInstanceCountAddress:X16} " +
+            $"left_by=0x{_deferredInstanceCountSetBy.Packet:X16} left_in_submit={_deferredInstanceCountSetBy.Submit} " +
+            $"submit={SubmitId} queue={QueueId} packet=0x{_packetAddress:X16}.{DescribeCursors()} " +
+            _host.DescribeGuestRead(_deferredInstanceCountAddress, sizeof(uint)));
+    }
+
+    private (ulong Packet, ulong Submit) _deferredInstanceCountSetBy;
+
+    private void DeferInstanceCount(ulong address, ulong packetAddress)
+    {
+        _deferredInstanceCountAddress = address;
+        _deferredInstanceCountSetBy = (packetAddress, SubmitId);
+    }
+
+    // Any other operand of a packet (a label, a predicate, a count) the stream cannot read.
+    private Exception GuestReadFatal(ulong address, ulong size) =>
+        _host.Fatal(
+            $"The command stream cannot read guest memory: address=0x{address:X16} size={size} packet=0x{_packetAddress:X16}." +
+            $"{DescribeCursors()} {_host.DescribeGuestRead(address, size)}");
+
     // Runs only on a fatal: the stream around the cursor, the cursor stack, and a re-read of
     // the packet the walk started from. Words that changed since that read prove a rewrite.
     private void ReportStreamContext(string reason)

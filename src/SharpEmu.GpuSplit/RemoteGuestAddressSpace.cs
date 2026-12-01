@@ -165,11 +165,41 @@ internal sealed unsafe class RemoteGuestAddressSpace :
 
     public bool CanRead(ulong address, ulong size) => IsBackedRange(address, size);
 
-    public string DescribeReadRange(ulong address, ulong size) =>
-        IsBackedRange(address, size)
-            ? $"GPU process: guest 0x{address:X16}+0x{size:X} is in the shared backing."
-            : $"GPU process: guest 0x{address:X16}+0x{size:X} is not in the shared backing " +
-              "(memory private to the guest process: module images, the guest allocator arena or HLE data).";
+    // The table is the guest process's live one, so a range it unmapped after the stream was submitted reads as not
+    // backed here; the view log says whether and when (change numbers) the first missing byte was mapped or unmapped.
+    public string DescribeReadRange(ulong address, ulong size)
+    {
+        if (IsBackedRange(address, size))
+            return $"GPU process: guest 0x{address:X16}+0x{size:X} is in the shared backing.";
+        var failed = address;
+        while (failed < address + size && TryPiece(failed, address + size - failed, out _, out var take)) failed += take;
+        return $"GPU process: guest 0x{address:X16}+0x{size:X} is not in the shared backing from 0x{failed:X16} " +
+            $"(unmapped, or memory private to the guest process: module images, the guest allocator arena or HLE data). " +
+            DescribeViewChanges(failed, 4);
+    }
+
+    // The last map and unmap records of the guest's view log that cover address, newest first, out of the 65536 newest
+    // changes the ring may still hold. "none" with a short ring means the range was never a backed view in that window.
+    internal string DescribeViewChanges(ulong address, int limit)
+    {
+        var sequence = _translator.ChangeSequence;
+        var text = new System.Text.StringBuilder(
+            $"view log: complete={_translator.IsComplete} changes={sequence} replica_replayed={_replica?.ReplayedSequence.ToString() ?? "none"} covering=[");
+        var first = sequence > 65536 ? sequence - 65536 : 0;
+        var reported = 0;
+        for (var number = sequence; number > first && reported < limit;)
+        {
+            if (_translator.TryReadChange(--number, out var change) && change.Kind != GuestViewLogKind.Protect &&
+                address >= change.Address && address - change.Address < change.Size)
+            {
+                text.Append(reported == 0 ? "" : "; ").Append(
+                    $"n={number} ({sequence - number} changes ago) {change.Kind} 0x{change.Address:X16}+0x{change.Size:X} offset=0x{change.Offset:X}");
+                reported++;
+            }
+        }
+
+        return text.Append(reported == 0 ? "none]" : "]").ToString();
+    }
 
     // ---- IGuestBackedSpace ----
 
@@ -513,18 +543,7 @@ internal sealed unsafe class RemoteGuestAddressSpace :
                     $"complete={_translator.IsComplete} mirror_bytes=0x{_mirrorBytes:X} changes={sequence} " +
                     $"before=[0x{before.Address:X16},0x{before.End:X16}) offset=0x{before.Offset:X} " +
                     $"after=[0x{after.Address:X16},0x{after.End:X16}) offset=0x{after.Offset:X}");
-                var first = sequence > 65536 ? sequence - 65536 : 0;
-                var reported = 0;
-                for (var number = sequence; number > first && reported < 16;)
-                {
-                    if (_translator.TryReadChange(--number, out var change) && change.Kind != GuestViewLogKind.Protect &&
-                        failed >= change.Address && failed - change.Address < change.Size)
-                    {
-                        Console.Error.WriteLine($"[GPU-SPLIT][MISS-CHANGE] n={number} kind={change.Kind} " +
-                            $"address=0x{change.Address:X16} size=0x{change.Size:X} offset=0x{change.Offset:X}");
-                        reported++;
-                    }
-                }
+                Console.Error.WriteLine($"[GPU-SPLIT][MISS-CHANGE] {DescribeViewChanges(failed, 16)}");
             }
         }
     }

@@ -193,7 +193,10 @@ jobs:
         shell: bash
         run: |
           x64_root="$RUNNER_TEMP/dotnet-x64"
-          curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+          # One failed fetch must not fail the build: retry transient errors (dotnet-install.sh
+          # retries its own SDK download).
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
           bash "$RUNNER_TEMP/dotnet-install.sh" --version 10.0.103 --architecture x64 --install-dir "$x64_root" --no-path
           DOTNET_ROOT="$x64_root" "$x64_root/dotnet" --info | grep -E '^\s+Architecture:\s+x64$'
           DOTNET_ROOT="$x64_root" "$x64_root/dotnet" test tests/SharpEmu.Libs.Tests -c Release --no-build \

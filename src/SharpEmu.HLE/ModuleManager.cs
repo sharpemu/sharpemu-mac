@@ -77,6 +77,7 @@ public sealed class ModuleManager : IModuleManager
         var jitted = 0;
         var jitFailed = 0;
         var methods = new List<MethodBase>();
+        var failures = new List<string>();
         foreach (var assembly in assemblies)
         {
             Type[] types;
@@ -104,10 +105,16 @@ public sealed class ModuleManager : IModuleManager
                     RuntimeHelpers.RunClassConstructor(type.TypeHandle);
                     warmed++;
                 }
-                catch
+                catch (Exception exception)
                 {
-                    // A throw here beats a guest-thread fail-fast later; swallow and continue.
+                    // A throw here beats a guest-thread fail-fast later; continue with the other
+                    // types. The type is named: its initializer throws again at its first use.
                     failed++;
+                    if (failed <= MaxReportedInitializerFailures)
+                    {
+                        var cause = exception is TypeInitializationException { InnerException: { } inner } ? inner : exception;
+                        failures.Add($"{type.FullName}: {cause.GetType().Name}: {cause.Message}");
+                    }
                 }
 
                 // Force-JIT (not execute) every method so no guest thread compiles one first.
@@ -150,7 +157,13 @@ public sealed class ModuleManager : IModuleManager
 
         Console.Error.WriteLine(
             $"[HLE] Warmed {warmed} type initializers ({failed} threw) + JIT-compiled {jitted} methods ({jitFailed} skipped) across {assemblies.Length} HLE assemblies, plus {bclWarmed} framework type initializers.");
+        foreach (var failure in failures)
+        {
+            Console.Error.WriteLine($"[HLE][WARN] Type initializer threw during warm-up: {failure}");
+        }
     }
+
+    private const int MaxReportedInitializerFailures = 8;
 
     // Framework .cctors too (but not JIT — the BCL is too large).
     private static int WarmFrameworkTypeInitializers()

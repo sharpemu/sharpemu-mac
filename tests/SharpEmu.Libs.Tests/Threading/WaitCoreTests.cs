@@ -68,11 +68,23 @@ public sealed class WaitCoreTests
     [Fact]
     public void TimerServiceIsPreciseForShortDeadlines()
     {
+        // The service's contract is to add no polling quantum to the host's precise wait: its thread sleeps until
+        // the earliest deadline (PreciseSignal: kqueue + mach_wait_until) and is woken at once by an earlier
+        // timer. How late the host itself wakes a sleeping thread is not the service's to promise: a loaded or
+        // virtualized runner (CI) has been seen to wake every precise wait ~2 ms late. So each sample is paired
+        // with a reference that does exactly what the service thread does without the service: a thread of the
+        // same class, parked in PreciseSignal.WaitUntil, woken by a signal, then waiting for a 500 µs deadline.
+        // The old 1 ms polling added a uniform 0-1000 µs to every wait, ~500 µs to the median, so a median
+        // excess under 300 µs over the reference rules it out whatever the host's own wake-up latency is.
         using var service = new GuestTimerService("test-timer-precision");
-        double MedianLatenessMicroseconds()
+        using var reference = new ReferencePreciseWaiter();
+        const int Samples = 21;
+
+        (double Service, double Reference) MedianLatenessMicroseconds()
         {
-            var lateness = new List<double>();
-            for (var i = 0; i < 20; i++)
+            var serviceLateness = new List<double>(Samples);
+            var referenceLateness = new List<double>(Samples);
+            for (var i = 0; i < Samples; i++)
             {
                 using var fired = new ManualResetEventSlim();
                 var deadline = HostPreciseClock.DeadlineAfterMicroseconds(500);
@@ -84,23 +96,100 @@ public sealed class WaitCoreTests
                 }, null);
                 Assert.True(fired.Wait(TimeSpan.FromSeconds(10)));
                 Assert.True(firedAt >= deadline);
-                lateness.Add(HostPreciseClock.TicksToMicroseconds(firedAt - deadline));
+                serviceLateness.Add(HostPreciseClock.TicksToMicroseconds(firedAt - deadline));
+                referenceLateness.Add(reference.MeasureLatenessMicroseconds(500));
             }
 
-            lateness.Sort();
-            return lateness[lateness.Count / 2];
+            serviceLateness.Sort();
+            referenceLateness.Sort();
+            return (serviceLateness[Samples / 2], referenceLateness[Samples / 2]);
         }
 
-        // Median well under the old 1 ms polling granularity. A host with every core busy can
-        // delay a whole round by several ms (the timer thread is simply not scheduled), so the
-        // best of a few rounds has to meet the bound.
-        var best = double.MaxValue;
-        for (var round = 0; round < 5 && best >= 2_000; round++)
+        // A round in which the timer thread was preempted more than the reference (every core busy) can still
+        // exceed the bound; polling would exceed it in every round, so the best of a few rounds has to meet it.
+        var rounds = new List<(double Service, double Reference)>();
+        var bestExcess = double.MaxValue;
+        for (var round = 0; round < 5 && bestExcess >= 300; round++)
         {
-            best = Math.Min(best, MedianLatenessMicroseconds());
+            var medians = MedianLatenessMicroseconds();
+            rounds.Add(medians);
+            bestExcess = Math.Min(bestExcess, medians.Service - medians.Reference);
         }
 
-        Assert.True(best < 2_000, $"median lateness {best} µs");
+        Assert.True(
+            bestExcess < 300,
+            "median lateness over the reference precise wait, service/reference µs per round: " +
+            string.Join(", ", rounds.Select(medians => $"{medians.Service}/{medians.Reference}")));
+    }
+
+    // What GuestTimerService's thread does for one timer, without the service: parked in a PreciseSignal wait,
+    // woken by a signal carrying the deadline, then a precise wait until it.
+    private sealed class ReferencePreciseWaiter : IDisposable
+    {
+        private readonly HostPreciseClock.PreciseSignal _signal = new();
+        private readonly ManualResetEventSlim _fired = new();
+        private readonly HostQosThread? _qosThread;
+        private readonly Thread? _managedThread;
+        private long _deadline = long.MaxValue;
+        private long _firedAt;
+        private volatile bool _stopping;
+
+        public ReferencePreciseWaiter()
+        {
+            _qosThread = HostQosThread.TryStart("test-timer-reference", HostThreadQos.UserInteractive, 256 * 1024, Run, out _);
+            if (_qosThread is null)
+            {
+                _managedThread = new Thread(Run, 256 * 1024)
+                {
+                    IsBackground = true,
+                    Name = "test-timer-reference",
+                    Priority = ThreadPriority.Highest,
+                };
+                _managedThread.Start();
+            }
+        }
+
+        public double MeasureLatenessMicroseconds(long microseconds)
+        {
+            _fired.Reset();
+            var deadline = HostPreciseClock.DeadlineAfterMicroseconds(microseconds);
+            Volatile.Write(ref _deadline, deadline);
+            _signal.Signal();
+            Assert.True(_fired.Wait(TimeSpan.FromSeconds(10)));
+            var firedAt = Volatile.Read(ref _firedAt);
+            Assert.True(firedAt >= deadline);
+            return HostPreciseClock.TicksToMicroseconds(firedAt - deadline);
+        }
+
+        private void Run()
+        {
+            while (!_stopping)
+            {
+                _ = _signal.WaitUntil(long.MaxValue);
+                var deadline = Interlocked.Exchange(ref _deadline, long.MaxValue);
+                if (_stopping || deadline == long.MaxValue)
+                {
+                    continue;
+                }
+
+                while (_signal.WaitUntil(deadline))
+                {
+                }
+
+                Volatile.Write(ref _firedAt, Stopwatch.GetTimestamp());
+                _fired.Set();
+            }
+        }
+
+        public void Dispose()
+        {
+            _stopping = true;
+            _signal.Signal();
+            _ = _qosThread?.Join(5_000);
+            _managedThread?.Join(5_000);
+            _signal.Dispose();
+            _fired.Dispose();
+        }
     }
 
     [Fact]

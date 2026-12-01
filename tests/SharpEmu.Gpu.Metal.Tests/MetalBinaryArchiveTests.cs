@@ -338,6 +338,7 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         // What another device, OS or format wrote sits next to this one's directory.
         System.IO.Directory.CreateDirectory(other);
         File.WriteAllBytes(Path.Combine(other, "stale" + MetalBinaryArchive.Extension), [1, 2, 3]);
+        Backdate(other, MetalBinaryArchive.LiveWriteGrace + TimeSpan.FromMinutes(1));
 
         using var reading = MetalBinaryArchive.Open(_root, device, "translator-b", Budget);
         Assert.True(reading.WaitLoaded(TimeSpan.FromSeconds(10)));
@@ -346,6 +347,184 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         Assert.True(File.Exists(segments[0]));
         Assert.False(System.IO.Directory.Exists(other));
         Release(descriptor, pixelLibrary, vertexLibrary);
+    }
+
+    /// <summary>
+    /// Dispose returns only once no serialization of the archive runs, so its owner may remove
+    /// the directory next: a directory removed under serializeToURL makes Metal retain a freed
+    /// NSError (objc_retain in -[_MTLBinaryArchive airntSerializeToURL:options:error:]). Each
+    /// serialization is held until Dispose has waited past its drain limit; the captures still
+    /// queued are dropped, the one in flight and a library store on another thread are waited for.
+    /// </summary>
+    [Fact]
+    public void DisposeReturnsOnlyOnceNoSerializationIsRunning()
+    {
+        if (!RequireDevice()) return;
+        var device = Device.Value;
+        var vertexLibrary = Compile(VertexSource);
+        var pixelLibrary = Compile(PixelSource);
+        var vertex = Function(vertexLibrary, "gen5_vs");
+        var pixel = Function(pixelLibrary, "gen5_ps");
+        var descriptors = new[] { PixelFormatRgba8Unorm, PixelFormatBgra8Unorm, PixelFormatRgba16Float, PixelFormatRgba8UnormSrgb }
+            .Select(format => RenderDescriptor(vertex, pixel, format)).ToArray();
+        var running = 0;
+        var returned = 0;
+        var startedAfterReturn = 0;
+        var storeThread = 0;
+        // Declared before the archive: its callbacks use them until its disposal has drained.
+        using var writerIn = new ManualResetEventSlim(false);
+        using var storeIn = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var archive = MetalBinaryArchive.Open(_root, device, "translator-a", Budget);
+        try
+        {
+            Assert.True(archive.WaitLoaded(TimeSpan.FromSeconds(10)));
+            archive.DrainLimit = TimeSpan.FromMilliseconds(200);
+            archive.BeforeSerialize = _ =>
+            {
+                if (Volatile.Read(ref returned) != 0)
+                {
+                    Interlocked.Increment(ref startedAfterReturn);
+                }
+
+                Interlocked.Increment(ref running);
+                (Environment.CurrentManagedThreadId == Volatile.Read(ref storeThread) ? storeIn : writerIn).Set();
+                // Held until the test has seen Dispose wait past its drain limit.
+                release.Wait();
+                Interlocked.Decrement(ref running);
+            };
+
+            var store = Task.Factory.StartNew(() =>
+            {
+                Volatile.Write(ref storeThread, Environment.CurrentManagedThreadId);
+                return archive.StoreLibrary(0x900, MetalBinaryArchive.PipelineKind.Render, descriptors[3]);
+            }, TaskCreationOptions.LongRunning);
+            for (var index = 0; index < 3; index++)
+            {
+                archive.NoteRenderPipeline(descriptors[index], MetalBinaryArchive.PipelineKind.Render,
+                    (UInt128)(0x100 + index * 2), (UInt128)(0x101 + index * 2), missed: true);
+            }
+
+            Assert.True(writerIn.Wait(TimeSpan.FromSeconds(60)));
+            Assert.True(storeIn.Wait(TimeSpan.FromSeconds(60)));
+            var runningAtReturn = -1;
+            var dispose = Task.Factory.StartNew(() =>
+            {
+                archive.Dispose();
+                runningAtReturn = Volatile.Read(ref running);
+                Volatile.Write(ref returned, 1);
+            }, TaskCreationOptions.LongRunning);
+            Assert.True(SpinWait.SpinUntil(() => archive.Closing, TimeSpan.FromSeconds(60)));
+            // The drain limit starts when Closing is set, so this is past it; both serializations
+            // are still held, and Dispose has not returned.
+            Thread.Sleep(archive.DrainLimit + TimeSpan.FromMilliseconds(300));
+            Assert.Equal(2, Volatile.Read(ref running));
+            Assert.False(dispose.IsCompleted);
+            release.Set();
+            Assert.True(dispose.Wait(TimeSpan.FromSeconds(120)));
+            Assert.Equal(0, runningAtReturn);
+            Assert.True(store.IsCompleted);
+            // The first capture was in flight past the limit; the two behind it are dropped.
+            Assert.Equal(2, archive.CapturesSkippedAtClose);
+            // What the owner does next, and nothing of the archive's runs after it.
+            System.IO.Directory.Delete(_root, recursive: true);
+            Thread.Sleep(200);
+            Assert.Equal(0, Volatile.Read(ref startedAfterReturn));
+        }
+        finally
+        {
+            // A failed assertion above must not leave the fixture deleting the root under a
+            // serialization: let the held ones go and wait for the archive.
+            release.Set();
+            archive.Dispose();
+        }
+
+        Release([.. descriptors, pixel, vertex, pixelLibrary, vertexLibrary]);
+    }
+
+    /// <summary>
+    /// A start sweeps what an interrupted write left and what other builds or OSes wrote, but
+    /// not what may belong to a live writer of another start: Metal's UUID.metallib, a .tmp,
+    /// or another stamp's directory written within LiveWriteGrace.
+    /// </summary>
+    [Fact]
+    public void AStartLeavesWhatALiveWriterMayOwn()
+    {
+        if (!RequireDevice()) return;
+        var device = Device.Value;
+        string directory;
+        using (var first = MetalBinaryArchive.Open(_root, device, "translator-a", Budget))
+        {
+            Assert.True(first.WaitLoaded(TimeSpan.FromSeconds(10)));
+            directory = first.Directory;
+        }
+
+        var old = MetalBinaryArchive.LiveWriteGrace + TimeSpan.FromMinutes(1);
+        var freshTemp = Path.Combine(directory, "libraries", "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0.metallib");
+        var staleTemp = Path.Combine(directory, "libraries", "00000000-0000-0000-0000-000000000000.metallib");
+        var freshPartial = Path.Combine(directory, "pipelines-x-00001.mtla.123.4.tmp");
+        File.WriteAllBytes(freshTemp, [1]);
+        File.WriteAllBytes(staleTemp, [1]);
+        File.SetLastWriteTimeUtc(staleTemp, DateTime.UtcNow - old);
+        File.WriteAllBytes(freshPartial, [1]);
+        var liveOther = Path.Combine(_root, "fedcba9876543210");
+        var staleOther = Path.Combine(_root, "0123456789abcdef");
+        System.IO.Directory.CreateDirectory(Path.Combine(liveOther, "libraries"));
+        File.WriteAllBytes(Path.Combine(liveOther, "libraries", "1" + MetalBinaryArchive.Extension), [1]);
+        System.IO.Directory.CreateDirectory(staleOther);
+        File.WriteAllBytes(Path.Combine(staleOther, "stale" + MetalBinaryArchive.Extension), [1]);
+        Backdate(staleOther, old);
+        // Another build's archive, open and idle for longer than the grace: its lease keeps it.
+        var idleOther = Path.Combine(_root, "0011223344556677");
+        System.IO.Directory.CreateDirectory(Path.Combine(idleOther, "libraries"));
+        File.WriteAllBytes(Path.Combine(idleOther, "libraries", "1" + MetalBinaryArchive.Extension), [1]);
+        var idleLease = new FileStream(Path.Combine(idleOther, MetalBinaryArchive.LeaseName), FileMode.OpenOrCreate, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        try
+        {
+            Backdate(idleOther, old);
+            // This directory's own lease is held by an open archive however old the file is.
+            var ownLease = Path.Combine(directory, MetalBinaryArchive.LeaseName);
+            using var holder = MetalBinaryArchive.Open(_root, device, "translator-a", Budget);
+            Assert.True(holder.WaitLoaded(TimeSpan.FromSeconds(10)));
+            Assert.True(File.Exists(ownLease));
+            File.SetLastWriteTimeUtc(ownLease, DateTime.UtcNow - old);
+
+            using var second = MetalBinaryArchive.Open(_root, device, "translator-a", Budget);
+            Assert.True(second.WaitLoaded(TimeSpan.FromSeconds(10)));
+            Assert.True(File.Exists(freshTemp));
+            Assert.True(File.Exists(freshPartial));
+            Assert.False(File.Exists(staleTemp));
+            Assert.True(File.Exists(ownLease));
+            Assert.True(System.IO.Directory.Exists(liveOther));
+            Assert.False(System.IO.Directory.Exists(staleOther));
+            Assert.True(System.IO.Directory.Exists(idleOther));
+        }
+        finally
+        {
+            idleLease.Dispose();
+        }
+
+        // Closed: the next start takes it.
+        using var third = MetalBinaryArchive.Open(_root, device, "translator-a", Budget);
+        Assert.True(third.WaitLoaded(TimeSpan.FromSeconds(10)));
+        Assert.False(System.IO.Directory.Exists(idleOther));
+    }
+
+    // Sets the write time of a directory tree, files first, the way a writer long gone left it.
+    private static void Backdate(string directory, TimeSpan age)
+    {
+        var when = DateTime.UtcNow - age;
+        foreach (var file in System.IO.Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        {
+            File.SetLastWriteTimeUtc(file, when);
+        }
+
+        foreach (var child in System.IO.Directory.EnumerateDirectories(directory, "*", SearchOption.AllDirectories).Reverse())
+        {
+            System.IO.Directory.SetLastWriteTimeUtc(child, when);
+        }
+
+        System.IO.Directory.SetLastWriteTimeUtc(directory, when);
     }
 
     [Fact]

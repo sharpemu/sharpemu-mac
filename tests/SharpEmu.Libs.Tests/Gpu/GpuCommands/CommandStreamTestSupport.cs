@@ -155,6 +155,10 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost, ICommandS
         return read;
     }
 
+    public Func<ulong, ulong, string>? DescribedReads { get; set; }
+
+    public string DescribeGuestRead(ulong address, ulong size) => DescribedReads?.Invoke(address, size) ?? string.Empty;
+
     public bool TryReadGuest(ulong address, Span<byte> destination)
     {
         GuestReads.Add(address);

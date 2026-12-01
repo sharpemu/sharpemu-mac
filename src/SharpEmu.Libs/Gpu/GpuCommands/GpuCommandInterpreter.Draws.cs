@@ -74,7 +74,10 @@ public sealed partial class GpuCommandInterpreter
         if (!_host.TryDrawIndexedRun(SubmitId, in args, offsets[..count])) return 0;
         if (IndexBufferSize == 0) _indexExtentDraws += (uint)count;
         if (IndirectInstanceInherit == IndirectInstanceInheritance.All)
-            _deferredInstanceCountAddress = first + offsets[count - 1] + 4;
+        {
+            // The count is the last draw's, so that draw's packet is the one that left the address.
+            DeferInstanceCount(first + offsets[count - 1] + 4, packet.PacketAddress + ((ulong)(count - 1) * 5 * sizeof(uint)));
+        }
         return count;
     }
 
@@ -176,11 +179,11 @@ public sealed partial class GpuCommandInterpreter
 
     // Indirect arguments are read from guest memory now, as the packet executes.
     internal void DrawIndirect(ulong packetAddress, uint opcode, uint dataOffset, uint drawInitiator, bool indexed,
-        DrawRegisterLocations locations = default)
+        DrawRegisterLocations locations = default, ReadOnlySpan<uint> payload = default)
     {
         if (!IsSupportedIndirectInitiator(drawInitiator, indexed))
         {
-            throw _host.Fatal($"The indirect draw initiator is not supported: initiator=0x{drawInitiator:X8} address=0x{packetAddress:X16}.");
+            throw IndirectInitiatorFatal(packetAddress, opcode, drawInitiator, indexed, payload);
         }
 
         if (DrawIndirectArgumentsBase == 0)
@@ -192,11 +195,11 @@ public sealed partial class GpuCommandInterpreter
     }
 
     internal void DrawIndirectMulti(ulong packetAddress, uint opcode, uint dataOffset, uint maxCountOrCount, ulong countAddress, uint strideInBytes, uint drawInitiator, bool indexed,
-        DrawRegisterLocations locations = default)
+        DrawRegisterLocations locations = default, ReadOnlySpan<uint> payload = default)
     {
         if (!IsSupportedIndirectInitiator(drawInitiator, indexed))
         {
-            throw _host.Fatal($"The indirect draw initiator is not supported: initiator=0x{drawInitiator:X8} address=0x{packetAddress:X16}.");
+            throw IndirectInitiatorFatal(packetAddress, opcode, drawInitiator, indexed, payload);
         }
 
         if (DrawIndirectArgumentsBase == 0)
@@ -262,7 +265,7 @@ public sealed partial class GpuCommandInterpreter
                 // write, so it passes the count on as a record read here would.
                 if (IndirectInstanceInherit == IndirectInstanceInheritance.All ||
                     (IndirectInstanceInherit == IndirectInstanceInheritance.CpuReadRecords && !_host.ResolvesIndirectDrawOnGpu))
-                    _deferredInstanceCountAddress = argumentsAddress + 4;
+                    DeferInstanceCount(argumentsAddress + 4, packetAddress);
                 if (Rendering.ScissorTrace.Instance is { Active: true } gpuTrace)
                     gpuTrace.DrawIssued(TypedRegisters, SubmitId, QueueId, packetAddress);
                 _host.DrawAuto(SubmitId, new DrawAutoArguments(packetAddress, opcode, uint.MaxValue, 1, 0, 0,
@@ -274,10 +277,12 @@ public sealed partial class GpuCommandInterpreter
             }
 
             _host.NoteIndirectArgumentsReadOnCpu(argumentsAddress, DrawIndirectArgumentsSize);
-            var vertexCount = ReadDword(argumentsAddress);
-            var instanceCount = ReadDword(argumentsAddress + 4);
-            var startVertex = ReadDword(argumentsAddress + 8);
-            var startInstance = ReadDword(argumentsAddress + 12);
+            Span<uint> record = stackalloc uint[(int)(DrawIndirectArgumentsSize / sizeof(uint))];
+            ReadIndirectArguments(packetAddress, argumentsAddress, drawIndex, dispatch: false, record);
+            var vertexCount = record[0];
+            var instanceCount = record[1];
+            var startVertex = record[2];
+            var startInstance = record[3];
             if (IndirectInstanceInherit != IndirectInstanceInheritance.None) InstanceCount = instanceCount;
             WriteDrawRegisters(locations, startVertex, startInstance, drawIndex, vertexInRegister, instanceInRegister);
             // A record with no instances draws nothing; a zero passed on would mean "use NUM_INSTANCES".
@@ -294,7 +299,7 @@ public sealed partial class GpuCommandInterpreter
             // The host reads the five arguments on the GPU. It draws from the whole index
             // range; the arguments pick the indices. The host falls back to reading them
             // itself when the draw needs the counts.
-            if (IndirectInstanceInherit == IndirectInstanceInheritance.All) _deferredInstanceCountAddress = argumentsAddress + 4;
+            if (IndirectInstanceInherit == IndirectInstanceInheritance.All) DeferInstanceCount(argumentsAddress + 4, packetAddress);
             if (Rendering.ScissorTrace.Instance is { Active: true } trace)
                 trace.DrawIssued(TypedRegisters, SubmitId, QueueId, packetAddress);
             _host.DrawIndexed(SubmitId, new DrawIndexedArguments(
@@ -309,17 +314,19 @@ public sealed partial class GpuCommandInterpreter
 
         var pendingGpuWrite = TraceCpuIndirect && _host.HasPendingGpuWrite(argumentsAddress, DrawIndexedIndirectArgumentsSize);
         _host.NoteIndirectArgumentsReadOnCpu(argumentsAddress, DrawIndexedIndirectArgumentsSize);
-        var indexCountPerInstance = ReadDword(argumentsAddress);
-        var indexedInstanceCount = ReadDword(argumentsAddress + 4);
+        Span<uint> indexedRecord = stackalloc uint[(int)(DrawIndexedIndirectArgumentsSize / sizeof(uint))];
+        ReadIndirectArguments(packetAddress, argumentsAddress, drawIndex, dispatch: false, indexedRecord);
+        var indexCountPerInstance = indexedRecord[0];
+        var indexedInstanceCount = indexedRecord[1];
         if (TraceCpuIndirect && Interlocked.Increment(ref _tracedCpuIndirect) <= 4000)
         {
             Console.Error.WriteLine(
                 $"[GPU][CPU-INDIRECT] submit={SubmitId} args=0x{argumentsAddress:X} indices={indexCountPerInstance} instances={indexedInstanceCount} " +
                 $"index_base=0x{IndexBaseAddress:X} index_size={IndexBufferSize} pending_gpu_write={pendingGpuWrite} gpu_path={_host.ResolvesIndirectDrawOnGpu}");
         }
-        var startIndex = ReadDword(argumentsAddress + 8);
-        var baseVertex = ReadDword(argumentsAddress + 12);
-        var indexedStartInstance = ReadDword(argumentsAddress + 16);
+        var startIndex = indexedRecord[2];
+        var baseVertex = indexedRecord[3];
+        var indexedStartInstance = indexedRecord[4];
         var indexAddress = IndexBaseAddress + (startIndex * IndexElementSize);
         var indexCount = IndexBufferSize != 0 ? Math.Min(indexCountPerInstance, IndexBufferSize) : indexCountPerInstance;
         if (IndirectInstanceInherit != IndirectInstanceInheritance.None) InstanceCount = indexedInstanceCount;
@@ -491,7 +498,9 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
-        DispatchDirect(ReadDword(argumentsAddress), ReadDword(argumentsAddress + 4), ReadDword(argumentsAddress + 8), dispatchInitiator, argumentsAddress);
+        Span<uint> groups = stackalloc uint[3];
+        ReadIndirectArguments(_packetAddress, argumentsAddress, 0, dispatch: true, groups);
+        DispatchDirect(groups[0], groups[1], groups[2], dispatchInitiator, argumentsAddress);
     }
 
     internal uint DrawIndexPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
@@ -539,7 +548,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         DrawIndirect(packet.PacketAddress, packet.Opcode, payload[0], payload[3], indexed,
-            DrawRegisterLocations.FromPacket(payload[1], payload[2]));
+            DrawRegisterLocations.FromPacket(payload[1], payload[2]), payload[..4]);
         return 4;
     }
 
@@ -554,7 +563,7 @@ public sealed partial class GpuCommandInterpreter
         var countIndirect = (payload[3] >> 30) & 0x1u;
         var countAddress = countIndirect != 0 ? Address(payload[5], payload[6]) : 0;
         DrawIndirectMulti(packet.PacketAddress, packet.Opcode, payload[0], payload[4], countAddress, payload[7], payload[8], indexed,
-            DrawRegisterLocations.FromPacket(payload[1], payload[2]));
+            DrawRegisterLocations.FromPacket(payload[1], payload[2]), payload[..9]);
         return 9;
     }
 
@@ -738,10 +747,12 @@ public sealed partial class GpuCommandInterpreter
         if (shaderType == 0)
         {
             DrawIndirectArgumentsBase = baseAddress;
+            _drawIndirectBaseSetBy = (packet.PacketAddress, SubmitId);
         }
         else
         {
             DispatchIndirectArgumentsBase = baseAddress;
+            _dispatchIndirectBaseSetBy = (packet.PacketAddress, SubmitId);
         }
 
         return 3;

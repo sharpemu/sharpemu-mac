@@ -163,10 +163,54 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
             $"footprint={sample.ProcessFootprintBytes / MiB} pressure={sample.Pressure} source={MetalHostMemory.PressureSourceInstalled}");
         Assert.True(sample.PhysicalBytes >= 4 * GiB);
         Assert.True(sample.AvailableBytes > 0 && sample.AvailableBytes < sample.PhysicalBytes);
-        Assert.True(sample.ProcessFootprintBytes > 0 && sample.ProcessFootprintBytes < sample.PhysicalBytes);
+        // phys_footprint counts compressed and swapped pages as well as resident ones, so a large test host on a
+        // machine under memory pressure can exceed physical memory (26.8 GiB of 24 GiB was seen); it is not
+        // bounded by it. What makes the reading live is that it follows this process: touching 128 MiB of fresh,
+        // incompressible memory has to show in the next sample.
+        Assert.True(sample.ProcessFootprintBytes > 0);
         Assert.Contains(sample.Pressure, new[] { MetalMemoryPressure.Normal, MetalMemoryPressure.Warn, MetalMemoryPressure.Critical });
         Assert.True(MetalHostMemory.PressureSourceInstalled);
+
+        // The other tests of this host run beside this one and free and allocate hundreds of MiB (a pool
+        // released while the block was touched once hid the whole growth), so one round can miss it. A reading
+        // that does not follow the process misses it in every round. The pages come from mmap, not malloc:
+        // malloc may hand back a cached block whose pages are dirty and counted already (five rounds read
+        // 34257 -> 34257 MiB at the end of a full device run).
+        const int touched = (int)(128 * MiB);
+        const int rounds = 5;
+        var seen = new List<string>(rounds);
+        var grew = false;
+        for (var round = 0; round < rounds && !grew; round++)
+        {
+            var before = MetalHostMemory.Sample().ProcessFootprintBytes;
+            var block = mmap(0, touched, ProtReadWrite, MapPrivateAnonymous, -1, 0);
+            Assert.NotEqual((nint)(-1), block);
+            try
+            {
+                Random.Shared.NextBytes(new Span<byte>((void*)block, touched));
+                var after = MetalHostMemory.Sample().ProcessFootprintBytes;
+                seen.Add($"{before / MiB} -> {after / MiB}");
+                // Half of it, so that the GC returning memory in between cannot hide the growth.
+                grew = after > before && after - before >= (ulong)touched / 2;
+            }
+            finally
+            {
+                Assert.Equal(0, munmap(block, touched));
+            }
+        }
+
+        output.WriteLine($"footprint MiB before -> after touching {touched / MiB} MiB, per round: {string.Join(", ", seen)}");
+        Assert.True(grew, $"footprint MiB per round after touching {touched / MiB} MiB: {string.Join(", ", seen)}");
     }
+
+    private const int ProtReadWrite = 0x3;
+    private const int MapPrivateAnonymous = 0x1002; // MAP_PRIVATE | MAP_ANON (Darwin)
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern nint mmap(nint address, nuint length, int protection, int flags, int descriptor, long offset);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int munmap(nint address, nuint length);
 
     // ---- Cache behaviour on the device -------------------------------------------------
 

@@ -50,6 +50,13 @@ internal sealed unsafe class MacCoreAudioStream : IHostAudioStream
         StringComparison.Ordinal);
 
     private static int _nextStreamId;
+    private long _waitedSubmissions;
+
+    /// <summary>The queue cap in frames that a submission waits under (tests).</summary>
+    internal long MaximumQueuedFrames => _maximumQueuedFrames;
+
+    /// <summary>Submissions that waited for the device to drain under the cap (tests).</summary>
+    internal long WaitedSubmissions => Interlocked.Read(ref _waitedSubmissions);
 
     private readonly object _gate = new();
     private readonly int _streamId = Interlocked.Increment(ref _nextStreamId);
@@ -259,8 +266,15 @@ internal sealed unsafe class MacCoreAudioStream : IHostAudioStream
             var framesPerMillisecond = _sampleRate / 1_000.0;
             long queued;
             var overrun = false;
+            var waited = false;
             while ((queued = _ring.QueuedFrames) > _maximumQueuedFrames && !_target.DropOldest)
             {
+                if (!waited)
+                {
+                    waited = true;
+                    Interlocked.Increment(ref _waitedSubmissions);
+                }
+
                 if (Stopwatch.GetTimestamp() >= deadline)
                 {
                     // Enqueue anyway rather than discarding the buffer; the queue

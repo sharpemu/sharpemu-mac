@@ -23,9 +23,13 @@ internal static partial class GuestRedZonePatcher
     private const int MaximumJumpTableSetupInstructions = 6;
     private const int MaximumJumpTableSliceInstructions = 16;
     private const ulong LargeExecutableBytes = 32UL << 20;
+    internal const int JumpTableWorkPerInstruction = 64;
+    // 2.9 times the most any function of the local executables needs (359360 visits, a small Unreal function with
+    // many switches); real functions stay under it, so the budget changes no result of theirs.
+    internal const long JumpTableWorkFloor = 1L << 20;
     private static readonly TimeSpan ProgressInterval = TimeSpan.FromSeconds(2);
 
-    private sealed class Progress(string hostName, string phase, int total)
+    internal sealed class Progress(string label, int total, TimeSpan? interval = null, TextWriter? writer = null)
     {
         private readonly long _started = System.Diagnostics.Stopwatch.GetTimestamp();
         private long _lastReport = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -33,15 +37,48 @@ internal static partial class GuestRedZonePatcher
         public void Report(int done)
         {
             var now = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (System.Diagnostics.Stopwatch.GetElapsedTime(_lastReport, now) < ProgressInterval)
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(_lastReport, now) < (interval ?? ProgressInterval))
             {
                 return;
             }
 
             _lastReport = now;
-            Console.Error.WriteLine(
-                $"[LOADER] {hostName} red-zone {phase}: {done}/{total} ({(total == 0 ? 100 : done * 100L / total)}%) " +
+            (writer ?? Console.Error).WriteLine(
+                $"[LOADER] {label}: {done}/{total} ({(total == 0 ? 100 : done * 100L / total)}%) " +
                 $"after {System.Diagnostics.Stopwatch.GetElapsedTime(_started, now).TotalSeconds:F0} s");
+        }
+    }
+
+    /// <summary>
+    /// Caps the jump-table analysis of one function at <see cref="JumpTableWorkFloor"/> instruction visits plus
+    /// <see cref="JumpTableWorkPerInstruction"/> per instruction of the function. Each table resolution walks the
+    /// whole function (the reaching-definition data flow, up to 128 passes, and the hoisted-base scan), once per
+    /// indirect jump and again for jointly resolved switches, so unbounded it grows with jumps x instructions:
+    /// quadratic in the function's size (a 12.6 MB span with 3267 switches did not finish in 400 s). Over budget
+    /// the function counts as having an unresolved switch, the conservative answer both passes already handle
+    /// (no borrowing of following instructions), and the pass counts it.
+    /// </summary>
+    internal sealed class AnalysisBudget(long limit)
+    {
+        private long _remaining = limit;
+
+        public bool Exhausted { get; private set; }
+
+        public long Used => limit - _remaining;
+
+        public static AnalysisBudget ForFunction(int instructions) =>
+            new(JumpTableWorkFloor + (long)Math.Max(0, instructions) * JumpTableWorkPerInstruction);
+
+        public bool TryCharge(int instructions)
+        {
+            if (Exhausted || _remaining < instructions)
+            {
+                Exhausted = true;
+                return false;
+            }
+
+            _remaining -= instructions;
+            return true;
         }
     }
 
@@ -77,7 +114,8 @@ internal static partial class GuestRedZonePatcher
         ulong imageSize,
         ReadOnlySpan<byte> imageData = default,
         IReadOnlyList<string>? appliedPatchIds = null,
-        string? cacheDirectory = null)
+        string? cacheDirectory = null,
+        FunctionMap? functionMap = null)
     {
         ArgumentNullException.ThrowIfNull(memory);
         ArgumentNullException.ThrowIfNull(physicalMemory);
@@ -111,7 +149,8 @@ internal static partial class GuestRedZonePatcher
         var cached = cachePath is not null && TryReadPatchCache(cachePath, memory, programHeaders, imageBase, imageSize, out sites, out trapSites, out scan);
         if (!cached)
         {
-            if (!TryDecodeFunctionStarts(memory, programHeaders, imageBase, out var functionStarts))
+            functionMap ??= BuildFunctionMap(memory, programHeaders, imageBase);
+            if (functionMap is null)
             {
                 Console.Error.WriteLine($"[LOADER][WARN] {hostName} red-zone patch skipped: no usable .eh_frame_hdr table.");
                 return default;
@@ -120,13 +159,14 @@ internal static partial class GuestRedZonePatcher
             if (large)
             {
                 Console.Error.WriteLine(
-                    $"[LOADER] {hostName} red-zone patch: scanning {functionStarts.Length} functions in {executableBytes >> 20} MB of code; " +
+                    $"[LOADER] {hostName} red-zone patch: scanning {functionMap.Total} functions " +
+                    $"({functionMap.UnwindStarts} unwind entries + {functionMap.CallTargets} call targets) in {executableBytes >> 20} MB of code; " +
                     "a large executable takes a while before the game window opens.");
             }
 
             sites = CollectPatchSites(
-                memory, programHeaders, imageBase, functionStarts, protectRedZone, splitVectorStores, rewriteInstructions, out scan,
-                out trapSites, large ? new Progress(hostName, "scan", functionStarts.Length) : null);
+                memory, programHeaders, imageBase, functionMap, protectRedZone, splitVectorStores, rewriteInstructions, out scan,
+                out trapSites, large ? new Progress($"{hostName} red-zone scan", functionMap.Total) : null);
             sites.Sort(static (left, right) => left.Address.CompareTo(right.Address));
             if (cachePath is not null)
             {
@@ -181,7 +221,7 @@ internal static partial class GuestRedZonePatcher
         var sse4aRewrites = 0;
         var tscRewrites = 0;
         var previousEnd = 0UL;
-        var patchProgress = large ? new Progress(hostName, "patch", sites.Count) : null;
+        var patchProgress = large ? new Progress($"{hostName} red-zone patch", sites.Count) : null;
         foreach (var site in sites)
         {
             patchProgress?.Report(patched + failed);
@@ -234,6 +274,7 @@ internal static partial class GuestRedZonePatcher
             $"(control_flow={result.ControlFlowRefusals} branch_target_after={result.BranchTargetRefusals} " +
             $"stack_after={result.StackRefusals} too_short={result.TooShortRefusals} " +
             $"indirect_branch={result.IndirectBranchRefusals}) " +
+            $"jump_table_budget={result.JumpTableBudgetRefusals} " +
             $"rosetta_vector_stores={result.VectorStoreCount} sha_rewrites={result.ShaInstructionCount} " +
             $"trampolines=0x{trampolineBase:X16}+0x{result.TrampolineBytes:X} " +
             $"cache={cacheStatus} ms={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}.");
@@ -252,7 +293,7 @@ internal static partial class GuestRedZonePatcher
         IVirtualMemory memory,
         IReadOnlyList<ProgramHeader> programHeaders,
         ulong imageBase,
-        IReadOnlyList<ulong> functionStarts,
+        FunctionMap functionMap,
         bool protectRedZone,
         bool splitVectorStores,
         bool rewriteInstructions,
@@ -274,6 +315,7 @@ internal static partial class GuestRedZonePatcher
         var sse4aCandidates = 0;
         var tscCandidates = 0;
         var tscInstructionCount = 0;
+        var jumpTableBudgetRefusals = 0;
         var branchTargets = new HashSet<ulong>();
         var candidateFunctions = new List<(List<DecodedInstruction> Instructions, bool UsesRedZone, bool CanBorrowFollowingInstructions)>();
         // Functions that are not patch candidates reuse one decode list: growing a fresh one per
@@ -281,35 +323,14 @@ internal static partial class GuestRedZonePatcher
         // object heap. A candidate keeps the list it was decoded into.
         var decodeBuffer = new List<DecodedInstruction>();
 
-        foreach (var header in programHeaders)
+        foreach (var (segmentStart, segmentEnd, segmentFunctions) in functionMap.Segments)
         {
-            if (header.HeaderType != ProgramHeaderType.Load ||
-                (header.Flags & ProgramHeaderFlags.Execute) == 0 ||
-                header.FileSize == 0 ||
-                header.FileSize > int.MaxValue)
-            {
-                continue;
-            }
-
-            var segmentStart = imageBase + header.VirtualAddress;
-            var segmentEnd = segmentStart + header.FileSize;
-            var segmentFunctions = functionStarts
-                .Where(address => address >= segmentStart && address < segmentEnd)
-                .Distinct()
-                .Order()
-                .ToArray();
-            if (segmentFunctions.Length == 0)
-            {
-                continue;
-            }
-
-            var segmentBytes = GC.AllocateUninitializedArray<byte>((int)header.FileSize);
+            var segmentBytes = GC.AllocateUninitializedArray<byte>(checked((int)(segmentEnd - segmentStart)));
             if (!memory.TryRead(segmentStart, segmentBytes))
             {
                 continue;
             }
 
-            segmentFunctions = AddDirectCallTargets(segmentBytes, segmentStart, segmentEnd, segmentFunctions);
             for (var functionIndex = 0; functionIndex < segmentFunctions.Length; functionIndex++)
             {
                 progress?.Report(scannedFunctions++);
@@ -350,6 +371,7 @@ internal static partial class GuestRedZonePatcher
                 {
                     redZoneFunctionCount++;
                 }
+                var budget = AnalysisBudget.ForFunction(decodeBuffer.Count);
                 var canBorrowFollowingInstructions = TryCollectJumpTableTargets(
                     memory,
                     programHeaders,
@@ -357,7 +379,12 @@ internal static partial class GuestRedZonePatcher
                     decodeBuffer,
                     functionStart,
                     functionEnd,
-                    branchTargets);
+                    branchTargets,
+                    budget);
+                if (budget.Exhausted)
+                {
+                    jumpTableBudgetRefusals++;
+                }
                 candidateFunctions.Add((decodeBuffer, usesRedZone, canBorrowFollowingInstructions));
                 decodeBuffer = new List<DecodedInstruction>();
             }
@@ -447,6 +474,7 @@ internal static partial class GuestRedZonePatcher
             Sse4aCandidates = sse4aCandidates,
             TscCandidates = tscCandidates,
             TscInstructionCount = tscInstructionCount,
+            JumpTableBudgetRefusals = jumpTableBudgetRefusals,
         };
         return sites;
     }
@@ -551,6 +579,7 @@ internal static partial class GuestRedZonePatcher
         ulong functionStart,
         ulong functionEnd,
         HashSet<ulong> branchTargets,
+        AnalysisBudget budget,
         bool hoistedTables = false)
     {
         HashSet<ulong>? instructionBoundaries = null;
@@ -578,6 +607,7 @@ internal static partial class GuestRedZonePatcher
                     instructionBoundaries,
                     branchTargets,
                     targets,
+                    budget,
                     hoistedTables) ||
                 TryResolveSlicedJumpTable(
                     memory,
@@ -590,7 +620,8 @@ internal static partial class GuestRedZonePatcher
                     instructionBoundaries,
                     branchTargets,
                     null,
-                    targets))
+                    targets,
+                    budget: budget))
             {
                 (jumpTargets ??= new())[instructionIndex] = targets;
             }
@@ -620,7 +651,8 @@ internal static partial class GuestRedZonePatcher
                         instructionBoundaries!,
                         branchTargets,
                         jumpTargets,
-                        targets))
+                        targets,
+                        budget: budget))
                 {
                     (stuck ??= new()).Add(jumpIndex);
                     continue;
@@ -641,10 +673,17 @@ internal static partial class GuestRedZonePatcher
                     instructionBoundaries!,
                     branchTargets,
                     stuck,
-                    jumpTargets))
+                    jumpTargets,
+                    budget))
             {
                 return false;
             }
+        }
+
+        // Over budget, some jump was refused for cost rather than shape: treat the function as unresolved.
+        if (budget.Exhausted)
+        {
+            return false;
         }
 
         if (jumpTargets is not null)
@@ -672,7 +711,8 @@ internal static partial class GuestRedZonePatcher
         IReadOnlySet<ulong> instructionBoundaries,
         IReadOnlySet<ulong> knownBranchTargets,
         IReadOnlyList<int> stuck,
-        Dictionary<int, List<ulong>> resolvedJumps)
+        Dictionary<int, List<ulong>> resolvedJumps,
+        AnalysisBudget budget)
     {
         const int MaximumRounds = 4;
         var tentative = new Dictionary<int, List<ulong>>();
@@ -682,12 +722,18 @@ internal static partial class GuestRedZonePatcher
             var progressed = false;
             foreach (var jumpIndex in pending.ToArray())
             {
+                // The copy below is work per jump too: charged, or many switches in one function cost their square.
+                if (!budget.TryCharge(resolvedJumps.Count + tentative.Count + 1))
+                {
+                    return false;
+                }
+
                 var known = new Dictionary<int, List<ulong>>(resolvedJumps);
                 foreach (var (other, otherTargets) in tentative) known[other] = otherTargets;
                 var targets = new List<ulong>();
                 if (TryResolveSlicedJumpTable(
                         memory, programHeaders, imageBase, decoded, jumpIndex, functionStart, functionEnd,
-                        instructionBoundaries, knownBranchTargets, known, targets, confirm: false))
+                        instructionBoundaries, knownBranchTargets, known, targets, confirm: false, budget: budget))
                 {
                     tentative[jumpIndex] = targets;
                     pending.Remove(jumpIndex);
@@ -706,6 +752,11 @@ internal static partial class GuestRedZonePatcher
             var changed = false;
             foreach (var jumpIndex in stuck)
             {
+                if (!budget.TryCharge(resolvedJumps.Count + tentative.Count + 1))
+                {
+                    return false;
+                }
+
                 var others = new Dictionary<int, List<ulong>>(resolvedJumps);
                 foreach (var (other, otherTargets) in tentative)
                 {
@@ -715,7 +766,7 @@ internal static partial class GuestRedZonePatcher
                 var targets = new List<ulong>();
                 if (!TryResolveSlicedJumpTable(
                         memory, programHeaders, imageBase, decoded, jumpIndex, functionStart, functionEnd,
-                        instructionBoundaries, knownBranchTargets, others, targets))
+                        instructionBoundaries, knownBranchTargets, others, targets, budget: budget))
                 {
                     return false;
                 }
@@ -748,6 +799,7 @@ internal static partial class GuestRedZonePatcher
         IReadOnlySet<ulong> instructionBoundaries,
         IReadOnlySet<ulong> knownBranchTargets,
         List<ulong> targets,
+        AnalysisBudget budget,
         bool hoistedTables = false)
     {
         if (jumpIndex < 4)
@@ -871,7 +923,7 @@ internal static partial class GuestRedZonePatcher
 
         if (!tableDefinitionFound && hoistedTables)
         {
-            tableDefinitionFound = TryFindHoistedTableBase(decoded, tableRegister, out tableAddress);
+            tableDefinitionFound = TryFindHoistedTableBase(decoded, tableRegister, budget, out tableAddress);
         }
 
         if (!tableDefinitionFound)
@@ -919,10 +971,12 @@ internal static partial class GuestRedZonePatcher
     private static bool TryFindHoistedTableBase(
         IReadOnlyList<DecodedInstruction> decoded,
         Register tableRegister,
+        AnalysisBudget budget,
         out ulong tableAddress)
     {
         tableAddress = 0;
-        if (tableRegister is not (Register.RBX or Register.RBP or Register.R12 or Register.R13 or Register.R14 or Register.R15))
+        if (tableRegister is not (Register.RBX or Register.RBP or Register.R12 or Register.R13 or Register.R14 or Register.R15) ||
+            !budget.TryCharge(decoded.Count))
         {
             return false;
         }
@@ -1012,7 +1066,8 @@ internal static partial class GuestRedZonePatcher
         IReadOnlySet<ulong> knownBranchTargets,
         IReadOnlyDictionary<int, List<ulong>>? resolvedJumps,
         List<ulong> targets,
-        bool confirm = true)
+        bool confirm = true,
+        AnalysisBudget? budget = null)
     {
         var jump = decoded[jumpIndex].Instruction;
         if (jump.Mnemonic != Mnemonic.Jmp || jump.OpCount != 1 || jump.GetOpKind(0) != OpKind.Register ||
@@ -1089,13 +1144,18 @@ internal static partial class GuestRedZonePatcher
         var leaIndex = FindDefinition(decoded, loadIndex - 1, tableRegister, Register.None, knownBranchTargets, factory);
         if (leaIndex < 0 && bounded && resolvedJumps is not null)
         {
+            if (budget?.TryCharge(decoded.Count) == false)
+            {
+                return false;
+            }
+
             index = new Dictionary<ulong, int>(decoded.Count);
             for (var position = 0; position < decoded.Count; position++)
             {
                 index[decoded[position].Instruction.IP] = position;
             }
 
-            if (!TryFindReachingTableAddress(decoded, index, loadIndex, tableRegister, jumpIndex, null, resolvedJumps, factory, out tableAddress))
+            if (!TryFindReachingTableAddress(decoded, index, loadIndex, tableRegister, jumpIndex, null, resolvedJumps, factory, budget, out tableAddress))
             {
                 return false;
             }
@@ -1142,7 +1202,7 @@ internal static partial class GuestRedZonePatcher
 
         if (confirm && index is not null &&
             (!TryFindReachingTableAddress(decoded, index, loadIndex, tableRegister, jumpIndex, targets.GetRange(firstTarget, targets.Count - firstTarget),
-                resolvedJumps!, factory, out var confirmedAddress) || confirmedAddress != tableAddress))
+                resolvedJumps!, factory, budget, out var confirmedAddress) || confirmedAddress != tableAddress))
         {
             targets.RemoveRange(firstTarget, targets.Count - firstTarget);
             return false;
@@ -1300,6 +1360,7 @@ internal static partial class GuestRedZonePatcher
         IReadOnlyList<ulong>? jumpTargets,
         IReadOnlyDictionary<int, List<ulong>> resolvedJumps,
         InstructionInfoFactory factory,
+        AnalysisBudget? budget,
         out ulong address)
     {
         const int Registers = 16;
@@ -1308,7 +1369,8 @@ internal static partial class GuestRedZonePatcher
         const int MaximumPasses = 128;
         address = 0;
         var tracked = register.GetFullRegister() - Register.RAX;
-        if (tracked < 0 || tracked >= Registers)
+        // Setup, then each pass, visits every instruction of the function.
+        if (tracked < 0 || tracked >= Registers || budget?.TryCharge(decoded.Count) == false)
         {
             return false;
         }
@@ -1405,7 +1467,7 @@ internal static partial class GuestRedZonePatcher
         var output = new int[Registers];
         for (var pass = 0; ; pass++)
         {
-            if (pass == MaximumPasses) return false;
+            if (pass == MaximumPasses || budget?.TryCharge(count) == false) return false;
             var changed = false;
             for (var position = 0; position < count; position++)
             {
@@ -2387,6 +2449,10 @@ internal static partial class GuestRedZonePatcher
         public int TooShortRefusals { get; init; }
 
         public int IndirectBranchRefusals { get; init; }
+
+        /// <summary>Functions whose jump tables were left unresolved because their analysis ran over
+        /// <see cref="AnalysisBudget"/>.</summary>
+        public int JumpTableBudgetRefusals { get; init; }
 
         public ulong TrampolineBytes { get; init; }
     }

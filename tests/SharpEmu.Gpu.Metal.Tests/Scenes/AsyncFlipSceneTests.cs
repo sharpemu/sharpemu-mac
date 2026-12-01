@@ -215,15 +215,43 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
             Flip(pm4, 0, flip + 1);
         }
 
+        // Only the worker captures, and one Step runs the command thread's items for up to 10 ms: on a fast host
+        // long enough to capture all 12 flips once they are posted, so a check after the step raced it. If the
+        // step reaches a capture, the worker is held inside it until the parser has posted every flip and the
+        // state is read there; if it does not, the worker is idle once the step returns and the state is read
+        // after the parser has posted every flip. Either way only the parser can have moved.
+        var held = false;
+        long postedWhileHeld = 0;
+        var uncapturedWhileHeld = -1;
+        var flipDoneWhileHeld = true;
+        session.Target.OnPublish = () =>
+        {
+            if (held) return;
+            held = true;
+            SpinWait.SpinUntil(() => session.Rig.Host.PostedFlips == flips, 10_000);
+            postedWhileHeld = session.Rig.Host.PostedFlips;
+            uncapturedWhileHeld = session.Rig.Host.UncapturedFlipCount;
+            flipDoneWhileHeld = session.VideoOut.IsFlipDone(Handle, 0);
+        };
         session.Rig.Enqueue(pm4.ToArray());
-        // One worker pass starts the command thread; the worker then stays away. The parser posts every flip
-        // without waiting for it (the blocking path would park on the first flip's capture).
+        // One worker pass starts the command thread. The parser posts every flip without waiting for the worker
+        // (the blocking path would park on the first flip's capture, so the hold above would time out).
         session.Rig.Step();
-        Assert.True(SpinWait.SpinUntil(() => session.Rig.Host.PostedFlips == flips, 10_000),
-            $"posted {session.Rig.Host.PostedFlips} of {flips}");
-        Assert.True(session.Rig.Host.UncapturedFlipCount > 0);
+        session.Target.OnPublish = null;
+        if (!held)
+        {
+            SpinWait.SpinUntil(() => session.Rig.Host.PostedFlips == flips, 10_000);
+            postedWhileHeld = session.Rig.Host.PostedFlips;
+            uncapturedWhileHeld = session.Rig.Host.UncapturedFlipCount;
+            flipDoneWhileHeld = session.VideoOut.IsFlipDone(Handle, 0);
+        }
+
+        Output.WriteLine($"worker step reached a capture: {held}");
+        Assert.True(postedWhileHeld == flips, $"posted {postedWhileHeld} of {flips} while the worker was held or idle");
+        // A capture leaves the uncaptured set after its frame is published, so even a held one is still in it.
+        Assert.Equal(flips, uncapturedWhileHeld);
         // Every posted buffer is still being flipped for video-out.
-        Assert.False(session.VideoOut.IsFlipDone(Handle, 0));
+        Assert.False(flipDoneWhileHeld);
 
         // The worker's shutdown: the stream stops, the command thread's items run to the end.
         var host = session.Rig.Host;

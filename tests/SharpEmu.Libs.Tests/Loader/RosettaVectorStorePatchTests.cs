@@ -91,10 +91,9 @@ public sealed class RosettaVectorStorePatchTests
         ];
 
         var result = GuestRedZonePatcher.Patch(memory, memory, programHeaders, imageBase, imageSize);
-        Assert.Equal(0, result.RedZoneFunctions);
-        Assert.Equal(2, result.VectorStoreCount);
-        Assert.Equal(expectedSites, result.PatchedSites);
-        Assert.Equal(0, result.FailedSites);
+        Assert.True(
+            result.RedZoneFunctions == 0 && result.VectorStoreCount == 2 && result.PatchedSites == expectedSites && result.FailedSites == 0,
+            $"image 0x{imageBase:X16}: {result}");
 
         byte* source = stackalloc byte[32];
         byte* copiedSource = stackalloc byte[32];
