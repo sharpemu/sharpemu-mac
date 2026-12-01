@@ -413,6 +413,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <DownloadFile
       SourceUrl="https://github.com/sharpemu/sharpemu-demo/releases/download/$(SharpEmuDemoTag)/sharpemu-demo.zip"
       DestinationFolder="$(SharpEmuDemoCacheDir)"
+      Retries="2"
+      RetryDelayMilliseconds="3000"
       Condition="'$(SharpEmuDemoTag)' != '' And '$(_SharpEmuDemoCurrent)' != 'true' And !Exists('$(SharpEmuDemoArchive)')"
       ContinueOnError="WarnAndContinue" />
     <RemoveDir Directories="$(SharpEmuDemoDir)" Condition="'$(_SharpEmuDemoCurrent)' != 'true'" />
