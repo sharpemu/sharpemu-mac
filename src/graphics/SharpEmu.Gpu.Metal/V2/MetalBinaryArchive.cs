@@ -60,6 +60,17 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// pipelines it refuses (<see cref="RebuildWithoutRefused"/>) and written without them.
 /// serializeToURL also reports success and writes nothing when an archive is unchanged since
 /// its last serialization, which is what adding a pipeline it already holds leaves it.
+///
+/// Nothing may remove a file or directory an archive of this process (or another) may be
+/// serializing into. serializeToURL has the compiler service write DIR/UUID.metallib next to the
+/// URL, then moves it over the URL with -[NSFileManager replaceItemAtURL:...error:] on the
+/// service's reply thread, and keeps that call's autoreleased NSError unretained until the
+/// caller's thread retains it after the reply thread has drained its pool: when the move fails
+/// (the directory or the UUID file was removed meanwhile) the serializing thread retains a freed
+/// object and the process dies in objc_retain (macOS 27.2, -[_MTLBinaryArchive
+/// airntSerializeToURL:options:error:]+432). So <see cref="Dispose"/> returns only once no
+/// serialization of this archive is running, and <see cref="Prepare"/> leaves files and
+/// directories written within <see cref="LiveWriteGrace"/>, which a live writer may own.
 /// </summary>
 internal sealed partial class MetalBinaryArchive : IDisposable
 {
@@ -90,6 +101,11 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     internal const long ResidentSegmentBytes = 32L << 20;
     internal const int TrailerBytes = 24;
     internal static readonly TimeSpan FlushInterval = TimeSpan.FromSeconds(15);
+
+    // What a live writer may own: Metal's DIR/UUID.metallib and this class's PATH.PID.N.tmp exist
+    // for the length of one serialization (seconds), and a live archive's directory is written
+    // whenever it serializes. Older strays are what an interrupted write left.
+    internal static readonly TimeSpan LiveWriteGrace = TimeSpan.FromMinutes(10);
     private const uint TrailerMagic = 0x41424553; // "SEBA"
     private const uint IndexMagic = 0x58444953; // "SIDX"
     private const int FlushAfterPipelines = 64;
@@ -172,6 +188,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     private long _residentTick;
     private int _disposed;
 
+    // StoreLibrary calls past their disposal check; Dispose waits for none.
+    private int _storesInFlight;
+
+    // When the writer stops writing queued captures after Dispose (Stopwatch ticks, 0 = open).
+    private long _drainDeadline;
+    private int _capturesSkippedAtClose;
+    private static long _temporarySerial;
+
     // The writer thread's own.
     private nint _segment;
     private int _segmentSequence;
@@ -250,6 +274,15 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     /// <summary>Segments opened for a pipeline lookup and pipelines the archiver refused, for tests.</summary>
     internal (int SegmentsOpened, int PipelinesRefused) SegmentCounters =>
         (Volatile.Read(ref _segmentsOpened), Volatile.Read(ref _pipelinesRefused));
+
+    /// <summary>How long a disposed archive's writer still writes queued captures; for tests.</summary>
+    internal TimeSpan DrainLimit { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Called with the target path on the serializing thread before each serialization, for tests.</summary>
+    internal Action<string>? BeforeSerialize { get; set; }
+
+    /// <summary>Queued captures the writer dropped because the archive was closing, for tests.</summary>
+    internal int CapturesSkippedAtClose => Volatile.Read(ref _capturesSkippedAtClose);
 
     /// <summary>The descriptors the archiver is taken to refuse, for tests: the real refusals
     /// cannot be made on demand.</summary>
@@ -591,6 +624,21 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     public long StoreLibrary(UInt128 key, PipelineKind kind, nint descriptor, out string? refusal)
     {
         refusal = null;
+        // Counted before the disposal check (both full fences): Dispose sets _disposed and then
+        // waits for _storesInFlight to drain, so a store either sees the disposal or is waited for.
+        Interlocked.Increment(ref _storesInFlight);
+        try
+        {
+            return StoreLibraryOpen(key, kind, descriptor, ref refusal);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _storesInFlight);
+        }
+    }
+
+    private long StoreLibraryOpen(UInt128 key, PipelineKind kind, nint descriptor, ref string? refusal)
+    {
         if (descriptor == 0 || !NeedsLibrary(key) || !_pending.TryAdd(key, 0))
         {
             return -1;
@@ -693,18 +741,23 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         UInt128 vertexKey, UInt128 pixelKey, bool specialized, UInt128 variantVertexFile = default, UInt128 variantPixelFile = default) =>
         specialized ? (variantVertexFile, variantPixelFile) : (vertexKey, pixelKey);
 
-    /// <summary>Serializes the current segment now; waits when <paramref name="wait"/>.</summary>
-    public void Flush(bool wait, TimeSpan? timeout = null)
+    /// <summary>
+    /// Serializes the current segment now, after every job queued before it. With
+    /// <paramref name="wait"/>, whether the writer got that far within
+    /// <paramref name="timeout"/> (30 s by default; <see cref="Timeout.InfiniteTimeSpan"/> waits
+    /// for it); false also when the flush could not be queued. Without, whether it was queued.
+    /// </summary>
+    public bool Flush(bool wait, TimeSpan? timeout = null)
     {
         // Not disposed: a wait that times out leaves the writer to set it later.
         var done = wait ? new ManualResetEventSlim(false) : null;
         var limit = timeout ?? TimeSpan.FromSeconds(30);
         if (!TryEnqueue(new Job(JobKind.Flush, default, 0, default, default, false, done), wait ? limit : TimeSpan.Zero))
         {
-            return;
+            return false;
         }
 
-        done?.Wait(limit);
+        return done?.Wait(limit) ?? true;
     }
 
     /// <summary>Waits for the writer to have loaded the pipeline segments, for tests.</summary>
@@ -717,11 +770,27 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             return;
         }
 
+        // Invariant (see the class summary): once Dispose returns, no serialization of this
+        // archive is running, so the owner may remove its directory and the process may exit.
+        // The writer writes what is queued for DrainLimit, then drops the rest of the captures
+        // (a later start stores them) and finishes the one serialization it is in.
+        Volatile.Write(ref _drainDeadline, Stopwatch.GetTimestamp() + (long)(DrainLimit.TotalSeconds * Stopwatch.Frequency));
         _jobs.CompleteAdding();
-        if (!_writer.Join(TimeSpan.FromSeconds(30)))
+        while (!_writer.Join(DrainLimit + TimeSpan.FromSeconds(30)))
         {
-            Console.Error.WriteLine("[METAL-V2][ARCHIVE][WARN] The writer did not finish in 30 s; pending pipelines are dropped.");
-            return;
+            Console.Error.WriteLine("[METAL-V2][ARCHIVE][WARN] The writer is still in a serialization; waiting for it.");
+        }
+
+        var waited = Stopwatch.GetTimestamp();
+        while (Volatile.Read(ref _storesInFlight) != 0)
+        {
+            if (Stopwatch.GetElapsedTime(waited) >= TimeSpan.FromSeconds(30))
+            {
+                Console.Error.WriteLine("[METAL-V2][ARCHIVE][WARN] A library store is still serializing; waiting for it.");
+                waited = Stopwatch.GetTimestamp();
+            }
+
+            Thread.Sleep(1);
         }
 
         lock (_archivesLock)
@@ -743,7 +812,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             $"pipelines_added={added} pipelines_refused={Volatile.Read(ref _pipelinesRefused)} " +
             $"segments_listed={segments} segments_opened={Volatile.Read(ref _segmentsOpened)} " +
             $"segment_open_ms={Stopwatch.GetElapsedTime(0, Interlocked.Read(ref _segmentOpenTicks)).TotalMilliseconds:F0} " +
-            $"captures_dropped={Volatile.Read(ref _capturesDropped)} acquires={Volatile.Read(ref _acquires)} " +
+            $"captures_dropped={Volatile.Read(ref _capturesDropped)} captures_skipped_at_close={Volatile.Read(ref _capturesSkippedAtClose)} acquires={Volatile.Read(ref _acquires)} " +
             $"acquire_ms={Volatile.Read(ref _acquireTicks) * 1000.0 / Stopwatch.Frequency:F0} max_segments_per_pair={_maxSegmentsPerPair}");
     }
 
@@ -798,9 +867,12 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     private void Prepare()
     {
         System.IO.Directory.CreateDirectory(_libraries);
+        var liveBefore = DateTime.UtcNow - LiveWriteGrace;
         foreach (var other in System.IO.Directory.EnumerateDirectories(_root))
         {
-            if (!string.Equals(Path.GetFullPath(other), Path.GetFullPath(_directory), StringComparison.Ordinal))
+            // Another build or OS of a process still running may be serializing into it.
+            if (!string.Equals(Path.GetFullPath(other), Path.GetFullPath(_directory), StringComparison.Ordinal) &&
+                !WrittenSince(other, liveBefore))
             {
                 TryDeleteDirectory(other);
             }
@@ -813,7 +885,11 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         {
             if (!file.Name.EndsWith(Extension, StringComparison.Ordinal))
             {
-                TryDelete(file.FullName);
+                // A fresh one may be a live serialization's (another start of the title).
+                if (file.LastWriteTimeUtc < liveBefore)
+                {
+                    TryDelete(file.FullName);
+                }
             }
             else if (file.LastWriteTimeUtc < unusedBefore)
             {
@@ -911,6 +987,13 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             if (job.Kind == JobKind.Flush)
             {
                 FlushSegment();
+                return;
+            }
+
+            if (Volatile.Read(ref _drainDeadline) is var deadline and not 0 && Stopwatch.GetTimestamp() > deadline)
+            {
+                // Closing and out of time: the finally releases the descriptor.
+                Interlocked.Increment(ref _capturesSkippedAtClose);
                 return;
             }
 
@@ -1629,7 +1712,10 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     // moves it into place, so a reader never sees a half-written file. The final length, or -1.
     private long Serialize(nint archive, string path, ulong[]? pairs = null, bool quiet = false)
     {
-        var temporary = $"{path}.{Environment.ProcessId.ToString(CultureInfo.InvariantCulture)}.tmp";
+        // Unique per call: two archives of the process (tests) may write the same path.
+        var temporary = string.Create(CultureInfo.InvariantCulture,
+            $"{path}.{Environment.ProcessId}.{Interlocked.Increment(ref _temporarySerial)}.tmp");
+        BeforeSerialize?.Invoke(path);
         nint error = 0;
         if (!SendBoolError(archive, MetalNative.Selector("serializeToURL:error:"), FileUrl(temporary), ref error))
         {
@@ -1850,6 +1936,21 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             // Another start may hold it; the next trim tries again.
+        }
+    }
+
+    // Whether anything in the tree of path was written at or after since.
+    private static bool WrittenSince(string path, DateTime since)
+    {
+        try
+        {
+            var directory = new DirectoryInfo(path);
+            return directory.LastWriteTimeUtc >= since ||
+                directory.EnumerateFileSystemInfos("*", SearchOption.AllDirectories).Any(entry => entry.LastWriteTimeUtc >= since);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return true;
         }
     }
 
