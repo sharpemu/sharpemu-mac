@@ -125,15 +125,23 @@ public sealed unsafe class TscPosixSignalTests : IDisposable
             try
             {
                 var recoveredBefore = Volatile.Read(ref _recovered);
-                var (first, firstAt) = Read(caller, output, rdtscp);
+                var (first, firstFrom, firstTo) = Read(caller, output, rdtscp);
                 Thread.Sleep(200);
-                var (second, secondAt) = Read(caller, output, rdtscp);
+                var (second, secondFrom, secondTo) = Read(caller, output, rdtscp);
                 Assert.Equal(0, Volatile.Read(ref _declined));
                 Assert.Equal(trapped && RdtscRewrite.IsRequired ? 2 : 0, Volatile.Read(ref _recovered) - recoveredBefore);
-                var rate = (second - first) * (double)Stopwatch.Frequency / (secondAt - firstAt);
-                _output.WriteLine($"guest read rate {rate:F0} Hz (TscFrequency {KernelRuntimeCompatExports.TscFrequency} Hz)");
-                Assert.InRange(rate, KernelRuntimeCompatExports.TscFrequency * (1 - Tolerance),
-                    KernelRuntimeCompatExports.TscFrequency * (1 + Tolerance));
+                // Each read happened somewhere between the two Stopwatch readings around its call, and a trapped read
+                // spends a signal's round trip there (3.5 ms of it on a CI runner read as a rate 1.7% low when the
+                // reading before the call stood for the read). So the rate is known as a range: the ticks over the
+                // longest and over the shortest time the two reads can be apart.
+                var ticks = (second - first) * (double)Stopwatch.Frequency;
+                var slowest = ticks / (secondTo - firstFrom);
+                var fastest = ticks / (secondFrom - firstTo);
+                _output.WriteLine($"guest read rate {slowest:F0} to {fastest:F0} Hz (TscFrequency {KernelRuntimeCompatExports.TscFrequency} Hz)");
+                Assert.True(
+                    slowest <= KernelRuntimeCompatExports.TscFrequency * (1 + Tolerance) &&
+                    fastest >= KernelRuntimeCompatExports.TscFrequency * (1 - Tolerance),
+                    $"The guest read rate, {slowest:F0} to {fastest:F0} Hz, is not within {Tolerance:P0} of {KernelRuntimeCompatExports.TscFrequency} Hz.");
             }
             finally
             {
@@ -154,12 +162,13 @@ public sealed unsafe class TscPosixSignalTests : IDisposable
 
     // One call of the guest function: RDX:RAX against the scaled host counter around it, RCX as RDTSCP (TSC_AUX,
     // upper half clear) or RDTSC (untouched) leaves it.
-    private (ulong Value, long At) Read(nint caller, ulong* output, bool rdtscp)
+    private (ulong Value, long From, long To) Read(nint caller, ulong* output, bool rdtscp)
     {
         var multiplier = RdtscRewrite.Multiplier;
         Assert.True(KernelRuntimeCompatExports.TryReadHostTsc(out var before));
-        var at = Stopwatch.GetTimestamp();
+        var from = Stopwatch.GetTimestamp();
         ((delegate* unmanaged<ulong*, void>)caller)(output);
+        var to = Stopwatch.GetTimestamp();
         Assert.True(KernelRuntimeCompatExports.TryReadHostTsc(out var after));
         Assert.Equal(0UL, output[0] >> 32);
         Assert.Equal(0UL, output[1] >> 32);
@@ -180,7 +189,7 @@ public sealed unsafe class TscPosixSignalTests : IDisposable
             Assert.Equal(RcxMarker, output[2]);
         }
 
-        return (value, at);
+        return (value, from, to);
     }
 
     private void ArmBridge()

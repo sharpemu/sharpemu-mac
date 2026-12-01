@@ -157,14 +157,33 @@ public sealed unsafe class TscClockPairingTests(ITestOutputHelper output)
     // Counter ticks per second over about 200 ms of Stopwatch time (mach_absolute_time on macOS).
     private static double Measure(Func<ulong> read)
     {
-        var startCounter = read();
-        var start = Stopwatch.GetTimestamp();
+        var (startCounter, start) = Sample(read);
         Thread.Sleep(200);
-        var endCounter = read();
-        var end = Stopwatch.GetTimestamp();
+        var (endCounter, end) = Sample(read);
         Assert.NotEqual(0UL, startCounter);
         Assert.True(endCounter > startCounter);
         return (endCounter - startCounter) * (double)Stopwatch.Frequency / (end - start);
+    }
+
+    // A counter value and the Stopwatch time it was read at: of a few reads, the one with the least Stopwatch time
+    // around it, at the middle of that time. One read followed by one Stopwatch reading puts whatever delays the
+    // thread between the two into the rate (2 ms of 200 is the whole tolerance).
+    private static (ulong Counter, double At) Sample(Func<ulong> read)
+    {
+        ulong best = 0;
+        long bestFrom = 0, bestTo = long.MaxValue;
+        for (var attempt = 0; attempt < 16; attempt++)
+        {
+            var from = Stopwatch.GetTimestamp();
+            var counter = read();
+            var to = Stopwatch.GetTimestamp();
+            if (to - from < bestTo - bestFrom)
+            {
+                (best, bestFrom, bestTo) = (counter, from, to);
+            }
+        }
+
+        return (best, (bestFrom + bestTo) / 2.0);
     }
 
     // rdtscp; mov [rdi|rcx], ecx; shl rdx, 32; or rax, rdx; ret
