@@ -945,14 +945,17 @@ public static partial class HttpExports
                 method = methodId.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
 
-            if (ctx[CpuRegister.Rdx] == 0 || !TryReadCString(ctx, ctx[CpuRegister.Rdx], out var target) || target.Length == 0)
+            // As upstream: a null target is an invalid value in both forms, a path is taken as the title gives it
+            // (the request never leaves the machine, so its shape is the server's business), and a URL has to be an
+            // absolute http or https one.
+            if (ctx[CpuRegister.Rdx] == 0 || !TryReadCString(ctx, ctx[CpuRegister.Rdx], out var target))
             {
-                return ctx.SetReturn(targetIsUrl ? HttpErrorInvalidUrl : HttpErrorInvalidValue);
+                return ctx.SetReturn(HttpErrorInvalidValue);
             }
 
-            if (targetIsUrl ? !IsHttpUrl(target) : !target.StartsWith('/') && target != "*")
+            if (targetIsUrl && !IsHttpUrl(target))
             {
-                return ctx.SetReturn(targetIsUrl ? HttpErrorInvalidUrl : HttpErrorInvalidValue);
+                return ctx.SetReturn(HttpErrorInvalidUrl);
             }
 
             var request = AddNode(NodeKind.Request, connection.ContextId, connectionId);
