@@ -123,10 +123,17 @@ public sealed class NativeRangeDecisionTests
         Assert.False(GuestImageWriteTracker.NativeFaultDiagnosticsEnabled);
         for (var index = 0; index < 100; index++)
             Assert.False(GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17));
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < 1000; index++)
-            _ = GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17);
-        Assert.Equal(before, GC.GetAllocatedBytesForCurrentThread());
+        // A per-call allocation shows in every round; a collection started by a parallel test charges the
+        // thread's unused allocation context (5968 bytes seen on CI) to one round at most.
+        var allocated = long.MaxValue;
+        for (var round = 0; round < 5 && allocated != 0; round++)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var index = 0; index < 1000; index++)
+                _ = GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17);
+            allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+        Assert.Equal(0L, allocated);
         fixture.SetBuffer(fixture.Buffer);
         for (var index = 0; index < 100; index++)
             Assert.False(GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17));
