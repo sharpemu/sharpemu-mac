@@ -101,6 +101,74 @@ public sealed class HostCompileStallTests
         Assert.False(HostCompileStallLog.TryParse("[KERNEL][INFO] something else", out _));
     }
 
+    // The split: the waits are another process's (Remote). A long sleep is held while the remote has a counted wait,
+    // returns promptly once it ended and its grace ran out, and a short sleep is never held; the held lines are this
+    // process's.
+    [Fact]
+    public void ALongSleepIsHeldWhileTheRemoteWaitsAndReturnsWhenItEnds()
+    {
+        var reports = new List<bool>();
+        var remote = new FakeChannel();
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, held => reports.Add(held), MinimumWait) { Remote = remote };
+        remote.Publish(new HostCompileStallState(1, Stopwatch.GetTimestamp(), 0));
+        // A wait counts once it lasted the minimum.
+        Thread.Sleep(MinimumWait + TimeSpan.FromMilliseconds(30));
+
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromMilliseconds(10))) < Quick);
+        var (sleeper, returned) = StartSleeper(stall);
+        Thread.Sleep(TimeSpan.FromMilliseconds(250));
+        Assert.Equal(0, returned());
+        Assert.True(stall.IsHolding);
+
+        var ended = Stopwatch.GetTimestamp();
+        remote.Publish(new HostCompileStallState(0, 0, ended));
+        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
+        var held = Stopwatch.GetElapsedTime(ended, returned());
+        Assert.InRange(held, Grace - TimeSpan.FromMilliseconds(20), Grace + TimeSpan.FromMilliseconds(150));
+        Assert.False(stall.IsHolding);
+        Assert.Equal([true, false], reports);
+    }
+
+    [Fact]
+    public void ARemoteThatNeverWaitedHoldsNothing()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait) { Remote = new FakeChannel() };
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+    }
+
+    // The publishing side writes every change of its waits, under its lock, in order.
+    [Fact]
+    public void ThePublisherSeesEveryWaitBeginAndEnd()
+    {
+        var channel = new FakeChannel();
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: TimeSpan.Zero) { Publisher = channel };
+        Assert.Equal(0, channel.Read().Active);
+        using (stall.Begin())
+        {
+            Assert.Equal(1, channel.Read().Active);
+            Assert.NotEqual(0, channel.Read().JoinedStart);
+        }
+
+        Assert.Equal(0, channel.Read().Active);
+        Assert.NotEqual(0, channel.Read().LastEnd);
+    }
+
+    private sealed class FakeChannel : IHostCompileStallChannel
+    {
+        private HostCompileStallState _state;
+        private readonly object _gate = new();
+
+        public void Publish(in HostCompileStallState state)
+        {
+            lock (_gate) _state = state;
+        }
+
+        public HostCompileStallState Read()
+        {
+            lock (_gate) return _state;
+        }
+    }
+
     // A thread in a one-second sleep, started once it is about to sleep, and when its sleep returned.
     private static (Thread Sleeper, Func<long> Returned) StartSleeper(HostCompileStall stall)
     {

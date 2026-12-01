@@ -658,6 +658,8 @@ internal sealed partial class MetalRenderHost
             }
             else if (!compiling.IsCompleted)
             {
+                // The draw or dispatch waits for this compile (long guest sleeps are held meanwhile).
+                using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
                 // A module still queued behind the pool's other compiles runs here and now:
                 // the worker needs it before any of them.
@@ -724,11 +726,16 @@ internal sealed partial class MetalRenderHost
         }
 
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        StartQueuedCompile(firstCompiling);
-        StartQueuedCompile(secondCompiling);
-        AwaitServingStores(firstCompiling);
-        AwaitServingStores(secondCompiling);
-        var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        long waited;
+        using (SharpEmu.HLE.HostCompileStall.Shared.Begin())
+        {
+            StartQueuedCompile(firstCompiling);
+            StartQueuedCompile(secondCompiling);
+            AwaitServingStores(firstCompiling);
+            AwaitServingStores(secondCompiling);
+            waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        }
+
         if (firstCompiling is not null)
         {
             NoteLibraryWait(firstCompiling, waited);
@@ -800,6 +807,8 @@ internal sealed partial class MetalRenderHost
     {
         Interlocked.Increment(ref _pipelineWaitsBlocking);
         NoteBlockingBuild();
+        // The draw waits for this build or the compile already running (long guest sleeps are held meanwhile).
+        using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
         RequireDrawableDescription(description);
         // A draw that could be left out may have started this compile; it is waited for
         // rather than built a second time.
@@ -870,6 +879,7 @@ internal sealed partial class MetalRenderHost
         Interlocked.Increment(ref _pipelineWaitsBlocking);
         Interlocked.Increment(ref _graphicsWaitsOffCache);
         NoteBlockingBuild();
+        using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
         Compiler.WaitFor(GraphicsCompileKey(description));
     }
 
@@ -1748,6 +1758,8 @@ internal sealed partial class MetalRenderHost
     public PipelineHandle CreateComputePipeline(ComputePipelineDescription description)
     {
         Interlocked.Increment(ref _pipelineWaitsBlocking);
+        // The dispatch waits for its library and the driver's back end (long guest sleeps are held meanwhile).
+        using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
         var module = RequireModule(description.Program);
         nint error = 0;
         // The driver turns the function into a GPU binary here, on the worker thread,
