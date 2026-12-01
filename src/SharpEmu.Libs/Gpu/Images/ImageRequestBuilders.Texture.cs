@@ -467,6 +467,8 @@ public static partial class ImageRequestBuilders
             : storage && (shape.Atomic || rawSint32) ? GpuFormat.R32Uint
             : storage && shape.NumericClass == TextureNumericClass.Uint && UnsignedOfSigned(pixelFormat) is var unsigned and not GpuFormat.Undefined
                 ? unsigned
+            : storage && shape.NumericClass == TextureNumericClass.Uint && ViewFormatRules.PackedStorageFormat(pixelFormat) is var packed and not GpuFormat.Undefined
+                ? packed
                 : ViewFormatRules.SrgbStorageFormat(pixelFormat);
         var viewFormat = storage && storageViewFormat != GpuFormat.Undefined ? storageViewFormat : pixelFormat;
         var blockBytes = GuestPixelFormats.BlockCompressedBytes(format);

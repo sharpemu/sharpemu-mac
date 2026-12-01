@@ -14,6 +14,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (!_vulkanReady)
             {
+                _xess?.Dispose();
+                _xess = null;
                 return;
             }
 
@@ -39,6 +41,9 @@ internal static unsafe partial class VulkanVideoPresenter
             SavePipelineCache(force: true);
             DrainFrameSlots();
             CollectCompletedGuestSubmissions(waitForOldest: false);
+            // Submitted slices can still use their uploads after the recording workers exit.
+            _arenaPool?.Dispose();
+            _arenaPool = null;
             _recording?.DestroyFeedbackSnapshotPool();
             DestroyRenderPipelines();
             DestroyBindlessHeap();
@@ -66,12 +71,17 @@ internal static unsafe partial class VulkanVideoPresenter
 
             DrainFlipSnapshotPool();
             DestroySwapchainResources();
+            _superResolution?.Dispose();
+            _superResolution = null;
+            _streamline = null;
+            _xess = null;
             Console.Error.WriteLine(
                 $"[LOADER][INFO] vk.device_memory live_allocations={_deviceInfo.LiveAllocations} " +
                 $"peak_allocations={_deviceInfo.PeakAllocations} limit={_deviceInfo.MaxMemoryAllocationCount}");
             if (_device.Handle != 0)
             {
                 _scheduler.Dispose();
+                _deviceInfo.DxgiBudget?.Dispose();
                 _deviceInfo.Slabs.Destroy();
                 DestroyGuestPipelineCaches();
                 if (_pipelineCache.Handle != 0)

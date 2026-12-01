@@ -17,11 +17,14 @@ using Avalonia.Rendering.Composition;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using SharpEmu.Core.Cpu;
+using SharpEmu.Core.Loader;
 using SharpEmu.Core.Runtime;
 using SharpEmu.GnmMode;
 using SharpEmu.GnmMode.Libraries.Np;
 using SharpEmu.HLE.FileSystem;
+using SharpEmu.HLE.FileSystem.Pkg;
 using SharpEmu.HLE.Host;
+using SharpEmu.HLE.Host.Windows;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.Logging;
@@ -234,7 +237,9 @@ public partial class MainWindow : Window
         string ConsoleLanguage,
         EffectiveLaunchSettings Settings,
         IReadOnlyDictionary<string, string?> Environment,
-        GnmLoadExecRequest? LoadExec = null);
+        GnmLoadExecRequest? LoadExec = null,
+        string ConsoleModel = "PS5",
+        bool WithoutSandbox = false);
 
     public MainWindow()
     {
@@ -411,12 +416,17 @@ public partial class MainWindow : Window
             _settings.CheckForUpdatesOnStartup = AutoUpdateToggle.IsChecked == true;
             ScheduleSettingsSave();
         };
+        SandboxRow.IsVisible = OperatingSystem.IsWindows();
+        SandboxToggle.IsCheckedChanged += (_, _) => OnSandboxToggleChanged();
+        SandboxCleanupRow.IsVisible = OperatingSystem.IsWindows();
+        SandboxCleanupButton.Click += (_, _) => OnSandboxCleanupClicked();
         InitializeThemeControls();
         ConsoleLanguageBox.SelectionChanged += (_, _) =>
         {
             _settings.ConsoleLanguage = SelectedComboText(ConsoleLanguageBox, "EnglishUS");
             ScheduleSettingsSave();
         };
+        InitializePssrControls();
         PortableDataToggle.IsCheckedChanged += (_, _) =>
         {
             var enabled = PortableDataToggle.IsChecked == true;
@@ -465,9 +475,26 @@ public partial class MainWindow : Window
         InitializeTrophies();
         CtxRemove.Click += (_, _) => RemoveSelectedFromLibrary();
         CtxPackZar.Click += async (_, _) => await PackSelectedAsZarAsync();
+        CtxInstallPkg.Click += async (_, _) => await InstallSelectedPkgAsync();
 
         Opened += async (_, _) => await OnOpenedAsync();
-        Closing += (_, _) => BeginWindowClosing();
+        Closing += async (_, args) =>
+        {
+            if (Sheets.Top is UpscalerInstallDialog installer && !installer.Installation.IsCompleted)
+            {
+                args.Cancel = true;
+                installer.RequestCancel();
+                await installer.Installation;
+                if (!_isClosing)
+                {
+                    Close();
+                }
+
+                return;
+            }
+
+            BeginWindowClosing();
+        };
         Closed += (_, _) => CompleteWindowClosing();
 
         LauncherGamepad.EnsureStarted();
@@ -739,6 +766,7 @@ public partial class MainWindow : Window
         OptionsLoggingNav,
         OptionsGraphicsNav,
         OptionsOverlayNav,
+        OptionsPssrNav,
         OptionsEnvironmentNav,
         OptionsLauncherNav,
         OptionsGnmModeNav,
@@ -751,6 +779,7 @@ public partial class MainWindow : Window
         OptionsLoggingPanel,
         OptionsGraphicsPanel,
         OptionsOverlayPanel,
+        OptionsPssrPanel,
         OptionsEnvironmentPanel,
         OptionsLauncherPanel,
         OptionsGnmModePanel,
@@ -1588,6 +1617,7 @@ public partial class MainWindow : Window
         RefreshChoices(_overlayPresetChoices);
         RefreshChoices(_overlayThemeChoices);
         RefreshChoices(_overlayFontChoices);
+        RefreshPssrChoices();
         RefreshEnvironmentSettingChoices();
     }
 
@@ -1604,6 +1634,7 @@ public partial class MainWindow : Window
         ConsoleLanguageBox.SelectedIndex = ChoiceIndex(
             _settings.ConsoleLanguage,
             _consoleLanguageChoices.Select(choice => choice.Value).ToArray());
+        ApplyPssrSettingsToControls();
         OverrideLogFileToggle.IsChecked = _settings.OverrideLogFile;
         TitleMusicToggle.IsChecked = _settings.PlayTitleMusic;
         TitleMusicVolumeSlider.Value = _settings.TitleMusicVolume * 100.0;
@@ -1616,6 +1647,7 @@ public partial class MainWindow : Window
         SetLibraryLayout(string.Equals(_settings.LibraryLayout, "Grid", StringComparison.OrdinalIgnoreCase));
         DiscordToggle.IsChecked = _settings.DiscordRichPresence;
         AutoUpdateToggle.IsChecked = _settings.CheckForUpdatesOnStartup;
+        SetSandboxToggle(_settings.RunInSandbox);
         SyncThemeControls();
         PortableDataToggle.IsEnabled = SharpEmu.Logging.SharpEmuPaths.IsPortableMarkerPresent() ||
             SharpEmu.Logging.SharpEmuPaths.CanWriteExecutableDirectory();
@@ -1881,8 +1913,6 @@ public partial class MainWindow : Window
             _settings.Save();
         }
 
-        // A downloaded folder often holds .pkg files rather than an extracted game.
-        await InstallPackagesInFolderAsync(path);
         await RescanLibraryAsync(addingFolder: true);
     }
 
@@ -2098,8 +2128,8 @@ public partial class MainWindow : Window
     /// </summary>
     private static long ComputeInstallSize(string ebootPath)
     {
-        // An archive is the whole game; the folder it sits in may hold other games.
-        if (ZArchive.IsArchivePath(ebootPath))
+        // An archive or package is the whole game; the folder it sits in may hold other games.
+        if (ZArchiveCache.IsMountablePath(ebootPath) || ebootPath.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
         {
             try
             {
@@ -2140,14 +2170,42 @@ public partial class MainWindow : Window
     }
 
     private static List<GameEntry> ScanFolders(IReadOnlyList<string> folders, IReadOnlySet<string> excludedPaths) =>
-        GameCatalog.ScanFolders(folders, excludedPaths, ArchiveMetadataPath, CompatibilityInfo).Select(game => new GameEntry(game.Name,
-            game.TitleId, game.Version, game.Path, game.SizeBytes, game.CoverPath, game.BackgroundPath, game.CompatibilityMode)).ToList();
+        GameCatalog.ScanFolders(folders, excludedPaths, ArchiveMetadataPath, CompatibilityInfo, PackageInfo).Select(game => new GameEntry(game.Name,
+            game.TitleId, game.Version, game.Path, game.SizeBytes, game.CoverPath, game.BackgroundPath, game.CompatibilityMode,
+            game.NeedsInstall, game.SupportsPs5Pro)).ToList();
+
+    // A PS5 .pkg runs in place, its metadata read like an archive's. A PS4 .pkg is listed dimmed, to
+    // install; patches, DLC and unreadable files stay hidden.
+    private static CatalogPackage? PackageInfo(string packagePath)
+    {
+        if (Ps5PackageSource.IsPackagePath(packagePath))
+        {
+            return new CatalogPackage(RunsInPlace: true);
+        }
+
+        if (!GamePackage.IsPackagePath(packagePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var package = GamePackage.Open(packagePath);
+            return package.IsGameApplication ? new CatalogPackage(RunsInPlace: false, package.Title, package.TitleId) : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Console.Error.WriteLine(
+                $"[GUI][WARN] Could not read package '{packagePath}': {exception.Message}");
+            return null;
+        }
+    }
 
     // A PS4 executable without param.json runs in the compatibility mode, its metadata read from its param.sfo.
     private static (string? Title, string? TitleId, string? Version)? CompatibilityInfo(string executablePath) =>
         GnmRuntime.UsesCompatibilityMode(executablePath) ? GnmRuntime.ReadApplicationInfo(executablePath) : null;
 
-    // An archive's metadata is read from its cache folder, which stands in for the game folder.
+    // An archive's or package's metadata is read from its cache folder, which stands in for the game folder.
     private static string? ArchiveMetadataPath(string archivePath)
     {
         try
@@ -2446,6 +2504,8 @@ public partial class MainWindow : Window
         CtxCopyTitleId.IsEnabled = game.TitleId is not null;
         CtxGameSettings.IsEnabled = true;
         CtxPackZar.IsEnabled = GameVersions.PackableForGame(_allGames, game).Count > 0;
+        CtxInstallPkg.IsVisible = game.IsPackage;
+        CtxInstallPkg.IsEnabled = !_isRunning;
         CtxTrophies.IsEnabled = !string.IsNullOrWhiteSpace(game.TitleId);
         CtxPatches.IsEnabled = !string.IsNullOrWhiteSpace(game.TitleId);
     }
@@ -2459,8 +2519,18 @@ public partial class MainWindow : Window
         }
 
         var versions = GameVersions.PackableForGame(_allGames, selected);
-        if (await SelectGameVersionAsync(versions, forPacking: selected.HasMultipleVersions) is not { } game ||
-            Path.GetDirectoryName(game.Path) is not { } gameFolder)
+        if (await SelectGameVersionAsync(versions, forPacking: selected.HasMultipleVersions) is not { } game)
+        {
+            return;
+        }
+
+        await PackGameAsZarAsync(game);
+    }
+
+    // Asks where to put the .zar, then packs the game's folder with the progress sheet.
+    private async Task PackGameAsZarAsync(GameEntry game)
+    {
+        if (Path.GetDirectoryName(game.Path) is not { } gameFolder)
         {
             return;
         }
@@ -2648,9 +2718,11 @@ public partial class MainWindow : Window
 
         foreach (var versions in GameVersions.Group(_allGames))
         {
+            var hasProVersion = versions.Any(game => game.SupportsPs5Pro);
             foreach (var version in versions)
             {
                 version.SetVersionCount(versions.Count);
+                version.SetHasProVersion(hasProVersion);
             }
 
             if (query.Length == 0 || versions.Any(game =>
@@ -2756,7 +2828,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var directory = ZArchive.IsArchivePath(game.Path)
+        var directory = ZArchiveCache.IsMountablePath(game.Path)
             ? ZArchiveCache.GetCacheRoot(game.Path,
                 Path.Combine(SharpEmu.Logging.SharpEmuPaths.DataRoot, "user", "zar-cache"))
             : Path.GetDirectoryName(game.Path);
@@ -2906,7 +2978,7 @@ public partial class MainWindow : Window
             FileTypeFilter = new[]
             {
                 new FilePickerFileType(Localization.Instance.Get("Dialog.PsExecutables"))
-                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar" } },
+                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg" } },
                 FilePickerFileTypes.All,
             },
         });
@@ -2924,9 +2996,19 @@ public partial class MainWindow : Window
         {
             StartAddFolderFromTile();
         }
+        else if (!_isRunning && GameList.SelectedItem is GameEntry { NeedsInstall: true } package)
+        {
+            await OfferInstallPackageAsync(package);
+        }
         else if (!_isRunning && GameList.SelectedItem is GameEntry selected &&
                  await SelectGameVersionAsync(selected) is { } game)
         {
+            if (game.IsPackage && PkgZarConverter.FindPendingDestination(game.Path) is { } pending)
+            {
+                await ResumePendingConversionAsync(game.Path, pending);
+                return;
+            }
+
             Launch(game.Path, game.Name, game.TitleId);
         }
     }
@@ -2955,7 +3037,7 @@ public partial class MainWindow : Window
         string? titleId = null,
         IReadOnlyList<string>? oneOffVariables = null)
     {
-        if (_isRunning)
+        if (_isRunning || Sheets.Top is UpscalerInstallDialog)
         {
             return;
         }
@@ -3000,7 +3082,10 @@ public partial class MainWindow : Window
             _runningGameTitleId,
             _settings.ConsoleLanguage,
             effective,
-            BuildLaunchEnvironment(configuration));
+            BuildLaunchEnvironment(configuration),
+            ConsoleModel: _settings.ConsoleModel,
+            WithoutSandbox: _launchWithoutSandboxOnce);
+        _launchWithoutSandboxOnce = false;
 
         StartPendingSession();
     }
@@ -3057,6 +3142,7 @@ public partial class MainWindow : Window
             return;
         FlushPendingConsoleLines();
         FlushAllPendingConsoleLines();
+        CompileNotice.Dismiss();
         _isRunning = false;
         _isStopping = false;
         _emulator?.Dispose();
@@ -3115,9 +3201,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        var process = new EmulatorProcess();
+        // The setting, unless this launch was chosen to run without the sandbox once; SHARPEMU_SANDBOX=0/1 still wins.
+        var process = new EmulatorProcess { SandboxEnabled = _settings.RunInSandbox && !launch.WithoutSandbox };
         process.OutputReceived += OnEmulatorOutput;
         process.Exited += code => Dispatcher.UIThread.Post(() => OnEmulatorExited(code));
+        process.SandboxActionBlocked += () => Dispatcher.UIThread.Post(ShowSandboxBlockedWarning);
 
         try
         {
@@ -3148,12 +3236,34 @@ public partial class MainWindow : Window
                 Localization.Instance.Format("Launch.StartFailed", exception.Message),
                 ErrorLineBrush);
             OnEmulatorExited(3);
+            if (exception is SandboxVolumeException { GameProblem: { } problem })
+            {
+                ShowSandboxVolumeDialog(launch, problem);
+            }
         }
     }
 
     private List<string> BuildEmulatorArguments(PendingLaunch launch) =>
         new LaunchConfiguration(launch.Settings, []).BuildArguments(
-            launch.EbootPath, launch.ConsoleLanguage, OperatingSystem.IsMacOS());
+            launch.EbootPath, launch.ConsoleLanguage, OperatingSystem.IsMacOS(), launch.ConsoleModel);
+
+    // The sandbox refused the game its first attempt to start another program: say so in the console and in a sheet.
+    private async void ShowSandboxBlockedWarning()
+    {
+        AppendConsoleLine(Localization.Instance.Get("Sandbox.BlockedMessage"), ErrorLineBrush);
+        // The game window is in front of the launcher, so the sheet alone would go unseen.
+        if (OperatingSystem.IsWindows())
+        {
+            WindowsBalloonNotification.TryShow(
+                Localization.Instance.Get("Sandbox.BlockedTitle"), Localization.Instance.Get("Sandbox.BlockedMessage"));
+            if (TryGetPlatformHandle() is { } handle)
+            {
+                WindowsBalloonNotification.FlashTaskbarButton(handle.Handle);
+            }
+        }
+
+        await Sheets.ShowAsync(new SandboxWarningDialog());
+    }
 
     private void OnEmulatorOutput(string line, bool isError)
     {
@@ -3167,6 +3277,11 @@ public partial class MainWindow : Window
         {
             var ebootPath = _runningEbootPath;
             Dispatcher.UIThread.Post(() => ShowTrophyToast(notice, ebootPath));
+        }
+
+        if (SharpEmu.HLE.HostCompileStallLog.TryParse(line, out var held))
+        {
+            Dispatcher.UIThread.Post(() => CompileNotice.Set(held, () => _emulator?.ProcessId ?? 0));
         }
     }
 
@@ -3247,6 +3362,7 @@ public partial class MainWindow : Window
         LaunchVariablesButton.IsVisible = !_isRunning;
         LaunchVariablesButton.IsEnabled = GameList.SelectedItem is GameEntry;
         _libraryMenu.OpenFileButton.IsEnabled = !_isRunning;
+        UpdateUpscalerInstallButtons();
     }
 
     // ---- Console ----

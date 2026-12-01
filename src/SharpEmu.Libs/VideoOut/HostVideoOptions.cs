@@ -169,6 +169,7 @@ public static class HostVideoHost
     private static Func<HostVideoOptions, bool>? _configurePresenter;
     private static Func<bool> _queryHdrOutputSupport = static () => false;
     private static bool _autoHdrAllowed = true;
+    private static int _displayRefreshRate;
 
     public static HostVideoOptions CurrentOptions => Volatile.Read(ref _currentOptions);
 
@@ -207,6 +208,17 @@ public static class HostVideoHost
     public static byte[]? SplashFont => Volatile.Read(ref _splashFont);
 
     internal static bool AutoHdrAllowed => Volatile.Read(ref _autoHdrAllowed);
+
+    internal static int DisplayRefreshRate => Volatile.Read(ref _displayRefreshRate);
+
+    // Public for the SDL adapter (and a host presenter) that knows the display the window is on.
+    public static void PublishDisplayRefreshRate(int refreshRate)
+    {
+        if (Interlocked.Exchange(ref _displayRefreshRate, refreshRate) != refreshRate)
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] Host display refresh rate: {refreshRate} Hz.");
+        }
+    }
 
     internal static bool IsVideoConfigured => Volatile.Read(ref _videoConfigured);
 

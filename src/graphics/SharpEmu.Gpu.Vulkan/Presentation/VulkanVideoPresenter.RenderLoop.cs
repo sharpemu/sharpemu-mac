@@ -110,6 +110,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             catch (Exception exception)
             {
+                AbortPendingFlipCaptures(exception);
                 RenderDocCapture.DiscardFrame();
                 // Device loss can strike between any two Vulkan calls in the frame;
                 // keep the window loop pumping instead of tearing the presenter down.
@@ -138,6 +139,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            var now = Environment.TickCount64;
+            _arenaPool?.TrimUnderPressure(now);
+            _arenaPool?.TrimSurplus(now);
+            _hostBufferPool.TrimIdleSpills(now);
+            _arenaPool?.TrimIdle(now);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.QueueRelay))
             {
                 _relay.RunPendingCommands();
@@ -344,12 +350,10 @@ internal static unsafe partial class VulkanVideoPresenter
             Result acquireResult;
             using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.Acquire))
             {
-                acquireResult = _swapchainApi.AcquireNextImage(
-                    _device,
+                acquireResult = AcquireNextImageThroughHooks(
                     _swapchain,
                     SwapchainAcquireTimeoutNs,
                     _frameImageAvailable[frameSlot],
-                    default,
                     &imageIndex);
             }
             if (acquireResult == Result.Timeout)
@@ -482,7 +486,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 lock (_queueGate)
                 {
-                    presentResult = _swapchainApi.QueuePresent(_queue, &presentInfo);
+                    presentResult = QueuePresentThroughHooks(&presentInfo);
                 }
             }
 

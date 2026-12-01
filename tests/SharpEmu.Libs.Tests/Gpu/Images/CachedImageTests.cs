@@ -20,6 +20,23 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
 
     public CachedImageTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
 
+    [Fact]
+    public void UniformPartialReadPreservesTheOtherMipsAndOrdersTheNextWrite()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        using var image = new CachedImage(harness.Device, harness.Scheduler, harness.Guest, Color2D(16, 16, levels: 3));
+        var stage = PipelineStageFlags.ComputeShaderBit;
+        var read = AccessFlags.ShaderReadBit;
+        Assert.Single(image.GetBarriers(read, stage, null).Barriers);
+        var one = new SubresourceRange(1, 1, 0, 1);
+        Assert.Empty(image.GetBarriers(read, stage, one).Barriers);
+        Assert.True(image.Backing.SubresourceStates is null);
+        Assert.Single(image.GetBarriers(AccessFlags.TransferWriteBit, PipelineStageFlags.TransferBit, one).Barriers);
+        Assert.Empty(image.GetBarriers(read, stage, new SubresourceRange(0, 1, 0, 1)).Barriers);
+        Assert.Single(image.GetBarriers(read, stage, one).Barriers);
+    }
+
     internal static ImageDescription Color2D(uint width, uint height, uint levels = 1, uint layers = 1, ulong address = ArrayBackedSpace.Base, GpuFormat format = GpuFormat.R8G8B8A8Unorm)
     {
         var description = ImageDescription.Create();
@@ -504,10 +521,14 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
         Assert.All(fatal.Messages, message => Assert.Contains("image view is invalid", message));
 
         var depth = harness.CreateImage(Color2D(16, 16, format: GpuFormat.D32Sfloat));
-        var depthView = depth.GetOrCreateView(ImageViewDescription.Default with { Format = GpuFormat.R32Sfloat, Aspect = GpuImageAspect.ColorBit });
+        var depthRequest = ImageViewDescription.Default with { Format = GpuFormat.R32Sfloat, Aspect = GpuImageAspect.ColorBit };
+        var depthView = depth.GetOrCreateView(depthRequest, out var actualDepthView);
         var cached = Assert.Single(depth.Views);
         Assert.Equal((GpuFormat.D32Sfloat, GpuImageAspect.DepthBit), (cached.Description.Format, cached.Description.Aspect));
         Assert.Equal(depthView, cached.View);
+        Assert.Equal(cached.Description, actualDepthView);
+        Assert.Equal(depthView, depth.GetOrCreateView(depthRequest, out var reusedDepthView));
+        Assert.Equal(actualDepthView, reusedDepthView);
 
         var volume = harness.CreateImage(Volume(16, 16, 8));
         var slice = volume.GetOrCreateView(ImageViewDescription.Default with { Format = GpuFormat.R8G8B8A8Unorm, Type = GpuImageViewType.Type2DArray, BaseLayer = 2, LayerCount = 4 });

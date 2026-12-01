@@ -24,6 +24,8 @@ public static class VulkanGpuBackend
         // Vulkan sizes a streamed texture's image by its resident levels (ImageDescription.FirstLevel/HostExtent).
         SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.PartialMipChains = true;
         GuestGpu.Register(static () => new VulkanGuestGpuBackend(), Name);
+        // Pro mode's DLSS path preloads Streamline before the runtime starts (SuperResolutionStartup.Begin).
+        SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionStartup.StartDlssRuntime = SharpEmu.Gpu.Vulkan.Upscaling.Streamline.StreamlineRuntime.BeginStart;
         HostVideoHost.RegisterPresenter(
             VulkanVideoPresenter.TryConfigureVideo,
             VulkanVideoPresenter.QueryHdrOutputSupport,

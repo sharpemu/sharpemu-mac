@@ -133,7 +133,10 @@ public sealed unsafe partial class GuestImageCache
             }
 
             format = role == ImageRole.ColorTarget ? ImageDescription.RenderTargetTransferFormat(info.BytesPerBlock) : info.GuestFormat;
-            allowDepthTile = role is ImageRole.StorageImage or ImageRole.ColorTarget;
+            // A readback takes the tiling its upload took. A texture in the depth tiling holds GPU contents when it
+            // was filled from a depth image over the same memory (GTA V's 16-bit shadow textures), and it publishes
+            // them before a write over part of that memory.
+            allowDepthTile = role is not ImageRole.DisplaySurface;
             plan.SwapBgra16 = info.Bgra16;
         }
 
@@ -963,7 +966,7 @@ public sealed unsafe partial class GuestImageCache
         }
 
         var range = image.Description.Data;
-        var ring = _bufferCache.GetUtilityBuffer(GpuBufferUsage.Download);
+        var ring = _bufferCache.GetTransferRing(GpuBufferUsage.Download, range.Size);
         GpuBuffer download = ring;
         if (MeshDrawTrace.Enabled) MeshDrawTrace.Range("image-to-guest-planned", range.Address, range.Size, "");
         if (ring.TryMap(range.Size, out var offset, Math.Max(image.Description.BytesPerBlock, 4u)))

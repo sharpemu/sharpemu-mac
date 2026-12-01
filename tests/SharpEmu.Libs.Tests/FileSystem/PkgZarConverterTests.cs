@@ -641,8 +641,8 @@ public sealed class PkgZarConverterTests : IDisposable
         var fileOffsetsAt = 16 + outer * 8;
         var cblocksAt = (fileOffsetsAt + entries.Count * 6 + u2c * 10 + 7) & ~7;
         var naps = new byte[cblocksAt + records.Count * 9];
-        BinaryPrimitives.WriteUInt64LittleEndian(naps, (ulong)(entries.Count - 1) | (2UL << 24) | ((ulong)ublocks << 32));
-        BinaryPrimitives.WriteUInt64LittleEndian(naps.AsSpan(8), (ulong)outer | ((ulong)(records.Count - 2) << 24));
+        BinaryPrimitives.WriteUInt64LittleEndian(naps, (ulong)(uint)(entries.Count - 1) | (2UL << 24) | ((ulong)(uint)ublocks << 32));
+        BinaryPrimitives.WriteUInt64LittleEndian(naps.AsSpan(8), (ulong)(uint)outer | ((ulong)(uint)(records.Count - 2) << 24));
         for (var index = 0; index < entries.Count; index++)
         {
             var entry = fileOffsetsAt + index * 6;

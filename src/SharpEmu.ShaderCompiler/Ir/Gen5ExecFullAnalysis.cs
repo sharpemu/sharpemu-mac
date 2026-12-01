@@ -150,68 +150,15 @@ public static class Gen5ExecFullAnalysis
         var opcode = instruction.Opcode;
         var sources = instruction.Sources;
         var destinations = instruction.Destinations;
-        var wide = opcode.StartsWith('S') &&
-            (opcode.EndsWith("B64", StringComparison.Ordinal) ||
-             opcode.EndsWith("U64", StringComparison.Ordinal) ||
-             opcode.EndsWith("I64", StringComparison.Ordinal));
-
-        // Registers written, with EXEC treated separately.
-        UInt128 written = 0;
-        var writesExec = false;
-        foreach (var destination in destinations)
+        var wide = IsWide(opcode);
+        if (opcode.StartsWith("SMovrel", StringComparison.Ordinal))
         {
-            if (destination.Kind != Gen5OperandKind.ScalarRegister)
-            {
-                continue;
-            }
-
-            written |= Bit(destination.Value);
-            if (wide)
-            {
-                written |= Bit(destination.Value + 1);
-            }
+            // Writes registers chosen at run time.
+            return new State(true, false, 0);
         }
 
-        // GFX10 V_CMPX changes EXEC and ignores the legacy scalar destination.
-        uint? scalarDestination = opcode.StartsWith("VCmpx", StringComparison.Ordinal) ? null : instruction.Control switch
-        {
-            Gen5Vop3Control control => control.ScalarDestination,
-            Gen5SdwaControl control => control.ScalarDestination,
-            _ => null,
-        };
-        if (scalarDestination is { } sdst)
-        {
-            written |= Bit(sdst) | Bit(sdst + 1);
-        }
-
-        if (opcode.StartsWith("VCmpx", StringComparison.Ordinal))
-        {
-            written |= Bit(ExecLow) | Bit(ExecHigh);
-        }
-        else if (opcode.StartsWith("VCmp", StringComparison.Ordinal) && scalarDestination is null)
-        {
-            // VOPC compares write VCC.
-            written |= Bit(106) | Bit(107);
-        }
-
-        if (opcode.StartsWith('V') && opcode.Contains("Co", StringComparison.Ordinal) && scalarDestination is null)
-        {
-            // VOP2 carry forms write VCC without listing it.
-            written |= Bit(106) | Bit(107);
-        }
-
-        if (opcode.Contains("Saveexec", StringComparison.Ordinal) || opcode.Contains("Wrexec", StringComparison.Ordinal) ||
-            opcode.StartsWith("SMovrel", StringComparison.Ordinal))
-        {
-            // These also write EXEC, or registers chosen at run time.
-            written |= Bit(ExecLow) | Bit(ExecHigh);
-            if (opcode.StartsWith("SMovrel", StringComparison.Ordinal))
-            {
-                return new State(true, false, 0);
-            }
-        }
-
-        writesExec = (written & (Bit(ExecLow) | Bit(ExecHigh))) != 0;
+        var written = WrittenScalars(instruction, wide, out var scalarDestination);
+        var writesExec = (written & (Bit(ExecLow) | Bit(ExecHigh))) != 0;
         var nextCopies = copies & ~written;
         var nextExecFull = execFull;
         if (writesExec)
@@ -240,10 +187,13 @@ public static class Gen5ExecFullAnalysis
                 nextExecFull = true;
             }
         }
-        else if (execFull && opcode is "SMovB64" or "SMovB32" && destinations.Count == 1 &&
-                 destinations[0].Kind == Gen5OperandKind.ScalarRegister && sources.Count == 1 && IsExec(sources[0]))
+        else if (opcode is "SMovB64" or "SMovB32" && destinations.Count == 1 &&
+                 destinations[0].Kind == Gen5OperandKind.ScalarRegister && sources.Count == 1 &&
+                 sources[0].Kind == Gen5OperandKind.ScalarRegister && IsFullCopy(sources[0], copies, execFull, wide, wave32))
         {
-            // A saved copy of the full EXEC.
+            // A saved copy of the full EXEC, or a copy of one: it holds the full mask whatever EXEC is now.
+            // Only register sources: a constant counts as full only where it is written to EXEC itself, since
+            // a 64-bit move of a literal dword leaves the high register zero (IsFullCopy judges the whole EXEC).
             nextCopies |= Bit(destinations[0].Value);
             if (wide)
             {
@@ -269,6 +219,69 @@ public static class Gen5ExecFullAnalysis
         }
 
         return new State(true, nextExecFull, nextCopies, laneCopies);
+    }
+
+    internal static bool IsWide(string opcode) =>
+        opcode.StartsWith('S') &&
+        (opcode.EndsWith("B64", StringComparison.Ordinal) ||
+         opcode.EndsWith("U64", StringComparison.Ordinal) ||
+         opcode.EndsWith("I64", StringComparison.Ordinal));
+
+    // The SGPRs 0..127 an instruction writes, EXEC included, listed or implicit. Relative moves (S_MOVREL*) write
+    // registers chosen at run time, which this does not cover.
+    internal static UInt128 WrittenScalars(Gen5ShaderInstruction instruction, bool wide, out uint? scalarDestination)
+    {
+        var opcode = instruction.Opcode;
+        UInt128 written = 0;
+        foreach (var destination in instruction.Destinations)
+        {
+            if (destination.Kind != Gen5OperandKind.ScalarRegister)
+            {
+                continue;
+            }
+
+            written |= Bit(destination.Value);
+            if (wide)
+            {
+                written |= Bit(destination.Value + 1);
+            }
+        }
+
+        // GFX10 V_CMPX changes EXEC and ignores the legacy scalar destination.
+        scalarDestination = opcode.StartsWith("VCmpx", StringComparison.Ordinal) ? null : instruction.Control switch
+        {
+            Gen5Vop3Control control => control.ScalarDestination,
+            Gen5SdwaControl control => control.ScalarDestination,
+            _ => null,
+        };
+        if (scalarDestination is { } sdst)
+        {
+            written |= Bit(sdst) | Bit(sdst + 1);
+        }
+
+        if (opcode.StartsWith("VCmpx", StringComparison.Ordinal))
+        {
+            written |= Bit(ExecLow) | Bit(ExecHigh);
+        }
+        else if (opcode.StartsWith("VCmp", StringComparison.Ordinal) && scalarDestination is null)
+        {
+            // VOPC compares write VCC.
+            written |= Bit(106) | Bit(107);
+        }
+
+        if (opcode.StartsWith('V') && opcode.Contains("Co", StringComparison.Ordinal) && scalarDestination is null)
+        {
+            // VOP2 carry forms write VCC without listing it.
+            written |= Bit(106) | Bit(107);
+        }
+
+        if (opcode.Contains("Saveexec", StringComparison.Ordinal) || opcode.Contains("Wrexec", StringComparison.Ordinal))
+        {
+            // These also write EXEC.
+            written |= Bit(ExecLow) | Bit(ExecHigh);
+        }
+
+        return written;
     }
 
     // A full copy parked in a VGPR lane and read back (see the class comment). execFull and
@@ -407,5 +420,5 @@ public static class Gen5ExecFullAnalysis
         return (copies & mask) == mask;
     }
 
-    private static UInt128 Bit(uint register) => register < 128 ? UInt128.One << (int)register : 0;
+    internal static UInt128 Bit(uint register) => register < 128 ? UInt128.One << (int)register : 0;
 }

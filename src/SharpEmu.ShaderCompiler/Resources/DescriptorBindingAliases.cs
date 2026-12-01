@@ -5,15 +5,26 @@ namespace SharpEmu.ShaderCompiler.Resources;
 
 internal static class DescriptorBindingAliases
 {
-    private sealed class WordComparer : IEqualityComparer<uint[]>
+    // What Apply needs equal, besides the group and the view, for two images to share a binding.
+    private readonly record struct ImageUse(ImageResourceClass Class, ImageMipMode Mip, bool Read, bool Written, bool Atomic,
+        bool Depth, bool R128)
     {
-        public bool Equals(uint[]? left, uint[]? right) =>
-            ReferenceEquals(left, right) || left is not null && right is not null && left.AsSpan().SequenceEqual(right);
+        public static ImageUse Of(ImageResource image) => new(image.ResourceClass, image.MipMode, image.Read, image.Written,
+            image.Atomic, image.DepthCompare, image.R128);
+    }
 
-        public int GetHashCode(uint[] words)
+    private sealed class WordComparer : IEqualityComparer<(uint[] Words, ImageSpecialization View, ImageUse Use)>
+    {
+        public bool Equals((uint[] Words, ImageSpecialization View, ImageUse Use) left, (uint[] Words, ImageSpecialization View, ImageUse Use) right) =>
+            left.View.Equals(right.View) && left.Use.Equals(right.Use) &&
+            (ReferenceEquals(left.Words, right.Words) || left.Words.AsSpan().SequenceEqual(right.Words));
+
+        public int GetHashCode((uint[] Words, ImageSpecialization View, ImageUse Use) key)
         {
             var hash = new HashCode();
-            foreach (var word in words) hash.Add(word);
+            hash.Add(key.View);
+            hash.Add(key.Use);
+            foreach (var word in key.Words) hash.Add(word);
             return hash.ToHashCode();
         }
     }
@@ -24,7 +35,7 @@ internal static class DescriptorBindingAliases
     private const int RetainedCapacityLimit = 1024;
 
     [ThreadStatic]
-    private static Dictionary<uint[], uint>? _groups;
+    private static Dictionary<(uint[] Words, ImageSpecialization View, ImageUse Use), uint>? _groups;
 
     [ThreadStatic]
     private static uint[]? _scratch;
@@ -33,14 +44,20 @@ internal static class DescriptorBindingAliases
     // or none when they are all distinct. A materialization miss calls this twice, so the
     // dictionary and the group array are reused: growing a fresh dictionary per call was a
     // twentieth of the Metal worker.
-    public static List<uint> Group(IReadOnlyList<uint[]> descriptors, IReadOnlyList<ImageSpecialization> images) =>
-        Group(descriptors, descriptors.Count, images);
+    // Images of an indirect table keep their own bindings (see Apply), so they take no part in a group: a table that pads
+    // its candidates with null images does not change the specialization of its program. Images that share a descriptor
+    // but not their use (uses) keep their own bindings too, so they do not group either: grouping them would key a second
+    // program whose module is the same.
+    public static List<uint> Group(IReadOnlyList<uint[]> descriptors, IReadOnlyList<ImageSpecialization>? images = null,
+        IReadOnlyList<ImageResource>? uses = null) =>
+        Group(descriptors, descriptors.Count, images, uses);
 
-    public static List<uint> Group(IReadOnlyList<uint[]> descriptors, int count, IReadOnlyList<ImageSpecialization>? images = null)
+    public static List<uint> Group(IReadOnlyList<uint[]> descriptors, int count, IReadOnlyList<ImageSpecialization>? images = null,
+        IReadOnlyList<ImageResource>? uses = null)
     {
-        if (!Reuse) return GroupAllocating(descriptors, count, images);
+        if (!Reuse) return GroupAllocating(descriptors, count, images, uses);
         if (count < 2) return [];
-        var groups = _groups ??= new Dictionary<uint[], uint>(new WordComparer());
+        var groups = _groups ??= new Dictionary<(uint[] Words, ImageSpecialization View, ImageUse Use), uint>(new WordComparer());
         var scratch = _scratch;
         if (scratch is null || scratch.Length < count) _scratch = scratch = new uint[Math.Max(count, 32)];
         groups.EnsureCapacity(count);
@@ -55,10 +72,12 @@ internal static class DescriptorBindingAliases
                     ungrouped++;
                     continue;
                 }
-                if (!groups.TryGetValue(descriptors[index], out var group))
+                var key = (descriptors[index], images is null ? default : images[index],
+                    uses is not null && index < uses.Count ? ImageUse.Of(uses[index]) : default);
+                if (!groups.TryGetValue(key, out var group))
                 {
                     group = (uint)index;
-                    groups.Add(descriptors[index], group);
+                    groups.Add(key, group);
                 }
                 scratch[index] = group;
             }
@@ -77,10 +96,11 @@ internal static class DescriptorBindingAliases
         }
     }
 
-    internal static List<uint> GroupAllocating(IReadOnlyList<uint[]> descriptors, int count, IReadOnlyList<ImageSpecialization>? images = null)
+    internal static List<uint> GroupAllocating(IReadOnlyList<uint[]> descriptors, int count, IReadOnlyList<ImageSpecialization>? images = null,
+        IReadOnlyList<ImageResource>? uses = null)
     {
         if (count < 2) return [];
-        var groups = new Dictionary<uint[], uint>(new WordComparer());
+        var groups = new Dictionary<(uint[] Words, ImageSpecialization View, ImageUse Use), uint>(new WordComparer());
         var result = new List<uint>(count);
         var ungrouped = 0;
         for (var index = 0; index < count; index++)
@@ -92,10 +112,12 @@ internal static class DescriptorBindingAliases
                 continue;
             }
 
-            if (!groups.TryGetValue(descriptors[index], out var group))
+            var key = (descriptors[index], images is null ? default : images[index],
+                uses is not null && index < uses.Count ? ImageUse.Of(uses[index]) : default);
+            if (!groups.TryGetValue(key, out var group))
             {
                 group = (uint)index;
-                groups.Add(descriptors[index], group);
+                groups.Add(key, group);
             }
             result.Add(group);
         }

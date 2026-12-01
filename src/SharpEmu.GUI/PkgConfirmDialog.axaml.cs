@@ -5,11 +5,11 @@ using Avalonia.Controls;
 
 namespace SharpEmu.GUI;
 
-// Asks whether PKG files should be installed now. Returns true to install; anything else (the
-// other button, Escape) skips the installs. When the caller offers a format, the sheet also holds
-// the choice between a game folder and a .zar archive, and for the archive the opt-in to delete
-// the .pkg while it is converted (AsZar, ConsumeSource). The resume variant asks whether to pick
-// an unfinished conversion up again.
+// Asks whether a .pkg should be installed now. Returns true to install; anything else (Cancel,
+// Escape) leaves it alone. When the caller offers a format, the sheet also holds the choice
+// between a game folder and a .zar archive, and for the archive the opt-in to delete the .pkg
+// while it is converted (AsZar, ConsumeSource). The resume variant asks whether to pick an
+// unfinished conversion up again.
 public partial class PkgConfirmDialog : SheetView
 {
     public PkgConfirmDialog()

@@ -274,6 +274,22 @@ public static class ViewFormatRules
         _ => GpuFormat.Undefined,
     };
 
+    public static GpuFormat UintStorageFormat(GpuFormat imageFormat) => BlockBytes(imageFormat) switch
+    {
+        1 => GpuFormat.R8Uint,
+        2 => GpuFormat.R16Uint,
+        4 => GpuFormat.R32Uint,
+        8 => GpuFormat.R32G32Uint,
+        16 => GpuFormat.R32G32B32A32Uint,
+        _ => GpuFormat.Undefined,
+    };
+
+    public static GpuFormat PackedStorageFormat(GpuFormat imageFormat) => imageFormat switch
+    {
+        GpuFormat.B5G6R5UnormPack16 or GpuFormat.R5G5B5A1UnormPack16 or GpuFormat.R4G4B4A4UnormPack16 => GpuFormat.R16Uint,
+        _ => GpuFormat.Undefined,
+    };
+
     public static bool IsSupportedSampledColorView(GpuFormat imageFormat, GpuFormat viewFormat, uint swizzle) =>
         IsValidSwizzle(swizzle) && AreCompatible(imageFormat, viewFormat);
 

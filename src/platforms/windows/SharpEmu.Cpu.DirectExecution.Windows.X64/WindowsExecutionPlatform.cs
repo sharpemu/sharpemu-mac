@@ -40,7 +40,8 @@ public sealed unsafe class WindowsExecutionPlatform : IDirectExecutionPlatform
         DirectExecutionCapabilities.GeneralProtectionFaultsReportAllOnesAddress |
         DirectExecutionCapabilities.GuestRipSampling |
         DirectExecutionCapabilities.CheapHostRegionQueries |
-        DirectExecutionCapabilities.StrayReadsSurfaceAsManagedExceptions;
+        DirectExecutionCapabilities.StrayReadsSurfaceAsManagedExceptions |
+        DirectExecutionCapabilities.EmittedThreadBlockTlsSlots;
 
     public ulong GuestThreadStackBaseAddress => 0x7FFF_E000_0000UL;
 
@@ -77,6 +78,7 @@ public sealed unsafe class WindowsExecutionPlatform : IDirectExecutionPlatform
             HostRuntimeFunction.GetStandardErrorHandle => "GetStdHandle",
             HostRuntimeFunction.WriteFile => "WriteFile",
             HostRuntimeFunction.FlushFileBuffers => "FlushFileBuffers",
+            HostRuntimeFunction.GetSystemTimePreciseAsFileTime => "GetSystemTimePreciseAsFileTime",
             _ => throw new ArgumentOutOfRangeException(nameof(routine), routine, null),
         });
     }

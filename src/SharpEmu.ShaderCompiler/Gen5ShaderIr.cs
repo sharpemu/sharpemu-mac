@@ -427,13 +427,17 @@ public sealed record Gen5ExportControl(
 
 public sealed record Gen5InterpolationControl(
     uint Attribute,
-    uint Channel) : Gen5InstructionControl
+    uint Channel,
+    // The f16 forms' HIGH bit (VOP3 src0[8]): the attribute's upper 16 bits.
+    bool HighAttribute = false,
+    // The f16 forms' OPSEL[3]: the result goes to the destination's upper 16 bits.
+    bool HighDestination = false) : Gen5InstructionControl
 {
     // V_INTERP_MOV's parameter: 0 is P10, 1 P20 and 2 P0 (the VINTRP vsrc field, VOP3 src1).
     public uint Parameter { get; init; }
 
-    // The f16 forms' HIGH bit (VOP3 src0[8]): the attribute's upper 16 bits.
-    public bool High { get; init; }
+    // The fork's name for HighAttribute.
+    public bool High => HighAttribute;
 
     // The VOP3 encoding's modifiers (abs/neg on the I/J and S2 operands, clamp, omod);
     // null for VINTRP.
@@ -537,6 +541,31 @@ public sealed record Gen5ShaderProgram(
     private const int PixelColorMaskBits = 4;
     private readonly uint _pixelColorExportMasks = ComputePixelColorExportMasks(Instructions);
     private readonly uint _parameterExportMask = ComputeParameterExportMask(Instructions);
+    // The attributes the f16 interpolations read (Gen5PixelInputMapping.IsHalfInterpolation), and those read with the
+    // HIGH bit, so a draw's packed-location mask (Gen5PixelInputMapping.PackedLocations) does not scan the program.
+    // Values, not an array, so the record's equality is unchanged.
+    private readonly (ulong Any, ulong High) _halfInterpolationAttributes = ComputeHalfInterpolationAttributes(Instructions);
+
+    public ulong HalfInterpolationAttributes => _halfInterpolationAttributes.Any;
+
+    public ulong HighHalfInterpolationAttributes => _halfInterpolationAttributes.High;
+
+    private static (ulong Any, ulong High) ComputeHalfInterpolationAttributes(IReadOnlyList<Gen5ShaderInstruction> instructions)
+    {
+        var any = 0ul;
+        var high = 0ul;
+        foreach (var instruction in instructions)
+        {
+            if (instruction.Control is not Gen5InterpolationControl interpolation || !Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode))
+                continue;
+            // VINTRP's ATTR field has six bits.
+            if (interpolation.Attribute >= 64)
+                throw new InvalidOperationException($"The f16 interpolation reads attribute {interpolation.Attribute}, beyond the encoding's 64.");
+            any |= 1ul << (int)interpolation.Attribute;
+            if (interpolation.HighAttribute) high |= 1ul << (int)interpolation.Attribute;
+        }
+        return (any, high);
+    }
 
     public uint PixelColorExportMasks => _pixelColorExportMasks;
 

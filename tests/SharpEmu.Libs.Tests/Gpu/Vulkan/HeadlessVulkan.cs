@@ -67,6 +67,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // As on the presenter's device: a storage buffer access past its descriptor's range reads zero and writes nothing.
     public bool RobustBufferAccess2 { get; private init; }
 
+    public bool SupportsNullDescriptor { get; private init; }
+
     // As on the presenter's device: shaderFloat16 is enabled and the 16-bit float controls of
     // ShaderCompileRequest.NativeFloat16Conversions are available.
     public bool NativeFloat16Conversions { get; private init; }
@@ -139,7 +141,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     }
 
     // One shared instance so the live allocation counter spans every buffer and image of a test.
-    public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device);
+    private bool MemoryBudgetSupported { get; init; }
+    public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device) { MemoryBudgetSupported = MemoryBudgetSupported };
 
     public string DeviceName
     {
@@ -150,11 +153,11 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
     }
 
-    public static HeadlessVulkan? TryCreate()
+    public static HeadlessVulkan? TryCreate(bool pipelineBinaries = false)
     {
         try
         {
-            return Create();
+            return Create(pipelineBinaries);
         }
         catch (Exception)
         {
@@ -190,6 +193,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     {
         Vk.DeviceWaitIdle(Device);
         _deviceInfo?.Slabs.Destroy();
+        _deviceInfo?.DxgiBudget?.Dispose();
         Vk.DestroyDevice(Device, null);
         if (_debugUtils is { } debugUtils)
         {
@@ -231,7 +235,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
     }
 
-    private static HeadlessVulkan? Create()
+    private static HeadlessVulkan? Create(bool pipelineBinaries)
     {
         var vk = Vk.GetApi();
         uint instanceVersion = Vk.Version10;
@@ -429,14 +433,18 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         var computeSubgroup32 = vulkan13Features.SubgroupSizeControl &&
             (sizeControlProperties.RequiredSubgroupSizeStages & ShaderStageFlags.ComputeBit) != 0 &&
             sizeControlProperties.MinSubgroupSize <= 32 && sizeControlProperties.MaxSubgroupSize >= 32;
+        var sparseTable = SparseAddressTable.CanEnable(vk, physical, family, baseFeatures);
         var enabledFeatures = new PhysicalDeviceFeatures
         {
+            SparseBinding = sparseTable,
+            SparseResidencyBuffer = sparseTable,
             TessellationShader = baseFeatures.TessellationShader,
             GeometryShader = baseFeatures.GeometryShader,
             OcclusionQueryPrecise = baseFeatures.OcclusionQueryPrecise,
             SampleRateShading = baseFeatures.SampleRateShading,
             SamplerAnisotropy = baseFeatures.SamplerAnisotropy,
             ShaderStorageImageExtendedFormats = baseFeatures.ShaderStorageImageExtendedFormats,
+            ShaderStorageImageWriteWithoutFormat = baseFeatures.ShaderStorageImageWriteWithoutFormat,
             ShaderInt64 = baseFeatures.ShaderInt64,
             ShaderClipDistance = baseFeatures.ShaderClipDistance,
             ShaderCullDistance = baseFeatures.ShaderCullDistance,
@@ -501,17 +509,22 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &float16Features;
         }
         var robustBufferAccess2 = (bool)robustness2Features.RobustBufferAccess2 && baseFeatures.RobustBufferAccess;
-        if (robustBufferAccess2)
+        var nullDescriptor = (bool)robustness2Features.NullDescriptor;
+        if (robustBufferAccess2 || nullDescriptor)
         {
             robustness2Features = new PhysicalDeviceRobustness2FeaturesEXT
             {
                 SType = StructureType.PhysicalDeviceRobustness2FeaturesExt,
-                RobustBufferAccess2 = true,
+                RobustBufferAccess2 = robustBufferAccess2,
+                NullDescriptor = nullDescriptor,
                 PNext = vulkan13Features.PNext,
             };
             vulkan13Features.PNext = &robustness2Features;
         }
         var extensionNames = new List<string>();
+        const string memoryBudget = "VK_EXT_memory_budget";
+        var useMemoryBudget = HasDeviceExtensions(vk, physical, [memoryBudget]);
+        if (useMemoryBudget) extensionNames.Add(memoryBudget);
         if (meshShaders)
         {
             meshFeatures = new PhysicalDeviceMeshShaderFeaturesEXT
@@ -525,7 +538,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             extensionNames.Add(meshExtension);
         }
         if (imageAtomicInt64) extensionNames.Add(imageAtomicInt64Extension);
-        if (robustBufferAccess2) extensionNames.Add(robustness2Extension);
+        if (robustBufferAccess2 || nullDescriptor) extensionNames.Add(robustness2Extension);
         if (graphicsPipelineLibrary)
         {
             graphicsPipelineLibraryFeatures = new PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT
@@ -543,6 +556,36 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         const string fillRectangleExtension = "VK_NV_fill_rectangle";
         var fillRectangle = HasDeviceExtensions(vk, physical, [fillRectangleExtension]);
         if (fillRectangle) extensionNames.Add(fillRectangleExtension);
+        PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable = default;
+        PhysicalDeviceMemoryPriorityFeaturesEXT memoryPriority = default;
+        var usePriority = HasDeviceExtensions(vk, physical, [GpuResidency.PriorityExtension, GpuResidency.PageableExtension]) &&
+            GpuResidency.QueryFeatures(vk, physical, &memoryPriority, &pageable);
+        if (usePriority)
+        {
+            pageable.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &memoryPriority;
+            extensionNames.Add(GpuResidency.PriorityExtension);
+            extensionNames.Add(GpuResidency.PageableExtension);
+        }
+        var binary = new PhysicalDevicePipelineBinaryFeaturesKHR { SType = StructureType.PhysicalDevicePipelineBinaryFeaturesKhr };
+        var maintenance = new PhysicalDeviceMaintenance5FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance5FeaturesKhr, PNext = &binary };
+        if (pipelineBinaries)
+        {
+            string[] names = ["VK_KHR_pipeline_binary", "VK_KHR_maintenance5"];
+            if (HasDeviceExtensions(vk, physical, names))
+            {
+                var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &maintenance };
+                vk.GetPhysicalDeviceFeatures2(physical, &query);
+            }
+            if (!binary.PipelineBinaries || !maintenance.Maintenance5)
+            {
+                vk.DestroyInstance(instance, null);
+                return null;
+            }
+            binary.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &maintenance;
+            extensionNames.AddRange(names);
+        }
         var deviceExtensions = extensionNames.Count > 0 ? SilkMarshal.StringArrayToPtr(extensionNames.ToArray()) : 0;
         var deviceInfo = new DeviceCreateInfo
         {
@@ -569,6 +612,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         vk.GetDeviceQueue(device, family, 0, out var queue);
         var result = new HeadlessVulkan(vk, instance, physical, device, queue, family, apiVersion, enabledFeatures, dynamicRendering)
         {
+            MemoryBudgetSupported = useMemoryBudget,
             SupportsFragmentShaderBarycentric = barycentric,
             SupportsFillRectangle = fillRectangle,
             SupportsMeshShaders = meshShaders,
@@ -578,8 +622,15 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SupportsBufferInt64Atomics = bufferInt64Atomics,
             SupportsGraphicsPipelineLibrary = graphicsPipelineLibrary,
             RobustBufferAccess2 = robustBufferAccess2,
+            SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
         };
+        if (sparseTable)
+        {
+            result.DeviceInfo.SparseQueue = queue;
+            result.DeviceInfo.SparseQueueFamily = family;
+        }
+        result.DeviceInfo.ConfigureResidency(usePriority);
         if (validation)
         {
             result.RegisterDebugMessenger();
@@ -669,6 +720,8 @@ internal sealed class LoggingTickDevice : IGpuTickDevice
     public void EndBuffer(nint buffer, bool hostRead) => _inner.EndBuffer(buffer, hostRead);
 
     public IGpuCommandBufferSource CreateBufferSource() => _inner.CreateBufferSource();
+
+    public void ReleaseBufferSource(IGpuCommandBufferSource source) => _inner.ReleaseBufferSource(source);
 
     public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
     {

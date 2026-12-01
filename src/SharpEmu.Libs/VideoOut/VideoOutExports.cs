@@ -54,10 +54,28 @@ public static partial class VideoOutExports
     // that rate instead of 60 Hz. A game that flips every vblank then runs faster than 60 fps;
     // one whose logic counts frames also runs faster.
     // Fractional rates ("59.94", "119.88") select the console's NTSC-style modes.
-    private static readonly uint GuestRefreshRate =
+    private static readonly uint GuestRefreshRateOverride =
         VideoOutDisplayClock.TryParseRefreshRate(Environment.GetEnvironmentVariable("SHARPEMU_GUEST_REFRESH_RATE"), out var rate)
             ? rate
-            : 60;
+            : 0;
+    private static readonly uint GuestRefreshRate = GuestRefreshRateOverride != 0 ? GuestRefreshRateOverride : 60;
+    private const uint HighOutputRefreshRate = 120;
+    private static int _reportedHighRefreshSupport = -1;
+
+    private static bool IsHighRefreshOutputSupported()
+    {
+        var supported = GuestRefreshRateOverride != 0
+            ? VideoOutDisplayClock.NominalHz(GuestRefreshRateOverride) >= 119
+            : HostVideoHost.DisplayRefreshRate >= 119;
+        if (Interlocked.Exchange(ref _reportedHighRefreshSupport, supported ? 1 : 0) != (supported ? 1 : 0))
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] VideoOut 119.88 Hz output: {(supported ? "supported" : "unsupported")} " +
+                $"(host display {HostVideoHost.DisplayRefreshRate} Hz, SHARPEMU_GUEST_REFRESH_RATE={(GuestRefreshRateOverride == 0 ? "unset" : GuestRefreshRateOverride)}).");
+        }
+
+        return supported;
+    }
 
     private const ulong SceVideoOutRefreshRate59_94Hz = 3;
     private const ulong SceVideoOutRefreshRate119_88Hz = 13;
@@ -133,7 +151,10 @@ public static partial class VideoOutExports
 
     public static bool CompatibilityMode { get; set; }
 
-    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version)
+    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version) =>
+        ConfigureApplicationInfo(title, titleId, version, proMode: false);
+
+    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version, bool proMode)
     {
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(title))
@@ -144,6 +165,11 @@ public static partial class VideoOutExports
         if (!string.IsNullOrWhiteSpace(titleId))
         {
             parts.Add($"[{titleId.Trim()}]");
+        }
+
+        if (proMode)
+        {
+            parts.Add("[Pro mode]");
         }
 
         if (CompatibilityMode)
@@ -459,7 +485,7 @@ public static partial class VideoOutExports
             return OrbisVideoOutErrorUnsupportedOutputMode;
         }
 
-        return mode == SceVideoOutOutputModeDefault || VideoOutDisplayClock.NominalHz(port.RefreshRate) >= 119 ? 1 : 0;
+        return mode == SceVideoOutOutputModeDefault || IsHighRefreshOutputSupported() ? 1 : 0;
     }
 
     [SysAbiExport(
@@ -520,6 +546,11 @@ public static partial class VideoOutExports
             Console.Error.WriteLine($"[VIDEOOUT][INFO] flip rate set: handle={handle} rate={rate} target_fps={VideoOutDisplayClock.NominalHz(port.RefreshRate) / (rate + 1)}");
         }
 
+        if (_traceVideoOut)
+        {
+            TraceVideoOut($"videoout.set_flip_rate handle={handle} rate={rate}");
+        }
+
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -541,10 +572,31 @@ public static partial class VideoOutExports
         }
 
         FlipEventRegistration[] registrations;
+        uint previousRefreshRate;
+        uint refreshRate;
         lock (_stateGate)
         {
             port.OutputMode = mode;
+            previousRefreshRate = port.RefreshRate;
+            refreshRate = GuestRefreshRateOverride != 0 ? GuestRefreshRateOverride
+                : mode == SceVideoOutOutputMode119_88Hz ? HighOutputRefreshRate : GuestRefreshRate;
+            if (refreshRate != previousRefreshRate)
+            {
+                // The fork's clock re-anchors itself when the rate it is advanced at changes
+                // (VideoOutDisplayClock.Reanchor): count the vblanks so far at the old rate, then
+                // anchor the new grid at the last one. Flip pacing reads AnchorTimestamp.
+                var now = Stopwatch.GetTimestamp();
+                port.DisplayClock.Advance(now, previousRefreshRate);
+                port.DisplayClock.Advance(now, refreshRate);
+                port.RefreshRate = refreshRate;
+            }
+
             registrations = port.OutputModeEvents.ToArray();
+        }
+
+        if (refreshRate != previousRefreshRate)
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] VideoOut output mode 0x{mode:X}: vblanks now run at {refreshRate} Hz (were {previousRefreshRate} Hz).");
         }
 
         var eventHint = (mode & 0x0000_FFFF_FFFF_FFFFUL) << 16;
@@ -1491,6 +1543,22 @@ public static partial class VideoOutExports
             port.WindowTop = top;
             port.WindowBottom = bottom;
         }
+        return 0;
+    }
+
+    [SysAbiExport(
+        Nid = "pA8xxaySl7A",
+        ExportName = "sceVideoOutSetGlobalBlendSpace",
+        Target = Generation.Gen5,
+        LibraryName = "libSceVideoOut")]
+    public static int VideoOutSetGlobalBlendSpace(CpuContext ctx)
+    {
+        var handle = unchecked((int)ctx[CpuRegister.Rdi]);
+        lock (_stateGate)
+        {
+            if (!_ports.ContainsKey(handle)) return OrbisVideoOutErrorInvalidHandle;
+        }
+
         return 0;
     }
 

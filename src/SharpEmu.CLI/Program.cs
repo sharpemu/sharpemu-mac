@@ -7,6 +7,7 @@ using SharpEmu.Application;
 using SharpEmu.GnmMode;
 using SharpEmu.HLE;
 using SharpEmu.HLE.FileSystem;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.Host.Windows;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.Logging;
@@ -26,7 +27,11 @@ internal static partial class Program
     private static ParsedLaunch? _preparedLaunch;
     private const int DefaultImportTraceLimit = 32;
     private const string MitigatedChildFlag = "--sharpemu-mitigated-child";
+    // Exit code of a sandboxed game stopped after it tried to start another program.
+    private const uint SandboxStoppedExitCode = 7;
     private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    private const string SandboxCleanupArgument = "--sandbox-cleanup";
     private const uint INFINITE = 0xFFFFFFFF;
     private const int PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY = 0x00020007;
     private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
@@ -34,10 +39,6 @@ internal static partial class Program
     private const int STARTF_USESTDHANDLES = 0x00000100;
     private const uint HANDLE_FLAG_INHERIT = 0x00000001;
     private const string MitigatedChildEnvironment = "SHARPEMU_MITIGATED_CHILD";
-    private const string YoungGenerationSizeEnvironment = "DOTNET_GCgen0size";
-    private const string YoungGenerationSize = "10000000";
-    private const string SurvivorGenerationBudgetEnvironment = "DOTNET_GCGen1MaxBudget";
-    private const string SurvivorGenerationBudget = "8000000";
     private static readonly (string Name, string Value)[] ServerGarbageCollector =
     [
         ("DOTNET_gcServer", "1"),
@@ -66,6 +67,13 @@ internal static partial class Program
             try { return SharpEmu.GUI.ShortcutLauncher.Run(shortcutGame); }
             finally { SharpEmuLog.Shutdown(); }
         }
+
+        if (args is [SandboxCleanupArgument])
+        {
+            return RunSandboxCleanup();
+        }
+
+        var startupGc = OperatingSystem.IsLinux() && args.Length > 0 ? LinuxGcEnvironment() : null;
 
         // Apply the game file before composition or static backend settings read the environment.
         // Keep the result for RunEmulator so settings and relative paths are resolved once.
@@ -104,6 +112,12 @@ internal static partial class Program
         if (args.Length > 0 && args[0] == SharpEmu.Core.Diagnostics.WindowsCrashCapture.HelperArgument)
             return SharpEmu.Core.Diagnostics.WindowsCrashCapture.RunHelper(args);
 
+        if (startupGc is not null && _preparedLaunch is not null)
+        {
+            ApplyGcDefaults(gameLaunch: true);
+            if (!startupGc.SequenceEqual(LinuxGcEnvironment())) RelaunchWithGcEnvironment();
+        }
+
         // The GPU backend and the host platform adapters are composed in, not detected; this
         // has to happen before anything can reach for a renderer, a display list or a pad.
         GpuComposition.Register();
@@ -118,6 +132,63 @@ internal static partial class Program
             DropConsoleFileMirror();
             SharpEmuLog.Shutdown();
         }
+    }
+
+    private static string[] LinuxGcEnvironment() => Environment.GetEnvironmentVariables()
+        .Cast<System.Collections.DictionaryEntry>()
+        .Where(entry => entry.Key is string key && (key.StartsWith("DOTNET_GC", StringComparison.OrdinalIgnoreCase) ||
+            key.StartsWith("COMPlus_GC", StringComparison.OrdinalIgnoreCase)))
+        .Select(entry => $"{entry.Key}={entry.Value}").Order(StringComparer.Ordinal).ToArray();
+
+    // exec preserves the supervisor PID, descriptors, signals and original dotnet/apphost arguments.
+    // The replacement CLR inherits game settings and GC defaults before it initializes.
+    private static unsafe void RelaunchWithGcEnvironment()
+    {
+        const string marker = "SHARPEMU_GC_LAUNCH_PID";
+        var pid = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (Environment.GetEnvironmentVariable(marker) == pid) return;
+        Environment.SetEnvironmentVariable(marker, pid);
+        var command = File.ReadAllBytes("/proc/self/cmdline");
+        if (command.Length == 0 || command[^1] != 0) throw new IOException("Missing Linux process arguments.");
+        var argv = new nint[command.Count(value => value == 0) + 1];
+        var environment = Environment.GetEnvironmentVariables();
+        var envp = new nint[environment.Count + 1];
+        try
+        {
+            var index = 0;
+            foreach (System.Collections.DictionaryEntry item in environment)
+                envp[index++] = Marshal.StringToCoTaskMemUTF8($"{item.Key}={item.Value}");
+            fixed (byte* bytes = command)
+            fixed (nint* arguments = argv, variables = envp)
+            {
+                index = 0;
+                for (var i = 0; i < command.Length; i++)
+                    if (i == 0 || bytes[i - 1] == 0) argv[index++] = (nint)(bytes + i);
+                Execve("/proc/self/exe", arguments, variables);
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError(), "Cannot restart with the Linux GC environment");
+            }
+        }
+        finally
+        {
+            foreach (var value in envp) Marshal.FreeCoTaskMem(value);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "execve", SetLastError = true)]
+    private static extern unsafe int Execve(string executable, nint* arguments, nint* environment);
+
+    // --sandbox-cleanup: revokes what SHARPEMU_SANDBOX=1 launches granted to the AppContainer profile and deletes it.
+    private static int RunSandboxCleanup()
+    {
+        EnsureCliConsole();
+        UseUtf8ConsoleOutput();
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.Error.WriteLine("[SANDBOX][ERROR] The sandbox exists on Windows only.");
+            return 1;
+        }
+
+        return WindowsAppContainerSandbox.Cleanup(SharpEmu.Logging.SharpEmuPaths.DataRoot, Console.Out);
     }
 
     private static void ConfigureManagedPluginResolution()
@@ -139,6 +210,24 @@ internal static partial class Program
         };
     }
 
+    private static void ApplyGcDefaults(bool gameLaunch)
+    {
+        if (gameLaunch)
+        {
+            foreach (var (name, value) in GcFootprint.ChildDefaults())
+                Environment.SetEnvironmentVariable(name, value);
+        }
+
+        foreach (var (name, value) in ServerGarbageCollector)
+        {
+            if (Environment.GetEnvironmentVariable(name) is null &&
+                Environment.GetEnvironmentVariable("COMPlus_" + name["DOTNET_".Length..]) is null)
+            {
+                Environment.SetEnvironmentVariable(name, value);
+            }
+        }
+    }
+
     private static int Run(string[] args)
     {
         if (Updater.TryApply(args, out var updateExitCode))
@@ -149,24 +238,8 @@ internal static partial class Program
         args = NormalizeInternalArguments(args, out var isMitigatedChild);
         // The game processes this one starts inherit these GC defaults. macOS keeps the workstation,
         // non-concurrent, memory-conserving GC its build configures (SharpEmu.CLI.csproj).
-        var inheritGcDefaults = !isMitigatedChild && !OperatingSystem.IsMacOS();
-        if (inheritGcDefaults && Environment.GetEnvironmentVariable(YoungGenerationSizeEnvironment) is null)
-        {
-            Environment.SetEnvironmentVariable(YoungGenerationSizeEnvironment, YoungGenerationSize);
-        }
-
-        if (inheritGcDefaults && Environment.GetEnvironmentVariable(SurvivorGenerationBudgetEnvironment) is null)
-        {
-            Environment.SetEnvironmentVariable(SurvivorGenerationBudgetEnvironment, SurvivorGenerationBudget);
-        }
-
-        foreach (var (name, value) in ServerGarbageCollector)
-        {
-            if (inheritGcDefaults && Environment.GetEnvironmentVariable(name) is null)
-            {
-                Environment.SetEnvironmentVariable(name, value);
-            }
-        }
+        if (!isMitigatedChild && !OperatingSystem.IsMacOS() && !(OperatingSystem.IsLinux() && _preparedLaunch is not null))
+            ApplyGcDefaults(args.Length != 0);
 
         if (args.Length == 0)
         {
@@ -295,6 +368,14 @@ internal static partial class Program
     private static int RunEmulator(string[] args, bool isMitigatedChild)
     {
         Log.Debug($"SharpEmu starting with {args.Length} args");
+        // The sandboxed launcher hands the child its launch report: the profile, SID and every granted folder go
+        // into this run's log, with proof that this process really runs in the AppContainer.
+        if (isMitigatedChild && OperatingSystem.IsWindows() &&
+            Environment.GetEnvironmentVariable(WindowsAppContainerSandbox.ReportVariable) is { Length: > 0 } sandboxReport)
+        {
+            Console.Error.WriteLine(
+                $"[SANDBOX][INFO] child inside AppContainer={WindowsAppContainerSandbox.IsCurrentProcessAppContainer()}; {sandboxReport}");
+        }
 
         var sessionArgument = args.SingleOrDefault(argument => argument.StartsWith(GnmLoadExecSession.ArgumentPrefix, StringComparison.Ordinal));
         if (!isMitigatedChild && sessionArgument is null && TryRunGnmSupervisor(args, out var supervisedExitCode))
@@ -349,7 +430,8 @@ internal static partial class Program
         };
         Log.Debug($"Full path: {ebootPath}");
 
-        if (!File.Exists(ebootPath))
+        // A game handed down by handle (SHARPEMU_SANDBOX_FILES) exists though the sandbox cannot open its path.
+        if (!InheritedFiles.Exists(ebootPath))
         {
             Log.Error($"EBOOT file was not found: {ebootPath}");
             return 2;
@@ -383,7 +465,18 @@ internal static partial class Program
 
         Log.Debug("Creating runtime...");
 
-        SharpEmu.Core.Diagnostics.WindowsCrashCapture.StartIfEnabled(logFilePath);
+        // The crash helper is a second process, which the sandbox job refuses (and reports as a blocked game action).
+        if (OperatingSystem.IsWindows() && WindowsAppContainerSandbox.IsCurrentProcessAppContainer())
+        {
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CRASH_CAPTURE") == "1")
+            {
+                Console.Error.WriteLine("[CRASH][WARN] Crash capture is not available in the sandbox; launch without SHARPEMU_SANDBOX=1 to capture dumps.");
+            }
+        }
+        else
+        {
+            SharpEmu.Core.Diagnostics.WindowsCrashCapture.StartIfEnabled(logFilePath);
+        }
 
         try
         {
@@ -399,6 +492,11 @@ internal static partial class Program
                 {
                     AdoptStartupAddressReservations = OperatingSystem.IsWindows() && isMitigatedChild,
                 });
+            if (isMitigatedChild && OperatingSystem.IsWindows())
+            {
+                // SHARPEMU_SANDBOX_SELFTEST=spawn: shows the launcher's blocked-launch warning (ignored outside the sandbox).
+                WindowsAppContainerSandbox.StartSelfTestIfRequested();
+            }
 
             OrbisGen2Result result;
             ConsoleCancelEventHandler? cancelHandler = null;
@@ -608,19 +706,42 @@ internal static partial class Program
     private static bool TryRunMitigatedChild(string[] args, out int childExitCode)
     {
         childExitCode = 0;
+        var sandboxRequested = string.Equals(
+            Environment.GetEnvironmentVariable("SHARPEMU_SANDBOX"), "1", StringComparison.Ordinal);
         if (!OperatingSystem.IsWindows())
         {
+            if (sandboxRequested)
+            {
+                childExitCode = 5;
+                Console.Error.WriteLine("[ERROR] SHARPEMU_SANDBOX=1 needs Windows; refusing to run without the sandbox.");
+                return true;
+            }
+
             return false;
         }
 
         if (string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_DISABLE_MITIGATION_RELAUNCH"), "1", StringComparison.Ordinal))
         {
+            if (sandboxRequested)
+            {
+                childExitCode = 5;
+                Console.Error.WriteLine("[ERROR] SHARPEMU_SANDBOX=1 cannot be combined with SHARPEMU_DISABLE_MITIGATION_RELAUNCH=1.");
+                return true;
+            }
+
             return false;
         }
 
         var processPath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(processPath))
         {
+            if (sandboxRequested)
+            {
+                childExitCode = 5;
+                Console.Error.WriteLine("[ERROR] SHARPEMU_SANDBOX=1 needs the emulator executable path.");
+                return true;
+            }
+
             return false;
         }
 
@@ -632,20 +753,65 @@ internal static partial class Program
                 ? [entryAssemblyPath, MitigatedChildFlag, .. args]
                 : [MitigatedChildFlag, .. args];
 
+        // SHARPEMU_SANDBOX=1: the child runs in an AppContainer limited to the folders of this launch, with its output
+        // read through a pipe (a console handle of the launcher is not given to it). Failing to set that up fails the
+        // launch; it never falls back to an unconfined child.
+        WindowsAppContainerSandbox? sandbox = null;
+        SharpEmu.Libs.Pad.IGamepadBridgeHost? gamepadBridge = null;
+        nint outputRead = 0;
+        nint outputWrite = 0;
+        if (sandboxRequested)
+        {
+            try
+            {
+                sandbox = WindowsAppContainerSandbox.Create(new SandboxInputs(
+                    AppContext.BaseDirectory,
+                    SharpEmu.Logging.SharpEmuPaths.DataRoot,
+                    _preparedLaunch?.Path,
+                    _preparedLaunch?.LogFile,
+                    args,
+                    Environment.GetEnvironmentVariable));
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                childExitCode = 5;
+                Console.Error.WriteLine($"[ERROR] Could not set up the sandbox: {exception.Message}");
+                return true;
+            }
+
+            if (!WindowsAppContainerSandbox.TryCreateOutputPipe(out outputRead, out outputWrite))
+            {
+                sandbox.Dispose();
+                childExitCode = 5;
+                Console.Error.WriteLine($"[ERROR] Could not create the sandbox output pipe: {Marshal.GetLastWin32Error()}");
+                return true;
+            }
+        }
+
         var commandLine = BuildCommandLine(processPath, childArguments);
         var startupInfoEx = new STARTUPINFOEX();
         startupInfoEx.StartupInfo.cb = Marshal.SizeOf<STARTUPINFOEX>();
-        ConfigureInheritedStdHandles(ref startupInfoEx.StartupInfo);
+        if (sandbox is null)
+        {
+            ConfigureInheritedStdHandles(ref startupInfoEx.StartupInfo);
+        }
+        else
+        {
+            startupInfoEx.StartupInfo.hStdOutput = outputWrite;
+            startupInfoEx.StartupInfo.hStdError = outputWrite;
+            startupInfoEx.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        }
 
         nint attributeList = 0;
         nint mitigationPolicies = 0;
         var previousChildEnvironment = Environment.GetEnvironmentVariable(MitigatedChildEnvironment);
         try
         {
+            var attributeCount = sandbox is null ? 1 : WindowsAppContainerSandbox.AttributeCount;
             nuint attributeListSize = 0;
-            _ = InitializeProcThreadAttributeList(0, 1, 0, ref attributeListSize);
+            _ = InitializeProcThreadAttributeList(0, attributeCount, 0, ref attributeListSize);
             attributeList = Marshal.AllocHGlobal((nint)attributeListSize);
-            if (!InitializeProcThreadAttributeList(attributeList, 1, 0, ref attributeListSize))
+            if (!InitializeProcThreadAttributeList(attributeList, attributeCount, 0, ref attributeListSize))
             {
                 childExitCode = 5;
                 Console.Error.WriteLine($"[ERROR] Failed to initialize mitigation attributes: {Marshal.GetLastWin32Error()}");
@@ -672,20 +838,67 @@ internal static partial class Program
                 return true;
             }
 
+            if (sandbox is not null)
+            {
+                try
+                {
+                    sandbox.AddSecurityCapabilities(attributeList);
+                    // The AppContainer child sees no controller: this process reads it and shares it (see GamepadBridgeHost).
+                    gamepadBridge = SharpEmu.Libs.Pad.GamepadBridgeHost.TryStart();
+                    if (gamepadBridge is null)
+                    {
+                        sandbox.AddHandleList(attributeList, outputWrite);
+                    }
+                    else
+                    {
+                        sandbox.AddHandleList(attributeList, outputWrite, gamepadBridge.Handle);
+                    }
+                }
+                catch (InvalidOperationException exception)
+                {
+                    childExitCode = 5;
+                    Console.Error.WriteLine($"[ERROR] {exception.Message}");
+                    return true;
+                }
+            }
+
             var cmdLineBuilder = new StringBuilder(commandLine);
             nint jobHandle = 0;
+            SandboxJobMonitor? jobMonitor = null;
             Environment.SetEnvironmentVariable(MitigatedChildEnvironment, "1");
-            var created = CreateProcessW(
-                null,
-                cmdLineBuilder,
-                0,
-                0,
-                true,
-                EXTENDED_STARTUPINFO_PRESENT | WindowsGuestAddressReservation.CreateSuspended,
-                0,
-                Environment.CurrentDirectory,
-                ref startupInfoEx,
-                out var processInfo);
+            // The sandbox's handles are inheritable for this call only: any other CreateProcess of this process
+            // must not pass them on.
+            IDisposable? inheritScope = null;
+            bool created;
+            PROCESS_INFORMATION processInfo;
+            try
+            {
+                inheritScope = sandbox?.InheritListedHandles();
+                created = CreateProcessW(
+                    null,
+                    cmdLineBuilder,
+                    0,
+                    0,
+                    true,
+                    EXTENDED_STARTUPINFO_PRESENT | WindowsGuestAddressReservation.CreateSuspended |
+                        (sandbox is null ? 0 : CREATE_UNICODE_ENVIRONMENT),
+                    sandbox?.CreateEnvironmentBlock(gamepadBridge is null ? null : [gamepadBridge.ChildEnvironment]) ?? 0,
+                    sandbox is null ? Environment.CurrentDirectory : AppContext.BaseDirectory,
+                    ref startupInfoEx,
+                    out processInfo);
+            }
+            catch (InvalidOperationException exception)
+            {
+                Environment.SetEnvironmentVariable(MitigatedChildEnvironment, previousChildEnvironment);
+                childExitCode = 5;
+                Console.Error.WriteLine($"[ERROR] {exception.Message}");
+                return true;
+            }
+            finally
+            {
+                inheritScope?.Dispose();
+            }
+
             Environment.SetEnvironmentVariable(MitigatedChildEnvironment, previousChildEnvironment);
             if (!created)
             {
@@ -694,15 +907,51 @@ internal static partial class Program
                 return true;
             }
 
+            Thread? outputPump = null;
             try
             {
-                jobHandle = CreateJobObjectW(0, null);
-                if (jobHandle != 0 &&
-                    TryEnableKillOnJobClose(jobHandle) &&
-                    !AssignProcessToJobObject(jobHandle, processInfo.hProcess))
+                if (sandbox is not null)
                 {
-                    CloseHandle(jobHandle);
-                    jobHandle = 0;
+                    CloseHandle(outputWrite);
+                    outputWrite = 0;
+                    outputPump = WindowsAppContainerSandbox.PumpOutput(outputRead, line => Console.Out.WriteLine(line));
+                    outputRead = 0;
+                    // One process only, and in the job before the guest can run.
+                    jobHandle = sandbox.CreateConfinedJob(processInfo.hProcess, out jobMonitor);
+                    if (jobMonitor is not null)
+                    {
+                        // A PS5 game has no way to start a Windows program: an attempt means code written for Windows
+                        // was put in the dump. The attempt is already refused; the game is stopped as well.
+                        var confinedJob = jobHandle;
+                        jobMonitor.ProcessLaunchBlocked += count =>
+                        {
+                            if (count == 1)
+                            {
+                                Console.Error.WriteLine(
+                                    "[SANDBOX][ERROR] The game tried to start another program; the sandbox blocked it and " +
+                                    "stopped the game. The dump has probably been modified; only run dumps you made from your own console.");
+                                _ = TerminateJobObject(confinedJob, SandboxStoppedExitCode);
+                                if (OperatingSystem.IsWindows())
+                                {
+                                    WindowsBalloonNotification.TryShow(
+                                        "SharpEmu sandbox: game stopped",
+                                        "This game tried to start another program. The sandbox blocked it and stopped the game. " +
+                                        "The dump has probably been modified; only run dumps you made from your own console.");
+                                }
+                            }
+                        };
+                    }
+                }
+                else
+                {
+                    jobHandle = CreateJobObjectW(0, null);
+                    if (jobHandle != 0 &&
+                        TryEnableKillOnJobClose(jobHandle) &&
+                        !AssignProcessToJobObject(jobHandle, processInfo.hProcess))
+                    {
+                        CloseHandle(jobHandle);
+                        jobHandle = 0;
+                    }
                 }
 
                 WindowsGuestAddressReservation.PrepareAndResume(processInfo.hProcess, processInfo.hThread);
@@ -730,10 +979,17 @@ internal static partial class Program
                 }
 
                 childExitCode = unchecked((int)exitCode);
+                outputPump?.Join(2000);
+                if (jobMonitor is { BlockedCount: > 0 })
+                {
+                    Console.Error.WriteLine(
+                        $"[SANDBOX][WARN] The sandbox blocked {jobMonitor.BlockedCount} attempt(s) by the game to start another program.");
+                }
+
                 Log.Debug("Running in mitigated child process (CET/CFG disabled).");
                 return true;
             }
-            catch (System.ComponentModel.Win32Exception exception)
+            catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException)
             {
                 childExitCode = 5;
                 Console.Error.WriteLine($"[ERROR] Guest process preparation failed: {exception.Message}");
@@ -741,6 +997,7 @@ internal static partial class Program
             }
             finally
             {
+                jobMonitor?.Dispose();
                 if (jobHandle != 0)
                 {
                     CloseHandle(jobHandle);
@@ -753,6 +1010,17 @@ internal static partial class Program
         finally
         {
             Environment.SetEnvironmentVariable(MitigatedChildEnvironment, previousChildEnvironment);
+            gamepadBridge?.Dispose();
+            sandbox?.Dispose();
+            if (outputRead != 0)
+            {
+                CloseHandle(outputRead);
+            }
+
+            if (outputWrite != 0)
+            {
+                CloseHandle(outputWrite);
+            }
 
             if (attributeList != 0)
             {
@@ -783,7 +1051,7 @@ internal static partial class Program
 
         try
         {
-            var directory = ZArchive.IsArchivePath(ebootPath)
+            var directory = ZArchiveCache.IsMountablePath(ebootPath)
                 ? ZArchiveCache.ExtractMetadata(ebootPath)
                 : Path.GetDirectoryName(Path.GetFullPath(ebootPath));
             if (string.IsNullOrEmpty(directory))
@@ -1192,7 +1460,7 @@ internal static partial class Program
 
     private static void PrintUsage()
     {
-        Log.Info("Usage: SharpEmu.CLI [--strict[=on|off]] [--precompile-only] [--shader-prewarm-hold] [--shader-cache=<on|off>] [--shader-learn=<on|off>] [--trace-imports[=N]] [--cpu-engine=<native>] [--console=<ps5>] [--console-language=<language>] [--log-level=<level>] [--log-file[=<path>]] [--no-log-file] [--window-mode=<windowed|borderless|exclusive>] [--resolution=<WIDTHxHEIGHT>] [--guest-args=<\"ARGS\">] [--display=<N>] [--refresh-rate=<HZ>] [--scaling=<fit|cover|stretch|integer>] [--vsync=<on|off>] [--hdr=<auto|on|off>] [--overlay=<on|off>] [--overlay-mode=<full|minimal|titlebar>] [--overlay-preset=<name>] [--overlay-corner=<topleft|topright|bottomright|bottomleft>] [--debug-server[=host:port]] <path-to-eboot.bin|path-to-game.zar>");
+        Log.Info("Usage: SharpEmu.CLI [--strict[=on|off]] [--precompile-only] [--shader-prewarm-hold] [--shader-cache=<on|off>] [--shader-learn=<on|off>] [--trace-imports[=N]] [--cpu-engine=<native>] [--console=<ps5|ps5pro>] [--console-language=<language>] [--log-level=<level>] [--log-file[=<path>]] [--no-log-file] [--window-mode=<windowed|borderless|exclusive>] [--resolution=<WIDTHxHEIGHT>] [--guest-args=<\"ARGS\">] [--display=<N>] [--refresh-rate=<HZ>] [--scaling=<fit|cover|stretch|integer>] [--vsync=<on|off>] [--hdr=<auto|on|off>] [--overlay=<on|off>] [--overlay-mode=<full|minimal|titlebar>] [--overlay-preset=<name>] [--overlay-corner=<topleft|topright|bottomright|bottomleft>] [--debug-server[=host:port]] <path-to-eboot.bin|path-to-game.zar|path-to-ps5-game.pkg>");
         Log.Info("Install a fake PS4 or PS5 package: SharpEmu.CLI --install-pkg <path-to-game.pkg> [destination-folder]");
         Log.Info("Convert a fake PS4 or PS5 package to .zar: SharpEmu.CLI --pkg-to-zar <path-to-game.pkg> [destination.zar] [--consume-source]");
         Log.Info(@"Example: SharpEmu.CLI --cpu-engine=native --trace-imports=64 --log-level=debug --log-file ""E:\Games\...\eboot.bin""");
@@ -1270,6 +1538,7 @@ internal static partial class Program
         var importTraceLimit = 0;
         var cpuEngine = CpuExecutionEngine.NativeOnly;
         var systemLanguage = 1;
+        bool? consoleProOverride = null;
         HostWindowMode? windowModeOverride = null;
         HostScalingMode? scalingModeOverride = null;
         int? windowWidthOverride = null;
@@ -1297,12 +1566,13 @@ internal static partial class Program
             }
             if (TrySplitOption(argument, "--console", out var consoleText))
             {
-                if (!string.Equals(consoleText, "ps5", StringComparison.OrdinalIgnoreCase))
+                if (!TryParseConsoleModel(consoleText, out var pro))
                 {
                     ebootPath = string.Empty;
                     runtimeOptions = default;
                     return false;
                 }
+                consoleProOverride = pro;
                 continue;
             }
             if (TrySplitOption(argument, "--console-language", out var consoleLanguageText))
@@ -1687,10 +1957,13 @@ internal static partial class Program
             logFilePath = BuildDefaultLogFilePath(ebootPath);
         }
         if (logFilePath == string.Empty) logFilePath = BuildDefaultLogFilePath(ebootPath);
+        var consolePro = consoleProOverride ??
+            (TryParseConsoleModel(launcher.ConsoleModel, out var configuredPro) && configuredPro);
         runtimeOptions = new SharpEmuRuntimeOptions
         {
             CpuEngine = cpuEngine,
             SystemLanguage = systemLanguage,
+            Ps5Pro = consolePro,
             StrictDynlibResolution = strictDynlibResolution ?? configured.Settings.StrictDynlibResolution,
             ImportTraceLimit = importTraceLimit,
         };
@@ -1810,6 +2083,22 @@ internal static partial class Program
             _ => (HostWindowMode)(-1),
         };
         return Enum.IsDefined(mode);
+    }
+
+    private static bool TryParseConsoleModel(string? value, out bool pro)
+    {
+        switch (value?.Trim().ToLowerInvariant())
+        {
+            case "ps5":
+                pro = false;
+                return true;
+            case "ps5pro" or "ps5-pro" or "pro":
+                pro = true;
+                return true;
+            default:
+                pro = false;
+                return false;
+        }
     }
 
     private static bool TryParseSystemLanguage(string value, out int language)
@@ -2125,6 +2414,10 @@ internal static partial class Program
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TerminateProcess(nint process, uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateJobObject(nint job, uint exitCode);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

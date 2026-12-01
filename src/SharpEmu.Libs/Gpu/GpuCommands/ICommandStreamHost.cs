@@ -283,6 +283,12 @@ public interface ICommandStreamHost
     // host that runs the stream ahead of its recording returns only after the frame is recorded.
     void FlushFrame() => Flush();
 
+    // A run-ahead host may acknowledge this boundary from the renderer after an earlier flip
+    // capture. The queue can parse on while Done still enforces its configured frame lead.
+    bool TryDeferFrameBoundary(Action acknowledge) => false;
+
+    void WaitForPendingFlipCapture() { }
+
     void FlushAndWait();
 
     void SynchronizeGpu();
@@ -442,6 +448,14 @@ public interface ICommandStreamHost
 
     bool HasFlipSlot();
 
+    // Capture and choose the publication path at the flip's stream position. For a label,
+    // the returned predicate says whether it took the ordinary immediate-store path.
+    bool TryPostPublicationFlip(int queueId, in EndOfPipeWrite write, out Func<bool>? immediateLabel)
+    {
+        immediateLabel = null;
+        return false;
+    }
+
     // Reserves and prepares a flip; the request id is never zero.
     ulong PrepareFlip(int handle, int index, int flipMode, long flipArgument);
     ulong PrepareFlip(int queueId, int handle, int index, int flipMode, long flipArgument) =>
@@ -474,6 +488,18 @@ public interface ICommandStreamHost
     void PrefetchDispatchPipeline(RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {
     }
+
+    // SYNC-e0a109650 PORT: a PSSR (Pro mode super resolution) dispatch. Only the Vulkan presenter runs it; a host that
+    // does not (the Metal backend) leaves the game's upscaled target unwritten, so the first one is reported.
+    void DispatchSuperResolution(Upscaling.SuperResolutionDispatch dispatch)
+    {
+        if (Interlocked.Exchange(ref _superResolutionRefused, 1) == 0)
+        {
+            Console.Error.WriteLine($"[GPU][WARN] A PSSR super-resolution dispatch was not run: {GetType().Name} has no upscaler.");
+        }
+    }
+
+    private static int _superResolutionRefused;
 
     // True when an indirect dispatch in workgroup units reads its group counts on the
     // GPU, so the interpreter need not wait for the GPU to read them back first.
