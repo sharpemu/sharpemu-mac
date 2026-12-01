@@ -61,6 +61,8 @@ public sealed class FiberSwitchLoopTests : IDisposable
     private const uint StateRun = 1;
     private const uint StateIdle = 2;
 
+    private static readonly IGuestThreadScheduler TransferScheduler = new ContextTransferScheduler();
+
     private readonly IGuestThreadScheduler? _previousScheduler;
     private readonly ulong _previousThread;
     private readonly ulong _previousFiber;
@@ -68,8 +70,10 @@ public sealed class FiberSwitchLoopTests : IDisposable
     public FiberSwitchLoopTests()
     {
         FiberExports.ResetRuntimeState();
-        _previousScheduler = GuestThreadExecution.Scheduler;
-        GuestThreadExecution.Scheduler = new ContextTransferScheduler();
+        // A per-thread override, not the process-wide Scheduler: classes in other xUnit
+        // collections assign that one in parallel, and a switch made while it is not a
+        // context-transfer scheduler is refused ("Fiber switch failed").
+        _previousScheduler = GuestThreadExecution.OverrideSchedulerForCurrentThread(TransferScheduler);
         _previousThread = GuestThreadExecution.EnterGuestThread(ThreadHandle);
         _previousFiber = GuestThreadExecution.EnterFiber(0);
     }
@@ -78,7 +82,7 @@ public sealed class FiberSwitchLoopTests : IDisposable
     {
         GuestThreadExecution.EnterFiber(_previousFiber);
         GuestThreadExecution.RestoreGuestThread(_previousThread);
-        GuestThreadExecution.Scheduler = _previousScheduler;
+        GuestThreadExecution.OverrideSchedulerForCurrentThread(_previousScheduler);
         FiberExports.ResetRuntimeState();
     }
 
@@ -109,6 +113,7 @@ public sealed class FiberSwitchLoopTests : IDisposable
         GuestCpuContinuation resumedSource = default;
         void RunWorker()
         {
+            var previousScheduler = GuestThreadExecution.OverrideSchedulerForCurrentThread(TransferScheduler);
             var previousThread = GuestThreadExecution.EnterGuestThread(ThreadHandle + 1);
             var previousFiber = GuestThreadExecution.EnterFiber(0);
             try
@@ -127,6 +132,7 @@ public sealed class FiberSwitchLoopTests : IDisposable
             {
                 GuestThreadExecution.EnterFiber(previousFiber);
                 GuestThreadExecution.RestoreGuestThread(previousThread);
+                GuestThreadExecution.OverrideSchedulerForCurrentThread(previousScheduler);
             }
         }
         var worker = new Thread(RunWorker) { IsBackground = true };
@@ -316,6 +322,7 @@ public sealed class FiberSwitchLoopTests : IDisposable
         var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
         void Worker(int worker)
         {
+            var previousScheduler = GuestThreadExecution.OverrideSchedulerForCurrentThread(TransferScheduler);
             var previousThread = GuestThreadExecution.EnterGuestThread(ThreadHandle + 0x100 + (ulong)worker);
             var previousFiber = GuestThreadExecution.EnterFiber(0);
             var rng = new System.Random(worker * 31 + 7);
@@ -367,6 +374,7 @@ public sealed class FiberSwitchLoopTests : IDisposable
             {
                 GuestThreadExecution.EnterFiber(previousFiber);
                 GuestThreadExecution.RestoreGuestThread(previousThread);
+                GuestThreadExecution.OverrideSchedulerForCurrentThread(previousScheduler);
             }
         }
 
