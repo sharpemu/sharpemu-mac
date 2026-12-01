@@ -188,22 +188,6 @@ public static partial class Gen5MslTranslator
                 ? _request.Resources.Info.Images[resourceIndex].ConversionFormat
                 : DescriptorConstants.InvalidFormat;
 
-        // The 16-bit word read through the view as the four float channels; a component the format lacks reads 0, and
-        // alpha 1 (5_6_5).
-        private string UnpackPacked16Texel(string word, uint format)
-        {
-            TryGetPacked16Layout(format, out var bits, out var offsets);
-            var channels = new string[4];
-            for (var component = 0; component < channels.Length; component++)
-            {
-                channels[component] = component < bits.Length
-                    ? $"(float)extract_bits({word}, {offsets[component]}u, {bits[component]}u) * {FloatBits(1f / ((1u << (int)bits[component]) - 1u))}"
-                    : component == 3 ? "1.0f" : "0.0f";
-            }
-
-            return Temp("float4", $"float4({string.Join(", ", channels)})");
-        }
-
         // The four float channels of a store as the 16-bit word written through the view.
         private string PackPacked16Texel(IReadOnlyList<string> channels, uint format)
         {

@@ -585,7 +585,7 @@ internal sealed class MetalCachedImage : IDisposable
     public ulong UsageNeededFor(in ImageViewDescription requested)
     {
         var viewFormat = MetalV2Formats.PixelFormat(requested.Format);
-        SwizzleOf(requested.Mapping, out var identitySwizzle);
+        SwizzleOf(MetalV2Formats.HostMapping(requested.Format, requested.Mapping), out var identitySwizzle);
         return (viewFormat == Shape.PixelFormat || IsSrgbTwin(viewFormat)) && identitySwizzle
             ? 0
             : Mtl.TextureUsagePixelFormatView;
@@ -1364,7 +1364,7 @@ internal sealed class MetalCachedImage : IDisposable
         }
 
         var viewType = MetalV2Formats.ViewTextureType(requested.Type, Shape.SampleCount);
-        var swizzle = SwizzleOf(requested.Mapping, out var identitySwizzle);
+        var swizzle = SwizzleOf(MetalV2Formats.HostMapping(requested.Format, requested.Mapping), out var identitySwizzle);
         // MTLTextureUsagePixelFormatView is only needed to reinterpret the pixel
         // format or the swizzle. Narrowing a view to a level or a slice of the
         // same format needs nothing, so a depth or compressed image -- which the

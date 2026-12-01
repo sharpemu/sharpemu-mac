@@ -116,6 +116,35 @@ internal static class MetalV2Formats
     public static bool IsSupported(GpuFormat format) =>
         MetalGuestFormats.TryDecodeHostFormat(format, out _);
 
+    /// <summary>
+    /// The component mapping a view of <paramref name="viewFormat"/> takes on its Metal texture: the requested one, with
+    /// red and blue exchanged where the Metal format holds them the other way round. Only B5G6R5UnormPack16 does: it
+    /// keeps red in bits 0-4 (Vulkan's definition, the guest 5_6_5 word), and the one Metal 5-6-5 format,
+    /// MTLPixelFormatB5G6R5Unorm, reads red from bits 11-15 (measured on an M4; R5G6B5UnormPack16 is its bits).
+    /// A uint view (a storage binding) moves the word as it is, so only a format view is swapped.
+    /// </summary>
+    public static GpuComponentMapping HostMapping(GpuFormat viewFormat, in GpuComponentMapping mapping)
+    {
+        if (viewFormat != GpuFormat.B5G6R5UnormPack16)
+        {
+            return mapping;
+        }
+
+        return new GpuComponentMapping(
+            SwapRedBlue(mapping.R, GpuComponentSwizzle.R),
+            SwapRedBlue(mapping.G, GpuComponentSwizzle.G),
+            SwapRedBlue(mapping.B, GpuComponentSwizzle.B),
+            SwapRedBlue(mapping.A, GpuComponentSwizzle.A));
+
+        static GpuComponentSwizzle SwapRedBlue(GpuComponentSwizzle component, GpuComponentSwizzle self) =>
+            (component == GpuComponentSwizzle.Identity ? self : component) switch
+            {
+                GpuComponentSwizzle.R => GpuComponentSwizzle.B,
+                GpuComponentSwizzle.B => GpuComponentSwizzle.R,
+                var other => other,
+            };
+    }
+
     // The format an unmapped image falls back to: same bytes per block, so the tiler's
     // element size and the guest footprint still agree.
     public static GpuFormat SubstituteFor(uint bytesPerBlock) => bytesPerBlock switch

@@ -44,6 +44,9 @@ public static class GuestSurfaceFormats
 
         return guestFormat switch
         {
+            // X in bits 0-4 like the 5_6_5 texture (B5G6R5UnormPack16), written through the format with blue there:
+            // R5G6B5 is the one 5-6-5 order Metal stores (MTLPixelFormatB5G6R5Unorm) and Vulkan's mandatory one.
+            GuestPixelFormat.Bits5_6_5UNorm => (GpuFormat.R5G6B5UnormPack16, ColorComponentMap.Bgra),
             GuestPixelFormat.Bits5_5_5_1UNorm => (GpuFormat.A1R5G5B5UnormPack16, ColorComponentMap.Bgra),
             GuestPixelFormat.Bits1_5_5_5UNorm => (GpuFormat.R5G5B5A1UnormPack16, ColorComponentMap.Abgr),
             GuestPixelFormat.Bits4_4_4_4UNorm => (GpuFormat.R4G4B4A4UnormPack16, ColorComponentMap.Abgr),

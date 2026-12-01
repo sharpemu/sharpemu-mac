@@ -138,8 +138,11 @@ internal static class MetalGuestFormats
             GpuFormat.R8G8B8A8Srgb => MtlPixelFormat.Rgba8UnormSrgb,
             GpuFormat.B8G8R8A8Unorm => MtlPixelFormat.Bgra8Unorm,
             GpuFormat.B8G8R8A8Srgb => MtlPixelFormat.Bgra8UnormSrgb,
-            // Metal names the 16-bit packed formats by memory order, so R5G6B5 pack16
-            // and B5G6R5 pack16 are the same bits under the two spellings.
+            // Metal names the 16-bit packed formats from the least significant bit, Vulkan from the most, so
+            // MTLPixelFormatB5G6R5Unorm is R5G6B5UnormPack16's bits (red in 11-15; measured on an M4). Metal has no
+            // format with red in bits 0-4, so B5G6R5UnormPack16 shares it and its views exchange red and blue
+            // (MetalV2Formats.HostMapping); a render target of the guest 5_6_5 is R5G6B5UnormPack16
+            // (GuestSurfaceFormats.RenderTargetFormat). The other three below are their Vulkan twins' bits.
             GpuFormat.R5G6B5UnormPack16 or GpuFormat.B5G6R5UnormPack16 => MtlPixelFormat.B5G6R5Unorm,
             GpuFormat.A1R5G5B5UnormPack16 => MtlPixelFormat.Bgr5A1Unorm,
             GpuFormat.R5G5B5A1UnormPack16 => MtlPixelFormat.A1Bgr5Unorm,
@@ -323,6 +326,13 @@ internal static class MetalGuestFormats
             (22, 0, _) or (71, 0, _) => MtlPixelFormat.Rgba16Float,
             (56, 0, _) or (62, 0, _) or (64, 0, _) => MtlPixelFormat.Rgba8Unorm,
             (75, 0, _) => MtlPixelFormat.Rg32Float,
+            // The packed 16-bit targets, as the image path creates them (GuestSurfaceFormats.RenderTargetFormat) and
+            // the Vulkan decoder maps them; the guest's X sits in the low bits of each, so the export mapping below
+            // routes it to the Metal channel stored there.
+            (16, 0, _) => MtlPixelFormat.B5G6R5Unorm,
+            (17, 0, _) => MtlPixelFormat.Bgr5A1Unorm,
+            (18, 0, _) => MtlPixelFormat.A1Bgr5Unorm,
+            (19, 0, _) => MtlPixelFormat.Abgr4Unorm,
             _ => MtlPixelFormat.Invalid,
         };
 
@@ -351,6 +361,8 @@ internal static class MetalGuestFormats
         var hostToStorage = dataFormat switch
         {
             9 when componentSwap == 1 => new Gen5ColorComponentMapping(0xC6),
+            16 or 17 => new Gen5ColorComponentMapping(0xC6),
+            18 or 19 => new Gen5ColorComponentMapping(0x1B),
             10 when componentSwap == 1 && numberType is 0 or 6 or 9 =>
                 new Gen5ColorComponentMapping(0xC6),
             _ => Gen5ColorComponentMapping.Identity,
@@ -370,8 +382,8 @@ internal static class MetalGuestFormats
         {
             1 or 2 or 4 or 20 or 29 or 36 or 49 => 1,
             3 or 5 or 11 or 75 => 2,
-            6 or 7 => 3,
-            9 or 10 or 12 or 13 or 14 or 22 or 56 or 62 or 64 or 71 => 4,
+            6 or 7 or 16 => 3,
+            9 or 10 or 12 or 13 or 14 or 17 or 18 or 19 or 22 or 56 or 62 or 64 or 71 => 4,
             _ => 0,
         };
         return componentCount != 0;
