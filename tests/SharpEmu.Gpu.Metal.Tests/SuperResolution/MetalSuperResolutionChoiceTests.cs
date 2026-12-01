@@ -183,4 +183,53 @@ public sealed class MetalSuperResolutionChoiceTests
         Assert.Equal(new Vector2(3.5f, 2.5f) / size, parameters.Maximum);
         Assert.Equal((5u, 3u), (parameters.OutputWidth, parameters.OutputHeight));
     }
+
+    [Fact]
+    public void JitteredMotionHasTheJitterChangeRemovedInTextureUnits()
+    {
+        // A static point drawn with the raster displaced by +jitter moves by previous - current render
+        // pixels: its jittered vector plus the bias reads zero motion once MetalFX applies the scale.
+        var previous = new Vector2(0.25f, -0.375f);
+        var current = new Vector2(-0.125f, 0.0625f);
+        var scale = new Vector2(1280f, -720f);
+        var staticVector = (previous - current) / scale;
+        var bias = MetalSuperResolution.MotionJitterBias(previous, current, scale);
+        Assert.NotNull(bias);
+        Assert.Equal(0f, ((staticVector + bias.Value) * scale).X, 4);
+        Assert.Equal(0f, ((staticVector + bias.Value) * scale).Y, 4);
+
+        // A moving point keeps its own motion: (3, -2) render pixels plus the jitter change becomes (3, -2).
+        var movingVector = (new Vector2(3f, -2f) + previous - current) / scale;
+        var corrected = (movingVector + bias.Value) * scale;
+        Assert.Equal(3f, corrected.X, 4);
+        Assert.Equal(-2f, corrected.Y, 4);
+
+        // No jitter change, no correction; a scale that cannot carry it is refused.
+        Assert.Equal(Vector2.Zero, MetalSuperResolution.MotionJitterBias(current, current, scale));
+        Assert.Null(MetalSuperResolution.MotionJitterBias(previous, current, new Vector2(0f, 720f)));
+        Assert.Null(MetalSuperResolution.MotionJitterBias(previous, current, new Vector2(float.NaN, 720f)));
+    }
+
+    [Theory]
+    [InlineData(MtlFormat.Rgba16Float, null, "hdr")]
+    [InlineData(MtlFormat.Rgba16Float, "1", "hdr")]
+    [InlineData(MtlFormat.Rgba16Float, "0", "perceptual")]
+    [InlineData(MtlFormat.Rgba16Float, "yes", "hdr")]
+    [InlineData(MtlFormat.Rgba8Unorm, null, "perceptual")]
+    [InlineData(MtlFormat.Rgba8Unorm, "1", "hdr")]
+    [InlineData(MtlFormat.Rgba8Unorm, "0", "perceptual")]
+    [InlineData(MtlFormat.Rgb10A2Unorm, "1", "hdr")]
+    [InlineData(MtlFormat.Rgba8UnormSrgb, null, "linear")]
+    [InlineData(MtlFormat.Rgba8UnormSrgb, "0", "linear")]
+    [InlineData(MtlFormat.Rgba8UnormSrgb, "1", "hdr")]
+    public void TheSpatialColourProcessingFollowsSharpEmuPssrHdrElseTheFormat(ulong format, string? hdr, string expected)
+    {
+        var mode = expected switch
+        {
+            "hdr" => MetalFxNative.SpatialHdr,
+            "linear" => MetalFxNative.SpatialLinear,
+            _ => MetalFxNative.SpatialPerceptual,
+        };
+        Assert.Equal(mode, MetalSuperResolution.SpatialProcessingMode(format, hdr));
+    }
 }
