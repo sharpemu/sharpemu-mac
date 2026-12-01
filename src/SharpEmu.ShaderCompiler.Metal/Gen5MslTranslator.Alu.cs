@@ -291,10 +291,12 @@ public static partial class Gen5MslTranslator
                 "VMacF32" when FusesLegacyMultiplyAdd =>
                     FloatResult(instruction, $"fma({F(instruction, 0)}, {F(instruction, 1)}, as_type<float>(v[{destination}]))"),
                 "VMadF32" or "VMadAkF32" or "VMadMkF32" => EmitUnfusedMultiplyAdd(instruction, F(instruction, 2)),
+                // Metal's half fma rounds once (MslPackedHalfFusedMultiplyAddDeviceTests); an f32 fma of the
+                // widened halves rounds twice on the way to f16 and is off by one ulp near a tie.
                 "VFmaF16" or "VFmaMkF16" or "VFmaAkF16" => Float16Result(
                     instruction,
                     destination,
-                    $"fma({F16(instruction, 0)}, {F16(instruction, 1)}, {F16(instruction, 2)})"),
+                    $"(float)fma(half({F16(instruction, 0)}), half({F16(instruction, 1)}), half({F16(instruction, 2)}))"),
                 "VFmacF32" =>
                     FloatResult(instruction, $"fma({F(instruction, 0)}, {F(instruction, 1)}, as_type<float>(v[{destination}]))"),
                 "VMacF32" => EmitUnfusedMultiplyAdd(instruction, $"as_type<float>(v[{destination}])"),
