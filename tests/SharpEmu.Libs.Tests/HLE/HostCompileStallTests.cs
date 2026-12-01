@@ -16,12 +16,17 @@ public sealed class HostCompileStallTests
     private static readonly TimeSpan Quick = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan JoinGap = TimeSpan.FromMilliseconds(50);
+    // "At once", and how long a test waits for another thread: far above what a loaded machine delays a thread by (the
+    // CI runner overshot 50 and 100 ms margins) and far below the hold a failing case shows (DefaultMaxHold, or a grace
+    // the test makes longer than this). No test asserts on a margin a late thread can cross.
+    private static readonly TimeSpan Prompt = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(5);
 
     [Fact]
     public void ALongSleepWithNoStallReturnsAtOnce()
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true);
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
     }
 
     [Fact]
@@ -29,7 +34,7 @@ public sealed class HostCompileStallTests
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true);
         using var compile = stall.Begin();
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromMilliseconds(10))) < Quick);
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromMilliseconds(10))) < Prompt);
     }
 
     [Fact]
@@ -37,7 +42,7 @@ public sealed class HostCompileStallTests
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: false);
         using var compile = stall.Begin();
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
     }
 
     [Fact]
@@ -83,7 +88,8 @@ public sealed class HostCompileStallTests
         var compile = stall.Begin();
         var (first, _) = StartSleeper(stall);
         var (second, _) = StartSleeper(stall);
-        Thread.Sleep(Quick);
+        // One sleep is held before the stall ends; the other joins it, or arrives after the grace and is not held.
+        Assert.True(SpinWait.SpinUntil(() => stall.IsHolding, Patience));
         compile.Dispose();
         Assert.True(first.Join(TimeSpan.FromSeconds(5)));
         Assert.True(second.Join(TimeSpan.FromSeconds(5)));
@@ -114,8 +120,9 @@ public sealed class HostCompileStallTests
         // A wait counts once it lasted the minimum.
         Thread.Sleep(MinimumWait + TimeSpan.FromMilliseconds(30));
 
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromMilliseconds(10))) < Quick);
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromMilliseconds(10))) < Prompt);
         var (sleeper, returned) = StartSleeper(stall);
+        Assert.True(SpinWait.SpinUntil(() => stall.IsHolding, Patience));
         Thread.Sleep(TimeSpan.FromMilliseconds(250));
         Assert.Equal(0, returned());
         Assert.True(stall.IsHolding);
@@ -124,7 +131,8 @@ public sealed class HostCompileStallTests
         remote.Publish(new HostCompileStallState(0, 0, ended));
         Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
         var held = Stopwatch.GetElapsedTime(ended, returned());
-        Assert.InRange(held, Grace - TimeSpan.FromMilliseconds(20), Grace + TimeSpan.FromMilliseconds(150));
+        // Promptly after the grace: a sleep that missed the end would return at DefaultMaxHold.
+        Assert.InRange(held, Grace - TimeSpan.FromMilliseconds(20), Grace + Prompt);
         Assert.False(stall.IsHolding);
         Assert.Equal([true, false], reports);
     }
@@ -133,7 +141,7 @@ public sealed class HostCompileStallTests
     public void ARemoteThatNeverWaitedHoldsNothing()
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait) { Remote = new FakeChannel() };
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
     }
 
     // The publishing side writes every change of its waits, under its lock, in order.
@@ -190,14 +198,16 @@ public sealed class HostCompileStallTests
     [Fact]
     public void AWaitShorterThanTheMinimumHoldsNothing()
     {
+        // A minimum the wait cannot reach by being scheduled late, and a grace longer than "at once", so a sleep held by
+        // either is told from one that returned.
         var reports = new List<bool>();
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, held => reports.Add(held), MinimumWait);
+        var stall = new HostCompileStall(LongSleep, Patience, enabled: true, held => reports.Add(held), Patience);
         using (stall.Begin())
         {
-            Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+            Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
         }
 
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
         Assert.Empty(reports);
     }
 
@@ -224,20 +234,20 @@ public sealed class HostCompileStallTests
     [Fact]
     public void WaitsThatFollowOneAnotherHoldSleepsTogether()
     {
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, joinGap: JoinGap);
+        // The join gap is one no late thread crosses, and the waits before the last are too short to count or to leave a
+        // grace behind: only their start, a minimum ago, can make the sleep wait. (A 50 ms gap and a 10 ms look at the
+        // sleeper were margins a loaded run crossed.)
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, joinGap: Patience);
         stall.Begin().Dispose();
-        using (stall.Begin())
-        {
-            Thread.Sleep(MinimumWait / 2);
-        }
-
-        // Alone this wait has not lasted the minimum yet, so only the waits before it can make the sleep wait.
-        var compile = stall.Begin();
+        Thread.Sleep(MinimumWait / 2);
+        stall.Begin().Dispose();
         Thread.Sleep(MinimumWait / 2 + Quick / 2);
+
+        // Alone this wait has not lasted the minimum yet.
+        var compile = stall.Begin();
         var (sleeper, _) = StartSleeper(stall);
 
-        Thread.Sleep(Quick / 5);
-        Assert.True(sleeper.IsAlive);
+        Assert.True(SpinWait.SpinUntil(() => stall.IsHolding, Patience));
         compile.Dispose();
         Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
     }
@@ -296,11 +306,9 @@ public sealed class HostCompileStallTests
         var maxHold = TimeSpan.FromMilliseconds(150);
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true, maxHold: maxHold);
         using var compile = stall.Begin();
-        var (sleeper, _) = StartSleeper(stall);
-
-        Thread.Sleep(Quick);
-        Assert.True(sleeper.IsAlive);
-        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
+        // Measured by the sleeping thread itself: held for the longest hold, and no longer than a late wake explains.
+        // (A look at the sleeper 50 ms in found it gone when the looking thread woke 150 ms late.)
+        Assert.InRange(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))), maxHold - TimeSpan.FromMilliseconds(5), maxHold + Prompt);
     }
 
     [Fact]
@@ -309,7 +317,7 @@ public sealed class HostCompileStallTests
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true);
         stall.Begin().Dispose();
         Thread.Sleep(Grace + Quick);
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
     }
 
     private static TimeSpan Elapsed(Action action)
