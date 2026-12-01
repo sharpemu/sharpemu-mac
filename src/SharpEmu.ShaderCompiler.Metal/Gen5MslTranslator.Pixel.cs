@@ -344,26 +344,18 @@ public static partial class Gen5MslTranslator
                     arguments += away is null ? $", {mip}" : $", ({away} ? 0u : {mip})";
                 }
 
-                sampled = Temp($"vec<{kind}, 4>", $"{texture}.read({arguments})");
                 if (packed16Format != DescriptorConstants.InvalidFormat)
                 {
-                    // The guest's 16-bit word through the R16Uint view: a _PCK load returns it as the texel's one
-                    // dword (sign-extended for _SGN), any other load its channels as floats.
-                    if (packed)
-                    {
-                        var word = (flags & Gen5ImageOp.PackedSigned) != 0
-                            ? $"(uint)extract_bits(as_type<int>({sampled}.x), 0u, 16u)"
-                            : $"({sampled}.x & 0xFFFFu)";
-                        sampled = Temp("uint4", $"uint4({word}, 0u, 0u, 0u)");
-                        resultKind = "uint";
-                    }
-                    else
-                    {
-                        sampled = UnpackPacked16Texel($"{sampled}.x", packed16Format);
-                        resultKind = "float";
-                    }
+                    // An image load is a sampled access (MemoryAccessInfo.ImageClass), and the tracker keeps a
+                    // descriptor's sampled and storage resources apart (ResourceTracker.AddImage), so no load reaches
+                    // a packed 16-bit storage resource here or in upstream's SPIR-V translator; refuse one rather
+                    // than read the raw word as a colour.
+                    error = $"an image load reached the packed 16-bit storage image {resourceIndex}";
+                    return false;
                 }
-                else if (packed)
+
+                sampled = Temp($"vec<{kind}, 4>", $"{texture}.read({arguments})");
+                if (packed)
                 {
                     // DMASK selects texel dwords rather than components.
                     if (!TryPackImageTexel(sampled, kind, packedFormat, (flags & Gen5ImageOp.PackedSigned) != 0, out sampled, out error))
