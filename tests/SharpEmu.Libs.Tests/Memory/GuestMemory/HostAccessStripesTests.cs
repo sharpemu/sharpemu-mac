@@ -87,14 +87,25 @@ public sealed class HostAccessStripesTests
     {
         var stripes = new HostAccessStripes(64);
         var enteredCell = stripes.Enter(0);
-        var exitCell = -1;
-        var other = new Thread(() =>
+        // A thread's stripe is its managed id modulo the stripe count, so one new thread in 64 lands on this thread's
+        // stripe (a CI run did). Threads are tried until one is on another stripe, and only that one exits.
+        var exitCell = enteredCell;
+        for (var attempt = 0; attempt < 1024 && exitCell == enteredCell; attempt++)
         {
-            exitCell = stripes.CellForCurrentThread(0);
-            stripes.Exit(0);
-        });
-        other.Start();
-        Assert.True(other.Join(TimeSpan.FromSeconds(10)));
+            var other = new Thread(() =>
+            {
+                var cell = stripes.CellForCurrentThread(0);
+                if (cell != enteredCell)
+                {
+                    stripes.Exit(0);
+                }
+
+                exitCell = cell;
+            });
+            other.Start();
+            Assert.True(other.Join(TimeSpan.FromSeconds(10)));
+        }
+
         Assert.NotEqual(enteredCell, exitCell);
         Assert.Equal(0, stripes.Sum(0));
         stripes.Enter(0);
