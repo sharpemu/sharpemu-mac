@@ -21,7 +21,7 @@ public sealed class ImageDescriptorTraceTests
         var trace = new ImageDescriptorTrace();
         void Record() => trace.Record(null!, null!, null!);
         Record();
-        Assert.Equal(0, AllocationMeasurementCollection.Measure(Record));
+        Assert.Equal(0, AllocationMeasurement.LeastOnCurrentThread(Record));
     }
 
     [Theory]

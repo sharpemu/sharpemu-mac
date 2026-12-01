@@ -157,7 +157,7 @@ public sealed class MetalPassMergeBenchTests(ITestOutputHelper output)
         {
             foreach (var config in Configs)
             {
-                results.Add((config, Run(config, warmup: 4, frames: frames, keepBytes: false)));
+                results.Add((config, Run(config, warmup: 4, frames: frames, keepBytes: false, wallClockLimits: true)));
             }
         }
 
@@ -172,10 +172,23 @@ public sealed class MetalPassMergeBenchTests(ITestOutputHelper output)
         }
     }
 
-    private Outcome Run(Config config, int warmup, int frames, bool keepBytes = true, bool? gpuBusy = null)
+    private Outcome Run(Config config, int warmup, int frames, bool keepBytes = true, bool? gpuBusy = null,
+        bool wallClockLimits = false)
     {
         using var rig = new MetalPassRig(Device.Value, 160UL * 1024 * 1024);
         var host = rig.Host;
+        if (!wallClockLimits)
+        {
+            // The pass counts the tests compare come from the submission and encoder limits and
+            // the GPU state the configuration assumes. The 2 ms coalescing, 4 ms hold and 16 ms
+            // busy-GPU limits are wall-clock: a worker preempted for that long (a loaded machine)
+            // commits early, ending a pass the policy keeps open (5 passes against 4 seen).
+            // Capped configurations set the hold limit to 0 below.
+            host.CoalesceMaxTicks = long.MaxValue;
+            host.HoldFlushTicks = long.MaxValue;
+            host.HoldFlushBusyTicks = long.MaxValue;
+        }
+
         host.UnionPasses = config.Union;
         host.HoldFlushForPass = config.Hold;
         host.DeferPassFills = config.Fills;

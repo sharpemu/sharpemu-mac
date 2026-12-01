@@ -175,7 +175,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     private int _coalescedSubmissions;
     private long _deferredStreamFlushes;
 
-    private static readonly long CoalesceMaxTicks =
+    /// <summary>The coalescing time limit, in stopwatch ticks (settable for tests, like the hold limits).</summary>
+    internal long CoalesceMaxTicks { get; set; } =
         MetalV2Diagnostics.CoalesceMaxMicroseconds * System.Diagnostics.Stopwatch.Frequency / 1_000_000L;
 
     /// <summary>Stream flushes that left the buffer open instead of committing it.</summary>

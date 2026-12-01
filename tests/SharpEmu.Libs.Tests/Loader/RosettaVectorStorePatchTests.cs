@@ -93,7 +93,7 @@ public sealed class RosettaVectorStorePatchTests
         var result = GuestRedZonePatcher.Patch(memory, memory, programHeaders, imageBase, imageSize);
         Assert.True(
             result.RedZoneFunctions == 0 && result.VectorStoreCount == 2 && result.PatchedSites == expectedSites && result.FailedSites == 0,
-            $"image 0x{imageBase:X16}: {result}");
+            $"image 0x{imageBase:X16}: {result}; {DescribeTrampolineReach(memory, imageBase, (ulong)function.Length)}");
 
         byte* source = stackalloc byte[32];
         byte* copiedSource = stackalloc byte[32];
@@ -102,6 +102,23 @@ public sealed class RosettaVectorStorePatchTests
         ((delegate* unmanaged<byte*, byte*, byte*, void>)imageBase)(destination - 0x490, source, copiedSource);
         Assert.Equal(new ReadOnlySpan<byte>(source, 32).ToArray(), new ReadOnlySpan<byte>(destination, 32).ToArray());
         Assert.Equal(new ReadOnlySpan<byte>(source, 32).ToArray(), new ReadOnlySpan<byte>(copiedSource, 32).ToArray());
+    }
+
+    // TrampolineBase 0 means no trampoline arena could be placed within rel32 reach of the
+    // image (an address space crowded by the rest of the run); a non-zero base with a failed
+    // site means the site itself did not encode or write. The free-range census says which
+    // host ranges were left within reach when the assertion ran.
+    private static string DescribeTrampolineReach(PhysicalVirtualMemory memory, ulong imageBase, ulong codeBytes)
+    {
+        const ulong reach = 0x7FFF_0000UL;
+        var low = imageBase > reach ? imageBase - reach : 0x10000UL;
+        var high = imageBase + codeBytes + reach;
+        var ranges = 0;
+        foreach (var _ in memory.EnumerateFreeHostRanges(low, high, 0x10000, 0x10000))
+        {
+            if (++ranges == 64) break;
+        }
+        return $"free 64 KiB host ranges within reach now: {(ranges == 64 ? "64+" : ranges.ToString())}";
     }
 
     private static ProgramHeader CreateProgramHeader(ProgramHeaderType type, ProgramHeaderFlags flags, ulong virtualAddress, ulong segmentSize)

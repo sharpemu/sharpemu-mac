@@ -428,7 +428,31 @@ public static class GuestThreadExecution
 
     private static ThreadState CreateState() => t_state = new ThreadState();
 
-    public static IGuestThreadScheduler? Scheduler { get; set; }
+    private static IGuestThreadScheduler? s_scheduler;
+
+    // A per-thread scheduler that takes precedence over the process-wide one. The emulator
+    // never sets it; tests use it so a class that needs a particular scheduler is not
+    // disturbed by test classes in other xUnit collections assigning the process-wide one
+    // in parallel (FiberSwitchLoopTests saw "Fiber switch failed" that way).
+    [ThreadStatic]
+    private static IGuestThreadScheduler? t_schedulerOverride;
+
+    public static IGuestThreadScheduler? Scheduler
+    {
+        get => t_schedulerOverride ?? s_scheduler;
+        set => s_scheduler = value;
+    }
+
+    /// <summary>
+    /// Makes <see cref="Scheduler"/> return <paramref name="scheduler"/> on the calling thread
+    /// only (null removes the override) and returns the previous override, for restoring.
+    /// </summary>
+    internal static IGuestThreadScheduler? OverrideSchedulerForCurrentThread(IGuestThreadScheduler? scheduler)
+    {
+        var previous = t_schedulerOverride;
+        t_schedulerOverride = scheduler;
+        return previous;
+    }
 
     /// <summary>
     /// Fired when a guest thread is torn down without a clean pthread_exit

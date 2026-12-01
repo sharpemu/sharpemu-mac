@@ -263,6 +263,7 @@ internal static partial class GuestRedZonePatcher
             TooShortRefusals = scan.TooShortRefusals,
             IndirectBranchRefusals = scan.IndirectBranchRefusals,
             TrampolineBytes = trampolineCursor - trampolineBase,
+            TrampolineBase = trampolineBase,
             Sse4aRewrites = sse4aRewrites,
             TscRewrites = tscRewrites,
             TscTrapped = trapped,
@@ -2455,6 +2456,10 @@ internal static partial class GuestRedZonePatcher
         public int JumpTableBudgetRefusals { get; init; }
 
         public ulong TrampolineBytes { get; init; }
+
+        /// <summary>Where the trampoline arena was placed; 0 when no range within jump reach of the
+        /// sites could be allocated (every site is then counted in <see cref="FailedSites"/>).</summary>
+        public ulong TrampolineBase { get; init; }
     }
 
     private sealed class ArraySliceCodeReader : CodeReader

@@ -51,7 +51,8 @@ public sealed class GuestRedZoneCacheTests : IDisposable
         var cached = second.Patch(_directory.FullName, code);
 
         Assert.Equal(OldStamp, File.GetLastWriteTimeUtc(path));
-        Assert.Equal(original, cached);
+        // Where the arena went belongs to the image it was placed for, not to the cached patches.
+        Assert.Equal(original with { TrampolineBase = 0 }, cached with { TrampolineBase = 0 });
         Assert.Equal(SavedValue ^ 73, second.Execute());
         Assert.Equal(0xE9, second.ReadByte(15));
     }
