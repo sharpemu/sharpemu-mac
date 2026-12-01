@@ -196,6 +196,41 @@ public sealed unsafe class RemoteGuestAddressSpaceTests : IDisposable
         Assert.Contains("not in the shared backing", _space.DescribeReadRange(0x1000, 8));
     }
 
+    // A range the guest unmapped after the GPU side read it (a deferred packet's operand) is described with the unmap
+    // record and how many view changes ago it came, so a fatal tells "unmapped since" from "never mapped".
+    [MacOSFact]
+    public void ARangeTheGuestUnmappedIsDescribedWithItsUnmapRecord()
+    {
+        var second = _guest.Address + SharedGuestMemory.ViewBytes;
+        var hole = _guest.Host.ReserveHole(second, SharedGuestMemory.Chunk);
+        if (hole != second)
+        {
+            return;
+        }
+
+        try
+        {
+            Assert.Contains("covering=[none]", _space.DescribeReadRange(second + 0x1000, 4));
+            Assert.True(_guest.Views.TryMapReservedRange(second, SharedGuestMemory.Chunk, 40 * SharedGuestMemory.Chunk,
+                HostPageProtection.ReadWrite, out _));
+            Span<byte> read = stackalloc byte[4];
+            Assert.True(_space.TryRead(second + 0x1000, read));
+            Assert.True(_guest.Views.Unmap(second, SharedGuestMemory.Chunk, out _));
+
+            Assert.False(_space.TryRead(second + 0x1000, read));
+            var described = _space.DescribeReadRange(second + 0x1000, 4);
+            Assert.Contains($"not in the shared backing from 0x{second + 0x1000:X16}", described);
+            Assert.Contains($"Unmap 0x{second:X16}+0x{SharedGuestMemory.Chunk:X}", described);
+            Assert.Contains($"Map 0x{second:X16}+0x{SharedGuestMemory.Chunk:X} offset=0x{40 * SharedGuestMemory.Chunk:X}", described);
+            Assert.True(described.IndexOf("Unmap", StringComparison.Ordinal) < described.IndexOf("; ", StringComparison.Ordinal));
+        }
+        finally
+        {
+            _ = _guest.Views.Unmap(second, SharedGuestMemory.Chunk, out _);
+            _ = _guest.Host.FreeHole(second, SharedGuestMemory.Chunk);
+        }
+    }
+
     [MacOSFact]
     public void AliasesAreMirrorAddressesAndHostViewsReplicaAddresses()
     {

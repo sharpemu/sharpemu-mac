@@ -135,6 +135,109 @@ public sealed class GpuCommandInterpreterDrawTests
         Assert.Contains("arguments base is zero", new StreamRunner().RunExpectingFatal(StreamRunner.Packet(PacketOpcode.DrawIndirect, 0, 0, 0, 2)).Message);
     }
 
+    // An initiator the stream refuses is reported with the packet's dwords, what memory holds there now, the arguments
+    // base and the SET_BASE packet and submission that set it, and which buffer the packet is in.
+    [Fact]
+    public void AnUnsupportedIndirectInitiatorNamesThePacketTheBaseAndTheBuffer()
+    {
+        var runner = new StreamRunner();
+        runner.Interpreter.SubmitId = 7;
+
+        var message = runner.RunExpectingFatal(
+            SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.DrawIndirect, 0x40, 0x280, 0x280, 0x00030000)).Message;
+
+        var packet = StreamRunner.CommandAddress + 16;
+        Assert.Contains($"initiator=0x00030000 address=0x{packet:X16}", message);
+        Assert.Contains($"base=0x{Arguments:X16} base_set_by=0x{StreamRunner.CommandAddress:X16} base_set_in_submit=7 submit=7", message);
+        Assert.Contains($"depth=1 cursors=[top-level-dcb 0x{StreamRunner.CommandAddress:X16}+9dw@0x00004]", message);
+        Assert.Contains($"dwords={PacketHeader.Make(5, PacketOpcode.DrawIndirect):X8},00000040,00000280,00000280,00030000 reread=same", message);
+    }
+
+    // A packet the guest rewrote after the stream read it shows the words that changed.
+    [Fact]
+    public void AnUnsupportedIndirectInitiatorShowsAPacketTheGuestRewrote()
+    {
+        var runner = new StreamRunner();
+        var packet = StreamRunner.CommandAddress + 16;
+        var rewritten = false;
+        runner.Host.BeforeGuestRead = address =>
+        {
+            if (address == packet && !rewritten && runner.Host.GuestReadRanges.Any(read => read.Address <= packet && packet < read.Address + (ulong)read.Size))
+            {
+                rewritten = true;
+                runner.Host.WriteWords(packet + 16, new uint[] { 2 });
+            }
+        };
+
+        var message = runner.RunExpectingFatal(
+            SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 0, 0x280, 0x280, 0x00030000)).Message;
+
+        Assert.True(rewritten);
+        Assert.Contains("indexed=True", message);
+        Assert.Contains(",00030000->00000002 reread=changed(1)", message);
+    }
+
+    // Arguments the stream cannot read (memory unmapped or never mapped) are reported with the base, the offset into it,
+    // the draw of a multi packet, the packet that set the base and what the host knows about the range.
+    [Theory]
+    [InlineData(PacketOpcode.DrawIndirect, false)]
+    [InlineData(PacketOpcode.DrawIndexIndirect, false)]
+    [InlineData(PacketOpcode.DrawIndirect, true)]
+    public void UnreadableIndirectArgumentsNameTheBaseOffsetAndSetter(uint opcode, bool multi)
+    {
+        const ulong Unmapped = 0x5_0000_0000;
+        var runner = new StreamRunner();
+        runner.Interpreter.SubmitId = 3;
+        runner.Host.DescribedReads = (address, size) => $"described 0x{address:X}+{size}";
+        var draw = multi
+            ? StreamRunner.Packet(PacketOpcode.DrawIndirectMulti, 0x40, 0x280, 0x280, 0, 2, 0, 0, 0x100, 2)
+            : StreamRunner.Packet(opcode, 0x40, 0x280, 0x280, opcode == PacketOpcode.DrawIndirect ? 2u : 0u);
+
+        var message = runner.RunExpectingFatal(
+            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40),
+            SetBase(Unmapped, dispatch: false),
+            draw).Message;
+
+        var size = opcode == PacketOpcode.DrawIndexIndirect ? 20 : 16;
+        Assert.Contains($"The indirect draw arguments cannot be read: arguments=0x{Unmapped + 0x40:X16} size={size} offset=0x40 draw=0", message);
+        Assert.Contains($"base=0x{Unmapped:X16} base_set_by=0x{StreamRunner.CommandAddress + 20:X16} base_set_in_submit=3", message);
+        Assert.Contains($"address=0x{StreamRunner.CommandAddress + 36:X16}.", message);
+        Assert.Contains($"described 0x{Unmapped + 0x40:X}+{size}", message);
+    }
+
+    [Fact]
+    public void UnreadableIndirectDispatchArgumentsNameTheDispatchBase()
+    {
+        const ulong Unmapped = 0x5_0000_0000;
+        var runner = new StreamRunner();
+
+        var message = runner.RunExpectingFatal(
+            SetBase(Unmapped, dispatch: true),
+            StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0x20, 1)).Message;
+
+        Assert.Contains($"The indirect dispatch arguments cannot be read: arguments=0x{Unmapped + 0x20:X16} size=12 offset=0x20", message);
+        Assert.Contains($"base=0x{Unmapped:X16} base_set_by=0x{StreamRunner.CommandAddress:X16}", message);
+    }
+
+    // Any other operand the stream cannot read names the packet and the host's view of the range.
+    [Fact]
+    public void AnUnreadableOperandNamesThePacketAndTheHostsView()
+    {
+        const ulong Unmapped = 0x5_0000_0000;
+        var runner = new StreamRunner();
+        runner.Host.DescribedReads = (address, size) => $"described 0x{address:X}+{size}";
+
+        var message = runner.RunExpectingFatal(
+            SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.DrawIndirectMulti, 0, 0x280, 0x280, 1u << 30, 2, StreamRunner.Low(Unmapped), StreamRunner.High(Unmapped), 16, 2)).Message;
+
+        Assert.Contains($"The command stream cannot read guest memory: address=0x{Unmapped:X16} size=4 packet=0x{StreamRunner.CommandAddress + 16:X16}.", message);
+        Assert.Contains($"described 0x{Unmapped:X}+4", message);
+    }
+
     // The CP writes the start vertex or base vertex and the start instance to the registers the packet names (0x280
     // names none); the shader adds them to its vertex and instance ids, so the draw counts those from 0.
     [Fact]
