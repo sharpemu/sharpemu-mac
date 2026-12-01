@@ -722,6 +722,12 @@ internal static partial class GuestRedZonePatcher
             var progressed = false;
             foreach (var jumpIndex in pending.ToArray())
             {
+                // The copy below is work per jump too: charged, or many switches in one function cost their square.
+                if (!budget.TryCharge(resolvedJumps.Count + tentative.Count + 1))
+                {
+                    return false;
+                }
+
                 var known = new Dictionary<int, List<ulong>>(resolvedJumps);
                 foreach (var (other, otherTargets) in tentative) known[other] = otherTargets;
                 var targets = new List<ulong>();
@@ -746,6 +752,11 @@ internal static partial class GuestRedZonePatcher
             var changed = false;
             foreach (var jumpIndex in stuck)
             {
+                if (!budget.TryCharge(resolvedJumps.Count + tentative.Count + 1))
+                {
+                    return false;
+                }
+
                 var others = new Dictionary<int, List<ulong>>(resolvedJumps);
                 foreach (var (other, otherTargets) in tentative)
                 {
