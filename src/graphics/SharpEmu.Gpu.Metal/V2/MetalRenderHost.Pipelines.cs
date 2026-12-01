@@ -1572,10 +1572,27 @@ internal sealed partial class MetalRenderHost
     private static bool SynchronousPipelines => !AsynchronousPipelines;
 
     private MetalPipelineCompiler? _compiler;
+    private readonly object _compilerCreation = new();
 
-    private MetalPipelineCompiler Compiler => _compiler ??= new MetalPipelineCompiler(
-        () => _commandStream?.NotifyPipelineReady(),
-        Math.Max(2, Environment.ProcessorCount / 2));
+    // Created once under a lock: the resolving threads (TryStartComputePipeline) and the worker may ask for it first at
+    // the same time, and a second pool would split the pending compiles.
+    private MetalPipelineCompiler Compiler
+    {
+        get
+        {
+            if (Volatile.Read(ref _compiler) is { } compiler)
+            {
+                return compiler;
+            }
+
+            lock (_compilerCreation)
+            {
+                return _compiler ??= new MetalPipelineCompiler(
+                    () => _commandStream?.NotifyPipelineReady(),
+                    Math.Max(2, Environment.ProcessorCount / 2));
+            }
+        }
+    }
 
     /// <summary>Compiles that have been started, finished, shared and their time.</summary>
     public (long Started, long Finished, long Deduped, double Milliseconds) TakeCompilerCounters() =>
@@ -1618,12 +1635,7 @@ internal sealed partial class MetalRenderHost
         handle = default;
         var program = description.Program;
         var hash = description.Stage.Hash;
-        // The library compile is waited for on the compiler thread too, not on the worker.
-        Func<MetalPipelineCompiler.Result> build = () =>
-        {
-            var module = RequireModule(program, onWorker: false);
-            return new MetalPipelineCompiler.Result(BuildComputePipelineState(module.Function, hash, module.ArchiveKey));
-        };
+        var build = ComputePipelineBuild(program, hash);
         if (_prefetchingPipeline)
         {
             // Asked for ahead of its dispatch, from registers that may yet change: a failure only
@@ -1640,14 +1652,64 @@ internal sealed partial class MetalRenderHost
                 return false;
             }
         }
-        catch (GpuFatal.AbandonedWorkException) when (!_prefetchingPipeline)
+        catch (GpuFatal.AbandonedWorkException)
         {
-            // A compile asked for ahead failed; this dispatch's own compile reports why.
-            _ = Compiler.TryTake(program.Id, build, out _, $"cs=0x{hash:X16}");
+            // A compile asked for ahead (a prefetch, or the dispatch's resolve: TryStartComputePipeline) failed; the
+            // dispatch's own compile reports why. A prefetch leaves that compile to the dispatch.
+            if (!_prefetchingPipeline)
+            {
+                _ = Compiler.TryTake(program.Id, build, out _, $"cs=0x{hash:X16}");
+            }
+
             return false;
         }
 
         handle = RegisterComputePipeline(description, LookupModule(program), compiled!.State);
+        return true;
+    }
+
+    // The library compile is waited for on the compiler thread too, not on the worker.
+    private Func<MetalPipelineCompiler.Result> ComputePipelineBuild(ShaderProgram program, ulong hash) => () =>
+    {
+        var module = RequireModule(program, onWorker: false);
+        return new MetalPipelineCompiler.Result(BuildComputePipelineState(module.Function, hash, module.ArchiveKey));
+    };
+
+    // The shared engine starts a dispatch's compute pipeline compile where it resolves the dispatch
+    // (ShaderPipelineCache.StartComputePipeline, upstream e8f959ec4f): the command thread resolves ahead of the GPU worker
+    // that records it, so the compile runs while earlier work is recorded instead of starting when the worker reaches the
+    // dispatch. SHARPEMU_METAL_V2_RESOLVE_COMPUTE_PIPELINES=0 leaves the compile to the worker, as before. Only with
+    // asynchronous pipelines: a synchronous host would compile on the resolving thread.
+    private static readonly bool ResolveTimeComputePipelines =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RESOLVE_COMPUTE_PIPELINES") != "0";
+
+    public bool CompilesComputePipelinesAsynchronously => AsynchronousPipelines && StartsComputePipelinesAtResolve;
+
+    /// <summary>Whether a resolved dispatch starts its pipeline's compile; tests turn it off.</summary>
+    internal bool StartsComputePipelinesAtResolve { get; set; } = ResolveTimeComputePipelines;
+
+    /// <summary>
+    /// Starts the compile TryCreateComputePipeline would start for a dispatch just resolved, and takes nothing.
+    /// Thread: whichever resolves the dispatch (the command thread, a deferred dispatch worker, or the GPU worker with the
+    /// command thread off), under ShaderPipelineCache's gate. It touches only the compile pool (created under its own lock;
+    /// Start is a concurrent dictionary's add and a blocking queue's add) and the program and hash the build captures; the
+    /// pipeline entry table, the identifier counter and the module table, which only the worker writes, are left to the
+    /// dispatch's own TryCreateComputePipeline, which takes this compile by the same key (program id): one compile, and
+    /// none when one is already pending or finished and not taken. The build is speculative: a failure abandons it, not the
+    /// process, and the dispatch's own request then compiles again and reports what it finds (TryCreateComputePipeline).
+    /// </summary>
+    public bool TryStartComputePipeline(ComputePipelineDescription description)
+    {
+        if (SynchronousPipelines || !StartsComputePipelinesAtResolve)
+        {
+            return false;
+        }
+
+        var hash = description.Stage.Hash;
+        var build = ComputePipelineBuild(description.Program, hash);
+        // True even when the pool is disposed (teardown) and nothing starts: the cache must not then ask
+        // TryCreateComputePipeline on this thread, which would build and register here.
+        _ = Compiler.Start(description.Program.Id, () => GpuFatal.Speculatively(build), $"cs=0x{hash:X16}");
         return true;
     }
 

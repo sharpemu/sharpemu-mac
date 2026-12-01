@@ -192,6 +192,42 @@ internal sealed class MetalPipelineCompiler : IDisposable
     }
 
     /// <summary>
+    /// Starts the compile for this key unless one is already pending (queued, running, or
+    /// finished and not taken yet), and never takes a result: the next TryTake for the key
+    /// finds it. Any thread. False after disposal, when nothing is started.
+    /// </summary>
+    public bool Start(object key, Func<Result> build, string? label)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        var started = new Pending(build) { StartedTicks = Stopwatch.GetTimestamp(), Label = label };
+        if (!_pending.TryAdd(key, started))
+        {
+            Interlocked.Increment(ref _deduped);
+            return true;
+        }
+
+        Interlocked.Increment(ref _started);
+        Interlocked.Increment(ref _running);
+        try
+        {
+            _queue.Add(started);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException)
+        {
+            // Disposed meanwhile (teardown): nothing is started, and nobody asks for it again.
+            _pending.TryRemove(new KeyValuePair<object, Pending>(key, started));
+            Interlocked.Decrement(ref _running);
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// The result of a compile already started for this key, for a request that may not be
     /// left out: built here and now when no compiler thread has started it (it would otherwise
     /// wait behind the whole queue), waited for when one has. False when there is none.
