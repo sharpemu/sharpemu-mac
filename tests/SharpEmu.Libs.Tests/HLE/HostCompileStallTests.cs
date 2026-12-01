@@ -245,19 +245,18 @@ public sealed class HostCompileStallTests
     [Fact]
     public void WaitsFartherApartThanTheJoinGapHoldNothing()
     {
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, joinGap: JoinGap);
-        // Each wait a quarter of the minimum: joined they would have lasted more than it (25 + 100 + 25 ms), apart
-        // neither has. (75 ms each left a 25 ms margin that a loaded run's sleep overshot, and the hold then counted.)
-        using (stall.Begin())
-        {
-            Thread.Sleep(MinimumWait / 4);
-        }
+        // Two waits with no sleep inside them, a whole minimum apart: joined they would have lasted the minimum and the
+        // sleep would be held for DefaultMaxHold, apart neither has lasted any time. Every sleep here may overshoot
+        // without changing the outcome. (Sleeps inside the waits, 75 ms and then 25 ms against a 100 ms minimum,
+        // overshot on a loaded run and on the CI runner, and the second wait then counted on its own.)
+        var minimumWait = TimeSpan.FromSeconds(1);
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: minimumWait, joinGap: JoinGap);
+        stall.Begin().Dispose();
 
-        Thread.Sleep(JoinGap + Quick);
+        Thread.Sleep(minimumWait + JoinGap);
         using (stall.Begin())
         {
-            Thread.Sleep(MinimumWait / 4);
-            Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+            Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < minimumWait);
         }
     }
 

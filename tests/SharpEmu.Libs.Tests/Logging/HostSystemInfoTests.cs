@@ -54,17 +54,25 @@ public sealed class HostSystemInfoTests
     }
 
     // These read the real host. They run in the arm64 test host and, with the x64 SDK, under Rosetta 2.
+    // The expected name comes from ioreg, not from an assumption about the machine: a Mac names its GPU in the
+    // accelerator's "model" ("Apple M4"), a virtual machine (the CI runner) has an accelerator without one and the
+    // name is then "unknown".
     [Fact]
-    public void OnMacOSTheGpuIsNamedAndApple()
+    public void OnMacOSTheGpuNameIsTheAcceleratorModel()
     {
         if (!OperatingSystem.IsMacOS())
         {
             return;
         }
 
-        Assert.Contains("Apple", HostSystemInfo.GpuName, StringComparison.Ordinal);
-        Assert.Equal(HostGpuVendor.Apple, HostSystemInfo.GpuVendor);
+        var model = AcceleratorModel();
+        Assert.Equal(model ?? "unknown", HostSystemInfo.GpuName);
+        Assert.Equal(HostSystemInfo.VendorOf(model), HostSystemInfo.GpuVendor);
         Assert.Contains(HostSystemInfo.GpuName, HostSystemInfo.Summary, StringComparison.Ordinal);
+        if (!IsVirtualMachine())
+        {
+            Assert.Equal(HostGpuVendor.Apple, HostSystemInfo.GpuVendor);
+        }
     }
 
     [Fact]
@@ -104,14 +112,42 @@ public sealed class HostSystemInfoTests
         System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
         System.Runtime.InteropServices.Architecture.X64 && Sysctl("hw.optional.arm64") == "1";
 
-    private static string Sysctl(string name)
+    private static string Sysctl(string name) => Run("/usr/sbin/sysctl", "-n", name).Trim();
+
+    private static bool IsVirtualMachine() => Sysctl("kern.hv_vmm_present") == "1";
+
+    // The "model" of the first IOAccelerator service, which is the one HostSystemInfo reads; null when it has none.
+    private static string? AcceleratorModel()
     {
-        using var process = Process.Start(new ProcessStartInfo("/usr/sbin/sysctl", ["-n", name])
+        const string Key = "\"model\" = \"";
+        var services = 0;
+        foreach (var line in Run("/usr/sbin/ioreg", "-r", "-c", "IOAccelerator", "-d", "1").Split('\n'))
+        {
+            if (line.StartsWith("+-o ", StringComparison.Ordinal) && ++services > 1)
+            {
+                break;
+            }
+
+            var at = line.IndexOf(Key, StringComparison.Ordinal);
+            if (at >= 0)
+            {
+                var value = line[(at + Key.Length)..];
+                var name = value[..value.LastIndexOf('"')].Trim();
+                return name.Length != 0 ? name : null;
+            }
+        }
+
+        return null;
+    }
+
+    private static string Run(string path, params string[] arguments)
+    {
+        using var process = Process.Start(new ProcessStartInfo(path, arguments)
         {
             RedirectStandardOutput = true,
             UseShellExecute = false,
         })!;
-        var value = process.StandardOutput.ReadToEnd().Trim();
+        var value = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
         return value;
     }
