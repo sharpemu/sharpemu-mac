@@ -84,9 +84,14 @@ public static class SuperResolutionSettings
             SuperResolutionUpscaler.Xess => SuperResolutionBackend.Xess,
             SuperResolutionUpscaler.Basic => SuperResolutionBackend.Basic,
             // MetalFX exists only on macOS: elsewhere an explicit MetalFX choice is read as auto.
-            _ => vendor is SharpEmu.Logging.HostGpuVendor.Amd or SharpEmu.Logging.HostGpuVendor.Intel
-                ? SuperResolutionBackend.Fsr
-                : SuperResolutionBackend.Dlss,
+            _ => vendor switch
+            {
+                SharpEmu.Logging.HostGpuVendor.Nvidia or SharpEmu.Logging.HostGpuVendor.Unknown => SuperResolutionBackend.Dlss,
+                // DLSS needs an NVIDIA GPU; FSR runs on any vendor (an Apple GPU off the Metal backend included).
+                SharpEmu.Logging.HostGpuVendor.Amd or SharpEmu.Logging.HostGpuVendor.Intel or SharpEmu.Logging.HostGpuVendor.Apple
+                    => SuperResolutionBackend.Fsr,
+                _ => throw new ArgumentOutOfRangeException(nameof(vendor), vendor, "Unhandled host GPU vendor."),
+            },
         };
     }
 
