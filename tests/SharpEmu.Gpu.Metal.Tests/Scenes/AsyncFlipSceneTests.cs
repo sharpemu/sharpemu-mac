@@ -190,10 +190,12 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         }
 
         // The guest's half of Done, on a thread of its own as the guest calls it.
-        var waits = Task.Run(() => tickets.Select(queue.WaitDone).ToArray());
+        IdleOutcome[]? outcomes = null;
+        var guest = new Thread(() => outcomes = tickets.Select(queue.WaitDone).ToArray()) { IsBackground = true };
+        guest.Start();
         session.Rig.Drain();
-        Assert.True(waits.Wait(TimeSpan.FromSeconds(20)), "a frame boundary was never retired");
-        Assert.All(waits.Result, outcome => Assert.Equal(IdleOutcome.Completed, outcome));
+        Assert.True(guest.Join(TimeSpan.FromSeconds(20)), "a frame boundary was never retired");
+        Assert.All(outcomes!, outcome => Assert.Equal(IdleOutcome.Completed, outcome));
         Assert.Equal(startFrame + frames, queue.FrameNumber);
         Assert.Equal(asyncFlip ? frames : 0, session.Rig.Host.DeferredFrameBoundaries);
         Assert.Equal(frames, session.Target.Frames.Count);
