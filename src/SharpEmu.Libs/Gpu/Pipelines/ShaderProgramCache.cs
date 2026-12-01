@@ -789,6 +789,7 @@ internal sealed partial class ShaderProgramCache
         ComputeImageLimits = _host.ComputeImageDescriptorLimits,
         GraphicsImageLimits = _host.GraphicsImageDescriptorLimits,
         PixelSubgroupArithmetic = _host.PixelSubgroupArithmetic,
+        NonUniformSampledImageIndexing = _host.NonUniformSampledImageIndexingEnabled,
     };
 
     // What the code bytes held when they failed, and any command-processor write into
@@ -3216,6 +3217,7 @@ internal sealed partial class ShaderProgramCache
         public StableImageDescriptorLimits ComputeImageDescriptorLimits => flags.ComputeImageLimits;
         public StableImageDescriptorLimits GraphicsImageDescriptorLimits => flags.GraphicsImageLimits;
         public bool PixelSubgroupArithmetic => flags.PixelSubgroupArithmetic;
+        public bool NonUniformSampledImageIndexingEnabled => flags.NonUniformSampledImageIndexing;
         public RenderHostLimits Limits => default;
         public GpuSampleCount NoAttachmentSampleCounts => default;
 

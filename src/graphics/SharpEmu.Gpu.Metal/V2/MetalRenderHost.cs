@@ -317,6 +317,21 @@ internal sealed partial class MetalRenderHost :
     internal const bool PrewarmExecGuardElision = true;
     internal const bool PrewarmRuntimeImageSwizzles = true;
 
+    // An argument buffer of tier 2 (every Apple GPU: MTLDevice.argumentBuffersSupport) indexes its texture arrays with a
+    // value that differs between lanes, so the translator may read an indirect candidate's texture through one runtime
+    // element instead of one case per candidate (Gen5MslTranslator.Resources.cs, TryIndexImageCandidates; checked on an
+    // M4 by MetalNonUniformTextureIndexTests). The prewarm asks the same answer of the system device.
+    internal static bool PrewarmNonUniformSampledImageIndexing => ArgumentBuffersTier2.Value;
+
+    private static readonly Lazy<bool> ArgumentBuffersTier2 = new(static () =>
+    {
+        var device = MetalNative.MTLCreateSystemDefaultDevice();
+        // MTLArgumentBuffersTier2 = 1.
+        return device != 0 && MetalV2Native.SendValue(device, MetalNative.Selector("argumentBuffersSupport")) >= 1;
+    });
+
+    public bool NonUniformSampledImageIndexingEnabled => PrewarmNonUniformSampledImageIndexing;
+
     public ShaderPrewarmList? ShaderPrewarm => MetalShaderPrewarm.List;
     public GraphicsPrewarmList? GraphicsPrewarm => MetalShaderPrewarm.Graphics;
 
