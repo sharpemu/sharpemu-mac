@@ -207,7 +207,7 @@ public sealed class MetalComputeCompileWaitTests(ITestOutputHelper output)
         Assert.Equal(0, host.ShaderCacheCounters.ResidentModules);
     }
 
-    private static ComputePipelineDescription Description(MetalRenderHost host, ulong hash)
+    internal static ComputePipelineDescription Description(MetalRenderHost host, ulong hash)
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(Gen5ComputeFixtures.ExecStore);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var compiled, out var error), error);
