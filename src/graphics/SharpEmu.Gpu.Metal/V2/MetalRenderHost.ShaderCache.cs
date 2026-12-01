@@ -148,8 +148,15 @@ internal sealed partial class MetalRenderHost
     internal (int Pipelines, int Modules) TrimShaderCache(ulong completed, long now, MetalShaderCacheLimits limits)
     {
         var pipelines = TrimPipelineStates(completed, now, limits);
-        // A pipeline compiling on the pool reads its module's function there.
-        var modules = PipelinesCompiling == 0 ? TrimModules(now, limits) : 0;
+        // A pipeline compiling on the pool reads its module's function there. A compute compile may start after this
+        // check, from the thread that resolves its dispatch; its build pins its module (PinModule, ReleaseModule).
+        var modules = 0;
+        if (PipelinesCompiling == 0)
+        {
+            AfterModuleTrimCheck?.Invoke();
+            modules = TrimModules(now, limits);
+        }
+
         if (limits.Enabled)
         {
             // A library the prewarm made and no module took is not a shader in use.
@@ -159,6 +166,9 @@ internal sealed partial class MetalRenderHost
 
         return (pipelines, modules);
     }
+
+    /// <summary>Runs in TrimShaderCache between its check for compiles in flight and its module release; tests hold it.</summary>
+    internal Action? AfterModuleTrimCheck { get; set; }
 
     private static long SecondsToTicks(double seconds) => (long)(seconds * Stopwatch.Frequency);
 
@@ -282,7 +292,8 @@ internal sealed partial class MetalRenderHost
     {
         lock (module)
         {
-            if (module.Function == 0)
+            // A compute pipeline build on a compiler thread holds the function (PinModule).
+            if (module.Function == 0 || Volatile.Read(ref module.Builders) != 0)
             {
                 return false;
             }
