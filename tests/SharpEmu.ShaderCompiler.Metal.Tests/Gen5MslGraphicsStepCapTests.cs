@@ -42,6 +42,7 @@ public sealed class Gen5MslGraphicsStepCapTests
         Assert.Contains("while (true)", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("++steps", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("uint steps", shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain("sharpemu_loop_steps_", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("sharpemu_note_step_cap(sharpemu_resources", shader.Source, StringComparison.Ordinal);
     }
 
@@ -52,7 +53,7 @@ public sealed class Gen5MslGraphicsStepCapTests
     {
         var shader = Compile(stage, new Gen5MslCodegenOptions(GraphicsLoopStepCap: true));
 
-        Assert.Contains("if (++steps >=", shader.Source, StringComparison.Ordinal);
+        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >=", shader.Source);
         Assert.Contains("sharpemu_note_step_cap(sharpemu_resources", shader.Source, StringComparison.Ordinal);
     }
 
@@ -63,7 +64,7 @@ public sealed class Gen5MslGraphicsStepCapTests
         {
             var shader = Compile(ShaderStage.Compute, options);
 
-            Assert.Contains("if (++steps >=", shader.Source, StringComparison.Ordinal);
+            Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >=", shader.Source);
             Assert.Contains("sharpemu_note_step_cap(", shader.Source, StringComparison.Ordinal);
         }
     }

@@ -37,9 +37,14 @@ public static partial class Gen5MslTranslator
         /// return and for the function's own outermost region.</summary>
         private const int NoFollow = int.MinValue;
 
-        /// <summary>True when the assembled structured body needs the step counter
+        /// <summary>True when the assembled structured body needs the shared step counter
         /// (it has at least one back edge and the cap is enabled).</summary>
         private bool _structuredUsesSteps;
+
+        /// <summary>Headers of the open loops whose back edges charged a counter of their own
+        /// (<see cref="Gen5MslCodegenOptions.PerLoopStepCounters"/>); the loop declares it once
+        /// its body is emitted.</summary>
+        private readonly HashSet<int> _chargedLoops = [];
 
         // A loop with several ways out keeps one Follow no block can match; the edges out are
         // in Exits, and control resumes at Continuation (the exits' nearest common
@@ -245,6 +250,7 @@ public static partial class Gen5MslTranslator
             _regionDepth = 0;
             _structureFailed = false;
             _structuredUsesSteps = false;
+            _chargedLoops.Clear();
             _openLoops.Clear();
 
             var text = new StringBuilder();
@@ -499,6 +505,7 @@ public static partial class Gen5MslTranslator
 
         private bool EmitLoop(StringBuilder text, LoopInfo loop, int indent)
         {
+            var counterAt = text.Length;
             if (loop.MultiExit)
             {
                 // Which way out the loop took: each exit edge records its number and
@@ -516,6 +523,15 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
+            if (_chargedLoops.Remove(loop.Header))
+            {
+                // Declared in the scope that holds the loop, so every entry, including each
+                // trip of an enclosing loop, starts it from zero.
+                var declaration = new StringBuilder();
+                AppendIndented(declaration, $"uint {LoopStepsVariable(loop)} = 0u;", indent);
+                text.Insert(counterAt, declaration.ToString());
+            }
+
             if (fell)
             {
                 // Falling out of a while (true) body would loop again; the edge that
@@ -528,6 +544,8 @@ public static partial class Gen5MslTranslator
         }
 
         private static string LoopExitVariable(LoopInfo loop) => $"sharpemu_loop_exit_{loop.Header}";
+
+        private static string LoopStepsVariable(LoopInfo loop) => $"sharpemu_loop_steps_{loop.Header}";
 
         // Each exit's region runs up to the continuation, where every way out rejoins. An exit
         // that is the continuation itself needs nothing; two regions that share a block before
@@ -665,7 +683,9 @@ public static partial class Gen5MslTranslator
         /// mistranslated loop-exit condition could not wedge the GPU queue. The
         /// structured form charges every loop iteration, which keeps the same valve, except in
         /// a vertex or pixel program, whose runaway loop the GPU watchdog ends
-        /// (<see cref="Gen5MslCodegenOptions.GraphicsLoopStepCap"/>).</summary>
+        /// (<see cref="Gen5MslCodegenOptions.GraphicsLoopStepCap"/>). Each loop counts its own
+        /// iterations from zero (<see cref="Gen5MslCodegenOptions.PerLoopStepCounters"/>), so the
+        /// cap bounds one entry of one loop rather than the whole invocation.</summary>
         private void AppendBackEdge(StringBuilder text, int indent)
         {
             if (MaxDispatcherSteps <= 0 ||
@@ -674,8 +694,20 @@ public static partial class Gen5MslTranslator
                 return;
             }
 
-            _structuredUsesSteps = true;
-            AppendIndented(text, $"if (++steps >= {MaxDispatcherSteps}u)", indent);
+            string counter;
+            if (_options.PerLoopStepCounters)
+            {
+                var loop = _openLoops[^1];
+                _chargedLoops.Add(loop.Header);
+                counter = LoopStepsVariable(loop);
+            }
+            else
+            {
+                _structuredUsesSteps = true;
+                counter = "steps";
+            }
+
+            AppendIndented(text, $"if (++{counter} >= {MaxDispatcherSteps}u)", indent);
             AppendIndented(text, "{", indent);
             AppendIndented(text, StepCapReportCode, indent + 1);
             AppendExit(text, indent + 1);
