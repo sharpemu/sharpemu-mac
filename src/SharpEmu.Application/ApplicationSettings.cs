@@ -94,7 +94,8 @@ public sealed class ApplicationSettings
     public bool CheckForUpdatesOnStartup { get; set; } = true;
 
     /// <summary>
-    /// Run games in a Windows AppContainer sandbox (Windows only). Off by default; SHARPEMU_SANDBOX=0/1 in the
+    /// Run games in a sandbox: a Windows AppContainer, or on macOS a Seatbelt profile the game process applies to
+    /// itself (with the GPU in its own process). Off by default; SHARPEMU_SANDBOX=0/1 in the
     /// environment overrides it (<c>SharpEmu.HLE.Host.Sandbox.SandboxLaunchPolicy</c>).
     /// </summary>
     public bool RunInSandbox { get; set; }
@@ -194,7 +195,9 @@ public sealed class ApplicationSettings
             "Indonesian",
             "Ukrainian");
         settings.ConsoleModel = NormalizeChoice(settings.ConsoleModel, "PS5", "PS5Pro");
-        settings.PssrUpscaler = NormalizeChoice(settings.PssrUpscaler, "Auto", "Dlss", "Fsr", "Xess", "Basic");
+        // Every OS's values are kept (a file saved on Windows may say Dlss, one saved on macOS MetalFxTemporal);
+        // PssrUpscalerChoices.Effective says what a value acts as on this OS.
+        settings.PssrUpscaler = NormalizeChoice(settings.PssrUpscaler, PssrUpscalerChoices.Auto, [.. PssrUpscalerChoices.All]);
         settings.EmbeddedConsoleHeight = NormalizeConsoleSize(settings.EmbeddedConsoleHeight, 240, 120);
         settings.ConsoleWindowWidth = NormalizeConsoleSize(settings.ConsoleWindowWidth, 980, 520);
         settings.ConsoleWindowHeight = NormalizeConsoleSize(settings.ConsoleWindowHeight, 620, 320);
