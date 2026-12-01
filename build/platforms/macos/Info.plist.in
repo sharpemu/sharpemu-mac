@@ -113,10 +113,15 @@ Keys deliberately absent:
 	     every guest thread that is inside an import. 64 MB cuts the count about 8x on an
 	     allocation microbenchmark. GCgen0size has no runtimeconfig.json form, only the
 	     environment, so it is set here (LaunchServices launches) and in
-	     scripts/macos/run-game.sh (direct launches). -->
+	     scripts/macos/run-game.sh (direct launches).
+	     GCgen0MaxBudget caps the budget at the same 64 MB: gen0size is only the minimum, and
+	     the runtime otherwise grows the budget, so each collection pauses longer (upstream
+	     7a25bbea34 sets the same cap for its game processes). -->
 	<key>LSEnvironment</key>
 	<dict>
 		<key>DOTNET_GCgen0size</key>
+		<string>0x4000000</string>
+		<key>DOTNET_GCgen0MaxBudget</key>
 		<string>0x4000000</string>
 	</dict>
 

@@ -20,7 +20,7 @@ public static class GcFootprint
 
     // Windows: GlobalMemoryStatusEx. macOS: hw.memsize and host_statistics64 free + file-backed pages
     // (HostSystemInfo). Only the decision reads it there; ChildDefaults stays unused on macOS, whose GC settings come
-    // from the bundle's LSEnvironment and GpuProcessLauncher.
+    // from the bundle's LSEnvironment and GpuProcessLauncher (the gen0 cap of Defaults is set in both).
     public static HostMemoryAvailability ReadMemory()
     {
         if (!OperatingSystem.IsLinux()) return HostSystemInfo.GetMemoryAvailability();

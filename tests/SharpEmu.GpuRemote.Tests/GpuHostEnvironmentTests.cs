@@ -30,4 +30,26 @@ public sealed class GpuHostEnvironmentTests
             Environment.SetEnvironmentVariable(name, saved);
         }
     }
+
+    // Upstream 7a25bbea34 caps the gen0 budget of its game processes (GcFootprint); the GPU host is started by
+    // GpuProcessLauncher instead, which sets the same cap beside the gen0 size and keeps one the user set.
+    [Fact]
+    public void TheGpuHostIsStartedWithTheGen0BudgetCapUnlessTheUserSetOne()
+    {
+        const string name = "DOTNET_GCgen0MaxBudget";
+        var saved = Environment.GetEnvironmentVariable(name);
+        try
+        {
+            Environment.SetEnvironmentVariable(name, null);
+            Assert.Contains($"{name}=0x4000000", GpuProcessLauncher.EnvironmentBlock());
+            Environment.SetEnvironmentVariable(name, "0");
+            var block = GpuProcessLauncher.EnvironmentBlock();
+            Assert.Contains($"{name}=0", block);
+            Assert.Single(block, entry => entry.StartsWith($"{name}=", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(name, saved);
+        }
+    }
 }
