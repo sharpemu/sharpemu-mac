@@ -529,7 +529,10 @@ public sealed class Gen5MslPixelInputTests(ITestOutputHelper output)
              .. ExportAndEnd(4, 5, 4, 4)],
             PerspCenter, cntl: [0, 1]);
         Assert.True(shader.UsesPerVertexInputs);
-        Assert.Contains($"(float)as_type<half2>(as_type<uint>(sharpemu_in.attr1.get(vertex_index::second)[0]))[{half}]",
+        // A HIGH read makes the param packed FP16 (Gen5PixelInputMapping.PackedLocations): its input is uint4.
+        Assert.Contains(high
+                ? "(float)as_type<half2>(sharpemu_in.attr1.get(vertex_index::second)[0])[1]"
+                : $"(float)as_type<half2>(as_type<uint>(sharpemu_in.attr1.get(vertex_index::second)[0]))[{half}]",
             shader.Source, StringComparison.Ordinal);
         // P2_F16 rounds into the low half and keeps the high one.
         Assert.Contains("((v[5] & 0xFFFF0000u) | (uint)as_type<ushort>(half(fma(", shader.Source.Replace("v5", "v[5]"), StringComparison.Ordinal);
@@ -598,7 +601,7 @@ public sealed class Gen5MslPixelInputTests(ITestOutputHelper output)
              .. ExportAndEnd(4, 5, 4, 4)],
             PerspCenter, cntl: [0, 1], supportsPerVertex: false, fromPrimitive: true);
         Assert.False(shader.UsesPerVertexInputs);
-        Assert.Contains("(float)as_type<half2>(as_type<uint>(sharpemu_in.attr1_v1[0]))[1]", shader.Source,
+        Assert.Contains("(float)as_type<half2>(sharpemu_in.attr1_v1[0])[1]", shader.Source,
             StringComparison.Ordinal);
         AssertCompiles(shader);
     }

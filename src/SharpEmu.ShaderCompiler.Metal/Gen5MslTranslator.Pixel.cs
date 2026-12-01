@@ -1154,6 +1154,11 @@ public static partial class Gen5MslTranslator
                 return true;
             }
 
+            if (export.Target is >= 32 and < 64 && IsPackedParameter(export.Target - 32))
+            {
+                return EmitPackedParameterExport(instruction, export, field);
+            }
+
             var values = new string[4];
             for (var component = 0; component < 4; component++)
             {
@@ -1299,15 +1304,19 @@ public static partial class Gen5MslTranslator
             }
 
             var destination = instruction.Destinations[0].Value;
-            if (_perVertexAttributes.Contains(interpolation.Attribute))
+            if (_perVertexAttributes.Contains(interpolation.Attribute) || IsFlatPackedAttribute(interpolation.Attribute))
             {
                 return TryEmitInterpolationParameter(instruction, interpolation, destination, out error);
             }
 
+            var packed = IsPackedPixelAttribute(interpolation.Attribute);
+            var channel = packed
+                ? $"as_type<float>({PixelInputField(interpolation.Attribute)}[{interpolation.Channel}])"
+                : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
             if (IsManuallyInterpolated(interpolation.Attribute))
             {
                 // Only feeds a hand interpolation whose result the host's replaces.
-                StoreVector(destination, AsUInt($"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]"));
+                StoreVector(destination, AsUInt(channel));
                 return true;
             }
 
@@ -1326,10 +1335,19 @@ public static partial class Gen5MslTranslator
                 return true;
             }
 
+            if (packed &&
+                (PixelInputControl(interpolation.Attribute) & 0x400u) == 0 &&
+                !_flatParameterAttributes.Contains(interpolation.Attribute))
+            {
+                // A packed param's input is flat uint4: its bits cannot be weighted by fixed-function
+                // interpolation, and only the vertex values give the guest's P1/P2 result.
+                error = $"{instruction.Opcode} of packed FP16 attribute {interpolation.Attribute} needs per-vertex pixel inputs";
+                return false;
+            }
+
             StoreVector(
                 destination,
-                AsUInt(ApplyInterpolationOutputModifiers(
-                    interpolation, $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]")));
+                AsUInt(ApplyInterpolationOutputModifiers(interpolation, channel)));
             return true;
         }
 
