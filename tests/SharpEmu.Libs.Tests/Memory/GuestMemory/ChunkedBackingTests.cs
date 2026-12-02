@@ -171,8 +171,9 @@ public sealed unsafe class ChunkedBackingTests : IDisposable
         try
         {
             // [32 KiB, 352 KiB) holds chunks 1-4 whole; chunk 0 and 5 only in part.
-            // Chunks 1, 3 and 4. Nothing wires them here, so all three are emptied, none zero-filled.
-            Assert.Equal(3 * Chunk, store.Release(0x8000, 5 * Chunk));
+            // Chunks 1, 3 and 4. Nothing wires them here, so all three are emptied (unless the host
+            // refuses to wire the rest of their object, see AssertReleased).
+            AssertReleased(3 * Chunk, store.ReleaseChunks(0x8000, 5 * Chunk));
             Assert.True(AllEqual(store.AliasBase, Chunk, 0xCD));
             Assert.True(AllEqual(store.AliasBase + Chunk, Chunk, 0));
             Assert.True(AllEqual(store.AliasBase + 2 * Chunk, Chunk, 0xCD));
@@ -185,7 +186,7 @@ public sealed unsafe class ChunkedBackingTests : IDisposable
             Assert.True(AllEqual(store.AliasBase, Chunk, 0xCD));
 
             Assert.True(store.Unmap(view, 0x4000, out _));
-            Assert.Equal(Chunk, store.Release(2 * Chunk, Chunk));
+            AssertReleased(Chunk, store.ReleaseChunks(2 * Chunk, Chunk));
             Assert.True(AllEqual(store.AliasBase + 2 * Chunk, Chunk, 0));
         }
         finally
@@ -228,7 +229,7 @@ public sealed unsafe class ChunkedBackingTests : IDisposable
                 for (ulong chunk = 0; chunk < 16; chunk++)
                 {
                     Fill(store, chunk * Chunk, Chunk, 0xEE);
-                    Assert.Equal(Chunk, store.Release(chunk * Chunk, Chunk));
+                    AssertReleased(Chunk, store.ReleaseChunks(chunk * Chunk, Chunk));
                     Assert.True(AllEqual(store.AliasBase + chunk * Chunk, Chunk, 0));
                 }
             }

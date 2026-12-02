@@ -2105,15 +2105,21 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     /// contents the PS5 leaves undefined after a release. Returns the bytes emptied; 0 for a
     /// single-object backing.
     /// </summary>
-    public ulong Release(ulong offset, ulong size)
+    public ulong Release(ulong offset, ulong size) => ReleaseChunks(offset, size).EmptiedBytes;
+
+    /// <summary>
+    /// <see cref="Release"/> with the whole discard result: what was emptied, what was
+    /// zero-filled instead, and how much of that because the host refused to wire.
+    /// </summary>
+    internal HostBackingDiscard ReleaseChunks(ulong offset, ulong size)
     {
-        if (_chunkViews is null || size == 0 || !IsWithinBacking(offset, size)) return 0;
+        if (_chunkViews is null || size == 0 || !IsWithinBacking(offset, size)) return default;
         var chunk = _backing!.ChunkBytes;
         var start = AlignUpTo(offset, chunk);
         var end = offset + size == Size ? Size : (offset + size) / chunk * chunk;
-        if (end <= start) return 0;
+        if (end <= start) return default;
         var interval = _backing.BeginManagedWriteOperation();
-        if (!HostManagedWriteIntervals.AllowsBytes(interval)) return 0;
+        if (!HostManagedWriteIntervals.AllowsBytes(interval)) return default;
         var succeeded = false;
         var dsLock = DsLock.EnterMonitor(_lock, 7);
         try
@@ -2122,11 +2128,11 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             // over these chunks must finish before they are emptied. The lock is then held to
             // the end, so no new reservation can start over them.
             while (WaitForCopyConflict(start, end - start)) { }
-            if (!TryEnterLifetimeAccess()) return 0;
+            if (!TryEnterLifetimeAccess()) return default;
             try
             {
-                if (!IsAvailable) return 0;
-                ulong emptied = 0, emptiedChunks = 0, zeroFilled = 0, skipped = 0;
+                if (!IsAvailable) return default;
+                ulong emptied = 0, emptiedChunks = 0, zeroFilled = 0, wireRefused = 0, skipped = 0;
                 var cursor = start;
                 while (cursor < end)
                 {
@@ -2146,12 +2152,14 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
                     emptied += result.EmptiedBytes;
                     emptiedChunks += result.EmptiedChunks;
                     zeroFilled += result.ZeroFilledBytes;
+                    wireRefused += result.WireRefusedBytes;
                     cursor = runEnd;
                 }
 
-                GuestBackingTelemetry.NoteRelease(new HostBackingDiscard(emptied, emptiedChunks, zeroFilled), skipped);
+                var discard = new HostBackingDiscard(emptied, emptiedChunks, zeroFilled, wireRefused);
+                GuestBackingTelemetry.NoteRelease(discard, skipped);
                 succeeded = true;
-                return emptied;
+                return discard;
             }
             finally { ExitLifetimeAccess(); }
         }

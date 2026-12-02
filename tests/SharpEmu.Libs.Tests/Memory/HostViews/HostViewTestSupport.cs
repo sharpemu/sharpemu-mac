@@ -119,4 +119,14 @@ internal static class HostViewTestSupport
         Assert.Equal(HostViewFailure.None, failure);
         return backing!;
     }
+
+    // A chunk release returns the whole unmapped chunks it covered. Each is emptied, unless the
+    // host refused to wire the rest of its object (mlock at the wired-memory limit, which a
+    // loaded machine running Metal work reaches); then it is zero-filled and reported as
+    // refused, never silently dropped. The emptying itself is checked whenever wiring works.
+    internal static void AssertReleased(ulong expected, HostBackingDiscard result)
+    {
+        Assert.Equal(expected, result.EmptiedBytes + result.WireRefusedBytes);
+        Assert.True(result.ZeroFilledBytes >= result.WireRefusedBytes);
+    }
 }

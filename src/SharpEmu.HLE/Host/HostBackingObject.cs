@@ -342,5 +342,8 @@ public sealed class HostBackingObject : IDisposable
 /// What a <see cref="HostBackingObject.DiscardChunks"/> call did: the chunks it emptied
 /// (their pages went back to the OS) and the bytes it had to zero-fill instead, because
 /// their pages stayed resident (wired by a GPU command buffer, or touched while it ran).
+/// WireRefusedBytes is the part of ZeroFilledBytes that was never offered to the OS because
+/// the host refused to wire the rest of their object (mlock over the wire limit).
 /// </summary>
-public readonly record struct HostBackingDiscard(ulong EmptiedBytes, ulong EmptiedChunks, ulong ZeroFilledBytes);
+public readonly record struct HostBackingDiscard(
+    ulong EmptiedBytes, ulong EmptiedChunks, ulong ZeroFilledBytes, ulong WireRefusedBytes = 0);
