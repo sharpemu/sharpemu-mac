@@ -22,6 +22,8 @@ internal static unsafe class SandboxProbe
 {
     public const string Argument = "--sandbox-probe";
 
+    public const string AudioControlArgument = "--audio-control";
+
     private static int _failures;
     private static ulong _faultCodeStart;
     private static int _faultsRecovered;
@@ -32,6 +34,15 @@ internal static unsafe class SandboxProbe
         {
             Console.Error.WriteLine("[SANDBOX][ERROR] --sandbox-probe needs macOS.");
             return 1;
+        }
+
+        // --sandbox-probe --audio-control: the audio step alone, unconfined. The control for a failed audio.coreaudio
+        // line: when the host cannot start an output unit outside the sandbox either (coreaudiod refused at the
+        // wired-memory limit, for one), the profile is not the cause.
+        if (args.Length == 2 && args[1] == AudioControlArgument)
+        {
+            Expect("audio.coreaudio.unconfined", true, () => PlayAudio(HostPlatform.Current.Audio));
+            return _failures == 0 ? 0 : 1;
         }
 
         if (args.Length < 2)
@@ -168,20 +179,7 @@ internal static unsafe class SandboxProbe
             shm_unlink(name);
             return null;
         });
-        Expect("audio.coreaudio", true, () =>
-        {
-            using var stream = audio.OpenStereoPcm16Stream(48000);
-            var silence = new byte[48000 / 50 * 4];
-            for (var block = 0; block < 10; block++)
-            {
-                if (!stream.Submit(silence))
-                {
-                    return "submit refused";
-                }
-            }
-
-            return null;
-        });
+        Expect("audio.coreaudio", true, () => PlayAudio(audio));
         Expect("accesslog", true, () =>
         {
             var before = SandboxAccessLog.BlockedPathCount;
@@ -202,6 +200,22 @@ internal static unsafe class SandboxProbe
         shm_unlink(regionName);
         Console.Out.WriteLine($"probe.result={(_failures == 0 ? "ok" : $"{_failures} unexpected")}");
         return _failures == 0 ? 0 : 1;
+    }
+
+    // Opens the output stream a game opens (the unit starts in the constructor) and feeds it 200 ms of silence.
+    private static string? PlayAudio(IHostAudioOutput audio)
+    {
+        using var stream = audio.OpenStereoPcm16Stream(48000);
+        var silence = new byte[48000 / 50 * 4];
+        for (var block = 0; block < 10; block++)
+        {
+            if (!stream.Submit(silence))
+            {
+                return "submit refused";
+            }
+        }
+
+        return null;
     }
 
     // Runs the probe and prints ok / denied / fail. A denial is an UnauthorizedAccessException, a Win32Exception
