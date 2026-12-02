@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using SharpEmu.GpuRemote;
 using SharpEmu.HLE;
@@ -116,10 +118,13 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
         return _session.Writer.Write(GpuRemoteMessage.FlipRequest, in message);
     }
 
-    // The GPU process reads the command buffer and its register tables from the shared guest
-    // memory; nothing captured at submit crosses the channel (SubmitCommandStream sends the
-    // address and the length only).
+    // The Agc submit's copy (bytes, register tables and the scan for them) is not made for this backend:
+    // SubmitCommandStream copies a graphics root buffer straight from guest memory into the ring
+    // (SubmitCapture), and the GPU process reads register tables from the shared guest memory.
     public bool ConsumesSubmittedCommandBytes => false;
+
+    // One piece of a root buffer per record, as a host frame's: a record may not be half the ring.
+    private const int CommandPieceBytes = 256 * 1024;
 
     public void SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
     {
@@ -131,7 +136,55 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
             SubmissionId = submissionId,
             ViewLogSequence = _session.ViewLogSequence,
         };
-        _ = _session.Writer.Write(GpuRemoteMessage.SubmitCommandStream, in message);
+        var writer = _session.Writer;
+        lock (writer.Gate)
+        {
+            // The pieces and the submission go back to back: another writer cannot put a record between them.
+            if (queue == 0 && dwordCount != 0 && SubmitCapture.Enabled)
+            {
+                message.CopiedBytes = SendCommandBytes(writer, memory, address, dwordCount * sizeof(uint), submissionId);
+            }
+
+            _ = writer.WriteLocked(GpuRemoteMessage.SubmitCommandStream,
+                MemoryMarshal.AsBytes(new ReadOnlySpan<SubmitCommandStreamMessage>(in message)));
+        }
+    }
+
+    // Copies the root buffer from guest memory into SubmitCommandBytes records, one copy per byte. The whole length
+    // on success; zero (counted and reported) when no copy crossed, and the GPU process walks guest memory.
+    private static uint SendCommandBytes(SplitWriter writer, ICpuMemory? memory, ulong address, uint total, ulong submissionId)
+    {
+        if (memory is null)
+        {
+            SubmitCapture.NoteRefusal($"submission {submissionId} at 0x{address:X16} came without the guest memory to copy it from");
+            return 0;
+        }
+
+        var headerBytes = Unsafe.SizeOf<SubmitCommandBytesMessage>();
+        for (var offset = 0u; offset < total;)
+        {
+            var length = (int)Math.Min(CommandPieceBytes, total - offset);
+            if (!writer.BeginWriteLocked(GpuRemoteMessage.SubmitCommandBytes, headerBytes + length, out var payload))
+            {
+                return 0;
+            }
+
+            var read = memory.TryRead(address + offset, payload.Slice(headerBytes, length));
+            // A piece that could not be read says so (no total), and the GPU process drops what it gathered.
+            var header = new SubmitCommandBytesMessage { SubmissionId = submissionId, TotalBytes = read ? total : 0, Offset = offset };
+            MemoryMarshal.Write(payload, in header);
+            writer.EndWriteLocked();
+            if (!read)
+            {
+                SubmitCapture.NoteRefusal(
+                    $"submission {submissionId}: 0x{length:X} bytes at 0x{address + offset:X16} could not be read to copy them");
+                return 0;
+            }
+
+            offset += (uint)length;
+        }
+
+        return total;
     }
 
     public IdleOutcome SubmitDone(ICpuMemory memory)

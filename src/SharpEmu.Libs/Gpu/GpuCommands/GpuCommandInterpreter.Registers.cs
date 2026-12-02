@@ -285,7 +285,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         // A table captured at submit is used unless the GPU may have written it since.
-        var gpuWritten = !_submittedCommands.IsEmpty && _host.HasGpuWrittenCommandData(tableAddress, (ulong)count * entryBytes);
+        var gpuWritten = _submittedTablesFromCopy && _host.HasGpuWrittenCommandData(tableAddress, (ulong)count * entryBytes);
         if (gpuWritten && _runs is { IsOpen: true } && CloseRunInHandler())
         {
             return;
@@ -311,7 +311,7 @@ public sealed partial class GpuCommandInterpreter
                 }
                 else if (!(gpuWritten
                     ? _host.TryReadGuest(blockAddress, tableBlock[..blockBytes])
-                    : TryReadCommand(blockAddress, tableBlock[..blockBytes])))
+                    : TryReadTable(blockAddress, tableBlock[..blockBytes])))
                 {
                     throw _host.Fatal($"The register table cannot be read: address=0x{blockAddress:X16} size={blockBytes}.");
                 }

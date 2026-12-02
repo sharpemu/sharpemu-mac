@@ -22,8 +22,10 @@ public static class GpuRemoteProtocol
     /// 12: <see cref="GpuSplitNotice.DisplayRefreshRate"/>, <see cref="SplitStartMessage.ConsoleFlags"/>,
     /// <see cref="GpuRemoteSyncOpcode.PssrCapture"/> and the host compile-stall state in the application block.
     /// 13: <see cref="GpuRemoteReverseOpcode.AllocateFlipId"/> and <see cref="ReserveFlipRequest.AllocatedId"/>
-    /// (the Metal host's posted flip captures).</remarks>
-    public const uint Version = 13;
+    /// (the Metal host's posted flip captures).
+    /// 14: <see cref="GpuRemoteMessage.SubmitCommandBytes"/> and <see cref="SubmitCommandStreamMessage.CopiedBytes"/>
+    /// (a graphics submission's root buffer as it was at submit).</remarks>
+    public const uint Version = 14;
 
 }
 
@@ -115,6 +117,12 @@ public enum GpuRemoteMessage : uint
 
     /// <summary>B → A: <see cref="OverlaySurfaceMessage"/>, the drawable size the overlay layers are painted for.</summary>
     OverlaySurface = 28,
+
+    /// <summary>
+    /// A → B: <see cref="SubmitCommandBytesMessage"/>, then one piece of a submission's root buffer as the guest
+    /// submitted it. The pieces go back to back, right before the <see cref="SubmitCommandStream"/> they belong to.
+    /// </summary>
+    SubmitCommandBytes = 29,
 }
 
 /// <summary>Opcodes of the A → B synchronous call table.</summary>

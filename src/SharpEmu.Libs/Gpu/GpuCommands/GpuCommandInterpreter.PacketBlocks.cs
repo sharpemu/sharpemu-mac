@@ -20,6 +20,10 @@ namespace SharpEmu.Libs.Gpu.GpuCommands;
 //     the raw backing reaches nobody either), so the next slice reads the buffer afresh.
 // A guest CPU store into a buffer this slice has already copied is not seen until the next slice,
 // the same as a command processor that has prefetched it.
+// The root buffer of a submission copied at submit (SubmitCapture) is served from that copy instead, without a block:
+// the copy is what the guest submitted, and what it records into the buffer afterwards is not walked. This is the
+// copy's meaning without blocks as well (TryReadCommand), where a command-processor write into a later packet of the
+// root is not seen either.
 // A refusal is kept the same way (a block that is only a refusal), so the packets of a region the
 // host will not hand over go to the host one by one without asking for the block again at each.
 public sealed partial class GpuCommandInterpreter
@@ -54,6 +58,12 @@ public sealed partial class GpuCommandInterpreter
     // SHARPEMU_GPU_PACKET_BLOCK=0 turns the blocks off for every interpreter; a test turns one on or off.
     internal bool UsePacketBlocks { get; set; }
 
+    // SHARPEMU_GPU_SUBMIT_CAPTURE=0: blocks read the root from memory although a copy was made at submit, as before.
+    internal bool ServeRootFromCopy { get; set; } = SubmitCapture.Enabled;
+
+    /// <summary>Packets served from a submit-time copy of the root instead of a block, since this interpreter began.</summary>
+    internal long SubmittedCopyServes { get; private set; }
+
     // SHARPEMU_GPU_PACKET_BLOCK_VERIFY: read each packet served from a block through the host as well.
     internal bool VerifyPacketBlocks { get; set; } = PacketBlockReads.Verify;
 
@@ -83,6 +93,12 @@ public sealed partial class GpuCommandInterpreter
             minDwords > remaining)
         {
             return default;
+        }
+
+        if (ServeRootFromCopy && TrySubmittedWords(packetAddress, remaining, minDwords, maxDwords, out var submitted))
+        {
+            SubmittedCopyServes++;
+            return submitted;
         }
 
         while (_packetBlocks.Count <= depth)
@@ -133,6 +149,34 @@ public sealed partial class GpuCommandInterpreter
 
         PacketBlockFills++;
         return ServeFromBlock(depth, block, packetAddress, 0, Math.Min((uint)count, maxDwords));
+    }
+
+    // The dwords from packetAddress on as the submit-time copy of the root holds them, minDwords to maxDwords of them,
+    // never past the cursor. False when there is no copy or the packet is not whole inside it.
+    private bool TrySubmittedWords(ulong packetAddress, uint remaining, uint minDwords, uint maxDwords, out ReadOnlySpan<uint> words)
+    {
+        words = default;
+        if (_submittedCommands.IsEmpty || packetAddress < _submittedCommandAddress)
+        {
+            return false;
+        }
+
+        var offset = packetAddress - _submittedCommandAddress;
+        var copied = (ulong)(_submittedCommands.Length / sizeof(uint));
+        var index = offset / sizeof(uint);
+        if (index >= copied)
+        {
+            return false;
+        }
+
+        var available = Math.Min(copied - index, remaining);
+        if (available < minDwords)
+        {
+            return false;
+        }
+
+        words = MemoryMarshal.Cast<byte, uint>(_submittedCommands.Span).Slice((int)index, (int)Math.Min(available, maxDwords));
+        return true;
     }
 
     private ReadOnlySpan<uint> ServeFromBlock(int depth, PacketBlock block, ulong packetAddress, int index, uint dwords)

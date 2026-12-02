@@ -55,6 +55,10 @@ public sealed partial class GpuCommandInterpreter
     internal (uint Header, uint W1, uint W2, uint W3) LastPacketWords;
     private ReadOnlyMemory<byte> _submittedCommands;
     private IReadOnlyDictionary<ulong, byte[]>? _submittedRegisterTables;
+
+    // The copy holds the root's packet words only (the split's): register tables are read from memory, and the rule
+    // that a GPU-written table wins over a captured one has nothing to decide.
+    private bool _submittedTablesFromCopy;
     private ulong _submittedCommandAddress;
     private ulong _lastWriteAddress;
     private ulong _lastWriteValue;
@@ -416,7 +420,8 @@ public sealed partial class GpuCommandInterpreter
     public void SetFlip(FlipRequest flip) => PendingFlip = flip;
 
     public SubmissionProgress Process(PacketCursorStack execution, ulong address, uint dwordCount,
-        ReadOnlyMemory<byte> commandBytes = default, IReadOnlyDictionary<ulong, byte[]>? registerTables = null)
+        ReadOnlyMemory<byte> commandBytes = default, IReadOnlyDictionary<ulong, byte[]>? registerTables = null,
+        bool commandBytesPacketsOnly = false)
     {
         if (_execution is not null)
         {
@@ -449,6 +454,7 @@ public sealed partial class GpuCommandInterpreter
         _packetWindowGeneration++;
         _submittedCommands = commandBytes;
         _submittedRegisterTables = registerTables;
+        _submittedTablesFromCopy = !commandBytes.IsEmpty && !commandBytesPacketsOnly;
         _submittedCommandAddress = address;
         _execution = execution;
         _runs = _host.DispatchRuns;
@@ -461,6 +467,7 @@ public sealed partial class GpuCommandInterpreter
             _execution = null;
             _submittedCommands = default;
             _submittedRegisterTables = null;
+            _submittedTablesFromCopy = false;
         }
 
         return execution.IsEmpty ? SubmissionProgress.Complete : SubmissionProgress.Blocked;
@@ -1253,15 +1260,20 @@ public sealed partial class GpuCommandInterpreter
         return _host.TryReadGuest(address, destination);
     }
 
+    // A register table embedded in the root comes from the submit-time copy only when the copy was made for tables too.
+    private bool TryReadTable(ulong address, Span<byte> destination) =>
+        _submittedTablesFromCopy ? TryReadCommand(address, destination) : _host.TryReadGuest(address, destination);
+
     internal uint ReadDword(ulong address, RenderPhaseProfile.CommandReadKind readKind = RenderPhaseProfile.CommandReadKind.Operand32)
     {
         RenderPhaseProfile.RecordCommandRead(readKind, sizeof(uint));
         Span<byte> bytes = stackalloc byte[sizeof(uint)];
         // The packets themselves are command data; anything else is an operand earlier work may write.
-        var read = readKind is RenderPhaseProfile.CommandReadKind.Header or RenderPhaseProfile.CommandReadKind.Payload or
-            RenderPhaseProfile.CommandReadKind.RegisterTable
+        var read = readKind is RenderPhaseProfile.CommandReadKind.Header or RenderPhaseProfile.CommandReadKind.Payload
             ? TryReadCommand(address, bytes)
-            : _host.TryReadGuestOperand(address, bytes);
+            : readKind == RenderPhaseProfile.CommandReadKind.RegisterTable
+                ? TryReadTable(address, bytes)
+                : _host.TryReadGuestOperand(address, bytes);
         if (!read)
         {
             throw GuestReadFatal(address, sizeof(uint));

@@ -115,6 +115,42 @@ internal sealed class SplitWriter
         return false;
     }
 
+    /// <summary>
+    /// Reserves a record of <paramref name="length"/> payload bytes to fill in place, with <see cref="Gate"/> already
+    /// held; <see cref="EndWriteLocked"/> publishes it. Waits for room as <see cref="WriteLocked"/> does.
+    /// </summary>
+    public bool BeginWriteLocked(GpuRemoteMessage type, int length, out Span<byte> payload)
+    {
+        payload = default;
+        if (_closed)
+        {
+            return false;
+        }
+
+        if (_ring.BeginWrite((uint)type, length, StallNanoseconds, out payload) ||
+            (_channel.IsPeerAlive && ReportStall(type) &&
+             _ring.BeginWrite((uint)type, length, TimeoutNanoseconds - StallNanoseconds, out payload)))
+        {
+            return true;
+        }
+
+        if (_channel.IsPeerAlive)
+        {
+            Console.Error.WriteLine(
+                $"[GPU-SPLIT][ERROR] The other process has not read its ring for {TimeoutNanoseconds / 1_000_000_000} s; " +
+                $"a {type} record was dropped.");
+        }
+
+        return false;
+    }
+
+    /// <summary>Publishes the record <see cref="BeginWriteLocked"/> reserved.</summary>
+    public void EndWriteLocked()
+    {
+        _ring.EndWrite();
+        _written++;
+    }
+
     private bool ReportStall(GpuRemoteMessage type)
     {
         if (Interlocked.Exchange(ref _stallReported, 1) == 0)

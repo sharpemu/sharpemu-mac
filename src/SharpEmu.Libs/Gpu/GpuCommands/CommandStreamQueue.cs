@@ -2224,7 +2224,7 @@ public sealed class CommandStreamQueue
         try
         {
             complete = processor.Process(submission.Commands, submission.Address, submission.DwordCount,
-                submission.CommandBytes, submission.RegisterTables) == SubmissionProgress.Complete;
+                submission.CommandBytes, submission.RegisterTables, submission.CommandBytesPacketsOnly) == SubmissionProgress.Complete;
             if (CommandProcessorWriteHistory.Reuse && GpuStreamDiagnostics.ChangedSinceSubmit(_host, submission))
             {
                 CommandProcessorWriteHistory.RecordStream("rewritten-by-slice-end", submission.QueueId, submission.Address,

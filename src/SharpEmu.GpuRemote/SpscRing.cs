@@ -256,6 +256,55 @@ public sealed unsafe class RingWriter
     public bool Write<T>(uint type, in T value, long timeoutNanoseconds)
         where T : unmanaged =>
         Write(type, MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in value)), timeoutNanoseconds);
+
+    /// <summary>
+    /// <see cref="TryBeginWrite"/>, sleeping while the ring is full, for a writer that fills the payload in place
+    /// (<see cref="EndWrite"/> publishes it). False when the timeout elapses or the reading process has exited.
+    /// </summary>
+    public bool BeginWrite(uint type, int length, long timeoutNanoseconds, out Span<byte> payload)
+    {
+        if (TryBeginWrite(type, length, out payload))
+        {
+            return true;
+        }
+
+        var spaceBell = new Doorbell(&_control->SpaceBell);
+        var start = RemoteNative.MonotonicNanoseconds();
+        var spinDeadline = start + SpscRing.DefaultSpinNanoseconds;
+        while (true)
+        {
+            if (TryBeginWrite(type, length, out payload))
+            {
+                return true;
+            }
+
+            if (Volatile.Read(ref *_peerState) == GpuRemoteChannel.PeerExited)
+            {
+                return false;
+            }
+
+            var left = RemoteWait.Remaining(start, timeoutNanoseconds);
+            if (left == 0)
+            {
+                return false;
+            }
+
+            if (RemoteNative.MonotonicNanoseconds() < spinDeadline)
+            {
+                RemoteWait.Pause();
+                continue;
+            }
+
+            var ticket = spaceBell.PrepareWait();
+            if (TryBeginWrite(type, length, out payload))
+            {
+                spaceBell.CancelWait();
+                return true;
+            }
+
+            _ = spaceBell.CommitWait(ticket, left);
+        }
+    }
 }
 
 /// <summary>The consumer end of an <see cref="SpscRing"/>.</summary>
