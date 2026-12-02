@@ -674,11 +674,17 @@ public sealed class Gen5NativeReturnSmokeTests
         {
             // Taken before the kill: CPU time near zero is a worker that is stuck, CPU time near the
             // timeout is one that is slow. The output alone does not tell them apart.
+            // A worker shown as a zombie (stat Z) has exited and this process has not reaped it: the
+            // runtime reaps children on SIGCHLD under a lock every Process.Start holds across its
+            // fork and exec, so the rest of this process's children are listed too (a child still
+            // carrying this process's command line has forked and not exec'd yet).
             var tree = DescribeProcessTree(process.Id);
+            var hostTree = DescribeProcessTree(Environment.ProcessId);
             process.Kill(entireProcessTree: true);
             await process.WaitForExitAsync();
             return new WorkerResult(false, process.ExitCode,
-                await ReadOutput(stdout, stderr) + "\nworker process tree at the timeout (pid ppid stat cputime elapsed command):\n" + tree);
+                await ReadOutput(stdout, stderr) + "\nworker process tree at the timeout (pid ppid stat cputime elapsed command):\n" + tree +
+                "\nthis test process and all its children at the timeout:\n" + hostTree);
         }
 
         return new WorkerResult(true, process.ExitCode, await ReadOutput(stdout, stderr));
