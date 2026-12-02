@@ -41,6 +41,9 @@ public sealed partial class GpuCommandInterpreter
         public ulong Slice;
         public ulong Writes;
 
+        // When the copy was made (a fatal reports how old the words it served were).
+        public long FilledTicks;
+
         public ulong End => Address + ((ulong)Count * sizeof(uint));
     }
 
@@ -118,6 +121,7 @@ public sealed partial class GpuCommandInterpreter
         block.Refused = !_host.TryReadCommandBlock(
             packetAddress, MemoryMarshal.AsBytes(block.Words.AsSpan(0, count)), out block.Token);
         block.Address = packetAddress;
+        block.FilledTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         block.Slice = _packetBlockSlice;
         block.Writes = _packetBlockWrites;
         block.Count = count;

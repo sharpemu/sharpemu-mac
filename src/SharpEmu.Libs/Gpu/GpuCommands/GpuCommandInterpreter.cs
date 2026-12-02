@@ -219,6 +219,11 @@ public sealed partial class GpuCommandInterpreter
                 $"offset=0x{entry.Offset:X5} header=0x{entry.Header:X8} length={entry.Length} " +
                 $"consumed={entry.Consumed} {entry.Outcome}");
         }
+
+        if (DescribeCommandMemory() is { Length: > 0 } memory)
+        {
+            Console.Error.WriteLine($"[GPU][FATAL] {memory}");
+        }
     }
 
     public GpuCommandInterpreter(ICommandStreamHost host, int queueId, int interruptEventId)
@@ -439,6 +444,7 @@ public sealed partial class GpuCommandInterpreter
         _dispatchMayOverlap = false;
         // So is whatever was copied out of a command buffer: the guest may have stored into it since.
         BeginPacketBlockSlice();
+        _sliceStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         _pendingCommands = _host.CommandSignal;
         _packetWindowGeneration++;
         _submittedCommands = commandBytes;
