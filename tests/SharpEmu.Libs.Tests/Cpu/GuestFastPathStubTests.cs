@@ -370,6 +370,16 @@ public sealed unsafe class GuestFastPathStubTests
 }
 
 /// <summary>
+/// The per-thread fast-path block is process-wide state: a scheduler that stops clears every host thread's published
+/// self handle and thread id (GuestFastPath.ForgetPublishedSelves, DirectExecutionBackend's teardown), after which a
+/// stub answers "take the managed path". A test in another class that tears a backend down while one of these has a
+/// thread bound made a stub answer its sentinel instead of the id (x64 CI run 46901928704). So these classes run
+/// outside the parallel phase, where no other test's teardown can reach their blocks.
+/// </summary>
+[CollectionDefinition("GuestFastPath", DisableParallelization = true)]
+public sealed class GuestFastPathCollection;
+
+/// <summary>
 /// Executes the emitted pthread_self / pthread_getspecific fast-path stubs for
 /// real. The stubs are the whole point of the optimization, so the tests run
 /// their machine code rather than pattern-matching bytes: a stub that answers
