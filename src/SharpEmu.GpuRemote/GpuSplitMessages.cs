@@ -214,6 +214,26 @@ public struct SubmitCommandStreamMessage
 
     /// <summary>B syncs its replica this far before it takes the stream.</summary>
     public ulong ViewLogSequence;
+
+    /// <summary>
+    /// Bytes of the root buffer that crossed in <see cref="GpuRemoteMessage.SubmitCommandBytes"/> records right before
+    /// this one: the whole buffer, or zero when no copy was sent (B then walks guest memory).
+    /// </summary>
+    public uint CopiedBytes;
+    public uint Reserved;
+}
+
+/// <summary>One piece of a submission's root buffer, copied at submit; the piece's bytes follow.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SubmitCommandBytesMessage
+{
+    public ulong SubmissionId;
+
+    /// <summary>Bytes of the whole buffer.</summary>
+    public uint TotalBytes;
+
+    /// <summary>Where this record's piece goes in the buffer.</summary>
+    public uint Offset;
 }
 
 [StructLayout(LayoutKind.Sequential)]

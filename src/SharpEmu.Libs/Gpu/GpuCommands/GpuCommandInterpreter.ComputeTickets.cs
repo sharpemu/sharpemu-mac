@@ -232,7 +232,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var bytes = (int)count * entryBytes;
-        if (!_submittedCommands.IsEmpty && _host.HasGpuWrittenCommandData(tableAddress, (ulong)bytes))
+        if (_submittedTablesFromCopy && _host.HasGpuWrittenCommandData(tableAddress, (ulong)bytes))
         {
             return false;
         }
@@ -245,7 +245,7 @@ public sealed partial class GpuCommandInterpreter
         else
         {
             var buffer = _ticketTable ??= new byte[(int)TicketTableEntries * entryBytes];
-            if (!TryReadCommand(tableAddress, buffer.AsSpan(0, bytes)))
+            if (!TryReadTable(tableAddress, buffer.AsSpan(0, bytes)))
             {
                 return false;
             }

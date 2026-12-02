@@ -214,7 +214,8 @@ public sealed unsafe class SplitTransportTests
         Assert.Equal(48, sizeof(VideoOptionsWire));
         Assert.Equal(80, sizeof(SplitStartMessage));
         Assert.Equal(16, sizeof(PssrCaptureRequest));
-        Assert.Equal(32, sizeof(SubmitCommandStreamMessage));
+        Assert.Equal(40, sizeof(SubmitCommandStreamMessage));
+        Assert.Equal(16, sizeof(SubmitCommandBytesMessage));
         Assert.Equal(40, sizeof(FlipRequestMessage));
         Assert.Equal(40, sizeof(ProtectRequestMessage));
         Assert.Equal(44, sizeof(GamepadOutputMessage));

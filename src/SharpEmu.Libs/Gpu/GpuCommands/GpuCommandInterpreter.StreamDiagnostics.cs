@@ -99,7 +99,36 @@ public sealed partial class GpuCommandInterpreter
         var now = System.Diagnostics.Stopwatch.GetTimestamp();
         var text = new System.Text.StringBuilder($"Command memory under the walk: packet=0x{packetAddress:X16}");
         var block = depth < _packetBlocks.Count ? _packetBlocks[depth] : null;
-        if (block is { Count: > 0, Refused: false } && block.Slice == _packetBlockSlice && block.Writes == _packetBlockWrites &&
+        if ((ServeRootFromCopy || !UsePacketBlocks) &&
+            TrySubmittedWords(packetAddress, cursor.Remaining, 1, PacketBlockDwords, out var submitted))
+        {
+            // The walk reads these words from the copy made at submit; memory now may hold another recording.
+            text.Append(System.Globalization.CultureInfo.InvariantCulture,
+                $" words_from=submit_copy(0x{_submittedCommandAddress:X16}+{_submittedCommands.Length / sizeof(uint)}dw)");
+            var live = new uint[submitted.Length];
+            if (!_host.TryReadGuest(packetAddress, MemoryMarshal.AsBytes(live.AsSpan())))
+            {
+                text.Append(" memory_now=unreadable");
+            }
+            else
+            {
+                var changed = 0;
+                var first = -1;
+                for (var index = 0; index < submitted.Length; index++)
+                {
+                    if (live[index] != submitted[index])
+                    {
+                        changed++;
+                        first = first < 0 ? index : first;
+                    }
+                }
+
+                text.Append(changed == 0
+                    ? $" memory_now=same({submitted.Length} dwords)"
+                    : $" memory_now=changed({changed} of {submitted.Length} dwords, first 0x{packetAddress + ((ulong)first * sizeof(uint)):X16})");
+            }
+        }
+        else if (block is { Count: > 0, Refused: false } && block.Slice == _packetBlockSlice && block.Writes == _packetBlockWrites &&
             packetAddress >= block.Address && packetAddress < block.End)
         {
             var age = System.Diagnostics.Stopwatch.GetElapsedTime(block.FilledTicks, now).TotalMilliseconds;

@@ -416,7 +416,24 @@ public static partial class AgcExports
 
                 SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureStarted,
                     0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
-                var snapshots = CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount);
+                object? snapshots = CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount);
+                if (GuestGpu.Current.ConsumesSubmittedCommandBytes && SubmitCapture.Enabled)
+                {
+                    // Each buffer is walked as it was submitted, as a single-buffer submit's is.
+                    if (dwordCount > 0xF_FFFF)
+                        return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+                    var commandLength = (int)dwordCount * sizeof(uint);
+                    var commandBytes = System.Buffers.ArrayPool<byte>.Shared.Rent(commandLength);
+                    if (!ctx.Memory.TryRead(commandAddress, commandBytes.AsSpan(0, commandLength)))
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(commandBytes);
+                        return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+                    }
+
+                    var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength));
+                    snapshots = new SubmittedCommandBuffer(commandBytes, snapshots, registerTables) { Length = commandLength, Pooled = true };
+                }
+
                 SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureFinished,
                     0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
                 if (!TrySubmitCommandStream(

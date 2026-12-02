@@ -95,6 +95,9 @@ internal sealed record SubmittedCommandBuffer(byte[] Commands, object? GeometryS
     public int Length { get; init; } = Commands.Length;
 
     public bool Pooled { get; init; }
+
+    // Only the packet words were copied (the split's copy): register tables are read from memory, as without a copy.
+    public bool PacketsOnly { get; init; }
 }
 
 public sealed class CommandSubmission
@@ -111,6 +114,7 @@ public sealed class CommandSubmission
             CommandBytes = submitted.Commands.AsMemory(0, submitted.Length);
             _pooledCommands = submitted.Pooled ? submitted.Commands : null;
             RegisterTables = submitted.RegisterTables;
+            CommandBytesPacketsOnly = submitted.PacketsOnly;
             geometrySnapshots = submitted.GeometrySnapshots;
         }
         GeometrySnapshots = geometrySnapshots is CommandStreamCompletion ? null : geometrySnapshots;
@@ -130,6 +134,8 @@ public sealed class CommandSubmission
     internal ReadOnlyMemory<byte> CommandBytes { get; private set; }
 
     internal IReadOnlyDictionary<ulong, byte[]>? RegisterTables { get; private set; }
+
+    internal bool CommandBytesPacketsOnly { get; }
 
     private byte[]? _pooledCommands;
 

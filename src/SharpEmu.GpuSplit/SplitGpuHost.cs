@@ -131,6 +131,12 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     private int _reports;
     private Thread? _inputThread;
     private byte[]? _frame;
+
+    // The root buffer of the submission whose SubmitCommandBytes pieces are arriving (rented; the submission returns it).
+    private byte[]? _commandCopy;
+    private ulong _commandCopySubmission;
+    private uint _commandCopyTotal;
+    private uint _commandCopyReceived;
     private uint _frameWidth;
     private uint _frameHeight;
     private uint _frameReceived;
@@ -209,9 +215,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             {
                 var message = GpuSplitWire.Read<SubmitCommandStreamMessage>(payload);
                 _ = _guestMemory!.Replica.Sync(message.ViewLogSequence);
-                backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId, null);
+                backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId,
+                    TakeCommandCopy(in message));
                 break;
             }
+
+            case GpuRemoteMessage.SubmitCommandBytes:
+                TakeCommandBytes(payload);
+                break;
 
             case GpuRemoteMessage.FlipRequest:
             {
@@ -408,6 +419,76 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             case GpuSplitControl.TextInput:
                 HostWindowInput.SetPeerWantsText(control.Width != 0);
                 break;
+        }
+    }
+
+    // A root buffer arrives in pieces of at most one record each, written back to back before its submission.
+    private void TakeCommandBytes(ReadOnlySpan<byte> payload)
+    {
+        var header = GpuSplitWire.Read<SubmitCommandBytesMessage>(payload);
+        var piece = payload[Unsafe.SizeOf<SubmitCommandBytesMessage>()..];
+        if (header.Offset == 0)
+        {
+            DropCommandCopy();
+            if (header.TotalBytes == 0)
+            {
+                return;
+            }
+
+            _commandCopy = System.Buffers.ArrayPool<byte>.Shared.Rent((int)header.TotalBytes);
+            _commandCopySubmission = header.SubmissionId;
+            _commandCopyTotal = header.TotalBytes;
+            _commandCopyReceived = 0;
+        }
+        else if (_commandCopy is null || header.SubmissionId != _commandCopySubmission || header.TotalBytes != _commandCopyTotal ||
+                 header.Offset != _commandCopyReceived)
+        {
+            // An unreadable piece (no total) was reported by A; anything else is a broken sequence. The submission
+            // finds no copy and says so.
+            DropCommandCopy();
+            return;
+        }
+
+        if ((ulong)header.Offset + (ulong)piece.Length > header.TotalBytes)
+        {
+            throw new InvalidDataException("A command buffer piece reaches past its buffer.");
+        }
+
+        piece.CopyTo(_commandCopy.AsSpan((int)header.Offset));
+        _commandCopyReceived = header.Offset + (uint)piece.Length;
+    }
+
+    // The copy the pieces before this submission made, handed to the backend; null when none was sent. A copy that
+    // was sent and did not arrive whole is counted and reported, and the submission walks guest memory.
+    private object? TakeCommandCopy(in SubmitCommandStreamMessage message)
+    {
+        if (message.CopiedBytes == 0)
+        {
+            DropCommandCopy();
+            return null;
+        }
+
+        if (_commandCopy is not { } copy || _commandCopySubmission != message.SubmissionId ||
+            _commandCopyTotal != message.CopiedBytes || _commandCopyReceived != message.CopiedBytes ||
+            (ulong)message.CopiedBytes != (ulong)message.DwordCount * sizeof(uint))
+        {
+            SubmitCapture.NoteRefusal(
+                $"the copy of submission {message.SubmissionId} ({message.CopiedBytes} bytes) did not reach the GPU process whole " +
+                $"(have {(_commandCopy is null ? "none" : $"submission {_commandCopySubmission}, {_commandCopyReceived} of {_commandCopyTotal} bytes")})");
+            DropCommandCopy();
+            return null;
+        }
+
+        _commandCopy = null;
+        return SubmitCapture.PacketsCopy(copy, (int)message.CopiedBytes);
+    }
+
+    private void DropCommandCopy()
+    {
+        if (_commandCopy is { } copy)
+        {
+            _commandCopy = null;
+            System.Buffers.ArrayPool<byte>.Shared.Return(copy);
         }
     }
 
