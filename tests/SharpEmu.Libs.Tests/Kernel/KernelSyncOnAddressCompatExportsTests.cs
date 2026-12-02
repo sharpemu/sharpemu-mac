@@ -121,12 +121,18 @@ public sealed class KernelSyncOnAddressCompatExportsTests
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, waiter.Resume());
     }
 
+    // The two tests below resume the waiter themselves, which is what an expired deadline does:
+    // the resume reads the word, not the clock. The timeout only has to outlast the staging. With
+    // 1 ms it could pass inside the call on a slow runner, and the wait then returned TIMED_OUT at
+    // once instead of blocking (x64 CI).
+    private const uint LongTimeoutMicroseconds = 60_000_000;
+
     [Fact]
     public void ExpiredWaitReturnsOkIfTheValueChanged()
     {
         var (memory, ctx) = CreateContext();
         WriteUInt32(memory, ValueAddress, 11);
-        WriteUInt32(memory, TimeoutAddress, 1000);
+        WriteUInt32(memory, TimeoutAddress, LongTimeoutMicroseconds);
         var waiter = StageWait32(ctx, threadHandle: 0x807, expected: 11, TimeoutAddress);
 
         WriteUInt32(memory, ValueAddress, 12);
@@ -138,7 +144,7 @@ public sealed class KernelSyncOnAddressCompatExportsTests
     {
         var (memory, ctx) = CreateContext();
         WriteUInt32(memory, ValueAddress, 13);
-        WriteUInt32(memory, TimeoutAddress, 1000);
+        WriteUInt32(memory, TimeoutAddress, LongTimeoutMicroseconds);
         var waiter = StageWait32(ctx, threadHandle: 0x808, expected: 13, TimeoutAddress);
 
         Assert.Equal(

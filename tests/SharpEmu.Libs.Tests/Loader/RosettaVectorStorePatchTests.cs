@@ -63,7 +63,7 @@ public sealed class RosettaVectorStorePatchTests
 
         using var memory = new PhysicalVirtualMemory();
         const ulong imageSize = 0x10000;
-        var imageBase = memory.AllocateAt(0, imageSize);
+        var imageBase = GuestRedZonePatcherTests.AllocateImageInFreeHole(memory, imageSize);
         // Load a vector, write it to the test address, and copy the source register.
         // Clear the upper vector registers before the function returns.
         byte[] function =
