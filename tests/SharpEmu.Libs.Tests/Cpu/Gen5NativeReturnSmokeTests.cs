@@ -672,12 +672,93 @@ public sealed class Gen5NativeReturnSmokeTests
         }
         catch (TimeoutException)
         {
+            // Taken before the kill: CPU time near zero is a worker that is stuck, CPU time near the
+            // timeout is one that is slow. The output alone does not tell them apart.
+            var tree = DescribeProcessTree(process.Id);
             process.Kill(entireProcessTree: true);
             await process.WaitForExitAsync();
-            return new WorkerResult(false, process.ExitCode, await ReadOutput(stdout, stderr));
+            return new WorkerResult(false, process.ExitCode,
+                await ReadOutput(stdout, stderr) + "\nworker process tree at the timeout (pid ppid stat cputime elapsed command):\n" + tree);
         }
 
         return new WorkerResult(true, process.ExitCode, await ReadOutput(stdout, stderr));
+    }
+
+    [Fact]
+    public void TheTimeoutReportListsTheProcessItIsAskedFor()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var report = DescribeProcessTree(Environment.ProcessId);
+        Assert.Contains(report.Split('\n'), line => line.StartsWith(Environment.ProcessId + " ", StringComparison.Ordinal));
+    }
+
+    // The worker and its descendants as ps shows them. Diagnostics only: any failure to collect it is reported as text.
+    private static string DescribeProcessTree(int rootProcessId)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return "(not collected on Windows)";
+        }
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "/bin/ps",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            foreach (var argument in new[] { "-axo", "pid=,ppid=,stat=,time=,etime=,command=" })
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            using var ps = Process.Start(startInfo);
+            if (ps is null)
+            {
+                return "(ps did not start)";
+            }
+
+            var listing = ps.StandardOutput.ReadToEnd();
+            if (!ps.WaitForExit(5_000))
+            {
+                ps.Kill();
+                return "(ps did not finish)";
+            }
+
+            var rows = new List<(int Pid, int Parent, string Line)>();
+            foreach (var line in listing.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (fields.Length >= 2 && int.TryParse(fields[0], out var pid) && int.TryParse(fields[1], out var parent))
+                {
+                    rows.Add((pid, parent, line.Trim()));
+                }
+            }
+
+            var members = new HashSet<int> { rootProcessId };
+            for (var grew = true; grew;)
+            {
+                grew = false;
+                foreach (var row in rows)
+                {
+                    if (members.Contains(row.Parent) && members.Add(row.Pid))
+                    {
+                        grew = true;
+                    }
+                }
+            }
+
+            var text = string.Join('\n', rows.Where(row => members.Contains(row.Pid))
+                .Select(row => row.Line.Length > 220 ? row.Line[..220] : row.Line));
+            return text.Length == 0 ? "(the worker is not in the process list)" : text;
+        }
+        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            return $"(not collected: {exception.GetType().Name}: {exception.Message})";
+        }
     }
 
     private static string ResolveDotnetHost()
