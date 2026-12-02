@@ -32,6 +32,108 @@ public sealed class KernelRuntimeCompatExportsTests
             return false;
         };
 
+    // A 3 GHz counter on a nanosecond clock. Every read costs 100 ns. A scripted stall is a thread suspended
+    // inside a counter read: before the counter is taken, or after it and before the read returns.
+    private sealed class FakeCounterClock
+    {
+        private const ulong CounterHz = 3_000_000_000UL;
+        private readonly Queue<(long Before, long After)> _stalls = new();
+        private long _now = 1_000_000;
+
+        public const long ClockFrequency = 1_000_000_000;
+
+        public int CounterReads { get; private set; }
+
+        public FakeCounterClock StallNextCounterRead(long before = 0, long after = 0)
+        {
+            _stalls.Enqueue((before, after));
+            return this;
+        }
+
+        public long ReadClock() => _now += 100;
+
+        public bool ReadCounter(out ulong counter)
+        {
+            var (before, after) = _stalls.Count != 0 ? _stalls.Dequeue() : (0, 0);
+            _now += 100 + before;
+            counter = (ulong)_now * (CounterHz / ClockFrequency);
+            _now += after;
+            CounterReads++;
+            return true;
+        }
+
+        public void Spin() => _now += 10_000;
+
+        public static void AssertWithin(ulong estimate, double tolerance) =>
+            Assert.InRange(estimate, CounterHz * (1 - tolerance), CounterHz * (1 + tolerance));
+    }
+
+    [Fact]
+    public void ACalibrationSampleOfAnUndisturbedCounter_IsItsRate()
+    {
+        var fake = new FakeCounterClock();
+
+        Assert.True(KernelRuntimeCompatExports.TryCalibrateCounterFrequencySample(
+            fake.ReadCounter, fake.ReadClock, FakeCounterClock.ClockFrequency, fake.Spin, out var estimate));
+
+        FakeCounterClock.AssertWithin(estimate, 0.0001);
+        Assert.Equal(2, fake.CounterReads);
+    }
+
+    // 1.4 ms in a 50 ms sample is the 2.7% an x64 CI run was off by (1,027,148,613 Hz for a 1 GHz counter).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AStallInsideACounterRead_DoesNotReachTheCalibratedRate(bool atTheStart)
+    {
+        const long stall = 1_400_000;
+
+        // Control: paired the way the calibration was (counter then clock at the start, clock then counter at
+        // the end), the same stall reads 2.8% high.
+        var control = Stalled(new FakeCounterClock(), atTheStart, stall);
+        Assert.True(control.ReadCounter(out var startCounter));
+        var startClock = control.ReadClock();
+        long endClock;
+        do
+        {
+            control.Spin();
+            endClock = control.ReadClock();
+        }
+        while (endClock - startClock < FakeCounterClock.ClockFrequency / 20);
+        Assert.True(control.ReadCounter(out var endCounter));
+        var unbracketed = (endCounter - startCounter) * (ulong)FakeCounterClock.ClockFrequency / (ulong)(endClock - startClock);
+        Assert.InRange(unbracketed, 3_000_000_000UL * 1.02, 3_000_000_000UL * 1.04);
+
+        var fake = Stalled(new FakeCounterClock(), atTheStart, stall);
+        Assert.True(KernelRuntimeCompatExports.TryCalibrateCounterFrequencySample(
+            fake.ReadCounter, fake.ReadClock, FakeCounterClock.ClockFrequency, fake.Spin, out var estimate));
+
+        FakeCounterClock.AssertWithin(estimate, 0.001);
+        // The stalled read was made again.
+        Assert.Equal(3, fake.CounterReads);
+    }
+
+    // The start read stalls after the counter is taken; the end read (the second one) before it is.
+    private static FakeCounterClock Stalled(FakeCounterClock fake, bool atTheStart, long stall) =>
+        atTheStart
+            ? fake.StallNextCounterRead(after: stall)
+            : fake.StallNextCounterRead().StallNextCounterRead(before: stall);
+
+    [Fact]
+    public void ACounterThatCannotBePairedWithTheClock_IsRefusedNotUsed()
+    {
+        var fake = new FakeCounterClock();
+        for (var read = 0; read < 8; read++)
+        {
+            _ = fake.StallNextCounterRead(after: 1_000_000);
+        }
+
+        Assert.False(KernelRuntimeCompatExports.TryCalibrateCounterFrequencySample(
+            fake.ReadCounter, fake.ReadClock, FakeCounterClock.ClockFrequency, fake.Spin, out var estimate));
+        Assert.Equal(0UL, estimate);
+        Assert.Equal(8, fake.CounterReads);
+    }
+
     [Fact]
     public void WithoutHostRdtsc_ReportsStopwatchFrequency_NotHardwareTsc()
     {

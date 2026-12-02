@@ -2486,6 +2486,9 @@ public static partial class KernelRuntimeCompatExports
 
         if (validSamples == 0)
         {
+            Console.Error.WriteLine(
+                "[LOADER][WARN] The host TSC could not be calibrated: no counter read could be paired with the clock " +
+                "within 20 microseconds in any sample. The frequency comes from the next source.");
             return false;
         }
 
@@ -2494,38 +2497,84 @@ public static partial class KernelRuntimeCompatExports
         return frequencyHz != 0;
     }
 
-    private static bool TryCalibrateHostTscFrequencySample(out ulong frequencyHz)
+    private static bool TryCalibrateHostTscFrequencySample(out ulong frequencyHz) =>
+        TryCalibrateCounterFrequencySample(
+            TryReadHostTsc, Stopwatch.GetTimestamp, Stopwatch.Frequency, static () => Thread.SpinWait(256), out frequencyHz);
+
+    /// <summary>
+    /// One estimate of a counter's rate against a clock, over a twentieth of a second: both ends are a counter
+    /// read with a clock read on each side of it (<see cref="TryReadCounterBracketed"/>).
+    /// </summary>
+    /// <remarks>
+    /// A counter read paired with a single clock read is wrong by whatever passes between the two. The thread
+    /// can be suspended there, for a garbage collection at the reader's return or because it was descheduled,
+    /// and that time then goes into one delta and not the other. Read counter-then-clock at the start and
+    /// clock-then-counter at the end, as this was, every such stall made the estimate too high: an x64 CI run
+    /// under Rosetta 2 reported 1,027,148,613 Hz for a counter that ticks at 1 GHz, and the guest's clock was
+    /// then 2.7% off for the life of the process.
+    /// </remarks>
+    internal static bool TryCalibrateCounterFrequencySample(
+        TryGetFrequency readCounter, Func<long> readClock, long clockFrequency, Action spin, out ulong frequencyHz)
     {
         frequencyHz = 0;
-        if (!TryReadHostTsc(out ulong startTsc))
+        if (clockFrequency <= 0 || !TryReadCounterBracketed(readCounter, readClock, clockFrequency, out var startCounter, out var startClock))
         {
             return false;
         }
 
-        long startQpc = Stopwatch.GetTimestamp();
-        long minimumQpcDelta = Math.Max(Stopwatch.Frequency / 20, 1);
-        long endQpc;
-        ulong endTsc;
+        var minimumClockDelta = Math.Max(clockFrequency / 20, 1);
         do
         {
-            Thread.SpinWait(256);
-            endQpc = Stopwatch.GetTimestamp();
-            if (!TryReadHostTsc(out endTsc))
+            spin();
+        }
+        while (readClock() - startClock < minimumClockDelta);
+
+        if (!TryReadCounterBracketed(readCounter, readClock, clockFrequency, out var endCounter, out var endClock))
+        {
+            return false;
+        }
+
+        var deltaCounter = endCounter - startCounter;
+        var deltaClock = endClock - startClock;
+        if (deltaCounter == 0 || deltaClock <= 0)
+        {
+            return false;
+        }
+
+        frequencyHz = (ulong)((UInt128)deltaCounter * (ulong)clockFrequency / (ulong)deltaClock);
+        return frequencyHz != 0;
+    }
+
+    /// <summary>
+    /// The counter with the clock at the same moment: the clock is read before and after the counter, and the
+    /// reading is the middle of the two. A pair further apart than 20 microseconds had a stall inside it and is
+    /// read again, up to eight times; if none is that close the sample is refused (false) instead of being
+    /// used, since its error would be the stall.
+    /// </summary>
+    internal static bool TryReadCounterBracketed(
+        TryGetFrequency readCounter, Func<long> readClock, long clockFrequency, out ulong counter, out long clock)
+    {
+        counter = 0;
+        clock = 0;
+        var widest = Math.Max(clockFrequency / 50_000, 1);
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var before = readClock();
+            if (!readCounter(out var value))
             {
                 return false;
             }
-        }
-        while (endQpc - startQpc < minimumQpcDelta);
 
-        ulong deltaTsc = endTsc - startTsc;
-        long deltaQpc = endQpc - startQpc;
-        if (deltaTsc == 0 || deltaQpc <= 0)
-        {
-            return false;
+            var after = readClock();
+            if (after - before <= widest)
+            {
+                counter = value;
+                clock = before + ((after - before) / 2);
+                return true;
+            }
         }
 
-        frequencyHz = unchecked((deltaTsc * (ulong)Stopwatch.Frequency) / (ulong)deltaQpc);
-        return frequencyHz != 0;
+        return false;
     }
 
     internal static bool TryReadHostTsc(out ulong counter)
