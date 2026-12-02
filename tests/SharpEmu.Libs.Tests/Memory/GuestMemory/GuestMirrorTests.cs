@@ -126,7 +126,7 @@ public sealed unsafe class GuestMirrorTests : IDisposable
         Assert.Equal(0xE7, *(byte*)(store.AliasBase + 5 * Chunk));
 
         // No view maps them, so the owner gives their pages back; the mirror maps the same objects.
-        Assert.Equal(2 * Chunk, store.Release(5 * Chunk, 2 * Chunk));
+        AssertReleased(2 * Chunk, store.ReleaseChunks(5 * Chunk, 2 * Chunk));
         Assert.False(new ReadOnlySpan<byte>((void*)(mirror.AliasBase + 5 * Chunk), (int)(2 * Chunk)).ContainsAnyExcept((byte)0));
         Assert.Equal(0xE7, *(byte*)(mirror.AliasBase + 4 * Chunk));
         Assert.Equal(0xE7, *(byte*)(mirror.AliasBase + 7 * Chunk));

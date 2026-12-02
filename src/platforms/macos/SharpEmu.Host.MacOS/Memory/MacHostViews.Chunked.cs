@@ -83,6 +83,7 @@ internal sealed unsafe partial class MacHostViews
     // Partial releases wire, empty and unwire one at a time: two at once over one object would
     // each wire the chunks the other releases. Nothing is taken while it is held.
     private static readonly object PartialEmptyGate = new();
+    private static int _partialEmptyWireRefusalLogged;
 
     /// <summary>Test override of SHARPEMU_GUEST_BACKING for backings created on this thread; null reads the variable.</summary>
     [ThreadStatic]
@@ -249,7 +250,8 @@ internal sealed unsafe partial class MacHostViews
         var batchBytes = DiscardBatchChunks * chunk;
         var vector = stackalloc byte[(int)(batchBytes / page)];
         var wasEmptied = stackalloc bool[(int)DiscardBatchChunks];
-        ulong emptied = 0, emptiedChunks = 0, zeroFilled = 0;
+        var wireRefused = stackalloc bool[(int)DiscardBatchChunks];
+        ulong emptied = 0, emptiedChunks = 0, zeroFilled = 0, wireRefusedBytes = 0;
         for (var batch = offset; batch < end;)
         {
             // Batches end on multiples of their size, so no object is split between two.
@@ -259,12 +261,14 @@ internal sealed unsafe partial class MacHostViews
                 var objectEnd = Math.Min(objectStart + objectBytes, backing.NativeAliasSize);
                 var from = Math.Max(batch, objectStart);
                 var to = Math.Min(batchEnd, objectEnd);
+                var refused = false;
                 var done = from == objectStart && to == objectEnd
                     ? TryEmptyObject(task, alias, objectStart)
-                    : TryEmptyPartOfObject(task, alias, objectStart, objectEnd, from, to);
+                    : TryEmptyPartOfObject(task, alias, objectStart, objectEnd, from, to, out refused);
                 for (var cursor = from; cursor < to; cursor += chunk)
                 {
                     wasEmptied[(int)((cursor - batch) / chunk)] = done;
+                    wireRefused[(int)((cursor - batch) / chunk)] = refused;
                 }
             }
 
@@ -285,6 +289,7 @@ internal sealed unsafe partial class MacHostViews
                 {
                     NativeMemory.Clear((void*)(alias + cursor), (nuint)length);
                     zeroFilled += length;
+                    if (wireRefused[slot]) wireRefusedBytes += length;
                 }
                 else
                 {
@@ -296,7 +301,7 @@ internal sealed unsafe partial class MacHostViews
             batch = batchEnd;
         }
 
-        return new HostBackingDiscard(emptied, emptiedChunks, zeroFilled);
+        return new HostBackingDiscard(emptied, emptiedChunks, zeroFilled, wireRefusedBytes);
     }
 
     // A whole object: EMPTY, then NONVOLATILE. False when it could not be emptied.
@@ -316,11 +321,15 @@ internal sealed unsafe partial class MacHostViews
     // wired so the EMPTY passes over it (a wired page keeps its bytes), then unwired. Every
     // page outside [from, to) is wired before the EMPTY, so a write landing there meanwhile
     // lands on a wired page and stays. False, with nothing emptied, when the rest could not be
-    // wired (the caller then zero-fills the chunks).
-    private static bool TryEmptyPartOfObject(uint task, ulong alias, ulong objectStart, ulong objectEnd, ulong from, ulong to)
+    // wired (the caller then zero-fills the chunks): wireRefused is then true, and the first
+    // refusal in the process is logged with its errno (EAGAIN: the host is at its wired-memory
+    // limit, which Metal allocations from any process count toward).
+    private static bool TryEmptyPartOfObject(
+        uint task, ulong alias, ulong objectStart, ulong objectEnd, ulong from, ulong to, out bool wireRefused)
     {
         var below = from - objectStart;
         var above = objectEnd - to;
+        wireRefused = false;
         lock (PartialEmptyGate)
         {
             var lowWired = below == 0 || mlock((nint)(alias + objectStart), (nuint)below) == 0;
@@ -329,6 +338,16 @@ internal sealed unsafe partial class MacHostViews
             {
                 if (!highWired)
                 {
+                    var error = Marshal.GetLastPInvokeError();
+                    wireRefused = true;
+                    if (Interlocked.Exchange(ref _partialEmptyWireRefusalLogged, 1) == 0)
+                    {
+                        Console.Error.WriteLine(
+                            $"[HOSTMEM] chunk release: mlock of the rest of an object refused (errno={error}); " +
+                            "released chunks are zero-filled instead of returned to the OS (counted as zero-filled bytes). " +
+                            "Logged once per process.");
+                    }
+
                     return false;
                 }
 
