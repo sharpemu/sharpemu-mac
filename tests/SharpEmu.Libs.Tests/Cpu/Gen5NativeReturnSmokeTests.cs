@@ -19,7 +19,13 @@ public sealed class Gen5NativeReturnSmokeTests
 {
     private const ulong CallbackReturnValue = 0xFEDC_BA98_7654_3210UL;
     private const string WorkerEnvironmentVariable = "SHARPEMU_NATIVE_RETURN_SMOKE_WORKER";
-    private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(30);
+    // A worker is a whole `dotnet test` run: vstest start-up, a test host, and discovery over this
+    // assembly's ~12k tests before the one filtered test runs for milliseconds. Under Rosetta on a
+    // 3-core CI runner that wall time was 9-25 s per worker and 13.7-23.1 s for the first (cold) one in
+    // passing x64 runs. The two 30 s timeouts were that first worker on the slowest runners (its
+    // siblings took 19-25 s in those runs); one of them had printed "Passed" and exited just as the
+    // timeout fired. Same budget as GuestFaultWorker. A worker that hangs still fails here.
+    private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(120);
     private const string FaultWorkerReportVariable = "SHARPEMU_NATIVE_FAULT_SMOKE_REPORT";
 
     [Fact]
@@ -674,10 +680,10 @@ public sealed class Gen5NativeReturnSmokeTests
         {
             // Taken before the kill: CPU time near zero is a worker that is stuck, CPU time near the
             // timeout is one that is slow. The output alone does not tell them apart.
-            // A worker shown as a zombie (stat Z) has exited and this process has not reaped it: the
-            // runtime reaps children on SIGCHLD under a lock every Process.Start holds across its
-            // fork and exec, so the rest of this process's children are listed too (a child still
-            // carrying this process's command line has forked and not exec'd yet).
+            // A worker shown as a zombie (stat Z) has exited and the runtime's SIGCHLD reaper has not
+            // got to it yet. Process.Start of ps below needs that reaper's lock, so a ps listing at
+            // all means the reaper was not blocked: a zombie here is a worker that exited moments
+            // before the timeout, not a lost exit. This process's other children are listed too.
             var tree = DescribeProcessTree(process.Id);
             var hostTree = DescribeProcessTree(Environment.ProcessId);
             process.Kill(entireProcessTree: true);
