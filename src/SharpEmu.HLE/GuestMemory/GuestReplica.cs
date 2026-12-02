@@ -47,10 +47,30 @@ public sealed unsafe class GuestReplica : IDisposable
     /// inside the 47-bit VA.
     /// </summary>
     public static IReadOnlyList<(ulong Start, ulong End)> DefaultWindows { get; } =
-    [
-        (DefaultWindowStart, DefaultWindowEnd),
-        (GuestMemoryLayout.AllocatorArenaAddress, GuestMemoryLayout.AllocatorArenaAddress + GuestMemoryLayout.AllocatorArenaBytes),
-    ];
+        WindowsFor(GuestMemoryLayout.AllocatorArenaAddress);
+
+    /// <summary>
+    /// The guest range and the guest allocator arena at <paramref name="arenaAddress"/>, where the
+    /// guest process mapped it (<see cref="IGuestMemorySharing.SharedArenaAddress"/>); the guest
+    /// range alone when that is 0.
+    /// </summary>
+    public static IReadOnlyList<(ulong Start, ulong End)> WindowsFor(ulong arenaAddress)
+    {
+        if (arenaAddress == 0)
+        {
+            return [(DefaultWindowStart, DefaultWindowEnd)];
+        }
+
+        if (arenaAddress < SplitBackingLayout.ArenaAddressFloor ||
+            arenaAddress > SplitBackingLayout.ArenaAddressLimit - GuestMemoryLayout.AllocatorArenaBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(arenaAddress),
+                $"The guest allocator arena at 0x{arenaAddress:X} cannot be replicated: it must lie in " +
+                $"[0x{SplitBackingLayout.ArenaAddressFloor:X}, 0x{SplitBackingLayout.ArenaAddressLimit:X}).");
+        }
+
+        return [(DefaultWindowStart, DefaultWindowEnd), (arenaAddress, arenaAddress + GuestMemoryLayout.AllocatorArenaBytes)];
+    }
 
     private readonly IHostGuestMirrorMemory _host;
     private readonly HostBackingObject _mirror;

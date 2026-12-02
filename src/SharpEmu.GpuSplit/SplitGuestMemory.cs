@@ -44,9 +44,10 @@ public sealed class SplitGuestMemory : IDisposable
     /// <summary>
     /// Receives the guest memory the guest process serves under <paramref name="serviceName"/>
     /// (<see cref="MacOSHost.ServeGuestMemory"/>) and maps it, the replica at
-    /// <paramref name="replicaBase"/> (K).
+    /// <paramref name="replicaBase"/> (K), with the guest allocator arena where the guest process
+    /// placed it (<paramref name="arenaAddress"/>; 0 when it is not a view of the backing).
     /// </summary>
-    public static SplitGuestMemory Connect(string serviceName, ulong replicaBase = GuestReplica.DefaultBase)
+    public static SplitGuestMemory Connect(string serviceName, ulong arenaAddress, ulong replicaBase = GuestReplica.DefaultBase)
     {
         var clock = Stopwatch.StartNew();
         var host = MacOSHost.CreateGuestMirrorMemory();
@@ -71,12 +72,14 @@ public sealed class SplitGuestMemory : IDisposable
         // The descriptor and ports are released here: the mappings keep the objects.
         try
         {
-            var replica = GuestReplica.TryAttach(host, mirror, table, replicaBase)
+            var replica = GuestReplica.TryAttach(host, mirror, table, replicaBase, GuestReplica.WindowsFor(arenaAddress))
                 ?? throw new InvalidOperationException(
-                    $"The guest replica's window at 0x{replicaBase:X} is taken; the GPU process cannot mirror the guest views there.");
+                    $"The guest replica's windows at +0x{replicaBase:X} (guest allocator arena 0x{arenaAddress:X}) are taken; " +
+                    "the GPU process cannot mirror the guest views there.");
             Console.Error.WriteLine(
                 $"[GPU-SPLIT][INFO] Guest memory connected in {clock.Elapsed.TotalMilliseconds:F1} ms: {export.Kind} backing " +
-                $"0x{export.Size:X}, mirror 0x{mirror.AliasBase:X}, replica +0x{replica.Base:X} at log record {replica.ReplayedSequence}.");
+                $"0x{export.Size:X}, mirror 0x{mirror.AliasBase:X}, replica +0x{replica.Base:X} (guest allocator arena 0x{arenaAddress:X}) " +
+                $"at log record {replica.ReplayedSequence}.");
             return new SplitGuestMemory(mirror, table, replica, export);
         }
         catch

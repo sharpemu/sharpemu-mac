@@ -1602,6 +1602,9 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public GuestViewTable? GuestViewTable => _backedSpace?.ViewTable;
 
+    /// <inheritdoc />
+    public ulong SharedArenaAddress => _splitLayout is { } layout && HasBackingOwner() ? layout.ArenaAddress : 0;
+
     private bool HasBackingOwner() => !_disposed && _backedSpace != null;
 
     // A span may cross adjacent view records; the owner validates full coverage.

@@ -27,6 +27,7 @@ public sealed unsafe partial class PhysicalVirtualMemory
     private ulong _splitImageNext;
     private ulong _splitImageUsedBytes;
     private int _splitImageWarnings;
+    private long _splitArenaMapFailures;
     private int _splitProtectionWarnings;
 
     /// <summary>The two-process split's layout in use; null when this space keeps that memory private.</summary>
@@ -49,6 +50,12 @@ public sealed unsafe partial class PhysicalVirtualMemory
             }
         }
     }
+
+    /// <summary>
+    /// Times the split layout's arena could not be mapped from the backing and was made private
+    /// instead: the GPU process cannot see it then (VideoOut labels, HLE data). Logged as an error each time.
+    /// </summary>
+    public long SplitArenaMapFailures => Interlocked.Read(ref _splitArenaMapFailures);
 
     /// <summary>True while the guest allocator arena is a view of the backing (split layout).</summary>
     public bool AllocatesFromBacking
@@ -77,9 +84,79 @@ public sealed unsafe partial class PhysicalVirtualMemory
             return null;
         }
 
-        Log.Info($"Split layout: the guest allocator arena (backing 0x{requested.ArenaOffset:X}+0x{requested.ArenaBytes:X}) " +
-            $"and module data pages (backing 0x{requested.ImageOffset:X}+0x{requested.ImageBytes:X}) are views of the backing.");
-        return requested;
+        var layout = PlaceSplitArena(requested);
+        Log.Info($"Split layout: the guest allocator arena (0x{layout.ArenaAddress:X16}, backing 0x{layout.ArenaOffset:X}+0x{layout.ArenaBytes:X}) " +
+            $"and module data pages (backing 0x{layout.ImageOffset:X}+0x{layout.ImageBytes:X}) are views of the backing.");
+        return layout;
+    }
+
+    // The arena's address is fixed here, before the GPU process starts and is told it
+    // (IGuestMemorySharing.SharedArenaAddress): the layout's address when nothing is mapped there,
+    // another free range otherwise. Under Rosetta the malloc nano zone takes exactly
+    // GuestMemoryLayout.AllocatorArenaAddress in every process started without MallocNanoZone=0
+    // (apps from Finder or the Dock, and a shell's children unless it sets that), and a private
+    // arena would hide VideoOut labels and HLE data from the GPU process. Nothing guest-visible
+    // depends on the address: the arena is handed out only as pointers.
+    private SplitBackingLayout PlaceSplitArena(SplitBackingLayout requested)
+    {
+        var preferred = requested.ArenaAddress;
+        var bytes = requested.ArenaBytes;
+        var limit = SplitBackingLayout.ArenaAddressLimit;
+        // The lowest free range at or above the preferred address: the address itself when it is free.
+        var found = _backedSpace!.FindUnmappedHostRange(preferred, bytes, Math.Max(limit, preferred + bytes));
+        if (found == preferred || found == 0)
+        {
+            // Free, or the host cannot say: mapping it at first use answers (TryMapSplitArena, loud when it fails).
+            return requested;
+        }
+
+        var relocated = 0UL;
+        if (preferred <= ulong.MaxValue - SplitBackingLayout.ArenaRelocationGap)
+        {
+            relocated = FindFreeArenaRange(preferred + SplitBackingLayout.ArenaRelocationGap, bytes, limit);
+        }
+
+        if (relocated == 0)
+        {
+            relocated = FindFreeArenaRange(SplitBackingLayout.ArenaAddressFloor, bytes, Math.Min(limit, preferred));
+        }
+
+        if (relocated == 0)
+        {
+            Log.Error($"Split layout: 0x{preferred:X16}+0x{bytes:X} is taken and no other free range was found below " +
+                $"0x{limit:X}; the guest allocator arena will be private, and the GPU process cannot see the VideoOut labels " +
+                "or HLE data in it.");
+            return requested;
+        }
+
+        Log.Warn($"Split layout: 0x{preferred:X16} is taken (under Rosetta the malloc nano zone sits there unless " +
+            $"MallocNanoZone=0); the guest allocator arena is at 0x{relocated:X16} instead, and the GPU process replicates it there.");
+        return requested.WithArenaAddress(relocated);
+    }
+
+    // A guest-page-aligned range of bytes with nothing mapped, in [start, limit); 0 when none is.
+    private ulong FindFreeArenaRange(ulong start, ulong bytes, ulong limit)
+    {
+        const ulong page = GuestMemoryLayout.GuestPage;
+        var cursor = AlignUp(start, page);
+        while (cursor < limit && bytes <= limit - cursor)
+        {
+            var found = _backedSpace!.FindUnmappedHostRange(cursor, bytes, limit);
+            if (found == 0)
+            {
+                return 0;
+            }
+
+            var aligned = AlignUp(found, page);
+            if (aligned == found || _backedSpace.FindUnmappedHostRange(aligned, bytes, limit) == aligned)
+            {
+                return aligned <= limit - bytes ? aligned : 0;
+            }
+
+            cursor = aligned;
+        }
+
+        return 0;
     }
 
     // The split layout's arena: one view of the backing at the layout's address. Caller holds
@@ -106,8 +183,10 @@ public sealed unsafe partial class PhysicalVirtualMemory
         if (!TryMapBacked(layout.ArenaAddress, layout.ArenaBytes, layout.ArenaOffset,
                 GuestPageProtection.Read | GuestPageProtection.Write, out var failure))
         {
-            Log.Warn($"Split layout: the guest allocator arena could not be mapped from the backing at 0x{layout.ArenaAddress:X16} " +
-                $"({failure}); it stays private, and the GPU process cannot see the VideoOut labels or HLE data in it.");
+            var failures = Interlocked.Increment(ref _splitArenaMapFailures);
+            Log.Error($"Split layout: the guest allocator arena could not be mapped from the backing at 0x{layout.ArenaAddress:X16} " +
+                $"({failure}); it is private, and the GPU process cannot see the VideoOut labels or HLE data in it " +
+                $"(arena map failures: {failures}).");
             return false;
         }
 

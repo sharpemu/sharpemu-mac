@@ -210,6 +210,7 @@ public sealed class SplitGpuSession : IDisposable
             TitleIdLength = (uint)title.Length,
             HdrRequested = _guest.IsHdrOutputRequested ? 1u : 0u,
             ConsoleFlags = (uint)(ConsoleHardware.IsPro ? GpuSplitConsoleFlags.Pro : GpuSplitConsoleFlags.None),
+            ArenaAddress = (_memory.AddressSpace as IGuestMemorySharing)?.SharedArenaAddress ?? 0,
         };
         if (!Writer.Write(GpuRemoteMessage.SplitStart, in start, [.. service, .. title]))
         {

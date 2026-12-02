@@ -201,6 +201,91 @@ public sealed unsafe class SplitGuestMemoryTests : IDisposable
     }
 
     [Fact]
+    public void AnArenaWhoseAddressIsTakenIsPlacedElsewhereStillBacked()
+    {
+        if (!_shareable) return;
+        var host = HostViewMemory.Create();
+        // Something else holds the layout's arena address before the layout is selected, as the
+        // malloc nano zone holds 0x6000_0000_0000 under Rosetta.
+        var preferred = ProbeGuestAddress(host, ArenaBytes);
+        Assert.Equal(preferred, host.ReserveHole(preferred, ArenaBytes));
+        try
+        {
+            var layout = Layout(preferred);
+            using var memory = CreateMemory(host, layout);
+            var placed = Assert.IsType<SplitBackingLayout>(memory.SplitLayout);
+            Assert.NotEqual(preferred, placed.ArenaAddress);
+            Assert.Equal(0UL, placed.ArenaAddress % Page);
+            Assert.InRange(placed.ArenaAddress, SplitBackingLayout.ArenaAddressFloor,
+                SplitBackingLayout.ArenaAddressLimit - ArenaBytes);
+            Assert.Equal(placed.ArenaAddress, memory.SharedArenaAddress);
+            Assert.Equal(layout.ArenaOffset, placed.ArenaOffset);
+            Assert.Equal(layout.ImageOffset, placed.ImageOffset);
+
+            Assert.True(memory.TryAllocateGuestMemory(0x100, 0x40, out var label));
+            Assert.InRange(label, placed.ArenaAddress, placed.ArenaAddress + ArenaBytes - 0x100);
+            Assert.True(memory.AllocatesFromBacking);
+            Assert.True(memory.IsBackedRange(placed.ArenaAddress, ArenaBytes));
+            Assert.Equal(0, memory.SplitArenaMapFailures);
+
+            // The GPU process replicates the arena where the start message says it is.
+            *(ulong*)label = Marker;
+            using var mirror = MapMirror(host, memory);
+            var table = memory.GuestViewTable!;
+            Assert.True(MirrorHost(host).TryMapSharedRegion(table.Region.Descriptor, table.Region.Size, writable: false, out var tableMapping));
+            using (tableMapping)
+            {
+                var windows = GuestReplica.WindowsFor(memory.SharedArenaAddress);
+                using var replica = GuestReplica.TryAttach(MirrorHost(host), mirror, tableMapping!, GuestReplica.DefaultBase,
+                    windows[^1].Start, windows[^1].End);
+                Assert.NotNull(replica);
+                Assert.True(replica!.Covers(label, 8));
+                Assert.Equal(Marker, *(ulong*)replica.HostAddress(label));
+            }
+        }
+        finally
+        {
+            Assert.True(host.FreeHole(preferred, ArenaBytes));
+        }
+    }
+
+    [Fact]
+    public void AnArenaThatCannotBeMappedAtFirstUseIsCountedAndPrivate()
+    {
+        if (!_shareable) return;
+        var host = HostViewMemory.Create();
+        var layout = Layout(ProbeGuestAddress(host, ArenaBytes));
+        using var memory = CreateMemory(host, layout);
+        Assert.Same(layout, memory.SplitLayout);
+        // Taken after the layout was selected (and the GPU process told): the arena cannot move any more.
+        Assert.Equal(layout.ArenaAddress, host.ReserveHole(layout.ArenaAddress, ArenaBytes));
+        try
+        {
+            Assert.True(memory.TryAllocateGuestMemory(0x100, 0x40, out var allocation));
+            Assert.Equal(1, memory.SplitArenaMapFailures);
+            Assert.False(memory.AllocatesFromBacking);
+            Assert.False(memory.IsBackedRange(allocation, 0x100));
+        }
+        finally
+        {
+            Assert.True(host.FreeHole(layout.ArenaAddress, ArenaBytes));
+        }
+    }
+
+    [Fact]
+    public void ReplicaWindowsFollowTheArenaAddress()
+    {
+        Assert.Equal([(GuestReplica.DefaultWindowStart, GuestReplica.DefaultWindowEnd)], GuestReplica.WindowsFor(0));
+        const ulong moved = 0x6100_0000_0000;
+        Assert.Equal(
+            [(GuestReplica.DefaultWindowStart, GuestReplica.DefaultWindowEnd), (moved, moved + GuestMemoryLayout.AllocatorArenaBytes)],
+            GuestReplica.WindowsFor(moved));
+        Assert.Equal(GuestReplica.DefaultWindows, GuestReplica.WindowsFor(GuestMemoryLayout.AllocatorArenaAddress));
+        Assert.Throws<ArgumentOutOfRangeException>(() => GuestReplica.WindowsFor(0x10_0000_0000));
+        Assert.Throws<ArgumentOutOfRangeException>(() => GuestReplica.WindowsFor(SplitBackingLayout.ArenaAddressLimit));
+    }
+
+    [Fact]
     public void HleDataComesFromTheBackedArenaZeroed()
     {
         if (!_shareable) return;

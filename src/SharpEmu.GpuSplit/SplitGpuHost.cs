@@ -29,7 +29,9 @@ namespace SharpEmu.GpuSplit;
 public sealed record SplitGpuHostOptions
 {
     /// <summary>Maps the guest memory the guest process serves under a service name.</summary>
-    public Func<string, SplitGuestMemory> ConnectGuestMemory { get; init; } = static name => SplitGuestMemory.Connect(name);
+    /// <summary>Maps the guest memory served under a name, with the guest allocator arena at an address (0: none).</summary>
+    public Func<string, ulong, SplitGuestMemory> ConnectGuestMemory { get; init; } =
+        static (name, arenaAddress) => SplitGuestMemory.Connect(name, arenaAddress);
 
     /// <summary>
     /// Composes the real backend once guest memory is in place (the Metal backend, its window
@@ -334,7 +336,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             // A region made without the split's block (a plain GPU host start) cannot carry it.
             _state = new SplitSharedState(_channel);
-            _guestMemory = _options.ConnectGuestMemory(serviceName);
+            _guestMemory = _options.ConnectGuestMemory(serviceName, start.ArenaAddress);
             _ = _guestMemory.Replica.Sync(start.ViewLogSequence);
             _space = new RemoteGuestAddressSpace(
                 _guestMemory.Mirror, _guestMemory.Translator, _guestMemory.Replica, _guestMemory.ChunkBytes,

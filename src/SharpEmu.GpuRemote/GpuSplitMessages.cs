@@ -189,6 +189,12 @@ public struct SplitStartMessage
     public uint ConsoleFlags;
 
     public uint Reserved;
+
+    /// <summary>
+    /// The guest address of the guest allocator arena's view of the backing, which B replicates;
+    /// 0 when the arena is not a view of it (IGuestMemorySharing.SharedArenaAddress).
+    /// </summary>
+    public ulong ArenaAddress;
 }
 
 [StructLayout(LayoutKind.Sequential)]
