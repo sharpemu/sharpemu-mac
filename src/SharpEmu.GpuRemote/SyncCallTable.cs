@@ -381,7 +381,12 @@ public sealed unsafe class SyncCallTable
     /// waits forever), the calling process has exited, or a wake-up brought nothing (a stop
     /// request); callers loop on their own conditions.
     /// </summary>
-    public bool WaitForRequests(long timeoutNanoseconds, long spinNanoseconds = SpscRing.DefaultSpinNanoseconds)
+    /// <remarks>
+    /// <paramref name="stopRequested"/> is the caller's stop flag, read after the wait registers
+    /// as a sleeper; see <see cref="RingReader.WaitForData"/> for why the stop's wake alone is
+    /// not enough.
+    /// </remarks>
+    public bool WaitForRequests(long timeoutNanoseconds, long spinNanoseconds = SpscRing.DefaultSpinNanoseconds, Func<bool>? stopRequested = null)
     {
         if (Volatile.Read(ref _control->Pending) != 0)
         {
@@ -428,6 +433,12 @@ public sealed unsafe class SyncCallTable
             {
                 serviceBell.CancelWait();
                 continue;
+            }
+
+            if (stopRequested is not null && stopRequested())
+            {
+                serviceBell.CancelWait();
+                return Volatile.Read(ref _control->Pending) != 0;
             }
 
             // As in RingReader.WaitForData: a wake with nothing pending is a stop request.

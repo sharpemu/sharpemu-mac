@@ -235,6 +235,21 @@ public sealed unsafe class SpscRingTests
         Assert.False(result);
     }
 
+    // The stop's wake came before this waiter took its ticket: only the flag can end the wait.
+    [MacOSFact]
+    public void AStopRequestedBeforeTheWaiterSleeps_EndsTheWait()
+    {
+        using var block = new NativeBlock(SpscRing.BlockSize(Capacity));
+        var reader = new RingReader(block.Pointer, Capacity, block.PeerState);
+        var stop = true;
+        new Doorbell(&((RingControl*)block.Pointer)->DataBell).WakeAll();
+        bool? result = null;
+        var waiter = new Thread(() => result = reader.WaitForData(-1, spinNanoseconds: 0, stopRequested: () => Volatile.Read(ref stop)));
+        waiter.Start();
+        Assert.True(waiter.Join(5_000));
+        Assert.False(result);
+    }
+
     private static void Fill(Span<byte> payload, int seed)
     {
         for (var i = 0; i < payload.Length; i++)
