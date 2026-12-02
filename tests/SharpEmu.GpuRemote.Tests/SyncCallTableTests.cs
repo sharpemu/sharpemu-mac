@@ -116,6 +116,20 @@ public sealed unsafe class SyncCallTableTests
         Assert.Equal(SyncCallStatus.PeerExited, table.Calls.Call(1, [1], new byte[8], out _, out _, Second));
     }
 
+    // The stop's wake came before this server took its ticket: only the flag can end the wait.
+    [MacOSFact]
+    public void AStopRequestedBeforeTheServerSleeps_EndsTheWait()
+    {
+        using var table = new TableUnderTest(slots: 2);
+        var stop = true;
+        table.Calls.WakeAll();
+        bool? result = null;
+        var server = new Thread(() => result = table.Calls.WaitForRequests(-1, 0, () => Volatile.Read(ref stop)));
+        server.Start();
+        Assert.True(server.Join(5_000));
+        Assert.False(result);
+    }
+
     [MacOSFact]
     public void OversizedRequestIsRefusedWithoutClaimingASlot()
     {

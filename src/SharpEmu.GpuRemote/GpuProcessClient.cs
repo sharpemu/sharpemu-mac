@@ -214,9 +214,10 @@ public sealed class GpuProcessClient : IDisposable
     {
         var inbound = Channel.Inbound;
         var outbound = Channel.Outbound;
+        Func<bool> stopRequested = IsStopRequested;
         while (true)
         {
-            if (!inbound.WaitForData(-1, SpinNanoseconds))
+            if (!inbound.WaitForData(-1, SpinNanoseconds, stopRequested))
             {
                 if (!Channel.IsPeerAlive)
                 {
@@ -325,13 +326,16 @@ public sealed class GpuProcessClient : IDisposable
         return true;
     }
 
+    private bool IsStopRequested() => _stopRequested;
+
     private void ServeSyncCalls()
     {
         var calls = Channel.SyncCalls;
         SyncCallHandler handler = Serve;
+        Func<bool> stopRequested = IsStopRequested;
         while (!_stopRequested)
         {
-            if (calls.WaitForRequests(-1, SpinNanoseconds))
+            if (calls.WaitForRequests(-1, SpinNanoseconds, stopRequested))
             {
                 while (!_stopRequested && calls.ServeOne(handler))
                 {

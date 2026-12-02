@@ -370,7 +370,14 @@ public sealed unsafe class RingReader
     /// (a stop request) or interrupted wait woke it with nothing to read - callers loop on their
     /// own conditions.
     /// </summary>
-    public bool WaitForData(long timeoutNanoseconds, long spinNanoseconds = SpscRing.DefaultSpinNanoseconds)
+    /// <remarks>
+    /// A caller that is stopped by a flag plus <see cref="GpuRemoteChannel.WakeAll"/> passes the
+    /// flag as <paramref name="stopRequested"/>. The wake only reaches a thread that is already
+    /// asleep: one that is spinning, or between its own check of the flag and the sleep, takes its
+    /// ticket after the wake and would sleep for good. The wait reads the flag after registering
+    /// as a sleeper, so either it sees the flag or the stop's wake finds it.
+    /// </remarks>
+    public bool WaitForData(long timeoutNanoseconds, long spinNanoseconds = SpscRing.DefaultSpinNanoseconds, Func<bool>? stopRequested = null)
     {
         if (HasData)
         {
@@ -419,6 +426,12 @@ public sealed unsafe class RingReader
             {
                 dataBell.CancelWait();
                 continue;
+            }
+
+            if (stopRequested is not null && stopRequested())
+            {
+                dataBell.CancelWait();
+                return HasData;
             }
 
             // Only the producer's publish and a WakeAll move the data doorbell, so a wake that

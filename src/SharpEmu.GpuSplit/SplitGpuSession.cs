@@ -446,9 +446,10 @@ public sealed class SplitGpuSession : IDisposable
     private void DrainInbound()
     {
         var inbound = _channel.Inbound;
+        Func<bool> stopping = IsStopping;
         while (true)
         {
-            if (!inbound.WaitForData(-1))
+            if (!inbound.WaitForData(-1, stopRequested: stopping))
             {
                 if (!_channel.IsPeerAlive)
                 {
@@ -655,14 +656,17 @@ public sealed class SplitGpuSession : IDisposable
 
     // ---- B → A: the calls ----
 
+    private bool IsStopping() => _stopping;
+
     private void ServeReverseCalls()
     {
         t_reverseServer = true;
         var calls = _channel.ReverseSyncCalls;
         SyncCallHandler handler = HandleReverseCall;
+        Func<bool> stopping = IsStopping;
         while (!_stopping)
         {
-            if (calls.WaitForRequests(-1))
+            if (calls.WaitForRequests(-1, stopRequested: stopping))
             {
                 while (!_stopping && calls.ServeOne(handler))
                 {

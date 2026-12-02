@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using Xunit;
 
 namespace SharpEmu.GpuRemote.Tests;
@@ -50,6 +51,31 @@ public sealed unsafe class GpuRemoteChannelTests
         Assert.True(host.Outbound.TryWrite((uint)GpuRemoteMessage.Shutdown, ReadOnlySpan<byte>.Empty));
         Assert.True(loop.Join(5_000));
         Assert.Equal(GpuProcessClient.ExitClean, exitCode);
+    }
+
+    // A call thread that has just served a call spins before it sleeps, and the stop's wake reaches
+    // only threads already asleep. The spin here is long enough that every call thread is in it
+    // when the shutdown arrives; each one that then slept for good cost the loop a 2 s join, which
+    // took the GPU host past the 3 s process A gives it before SIGTERM.
+    [MacOSFact]
+    public void ShutdownWhileTheCallThreadsSpin_EndsTheLoopWithoutWaitingForThem()
+    {
+        using var host = GpuRemoteChannel.Create(SharedMemoryRegion.CreateUniqueName("setest"));
+        var hello = GpuPeerInfo.DescribeThisProcess();
+        Assert.True(host.Outbound.TryWrite((uint)GpuRemoteMessage.Hello, in hello));
+        using var client = GpuProcessClient.Attach(host.Name, parentProcessId: 0, TimeSpan.FromSeconds(5), spinNanoseconds: 3 * Second);
+        client.SyncThreadCount = 2;
+        var exitCode = -1;
+        var loop = new Thread(() => exitCode = client.Run());
+        loop.Start();
+        Thread.Sleep(200);
+
+        var started = Stopwatch.GetTimestamp();
+        Assert.True(host.Outbound.TryWrite((uint)GpuRemoteMessage.Shutdown, ReadOnlySpan<byte>.Empty));
+        Assert.True(loop.Join(10_000));
+        var elapsed = Stopwatch.GetElapsedTime(started);
+        Assert.Equal(GpuProcessClient.ExitClean, exitCode);
+        Assert.True(elapsed < TimeSpan.FromSeconds(1.5), $"The loop took {elapsed.TotalMilliseconds:F0} ms to end; a call thread missed the stop.");
     }
 
     [MacOSFact]
