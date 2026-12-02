@@ -29,6 +29,17 @@ public sealed class MacOSFactAttribute : FactAttribute
     }
 }
 
+public sealed class MacOSTheoryAttribute : TheoryAttribute
+{
+    public MacOSTheoryAttribute()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Skip = "The two-process split exists only on macOS.";
+        }
+    }
+}
+
 // Process-wide state (the backing switch, Mach names, the replica window at 16 TiB, the video-out
 // bridge and the hooks) is shared by every test here: they run one at a time.
 [CollectionDefinition(Name, DisableParallelization = true)]
@@ -288,6 +299,9 @@ internal sealed class RecordingBackend : IGuestGpuBackend
 
     public ConcurrentQueue<(uint Queue, ulong Address, uint Dwords, ulong SubmissionId, ICpuMemory Memory)> Submissions { get; } = new();
 
+    // What each submission brought besides its address (the root copy, when one crossed), in order.
+    public ConcurrentQueue<object?> SubmissionPayloads { get; } = new();
+
     public ConcurrentQueue<byte[]> Frames { get; } = new();
 
     public ThreadRelay? Worker { get; set; }
@@ -336,6 +350,7 @@ internal sealed class RecordingBackend : IGuestGpuBackend
             Thread.Sleep(SubmissionDelayMilliseconds);
         }
 
+        SubmissionPayloads.Enqueue(geometrySnapshots);
         Submissions.Enqueue((queue, address, dwordCount, submissionId, memory));
     }
 
