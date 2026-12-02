@@ -1169,4 +1169,67 @@ public sealed class CommandStreamQueueTests
         queue.RetryBlocked();
         Assert.Equal(SliceResult.Completed, queue.ProcessOne());
     }
+
+    // A buffer submitted again while an earlier submission of it is still queued or blocked is counted and printed:
+    // the guest either submitted one buffer twice or recorded it again under the worker.
+    [Fact]
+    public void CommandMemoryOfAnUnfinishedSubmissionSubmittedAgain_IsCountedAndPrinted()
+    {
+        var (host, queue) = NewQueue();
+        var captured = new StringWriter();
+        var error = Console.Error;
+        Console.SetError(captured);
+        try
+        {
+            // Blocked on its wait: unfinished, and back in its queue between slices.
+            Enqueue(host, queue, Graphics, 7, CreateInstanceCountPacket(3), WaitEqual(Label, 1));
+            queue.ProcessOne();
+            Assert.Equal(0L, queue.CoveredResubmissions);
+            Enqueue(host, queue, Compute, 8, CreateInstanceCountPacket(4));
+            Assert.Equal(0L, queue.CoveredResubmissions);
+
+            // The same buffer again, recorded differently, while submission 7 has yet to finish.
+            Enqueue(host, queue, Graphics + 8, 9, CreateInstanceCountPacket(5));
+        }
+        finally
+        {
+            Console.SetError(error);
+        }
+
+        Assert.Equal(1L, queue.CoveredResubmissions);
+        var line = Assert.Single(captured.ToString().Split('\n'), text => text.Contains("submitted again"));
+        Assert.Contains($"new=q0/sub=9@0x{Graphics + 8:X16}+2dw unfinished=q0/sub=7@0x{Graphics:X16}+9dw started=True", line);
+        Assert.Contains("boundaries_queued=0 boundaries_retired=0 in_flight=1", line);
+        Assert.Contains("SHARPEMU_SUSPEND_POINTS_IN_FLIGHT=0", line);
+    }
+
+    [Fact]
+    public void ABufferSubmittedAgainAfterItsSubmissionFinished_IsNotCounted()
+    {
+        var (host, queue) = NewQueue();
+        Enqueue(host, queue, Graphics, 7, CreateInstanceCountPacket(3));
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+
+        Enqueue(host, queue, Graphics, 8, CreateInstanceCountPacket(4));
+
+        Assert.Equal(0L, queue.CoveredResubmissions);
+    }
+
+    // What a stream fatal says about the submission it stopped in: the frame boundaries the guest is ahead by, and
+    // the later submission of the same command memory, when there is one.
+    [Fact]
+    public void TheWalkedSubmissionReport_NamesALaterSubmissionOfTheSameCommandMemory()
+    {
+        var (host, queue) = NewQueue();
+        var walked = new CommandSubmission(CommandSubmissionKind.Graphics, 0, Graphics, 9, 7, null);
+        Assert.Contains("resubmitted_behind=none", queue.DescribeWalkedSubmission(walked));
+
+        Enqueue(host, queue, Graphics + 8, 9, CreateInstanceCountPacket(5));
+        Assert.Equal(IdleOutcome.Completed, queue.BeginDone(out _));
+
+        var report = queue.DescribeWalkedSubmission(walked);
+        Assert.StartsWith($"The submission being walked: q0/sub=7@0x{Graphics:X16}+9dw kind=Graphics", report);
+        Assert.Contains("boundaries_queued=1 boundaries_retired=0 in_flight=1", report);
+        Assert.EndsWith($"resubmitted_behind=q0/sub=9@0x{Graphics + 8:X16}+2dw", report);
+    }
 }

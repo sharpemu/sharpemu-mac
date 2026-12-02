@@ -163,10 +163,7 @@ public sealed class CommandStreamQueue
         _host = host;
         _acknowledgeFrameBoundary = AcknowledgeFrameBoundary;
         _boundariesInFlight = Math.Max(0, boundariesInFlight);
-        if (GpuStreamDiagnostics.DcbHashEnabled || GpuClobberDiagnostics.Enabled || CommandProcessorWriteHistory.Reuse)
-        {
-            _beforeFatal = ReportBeforeFatal;
-        }
+        _beforeFatal = ReportBeforeFatal;
         for (var index = 0; index < QueueCount; index++)
         {
             _queues[index] = new LinkedList<CommandSubmission>();
@@ -401,6 +398,7 @@ public sealed class CommandStreamQueue
             return;
         }
 
+        Console.Error.WriteLine($"[GPU][FATAL] {DescribeWalkedSubmission(submission)}");
         GpuStreamDiagnostics.Verify(_host, submission, "fatal");
         if (GpuClobberDiagnostics.Enabled)
         {
@@ -413,6 +411,91 @@ public sealed class CommandStreamQueue
                 $"[GPU][REUSE] fatal queue={submission.QueueId} submission={submission.SubmissionId} " +
                 $"walk=0x{_fatalProcessor?.ReuseWalkPosition() ?? 0:X} {DescribeQueuesForClobber()}");
             CommandProcessorWriteHistory.DumpForReuse(submission.Address, submission.DwordCount, 800);
+        }
+    }
+
+    // Command memory that an unfinished submission still covers, submitted again: one buffer submitted twice, or a
+    // buffer the guest recorded again before the worker finished the earlier walk. The second is a guest that ran
+    // ahead of the worker (it reuses a buffer once it takes the GPU to be done with it), and the earlier walk then
+    // reads a mix of two recordings. The submit cannot tell the two apart, so it is counted and the first few are
+    // printed; a stream fatal says whether the submission it stopped in has such a submission behind it.
+    private const int CoveredResubmissionWarnings = 4;
+
+    private long _coveredResubmissions;
+
+    internal long CoveredResubmissions => Interlocked.Read(ref _coveredResubmissions);
+
+    private static string DescribeForReuse(CommandSubmission submission) =>
+        $"q{submission.QueueId}/sub={submission.SubmissionId}@0x{submission.Address:X16}+{submission.DwordCount}dw";
+
+    // The submission in its slice or queued, other than the given one, whose command memory overlaps the range.
+    private CommandSubmission? FindUnfinishedCoveringLocked(ulong address, uint dwordCount, CommandSubmission except)
+    {
+        var end = address + ((ulong)dwordCount * sizeof(uint));
+        bool Covers(CommandSubmission other) =>
+            !ReferenceEquals(other, except) && other.DwordCount != 0 &&
+            other.Kind is CommandSubmissionKind.Graphics or CommandSubmissionKind.Compute &&
+            other.Address < end && address < other.Address + ((ulong)other.DwordCount * sizeof(uint));
+
+        if (Volatile.Read(ref _fatalSubmission) is { } running && Covers(running))
+        {
+            return running;
+        }
+
+        foreach (var queue in _queues)
+        {
+            foreach (var pending in queue)
+            {
+                if (Covers(pending))
+                {
+                    return pending;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private void NoteCoveredResubmissionLocked(CommandSubmission submission)
+    {
+        if (submission.DwordCount == 0 ||
+            submission.Kind is not (CommandSubmissionKind.Graphics or CommandSubmissionKind.Compute) ||
+            FindUnfinishedCoveringLocked(submission.Address, submission.DwordCount, submission) is not { } unfinished)
+        {
+            return;
+        }
+
+        if (Interlocked.Increment(ref _coveredResubmissions) <= CoveredResubmissionWarnings)
+        {
+            Console.Error.WriteLine(
+                $"[GPU][WARN] Command memory of an unfinished submission was submitted again: new={DescribeForReuse(submission)} " +
+                $"unfinished={DescribeForReuse(unfinished)} started={unfinished.Started} boundaries_queued={_boundaryTickets} " +
+                $"boundaries_retired={_boundariesRetired} in_flight={_boundariesInFlight}. If the guest recorded the buffer again, " +
+                "the unfinished walk reads a mix of both recordings; SHARPEMU_SUSPEND_POINTS_IN_FLIGHT=0 keeps the guest from " +
+                "running a frame boundary ahead of the worker.");
+        }
+    }
+
+    // What every stream fatal says about the submission it stopped in: how far the guest's frame boundaries are ahead
+    // of the worker, and whether the guest has submitted this command memory again since.
+    internal string DescribeWalkedSubmission(CommandSubmission submission)
+    {
+        var text = $"The submission being walked: {DescribeForReuse(submission)} kind={submission.Kind}";
+        if (!Monitor.TryEnter(_gate, 250))
+        {
+            return $"{text} queues=unavailable(gate-busy) covered_resubmissions={CoveredResubmissions}";
+        }
+
+        try
+        {
+            var behind = submission.DwordCount == 0 ? null : FindUnfinishedCoveringLocked(submission.Address, submission.DwordCount, submission);
+            return $"{text} queued={_submissionCount} boundaries_queued={_boundaryTickets} boundaries_retired={_boundariesRetired} " +
+                $"in_flight={_boundariesInFlight} covered_resubmissions={CoveredResubmissions} " +
+                $"resubmitted_behind={(behind is null ? "none" : DescribeForReuse(behind))}";
+        }
+        finally
+        {
+            Monitor.Exit(_gate);
         }
     }
 
@@ -559,6 +642,7 @@ public sealed class CommandStreamQueue
             submission.DcbHashed = true;
         }
 
+        NoteCoveredResubmissionLocked(submission);
         _queues[submission.QueueId].AddLast(submission);
         _submissionCount++;
         if (submission.Kind is not (CommandSubmissionKind.FlipPreparation or CommandSubmissionKind.FrameBoundary))

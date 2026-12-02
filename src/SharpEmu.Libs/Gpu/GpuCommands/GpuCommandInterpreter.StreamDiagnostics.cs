@@ -69,6 +69,120 @@ public sealed partial class GpuCommandInterpreter
         return text.Append(!reread ? " reread=unreadable" : changed == 0 ? " reread=same" : $" reread=changed({changed})").ToString();
     }
 
+    private long _sliceStartTicks;
+
+    // How much of a buffer the walk reads again for a fatal's report.
+    private const uint LiveWalkDwords = 1u << 16;
+
+    // What a stream fatal says about the command memory under the walk, for a stream that read one thing and would read
+    // another now (a guest that records into a buffer it has submitted, or a write that patches a packet ahead):
+    //   - where the failing packet's words came from: a block copied some milliseconds ago, or a read made for it;
+    //   - how much of that block differs from memory now, and where. Four words in one packet are a patch; a run to
+    //     the end of the block is a buffer being recorded again;
+    //   - how long this slice has run (a draw that waited for a pipeline keeps a block that long);
+    //   - whether memory from this packet on is a whole packet stream now, or where it stops being one.
+    internal string DescribeCommandMemory()
+    {
+        if (_execution is not { IsEmpty: false } execution)
+        {
+            return string.Empty;
+        }
+
+        var depth = execution.Depth - 1;
+        var cursor = execution.At(depth);
+        if (cursor.Offset >= cursor.DwordCount)
+        {
+            return string.Empty;
+        }
+
+        var packetAddress = cursor.Address + ((ulong)cursor.Offset * sizeof(uint));
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var text = new System.Text.StringBuilder($"Command memory under the walk: packet=0x{packetAddress:X16}");
+        var block = depth < _packetBlocks.Count ? _packetBlocks[depth] : null;
+        if (block is { Count: > 0, Refused: false } && block.Slice == _packetBlockSlice && block.Writes == _packetBlockWrites &&
+            packetAddress >= block.Address && packetAddress < block.End)
+        {
+            var age = System.Diagnostics.Stopwatch.GetElapsedTime(block.FilledTicks, now).TotalMilliseconds;
+            text.Append(System.Globalization.CultureInfo.InvariantCulture,
+                $" words_from=block(0x{block.Address:X16}+{block.Count}dw read {age:F1} ms ago)");
+            var live = new uint[block.Count];
+            if (!_host.TryReadGuest(block.Address, MemoryMarshal.AsBytes(live.AsSpan())))
+            {
+                text.Append(" block_now=unreadable");
+            }
+            else
+            {
+                var changed = 0;
+                var first = -1;
+                var last = -1;
+                for (var index = 0; index < block.Count; index++)
+                {
+                    if (live[index] != block.Words[index])
+                    {
+                        changed++;
+                        first = first < 0 ? index : first;
+                        last = index;
+                    }
+                }
+
+                text.Append(changed == 0
+                    ? " block_now=same"
+                    : $" block_now=changed({changed} of {block.Count} dwords, 0x{block.Address + ((ulong)first * sizeof(uint)):X16}.." +
+                      $"0x{block.Address + ((ulong)last * sizeof(uint)):X16})");
+            }
+        }
+        else
+        {
+            text.Append(" words_from=host");
+        }
+
+        text.Append(System.Globalization.CultureInfo.InvariantCulture,
+            $" slice_ms={System.Diagnostics.Stopwatch.GetElapsedTime(_sliceStartTicks, now).TotalMilliseconds:F1}");
+        return text.Append(DescribeLiveWalk(in cursor)).ToString();
+    }
+
+    // Walks the packet headers memory holds now, from the cursor to the end of its buffer.
+    private string DescribeLiveWalk(in PacketCursor cursor)
+    {
+        var dwords = Math.Min(cursor.Remaining, LiveWalkDwords);
+        var live = new uint[dwords];
+        var start = cursor.Address + ((ulong)cursor.Offset * sizeof(uint));
+        if (!_host.TryReadGuest(start, MemoryMarshal.AsBytes(live.AsSpan())))
+        {
+            return " live_walk=unreadable";
+        }
+
+        var index = 0u;
+        var packets = 0;
+        while (index < dwords)
+        {
+            var header = live[index];
+            if (header == PacketHeader.FillerHeader)
+            {
+                index++;
+                continue;
+            }
+
+            var length = PacketHeader.PacketType(header) == 3 ? PacketHeader.Length(header) : 0;
+            if (length < 2 || length > cursor.Remaining - index)
+            {
+                return $" live_walk=stops@0x{cursor.Offset + index:X5}(header=0x{header:X8} after {packets} packets)";
+            }
+
+            if (length > dwords - index)
+            {
+                break;
+            }
+
+            index += length;
+            packets++;
+        }
+
+        return dwords == cursor.Remaining
+            ? $" live_walk=to_end({packets} packets)"
+            : $" live_walk=first_{dwords}dw_ok({packets} packets)";
+    }
+
     private Exception IndirectInitiatorFatal(ulong packetAddress, uint opcode, uint drawInitiator, bool indexed, ReadOnlySpan<uint> payload)
     {
         DumpPacketTrace();

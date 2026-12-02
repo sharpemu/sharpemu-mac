@@ -77,9 +77,12 @@ public static class GpuStreamDiagnostics
     }
 
     // SHARPEMU_CP_HISTORY=reuse: whether the guest has changed the submission's top-level DCB since submit.
-    // Small DCBs only (<= 8 Ki dwords): hashing every slice of a gameplay frame's large DCBs stalls the stream.
+    // Small DCBs only (<= 16 Ki dwords, which takes in Astro Bot's 9267-dword frame buffer): hashing every slice of a
+    // gameplay frame's large DCBs stalls the stream.
+    internal const uint ChangedSinceSubmitMaxDwords = 16384;
+
     internal static bool ChangedSinceSubmit(ICommandStreamHost host, CommandSubmission submission) =>
-        DcbHashEnabled && submission.DcbHashed && submission.DwordCount <= 8192 &&
+        DcbHashEnabled && submission.DcbHashed && submission.DwordCount <= ChangedSinceSubmitMaxDwords &&
         TryHashGuest(host, submission.Address, submission.DwordCount, out var now) && now != submission.DcbHash;
 
     // Re-hashes the submission's top-level DCB and reports a difference from the submit-time hash.

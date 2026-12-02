@@ -232,4 +232,70 @@ public sealed class GpuCommandInterpreterPacketBlockTests
         // The packet is read from the host once the block is found wrong.
         Assert.Equal(42u, runner.Interpreter.InstanceCount);
     }
+
+    // What a stream fatal prints about the memory under the walk, taken here before the second packet.
+    private static string CommandMemoryBeforeSecondPacket(StreamRunner runner, Action beforeReport)
+    {
+        runner.Load(Instances(1), Instances(2), Instances(3));
+        var packetsRun = 0;
+        var report = string.Empty;
+        runner.Host.OnRunPending = () =>
+        {
+            if (++packetsRun == 2)
+            {
+                beforeReport();
+                report = runner.Interpreter.DescribeCommandMemory();
+            }
+        };
+        runner.Run();
+        return report;
+    }
+
+    // A store nobody reported into a later packet of the block: the report names the block the words came from, the
+    // one dword that differs now, and that memory from the packet on is still a whole stream.
+    [Fact]
+    public void TheCommandMemoryReport_NamesTheBlockAndTheDwordsThatChangedSinceItWasRead()
+    {
+        var runner = Create();
+
+        var report = CommandMemoryBeforeSecondPacket(runner, () => runner.Host.WriteDword(PayloadOf(5), 42));
+
+        Assert.Contains($"packet=0x{PayloadOf(2):X16} words_from=block(0x{Command:X16}+6dw read ", report);
+        Assert.Contains($" block_now=changed(1 of 6 dwords, 0x{PayloadOf(5):X16}..0x{PayloadOf(5):X16})", report);
+        Assert.Contains(" slice_ms=", report);
+        Assert.EndsWith(" live_walk=to_end(2 packets)", report);
+    }
+
+    [Fact]
+    public void TheCommandMemoryReport_SaysSoWhenTheBlockStillMatchesMemory()
+    {
+        var report = CommandMemoryBeforeSecondPacket(Create(), () => { });
+
+        Assert.Contains(" block_now=same", report);
+        Assert.EndsWith(" live_walk=to_end(2 packets)", report);
+    }
+
+    // Memory that is no longer a packet stream from some header on (a buffer the guest is recording again, caught
+    // part-way) is reported with the offset and the word found there.
+    [Fact]
+    public void TheCommandMemoryReport_NamesWhereMemoryStopsBeingAPacketStream()
+    {
+        var runner = Create();
+
+        var report = CommandMemoryBeforeSecondPacket(runner, () => runner.Host.WriteDword(PayloadOf(4), 0x0000_0001u));
+
+        Assert.EndsWith(" live_walk=stops@0x00004(header=0x00000001 after 1 packets)", report);
+    }
+
+    [Fact]
+    public void TheCommandMemoryReport_SaysTheWordsCameFromTheHostWithoutABlock()
+    {
+        var runner = new StreamRunner();
+        runner.Interpreter.UsePacketBlocks = false;
+
+        var report = CommandMemoryBeforeSecondPacket(runner, () => { });
+
+        Assert.Contains(" words_from=host slice_ms=", report);
+        Assert.EndsWith(" live_walk=to_end(2 packets)", report);
+    }
 }
