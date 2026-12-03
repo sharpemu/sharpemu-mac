@@ -1149,6 +1149,8 @@ internal static partial class VulkanVideoPresenter
                         RunInline(slice.Items[end], betweenItems);
                         ran++;
                     }
+
+                    _presenter.ReturnSliceRequests(segment.Requests);
                 }
             }
             finally
