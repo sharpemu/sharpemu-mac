@@ -108,9 +108,12 @@ Only a backing the host made shareable (`SHARPEMU_GPU_PROCESS=1` or
   that address in every process started without `MallocNanoZone=0` (apps from Finder or the Dock,
   and shell launches unless the shell sets it), so the layout checks the address when it is
   selected and moves the arena to another free range if it is taken (a `[VMEM]` warning names the
-  new address). A sends the address to B in the split start, and B's replica covers it there.
-  If the arena still cannot be mapped at first use, it is private: an error line, and
-  `PhysicalVirtualMemory.SplitArenaMapFailures` counts it.
+  new address). The chosen range is held from then on (a no-access reservation, held again after
+  each `Clear`) until the arena's view replaces it at the first guest allocation, so nothing mapped
+  in between (the nano zone growing, dyld, a host library) can land there. A sends the address to B
+  in the split start, and B's replica covers it there. If no range could be held, or the arena still
+  cannot be mapped at first use, it is private: an error line, and
+  `PhysicalVirtualMemory.SplitArenaMapFailures` counts a map failure.
 - **HLE data.** `TryAllocateHleData` takes its memory from the backed arena
   (`IGuestMemoryAllocator.AllocatesFromBacking`). That covers AGC register-default blobs, AvPlayer
   frames and the VideoOut label fallback, with no mapping per allocation. The memory is zeroed as
