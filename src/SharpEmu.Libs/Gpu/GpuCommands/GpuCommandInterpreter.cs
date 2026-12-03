@@ -825,6 +825,8 @@ public sealed partial class GpuCommandInterpreter
 
             var packet = new PacketContext(header & ~1u, packetAddress, offset, remaining, total);
             _packetAddress = packetAddress;
+            // Who asked, for a failed guest read's report (the split GPU process): the packet walked now.
+            SharpEmu.HLE.GuestMemory.GuestReadContext.SetPacket(QueueId, SubmitId, packetAddress);
             uint consumed;
             var packetStarted = PacketProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
             var handlerStarted = SharpEmu.Libs.Diagnostics.PacketHandlerTally.Enabled ? Stopwatch.GetTimestamp() : 0;

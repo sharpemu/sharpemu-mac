@@ -196,6 +196,121 @@ public sealed unsafe class RemoteGuestAddressSpaceTests : IDisposable
         Assert.Contains("not in the shared backing", _space.DescribeReadRange(0x1000, 8));
     }
 
+    // A failed read's report names who asked (GuestReadContext): the reader kind, the shader and the packet walked; the
+    // first report carries a managed stack.
+    [MacOSFact]
+    public void AFailedReadNamesItsReaderAndTheWorkItServes()
+    {
+        GuestReadContext.Reset();
+        var lines = new List<string>();
+        _space.ReportLine = lines.Add;
+        GuestReadContext.SetPacket(2, 77, 0x5_0270_6748);
+        using (GuestReadContext.EnterReader("resource-word"))
+        using (GuestReadContext.EnterShader(0xABCD, "Pixel"))
+        {
+            Span<byte> read = stackalloc byte[4];
+            Assert.False(_space.TryRead(_guest.Address + SharedGuestMemory.ViewBytes, read));
+        }
+
+        GuestReadContext.Reset();
+        Assert.Equal(2, lines.Count);
+        Assert.Contains("[GPU-SPLIT][WARN] GPU read of guest", lines[0]);
+        Assert.Contains("reader=resource-word shader=0x000000000000ABCD stage=Pixel queue=2 submit=77 packet=0x0000000502706748", lines[0]);
+        Assert.StartsWith("[GPU-SPLIT][MISS-STACK] ", lines[1]);
+
+        // A resolver thread names its prefetch job instead of a packet; a reader nobody named says so.
+        lines.Clear();
+        GuestReadContext.SetJob(41);
+        Span<byte> again = stackalloc byte[4];
+        Assert.False(_space.TryRead(_guest.Address + SharedGuestMemory.ViewBytes, again));
+        GuestReadContext.Reset();
+        Assert.Single(lines);
+        Assert.EndsWith("reader=unnamed prefetch_job=41", lines[0]);
+    }
+
+    // A word line fill that misses and the word read after it are one report, so the cap counts requests; past the cap
+    // misses are counted and summarised.
+    [MacOSFact]
+    public void ALineFillAndItsWordReadAreOneReportAndTheCapCountsReports()
+    {
+        GuestReadContext.Reset();
+        var lines = new List<string>();
+        _space.ReportLine = lines.Add;
+        var line = _guest.Address + SharedGuestMemory.ViewBytes;
+        Span<byte> bytes = stackalloc byte[0x100];
+        for (var pair = 0; pair < 70; pair++)
+        {
+            using (GuestReadContext.EnterLineFill())
+            {
+                Assert.False(_space.TryReadBacking(line, bytes));
+            }
+
+            Assert.False(_space.TryReadBacking(line + 0x18, bytes[..4]));
+        }
+
+        GuestReadContext.Reset();
+        var warnings = lines.Where(text => text.StartsWith("[GPU-SPLIT][WARN]", StringComparison.Ordinal)).ToList();
+        Assert.Equal(16, warnings.Count);
+        Assert.All(warnings, text =>
+        {
+            Assert.Contains($"GPU read of guest 0x{line + 0x18:X16}+0x4 failed", text);
+            Assert.Contains($"(its word line 0x{line:X16}+0x100 failed first)", text);
+        });
+        Assert.Contains("(report 16 of 16;", warnings[^1]);
+        Assert.Equal(70, _space.PrivateMemoryMisses);
+        Assert.Equal(70, _space.LineFillMisses);
+        Assert.Equal(54, _space.SuppressedMissReports);
+        var summary = Assert.Single(lines, text => text.Contains("GPU accesses outside the shared backing", StringComparison.Ordinal));
+        Assert.Contains("misses=64 reported=16 suppressed=48 null_base=0 line_fills=64.", summary);
+
+        // A line fill whose word then reads is no report at all.
+        lines.Clear();
+        using (GuestReadContext.EnterLineFill())
+        {
+            Assert.False(_space.TryReadBacking(_guest.Address + SharedGuestMemory.ViewBytes - 0x80, bytes));
+        }
+
+        Assert.True(_space.TryReadBacking(_guest.Address + SharedGuestMemory.ViewBytes - 0x80, bytes[..4]));
+        GuestReadContext.Reset();
+        Assert.Empty(lines);
+    }
+
+    // A read through a null resource base reads as zero by design (the materializer evaluates reads the shader skips
+    // when a pointer is null): its miss is counted and named once, never warned; a miss through a real base still warns.
+    [MacOSFact]
+    public void ANullBaseMissIsCountedAndNamedOnceNotWarned()
+    {
+        GuestReadContext.Reset();
+        var lines = new List<string>();
+        _space.ReportLine = lines.Add;
+        Span<byte> bytes = stackalloc byte[0x100];
+        using (GuestReadContext.EnterReader("read-proof-unreadable"))
+        {
+            foreach (var offset in new ulong[] { 0x18, 0x30, 0x34, 0x58, 0x5C, 0x18 })
+            {
+                using var nullBase = GuestReadContext.EnterNullBase();
+                using (GuestReadContext.EnterLineFill())
+                {
+                    Assert.False(_space.TryReadBacking(0, bytes));
+                }
+
+                Assert.False(_space.TryReadBacking(offset, bytes[..4]));
+            }
+        }
+
+        var named = Assert.Single(lines);
+        Assert.StartsWith("[GPU-SPLIT][INFO] GPU read of guest 0x0000000000000018+0x4 through a null resource base found no memory " +
+            "(its word line 0x0000000000000000+0x100 failed first); it reads as zero by design", named);
+        Assert.Contains("reader=read-proof-unreadable", named);
+        Assert.Equal(6, _space.NullBaseMisses);
+
+        Span<byte> word = stackalloc byte[4];
+        Assert.False(_space.TryRead(_guest.Address + SharedGuestMemory.ViewBytes, word));
+        GuestReadContext.Reset();
+        Assert.Equal(3, lines.Count);
+        Assert.StartsWith("[GPU-SPLIT][WARN]", lines[1]);
+    }
+
     // A range the guest unmapped after the GPU side read it (a deferred packet's operand) is described with the unmap
     // record and how many view changes ago it came, so a fatal tells "unmapped since" from "never mapped".
     [MacOSFact]

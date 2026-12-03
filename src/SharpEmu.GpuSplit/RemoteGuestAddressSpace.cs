@@ -68,6 +68,12 @@ internal sealed unsafe class RemoteGuestAddressSpace :
     private readonly IInterestSummary _summary;
     private int _missReports;
     private long _misses;
+    private long _suppressedMissReports;
+    private long _nullBaseMisses;
+    private long _lineFillMisses;
+    private long _nextMissSummary = FirstMissSummary;
+    // After the report cap, one summary line at 64 misses, then each time the count has grown fourfold.
+    private const long FirstMissSummary = 64;
 
     public RemoteGuestAddressSpace(HostBackingObject mirror, GuestMirrorTranslator translator, GuestReplica? replica,
         ulong chunkBytes, ulong objectBytes, IProtectionRequests protections, IInterestSummary summary)
@@ -88,6 +94,18 @@ internal sealed unsafe class RemoteGuestAddressSpace :
 
     /// <summary>Accesses to memory the backing does not hold.</summary>
     public long PrivateMemoryMisses => Interlocked.Read(ref _misses);
+
+    /// <summary>Misses of reads through a null resource base (GuestReadContext.NullBase): read as zero by design, not reported one by one.</summary>
+    public long NullBaseMisses => Interlocked.Read(ref _nullBaseMisses);
+
+    /// <summary>Word line fills that found no memory: not reported themselves, but with the word read that follows them.</summary>
+    public long LineFillMisses => Interlocked.Read(ref _lineFillMisses);
+
+    /// <summary>Misses past the report cap, counted instead of printed.</summary>
+    public long SuppressedMissReports => Interlocked.Read(ref _suppressedMissReports);
+
+    /// <summary>Where miss reports go (tests capture them).</summary>
+    internal Action<string> ReportLine { get; set; } = static line => Console.Error.WriteLine(line);
 
     // ---- ICpuMemory ----
 
@@ -524,27 +542,77 @@ internal sealed unsafe class RemoteGuestAddressSpace :
         return true;
     }
 
+    // One event per failed request: a word line fill that misses (GuestReadContext.LineFill) is not reported itself but
+    // with the word read that follows it, and names who asked (GuestReadContext.Describe). A miss through a null
+    // resource base is read as zero by design (GuestReadContext.NullBase): counted, its first one named once.
     private void NoteMiss(ulong address, ulong size, string access, ulong? failedAddress = null)
     {
-        Interlocked.Increment(ref _misses);
-        if (Interlocked.Increment(ref _missReports) <= MaxMissReports)
+        if (GuestReadContext.LineFill)
         {
-            Console.Error.WriteLine(
-                $"[GPU-SPLIT][WARN] GPU {access} of guest 0x{address:X16}+0x{size:X} failed: not in the shared backing " +
-                "(unmapped, private, or outside the mirrored range).");
-            if (Environment.GetEnvironmentVariable("SHARPEMU_SPLIT_MISS_DETAILS") == "1")
-            {
-                var failed = failedAddress ?? address;
-                var snapshot = _translator.Snapshot();
-                var before = snapshot.LastOrDefault(entry => entry.Address <= failed);
-                var after = snapshot.FirstOrDefault(entry => entry.Address > failed);
-                var sequence = _translator.ChangeSequence;
-                Console.Error.WriteLine($"[GPU-SPLIT][MISS] first=0x{failed:X16} generation={_translator.MappingGeneration} " +
-                    $"complete={_translator.IsComplete} mirror_bytes=0x{_mirrorBytes:X} changes={sequence} " +
-                    $"before=[0x{before.Address:X16},0x{before.End:X16}) offset=0x{before.Offset:X} " +
-                    $"after=[0x{after.Address:X16},0x{after.End:X16}) offset=0x{after.Offset:X}");
-                Console.Error.WriteLine($"[GPU-SPLIT][MISS-CHANGE] {DescribeViewChanges(failed, 16)}");
-            }
+            Interlocked.Increment(ref _lineFillMisses);
+            GuestReadContext.NoteLineMiss(address, size);
+            return;
         }
+
+        var misses = Interlocked.Increment(ref _misses);
+        var line = GuestReadContext.TakeLineMiss(address, size, out var lineAddress, out var lineSize)
+            ? $" (its word line 0x{lineAddress:X16}+0x{lineSize:X} failed first)" : "";
+        if (GuestReadContext.NullBase)
+        {
+            if (Interlocked.Increment(ref _nullBaseMisses) == 1)
+            {
+                ReportLine(
+                    $"[GPU-SPLIT][INFO] GPU {access} of guest 0x{address:X16}+0x{size:X} through a null resource base found no memory{line}; " +
+                    $"it reads as zero by design, later ones are counted (null_base=): {GuestReadContext.Describe()}.");
+            }
+
+            NoteMissSummary(misses);
+            return;
+        }
+
+        var report = Interlocked.Increment(ref _missReports);
+        if (report > MaxMissReports)
+        {
+            Interlocked.Increment(ref _suppressedMissReports);
+            NoteMissSummary(misses);
+            return;
+        }
+
+        ReportLine(
+            $"[GPU-SPLIT][WARN] GPU {access} of guest 0x{address:X16}+0x{size:X} failed: not in the shared backing " +
+            $"(unmapped, private, or outside the mirrored range){line}. {GuestReadContext.Describe()}" +
+            (report == MaxMissReports ? $" (report {MaxMissReports} of {MaxMissReports}; later misses are counted in summaries)" : ""));
+        if (report == 1)
+        {
+            ReportLine($"[GPU-SPLIT][MISS-STACK] {Environment.StackTrace}");
+        }
+
+        if (Environment.GetEnvironmentVariable("SHARPEMU_SPLIT_MISS_DETAILS") == "1")
+        {
+            var failed = failedAddress ?? address;
+            var snapshot = _translator.Snapshot();
+            var before = snapshot.LastOrDefault(entry => entry.Address <= failed);
+            var after = snapshot.FirstOrDefault(entry => entry.Address > failed);
+            var sequence = _translator.ChangeSequence;
+            ReportLine($"[GPU-SPLIT][MISS] first=0x{failed:X16} generation={_translator.MappingGeneration} " +
+                $"complete={_translator.IsComplete} mirror_bytes=0x{_mirrorBytes:X} changes={sequence} " +
+                $"before=[0x{before.Address:X16},0x{before.End:X16}) offset=0x{before.Offset:X} " +
+                $"after=[0x{after.Address:X16},0x{after.End:X16}) offset=0x{after.Offset:X}");
+            ReportLine($"[GPU-SPLIT][MISS-CHANGE] {DescribeViewChanges(failed, 16)}");
+        }
+    }
+
+    // After the report cap: one line at 64 misses and each time the count has grown fourfold since.
+    private void NoteMissSummary(long misses)
+    {
+        var next = Interlocked.Read(ref _nextMissSummary);
+        if (misses < next || Interlocked.CompareExchange(ref _nextMissSummary, next * 4, next) != next)
+        {
+            return;
+        }
+
+        ReportLine($"[GPU-SPLIT][INFO] GPU accesses outside the shared backing: misses={misses} " +
+            $"reported={Math.Min(Volatile.Read(ref _missReports), MaxMissReports)} suppressed={SuppressedMissReports} " +
+            $"null_base={NullBaseMisses} line_fills={LineFillMisses}.");
     }
 }

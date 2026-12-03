@@ -364,16 +364,16 @@ internal sealed partial class MaterializationProgram
         // the read (ResourceBranchWriteGuard.ReadingWords) so a host whose clean reader would wait for a GPU write still
         // landing in the word refuses it instead (Metal: MetalRenderHost.RefusesPendingGuardRead). The selection reads the
         // same words, so it marks them too.
-        private bool ReadWord(GuestWordReader clean, ulong address, out uint word)
+        private bool ReadWord(GuestWordReader clean, ulong address, ulong baseAddress, out uint word)
         {
             if (!_guarded)
             {
-                return clean(address, out word);
+                return RuntimeValueEvaluator.ReadThroughBase(clean, address, baseAddress, out word);
             }
 
             using (ResourceBranchWriteGuard.EnterReads())
             {
-                return clean(address, out word);
+                return RuntimeValueEvaluator.ReadThroughBase(clean, address, baseAddress, out word);
             }
         }
 
@@ -404,7 +404,7 @@ internal sealed partial class MaterializationProgram
                     return true;
             }
 
-            if (!ReadWord(clean, address, out var word))
+            if (!ReadWord(clean, address, baseAddress, out var word))
             {
                 return (baseAddress & ~3ul) == 0;
             }
