@@ -619,8 +619,11 @@ internal sealed partial class MaterializationProgram
         public required ulong[] Addresses;
         public required int[] Lengths;
         public required byte[] Bytes;
-        // Addresses whose read found no memory.
+        // Addresses whose read found no memory; one read through a null base carries NullBaseUnreadable (the addresses are
+        // 48-bit), so the read again is marked as one (GuestReadContext.NullBase).
         public required ulong[] Unreadable;
+
+        internal const ulong NullBaseUnreadable = 1UL << 63;
         // The sources the plan's branches left active (empty without branches).
         public required bool[] ActiveSources;
 
@@ -1397,7 +1400,7 @@ internal sealed partial class MaterializationProgram
     {
         var values = scratch.Values;
         var valid = scratch.Valid;
-        if (inputs.ReadMemory is not null && inputs.ReadMemory(address, out var word))
+        if (inputs.ReadMemory is not null && RuntimeValueEvaluator.ReadThroughBase(inputs.ReadMemory, address, baseAddress, out var word))
         {
             values[target] = word;
             valid[target] = true;
@@ -1413,7 +1416,7 @@ internal sealed partial class MaterializationProgram
         valid[target] = (baseAddress & ~3ul) == 0 || (absolute && inputs.ReadMemory is not null && !inputs.ReadsClean);
         if (scratch.Recording)
         {
-            scratch.Unreadable.Add(address);
+            scratch.Unreadable.Add((baseAddress & ~3ul) == 0 ? address | ReadProof.NullBaseUnreadable : address);
         }
     }
 }
