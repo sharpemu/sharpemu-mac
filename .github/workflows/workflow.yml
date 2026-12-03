@@ -199,8 +199,13 @@ jobs:
             https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
           bash "$RUNNER_TEMP/dotnet-install.sh" --version 10.0.103 --architecture x64 --install-dir "$x64_root" --no-path
           DOTNET_ROOT="$x64_root" "$x64_root/dotnet" --info | grep -E '^\s+Architecture:\s+x64$'
+          # The run takes about 45 s. It has hung once on a runner with no test reported (run
+          # 47023175655, stopped by the step limit after 15 minutes): --blame-hang ends a run whose
+          # tests make no progress for 4 minutes and names the tests that were running. No dump:
+          # createdump of a Rosetta process is not worth the artifact.
           DOTNET_ROOT="$x64_root" "$x64_root/dotnet" test tests/SharpEmu.Libs.Tests -c Release --no-build \
             --filter "FullyQualifiedName~Cpu|FullyQualifiedName~Kernel|FullyQualifiedName~Pthread|FullyQualifiedName~Loader" \
+            --blame-hang --blame-hang-timeout 4min --blame-hang-dump-type none \
             --logger "trx;LogFilePrefix=test-results-x64" --results-directory "$TEST_RESULTS_DIR"
 
       # Both steps run after a failed test step too, so a red build says which
