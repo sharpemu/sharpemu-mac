@@ -630,13 +630,32 @@ public static partial class KernelRuntimeCompatExports
     {
         var setting = Environment.GetEnvironmentVariable("SHARPEMU_GUEST_TSC");
         var multiplier = SelectGuestTscMultiplier(setting, _tscInstructions.Bmi2, hostFrequency, GuestTscFrequency);
-        Console.Error.WriteLine(multiplier != 0
-            ? $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {_tscInstructions.Evidence})."
-            : string.Equals(setting, "0", StringComparison.Ordinal)
-                ? $"[LOADER][INFO] Guest TSC off (SHARPEMU_GUEST_TSC=0): titles read the host counter at {hostFrequency} Hz."
-                : $"[LOADER][WARN] Guest TSC unavailable (BMI2: {_tscInstructions.Evidence}): titles read the host counter at {hostFrequency} Hz " +
-                  "and sceKernelGetTscFrequency reports that rate, not the console's (the SHARPEMU_GUEST_TSC=0 behaviour).");
+        Console.Error.WriteLine(DescribeGuestTsc(setting, multiplier, HostTscIsRdtsc, hostFrequency, _tscInstructions.Evidence));
         return multiplier;
+    }
+
+    /// <summary>
+    /// The line that says which counter rate titles get. A process with no RDTSC to read (the native GPU host: it is not
+    /// an x86-64 process, so it runs no guest code) has no guest counter to scale, and says that instead of warning
+    /// that titles get the wrong rate.
+    /// </summary>
+    internal static string DescribeGuestTsc(string? setting, ulong multiplier, bool hostTscIsRdtsc, ulong hostFrequency, string evidence)
+    {
+        if (!hostTscIsRdtsc)
+        {
+            return $"[LOADER][INFO] Guest TSC: not applicable here, this process has no RDTSC and runs no guest code; " +
+                $"its own clock reads count at {hostFrequency} Hz.";
+        }
+
+        if (multiplier != 0)
+        {
+            return $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {evidence}).";
+        }
+
+        return string.Equals(setting, "0", StringComparison.Ordinal)
+            ? $"[LOADER][INFO] Guest TSC off (SHARPEMU_GUEST_TSC=0): titles read the host counter at {hostFrequency} Hz."
+            : $"[LOADER][WARN] Guest TSC unavailable (BMI2: {evidence}): titles read the host counter at {hostFrequency} Hz " +
+              "and sceKernelGetTscFrequency reports that rate, not the console's (the SHARPEMU_GUEST_TSC=0 behaviour).";
     }
 
     [SysAbiExport(

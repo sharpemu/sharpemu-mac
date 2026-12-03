@@ -269,6 +269,30 @@ public sealed class KernelRuntimeCompatExportsTests
     }
 
     [Fact]
+    public void AProcessWithNoRdtsc_DoesNotWarnThatTitlesGetTheWrongRate()
+    {
+        // The native GPU host: no RDTSC, no guest code, so no multiplier. That is not the guest process's failure.
+        var line = KernelRuntimeCompatExports.DescribeGuestTsc(
+            null, multiplier: 0, hostTscIsRdtsc: false, 1_000_000_000UL, "no host platform registered to probe");
+
+        Assert.StartsWith("[LOADER][INFO]", line);
+        Assert.DoesNotContain("unavailable", line);
+        Assert.Contains("runs no guest code", line);
+    }
+
+    [Theory]
+    [InlineData(null, 0UL, "[LOADER][WARN] Guest TSC unavailable")]
+    [InlineData("0", 0UL, "[LOADER][INFO] Guest TSC off")]
+    [InlineData(null, 0x1_9813_0000UL, "[LOADER][INFO] Guest TSC: 1594023850 Hz")]
+    public void AProcessThatReadsRdtsc_SaysWhichRateTitlesGet(string? setting, ulong multiplier, string expectedStart)
+    {
+        var line = KernelRuntimeCompatExports.DescribeGuestTsc(
+            setting, multiplier, hostTscIsRdtsc: true, 1_000_003_339UL, "not reported by CPUID; probe");
+
+        Assert.StartsWith(expectedStart, line);
+    }
+
+    [Fact]
     public void GuestTsc_ReadAndFrequencyDescribeTheSameClock()
     {
         var frequency = KernelRuntimeCompatExports.TscFrequency;
