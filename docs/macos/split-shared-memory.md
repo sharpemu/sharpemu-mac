@@ -44,8 +44,9 @@ mapped a purgeable entry and an shm object both ways.
 1. Map the backing once as a mirror at an address the host picks (`TryMapMirror`).
 2. Map the table read-only (`TryMapSharedRegion`).
 3. Attach a `GuestReplica`. It reserves guest `[0, 0x100_0000_0000)` + K and the guest allocator
-   arena `[0x6000_0000_0000, +512 MiB)` + K, with K = `0x1000_0000_0000` (16 TiB: clear of the
-   macOS 27 guard; the arena + K still ends inside the 47-bit arm64 VA).
+   arena `[arena, +512 MiB)` + K, with K = `0x1000_0000_0000` (16 TiB: clear of the
+   macOS 27 guard; the arena + K still ends inside the 47-bit arm64 VA). The arena address comes in
+   the split start (`SplitStartMessage.ArenaAddress`, `GuestReplica.WindowsFor`).
    It then maps every view at guest address + K, remapped from the mirror.
 4. Call `GuestReplica.Sync(upTo)` at the split's sync points. Sync replays the log: a map becomes a
    remap at VA + K, and an unmap puts the reservation back. Protection records are skipped, because
@@ -82,7 +83,7 @@ does not change:
 | Backing part | Offset | Size | Mapped as |
 |---|---|---|---|
 | Direct memory, flexible memory | 0 | 16.4 GiB | Guest views, as before |
-| Guest allocator arena | 16.4 GiB | 512 MiB | One view at `0x6000_0000_0000`, made with the arena |
+| Guest allocator arena | 16.4 GiB | 512 MiB | One view at `0x6000_0000_0000` or, when that is taken, another free address, made with the arena |
 | Module image slice | 16.9 GiB | 1 GiB | One view per run of data pages of each module, handed out in load order |
 
 Only a backing the host made shareable (`SHARPEMU_GPU_PROCESS=1` or
@@ -102,10 +103,14 @@ Only a backing the host made shareable (`SHARPEMU_GPU_PROCESS=1` or
   pages handed out again are zeroed. A module the slice cannot hold stays private, with a warning.
   Black Myth: Wukong needs 297 MiB of the slice (285 MiB for its eboot, 11.5 MiB for 32
   plug-ins). Ghost of Tsushima needs 43 MiB.
-- **Guest allocator arena.** One view of its slice, at the same guest address as before. It holds
-  the VideoOut buffer labels, which the GPU writes. `GuestReplica.DefaultWindows` adds the arena
-  to B's replica. The arena stays private, with a warning, if its address cannot be mapped from the
-  backing.
+- **Guest allocator arena.** One view of its slice, at `0x6000_0000_0000` when that is free. It holds
+  the VideoOut buffer labels, which the GPU writes. Under Rosetta the malloc nano zone takes exactly
+  that address in every process started without `MallocNanoZone=0` (apps from Finder or the Dock,
+  and shell launches unless the shell sets it), so the layout checks the address when it is
+  selected and moves the arena to another free range if it is taken (a `[VMEM]` warning names the
+  new address). A sends the address to B in the split start, and B's replica covers it there.
+  If the arena still cannot be mapped at first use, it is private: an error line, and
+  `PhysicalVirtualMemory.SplitArenaMapFailures` counts it.
 - **HLE data.** `TryAllocateHleData` takes its memory from the backed arena
   (`IGuestMemoryAllocator.AllocatesFromBacking`). That covers AGC register-default blobs, AvPlayer
   frames and the VideoOut label fallback, with no mapping per allocation. The memory is zeroed as

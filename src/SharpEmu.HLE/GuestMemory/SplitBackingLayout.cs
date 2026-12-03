@@ -11,7 +11,8 @@ namespace SharpEmu.HLE.GuestMemory;
 /// guest's direct-memory budget does not change:
 ///
 /// <list type="bullet">
-/// <item>the guest allocator arena (<see cref="GuestMemoryLayout.AllocatorArenaAddress"/>), mapped as
+/// <item>the guest allocator arena (<see cref="GuestMemoryLayout.AllocatorArenaAddress"/> when it is free,
+/// another free address otherwise, which the GPU process is told at the split's start), mapped as
 /// one view: VideoOut buffer labels (which the GPU writes), and HLE data in split mode (AGC
 /// register-default blobs, AvPlayer frames);</item>
 /// <item>module images: every page of an eboot or PRX that no executable segment touches
@@ -67,6 +68,28 @@ public sealed record SplitBackingLayout
 
     /// <summary>The backing bytes the layout needs: the whole backing ends here at least.</summary>
     public ulong End => ImageOffset + ImageBytes;
+
+    /// <summary>
+    /// Where an arena may lie at most: its replica in the GPU process (arena + <see cref="GuestReplica.DefaultBase"/>)
+    /// must end inside the arm64 process's 47-bit address space.
+    /// </summary>
+    public const ulong ArenaAddressLimit = (1UL << 47) - GuestReplica.DefaultBase;
+
+    /// <summary>
+    /// Lowest arena address: past the guest range, whose replica window comes first in the GPU process.
+    /// </summary>
+    public const ulong ArenaAddressFloor = GuestReplica.DefaultWindowEnd;
+
+    /// <summary>
+    /// How far above a taken preferred address the search for another arena starts. Under Rosetta
+    /// the malloc nano zone sits at exactly 0x6000_0000_0000 and grows upward in 512 MiB regions
+    /// unless MallocNanoZone=0; 1 TiB stays clear of all of it.
+    /// </summary>
+    public const ulong ArenaRelocationGap = 0x100_0000_0000;
+
+    /// <summary>The same layout with the arena's view at <paramref name="arenaAddress"/>.</summary>
+    public SplitBackingLayout WithArenaAddress(ulong arenaAddress) =>
+        arenaAddress == ArenaAddress ? this : new(Offset, ArenaBytes, ImageBytes, arenaAddress);
 
     public static SplitBackingLayout Default { get; } =
         new(GuestMemoryLayout.BackingBytes, GuestMemoryLayout.AllocatorArenaBytes, DefaultImageBytes);

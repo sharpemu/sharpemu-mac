@@ -24,8 +24,9 @@ public static class GpuRemoteProtocol
     /// 13: <see cref="GpuRemoteReverseOpcode.AllocateFlipId"/> and <see cref="ReserveFlipRequest.AllocatedId"/>
     /// (the Metal host's posted flip captures).
     /// 14: <see cref="GpuRemoteMessage.SubmitCommandBytes"/> and <see cref="SubmitCommandStreamMessage.CopiedBytes"/>
-    /// (a graphics submission's root buffer as it was at submit).</remarks>
-    public const uint Version = 14;
+    /// (a graphics submission's root buffer as it was at submit).
+    /// 15: <see cref="SplitStartMessage.ArenaAddress"/> (the guest allocator arena moves when its address is taken).</remarks>
+    public const uint Version = 15;
 
 }
 

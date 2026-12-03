@@ -17,4 +17,10 @@ public interface IGuestMemorySharing
 
     /// <summary>The shared table of guest views into the backing, and its log.</summary>
     GuestViewTable? GuestViewTable { get; }
+
+    /// <summary>
+    /// The guest address of the allocator arena's view of the backing, which the other process
+    /// replicates beside the guest range; 0 when the arena is not a view of the backing.
+    /// </summary>
+    ulong SharedArenaAddress { get; }
 }
