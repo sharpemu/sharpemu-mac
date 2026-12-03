@@ -161,12 +161,33 @@ internal static unsafe class GpuHostSandboxProbe
         Console.Out.WriteLine($"probe.{name}={outcome}");
     }
 
-    // Compiles the probe kernel, adds it to a new binary archive and serializes that into the title's pipeline
-    // cache folder. Null on success, else what failed with Metal's error text.
+    // Serializes a binary archive into the title's pipeline cache folder. Null on success, else what failed with
+    // Metal's error text. Metal can refuse an archive that accepted its pipeline ("contains no items eligible to be
+    // serialized", seen on CI's virtual GPU, cause unknown) without touching the folder; such a refusal proves
+    // nothing about the sandbox either way. So each attempt compiles a kernel unique to it (nothing can come from
+    // Metal's caches or the probe's own earlier compile), and a refused first attempt gets one more with a new
+    // archive. Passing still needs an archive file Metal wrote; both outcomes and the device are printed otherwise.
     private static string? SerializeProbeArchive(nint device, string cache)
     {
+        var first = SerializeOnce(device, cache, 1);
+        if (first is null)
+        {
+            return null;
+        }
+
+        var second = SerializeOnce(device, cache, 2);
+        var deviceName = Marshal.PtrToStringUTF8(Send(Send(device, Sel("name")), Sel("UTF8String"))) ?? "unnamed";
+        var outcomes = $"attempt 1: {first}; attempt 2: {second ?? "ok"}; device {deviceName}";
+        // A refused first attempt stays visible when the second one wrote the archive.
+        Console.Out.WriteLine($"probe.metal.binary-archive.attempts={outcomes}");
+        return second is null ? null : outcomes;
+    }
+
+    private static string? SerializeOnce(nint device, string cache, int attempt)
+    {
         nint error = 0;
-        var library = Send(device, Sel("newLibraryWithSource:options:error:"), NsString(Source), 0, ref error);
+        var unique = Source.Replace("1u;", $"{Random.Shared.Next(1, int.MaxValue)}u;", StringComparison.Ordinal);
+        var library = Send(device, Sel("newLibraryWithSource:options:error:"), NsString(unique), 0, ref error);
         if (library == 0)
         {
             return "compile failed: " + DescribeError(error);
@@ -193,7 +214,7 @@ internal static unsafe class GpuHostSandboxProbe
             return "functions not added: " + DescribeError(error);
         }
 
-        var path = Path.Combine(cache, $"sandbox-probe-{Environment.ProcessId}.metallib");
+        var path = Path.Combine(cache, $"sandbox-probe-{Environment.ProcessId}-{attempt}.metallib");
         var url = Send(Class("NSURL"), Sel("fileURLWithPath:"), NsString(path));
         if (SendBool(archive, Sel("serializeToURL:error:"), url, ref error) == 0)
         {

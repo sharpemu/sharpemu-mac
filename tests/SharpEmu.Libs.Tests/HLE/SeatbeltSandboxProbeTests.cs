@@ -86,16 +86,19 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
     {
         AssertControls();
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var (exitCode, output, errors) = RunProbe(SeatbeltProbes.Cli!,
-            ["--sandbox-probe", Path.Combine(_game, "eboot.bin"), "--deny-read", _secret, "--deny-read", home,
-                "--deny-write", _outside, "--tcp", Port.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        string[] arguments =
+        [
+            "--sandbox-probe", Path.Combine(_game, "eboot.bin"), "--deny-read", _secret, "--deny-read", home,
+            "--deny-write", _outside, "--tcp", Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ];
+        var (exitCode, output, errors) = RunProbe(SeatbeltProbes.Cli!, arguments);
 
         var results = Parse(output);
         foreach (var allowed in new[]
         {
             "sandboxed", "read.game", "read.emulator", "read.runtime", "load.assembly", "load.native", "write.savedata",
             "write.gamelogs.own", "write.temp", "write.logs", "jit.x64", "fault.bridge", "fault.managed",
-            "shm.existing", "audio.coreaudio", "accesslog",
+            "shm.existing", "accesslog",
         })
         {
             Assert.True(results.TryGetValue(allowed, out var value) && value == "ok", $"{allowed}: {value}\n{output}\n{errors}");
@@ -110,6 +113,7 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
             Assert.True(results.TryGetValue(denied, out var value) && value == "denied", $"{denied}: {value}\n{output}\n{errors}");
         }
 
+        AssertAudioOrHostRefusesItUnconfined(results.GetValueOrDefault("audio.coreaudio", "missing"), output, errors, arguments);
         Assert.Equal("ok", results["result"]);
         Assert.Equal(0, exitCode);
         // A4: the denied save read is reported once, as upstream's access log does.
@@ -140,6 +144,57 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
 
         Assert.Equal("ok", results["result"]);
         Assert.Equal(0, exitCode);
+    }
+
+    // The sandboxed audio start must succeed. When it fails, the unconfined control (--audio-control) runs at once:
+    // the host may be unable to start an output unit at all (coreaudiod refuses its buffers with
+    // kAudioHardwareUnspecifiedError when wired memory is at vm.global_user_wire_limit, seen on a loaded 24 GB Mac),
+    // and then the profile is not the cause. Near that limit the host flips between refusing and not within seconds,
+    // so a control that starts is followed by a second sandboxed attempt: only a sandboxed refusal that repeats
+    // while the unconfined start works blames the profile. Every outcome other than a sandboxed start fails the
+    // test, each with its own message and the host's wired memory, so host state is visible and never a pass.
+    private void AssertAudioOrHostRefusesItUnconfined(string sandboxed, string output, string errors, string[] arguments)
+    {
+        if (sandboxed == "ok")
+        {
+            return;
+        }
+
+        Assert.True(sandboxed.StartsWith("fail: ", StringComparison.Ordinal),
+            $"audio.coreaudio: {sandboxed}\n{output}\n{errors}");
+        var control = RunAudioControl();
+        Assert.True(control == "ok",
+            $"host audio cannot start outside the sandbox either, so the sandbox is not the cause: " +
+            $"sandboxed audio.coreaudio={sandboxed}; unconfined control={control}; {WiredMemory()}");
+        var retry = Parse(RunProbe(SeatbeltProbes.Cli!, arguments).Output).GetValueOrDefault("audio.coreaudio", "missing");
+        Assert.True(retry != "ok",
+            $"host audio start is intermittent, not refused by the sandbox: sandboxed audio.coreaudio={sandboxed}, " +
+            $"then the unconfined control={control} and a second sandboxed attempt={retry}; {WiredMemory()}");
+        Assert.Fail($"audio.coreaudio: {sandboxed}, again {retry}, while the unconfined control started ({control}), " +
+            $"so the profile refused it; {WiredMemory()}\n{output}\n{errors}");
+    }
+
+    private string RunAudioControl() =>
+        Parse(RunProbe(SeatbeltProbes.Cli!, ["--sandbox-probe", "--audio-control"]).Output)
+            .GetValueOrDefault("audio.coreaudio.unconfined", "missing");
+
+    private static string WiredMemory()
+    {
+        try
+        {
+            using var vmStat = Process.Start(new ProcessStartInfo("/usr/bin/vm_stat") { UseShellExecute = false, RedirectStandardOutput = true })!;
+            var text = vmStat.StandardOutput.ReadToEnd();
+            vmStat.WaitForExit();
+            var pageSize = long.Parse(System.Text.RegularExpressions.Regex.Match(text, @"page size of (\d+)").Groups[1].Value,
+                System.Globalization.CultureInfo.InvariantCulture);
+            var wired = long.Parse(System.Text.RegularExpressions.Regex.Match(text, @"wired down:\s+(\d+)").Groups[1].Value,
+                System.Globalization.CultureInfo.InvariantCulture);
+            return $"host wired memory {wired * pageSize / (1 << 20)} MiB (limit: sysctl vm.global_user_wire_limit)";
+        }
+        catch (Exception exception)
+        {
+            return $"host wired memory unknown ({exception.GetType().Name})";
+        }
     }
 
     // What the probes must be refused, this process can do: the refusals are the profile's.
