@@ -22,7 +22,13 @@ public sealed class FontTextLayoutTests
     private readonly FakeCpuMemory _memory = new(Base, 0x10000);
     private readonly CpuContext _ctx;
 
-    public FontTextLayoutTests() => _ctx = new CpuContext(_memory, Generation.Gen5);
+    // The exports read the process-wide guest font factory: install it here rather than relying on another class
+    // having run first (a filtered run without FontExportsTests left it unset).
+    public FontTextLayoutTests()
+    {
+        GuestFontServices.Initialize(FontExportsTests.Factory);
+        _ctx = new CpuContext(_memory, Generation.Gen5);
+    }
 
     [Fact]
     public void TombRaiderTextLayoutImports_AreRegistered()

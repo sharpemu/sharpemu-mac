@@ -21,6 +21,8 @@ public sealed class HostCompileStallTests
     // the test makes longer than this). No test asserts on a margin a late thread can cross.
     private static readonly TimeSpan Prompt = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(5);
+    // Longer than any scheduling delay a test tolerates, so a hold that ran to it is told from a late return.
+    private static readonly TimeSpan MissedEndHold = TimeSpan.FromSeconds(30);
 
     [Fact]
     public void ALongSleepWithNoStallReturnsAtOnce()
@@ -115,7 +117,8 @@ public sealed class HostCompileStallTests
     {
         var reports = new List<bool>();
         var remote = new FakeChannel();
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, held => reports.Add(held), MinimumWait) { Remote = remote };
+        // A max hold no scheduling delay reaches: a sleep that missed the end returns only after it (or the join gives up).
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, held => reports.Add(held), MinimumWait, maxHold: MissedEndHold) { Remote = remote };
         remote.Publish(new HostCompileStallState(1, Stopwatch.GetTimestamp(), 0));
         // A wait counts once it lasted the minimum.
         Thread.Sleep(MinimumWait + TimeSpan.FromMilliseconds(30));
@@ -127,12 +130,20 @@ public sealed class HostCompileStallTests
         Assert.Equal(0, returned());
         Assert.True(stall.IsHolding);
 
+        var pausedBefore = GC.GetTotalPauseDuration();
         var ended = Stopwatch.GetTimestamp();
         remote.Publish(new HostCompileStallState(0, 0, ended));
-        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
+        var published = Stopwatch.GetElapsedTime(ended);
+        Assert.True(sleeper.Join(MissedEndHold + Patience));
         var held = Stopwatch.GetElapsedTime(ended, returned());
-        // Promptly after the grace: a sleep that missed the end would return at DefaultMaxHold.
-        Assert.InRange(held, Grace - TimeSpan.FromMilliseconds(20), Grace + Prompt);
+        // Not before the grace, and because of the end, not the max hold. The held sleep reads the remote every 4 ms and
+        // returns at the first read past LastEnd + grace, so anything beyond that is the sleeper (or this thread, before
+        // it published) not running: a full Libs run once kept it 2.4 s, so the upper bound is the max hold's, not a
+        // scheduling margin.
+        Assert.True(held >= Grace - TimeSpan.FromMilliseconds(20) && held < MissedEndHold - Patience,
+            $"held {held.TotalMilliseconds:F0} ms after the end (grace {Grace.TotalMilliseconds:F0} ms, max hold " +
+            $"{MissedEndHold.TotalSeconds:F0} s); published {published.TotalMilliseconds:F0} ms after the end; GC pauses " +
+            $"meanwhile {(GC.GetTotalPauseDuration() - pausedBefore).TotalMilliseconds:F0} ms");
         Assert.False(stall.IsHolding);
         Assert.Equal([true, false], reports);
     }

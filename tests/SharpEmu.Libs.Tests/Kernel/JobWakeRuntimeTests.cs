@@ -60,7 +60,8 @@ public sealed class JobWakeRuntimeTests
         const int Worker = 42;
         var bit = 1UL << Worker;
         var watch = Stopwatch.StartNew();
-        var waiter = Task.Run(() => JobWakeRuntime.Wait<FixedWork>(Worker, Generation(), 10_000_000, null));
+        using var cleanup = new WakeOnExit(bit);
+        var waiter = StartWaiter(() => JobWakeRuntime.Wait<FixedWork>(Worker, Generation(), 10_000_000, null));
         WaitForSleeper(bit);
         Assert.Equal(bit, Pollers() & bit);
 
@@ -90,7 +91,8 @@ public sealed class JobWakeRuntimeTests
 
         const int Worker = 45;
         var bit = 1UL << Worker;
-        var waiter = Task.Run(() => JobWakeRuntime.Wait(Worker, Generation(), 10_000_000, (FixedWork?)new FixedWork(0)));
+        using var cleanup = new WakeOnExit(bit);
+        var waiter = StartWaiter(() => JobWakeRuntime.Wait(Worker, Generation(), 10_000_000, (FixedWork?)new FixedWork(0)));
         WaitForSleeper(bit);
         Assert.Equal(0UL, Pollers() & bit);
         Assert.Equal(1, JobWakeRuntime.Wake(bit, 1, Everyone));
@@ -107,8 +109,9 @@ public sealed class JobWakeRuntimeTests
         }
 
         const ulong Pair = (1UL << 43) | (1UL << 44);
+        using var cleanup = new WakeOnExit(Pair);
         var waiters = new[] { 43, 44 }
-            .Select(worker => Task.Run(() => JobWakeRuntime.Wait<FixedWork>(worker, Generation(), 10_000_000, null)))
+            .Select(worker => StartWaiter(() => JobWakeRuntime.Wait<FixedWork>(worker, Generation(), 10_000_000, null)))
             .ToArray();
         WaitForSleeper(Pair);
 
@@ -159,6 +162,30 @@ public sealed class JobWakeRuntimeTests
     private static ulong Pollers() => (ulong)Marshal.ReadInt64((nint)JobWakeRuntime.PollersAddress);
 
     private static int BitCount(ulong value) => System.Numerics.BitOperations.PopCount(value);
+
+    // A waiter blocks its thread for up to its timeout, so it gets a thread of its own: as a thread-pool item it waited
+    // for the pool to inject a thread, which a full parallel run saturated by other blocking tests took past the 5 s
+    // WaitForSleeper allows ("the waiter never went to sleep").
+    private static Task<JobWakeRuntime.WaitOutcome> StartWaiter(Func<JobWakeRuntime.WaitOutcome> wait) =>
+        Task.Factory.StartNew(wait, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    // Wakes the test's workers when it ends, pass or fail: a waiter left asleep sits in the process-wide sleeper mask for
+    // its 10 s timeout, and the next test's wake over every other worker's bit found it (after AWakeStopsAtItsCount gave
+    // up on its late waiters, AWakeEnds... saw "Expected 0, Actual 2").
+    private readonly struct WakeOnExit(ulong bits) : IDisposable
+    {
+        public void Dispose()
+        {
+            var watch = Stopwatch.StartNew();
+            while ((Sleepers() & bits) != 0 && watch.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                JobWakeRuntime.Wake(bits, MaximumWorkerCount, Everyone);
+                Thread.Sleep(1);
+            }
+        }
+    }
+
+    private const long MaximumWorkerCount = JobWakeRuntime.MaximumWorkers;
 
     private static void WaitForSleeper(ulong bits)
     {

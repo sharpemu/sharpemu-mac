@@ -43,11 +43,15 @@ public sealed class MediaFramePlaybackTests
             Thread.Sleep(1);
         }
 
-        throw new TimeoutException("The decoder did not produce a frame.");
+        throw new TimeoutException($"The decoder did not produce a frame: {playback.DescribeState()}");
     }
 
-    [Fact]
-    public void FirstFrameWaitsUntilPresentationStarts()
+    // pollDelayMs stands for the test thread being held up after it started the clock (a full Libs run froze this
+    // process for seconds): past the movie's end, a poll swaps in frame 2 and finds its time over in the same call.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1100)]
+    public void FirstFrameWaitsUntilPresentationStarts(int pollDelayMs)
     {
         using var playback = new MediaFramePlayback(new SequenceDecoder(1, 2));
 
@@ -62,7 +66,37 @@ public sealed class MediaFramePlaybackTests
         Assert.True(playback.TryGetFrame(true, out held, out advanced));
         Assert.False(advanced);
         Assert.Equal(1, held[0]);
-        Assert.Equal(2, WaitForAdvancedFrame(playback)[0]);
+        Thread.Sleep(pollDelayMs);
+        AssertMovesOnFromTheFirstFrame(playback, lastFrame: 2);
+    }
+
+    // Once presentation started, playback leaves the first frame: it shows a later one, or, when the poll came after the
+    // movie's whole duration (a frame the clock has passed is never shown, the last one included), it has finished.
+    private static void AssertMovesOnFromTheFirstFrame(MediaFramePlayback playback, byte lastFrame)
+    {
+        var duration = lastFrame * (double)playback.FramesPerSecondDenominator / playback.FramesPerSecondNumerator;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (playback.TryGetFrame(true, out var frame, out var advanced))
+            {
+                if (advanced)
+                {
+                    Assert.InRange(frame[0], (byte)2, lastFrame);
+                    return;
+                }
+            }
+            else
+            {
+                Assert.True(playback.IsFinished, playback.DescribeState());
+                Assert.True(playback.PlaybackProgress.Seconds >= duration, playback.DescribeState());
+                return;
+            }
+
+            Thread.Sleep(1);
+        }
+
+        throw new TimeoutException($"Playback stayed on its first frame: {playback.DescribeState()}");
     }
 
     [Fact]
@@ -120,7 +154,7 @@ public sealed class MediaFramePlaybackTests
             Thread.Sleep(1);
         }
 
-        throw new TimeoutException("The decoder did not produce a frame.");
+        throw new TimeoutException($"The decoder did not produce a frame: {playback.DescribeState()}");
     }
 
     private static byte[] WaitForGuestFrame(
@@ -143,7 +177,7 @@ public sealed class MediaFramePlaybackTests
             Thread.Sleep(1);
         }
 
-        throw new TimeoutException("The decoder did not produce the requested guest frame.");
+        throw new TimeoutException($"The decoder did not produce the requested guest frame: {playback.DescribeState()}");
     }
 
     private sealed class SequenceDecoder(params byte[] values) : IMediaFrameDecoder

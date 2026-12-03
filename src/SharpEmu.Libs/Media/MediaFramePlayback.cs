@@ -527,5 +527,26 @@ internal sealed class MediaFramePlayback : IDisposable
         }
     }
 
+    /// <summary>
+    /// The state a frame wait depends on, for a test's failure message: whether the decoder produced the frame (queued,
+    /// decoded count, its thread) or the clock has not reached it (which clock, and where it stands).
+    /// </summary>
+    internal string DescribeState()
+    {
+        lock (_gate)
+        {
+            var audioRunning = GuestAudioClock.IsRunning;
+            return $"current={_currentFrameIndex} queued={_decodedFrames.Count} " +
+                   $"next_queued={(_decodedFrames.Count > 0 ? _decodedFrames.Peek().Index : -1)} " +
+                   $"decoded={_nextDecodedFrameIndex} decoder_completed={_decoderCompleted} " +
+                   $"decoder_thread={_decoderThread.ThreadState} free_buffers={_freeBuffers.Count} " +
+                   $"finished={_finished} paused={_paused} clock_started={_playbackClockStarted} " +
+                   $"target={CurrentTargetFrameIndexLocked()} playback_s={CurrentPlaybackSecondsLocked():F3} " +
+                   $"wall_s={(_playbackClockStarted ? CurrentWallPlaybackSecondsLocked() : 0):F3} " +
+                   $"follows_audio={_followGuestAudioClock && audioRunning} audio_running={audioRunning} " +
+                   $"audio_played_s={GuestAudioClock.PlayedSeconds:F3} audio_start_s={_audioStartSeconds:F3}";
+        }
+    }
+
     private readonly record struct DecodedFrame(long Index, byte[] Pixels);
 }
