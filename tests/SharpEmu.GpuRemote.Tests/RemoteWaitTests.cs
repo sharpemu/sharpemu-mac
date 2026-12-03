@@ -25,8 +25,16 @@ public sealed unsafe class RemoteWaitTests
         {
             *word = 5;
             var watch = Stopwatch.StartNew();
-            Assert.False(RemoteWait.Wait(word, 5, 20_000_000));
-            Assert.InRange(watch.ElapsedMilliseconds, 15, 2_000);
+            // Wait's contract lets a wait end early with the word unchanged (an interrupted kernel wait; callers
+            // re-check), and a loaded machine produced one. What must hold with nothing changing: asked again, the
+            // waiter gets its timeout, and never before the time it asked for.
+            var early = 0;
+            while (RemoteWait.Wait(word, 5, 20_000_000))
+            {
+                Assert.True(++early <= 100, $"{early} waits in a row ended early with the word unchanged ({watch.ElapsedMilliseconds} ms).");
+            }
+
+            Assert.InRange(watch.ElapsedMilliseconds, 15, 10_000);
             Assert.True(RemoteWait.Wait(word, 4, 20_000_000));
             Assert.False(RemoteWait.Wait(word, 5, 0));
         }
