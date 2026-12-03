@@ -226,6 +226,34 @@ public sealed unsafe class RemoteGuestAddressSpaceTests : IDisposable
         GuestReadContext.Reset();
         Assert.Single(lines);
         Assert.EndsWith("reader=unnamed prefetch_job=41", lines[0]);
+
+        // A walker registered once per walk is asked for its packet only when a read fails, and a read made while a
+        // shader's resources are materialized needs no reader name of its own.
+        lines.Clear();
+        var walker = new WalkedPacket { Packet = 0x5_0270_0000 };
+        GuestReadContext.SetPacketSource(walker);
+        walker.Packet = 0x5_0270_6748;
+        using (GuestReadContext.EnterShader(0xABCD, "Vertex"))
+        {
+            Span<byte> third = stackalloc byte[4];
+            Assert.False(_space.TryRead(_guest.Address + SharedGuestMemory.ViewBytes, third));
+        }
+
+        GuestReadContext.Reset();
+        Assert.Single(lines);
+        Assert.EndsWith("reader=resource-read shader=0x000000000000ABCD stage=Vertex queue=3 submit=78 packet=0x0000000502706748", lines[0]);
+    }
+
+    private sealed class WalkedPacket : IGuestReadPacketSource
+    {
+        public ulong Packet;
+
+        public void CurrentPacket(out int queue, out ulong submission, out ulong packet)
+        {
+            queue = 3;
+            submission = 78;
+            packet = Packet;
+        }
     }
 
     // A word line fill that misses and the word read after it are one report, so the cap counts requests; past the cap

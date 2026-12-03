@@ -629,7 +629,6 @@ internal sealed partial class ShaderProgramCache
 
     private bool ReadGuestWord(ulong address, out uint word)
     {
-        using var reader = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterDefaultReader("resource-word");
         var read = _host.TryReadGuestWord(address, out word);
         ReadLog?.Word(address, read, word);
         return read;
@@ -637,7 +636,6 @@ internal sealed partial class ShaderProgramCache
 
     private bool ReadCleanGuestWord(ulong address, out uint word)
     {
-        using var reader = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterDefaultReader("resource-clean-word");
         var read = _host.TryReadCleanGuestWord(address, out word);
         ReadLog?.Word(address, read, word);
         return read;
@@ -645,7 +643,6 @@ internal sealed partial class ShaderProgramCache
 
     private bool ReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean)
     {
-        using var reader = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterDefaultReader("resource-bytes");
         var read = _host.TryReadResidentGuestBytes(address, destination, clean);
         ReadLog?.Bytes(address, read, destination);
         return read;

@@ -20,6 +20,7 @@ public static class GuestReadContext
     [ThreadStatic] private static int t_queue;
     [ThreadStatic] private static ulong t_submission;
     [ThreadStatic] private static ulong t_packet;
+    [ThreadStatic] private static IGuestReadPacketSource? t_packetSource;
     [ThreadStatic] private static long t_job;
     // The last line fill on this thread that found no memory, for the word read that follows it (one report for both).
     [ThreadStatic] private static ulong t_lineMissAddress;
@@ -58,10 +59,6 @@ public static class GuestReadContext
         return scope;
     }
 
-    /// <summary>Names the reader only when none is set: a reader that knows more (an outer scope) keeps its name.</summary>
-    public static Scope EnterDefaultReader(string reader) =>
-        t_reader is null ? EnterReader(reader) : default;
-
     /// <summary>Names the shader whose resources the reads inside the scope serve; the previous one comes back at its end.</summary>
     public static Scope EnterShader(ulong hash, string? stage)
     {
@@ -85,13 +82,20 @@ public static class GuestReadContext
         return scope;
     }
 
-    /// <summary>The packet the command-stream thread walks now.</summary>
+    /// <summary>The packet the command-stream thread walks now, as explicit values.</summary>
     public static void SetPacket(int queue, ulong submission, ulong packet)
     {
+        t_packetSource = null;
         t_queue = queue + 1;
         t_submission = submission;
         t_packet = packet;
     }
+
+    /// <summary>
+    /// The walker whose current packet this thread's reads serve. Set once per walk, not per packet: the walker
+    /// already keeps its packet address, and only a failed read asks for it.
+    /// </summary>
+    public static void SetPacketSource(IGuestReadPacketSource? source) => t_packetSource = source;
 
     /// <summary>The prefetch job this thread resolves now, or -1 for none.</summary>
     public static void SetJob(long job) => t_job = job + 1;
@@ -124,7 +128,8 @@ public static class GuestReadContext
     /// <summary>The context as report fields: reader, shader, stage, then queue/submit/packet or job, whichever is set.</summary>
     public static string Describe()
     {
-        var text = $"reader={t_reader ?? "unnamed"}";
+        // A read made while a shader's resources are materialized needs no name of its own on the hot path.
+        var text = $"reader={t_reader ?? (t_shaderHash != 0 ? "resource-read" : "unnamed")}";
         if (t_shaderHash != 0)
         {
             text += $" shader=0x{t_shaderHash:X16}";
@@ -138,6 +143,11 @@ public static class GuestReadContext
         if (t_job != 0)
         {
             text += $" prefetch_job={t_job - 1}";
+        }
+        else if (t_packetSource is { } source)
+        {
+            source.CurrentPacket(out var queue, out var submission, out var packet);
+            text += $" queue={queue} submit={submission} packet=0x{packet:X16}";
         }
         else if (t_queue != 0)
         {
@@ -156,6 +166,7 @@ public static class GuestReadContext
         t_shaderStage = null;
         t_queue = 0;
         t_submission = t_packet = 0;
+        t_packetSource = null;
         t_job = 0;
         t_lineMissAddress = t_lineMissSize = 0;
     }
@@ -205,4 +216,10 @@ public static class GuestReadContext
             }
         }
     }
+}
+
+/// <summary>A command-stream walker that can say which packet it walks now (GuestReadContext.SetPacketSource).</summary>
+public interface IGuestReadPacketSource
+{
+    void CurrentPacket(out int queue, out ulong submission, out ulong packet);
 }
