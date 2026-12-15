@@ -23,7 +23,10 @@ internal sealed unsafe class SceneRig : IDisposable
 {
     private const BindingFlags Statics = BindingFlags.Static | BindingFlags.NonPublic;
 
-    private static readonly FieldInfo HeaderTable = typeof(AgcExports).GetField("_shaderHeadersByCode", Statics)!;
+    // Registered as the split's GPU process mirrors a registration (code to header address): the registry captures the
+    // header from scene memory on the first draw. The create export's own table holds captured snapshots instead.
+    private static readonly FieldInfo HeaderTable = typeof(AgcExports).GetField("_mirroredShaderHeaders", Statics)!;
+    private static readonly FieldInfo SnapshotTable = typeof(AgcExports).GetField("_shaderHeadersByCode", Statics)!;
     private static readonly FieldInfo FatalHook = typeof(SharpEmu.Libs.Gpu.Scheduling.GpuFatal).GetField("OnFatal", Statics)!;
     private static readonly FieldInfo[] BackendFields =
         new[] { "_factory", "_backendName", "_instance" }.Select(name => typeof(GuestGpu).GetField(name, Statics)!).ToArray();
@@ -105,6 +108,8 @@ internal sealed unsafe class SceneRig : IDisposable
 
     private static ConcurrentDictionary<ulong, ulong> Headers => (ConcurrentDictionary<ulong, ulong>)HeaderTable.GetValue(null)!;
 
+    private static System.Collections.IDictionary Snapshots => (System.Collections.IDictionary)SnapshotTable.GetValue(null)!;
+
     /// <summary>
     /// Places a program in guest memory and registers its AGC shader header, as
     /// sceAgcCreateShader leaves it: code size, user-data block and input semantics.
@@ -126,6 +131,7 @@ internal sealed unsafe class SceneRig : IDisposable
         BitConverter.TryWriteBytes(header.AsSpan(0x50), (ushort)(inputSemantics?.Length ?? 0));
         var headerAddress = Memory.Upload(header, 16);
         Headers[codeAddress] = headerAddress;
+        Snapshots.Remove(codeAddress);
         _registeredShaders.Add(codeAddress);
         return codeAddress;
     }
@@ -255,6 +261,7 @@ internal sealed unsafe class SceneRig : IDisposable
             foreach (var code in _registeredShaders)
             {
                 Headers.TryRemove(code, out _);
+                Snapshots.Remove(code);
             }
 
             FatalHook.SetValue(null, _savedFatal);
