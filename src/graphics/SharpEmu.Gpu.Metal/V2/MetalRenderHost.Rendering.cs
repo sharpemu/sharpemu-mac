@@ -1606,19 +1606,29 @@ internal sealed partial class MetalRenderHost
     public void SetDynamicState(in DynamicDrawState state)
     {
         _dynamicState = state;
-        // The shared state's depth clamp (upstream b72ec2421): the viewport's own depth bounds, or none when the guest
-        // sets DB_RENDER_OVERRIDE2.DISABLE_VIEWPORT_CLAMP. Metal keeps fragment depth inside the viewport's [znear, zfar]
-        // clamped to [0, 1] (HostViewport), which is the clamped case for a viewport inside [0, 1]; a clamp reaching
-        // outside [0, 1] cannot be honoured, so it is counted and reported (port: B4 metal-render-state).
-        if (state.DepthClampMin < 0f || state.DepthClampMax > 1f)
+        if (DepthClampIsUnhonoured(in state, _renderingState.DepthFormat))
         {
             Interlocked.Increment(ref _unhonouredDepthClamps);
             MetalV2Diagnostics.WarnOnce(
                 "depth-clamp-outside-unit",
-                $"Metal clamps fragment depth to [0, 1]; a draw asks for depth clamped to [{state.DepthClampMin}, {state.DepthClampMax}] " +
-                $"(viewport depth {state.ViewportMinDepth}..{state.ViewportMaxDepth}); counted in unhonoured_depth_clamps.");
+                $"Metal clamps fragment depth to [0, 1]; a draw on a float depth target asks for depth clamped to " +
+                $"[{state.DepthClampMin}, {state.DepthClampMax}] (viewport depth {state.ViewportMinDepth}..{state.ViewportMaxDepth}): " +
+                "fragment depth outside [0, 1] is clamped to it instead; counted in unhonoured_depth_clamps.");
         }
     }
+
+    /// <summary>
+    /// Whether Metal cannot honour the draw's depth clamp (upstream b72ec2421: PA_SC_VPORT_ZMIN/ZMAX, or none under
+    /// DB_RENDER_OVERRIDE2.DISABLE_VIEWPORT_CLAMP). The shared host transform puts the guest's depth on the host viewport
+    /// range, which is the clamp range intersected with [0, 1], and Metal clamps there. Measured on Apple silicon (M4):
+    /// Metal clamps rasterised and shader-written fragment depth to [0, 1] whatever the viewport's znear/zfar, clamps a
+    /// clear depth to [0, 1], and drops the sign of a stored float depth when a render pass loads it, so no Metal state
+    /// keeps a depth outside [0, 1]. A unorm target cannot hold one either (the DB saturates it), so the clamp is exact
+    /// there and for any clamp inside [0, 1]; only a float target with a clamp reaching outside [0, 1] can differ.
+    /// </summary>
+    internal static bool DepthClampIsUnhonoured(in DynamicDrawState state, GpuFormat depthFormat) =>
+        depthFormat is GpuFormat.D32Sfloat or GpuFormat.D32SfloatS8Uint &&
+        (state.DepthClampMin < 0f || state.DepthClampMax > 1f);
 
     private static long _unhonouredDepthClamps;
 
