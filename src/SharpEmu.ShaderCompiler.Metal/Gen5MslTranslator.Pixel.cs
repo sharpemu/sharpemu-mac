@@ -173,7 +173,11 @@ public static partial class Gen5MslTranslator
 
             if (instruction.Opcode.StartsWith("ImageAtomic", StringComparison.Ordinal))
             {
-                return TryEmitImageAtomic(instruction, image, texture, imageClass, out error);
+                // An integer atomic on an R8_UINT image is a locked byte read-modify-write (ImageAtomicLocks).
+                return resourceIndex >= 0 && resourceIndex < _request.Resources.Info.Images.Count &&
+                    _request.Resources.Info.Images[resourceIndex].ConversionFormat == GuestImageFormat.Format8Uint
+                    ? TryEmitByteImageAtomic(instruction, image, texture, imageClass, out error)
+                    : TryEmitImageAtomic(instruction, image, texture, imageClass, out error);
             }
 
             if ((flags & Gen5ImageOp.Store) != 0)
@@ -554,29 +558,7 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            // The address is bounds-checked like a store: Metal leaves an atomic on
-            // an out-of-range texel undefined, so an invalid guest address drops.
-            var spatial = new string[imageClass.SpatialComponents];
-            var guards = new List<string>(4);
-            for (var component = 0; component < spatial.Length; component++)
-            {
-                spatial[component] = Temp("int", $"as_type<int>({ImageIntegerAddress(image, component)})");
-                guards.Add($"{spatial[component]} >= 0");
-                guards.Add($"{spatial[component]} < (int){ImageExtentQuery(texture, imageClass, component, null)}");
-            }
-
-            var layerArgument = string.Empty;
-            if (imageClass.Arrayed)
-            {
-                var layer = Temp("int", $"as_type<int>({ImageIntegerAddress(image, imageClass.SpatialComponents)})");
-                guards.Add($"{layer} >= 0");
-                guards.Add($"{layer} < (int){texture}.get_array_size()");
-                layerArgument = $", (uint){layer}";
-            }
-
-            var coordinate = spatial.Length == 1
-                ? $"uint2((uint){spatial[0]}, 0u)"
-                : $"{imageClass.IntegerCoordinateType}({string.Join(", ", spatial.Select(part => $"(uint){part}"))})";
+            var (spatial, guards, coordinate, layerArgument) = ImageAtomicAddress(image, texture, imageClass);
             var data = Temp("uint", $"v[{image.VectorData}]");
             // IMAGE_ATOMIC_CMPSWAP and FCMPSWAP read the new value from VDATA and
             // the comparator from the register after it. VDATA is an 8-bit field,
@@ -671,6 +653,37 @@ public static partial class Gen5MslTranslator
             _indent--;
             Line("}");
             return true;
+        }
+
+        // The address is bounds-checked like a store: Metal leaves an atomic on
+        // an out-of-range texel undefined, so an invalid guest address drops.
+        private (string[] Spatial, List<string> Guards, string Coordinate, string LayerArgument) ImageAtomicAddress(
+            Gen5ImageControl image,
+            string texture,
+            MslImageClass imageClass)
+        {
+            var spatial = new string[imageClass.SpatialComponents];
+            var guards = new List<string>(4);
+            for (var component = 0; component < spatial.Length; component++)
+            {
+                spatial[component] = Temp("int", $"as_type<int>({ImageIntegerAddress(image, component)})");
+                guards.Add($"{spatial[component]} >= 0");
+                guards.Add($"{spatial[component]} < (int){ImageExtentQuery(texture, imageClass, component, null)}");
+            }
+
+            var layerArgument = string.Empty;
+            if (imageClass.Arrayed)
+            {
+                var layer = Temp("int", $"as_type<int>({ImageIntegerAddress(image, imageClass.SpatialComponents)})");
+                guards.Add($"{layer} >= 0");
+                guards.Add($"{layer} < (int){texture}.get_array_size()");
+                layerArgument = $", (uint){layer}";
+            }
+
+            var coordinate = spatial.Length == 1
+                ? $"uint2((uint){spatial[0]}, 0u)"
+                : $"{imageClass.IntegerCoordinateType}({string.Join(", ", spatial.Select(part => $"(uint){part}"))})";
+            return (spatial, guards, coordinate, layerArgument);
         }
 
         // Reads the texel, derives the replacement from what it observed and swaps

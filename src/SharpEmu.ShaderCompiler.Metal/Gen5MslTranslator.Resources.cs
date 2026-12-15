@@ -29,22 +29,6 @@ public static partial class Gen5MslTranslator
         return source.ToString();
     }
 
-    // Shared resource features upstream added for the SPIR-V translator that have no MSL lowering or Metal binding yet.
-    // A program that needs one is refused here: comparing with a wrong function or binding a lock buffer as a texture
-    // array would draw wrong without a word.
-    // - DescriptorBindingKind.ImageAtomicLocks: an R8_UINT image atomic as a read-modify-write under a lock buffer.
-    private static bool RefusesUnportedResourceFeatures(ShaderCompileRequest request, out string error)
-    {
-        if (request.Bindings.Find(DescriptorBindingKind.ImageAtomicLocks) is not null)
-        {
-            error = "an 8-bit image atomic through a lock buffer (ImageAtomicLocks) has no MSL lowering yet";
-            return false;
-        }
-
-        error = string.Empty;
-        return true;
-    }
-
     public static bool TryCompileProgram(
         ShaderCompileRequest request,
         out Gen5MslShader shader,
@@ -83,10 +67,6 @@ public static partial class Gen5MslTranslator
             return false;
         }
 
-        if (!RefusesUnportedResourceFeatures(request, out error))
-        {
-            return false;
-        }
         try
         {
             BindingLayoutValidator.Validate(
@@ -389,6 +369,9 @@ public static partial class Gen5MslTranslator
                         break;
                     case DescriptorBindingKind.CallMarks:
                         _hasCallMarks = true;
+                        break;
+                    case DescriptorBindingKind.ImageAtomicLocks:
+                        // The byte image atomics lock pair-lock slots (Gen5MslTranslator.ByteImageAtomics.cs).
                         break;
                     default:
                         DeclareImageClass(binding, info);
