@@ -16,7 +16,7 @@ public static partial class Gen5MslTranslator
         private bool BeginLiteralPackedFormatLoad(FormatMemory memory, string address, uint word3,
             uint vectorData, uint componentCount)
         {
-            if (!Gfx10UnifiedFormat.TryDecode((word3 >> 12) & 0x7Fu, out var dataFormat, out var numberFormat) ||
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer((word3 >> 12) & 0x7Fu, out var dataFormat, out var numberFormat) ||
                 Gfx10UnifiedFormat.HasWholeDwordComponents(dataFormat)) return false;
             var present = Gfx10UnifiedFormat.ComponentCount(dataFormat);
             if (present == 0) return false;

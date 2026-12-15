@@ -1177,7 +1177,7 @@ public static partial class Gen5MslTranslator
 
             var mask = DeviceAddressPaging.AddressMask;
             if (isFormatStore && d16.Enabled && control.Typed &&
-                !(Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out var d16DataFormat, out _) &&
+                !(Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out var d16DataFormat, out _) &&
                   Gfx10UnifiedFormat.ComponentCount(d16DataFormat) != 0))
             {
                 // A D16 store packs halves; no raw dword store stands in for its format.
@@ -1188,7 +1188,7 @@ public static partial class Gen5MslTranslator
             // A typed store whose format does not decode is a raw dword store, as on the bound path.
             if (isFormatStore &&
                 (!control.Typed ||
-                 (Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out var typedDataFormat, out _) &&
+                 (Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out var typedDataFormat, out _) &&
                   Gfx10UnifiedFormat.ComponentCount(typedDataFormat) != 0)))
             {
                 var word3 = Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));

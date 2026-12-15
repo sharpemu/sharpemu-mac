@@ -872,10 +872,23 @@ public static partial class Gen5MslTranslator
             // narrowed to the width its T# format gives (the map's bits 13-14, StoreComponentWidthCode) first, a signed
             // one sign-extended from it.
             var width = kind == "float" ? null : Temp("uint", $"(({map}) >> {StoreWidthCodeShift}u) & 3u");
+            // A float store to a 16-bit float format (RuntimeImageSwizzle.HalfFloatStoreBit, bit 12) keeps the
+            // console's range: a finite value beyond +-65504 stores +-65504, not the infinity Metal's conversion
+            // makes; infinity and NaN pass unchanged (upstream's SaturateToHalfRange).
+            var halfFloat = kind == "float"
+                ? Temp("bool", $"((({map}) >> {System.Numerics.BitOperations.TrailingZeroCount(RuntimeImageSwizzle.HalfFloatStoreBit)}u) & 1u) != 0u")
+                : null;
             for (var channel = 0u; channel < 4; channel++)
             {
                 var code = Temp("uint", $"((({map}) >> {channel * 3}u) & 7u) ^ {channel}u");
                 var raw = $"({code} < 4u ? {words}[{code} & 3u] : 0u)";
+                if (halfFloat is not null)
+                {
+                    var bits = Temp("uint", raw);
+                    var magnitude = Temp("uint", $"{bits} & 0x7FFFFFFFu");
+                    raw = $"(({halfFloat} && {magnitude} > 0x477FE000u && {magnitude} < 0x7F800000u) ? (({bits} & 0x80000000u) | 0x477FE000u) : {bits})";
+                }
+
                 components[channel] = width is null ? ImageTexelComponent(kind, raw) : NarrowStoreComponent(kind, raw, width, channel);
             }
         }
