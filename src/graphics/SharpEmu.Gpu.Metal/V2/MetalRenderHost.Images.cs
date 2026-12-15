@@ -241,6 +241,7 @@ internal sealed partial class MetalRenderHost
             _imageCache.NoteDepthClearValue(resolution.HtileAddress, depth.Target.State.DepthClearValue);
         }
 
+        MarkHtileStaleForBind(in depth, imageIdentifier);
         var image = _imageCache.GetImage(imageIdentifier);
         if (_dumpSnapshots)
         {

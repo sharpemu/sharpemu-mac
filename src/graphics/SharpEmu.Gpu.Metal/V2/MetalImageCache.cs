@@ -2116,6 +2116,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public bool FlushGpuWrites(ulong address, ulong size, MetalWritebackCause cause, bool written = false)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.GpuWriteFlush);
+        // HTile words of rendered depth are what the consumer reads (MetalImageCache.Htile.cs).
+        PublishStaleHtiles(address, size);
         if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size))
         {
             return false;

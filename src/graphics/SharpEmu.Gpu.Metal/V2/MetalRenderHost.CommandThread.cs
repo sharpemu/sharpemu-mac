@@ -374,7 +374,7 @@ internal sealed partial class MetalRenderHost
     {
         var size = (ulong)destination.Length;
         _commandThread!.WaitForPendingRange(address, size);
-        if (IsOwnedConcurrent(ConcurrentQuery.Word, address, size))
+        if (IsOwnedConcurrent(ConcurrentQuery.Word, address, size) || _imageCache.HasStaleHtile(address, size))
         {
             if (CommandThreadReadReasons)
             {

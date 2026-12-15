@@ -517,6 +517,7 @@ internal sealed partial class MetalImageCache
         StagedRanges?.OnHostWrite(address, size);
         var backed = _guestMemory.IsBacked(address, size);
         using var held = _lock.Hold();
+        ForgetHtileWordsLocked(address, size);
         InvalidatePreciseWrite(address, size, backed);
     }
 
@@ -1759,13 +1760,16 @@ internal sealed partial class MetalImageCache
         var address = description.Metadata.Range.Address;
         if (!_surfaceMetadata.TryGetValue(address, out var metadata))
         {
-            _surfaceMetadata.Add(address, new SurfaceMetadata
+            var registered = new SurfaceMetadata
             {
                 Kind = SurfaceMetadataKind.HTile,
                 ClearMask = RegisteredHtileClearMaskLocked(address, in description, "none"),
                 Size = description.Metadata.Range.Size,
-            });
+                SliceCount = description.Resources.Layers,
+            };
+            _surfaceMetadata.Add(address, registered);
             NoteHtileClearPendingLocked();
+            ApplyMaskedHtileDepthClearLocked(address, registered);
             return;
         }
 
@@ -1785,6 +1789,8 @@ internal sealed partial class MetalImageCache
         if (metadata.Kind == SurfaceMetadataKind.HTile)
         {
             metadata.Size = description.Metadata.Range.Size;
+            metadata.SliceCount = description.Resources.Layers;
+            ApplyMaskedHtileDepthClearLocked(address, metadata);
         }
     }
 
@@ -1850,6 +1856,12 @@ internal sealed partial class MetalImageCache
             NoteHtileClearPendingLocked();
         }
 
+        if (slice == 0 && found.Kind == SurfaceMetadataKind.HTile)
+        {
+            // Taken or replaced: a masked clear does not come back at the next registration (MetalImageCache.Htile.cs).
+            _maskedHtileDepthClears.Remove(address);
+        }
+
         return true;
     }
 
@@ -1869,6 +1881,7 @@ internal sealed partial class MetalImageCache
 
         var newlyClear = found.ClearMask != uint.MaxValue;
         found.ClearMask = uint.MaxValue;
+        _maskedHtileDepthClears.Remove(address);
         if (newlyClear && found.Kind == SurfaceMetadataKind.HTile)
         {
             NoteHtileClearPendingLocked();
@@ -1899,6 +1912,9 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
+        // The guest's words replace whatever the host would generate (MetalImageCache.Htile.cs).
+        found.ClearStale(uint.MaxValue);
+        _maskedHtileDepthClears.Remove(address);
         if (found.ClearMask == 0)
         {
             return false;
@@ -1916,6 +1932,10 @@ internal sealed partial class MetalImageCache
     {
         using var held = _lock.Hold();
         _unregisteredHtileStores.Remove(address);
+        if (_surfaceMetadata.TryGetValue(address, out var found) && found.Kind == SurfaceMetadataKind.HTile)
+        {
+            found.ClearStale(uint.MaxValue);
+        }
         if (SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile && _everHtileAddresses.Contains(address))
         {
             Console.Error.WriteLine($"[METAL-V2][HTILE] clear-codes htile=0x{address:X16}");
