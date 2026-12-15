@@ -221,7 +221,8 @@ public sealed class AgcCommandBufferChainTests
         ctx[CpuRegister.Rcx] = 0x2508;
 
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, AgcExports.AcbJump(ctx));
-        Assert.Equal(0x2F30_2508u, ReadUInt32(memory, FirstLinkAddress + 12));
+        // The always-chained control word (valid bit 23, chain bit 20, upstream 3b5896ee4) with policy 2 in bits 28-29.
+        Assert.Equal(0x2F90_2508u, ReadUInt32(memory, FirstLinkAddress + 12));
     }
 
     [Fact]

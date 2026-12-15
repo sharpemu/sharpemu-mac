@@ -3,14 +3,24 @@
 
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Images;
 
-public sealed class TextureOutsideGuestMemoryTests
+// The resident-level tests describe a backend whose image cache holds only resident levels (ImageRequestBuilders.PartialMipChains,
+// set by the Vulkan backend and by Metal unless SHARPEMU_METAL_V2_PARTIAL_MIP_CHAINS=0); the switch is process-wide, so this
+// class shares ImageRequestBuildersTests' collection, which toggles it too.
+[Collection(SchedulingStateCollection.Name)]
+public sealed class TextureOutsideGuestMemoryTests : IDisposable
 {
     private static readonly ShaderImageShape Shape = new(false, false, false, false, TextureNumericClass.Float);
+    private readonly bool _previousPartialMipChains = ImageRequestBuilders.PartialMipChains;
+
+    public TextureOutsideGuestMemoryTests() => ImageRequestBuilders.PartialMipChains = true;
+
+    public void Dispose() => ImageRequestBuilders.PartialMipChains = _previousPartialMipChains;
 
     // Horizon Zero Dawn binds a stale table entry whose T# points past guest GPU memory; it must bind as null.
     [Fact]

@@ -140,7 +140,19 @@ public sealed partial class GuestImageCacheTests
     {
         var words = RegisterWords.Texture(0x1_0000_0000, GuestPixelFormat.Bc1UNorm, 1024, 1024, GuestImageType.Color2DArray,
             GuestTileMode.Standard64KB, baseLevel: 4, lastLevel: 10, maxMip: 10, layers: 2);
-        var description = ImageRequestBuilders.Texture(words, StreamedShape with { Arrayed = true }).Request.Description;
+        // The image holds its resident levels only on a backend whose cache sizes images by FirstLevel (as the Vulkan
+        // backend sets, and Metal unless SHARPEMU_METAL_V2_PARTIAL_MIP_CHAINS=0); the switch is process-wide.
+        var previousPartialMipChains = ImageRequestBuilders.PartialMipChains;
+        ImageDescription description;
+        try
+        {
+            ImageRequestBuilders.PartialMipChains = true;
+            description = ImageRequestBuilders.Texture(words, StreamedShape with { Arrayed = true }).Request.Description;
+        }
+        finally
+        {
+            ImageRequestBuilders.PartialMipChains = previousPartialMipChains;
+        }
         Assert.True(description.HeldGuestSize < description.Data.Size / 2);
         Assert.True(description.HeldGuestRange.End > description.Data.Address + description.Data.Size / 2);
     }
