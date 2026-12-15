@@ -141,6 +141,13 @@ internal static class KernelClocks
 
     private static long ReadThreadCpuNanos()
     {
+        // macOS: CLOCK_THREAD_CPUTIME_ID under-reports translated threads ~40x under Rosetta 2
+        // (HostThreadTimes); Windows has no clock_gettime. Linux keeps the nanosecond clock.
+        if (!OperatingSystem.IsLinux() && HostThreadTimes.TryRead(out var user, out var system))
+        {
+            return (user + system) * 1_000L;
+        }
+
         if (TryHostClock(HostThreadCpuClockId, out var nanos))
         {
             return nanos;

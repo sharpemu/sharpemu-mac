@@ -713,8 +713,15 @@ public static class KernelSystemInfoExports
             }
 
             case RusageThread:
-                KernelClocks.TryGetTime(KernelClocks.ThreadCputime, out var seconds, out var nanoseconds);
-                WriteTimeval(buffer.AsSpan(0), seconds * 1_000_000 + nanoseconds / 1000);
+                // ru_utime and ru_stime of the calling thread, as FreeBSD fills them.
+                if (!HostThreadTimes.TryRead(out var userMicroseconds, out var systemMicroseconds))
+                {
+                    Console.Error.WriteLine("[LOADER][WARN] getrusage: RUSAGE_THREAD has no host source on this platform; returning EINVAL.");
+                    return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
+                }
+
+                WriteTimeval(buffer.AsSpan(0), userMicroseconds);
+                WriteTimeval(buffer.AsSpan(16), systemMicroseconds);
                 break;
             default:
                 return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
