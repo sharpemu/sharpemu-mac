@@ -3614,6 +3614,8 @@ public static partial class Gen5MslTranslator
                     return TryEmitDataSharePermute(instruction, control, out error);
                 case "DsNop":
                     return true;
+                case "DsBvhStackPush8Pop1RtnB32":
+                    return TryEmitBvhStack(instruction, control, out error);
                 case "DsWriteB8":
                 case "DsWriteB16":
                 case "DsWriteB8D16Hi":
