@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs;
+using SharpEmu.Logging;
 
 namespace SharpEmu.Core.Runtime;
 

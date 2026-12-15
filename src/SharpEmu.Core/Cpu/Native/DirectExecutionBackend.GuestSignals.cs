@@ -73,6 +73,13 @@ public sealed unsafe partial class DirectExecutionBackend
 	private readonly ConcurrentDictionary<ulong, GuestSignalThread> _guestSignalThreads = new();
 	private nint _guestSignalReturnStub;
 	private long _guestSignalDeliveries;
+	private long _guestSignalsUndelivered;
+
+	/// <summary>
+	/// Guest SIGSEGVs a guest handler was installed for but that this host could not deliver
+	/// (delivery is implemented for native Windows execution only; port item B11-2).
+	/// </summary>
+	internal long UndeliveredGuestSignalCount => Interlocked.Read(ref _guestSignalsUndelivered);
 
 	private sealed class GuestSignalThread
 	{
@@ -93,7 +100,13 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private bool TryDeliverGuestSignal(EXCEPTION_RECORD* exceptionRecord, void* contextRecord, ulong rip, ulong rsp)
 	{
-		if (!OperatingSystem.IsWindows() || exceptionRecord->ExceptionCode != StatusAccessViolation ||
+		if (!OperatingSystem.IsWindows())
+		{
+			ReportUndeliverableGuestSignal(exceptionRecord, rip);
+			return false;
+		}
+
+		if (exceptionRecord->ExceptionCode != StatusAccessViolation ||
 			exceptionRecord->NumberParameters < 2 || rip == StackCheckGuardValue || IsUnresolvedSentinel(rip) ||
 			IsUnresolvedSentinel((ulong)exceptionRecord->ExceptionAddress) ||
 			!KernelPosixCompatExports.TryGetSignalAction(GuestSigsegv, out var handler, out var flags) ||
@@ -198,6 +211,29 @@ public sealed unsafe partial class DirectExecutionBackend
 		}
 
 		return true;
+	}
+
+	// Delivery builds a Win64 CONTEXT-based frame and a kernel32 return stub, so it only runs
+	// on native Windows execution. Elsewhere a guest that installed a SIGSEGV handler expects it
+	// to run on this fault; it never will, so say so (first few, then powers of two) and count it
+	// instead of letting the fault fall through as if no handler existed.
+	private void ReportUndeliverableGuestSignal(EXCEPTION_RECORD* exceptionRecord, ulong rip)
+	{
+		if (exceptionRecord->ExceptionCode != StatusAccessViolation ||
+			!KernelPosixCompatExports.TryGetSignalAction(GuestSigsegv, out var handler, out _))
+		{
+			return;
+		}
+
+		var count = Interlocked.Increment(ref _guestSignalsUndelivered);
+		if (count <= 4 || (count & (count - 1)) == 0)
+		{
+			var address = exceptionRecord->NumberParameters >= 2 ? exceptionRecord->ExceptionInformation[1] : 0;
+			Console.Error.WriteLine(
+				$"[LOADER][ERROR] Guest SIGSEGV handler 0x{handler:X16} is not called on this host " +
+				$"(guest signal delivery is implemented for native Windows execution only), undelivered #{count}: " +
+				$"rip=0x{rip:X16} address=0x{address:X16}");
+		}
 	}
 
 	private bool TryCompleteGuestSignalReturn(EXCEPTION_RECORD* exceptionRecord, void* contextRecord, ulong rip)
@@ -348,6 +384,11 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		_ = SetXStateFeaturesMask(contextRecord, mask | XstateMaskAvx);
 	}
+
+	// Upstream declares this next to its stack-bounds code, which the fork moved into the Windows
+	// execution platform (WindowsStackBounds); delivery above is Windows-only, so it stays here.
+	[DllImport("kernel32.dll", ExactSpelling = true)]
+	private static extern void GetCurrentThreadStackLimits(out ulong lowLimit, out ulong highLimit);
 
 	[DllImport("kernel32.dll", ExactSpelling = true)]
 	private static extern void* LocateXStateFeature(void* context, uint featureId, out uint length);
