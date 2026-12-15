@@ -120,12 +120,14 @@ public sealed class FileTimestampTests
             context[CpuRegister.Rdi] = PathAddress;
             context[CpuRegister.Rsi] = TimesAddress;
 
+            // Fork divergence (kept): utimes on a read-only mount reports EROFS like FreeBSD's ufs_setattr on MNT_RDONLY,
+            // where upstream returns OK; either way the file times stay untouched.
             memory.WriteCString(PathAddress, $"{looseMount}/DATA.BIN");
-            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, KernelMemoryCompatExports.KernelUtimes(context));
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_EROFS, KernelMemoryCompatExports.KernelUtimes(context));
             Assert.Equal(shipped, File.GetLastWriteTimeUtc(loosePath));
 
             memory.WriteCString(PathAddress, $"{archiveMount}/data/level.bin");
-            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, KernelMemoryCompatExports.KernelUtimes(context));
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_EROFS, KernelMemoryCompatExports.KernelUtimes(context));
 
             memory.WriteCString(PathAddress, $"{archiveMount}/data/missing.bin");
             Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND, KernelMemoryCompatExports.KernelUtimes(context));
