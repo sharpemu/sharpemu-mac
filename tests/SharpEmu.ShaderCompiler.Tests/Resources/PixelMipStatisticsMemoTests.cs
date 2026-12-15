@@ -35,6 +35,11 @@ public sealed class PixelMipStatisticsMemoTests
         return (snapshot, specialization);
     }
 
+    // A memo hit whose statistics fields moved carries them in MipStatistics over the memo's image words.
+    private static bool Enabled(ResourceSnapshot snapshot) =>
+        ((snapshot.MipStatistics?[0] ?? ResourceSnapshot.MipStatisticsOf(snapshot.Images[0][5], snapshot.Images[0][6])) &
+         ResourceSnapshot.MipStatisticsEnabled) != 0;
+
     private static TestWordMemory SampledImages() => new()
     {
         Words = [
@@ -57,13 +62,19 @@ public sealed class PixelMipStatisticsMemoTests
             var memory = SampledImages();
             var plan = PixelPlan();
             memory.Words[5] = startsEnabled ? ResourceSnapshot.MipStatisticsEnableWordMask : 0;
-            Assert.Equal(startsEnabled, Evaluate(plan, memory, tablePhase).Specialization.Images[0].MipStatistics);
+            // The fork records MIP_STATS_ENABLE in the snapshot and reads it at run time, so the bit never
+            // specializes the program (ResourceMaterializer.RecordsMipStatistics is eligibility only).
+            var before = Evaluate(plan, memory, tablePhase);
+            Assert.Equal(startsEnabled, Enabled(before.Snapshot));
             memory.Words[5] ^= ResourceSnapshot.MipStatisticsEnableWordMask;
             var cached = Evaluate(plan, memory, tablePhase);
             var fresh = Evaluate(PixelPlan(), memory, tablePhase, fresh: true);
             Assert.Empty(cached.Specialization.ImageDescriptorGroups);
-            Assert.Equal(!startsEnabled, fresh.Specialization.Images[0].MipStatistics);
+            Assert.Equal(!startsEnabled, Enabled(cached.Snapshot));
+            Assert.Equal(!startsEnabled, Enabled(fresh.Snapshot));
             Assert.Equal(fresh.Specialization, cached.Specialization);
+            Assert.Equal(before.Specialization, cached.Specialization);
+            Assert.True(ResourceMaterializer.ApplyTo(plan, cached.Specialization).Info.Images[0].MipStatistics);
 
             memory.Words[6] = 37;
             var slotChange = Evaluate(plan, memory, tablePhase);
@@ -91,9 +102,9 @@ public sealed class PixelMipStatisticsMemoTests
             memory.Words[5] = ResourceSnapshot.MipStatisticsEnableWordMask;
             Assert.Same(off.Specialization, Evaluate(plan, memory, tablePhase).Specialization);
             ResourceMaterializer.RecordMipStatistics = true;
-            Assert.True(Evaluate(plan, memory, tablePhase).Specialization.Images[0].MipStatistics);
+            Assert.True(ResourceMaterializer.ApplyTo(plan, Evaluate(plan, memory, tablePhase).Specialization).Info.Images[0].MipStatistics);
             ResourceMaterializer.RecordMipStatistics = false;
-            Assert.False(Evaluate(plan, memory, tablePhase).Specialization.Images[0].MipStatistics);
+            Assert.False(ResourceMaterializer.ApplyTo(plan, Evaluate(plan, memory, tablePhase).Specialization).Info.Images[0].MipStatistics);
         }
         finally
         {
