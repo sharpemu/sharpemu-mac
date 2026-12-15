@@ -103,7 +103,10 @@ internal sealed unsafe class SceneRig : IDisposable
 
     public MetalRenderHost Host { get; }
 
-    private static ConcurrentDictionary<ulong, ulong> Headers => (ConcurrentDictionary<ulong, ulong>)HeaderTable.GetValue(null)!;
+    // Code address to the header snapshot sceAgcCreateShader captures (AgcExports._shaderHeadersByCode; it held the bare
+    // header address before the upstream sync ae261989d).
+    private static ConcurrentDictionary<ulong, SharpEmu.Libs.Gpu.Pipelines.ShaderDescriptorSnapshot> Headers =>
+        (ConcurrentDictionary<ulong, SharpEmu.Libs.Gpu.Pipelines.ShaderDescriptorSnapshot>)HeaderTable.GetValue(null)!;
 
     /// <summary>
     /// Places a program in guest memory and registers its AGC shader header, as
@@ -125,7 +128,12 @@ internal sealed unsafe class SceneRig : IDisposable
         BitConverter.TryWriteBytes(header.AsSpan(0x44), (uint)(code.Length * 4));
         BitConverter.TryWriteBytes(header.AsSpan(0x50), (ushort)(inputSemantics?.Length ?? 0));
         var headerAddress = Memory.Upload(header, 16);
-        Headers[codeAddress] = headerAddress;
+        if (!SharpEmu.Libs.Gpu.Pipelines.ShaderDescriptorSnapshot.TryCapture(Memory, headerAddress, out var snapshot))
+        {
+            throw new InvalidOperationException($"The scene shader header at 0x{headerAddress:X} could not be captured.");
+        }
+
+        Headers[codeAddress] = snapshot;
         _registeredShaders.Add(codeAddress);
         return codeAddress;
     }
