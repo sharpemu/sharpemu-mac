@@ -94,7 +94,7 @@ static inline uint sharpemu_load_device_dword_coherent(device const Gen5AddressR
 {
     bool valid = false;
     device uint* word = sharpemu_resolve_device_address(ranges, range_count, faults, fault_words, cache, address, valid);
-    return valid ? atomic_load_explicit((device atomic_uint*)word, memory_order_relaxed) : 0u;
+    return valid ? atomic_load_explicit((device atomic_uint*)word, memory_order_relaxed) : {{missing_device_word}};
 }
 
 static inline uint sharpemu_load_device_unaligned_coherent(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint count)

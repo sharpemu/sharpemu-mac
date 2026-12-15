@@ -92,45 +92,213 @@ static inline bool sharpemu_bvh_fetch(device const Gen5AddressRange* ranges, uin
     return mapped;
 }
 
-// GPURT fast_intersect_bbox: the slab interval of one child box, clipped to [0, extent].
-// An interval whose entry or exit is NaN (every plane of that side NaN) is empty.
-static inline float2 sharpemu_bvh_slab(float3 origin, float3 inv_dir, float3 box_min, float3 box_max, float extent)
+// ---- BVH4 box planes (upstream 3b5896ee4, Gen5SpirvTranslator.Bvh4BoxArithmetic.cs) ----
+// The BVH4 intersection unit rounds the difference bound - origin and its product with
+// the inverse direction toward zero (gfx1030), whatever the shader's float mode. Both are
+// computed exactly on the bits, as upstream's integer BoxPlaneDistance does, so neither
+// the library's relaxed math mode (which may reassociate an error-free transform) nor a
+// device that flushes subnormal operands can change a plane. Every decision below reads
+// the planes' bits as IEEE values for the same reason.
+
+static inline bool sharpemu_bvh_nan_bits(uint bits)
+{
+    return (bits & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+static inline bool sharpemu_bvh_zero_bits(uint bits)
+{
+    return (bits & 0x7FFFFFFFu) == 0u;
+}
+
+// A float's bits as an unsigned integer in the float's order, negative zero with positive.
+static inline uint sharpemu_bvh_ordered(uint bits)
+{
+    uint value = sharpemu_bvh_zero_bits(bits) ? 0u : bits;
+    return value ^ ((uint)((int)value >> 31) | 0x80000000u);
+}
+
+// Ordered less-than: false with a NaN, zeros of both signs equal.
+static inline bool sharpemu_bvh_less_bits(uint left, uint right)
+{
+    return !sharpemu_bvh_nan_bits(left) && !sharpemu_bvh_nan_bits(right) &&
+        sharpemu_bvh_ordered(left) < sharpemu_bvh_ordered(right);
+}
+
+// An ordered comparison with zero: not NaN, and positive or a zero of either sign.
+static inline bool sharpemu_bvh_not_negative_bits(uint bits)
+{
+    return !sharpemu_bvh_nan_bits(bits) && (bits < 0x80000000u || sharpemu_bvh_zero_bits(bits));
+}
+
+// The larger and smaller of two float bit patterns; a NaN right operand yields the left one
+// (upstream BoxMaxNumber / BoxMinNumber).
+static inline uint sharpemu_bvh_max_bits(uint left, uint right)
+{
+    return (sharpemu_bvh_nan_bits(right) || sharpemu_bvh_less_bits(right, left)) ? left : right;
+}
+
+static inline uint sharpemu_bvh_min_bits(uint left, uint right)
+{
+    return (sharpemu_bvh_nan_bits(right) || sharpemu_bvh_less_bits(left, right)) ? left : right;
+}
+
+static inline uint sharpemu_bvh_significand(uint magnitude)
+{
+    uint fraction = magnitude & 0x007FFFFFu;
+    return magnitude < 0x00800000u ? fraction : (fraction | 0x00800000u);
+}
+
+// The biased exponent, with the subnormal grid at exponent 1.
+static inline uint sharpemu_bvh_exponent(uint magnitude)
+{
+    return max(magnitude >> 23, 1u);
+}
+
+// significand has its leading one at bit 23, or is zero; exponent is biased by 127 and may
+// be negative. A subnormal goes directly onto its grid, truncating the discarded bits; past
+// the largest exponent the result is the largest finite magnitude (toward zero).
+static inline uint sharpemu_bvh_pack_magnitude(uint significand, int exponent)
+{
+    uint shift = (uint)clamp(1 - exponent, 0, 24);
+    uint field = (uint)clamp(exponent - 1, 0, 253);
+    uint packed = (field << 23) + (significand >> shift);
+    return significand == 0u ? 0u : (exponent > 254 ? 0x7F7FFFFFu : packed);
+}
+
+// bound - origin, rounded toward zero (upstream BoxDifference): the bound and the negated
+// origin added in decreasing order of magnitude. One guard bit suffices: exponent gaps 0
+// and 1 align exactly, and at a larger gap cancellation removes at most one leading bit;
+// a subtracted minor is rounded up so the difference's magnitude rounds down.
+static inline uint sharpemu_bvh_box_difference(uint a, uint origin)
+{
+    uint b = origin ^ 0x80000000u;
+    uint abs_a = a & 0x7FFFFFFFu;
+    uint abs_b = b & 0x7FFFFFFFu;
+    bool larger_a = abs_a >= abs_b;
+    uint major = larger_a ? abs_a : abs_b;
+    uint minor = larger_a ? abs_b : abs_a;
+    uint major_sign = (larger_a ? a : b) & 0x80000000u;
+    bool opposite = ((a ^ b) & 0x80000000u) != 0u;
+    uint exponent = sharpemu_bvh_exponent(major);
+    uint shift = min(exponent - sharpemu_bvh_exponent(minor), 31u);
+    uint large = sharpemu_bvh_significand(major) << 1;
+    uint small = sharpemu_bvh_significand(minor) << 1;
+    uint aligned = small >> shift;
+    uint discarded = (aligned << shift) != small ? 1u : 0u;
+    uint value = opposite ? (large - aligned - discarded) : (large + aligned);
+    uint magnitude = 0u;
+    if (value != 0u)
+    {
+        uint top = 31u - clz(value);
+        uint normalized = (value << (31u - top)) >> 8;
+        magnitude = sharpemu_bvh_pack_magnitude(normalized, (int)exponent + (int)top - 24);
+    }
+    // Exact cancellation gives +0, except when adding two negative zeros.
+    uint finite = ((opposite && value == 0u) ? 0u : major_sign) | magnitude;
+    bool undefined = major > 0x7F800000u || (opposite && minor == 0x7F800000u);
+    uint special = undefined ? 0x7FC00000u : (major_sign | 0x7F800000u);
+    return major < 0x7F800000u ? finite : special;
+}
+
+// (bound - origin) * inverse_direction, each operation rounded toward zero (upstream
+// BoxPlaneDistance). Both significands are normalized to bit 31; the high word of their
+// product holds at least 31 significant bits, enough to truncate even a subnormal result.
+static inline uint sharpemu_bvh_box_plane(uint bound, uint origin, uint inverse)
+{
+    uint difference = sharpemu_bvh_box_difference(bound, origin);
+    uint sign = (difference ^ inverse) & 0x80000000u;
+    uint a = difference & 0x7FFFFFFFu;
+    uint b = inverse & 0x7FFFFFFFu;
+    uint largest = max(a, b);
+    if (largest >= 0x7F800000u)
+    {
+        bool invalid = largest > 0x7F800000u || a == 0u || b == 0u;
+        return sign | (invalid ? 0x7FC00000u : 0x7F800000u);
+    }
+    if (a == 0u || b == 0u)
+    {
+        return sign;
+    }
+    uint left = sharpemu_bvh_significand(a);
+    uint right = sharpemu_bvh_significand(b);
+    uint left_shift = clz(left) - 8u;
+    uint right_shift = clz(right) - 8u;
+    uint product = mulhi(left << (left_shift + 8u), right << (right_shift + 8u));
+    uint carry = product >> 31;
+    uint significand = product >> (7u + carry);
+    int exponent = (int)sharpemu_bvh_exponent(a) - (int)left_shift + (int)sharpemu_bvh_exponent(b) - (int)right_shift +
+        (int)carry - 127;
+    return sign | sharpemu_bvh_pack_magnitude(significand, exponent);
+}
+
+// The exit grown by the descriptor's factor 1 + grow * 2^-24 (GPURT's box_grow_value
+// steps), rounded to nearest even. A normal exit takes the float multiply, whose product is
+// normal or infinite; a subnormal or zero one is scaled on its bits, since a device may
+// flush a subnormal multiply operand.
+static inline uint sharpemu_bvh_grow_bits(uint bits, uint grow)
 {
 #pragma METAL fp contract(off)
-    float3 plane_min = (box_min - origin) * inv_dir;
-    float3 plane_max = (box_max - origin) * inv_dir;
-    float3 enter;
-    float3 leave;
+    if (grow == 0u)
+    {
+        return bits;
+    }
+    float factor = 1.0f + float(grow) * 0x1p-24f;
+    if ((bits & 0x7F800000u) != 0u)
+    {
+        return as_type<uint>(as_type<float>(bits) * factor);
+    }
+    // factor = 1 + f * 2^-23 with f <= 128; m < 2^23, so m * f fits.
+    uint m = bits & 0x007FFFFFu;
+    uint f = as_type<uint>(factor) & 0x007FFFFFu;
+    uint scaled = m * f;
+    uint quotient = scaled >> 23;
+    uint remainder = scaled & 0x007FFFFFu;
+    uint result = m + quotient;
+    bool up = remainder > 0x00400000u || (remainder == 0x00400000u && (result & 1u) != 0u);
+    return (bits & 0x80000000u) | (result + (up ? 1u : 0u));
+}
+
+// GPURT fast_intersect_bbox: the slab interval of one child box, clipped to [0, extent],
+// as float bits. Each plane is rounded toward zero; an individual NaN plane (0 * inf on a
+// face) gives way in the reductions, and an interval whose entry or exit is NaN (every
+// plane of that side NaN) is empty.
+static inline uint2 sharpemu_bvh_slab(uint3 origin, uint3 inv_dir, uint3 box_min, uint3 box_max, uint extent)
+{
+    uint3 enter;
+    uint3 leave;
     for (uint axis = 0u; axis < 3u; axis++)
     {
-        bool positive = inv_dir[axis] >= 0.0f;
-        enter[axis] = positive ? plane_min[axis] : plane_max[axis];
-        leave[axis] = positive ? plane_max[axis] : plane_min[axis];
+        uint plane_min = sharpemu_bvh_box_plane(box_min[axis], origin[axis], inv_dir[axis]);
+        uint plane_max = sharpemu_bvh_box_plane(box_max[axis], origin[axis], inv_dir[axis]);
+        bool positive = sharpemu_bvh_not_negative_bits(inv_dir[axis]);
+        enter[axis] = positive ? plane_min : plane_max;
+        leave[axis] = positive ? plane_max : plane_min;
     }
-    float first = sharpemu_bvh_max(sharpemu_bvh_max(enter.x, enter.y), enter.z);
-    float last = sharpemu_bvh_min(sharpemu_bvh_min(leave.x, leave.y), leave.z);
-    if (isnan(first) || isnan(last))
+    uint first = sharpemu_bvh_max_bits(sharpemu_bvh_max_bits(enter.x, enter.y), enter.z);
+    uint last = sharpemu_bvh_min_bits(sharpemu_bvh_min_bits(leave.x, leave.y), leave.z);
+    if (sharpemu_bvh_nan_bits(first) || sharpemu_bvh_nan_bits(last))
     {
-        return float2(INFINITY, -INFINITY);
+        return uint2(0x7F800000u, 0xFF800000u);
     }
-    return float2(sharpemu_bvh_max(first, 0.0f), sharpemu_bvh_min(last, extent));
+    return uint2(sharpemu_bvh_max_bits(first, 0u), sharpemu_bvh_min_bits(last, extent));
 }
 
 // GPURT IntersectNodeBvh4: a child is hit when its clipped entry is at most its exit
 // grown by box_grow_value 2^-24 steps, otherwise it returns 0xFFFFFFFF. With sorting on,
 // the hardware's five-compare network orders the children by entry time and sinks the
-// invalid ones. The bounds are child-major min.xyz, max.xyz; child holds the four child
-// pointers going in and the result coming out.
-static inline uint4 sharpemu_bvh_box_test(thread uint* child, thread const float* bound, uint grow, bool sort, float extent, float3 origin, float3 inv_dir)
+// invalid ones. The bounds are child-major min.xyz, max.xyz as float bits; child holds the
+// four child pointers going in and the result coming out.
+static inline uint4 sharpemu_bvh_box_test(thread uint* child, thread const uint* bound, uint grow, bool sort, uint extent, uint3 origin, uint3 inv_dir)
 {
-#pragma METAL fp contract(off)
-    float factor = 1.0f + float(grow) * 0x1p-24f;
-    float key[4];
+    // A clipped entry is +0 or positive, so the keys order as unsigned integers.
+    uint key[4];
     for (uint index = 0u; index < 4u; index++)
     {
-        thread const float* box = bound + index * 6u;
-        float2 span = sharpemu_bvh_slab(origin, inv_dir, float3(box[0], box[1], box[2]), float3(box[3], box[4], box[5]), extent);
-        child[index] = span.x <= span.y * factor ? child[index] : 0xFFFFFFFFu;
+        thread const uint* box = bound + index * 6u;
+        uint2 span = sharpemu_bvh_slab(origin, inv_dir, uint3(box[0], box[1], box[2]), uint3(box[3], box[4], box[5]), extent);
+        uint grown = sharpemu_bvh_grow_bits(span.y, grow);
+        bool hit = !sharpemu_bvh_nan_bits(span.x) && !sharpemu_bvh_nan_bits(grown) && !sharpemu_bvh_less_bits(grown, span.x);
+        child[index] = hit ? child[index] : 0xFFFFFFFFu;
         key[index] = span.x;
     }
     if (sort)
@@ -145,7 +313,7 @@ static inline uint4 sharpemu_bvh_box_test(thread uint* child, thread const float
                 uint pointer = child[a];
                 child[a] = child[b];
                 child[b] = pointer;
-                float distance = key[a];
+                uint distance = key[a];
                 key[a] = key[b];
                 key[b] = distance;
             }
@@ -161,14 +329,14 @@ static inline uint4 sharpemu_bvh_box_test(thread uint* child, thread const float
 static inline uint4 sharpemu_bvh_box(thread const uint* node, bool fp16, uint grow, bool sort, float extent, float3 origin, float3 inv_dir)
 {
     uint child[4] = { node[0], node[1], node[2], node[3] };
-    float bound[24];
+    uint bound[24];
     for (uint slot = 0u; slot < 24u; slot++)
     {
         bound[slot] = fp16
-            ? float(as_type<half2>(node[4u + (slot >> 1)])[slot & 1u])
-            : as_type<float>(node[4u + slot]);
+            ? as_type<uint>(float(as_type<half2>(node[4u + (slot >> 1)])[slot & 1u]))
+            : node[4u + slot];
     }
-    return sharpemu_bvh_box_test(child, bound, grow, sort, extent, origin, inv_dir);
+    return sharpemu_bvh_box_test(child, bound, grow, sort, as_type<uint>(extent), as_type<uint3>(origin), as_type<uint3>(inv_dir));
 }
 
 // Mesa radv_build_intersect_edge and radv_build_intersect_vertex: which of the triangles
@@ -305,10 +473,11 @@ static inline uint4 sharpemu_bvh_intersect_ray(device const Gen5AddressRange* ra
     if (type <= 1u && index <= last)
     {
         uint node[16];
-        // An unmapped triangle node returns no hit: t = +inf over 1, an invalid id.
+        // An unmapped triangle node returns no hit: t = +inf over 1, then zeros (upstream
+        // 3b5896ee4 stores 0 in dword 2 before the node is loaded).
         if (!sharpemu_bvh_fetch(ranges, range_count, faults, fault_words, cache, base + (index << 6), 16u, node))
         {
-            return uint4(0x7F800000u, 0x3F800000u, 0xFFFFFFFFu, 0u);
+            return uint4(0x7F800000u, 0x3F800000u, 0u, 0u);
         }
         return sharpemu_bvh_triangle(node, type, barycentrics, origin, dir, inv_dir);
     }

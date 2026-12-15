@@ -53,7 +53,7 @@ internal static class Gen5BvhReference
         if (type <= 1 && index <= last)
             return Fetch(16) is { } triangle
                 ? Triangle(triangle, type, barycentrics, origin, direction, inverseDirection)
-                : [0x7F80_0000, 0x3F80_0000, Invalid, 0];
+                : [0x7F80_0000, 0x3F80_0000, 0, 0];
         if (type == 4 && index <= last)
             return Fetch(16) is { } box16 ? Box(box16, fp16: true, grow, sort, extent, origin, inverseDirection) : [Invalid, Invalid, Invalid, Invalid];
         if (type == 5 && index < last)
@@ -69,14 +69,61 @@ internal static class Gen5BvhReference
     private static float MinNum(float a, float b) =>
         float.IsNaN(a) ? b : float.IsNaN(b) ? a : b < a ? b : a;
 
+    // gfx1030's BVH4 unit rounds bound - origin and the product with the inverse direction
+    // toward zero (upstream 3b5896ee4). Exact arithmetic in units of 2^-149, then truncation
+    // to 24 significant bits; past the largest finite magnitude the result is that magnitude.
+    public static float PlaneTowardZero(float bound, float origin, float inverse) =>
+        ProductTowardZero(DifferenceTowardZero(bound, origin), inverse);
+
+    private static System.Numerics.BigInteger Units(float value)
+    {
+        var word = BitConverter.SingleToUInt32Bits(MathF.Abs(value));
+        var exponent = (int)(word >> 23);
+        var significand = (word & 0x7FFFFF) | (exponent == 0 ? 0u : 0x800000u);
+        var units = new System.Numerics.BigInteger(significand) << Math.Max(0, exponent - 1);
+        return value < 0 || (value == 0 && float.IsNegative(value)) ? -units : units;
+    }
+
+    private static float TruncateMagnitude(System.Numerics.BigInteger magnitude)
+    {
+        var shift = Math.Max(0, (int)magnitude.GetBitLength() - 24);
+        return (float)Math.Min(float.MaxValue, Math.ScaleB((double)(magnitude >> shift), shift - 149));
+    }
+
+    public static float DifferenceTowardZero(float bound, float origin)
+    {
+        if (float.IsNaN(bound) || float.IsNaN(origin) ||
+            (float.IsInfinity(bound) && float.IsInfinity(origin) && float.IsNegative(bound) == float.IsNegative(origin)))
+            return float.NaN;
+        if (float.IsInfinity(bound)) return bound;
+        if (float.IsInfinity(origin)) return -origin;
+        var exact = Units(bound) - Units(origin);
+        if (exact.IsZero)
+            // x - y is x + (-y): an exact zero is +0 but for -0 + -0.
+            return bound == 0 && float.IsNegative(bound) && origin == 0 && !float.IsNegative(origin) ? -0f : 0f;
+        var magnitude = TruncateMagnitude(System.Numerics.BigInteger.Abs(exact));
+        return exact.Sign < 0 ? -magnitude : magnitude;
+    }
+
+    public static float ProductTowardZero(float a, float b)
+    {
+        var negative = float.IsNegative(a) != float.IsNegative(b);
+        if (float.IsNaN(a) || float.IsNaN(b)) return float.NaN;
+        if (float.IsInfinity(a) || float.IsInfinity(b))
+            return a == 0 || b == 0 ? float.NaN : negative ? float.NegativeInfinity : float.PositiveInfinity;
+        if (a == 0 || b == 0) return negative ? -0f : 0f;
+        var magnitude = TruncateMagnitude((System.Numerics.BigInteger.Abs(Units(a)) * System.Numerics.BigInteger.Abs(Units(b))) >> 149);
+        return negative ? -magnitude : magnitude;
+    }
+
     private static (float Min, float Max) Slab(float[] origin, float[] inverse, float[] min, float[] max, float extent)
     {
         var enter = new float[3];
         var leave = new float[3];
         for (var axis = 0; axis < 3; axis++)
         {
-            var planeMin = (min[axis] - origin[axis]) * inverse[axis];
-            var planeMax = (max[axis] - origin[axis]) * inverse[axis];
+            var planeMin = PlaneTowardZero(min[axis], origin[axis], inverse[axis]);
+            var planeMax = PlaneTowardZero(max[axis], origin[axis], inverse[axis]);
             var positive = inverse[axis] >= 0f;
             enter[axis] = positive ? planeMin : planeMax;
             leave[axis] = positive ? planeMax : planeMin;
@@ -138,7 +185,7 @@ internal static class Gen5BvhReference
 
     private static bool Vertex(float v0X, float v1X, float v2X) => v1X - v0X <= 0f && v2X - v0X > 0f;
 
-    private static uint[] Triangle(uint[] node, uint type, bool barycentrics, float[] origin, float[] direction, float[] inverse)
+    internal static uint[] Triangle(uint[] node, uint type, bool barycentrics, float[] origin, float[] direction, float[] inverse)
     {
         float[] Relative(int dword) =>
         [
