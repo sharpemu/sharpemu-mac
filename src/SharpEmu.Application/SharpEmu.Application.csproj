@@ -6,7 +6,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><GenerateDocumentationFile>false</GenerateDocumentationFile></PropertyGroup>
   <ItemGroup><ProjectReference Include="../SharpEmu.Logging/SharpEmu.Logging.csproj" /></ItemGroup>
-  <ItemGroup><InternalsVisibleTo Include="SharpEmu.Libs.Tests" /></ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Languages/*.json"><LogicalName>Languages.%(Filename)%(Extension)</LogicalName></EmbeddedResource>
   </ItemGroup>

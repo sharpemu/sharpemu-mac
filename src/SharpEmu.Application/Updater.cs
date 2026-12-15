@@ -104,7 +104,7 @@ public static class Updater
     }
 
     // GitHub orders the releases of one day by tag name, which says nothing about their age.
-    internal static IReadOnlyList<UpdateEntry> NewestNightlies(IEnumerable<UpdateEntry> entries) =>
+    public static IReadOnlyList<UpdateEntry> NewestNightlies(IEnumerable<UpdateEntry> entries) =>
         entries.OrderByDescending(entry => entry.Date).Take(NightlyLimit).ToList();
 
     public static async Task<DateTimeOffset> GetCommitDateAsync(string sha, CancellationToken cancellationToken = default)
@@ -323,7 +323,7 @@ public static class Updater
         return true;
     }
 
-    internal static IReadOnlyList<UpdateEntry> ParseReleaseEntries(string json, string rid, string extension)
+    public static IReadOnlyList<UpdateEntry> ParseReleaseEntries(string json, string rid, string extension)
     {
         using var document = JsonDocument.Parse(json);
         var suffix = $"-{rid}{extension}";
@@ -354,7 +354,7 @@ public static class Updater
         return entries;
     }
 
-    internal static IReadOnlyList<UpdateEntry> ParseNightlyEntries(
+    public static IReadOnlyList<UpdateEntry> ParseNightlyEntries(
         string json,
         string stream,
         string extension,
@@ -405,7 +405,7 @@ public static class Updater
         return entries;
     }
 
-    internal static UpdateComparison ParseComparison(string json)
+    public static UpdateComparison ParseComparison(string json)
     {
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
@@ -437,7 +437,7 @@ public static class Updater
             GetString(root, "html_url") ?? "");
     }
 
-    internal static void ThrowIfRateLimited(HttpResponseMessage response)
+    public static void ThrowIfRateLimited(HttpResponseMessage response)
     {
         if (response.StatusCode == HttpStatusCode.TooManyRequests ||
             (response.StatusCode == HttpStatusCode.Forbidden &&
