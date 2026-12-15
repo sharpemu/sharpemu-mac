@@ -44,11 +44,14 @@ namespace SharpEmu.Host.MacOS;
 /// processes, MacHostViews.Sharing.cs). A guest view is
 /// <c>mach_vm_remap(copy=FALSE)</c> of the alias range: the same objects, so it aliases the
 /// alias and every other view exactly as an shm view does, for any page-aligned offset and
-/// size, then <c>mprotect</c> to the view's protection. Execute is dropped exactly as the shm
-/// view drops it: <c>mmap(MAP_SHARED, PROT_READ|PROT_WRITE|PROT_EXEC)</c> of the shm object
-/// succeeds but maps read-write with a read-write maximum, on arm64 and under Rosetta alike,
-/// so an executable guest view has never been executable
-/// and a later protection change that asks for execute fails the same way. Holes, protection changes and unmaps
+/// size, then <c>mprotect</c> to the view's protection. In the x64 emulator process (Rosetta 2)
+/// the objects are created with <c>VM_PROT_ALL</c> and the alias and object mappings carry an
+/// all-access maximum, so a guest view can be made executable, writable at the same time
+/// included (homebrew and payload code loaded into backed memory; measured 2026-12-16: remap of
+/// such an alias reports max 7, mprotect RWX succeeds and the code runs). An arm64 process
+/// refuses writable-and-executable pages, so there the objects stay read-write and execute is
+/// dropped, as an shm view (whose maximum is read-write on both) drops it;
+/// <see cref="HostBackingObject.ViewsCanExecute"/> says which. Holes, protection changes and unmaps
 /// are the same calls as for shm. Every object mapping carries the <see cref="GuestChunkTag"/>
 /// VM tag and a view inherits it from the alias, so scripts/macos/memstat.c classifies the objects as
 /// guest memory whether or not a view maps them.
@@ -71,6 +74,11 @@ internal sealed unsafe partial class MacHostViews
     private const int MAP_MEM_PURGABLE = 0x040000;
     private const int VM_PROT_NONE = 0;
     private const int VM_PROT_READ_WRITE = 3;
+    private const int VM_PROT_ALL = 7;
+
+    // See the class summary: executable guest views where the process may map them.
+    private static readonly bool ChunkViewsCanExecute = RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    private static readonly int ChunkMaxProtection = ChunkViewsCanExecute ? VM_PROT_ALL : VM_PROT_READ_WRITE;
     private const uint VM_INHERIT_SHARE = 0;
     private const int VM_PURGABLE_SET_STATE = 0;
     private const int VM_PURGABLE_NONVOLATILE = 0;
@@ -111,7 +119,7 @@ internal sealed unsafe partial class MacHostViews
         // above guest application VA instead of consuming a future fixed arena.
         ulong alias = HostAliasStart;
         if (mach_vm_map(task, ref alias, aliasSize, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE | GuestChunkTagFlags, 0, 0, 0,
-                VM_PROT_NONE, VM_PROT_READ_WRITE, VM_INHERIT_SHARE) != KERN_SUCCESS)
+                VM_PROT_NONE, ChunkMaxProtection, VM_INHERIT_SHARE) != KERN_SUCCESS)
         {
             return false;
         }
@@ -140,6 +148,7 @@ internal sealed unsafe partial class MacHostViews
             {
                 ChunkBytes = GuestChunkBytes,
                 ObjectBytes = GuestObjectBytes,
+                ViewsCanExecute = ChunkViewsCanExecute,
                 DiscardChunks = DiscardChunks,
                 CreateGpuAlias = ChunkedGpuAlias.TryCreate,
                 Export = entries is null ? null : new GuestBackingExport(GuestBackingExportKind.MemoryEntries, size, aliasSize, -1,
@@ -171,7 +180,7 @@ internal sealed unsafe partial class MacHostViews
     {
         kept = 0;
         var entrySize = length;
-        if (mach_make_memory_entry_64(task, ref entrySize, 0, MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE | VM_PROT_READ_WRITE,
+        if (mach_make_memory_entry_64(task, ref entrySize, 0, MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE | ChunkMaxProtection,
                 out var entry, 0) != KERN_SUCCESS)
         {
             return false;
@@ -179,7 +188,7 @@ internal sealed unsafe partial class MacHostViews
 
         var target = address;
         var mapped = entrySize >= length && mach_vm_map(task, ref target, length, 0,
-            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE | GuestChunkTagFlags, entry, 0, 0, VM_PROT_READ_WRITE, VM_PROT_READ_WRITE,
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE | GuestChunkTagFlags, entry, 0, 0, VM_PROT_READ_WRITE, ChunkMaxProtection,
             VM_INHERIT_SHARE) == KERN_SUCCESS && target == address;
         if (mapped && keepEntry)
         {
@@ -213,8 +222,9 @@ internal sealed unsafe partial class MacHostViews
             return false;
         }
 
-        // The view's maximum is the alias's read-write; execute is dropped as for shm (above).
-        if (mprotect((nint)address, (nuint)size, GetNativeProtection(protection) & ~PROT_EXEC) != 0)
+        // The view's maximum is the alias's; execute is dropped where that maximum has none (above).
+        var native = GetNativeProtection(protection);
+        if (mprotect((nint)address, (nuint)size, ChunkViewsCanExecute ? native : native & ~PROT_EXEC) != 0)
         {
             // Put the hole back, as an unmap would, rather than leave a read-write view.
             _ = mmap((nint)address, (nuint)size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
