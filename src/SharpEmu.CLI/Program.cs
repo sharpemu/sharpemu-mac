@@ -601,14 +601,14 @@ internal static partial class Program
             }
             catch (HomebrewDisabledException)
             {
-                Localization.Instance.Load(GuiSettings.Load().Language);
-                Log.Error(Localization.Instance.Get("Options.Homebrew.LaunchDisabled"));
+                LauncherLocalization.Instance.Load(ApplicationSettings.Load().Language);
+                Log.Error(LauncherLocalization.Instance.Get("Options.Homebrew.LaunchDisabled"));
                 return HomebrewSupport.DisabledExitCode;
             }
             catch (HomebrewModuleMissingException exception)
             {
-                Localization.Instance.Load(GuiSettings.Load().Language);
-                var message = Localization.Instance.Get("Options.Homebrew.LaunchMissingModule");
+                LauncherLocalization.Instance.Load(ApplicationSettings.Load().Language);
+                var message = LauncherLocalization.Instance.Get("Options.Homebrew.LaunchMissingModule");
                 Log.Error($"{message} ({exception.FileName})");
                 return HomebrewSupport.MissingModuleExitCode;
             }
