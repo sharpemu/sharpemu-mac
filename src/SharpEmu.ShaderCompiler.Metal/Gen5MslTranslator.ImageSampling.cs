@@ -313,9 +313,12 @@ public static partial class Gen5MslTranslator
 
         // The guest S# DEPTH_COMPARE_FUNC (word 0 bits 14:12), reference OP texel as Vulkan
         // and Metal compare: never, less, equal, less-equal, greater, not-equal, greater-equal,
-        // always. Not-equal is unordered, so a NaN on either side passes it.
-        private static string CompareExpression(int function, string reference, string texel) => function switch
+        // always. Not-equal is unordered, so a NaN on either side passes it. The run-time
+        // function (RuntimeDepthCompare.SamplerFunction) tests the CompareSamplers entry
+        // TryRuntimeCompareWord read.
+        private static string CompareExpression(int function, string reference, string texel, string? runtimeWord = null) => function switch
         {
+            RuntimeDepthCompare.SamplerFunction when runtimeWord is not null => RuntimeCompareExpression(runtimeWord, reference, texel),
             0 => "false",
             1 => $"{reference} < {texel}",
             2 => $"{reference} == {texel}",
@@ -376,6 +379,13 @@ public static partial class Gen5MslTranslator
             if (hasCompare && !imageClass.DepthCompare && compareFunction < 0)
             {
                 error = $"{opcode} compares a color texture without its sampler's compare function";
+                return false;
+            }
+
+            string? runtimeWord = null;
+            if (hasCompare && !imageClass.DepthCompare && compareFunction == RuntimeDepthCompare.SamplerFunction &&
+                !TryRuntimeCompareWord(out runtimeWord, out error))
+            {
                 return false;
             }
 
@@ -551,6 +561,11 @@ public static partial class Gen5MslTranslator
                 return true;
             }
 
+            // A run-time compare at level zero of a 2D colour view filters the verdicts, not the texels.
+            var verdict = runtimeWord is not null && hasZeroLod && !imageClass.Cube && imageClass.SupportsGather &&
+                imageClass.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray
+                ? BeginBilinearCompareAtZeroLod(texture, samplerName, coordinates, layerArgument, offsetArgument, reference, runtimeWord)
+                : null;
             sampled = Temp(
                 $"vec<{kind}, 4>",
                 $"{texture}.sample({samplerName}, {coordinates}{layerArgument}{samplerArguments}{offsetArgument})");
@@ -564,9 +579,16 @@ public static partial class Gen5MslTranslator
             {
                 // A color format has no host depth view: its first channel is compared with
                 // the S# function after filtering (exact for point sampling).
-                var passes = Temp("bool", CompareExpression(compareFunction, reference, $"(float){sampled}[0]"));
+                var passes = Temp("bool", CompareExpression(compareFunction, reference, $"(float){sampled}[0]", runtimeWord));
                 var one = kind == "float" ? "1.0f" : "1";
                 var zero = kind == "float" ? "0.0f" : "0";
+                if (verdict is not null)
+                {
+                    EndBilinearCompareAtZeroLod(verdict, passes);
+                    sampled = Temp($"vec<{kind}, 4>", $"{VectorLiteral(kind)}({verdict}, {verdict}, {verdict}, {one})");
+                    return true;
+                }
+
                 sampled = Temp(
                     $"vec<{kind}, 4>",
                     $"{VectorLiteral(kind)}({passes} ? {one} : {zero}, {passes} ? {one} : {zero}, {passes} ? {one} : {zero}, {one})");
@@ -757,6 +779,13 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
+            string? runtimeWord = null;
+            if (hasCompare && !imageClass.DepthCompare && compareFunction == RuntimeDepthCompare.SamplerFunction &&
+                !TryRuntimeCompareWord(out runtimeWord, out error))
+            {
+                return false;
+            }
+
             if ((samplerInfo?.MirrorOnceBorderAxes ?? 0) != 0)
             {
                 // Documented deviation: a gather past the mirrored copy reads edge texels.
@@ -847,7 +876,7 @@ public static partial class Gen5MslTranslator
                 var zero = kind == "float" ? "0.0f" : "0";
                 var gathered = sampled;
                 var tests = Enumerable.Range(0, 4)
-                    .Select(texel => $"({CompareExpression(compareFunction, reference, $"(float){gathered}[{texel}]")}) ? {one} : {zero}");
+                    .Select(texel => $"({CompareExpression(compareFunction, reference, $"(float){gathered}[{texel}]", runtimeWord)}) ? {one} : {zero}");
                 sampled = Temp(resultType, $"{VectorLiteral(kind)}({string.Join(", ", tests)})");
             }
 

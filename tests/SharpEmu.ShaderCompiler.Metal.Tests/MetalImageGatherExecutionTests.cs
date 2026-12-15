@@ -108,14 +108,16 @@ public sealed class MetalImageGatherExecutionTests(ITestOutputHelper output)
         address.AddRange([F(U), F(V)]);
         if ((flags & (Gen5ImageOp.Lod | Gen5ImageOp.Clamp)) != 0) address.Add(F(1f));
 
+        byte[]? push = null;
         Assert.True(Gen5ImageFixtures.TryCompile(opcode, Gen5ImageFixtures.ImageType2D, out var shader, out var error,
-            addressValues: [.. address], storeResults: true, dmask: 1, samplerWords: [function << 12, 0, 0, 0]), error);
+            addressValues: [.. address], storeResults: true, dmask: 1, samplerWords: [function << 12, 0, 0, 0],
+            inspect: (request, snapshot) => push = MetalRuntimeDepthCompareTests.ShaderData(request, snapshot)), error);
         if (!DeviceGate())
         {
             return;
         }
 
-        var result = Execute(shader!, 4);
+        var result = Execute(shader!, 4, push);
         for (var texel = 0; texel < 4; texel++)
         {
             var passes = Compare(function, reference, Value(level, footprint[texel].X, footprint[texel].Y));
@@ -145,15 +147,17 @@ public sealed class MetalImageGatherExecutionTests(ITestOutputHelper output)
         var u = (x + 0.5f) / (Size >> (int)level);
         var v = (y + 0.5f) / (Size >> (int)level);
         var reference = Value(level, x, y) + referenceDelta;
+        byte[]? push = null;
         Assert.True(Gen5ImageFixtures.TryCompile("ImageSampleCL", Gen5ImageFixtures.ImageType2D, out var shader, out var error,
             addressValues: [F(reference), F(u), F(v), F(level)], storeResults: true,
-            samplerWords: [function << 12, 0, 0, 0]), error);
+            samplerWords: [function << 12, 0, 0, 0],
+            inspect: (request, snapshot) => push = MetalRuntimeDepthCompareTests.ShaderData(request, snapshot)), error);
         if (!DeviceGate())
         {
             return;
         }
 
-        var result = Execute(shader!, 4);
+        var result = Execute(shader!, 4, push);
         var verdict = Compare(function, reference, Value(level, x, y)) ? 1f : 0f;
         float[] expected = [verdict, verdict, verdict, 1f];
         for (var component = 0; component < 4; component++)
@@ -274,13 +278,13 @@ public sealed class MetalImageGatherExecutionTests(ITestOutputHelper output)
         return true;
     }
 
-    private static byte[] Execute(Gen5MslShader shader, int resultRegisters)
+    private static byte[] Execute(Gen5MslShader shader, int resultRegisters, byte[]? push = null)
     {
         var mipBytes = Enumerable.Range(0, (int)Levels).Select(static level => Texels((uint)level)).ToArray();
         var texture = MetalNative.CreateFloatTexture(2, Size, Size, 1, 1, mipBytes);
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var error), error + shader.Source);
         Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[resultRegisters * 4],
-            new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out var result, out error,
+            push ?? new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out var result, out error,
             texture, MetalNative.CreatePointSampler()), error);
         return result;
     }

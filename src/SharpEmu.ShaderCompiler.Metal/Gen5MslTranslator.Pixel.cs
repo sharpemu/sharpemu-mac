@@ -72,6 +72,11 @@ public static partial class Gen5MslTranslator
             SamplerResource? samplerInfo;
             int resourceIndex;
             {
+                if (TryEmitCompareViewPair(instruction, image, out var pairEmitted, out error))
+                {
+                    return pairEmitted;
+                }
+
                 if (TryGetImageElementCases(instruction, image, out var selector, out var elements, out error))
                 {
                     if (TryIndexImageCandidates(instruction, selector, elements))

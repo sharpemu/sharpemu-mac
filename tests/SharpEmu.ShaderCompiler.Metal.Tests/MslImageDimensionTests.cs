@@ -322,9 +322,10 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         Assert.True(Gen5ImageFixtures.TryCompile(opcode, Gen5ImageFixtures.ImageType2D, out var shader, out var error,
             samplerWords: [3u << 12, 0, 0, 0]), error);
         Assert.Equal(gradients, shader!.Source.Contains("gradient2d(", StringComparison.Ordinal));
-        // A colour-format image compares the filtered value, so the reference
-        // shows up as the comparison rather than as a sample_compare argument.
-        Assert.Equal(compare, shader.Source.Contains("<= (float)", StringComparison.Ordinal));
+        // A colour-format image compares the filtered value with the S# function it reads
+        // at run time (RuntimeDepthCompare), so the reference shows up in the function-mask
+        // select rather than as a sample_compare argument.
+        Assert.Equal(compare, shader.Source.Contains("), 0xAAu, ", StringComparison.Ordinal));
     }
 
     // A 32-bit single-channel uint image: the only class BindingLayout gives an

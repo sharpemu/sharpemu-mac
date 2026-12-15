@@ -79,7 +79,8 @@ internal static class Gen5ImageFixtures
         int resultRegisters = 4,
         Func<Gen5ImageControl, Gen5ImageControl>? configure = null,
         bool? runtimeImageSwizzles = null,
-        Action<ShaderCompileRequest, ResourceSnapshot>? inspect = null)
+        Action<ShaderCompileRequest, ResourceSnapshot>? inspect = null,
+        StableImageDescriptorLimits stableImageLimits = default)
     {
         var isArray = arrayed ?? descriptorType is ImageType1DArray or ImageType2DArray or ImageTypeCube or ImageType2DMsaaArray;
         var dimension = instructionDimension ?? descriptorType switch
@@ -157,7 +158,7 @@ internal static class Gen5ImageFixtures
         var program = new Gen5ShaderProgram(ShaderAddress, instructions);
 
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, 0, UserDataCount,
-            runtimeImageSwizzles: runtimeImageSwizzles);
+            runtimeImageSwizzles: runtimeImageSwizzles, stableImageLimits: stableImageLimits);
         var userData = new uint[UserDataCount];
         WriteDescriptor(userData, descriptorType, unifiedFormat, dstSelect);
         if (addressValues is not null) userData[18] = 1u << 26;
