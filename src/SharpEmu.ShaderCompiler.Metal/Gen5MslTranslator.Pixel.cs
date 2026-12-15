@@ -180,6 +180,14 @@ public static partial class Gen5MslTranslator
                     : TryEmitImageAtomic(instruction, image, texture, imageClass, out error);
             }
 
+            // Besides its atomics, an image typed ulong for 64-bit atomics takes only a whole-texel store (upstream
+            // 8b5ac76eb refuses the rest the same way); a load would read the R64 view as one 32-bit channel.
+            if (kind == "ulong" && (!isStorage || image.D16 || instruction.Opcode is not ("ImageStore" or "ImageStoreMip")))
+            {
+                error = $"{instruction.Opcode} addresses an image that only 64-bit atomics use";
+                return false;
+            }
+
             if ((flags & Gen5ImageOp.Store) != 0)
             {
                 if (!isStorage)
@@ -209,7 +217,21 @@ public static partial class Gen5MslTranslator
                 }
 
                 var components = new string[4];
-                if (packed16Format != DescriptorConstants.InvalidFormat)
+                if (kind == "ulong")
+                {
+                    // A store to the 32_32 texel of a 64-bit atomic image goes through its ulong (R64) texture
+                    // (upstream 8b5ac76eb EmitWideImageStore): the enabled data dwords are the low and high halves
+                    // in order, and a half without one is written as zero.
+                    var halves = new string[2];
+                    var next = 0u;
+                    for (var half = 0; half < halves.Length; half++)
+                    {
+                        halves[half] = (image.Dmask & (1u << half)) != 0 ? $"(ulong)v[{image.VectorData + next++}]" : "0ul";
+                    }
+
+                    components = [Temp("ulong", $"{halves[0]} | ({halves[1]} << 32)"), "0ul", "0ul", "0ul"];
+                }
+                else if (packed16Format != DescriptorConstants.InvalidFormat)
                 {
                     // The R16Uint view of a packed 16-bit UNORM image takes the guest's 16-bit word: a _PCK store's
                     // raw low bits of its first texel dword, any other store its channels packed after the select.

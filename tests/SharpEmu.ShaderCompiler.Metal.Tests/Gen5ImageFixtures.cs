@@ -80,7 +80,9 @@ internal static class Gen5ImageFixtures
         Func<Gen5ImageControl, Gen5ImageControl>? configure = null,
         bool? runtimeImageSwizzles = null,
         Action<ShaderCompileRequest, ResourceSnapshot>? inspect = null,
-        StableImageDescriptorLimits stableImageLimits = default)
+        StableImageDescriptorLimits stableImageLimits = default,
+        string? followingOpcode = null,
+        uint? storeDmask = null)
     {
         var isArray = arrayed ?? descriptorType is ImageType1DArray or ImageType2DArray or ImageTypeCube or ImageType2DMsaaArray;
         var dimension = instructionDimension ?? descriptorType switch
@@ -144,6 +146,18 @@ internal static class Gen5ImageFixtures
         }
         instructions.Add(imageInstruction with { Pc = pc });
         pc += 8;
+        if (followingOpcode is not null)
+        {
+            // A second access of the same image, address and data registers (a store after an atomic, say).
+            instructions.Add(imageInstruction with
+            {
+                Pc = pc,
+                Opcode = followingOpcode,
+                Control = control with { Dmask = storeDmask ?? control.Dmask },
+            });
+            pc += 8;
+        }
+
         if (storeResults)
         {
             for (uint component = 0; component < resultRegisters; component++)
