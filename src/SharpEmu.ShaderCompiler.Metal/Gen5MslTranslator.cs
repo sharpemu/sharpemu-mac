@@ -1456,7 +1456,8 @@ public static partial class Gen5MslTranslator
         // ballot holds them too — the SPIR-V translator's subgroup model, and what
         // keeps the EXEC guard elision's "EXEC starts full" premise true. Helper
         // threads' stores and atomics have no effect and their outputs are
-        // dropped, so only a guest ballot of the entry mask can tell.
+        // dropped, so only a guest ballot of the entry mask can tell. A program
+        // with memory atomics leaves them out (PixelExecExcludesHelpers).
         private Gen5MslPreludes ModulePreludes()
         {
             var preludes = Gen5MslPreludes.None;
@@ -1752,7 +1753,7 @@ public static partial class Gen5MslTranslator
             }
             else
             {
-                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_ballot(true);");
+                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_ballot({EntryLaneCondition});");
                 source.AppendLine($"    s[{ExecHiRegister}] = 0u;");
                 InitializeGuestExec(source);
             }
