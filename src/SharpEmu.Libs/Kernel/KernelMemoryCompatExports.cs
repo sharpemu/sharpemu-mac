@@ -215,11 +215,22 @@ public static partial class KernelMemoryCompatExports
         OperatingSystem.IsMacOS() ? 0x70_0000_0000UL : 0x20_0000_0000UL;
     private const ulong Gen5KernelPlacementBase = 0x2_0000_0000UL;
 
-    // The PS5 kernel places Gen5 mappings from 0x2_0000_0000. macOS keeps its own search base:
-    // the range below 0x70_0000_0000 is excluded there (see DefaultMapSearchBase and GuestVaHole),
-    // so the Gen5 base is not applied on macOS.
+    // The PS5 kernel places Gen5 mappings from 0x2_0000_0000 (upstream #1242), and a guest sees the
+    // addresses it is given. macOS's guard region is [0xF_C000_0000, 0x70_0000_0000), above that base:
+    // in the x64 process [0x2_0000_0000, 0xF_C000_0000) is free and mappable (probe on macOS 27.2.1
+    // under Rosetta 2, 2026-12-16: fixed mach_vm_allocate succeeds up to 0xF_BFFF_0000 and fails with
+    // KERN_NO_SPACE from 0xF_C000_0000 to 0x70_0000_0000), so the Gen5 base applies there too. A search
+    // that runs into the guard moves past it: the host refuses the reservation and the backing search
+    // jumps to the next unmapped host range. SHARPEMU_GEN5_LOW_PLACEMENT=0 keeps the old macOS base
+    // (DefaultMapSearchBase) for Gen5 titles.
+    private static readonly bool Gen5LowPlacementOnMacOS =
+        !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GEN5_LOW_PLACEMENT"), "0", StringComparison.Ordinal);
+
+    internal static bool? Gen5LowPlacementOverride { get; set; }
+
     private static ulong GuestPlacementBase(CpuContext ctx) =>
-        ctx.TargetGeneration == Generation.Gen5 && !OperatingSystem.IsMacOS()
+        ctx.TargetGeneration == Generation.Gen5 &&
+        (!OperatingSystem.IsMacOS() || (Gen5LowPlacementOverride ?? Gen5LowPlacementOnMacOS))
             ? Gen5KernelPlacementBase
             : DefaultMapSearchBase;
     private static ulong _threadAtexitCountCallback;
