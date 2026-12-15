@@ -3,6 +3,7 @@
 
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -110,7 +111,7 @@ public sealed class RepeatDrawTests : IDisposable
             var stages = (vertexAddress != 0 ? Silk.NET.Vulkan.PipelineStageFlags.VertexShaderBit : 0) |
                 (pixelActive && pixelAddress != 0 ? Silk.NET.Vulkan.PipelineStageFlags.FragmentShaderBit : 0);
             Assert.Equal(ResolvedDrawKind.Draw, draw.Kind);
-            Assert.Equal(stages, draw.WriteStages);
+            Assert.Equal(stages.ToNeutral(), draw.WriteStages);
             Assert.Equal(stages != 0 || (pixelActive && (storageImage || deviceAddresses)), draw.WritesMemory);
         }
     }

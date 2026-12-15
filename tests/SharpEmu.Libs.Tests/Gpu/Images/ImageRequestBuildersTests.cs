@@ -298,7 +298,7 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.NotNull(resolution);
         var target = resolution.Value.Request.Description;
         Assert.Equal(GuestTileMode.Standard256B, target.TileMode);
-        Assert.Equal(new Extent3D(60, 60, 1), target.Extent);
+        Assert.Equal(new GpuExtent3D(60, 60, 1), target.Extent);
         Assert.Equal(64UL * 64 * 4, target.Data.Size);
         Assert.Equal(texture.Data.Size, target.Data.Size);
         Assert.Equal(texture.Pitch, target.Pitch);

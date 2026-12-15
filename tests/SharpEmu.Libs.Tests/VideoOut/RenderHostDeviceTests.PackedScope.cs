@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -195,10 +197,10 @@ public sealed unsafe partial class RenderHostDeviceTests
             var images = scope.Presenter.Harness.Images;
             var request = ImageRequestBuilders.ColorTarget(scope.Words, 0xF, 0, ignoreTargetMask: false)!.Value.Request;
             var image = images.FindImage(ref request);
-            images.AcquireColorTargetView(image, request, PackedColorTarget.TryEncoding(Format.R4G4B4A4UnormPack16)!.Value, out var packed);
-            var clear = packed!.Encoding.ConvertClear(new ClearColorValue(1f, 1f, 1f, 1f));
+            images.AcquireColorTargetView(image, request, PackedColorTarget.TryEncoding(GpuFormat.R4G4B4A4UnormPack16)!.Value, out var packed);
+            var clear = packed!.Encoding.ConvertClear((new ClearColorValue(1f, 1f, 1f, 1f)).ToNeutral());
             var state = new RenderingState { Width = Size, Height = Size, Layers = 1, Samples = 1, ColorAttachmentCount = 1 };
-            state.ColorAttachments[0] = new RenderingAttachment(packed.Attachment, packed.Encoding.AttachmentFormat,
+            state.ColorAttachments[0] = new RenderingAttachment(packed.Attachment.ToNeutral(), packed.Encoding.AttachmentFormat,
                 clear.Uint32_0, clear.Uint32_1, clear.Uint32_2, clear.Uint32_3, true, false, false, false, false) { Packed = packed };
             for (var draw = 0; draw < 3; draw++) scope.Presenter.RenderHost.BeginRendering(in state);
             scope.Presenter.RenderHost.EndRendering();

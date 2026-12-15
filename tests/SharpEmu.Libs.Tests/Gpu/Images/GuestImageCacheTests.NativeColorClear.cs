@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.Gpu.Vulkan.Images;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.HLE.GpuMemory;
@@ -32,9 +33,9 @@ public sealed partial class GuestImageCacheTests
         var metadata = address + 0x10000;
         var (surface, guest) = code == 0 ? (Format.R32G32Uint, GuestPixelFormat.Bits32_32UInt) :
             (Format.R32G32Sfloat, GuestPixelFormat.Bits32_32Float);
-        var request = AsStorage(LinearRequest(address, 8, surface, guest,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
-        request.View = request.View with { Format = Format.R64Uint };
+        var request = AsStorage(LinearRequest(address, 8, surface.ToNeutral(), guest,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 8, 1));
+        request.View = request.View with { Format = GpuFormat.R64Uint };
         request.Description.Metadata.Kind = MetadataKind.Dcc;
         request.Description.Metadata.Range = new GuestSpan(metadata, 4096);
         request.Description.Metadata.DccAlphaMsb = true;
@@ -50,7 +51,7 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal(code == 0 ? 0f : 1f, BitConverter.ToSingle(bytes, 0));
         Assert.Equal(0f, BitConverter.ToSingle(bytes, 4));
         Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadata));
-        Assert.Equal(Format.R64Uint, request.View.Format);
+        Assert.Equal(GpuFormat.R64Uint, request.View.Format);
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }
@@ -62,8 +63,8 @@ public sealed partial class GuestImageCacheTests
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x30000, ReadWrite);
         var metadataAddress = address + 0x20000;
-        var target = AsColorTarget(LinearRequest(address, 4, Format.R4G4B4A4UnormPack16,
-            GuestPixelFormat.Bits4_4_4_4UNorm, GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 2, 1));
+        var target = AsColorTarget(LinearRequest(address, 4, GpuFormat.R4G4B4A4UnormPack16,
+            GuestPixelFormat.Bits4_4_4_4UNorm, GuestImageType.Color2D, new GpuExtent3D(2, 1, 1), 1, 2, 1));
         target.Description.Metadata.Kind = MetadataKind.Dcc;
         target.Description.Metadata.Range = new GuestSpan(metadataAddress, 4096);
         target.Description.Metadata.NativeColorClear = true;
@@ -75,8 +76,8 @@ public sealed partial class GuestImageCacheTests
         byte[] expected = [0x21, 0x43, 0x21, 0x43];
         Assert.Equal(expected, harness.ReadImageBytes(harness.Image(id)));
         Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadataAddress));
-        var alias = AsColorTarget(LinearRequest(address, 4, Format.R16Uint, GuestPixelFormat.Bits16UInt,
-            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 2, 1));
+        var alias = AsColorTarget(LinearRequest(address, 4, GpuFormat.R16Uint, GuestPixelFormat.Bits16UInt,
+            GuestImageType.Color2D, new GpuExtent3D(2, 1, 1), 1, 2, 1));
         var aliasId = harness.Find(ref alias);
         Assert.True((harness.Image(aliasId).Backing.Usage & ImageUsageFlags.ColorAttachmentBit) != 0);
         Assert.Equal(expected, harness.ReadImageBytes(harness.Image(aliasId)));
@@ -276,13 +277,13 @@ public sealed partial class GuestImageCacheTests
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadataSize = firstByteGone ? 4096 : 2 * granule;
         var metadataAddress = harness.MapBacked(firstByteGone ? granule : 2 * granule, ReadWrite);
-        var target = AsColorTarget(LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
-            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        var target = AsColorTarget(LinearRequest(address, 8, GpuFormat.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 8, 1));
         target.Description.Metadata.Kind = MetadataKind.Dcc;
         target.Description.Metadata.Range = new GuestSpan(metadataAddress, metadataSize);
         target.Description.Metadata.NativeColorClear = true;
         target.Description.Metadata.PackedColorClearSupported = true;
-        target.Description.Metadata.PackedColorClear = new ClearColorValue(0f, 0f, 1f, 1f);
+        target.Description.Metadata.PackedColorClear = (new ClearColorValue(0f, 0f, 1f, 1f)).ToNeutral();
         harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, (int)metadataSize).ToArray());
         var identifier = harness.Find(ref target);
         harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, target));

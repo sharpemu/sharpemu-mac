@@ -43,12 +43,12 @@ public sealed partial class GuestImageCacheTests
         harness.Images.NoteDepthClearValue(address + 0x10000, 0.25f);
         Assert.True(harness.Images.ClearMetadata(address + 0x10000));
 
-        var texture = LinearRequest(address, 64, Format.R32Uint, GuestPixelFormat.Bits32UInt,
-            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1);
+        var texture = LinearRequest(address, 64, GpuFormat.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new GpuExtent3D(4, 4, 1), 1, 4, 1);
         var id = harness.Acquire(ref texture);
         Assert.Equal(Format.R32Uint, harness.Image(id).Backing.Format);
         Assert.Equal(Bytes(Enumerable.Repeat(0x3e800000u, 16).ToArray()),
-            harness.ReadImageBytes(harness.Image(id), ImageAspectFlags.ColorBit));
+            harness.ReadImageBytes(harness.Image(id), GpuImageAspect.ColorBit));
         harness.Shutdown();
     }
 

@@ -63,7 +63,7 @@ public sealed class ShaderPipelineLookupCacheTests : IDisposable
     {
         _counting = new ReadCountingMemory(_memory);
         var context = new CpuContext(_counting, Generation.Gen5);
-        var registry = new ShaderHeaderRegistry(context, code => _headers.TryGetValue(code, out var header) ? header : 0, _ => null);
+        var registry = new ShaderHeaderRegistry(context, code => HeaderSnapshot(code), _ => null);
         _host = new FakePipelineHost(_counting);
         _cache = new ShaderPipelineCache(context, _host, new FakeShaderCompiler(), registry);
         RegisterProgram(VertexCode, B + 0x8000, 64, B + 0x9000, VertexSemantics, 3);
@@ -366,7 +366,7 @@ public sealed class ShaderPipelineLookupCacheTests : IDisposable
     public void ARepeatedHeaderLookupSharesItsRecordAndAChangedHeaderReplacesIt()
     {
         var registry = new ShaderHeaderRegistry(new CpuContext(_memory, Generation.Gen5),
-            code => _headers.TryGetValue(code, out var header) ? header : 0, _ => null);
+            code => HeaderSnapshot(code), _ => null);
         var first = registry.Require(PixelCode, "pixel");
         Assert.Same(first, registry.Require(PixelCode, "pixel"));
 
@@ -381,7 +381,7 @@ public sealed class ShaderPipelineLookupCacheTests : IDisposable
     public void ConcurrentHeaderLookupsAllSeeTheCurrentRecord()
     {
         var registry = new ShaderHeaderRegistry(new CpuContext(_memory, Generation.Gen5),
-            code => _headers.TryGetValue(code, out var header) ? header : 0, _ => null);
+            code => HeaderSnapshot(code), _ => null);
         Parallel.For(0, 8, _ =>
         {
             for (var round = 0; round < 2000; round++)
@@ -431,4 +431,11 @@ public sealed class ShaderPipelineLookupCacheTests : IDisposable
         Assert.NotEqual(first, other);
         Assert.Equal(2, _cache.GraphicsPipelineCount);
     }
+
+    // The registry takes the descriptor snapshot the create export captured (upstream capture-at-create); the tests
+    // capture it from the header the program was registered with, without counting it as a draw-time read.
+    private ShaderDescriptorSnapshot? HeaderSnapshot(ulong code) =>
+        _headers.TryGetValue(code, out var header) && ShaderDescriptorSnapshot.TryCapture(_memory, header, out var snapshot)
+            ? snapshot
+            : null;
 }

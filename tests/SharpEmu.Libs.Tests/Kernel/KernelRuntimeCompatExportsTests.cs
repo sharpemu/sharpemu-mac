@@ -218,7 +218,7 @@ public sealed class KernelRuntimeCompatExportsTests
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var guestStarted = GuestClockHold.GuestStopwatchTicks();
         sleeping.Set();
-        Assert.Equal(0, KernelRuntimeCompatExports.KernelSleep(context));
+        Assert.Equal(0, KernelPthreadBarrierCancelCompatExports.KernelSleep(context));
         var guest = System.Diagnostics.Stopwatch.GetElapsedTime(guestStarted, GuestClockHold.GuestStopwatchTicks());
         var wall = System.Diagnostics.Stopwatch.GetElapsedTime(started);
         holder.Join();

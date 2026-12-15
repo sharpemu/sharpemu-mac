@@ -49,8 +49,8 @@ public sealed partial class GuestImageCacheTests
         const int start = 0x20000;
         const int count = 0x200000;
         var address = harness.MapBacked(size, ReadWrite);
-        var image = LinearRequest(address, size, Format.R32Uint, GuestPixelFormat.Bits32UInt,
-            GuestImageType.Color2D, new Extent3D(768, 768, 1), 1, 4, 1);
+        var image = LinearRequest(address, size, GpuFormat.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new GpuExtent3D(768, 768, 1), 1, 4, 1);
         var id = harness.Acquire(ref image);
         Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, size, 0x12345678u)));
         harness.Worker.Run(() => harness.Cache.FillBuffer(address + start, count, 0xabcdef01u, isGds: false));

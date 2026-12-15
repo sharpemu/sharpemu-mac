@@ -598,7 +598,7 @@ public sealed class CachedImageTests : IClassFixture<HeadlessVulkanFixture>
 
         // Copy between the former texture backing and the backing selected by the current descriptor.
         var source = harness.CreateImage(description);
-        var destination = harness.CreateImage(description with { PixelFormat = Format.R5G5B5A1UnormPack16 });
+        var destination = harness.CreateImage(description with { PixelFormat = GpuFormat.R5G5B5A1UnormPack16 });
         var copies = ImageTestHarness.WholeImageCopies(description, 0);
         harness.UploadImage(source, data, copies);
         Assert.Equal(data, harness.ReadImage(source, copies, (ulong)data.Length));

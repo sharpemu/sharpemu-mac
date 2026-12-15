@@ -159,8 +159,8 @@ public sealed partial class GuestImageCacheTests
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadataAddress = address + 0x10000;
-        var depth = AsDepthTarget(LinearRequest(address, 4, Format.D32Sfloat,
-            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        var depth = AsDepthTarget(LinearRequest(address, 4, GpuFormat.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 4, 1), GpuFormat.D32Sfloat);
         depth.Description.Metadata.Kind = MetadataKind.Htile;
         depth.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x8000);
 
@@ -659,8 +659,8 @@ public sealed partial class GuestImageCacheTests
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadata = address + 0x10000;
         harness.Write(metadata, Enumerable.Repeat((byte)0xff, (int)LateClearSliceSize).ToArray());
-        var target = AsColorTarget(LinearRequest(address + 0xc000, 4, Format.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1));
+        var target = AsColorTarget(LinearRequest(address + 0xc000, 4, GpuFormat.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 4, 1));
         target.Description.Metadata.Kind = MetadataKind.Dcc;
         target.Description.Metadata.Range = new GuestSpan(metadata, LateClearSliceSize);
         target.Description.Metadata.DccAlphaMsb = true;
@@ -757,7 +757,7 @@ public sealed partial class GuestImageCacheTests
         harness.Image(targetId).MarkGpuModified();
         var display = target;
         display.Role = ImageRole.DisplaySurface;
-        display.View = display.View with { Usage = ImageUsageFlags.SampledBit };
+        display.View = display.View with { Usage = GpuImageUsage.SampledBit };
 
         Assert.Equal(LateClearUntouched, LookUp(harness, targetId, display));
         Assert.True(harness.Images.TryReadGuestDccClear(metadata, LateClearSliceSize, 0, out _, out _));
@@ -777,8 +777,8 @@ public sealed partial class GuestImageCacheTests
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadata = address + 0x10000;
         harness.Write(metadata, Enumerable.Repeat((byte)0xff, (int)(2 * LateClearSliceSize)).ToArray());
-        var target = AsColorTarget(LinearRequest(address + 0xc000, 8, Format.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), 2, 4, 1));
+        var target = AsColorTarget(LinearRequest(address + 0xc000, 8, GpuFormat.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 2, 4, 1));
         target.Description.Metadata.Kind = MetadataKind.Dcc;
         target.Description.Metadata.Range = new GuestSpan(metadata, 2 * LateClearSliceSize);
         target.Description.Metadata.DccAlphaMsb = true;
@@ -804,8 +804,8 @@ public sealed partial class GuestImageCacheTests
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadata = address + 0x10000;
         harness.Write(metadata, Enumerable.Repeat((byte)0xff, (int)(2 * LateClearSliceSize)).ToArray());
-        var target = AsColorTarget(LinearRequest(address + 0xc000, 8, Format.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), 2, 4, 1));
+        var target = AsColorTarget(LinearRequest(address + 0xc000, 8, GpuFormat.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 2, 4, 1));
         target.Description.Metadata.Kind = MetadataKind.Dcc;
         target.Description.Metadata.Range = new GuestSpan(metadata, 2 * LateClearSliceSize);
         target.Description.Metadata.DccAlphaMsb = true;
@@ -1108,7 +1108,7 @@ public sealed partial class GuestImageCacheTests
         var keysAtWrite = new List<byte>();
         harness.Cache.CompleteGuestPublications = (address, size, access) =>
         {
-            if (access == SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.PublicationAccess.Write &&
+            if (access == SharpEmu.Gpu.Vulkan.Buffers.GuestBufferCache.PublicationAccess.Write &&
                 address <= metadata && metadata + SliceSize <= address + size)
             {
                 Span<byte> key = stackalloc byte[1];

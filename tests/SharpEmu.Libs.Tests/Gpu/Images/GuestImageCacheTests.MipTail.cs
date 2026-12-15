@@ -1,8 +1,11 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -23,8 +26,8 @@ public sealed unsafe partial class GuestImageCacheTests
     private static ImageRequest TailChainRequest(ulong address, uint width, uint levels, uint layers, GuestTileMode mode, out ulong size)
     {
         size = TileGeometry.TextureTotalSize(TailFormat, width, width, layers, levels, mode, false).Size;
-        var request = LinearRequest(address, size, Format.R16G16B16A16Sfloat, TailFormat, GuestImageType.Color2D,
-            new Extent3D(width, width, 1), layers, TailBytesPerTexel, 1);
+        var request = LinearRequest(address, size, GpuFormat.R16G16B16A16Sfloat, TailFormat, GuestImageType.Color2D,
+            new GpuExtent3D(width, width, 1), layers, TailBytesPerTexel, 1);
         request.Description.TileMode = mode;
         request.Description.Pitch = TileGeometry.TexturePitch(TailFormat, width, mode);
         request.Description.Resources = new SubresourceCount(levels, layers);
@@ -37,8 +40,8 @@ public sealed unsafe partial class GuestImageCacheTests
     private static ImageRequest TailBlockRequest(ulong address, uint blockWidth, uint blockHeight, GuestTileMode mode)
     {
         var size = TileGeometry.TextureTotalSize(TailFormat, blockWidth, blockHeight, 1, 1, mode, false).Size;
-        var request = LinearRequest(address, size, Format.R16G16B16A16Sfloat, TailFormat, GuestImageType.Color2D,
-            new Extent3D(blockWidth, blockHeight, 1), 1, TailBytesPerTexel, 1);
+        var request = LinearRequest(address, size, GpuFormat.R16G16B16A16Sfloat, TailFormat, GuestImageType.Color2D,
+            new GpuExtent3D(blockWidth, blockHeight, 1), 1, TailBytesPerTexel, 1);
         request.Description.TileMode = mode;
         request.Description.Pitch = TileGeometry.TexturePitch(TailFormat, blockWidth, mode);
         ImageRequestBuilders.PopulateTextureMipLayout(ref request.Description);

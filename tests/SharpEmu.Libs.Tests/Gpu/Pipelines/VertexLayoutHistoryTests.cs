@@ -89,7 +89,7 @@ public sealed partial class VertexInputResolverTests
         Assert.True(VertexInputResolver.TryReadTables(_context, shader, 32, out var empty, out _));
         Assert.NotNull(empty);
         Assert.Equal(VertexTableMetadata.NoRegister, empty.VertexBufferRegister);
-        Assert.False(VertexInputResolver.TryReadTables(_context, shader with { UserDataAddress = 0 }, 32, out var failed, out _));
+        Assert.False(VertexInputResolver.TryReadTables(_context, shader with { HasUserData = false }, 32, out var failed, out _));
         Assert.NotNull(failed);
         Assert.Empty(failed.InputSemantics);
     }

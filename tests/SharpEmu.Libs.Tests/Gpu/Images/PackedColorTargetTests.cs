@@ -4,6 +4,9 @@
 
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -20,12 +23,12 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 [Collection(SchedulingStateCollection.Name)]
 public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
-    private sealed class Formats(bool renderable, bool multisample, SampleCountFlags samples) : IImageFormatSupport
+    private sealed class Formats(bool renderable, bool multisample, GpuSampleCount samples) : IImageFormatSupport
     {
-        public bool SupportsColorAttachment(Format format) => renderable;
+        public bool SupportsColorAttachment(GpuFormat format) => renderable;
         public bool StorageImageMultisampleSupported => multisample;
-        public bool TryGetImageFormatProperties(Format format, ImageType type, ImageTiling tiling, ImageUsageFlags usage,
-            ImageCreateFlags flags, out ImageFormatProperties properties)
+        public bool TryGetImageFormatProperties(GpuFormat format, GpuImageType type, GpuImageTiling tiling, GpuImageUsage usage,
+            GpuImageCreateFlags flags, out GpuImageFormatProperties properties)
         {
             properties = new() { SampleCounts = samples };
             return true;
@@ -35,7 +38,7 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
     [Fact]
     public void SelectionUsesDeviceFeaturesAndKeepsGuestChannelOrder()
     {
-        var input = TextureTransferLayout.RenderTargetFormat(ChannelLayout.Bits4_4_4_4, ChannelType.UNorm, ChannelOrder.Alternate);
+        var input = GuestSurfaceFormats.RenderTargetFormat(ChannelLayout.Bits4_4_4_4, ChannelType.UNorm, ChannelOrder.Alternate);
         var color = new ColorTargetResolution
         {
             Request = new() { Description = Describe(input.HostFormat, 2, 2), View = ImageViewDescription.Default with { Format = input.HostFormat } },
@@ -45,10 +48,10 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
         Assert.Null(native.Proxy);
         Assert.Equal(color.ExportMapping, native.ExportMapping);
         Assert.Equal(input.HostFormat, native.AttachmentFormat);
-        Assert.Null(PackedColorTarget.Select(color, new Formats(false, false, SampleCountFlags.Count2Bit)));
-        Assert.Null(PackedColorTarget.Select(color, new Formats(false, true, SampleCountFlags.Count1Bit)));
-        var proxy = PackedColorTarget.Select(color, new Formats(false, true, SampleCountFlags.Count2Bit))!.Value;
-        Assert.Equal(Format.R8G8B8A8Unorm, proxy.AttachmentFormat);
+        Assert.Null(PackedColorTarget.Select(color, new Formats(false, false, GpuSampleCount.Count2Bit)));
+        Assert.Null(PackedColorTarget.Select(color, new Formats(false, true, GpuSampleCount.Count1Bit)));
+        var proxy = PackedColorTarget.Select(color, new Formats(false, true, GpuSampleCount.Count2Bit))!.Value;
+        Assert.Equal(GpuFormat.R8G8B8A8Unorm, proxy.AttachmentFormat);
         Assert.Equal(ColorComponentMap.Bgra, proxy.ExportMapping);
         Assert.Equal(input.HostFormat, proxy.Request.View.Format);
     }
@@ -56,7 +59,7 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
     [Fact]
     public void InPlaceSelectionChangesOnlyTheSupportedProxyAndMapping()
     {
-        var input = TextureTransferLayout.RenderTargetFormat(ChannelLayout.Bits4_4_4_4, ChannelType.UNorm, ChannelOrder.Alternate);
+        var input = GuestSurfaceFormats.RenderTargetFormat(ChannelLayout.Bits4_4_4_4, ChannelType.UNorm, ChannelOrder.Alternate);
         var original = new ColorTargetResolution
         {
             Request = new() { Description = Describe(input.HostFormat, 17, 5), View = ImageViewDescription.Default with { Format = input.HostFormat } },
@@ -79,7 +82,7 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
         Check(null, original.ExportMapping);
         Assert.False(PackedColorTarget.TrySelect(ref color, new Formats(false, false, 0)));
         Check(null, original.ExportMapping);
-        Assert.True(PackedColorTarget.TrySelect(ref color, new Formats(false, true, SampleCountFlags.Count2Bit)));
+        Assert.True(PackedColorTarget.TrySelect(ref color, new Formats(false, true, GpuSampleCount.Count2Bit)));
         var proxy = PackedColorTarget.TryEncoding(input.HostFormat)!.Value;
         Check(proxy, proxy.LowToNative.Then(original.ExportMapping));
     }
@@ -97,7 +100,7 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
         var file = Path.GetTempFileName();
         try
         {
-            foreach (var format in new[] { Format.R4G4B4A4UnormPack16, Format.R5G5B5A1UnormPack16, Format.E5B9G9R9UfloatPack32 })
+            foreach (var format in new[] { GpuFormat.R4G4B4A4UnormPack16, GpuFormat.R5G5B5A1UnormPack16, GpuFormat.E5B9G9R9UfloatPack32 })
             foreach (var pack in new[] { false, true })
             {
                 File.WriteAllBytes(file, PackedColorShaders.Create(PackedColorTarget.TryEncoding(format)!.Value.Layout, dimension, samples, pack));
@@ -113,15 +116,15 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
         finally { File.Delete(file); }
     }
 
-    private static ImageDescription Describe(Format format, uint width, uint height)
+    private static ImageDescription Describe(GpuFormat format, uint width, uint height)
     {
         var desc = ImageDescription.Create();
         desc.PixelFormat = format;
         desc.GuestFormat = format switch
         {
-            Format.E5B9G9R9UfloatPack32 => GuestPixelFormat.Bits9_9_9_5Float,
-            Format.R5G5B5A1UnormPack16 => GuestPixelFormat.Bits1_5_5_5UNorm,
-            Format.A1R5G5B5UnormPack16 => GuestPixelFormat.Bits5_5_5_1UNorm,
+            GpuFormat.E5B9G9R9UfloatPack32 => GuestPixelFormat.Bits9_9_9_5Float,
+            GpuFormat.R5G5B5A1UnormPack16 => GuestPixelFormat.Bits1_5_5_5UNorm,
+            GpuFormat.A1R5G5B5UnormPack16 => GuestPixelFormat.Bits5_5_5_1UNorm,
             _ => GuestPixelFormat.Bits4_4_4_4UNorm,
         };
         desc.Extent = new(width, height, 1);
@@ -131,14 +134,14 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
     }
 
     private static PackedColorBinding Binding(CachedImage image) => image.PackedAttachment(
-        ImageViewDescription.Default with { Format = image.Backing.Format, Usage = ImageUsageFlags.ColorAttachmentBit },
-        PackedColorTarget.TryEncoding(image.Backing.Format)!.Value);
+        ImageViewDescription.Default with { Format = image.Backing.Format.ToNeutral(), Usage = GpuImageUsage.ColorAttachmentBit },
+        PackedColorTarget.TryEncoding(image.Backing.Format.ToNeutral())!.Value);
 
     [Theory]
-    [InlineData(Format.R4G4B4A4UnormPack16)]
-    [InlineData(Format.R5G5B5A1UnormPack16)]
-    [InlineData(Format.A1R5G5B5UnormPack16)]
-    public void EveryPackedWordSurvivesWriteback(Format format)
+    [InlineData(GpuFormat.R4G4B4A4UnormPack16)]
+    [InlineData(GpuFormat.R5G5B5A1UnormPack16)]
+    [InlineData(GpuFormat.A1R5G5B5UnormPack16)]
+    public void EveryPackedWordSurvivesWriteback(GpuFormat format)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var harness = new ImageTestHarness(fixture.Vulkan);
@@ -165,7 +168,7 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
         using var converter = new PackedColorConverter(harness.Device, harness.Scheduler);
         uint[] values = [0, 1, 0x40000, 0x08000001, 0xf8000000, 0x840003ff, 0x92034411, 0xffffffff];
         var width = (uint)values.Length;
-        var desc = Describe(Format.E5B9G9R9UfloatPack32, width, 1);
+        var desc = Describe(GpuFormat.E5B9G9R9UfloatPack32, width, 1);
         var copies = ImageTestHarness.WholeImageCopies(desc, 0);
         var title = harness.CreateImage(desc);
         var bytes = MemoryMarshal.AsBytes(values.AsSpan()).ToArray();
@@ -278,7 +281,7 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
         using var harness = new ImageTestHarness(fixture.Vulkan);
-        var desc = Describe(Format.R32G32B32A32Sfloat, 1, 1);
+        var desc = Describe(GpuFormat.R32G32B32A32Sfloat, 1, 1);
         desc.GuestFormat = GuestPixelFormat.Bits32_32_32_32Float;
         var image = harness.CreateImage(desc);
         var copies = ImageTestHarness.WholeImageCopies(desc, 0);
@@ -292,10 +295,10 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Float)
-                { ExportFormat = signed ? Gen5PixelExportFormat.Snorm16 : Gen5PixelExportFormat.Unorm16 }],
+                { ExportFormat = signed ? Gen5ColorExportFormat.Snorm16Abgr : Gen5ColorExportFormat.Unorm16Abgr }],
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        using var draw = new AdditiveDraw(harness, desc.PixelFormat, shader.Spirv, pushData: true);
+        using var draw = new AdditiveDraw(harness, desc.PixelFormat.ToVk(), shader.Spirv, pushData: true);
         foreach (var group in codes.Chunk(4))
         {
             var push = new uint[PushData.DwordCount];
@@ -307,7 +310,7 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
                 var command = new CommandBuffer(harness.Scheduler.Current.Handle);
                 image.Transition(AccessFlags.ColorAttachmentReadBit | AccessFlags.ColorAttachmentWriteBit, null, command);
                 draw.Record(command, image.GetOrCreateView(ImageViewDescription.Default with
-                    { Format = desc.PixelFormat, Usage = ImageUsageFlags.ColorAttachmentBit }), push);
+                    { Format = desc.PixelFormat, Usage = GpuImageUsage.ColorAttachmentBit }), push);
             });
             var bytes = harness.ReadImage(image, copies, 16);
             for (int i = 0; i < 4; i++)
@@ -320,9 +323,9 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
     }
 
     [Theory]
-    [InlineData(Format.R4G4B4A4UnormPack16)]
-    [InlineData(Format.E5B9G9R9UfloatPack32)]
-    public void DrawBlendsIntoPreviouslyPackedColor(Format format)
+    [InlineData(GpuFormat.R4G4B4A4UnormPack16)]
+    [InlineData(GpuFormat.E5B9G9R9UfloatPack32)]
+    public void DrawBlendsIntoPreviouslyPackedColor(GpuFormat format)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var harness = new ImageTestHarness(fixture.Vulkan);
@@ -332,15 +335,15 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
             ExportMapping = PackedColorTarget.TryEncoding(format)!.Value.NativeToLow, Samples = 1 };
         var selected = PackedColorTarget.Select(resolution, harness.Device);
         Assert.True(selected.HasValue);
-        if (harness.Device.SupportsColorAttachment(format)) return;
+        if (harness.Device.SupportsColorAttachment(format.ToVk())) return;
         Assert.True(selected.Value.ExportMapping.IsIdentity);
         var title = harness.CreateImage(desc);
         var copies = ImageTestHarness.WholeImageCopies(desc, 0);
-        var hdr = format == Format.E5B9G9R9UfloatPack32;
+        var hdr = format == GpuFormat.E5B9G9R9UfloatPack32;
         byte[] initial = hdr ? BitConverter.GetBytes(0x80000100u) : BitConverter.GetBytes((ushort)0x4321);
         harness.UploadImage(title, initial, copies);
         var binding = harness.Run(() => Binding(title));
-        using var draw = new AdditiveDraw(harness, selected.Value.AttachmentFormat,
+        using var draw = new AdditiveDraw(harness, selected.Value.AttachmentFormat.ToVk(),
             hdr ? 1f : 1f / 15, hdr ? 0.5f : 2f / 15, hdr ? 0.25f : 3f / 15, hdr ? 0 : 4f / 15);
         harness.Run(() =>
         {

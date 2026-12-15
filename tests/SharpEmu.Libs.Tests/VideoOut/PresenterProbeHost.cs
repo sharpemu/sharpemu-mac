@@ -3,6 +3,8 @@
 
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Presentation;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Buffers;

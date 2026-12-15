@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
@@ -41,7 +42,7 @@ public sealed class ImageDescriptionTests
     [Fact]
     public void MetadataEquality_ChecksAllFieldsAndClearWordBits()
     {
-        var original = new MetadataDescription { PackedColorClear = new ClearColorValue { Uint32_0 = 0x7FC0_0001 } };
+        var original = new MetadataDescription { PackedColorClear = (new ClearColorValue { Uint32_0 = 0x7FC0_0001 }).ToNeutral() };
         Assert.True(original.SameAs(original));
         MetadataDescription[] changed =
         [

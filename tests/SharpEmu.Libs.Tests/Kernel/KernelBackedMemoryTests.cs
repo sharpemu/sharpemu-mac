@@ -5,6 +5,7 @@ using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -413,8 +414,8 @@ public sealed class KernelBackedMemoryTests
         {
             test.Map(0, size, address);
             harness.Gpu.Register(address, size, ImageCacheTestSupport.ReadWrite);
-            var request = ImageCacheTestSupport.LinearRequest(address, size, Format.R32Uint,
-                GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 128, 1), 1, 4, 1);
+            var request = ImageCacheTestSupport.LinearRequest(address, size, GpuFormat.R32Uint,
+                GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new GpuExtent3D(128, 128, 1), 1, 4, 1);
             var image = harness.Acquire(ref request);
             harness.Worker.Run(() =>
             {

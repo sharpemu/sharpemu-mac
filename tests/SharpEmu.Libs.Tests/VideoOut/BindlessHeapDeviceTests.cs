@@ -3,7 +3,11 @@
 
 using System.Reflection;
 using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Presentation;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -915,12 +919,12 @@ public sealed unsafe class BindlessHeapDeviceTests
         // X001: a depth view has one channel (ViewFormatRules.IsSupportedSampledDepthView).
         words[3] = (words[3] & ~0xFFFu) | 0x204u;
         Assert.True(harness.Memory.TryWrite(argument, MemoryMarshal.AsBytes(words.AsSpan())));
-        var color = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 256, Format.A2B10G10R10UnormPack32,
-            GuestPixelFormat.Bits10_10_10_2UNorm, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1));
-        var depth = ImageCacheTestSupport.AsDepthTarget(ImageCacheTestSupport.LinearRequest(address, 256, Format.R32Sfloat,
-            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        var color = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 256, GpuFormat.A2B10G10R10UnormPack32,
+            GuestPixelFormat.Bits10_10_10_2UNorm, GuestImageType.Color2D, new GpuExtent3D(64, 1, 1), 1, 4, 1));
+        var depth = ImageCacheTestSupport.AsDepthTarget(ImageCacheTestSupport.LinearRequest(address, 256, GpuFormat.R32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new GpuExtent3D(64, 1, 1), 1, 4, 1), GpuFormat.D32SfloatS8Uint);
         depth.Description.Stencil = new SharpEmu.HLE.GpuMemory.GuestSpan(address + 0x10000, 64);
-        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        depth.View = depth.View with { Aspect = GpuImageAspect.DepthBit | GpuImageAspect.StencilBit };
         void Draw(ImageRequest request)
         {
             var images = harness.Images;
@@ -988,7 +992,7 @@ public sealed unsafe class BindlessHeapDeviceTests
             var entryType = PresenterUnderTest.PresenterType.GetNestedType("HeapEntry", BindingFlags.NonPublic)!;
             var entry = Activator.CreateInstance(entryType)!;
             entryType.GetField("Index")!.SetValue(entry, region.View.First + record);
-            var viewDescription = ImageViewDescription.Default with { Format = Format.R8G8B8A8Unorm };
+            var viewDescription = ImageViewDescription.Default with { Format = GpuFormat.R8G8B8A8Unorm };
             using var first = new CachedImage(device.DeviceInfo, scheduler, presenter.Harness.Memory, CachedImageTests.Color2D(4, 4));
             using var second = new CachedImage(device.DeviceInfo, scheduler, presenter.Harness.Memory, CachedImageTests.Color2D(16, 16));
             using var output = new GpuBuffer(device.DeviceInfo, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, 8);

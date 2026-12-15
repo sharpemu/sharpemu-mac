@@ -1,6 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -79,7 +82,7 @@ public sealed class NormalizedStorageImageDeviceTests(HeadlessVulkanFixture fixt
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var dest = runner.CreateBuffer(lanes * 16);
         var desc = ImageDescription.Create();
-        desc.PixelFormat = packed ? Format.R16Uint : GuestPixelFormats.HostFormat((GuestPixelFormat)format);
+        desc.PixelFormat = packed ? GpuFormat.R16Uint : GuestPixelFormats.HostFormat((GuestPixelFormat)format);
         desc.GuestFormat = packed ? GuestPixelFormat.Bits16UInt : (GuestPixelFormat)format;
         desc.Extent = new(lanes, 1, 1);
         desc.Pitch = lanes;
@@ -103,7 +106,7 @@ public sealed class NormalizedStorageImageDeviceTests(HeadlessVulkanFixture fixt
         }
         harness.UploadImage(image, input, copies);
         var view = new DescriptorImageInfo { ImageLayout = ImageLayout.General,
-            ImageView = image.GetOrCreateView(ImageViewDescription.Default with { Format = desc.PixelFormat, Usage = ImageUsageFlags.StorageBit }) };
+            ImageView = image.GetOrCreateView(ImageViewDescription.Default with { Format = desc.PixelFormat, Usage = GpuImageUsage.StorageBit }) };
         // IMAGE_LOAD uses a sampled view. IMAGE_STORE uses the unsigned storage alias.
         desc.PixelFormat = GuestPixelFormats.HostFormat((GuestPixelFormat)format);
         desc.GuestFormat = (GuestPixelFormat)format;
@@ -112,7 +115,7 @@ public sealed class NormalizedStorageImageDeviceTests(HeadlessVulkanFixture fixt
         var swizzle = !packed ? default : format <= 134 ? new ComponentMapping(ComponentSwizzle.B, ComponentSwizzle.G, ComponentSwizzle.R, ComponentSwizzle.A)
             : new ComponentMapping(ComponentSwizzle.A, ComponentSwizzle.B, ComponentSwizzle.G, ComponentSwizzle.R);
         var sampled = new DescriptorImageInfo { ImageLayout = ImageLayout.General, ImageView = source.GetOrCreateView(
-            ImageViewDescription.Default with { Format = desc.PixelFormat, Mapping = swizzle, Usage = ImageUsageFlags.SampledBit }) };
+            ImageViewDescription.Default with { Format = desc.PixelFormat, Mapping = swizzle.ToNeutral(), Usage = GpuImageUsage.SampledBit }) };
         var images = layout.Descriptors.Where(b => ImageDescriptorBinding.ResourceClass(b.Kind) is ImageResourceClass.Storage or ImageResourceClass.Sampled)
             .ToDictionary(b => b.Kind, b => b.Resources.Select(_ => ImageDescriptorBinding.ResourceClass(b.Kind) == ImageResourceClass.Storage ? view : sampled).ToArray());
         harness.Run(() =>

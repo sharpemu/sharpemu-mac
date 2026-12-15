@@ -382,8 +382,8 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         using var run = new Run(vk, program, registers, 1, imageLimits: new(64, 32, 32, 64, 256));
         var native = Assert.Single(run.Resources.Info.Images, i => i.ColorCompareView >= 0);
         var nativeIndex = run.Resources.Info.Images.IndexOf(native);
-        var depthDescription = Describe(0, Format.D32Sfloat, GuestPixelFormat.Bits32Float, 2, 1, 1);
-        var colorDescription = Describe(256, Format.R8Unorm, GuestPixelFormat.Bits8UNorm, 2, 2, 1, 1);
+        var depthDescription = Describe(0, GpuFormat.D32Sfloat, GuestPixelFormat.Bits32Float, 2, 1, 1);
+        var colorDescription = Describe(256, GpuFormat.R8Unorm, GuestPixelFormat.Bits8UNorm, 2, 2, 1, 1);
         var depth = run.Harness.CreateImage(depthDescription);
         var color = run.Harness.CreateImage(colorDescription);
         run.Harness.UploadImage(depth, MemoryMarshal.AsBytes<float>(new float[] { 0.25f, 0.75f }), ImageTestHarness.WholeImageCopies(depthDescription, 0));
@@ -391,7 +391,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var views = new Dictionary<int, DescriptorImageInfo[]>
         {
             [nativeIndex] = [new DescriptorImageInfo { ImageView = depth.GetOrCreateView(ImageViewDescription.Default with
-                { Format = Format.D32Sfloat, Aspect = ImageAspectFlags.DepthBit, Usage = ImageUsageFlags.SampledBit }), ImageLayout = ImageLayout.General }],
+                { Format = GpuFormat.D32Sfloat, Aspect = GpuImageAspect.DepthBit, Usage = GpuImageUsage.SampledBit }), ImageLayout = ImageLayout.General }],
             [native.ColorCompareView] = [SampledView(color)],
         };
         using var store = new SamplerStore(vk.DeviceInfo);
@@ -450,7 +450,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         instructions.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 4)); pc += 8;
         instructions.Add(EndProgram(pc));
         using var run = new Run(vk, Program([.. instructions]), UserData(), 1);
-        var description = Describe(0, Format.R32Sfloat, GuestPixelFormat.Bits32Float, 2, 1, 1);
+        var description = Describe(0, GpuFormat.R32Sfloat, GuestPixelFormat.Bits32Float, 2, 1, 1);
         var image = run.Harness.CreateImage(description);
         run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>([0.25f, 0.75f]), ImageTestHarness.WholeImageCopies(description, 0));
         using var store = new SamplerStore(vk.DeviceInfo);
@@ -523,9 +523,9 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         if (!GatePrerequisites.Ready(vulkan)) return;
 
         using var writer = new Run(vulkan, StoreOneTexelProgram(Format32Uint, [bits]), UserData(), 1);
-        var description = Describe(0, Format.R32Uint, GuestPixelFormat.Bits32UInt, 1, 1, 1);
+        var description = Describe(0, GpuFormat.R32Uint, GuestPixelFormat.Bits32UInt, 1, 1, 1);
         var image = writer.Harness.CreateImage(description);
-        StoreTexel(writer, image, ImageViewDescription.Default with { Format = Format.R32Uint, Usage = ImageUsageFlags.StorageBit });
+        StoreTexel(writer, image, ImageViewDescription.Default with { Format = GpuFormat.R32Uint, Usage = GpuImageUsage.StorageBit });
         var bytes = writer.Harness.ReadImage(image, ImageTestHarness.WholeImageCopies(description, 0), 4);
         Assert.Equal(bits, BinaryPrimitives.ReadUInt32LittleEndian(bytes));
         writer.Harness.AssertNoValidationMessages();
@@ -541,10 +541,10 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var store = StoreOneTexelProgram(Format32Uint, [(16u << 27) | (64u << 18) | (128u << 9) | 256u]);
         using var writer = new Run(vulkan, store, UserData(), 1);
         using var reader = new Run(vulkan, SampleOneTexelProgram(GuestPixelFormat.Bits9_9_9_5Float), UserData(), 1, harness: writer.Harness);
-        var image = writer.Harness.CreateImage(Describe(0, Format.E5B9G9R9UfloatPack32, GuestPixelFormat.Bits9_9_9_5Float, 1, 1, 1));
+        var image = writer.Harness.CreateImage(Describe(0, GpuFormat.E5B9G9R9UfloatPack32, GuestPixelFormat.Bits9_9_9_5Float, 1, 1, 1));
         Assert.True(image.Backing.Usage.HasFlag(ImageUsageFlags.StorageBit));
-        StoreTexel(writer, image, ImageViewDescription.Default with { Format = Format.R32Uint, Usage = ImageUsageFlags.StorageBit });
-        Assert.Equal(new[] { 1f, 0.5f, 0.25f, 1f }, SampleTexel(reader, image, ImageViewDescription.Default with { Format = image.Backing.Format }));
+        StoreTexel(writer, image, ImageViewDescription.Default with { Format = GpuFormat.R32Uint, Usage = GpuImageUsage.StorageBit });
+        Assert.Equal(new[] { 1f, 0.5f, 0.25f, 1f }, SampleTexel(reader, image, ImageViewDescription.Default with { Format = image.Backing.Format.ToNeutral() }));
         reader.Harness.AssertNoValidationMessages();
         output.WriteLine($"Verified RGB9E5 storage and sampling on {vulkan.DeviceName}; validation={vulkan.ValidationEnabled}.");
     }
@@ -1123,7 +1123,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         code.Add(EndProgram(pc));
         using var run = new Run(vulkan, Program([.. code]), UserData(), 8);
         var request = ImageRequestBuilders.Texture(run.Snapshot.Images[0], ImageRequestBuilders.ShapeOf(run.Resources.Info.Images[0])).Request;
-        Assert.Equal(Format.R8Uint, request.View.Format);
+        Assert.Equal(GpuFormat.R8Uint, request.View.Format);
         Assert.NotNull(run.Request.Bindings.Find(DescriptorBindingKind.ImageAtomicLocks));
         var target = run.Harness.CreateImage(request.Description);
         var copies = ImageTestHarness.WholeImageCopies(target.Description, 0);
@@ -1257,7 +1257,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         code.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, vectorData: 4)); pc += 8;
         code.Add(EndProgram(pc));
         using var run = new Run(vulkan, Program([.. code]), UserData(), 1);
-        var description = Describe(0, Format.R32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
+        var description = Describe(0, GpuFormat.R32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
         var image = run.Harness.CreateImage(description);
         float[] texels = [.. new float[16], 20, 21, 22, 23];
         run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>(texels), ImageTestHarness.WholeImageCopies(description, 0));
@@ -1287,7 +1287,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         code.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, vectorData: 4)); pc += 8;
         code.Add(EndProgram(pc));
         using var run = new Run(vulkan, Program([.. code]), UserData(), 1);
-        var description = Describe(0, Format.R32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
+        var description = Describe(0, GpuFormat.R32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
         var image = run.Harness.CreateImage(description);
         float[] texels = [.. new float[16], 20, 21, 22, 23];
         run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>(texels), ImageTestHarness.WholeImageCopies(description, 0));
@@ -1384,13 +1384,13 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
                 FirstImageRegister / 4 << 16 | SamplerRegister / 4 << 21 | 4u << 8 | 1u << 30, 0xBF810000).Instructions[0] with { Pc = 32 },
             BufferAccess(40, "BufferStoreDwordx4", ResultRegister, vectorData: 4, dwords: 4), EndProgram(48));
         using var run = new Run(vk, program, registers, 1);
-        var description = Describe(0, Format.D32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
+        var description = Describe(0, GpuFormat.D32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
         var depth = run.Harness.CreateImage(description);
         var texels = new float[20];
         texels[17] = texels[18] = 1f;
         run.Harness.UploadImage(depth, MemoryMarshal.AsBytes<float>(texels), ImageTestHarness.WholeImageCopies(description, 0));
         var depthView = new DescriptorImageInfo { ImageView = depth.GetOrCreateView(ImageViewDescription.Default with
-            { Format = Format.D32Sfloat, Aspect = ImageAspectFlags.DepthBit, Usage = ImageUsageFlags.SampledBit, LevelCount = 2 }), ImageLayout = ImageLayout.General };
+            { Format = GpuFormat.D32Sfloat, Aspect = GpuImageAspect.DepthBit, Usage = GpuImageUsage.SampledBit, LevelCount = 2 }), ImageLayout = ImageLayout.General };
         var views = Enumerable.Range(0, run.Resources.Info.Images.Count).ToDictionary(i => i, _ => new[] { depthView });
         var samplers = run.Resources.Info.Samplers.Select(s => run.Runner.CreateSampler(Filter.Nearest,
             compare: s.DepthCompare ? CompareOp.Less : null)).ToArray();

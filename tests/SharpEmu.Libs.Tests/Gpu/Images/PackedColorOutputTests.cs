@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Presentation;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
@@ -19,8 +23,8 @@ public sealed class PackedColorOutputTests
     {
         Assert.True(VulkanVideoPresenter.TryDecodeRenderTargetFormat((uint)layout, (uint)type, (uint)order, out var output));
         Assert.Equal(Gen5PixelOutputKind.Float, output.OutputKind);
-        var transfer = TextureTransferLayout.RenderTargetFormat(layout, type, order);
-        Assert.Equal(format, transfer.HostFormat);
+        var transfer = GuestSurfaceFormats.RenderTargetFormat(layout, type, order);
+        Assert.Equal(format, transfer.HostFormat.ToVk());
         Assert.Equal(transfer.ExportMapping.Packed, output.ExportMapping.Packed);
     }
 }

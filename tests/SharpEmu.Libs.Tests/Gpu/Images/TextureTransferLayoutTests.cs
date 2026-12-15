@@ -19,10 +19,10 @@ public sealed class TextureTransferLayoutTests
     {
         foreach (var order in Enum.GetValues<ChannelOrder>())
         {
-            var target = TextureTransferLayout.RenderTargetFormat(ChannelLayout.Bits10_10_10_2, ChannelType.UInt, order);
-            Assert.True(SharpEmu.Libs.VideoOut.VulkanVideoPresenter.TryDecodeRenderTargetFormat(9, 4, (uint)order, out var output));
-            Assert.Equal(Format.A2B10G10R10UintPack32, target.HostFormat);
-            Assert.Equal(target.HostFormat, output.Format);
+            var target = GuestSurfaceFormats.RenderTargetFormat(ChannelLayout.Bits10_10_10_2, ChannelType.UInt, order);
+            Assert.True(SharpEmu.Gpu.Vulkan.Presentation.VulkanVideoPresenter.TryDecodeRenderTargetFormat(9, 4, (uint)order, out var output));
+            Assert.Equal(Format.A2B10G10R10UintPack32, target.HostFormat.ToVk());
+            Assert.Equal(target.HostFormat.ToVk(), output.Format);
             Assert.Equal(SharpEmu.ShaderCompiler.Gen5PixelOutputKind.Uint, output.OutputKind);
             Assert.Equal(target.ExportMapping.Packed, output.ExportMapping.Packed);
         }
@@ -31,10 +31,10 @@ public sealed class TextureTransferLayoutTests
     [Fact]
     public void AlternateRgba8SnormUsesTheRenderableFormatAndSwapsRedAndBlue()
     {
-        var target = TextureTransferLayout.RenderTargetFormat(ChannelLayout.Bits8_8_8_8, ChannelType.SNorm, ChannelOrder.Alternate);
-        Assert.True(SharpEmu.Libs.VideoOut.VulkanVideoPresenter.TryDecodeRenderTargetFormat(10, 1, 1, out var output));
-        Assert.Equal(Format.R8G8B8A8SNorm, target.HostFormat);
-        Assert.Equal(target.HostFormat, output.Format);
+        var target = GuestSurfaceFormats.RenderTargetFormat(ChannelLayout.Bits8_8_8_8, ChannelType.SNorm, ChannelOrder.Alternate);
+        Assert.True(SharpEmu.Gpu.Vulkan.Presentation.VulkanVideoPresenter.TryDecodeRenderTargetFormat(10, 1, 1, out var output));
+        Assert.Equal(Format.R8G8B8A8SNorm, target.HostFormat.ToVk());
+        Assert.Equal(target.HostFormat.ToVk(), output.Format);
         Assert.Equal(ColorComponentMap.Bgra, target.ExportMapping);
         Assert.Equal(4u, target.ExportMapping.ApplyMask(1));
         Assert.Equal(target.ExportMapping.Packed, output.ExportMapping.Packed);
@@ -45,10 +45,10 @@ public sealed class TextureTransferLayoutTests
     {
         foreach (var order in Enum.GetValues<ChannelOrder>())
         {
-            var target = TextureTransferLayout.RenderTargetFormat(ChannelLayout.Bits5_6_5, ChannelType.UNorm, order);
-            Assert.Equal(Format.R5G6B5UnormPack16, target.HostFormat);
-            Assert.True(SharpEmu.Libs.VideoOut.VulkanVideoPresenter.TryDecodeRenderTargetFormat(16, 0, (uint)order, out var output));
-            Assert.Equal(target.HostFormat, output.Format);
+            var target = GuestSurfaceFormats.RenderTargetFormat(ChannelLayout.Bits5_6_5, ChannelType.UNorm, order);
+            Assert.Equal(Format.R5G6B5UnormPack16, target.HostFormat.ToVk());
+            Assert.True(SharpEmu.Gpu.Vulkan.Presentation.VulkanVideoPresenter.TryDecodeRenderTargetFormat(16, 0, (uint)order, out var output));
+            Assert.Equal(target.HostFormat.ToVk(), output.Format);
             Assert.Equal(target.ExportMapping.Packed, output.ExportMapping.Packed);
             if (order == ChannelOrder.Standard)
                 Assert.Equal(ColorComponentMap.Bgra, target.ExportMapping);
@@ -57,9 +57,9 @@ public sealed class TextureTransferLayoutTests
         var words = RegisterWords.Texture(0x10000, GuestPixelFormat.Bits5_6_5UNorm, 1, 1);
         words[3] = (words[3] & ~0xfffu) | ViewFormatRules.PackDestinationSelect(6, 1, 4, 0);
         var texture = ImageRequestBuilders.Texture(words, new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float)).Request;
-        Assert.Equal(Format.R5G6B5UnormPack16, texture.Description.PixelFormat);
-        Assert.Equal(Format.R5G6B5UnormPack16, texture.View.Format);
-        Assert.Equal(new ComponentMapping(ComponentSwizzle.R, ComponentSwizzle.One, ComponentSwizzle.B, ComponentSwizzle.Zero), texture.View.Mapping);
+        Assert.Equal(Format.R5G6B5UnormPack16, texture.Description.PixelFormat.ToVk());
+        Assert.Equal(Format.R5G6B5UnormPack16, texture.View.Format.ToVk());
+        Assert.Equal(new ComponentMapping(ComponentSwizzle.R, ComponentSwizzle.One, ComponentSwizzle.B, ComponentSwizzle.Zero), texture.View.Mapping.ToVk());
     }
 
     [Fact]
@@ -254,12 +254,12 @@ public sealed class TextureTransferLayoutTests
     [InlineData(ChannelOrder.AlternateReversed, 0x943Fu)]
     public void RenderTargetFormats_FiveFiveFiveOnePixelOutputMatchesItsHostImage(ChannelOrder order, uint expectedTexel)
     {
-        var target = TextureTransferLayout.RenderTargetFormat(ChannelLayout.Bits5_5_5_1, ChannelType.UNorm, order);
-        Assert.True(SharpEmu.Libs.VideoOut.VulkanVideoPresenter.TryDecodeRenderTargetFormat(
+        var target = GuestSurfaceFormats.RenderTargetFormat(ChannelLayout.Bits5_5_5_1, ChannelType.UNorm, order);
+        Assert.True(SharpEmu.Gpu.Vulkan.Presentation.VulkanVideoPresenter.TryDecodeRenderTargetFormat(
             (uint)ChannelLayout.Bits5_5_5_1, (uint)ChannelType.UNorm, (uint)order, out var output));
-        Assert.Equal(Format.A1R5G5B5UnormPack16, target.HostFormat);
-        Assert.Equal(target.HostFormat, output.Format);
-        Assert.Equal(KindOf(target.HostFormat), output.OutputKind);
+        Assert.Equal(Format.A1R5G5B5UnormPack16, target.HostFormat.ToVk());
+        Assert.Equal(target.HostFormat.ToVk(), output.Format);
+        Assert.Equal(KindOf(target.HostFormat.ToVk()), output.OutputKind);
         Assert.Equal(target.ExportMapping.Packed, output.ExportMapping.Packed);
 
         uint[] rgba = [1, 5, 17, 31];

@@ -11,7 +11,7 @@ using SharpEmu.Libs.Tests.Cpu;
 using Xunit;
 using Equeue = SharpEmu.Libs.Kernel.KernelEventQueueCompatExports;
 using PthreadApi = SharpEmu.Libs.Kernel.KernelPthreadCompatExports;
-using Runtime = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports;
+using RuntimeCompat = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports;
 
 namespace SharpEmu.Libs.Tests.Kernel;
 
@@ -275,7 +275,7 @@ public sealed class KernelWaitParityTests
             ArmTimer(ctx, handle, 1, 500_000);
             ctx[CpuRegister.Rdi] = 10_000;
             var start = Stopwatch.GetTimestamp();
-            Assert.Equal(0, Runtime.KernelUsleep(ctx));
+            Assert.Equal(0, RuntimeCompat.KernelUsleep(ctx));
             Assert.True(Stopwatch.GetElapsedTime(start) >= TimeSpan.FromMilliseconds(8));
             SetWait(ctx, handle, Base + 0x180, Base + 0x200, 500_000);
             for (ulong id = 1; id <= 2; id++)

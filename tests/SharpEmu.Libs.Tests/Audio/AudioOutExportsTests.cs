@@ -582,7 +582,7 @@ public sealed class AudioOutExportsTests : IDisposable
     {
         var controller = new RecordingAudioStream();
         AudioOutExports.SetControllerFactoryForTests(_ => controller);
-        var handle = OpenPort(1, 4);
+        var handle = Open(type: 4, bufferLength: 1);
         _ctx[CpuRegister.Rdi] = (ulong)handle;
         _ctx[CpuRegister.Rsi] = 16384;
         Assert.Equal(0, AudioOutExports.AudioOutSetMixLevelPadSpk(_ctx));

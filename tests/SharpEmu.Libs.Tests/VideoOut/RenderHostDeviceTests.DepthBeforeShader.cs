@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
-using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
@@ -159,7 +160,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var resolved = ImageRequestBuilders.DepthTarget(depth, _vulkan.DeviceInfo)!.Value.Request;
             return harness.Images.GetImage(harness.Images.FindImage(ref resolved));
         });
-        var depthBytes = harness.ReadImageBytes(attachment, Silk.NET.Vulkan.ImageAspectFlags.DepthBit);
+        var depthBytes = harness.ReadImageBytes(attachment, SharpEmu.Libs.Gpu.Abstractions.GpuImageAspect.DepthBit);
         var depthValues = new float[Size * Size];
         Buffer.BlockCopy(depthBytes, 0, depthValues, 0, depthValues.Length * sizeof(float));
         harness.Shutdown();

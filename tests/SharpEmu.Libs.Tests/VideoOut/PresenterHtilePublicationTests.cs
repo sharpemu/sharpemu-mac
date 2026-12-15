@@ -4,9 +4,12 @@
 using System.Buffers.Binary;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using SharpEmu.Gpu.Vulkan.Presentation;
+using SharpEmu.Gpu.Vulkan.Scheduling;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -80,8 +83,8 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         }
 
         Assert.True(harness.Memory.TryWrite(address, depthBytes));
-        request = AsDepthTarget(LinearRequest(address, (ulong)depthBytes.Length, Format.D32Sfloat,
-            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(Width, Height, 1), 1, 4, 1), Format.D32Sfloat);
+        request = AsDepthTarget(LinearRequest(address, (ulong)depthBytes.Length, GpuFormat.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new GpuExtent3D(Width, Height, 1), 1, 4, 1), GpuFormat.D32Sfloat);
         request.Description.Metadata.Kind = MetadataKind.Htile;
         request.Description.Metadata.Range = new GuestSpan(htile, HtileBytes);
         request.Description.HtileClearMask = 0;
@@ -92,10 +95,10 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
     {
         var request = depth;
         var identifier = presenter.Harness.Images.FindImage(ref request);
-        var resolution = new DepthTargetResolution(request, Format.D32Sfloat, Width, Height, 1, HasStencil: false, HasHtile: true,
+        var resolution = new DepthTargetResolution(request, GpuFormat.D32Sfloat, Width, Height, 1, HasStencil: false, HasHtile: true,
             address, Width * Height * 4, 0, 0, htile, HtileBytes, DepthClearEnabled: false, StencilClearEnabled: false,
             DepthWriteDisabled: !writes, StencilWriteDisabled: true);
-        var state = new DepthStencilState(false, 1f, true, writes, CompareOp.LessOrEqual, false, 0f, 1f, false, 0, false,
+        var state = new DepthStencilState(false, 1f, true, writes, GpuCompareOp.LessOrEqual, false, 0f, 1f, false, 0, false,
             StencilOperations.Default, default, StencilOperations.Default, default);
         return new DepthAttachmentState(new DepthTargetState(resolution, state), identifier);
     }

@@ -34,7 +34,7 @@ public sealed class PixelDepthExportResolverTests : IDisposable
         };
         var info = PixelStageInputResolver.Resolve(
             new CpuContext(_memory, Generation.Gen5),
-            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0, 0, 0),
+            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0),
             shaderInterface,
             new byte[PixelInputInfo.TargetCount],
             new ColorComponentMap[PixelInputInfo.TargetCount],
@@ -60,7 +60,7 @@ public sealed class PixelDepthExportResolverTests : IDisposable
         };
         var info = PixelStageInputResolver.Resolve(
             new CpuContext(_memory, Generation.Gen5),
-            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0, 0, 0),
+            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0),
             shaderInterface,
             new byte[PixelInputInfo.TargetCount],
             new ColorComponentMap[PixelInputInfo.TargetCount],
@@ -98,7 +98,7 @@ public sealed class PixelDepthExportResolverTests : IDisposable
         var shaderInterface = new ShaderInterfaceRegisters { DepthShaderControl = DepthShaderControlRegisters.Decode(control) };
         var info = PixelStageInputResolver.Resolve(
             new CpuContext(_memory, Generation.Gen5),
-            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0, 0, 0),
+            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0),
             shaderInterface,
             new byte[PixelInputInfo.TargetCount],
             new ColorComponentMap[PixelInputInfo.TargetCount],

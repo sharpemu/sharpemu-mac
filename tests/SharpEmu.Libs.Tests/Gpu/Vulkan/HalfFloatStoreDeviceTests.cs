@@ -1,7 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -83,9 +86,9 @@ public sealed class HalfFloatStoreDeviceTests(HeadlessVulkanFixture fixture) : I
 
         var description = ImageDescription.Create();
         description.Data = new GuestSpan(ArrayBackedSpace.Base, 2 * 2 * texelBytes * 2);
-        description.PixelFormat = format;
+        description.PixelFormat = format.ToNeutral();
         description.GuestFormat = pixelFormat;
-        description.Extent = new Extent3D(2, 2, 1);
+        description.Extent = new GpuExtent3D(2, 2, 1);
         description.Resources = new SubresourceCount(1, 1);
         description.Pitch = 2;
         description.BytesPerBlock = texelBytes;
@@ -96,7 +99,7 @@ public sealed class HalfFloatStoreDeviceTests(HeadlessVulkanFixture fixture) : I
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var view = new DescriptorImageInfo
         {
-            ImageView = image.GetOrCreateView(ImageViewDescription.Default with { Format = format, Usage = ImageUsageFlags.StorageBit }),
+            ImageView = image.GetOrCreateView(ImageViewDescription.Default with { Format = format.ToNeutral(), Usage = GpuImageUsage.StorageBit }),
             ImageLayout = ImageLayout.General,
         };
         var images = layout.Descriptors

@@ -179,14 +179,14 @@ public sealed class TargetResolverTests : IClassFixture<HeadlessVulkanFixture>
     public void ShaderStencilReferenceIsUsedOnlyWhenComparisonOrReplacementConsumesIt()
     {
         var context = StencilContext(pass: 4, writeMask: 255, operationValue: 42,
-            DepthControl(CompareOp.Always, CompareOp.Always));
+            DepthControl(GpuCompareOp.Always, GpuCompareOp.Always));
         context.ShaderInterface.DepthShaderControl.StencilRefExportEnable = true;
         Assert.False(DepthTargetResolver.UsesPixelStencilReference(context, shaderStencilExport: true));
         Assert.Equal(42u, DepthTargetResolver.ResolveState(context, true, Fatal, shaderStencilExport: true).FrontMasks.Reference);
         context.StencilControl.Pass = 3;
         Assert.True(DepthTargetResolver.UsesPixelStencilReference(context, shaderStencilExport: true));
         context.StencilControl.Pass = 4;
-        context.DepthTarget = context.DepthTarget with { DepthControl = DepthControl(CompareOp.Always, CompareOp.Equal) };
+        context.DepthTarget = context.DepthTarget with { DepthControl = DepthControl(GpuCompareOp.Always, GpuCompareOp.Equal) };
         Assert.Throws<InvalidOperationException>(() => DepthTargetResolver.ResolveState(context, true, Fatal, shaderStencilExport: true));
     }
 
@@ -195,7 +195,7 @@ public sealed class TargetResolverTests : IClassFixture<HeadlessVulkanFixture>
     [Fact]
     public void WithoutShaderStencilExportTheFixedReferenceApplies()
     {
-        var context = StencilContext(pass: 3, writeMask: 255, operationValue: 42, DepthControl(CompareOp.Always, CompareOp.Equal));
+        var context = StencilContext(pass: 3, writeMask: 255, operationValue: 42, DepthControl(GpuCompareOp.Always, GpuCompareOp.Equal));
         context.ShaderInterface.DepthShaderControl.StencilRefExportEnable = true;
         context.StencilMask.TestValue = 42;
         Assert.True(DepthTargetResolver.UsesPixelStencilReference(context, shaderStencilExport: true));
@@ -204,7 +204,7 @@ public sealed class TargetResolverTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Contains("shader-exported", Assert.Throws<InvalidOperationException>(() =>
             DepthTargetResolver.ResolveState(context, true, Fatal, shaderStencilExport: true)).Message);
         var state = DepthTargetResolver.ResolveState(context, true, Fatal, shaderStencilExport: false);
-        Assert.Equal(StencilOp.Replace, state.FrontOperations.PassOperation);
+        Assert.Equal(GpuStencilOp.Replace, state.FrontOperations.PassOperation);
         Assert.Equal(42u, state.FrontMasks.Reference);
     }
 

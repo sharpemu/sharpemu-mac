@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -51,8 +52,8 @@ public sealed unsafe partial class RenderHostDeviceTests
 
         Assert.Equal(stored.Image, sampled.Image);
         var image = presenter.Harness.Images.GetImage(stored.Image);
-        Assert.Equal(Silk.NET.Vulkan.Format.E5B9G9R9UfloatPack32, Assert.Single(image.Views, view => view.View.Handle == sampled.View).Description.Format);
-        Assert.Equal(Silk.NET.Vulkan.Format.R32Uint, Assert.Single(image.Views, view => view.View.Handle == stored.View).Description.Format);
+        Assert.Equal(SharpEmu.Libs.Gpu.Abstractions.GpuFormat.E5B9G9R9UfloatPack32, Assert.Single(image.Views, view => view.View.Handle == sampled.View).Description.Format);
+        Assert.Equal(SharpEmu.Libs.Gpu.Abstractions.GpuFormat.R32Uint, Assert.Single(image.Views, view => view.View.Handle == stored.View).Description.Format);
         if (writeFirst)
         {
             // The read did not refresh the image from guest memory over what the GPU wrote.

@@ -193,7 +193,7 @@ public sealed class AlphaToMaskTests : IDisposable
         WriteAlphaToMask(banks, 1);
         Assert.True(cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: true).Available);
         var output = Assert.Single(lastPixel().PixelOutputs);
-        Assert.Equal((0u, 0u, 0u, 0u, Gen5PixelOutputKind.Float), (output.GuestSlot, output.HostLocation, output.ExportTarget, output.Index, output.Kind));
+        Assert.Equal((0u, 0u, 0u, 0u, Gen5PixelOutputKind.Float), (output.GuestSlot, output.HostLocation, output.ExportTarget, output.BlendSourceIndex, output.Kind));
 
         WriteAlphaToMask(banks, 0);
         Assert.True(cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: true).Available);

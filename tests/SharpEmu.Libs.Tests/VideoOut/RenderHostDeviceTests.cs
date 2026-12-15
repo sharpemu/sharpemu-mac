@@ -804,7 +804,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         Assert.True(harness.Images.IsMetadata(keys));
         var sample = target;
         sample.Role = ImageRole.Texture;
-        sample.View = sample.View with { Usage = ImageUsageFlags.SampledBit };
+        sample.View = sample.View with { Usage = GpuImageUsage.SampledBit };
         sample.Description.Metadata = default; // The cached color target supplies the sample's keys.
         Assert.Equal((ulong)slice, target.Description.DccSliceSize);
         Assert.True(harness.Images.TryFindImageForSlice(ref sample, false, out var recorded));
@@ -884,7 +884,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                     harness.Images.AcquireColorTargetView(id, target);
                     var sample = target;
                     sample.Role = ImageRole.Texture;
-                    sample.View = sample.View with { Usage = ImageUsageFlags.SampledBit };
+                    sample.View = sample.View with { Usage = GpuImageUsage.SampledBit };
                     sample.Description.Metadata = default;
                     Assert.True(harness.Images.TryPrepareTextureViewForSlice(id, sample, out _));
                     uses.Add(new(id, harness.Images.GetImage(id), sample));

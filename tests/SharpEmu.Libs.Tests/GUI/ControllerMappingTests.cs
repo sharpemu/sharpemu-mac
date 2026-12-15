@@ -30,7 +30,7 @@ public sealed class ControllerMappingTests
         ControllerMapping.SetKeys(settings.Input, "a", [0x20]);
 
         var restored = GuiSettings.NormalizeFromJson(JsonSerializer.Serialize(settings));
-        var environment = new LaunchConfiguration(EffectiveLaunchSettings.Defaults, []).BuildEnvironment(restored);
+        var environment = EmulatorLaunchVariables.Build(restored);
         var launched = InputSettings.Parse(environment[InputSettings.EnvironmentVariable]);
 
         Assert.Equal(guid, launched.Device);

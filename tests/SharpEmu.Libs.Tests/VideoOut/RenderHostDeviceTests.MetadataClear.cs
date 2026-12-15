@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Rendering;
@@ -30,8 +31,8 @@ public sealed unsafe partial class RenderHostDeviceTests
         var harness = presenter.Harness;
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadataAddress = address + 0x10000;
-        var depth = AsDepthTarget(LinearRequest(address + 0x4000, 4, Format.D32Sfloat,
-            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        var depth = AsDepthTarget(LinearRequest(address + 0x4000, 4, GpuFormat.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 4, 1), GpuFormat.D32Sfloat);
         depth.Description.Metadata.Kind = MetadataKind.Htile;
         depth.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x200);
         depth.Description.HtileClearMask = 0;

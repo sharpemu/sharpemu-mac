@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Reflection;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.GnmMode.Libraries.Gnm;
+using SharpEmu.Gpu.Vulkan.Scheduling;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Kernel;

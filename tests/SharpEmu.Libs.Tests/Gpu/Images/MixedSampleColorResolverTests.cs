@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -58,14 +61,14 @@ public sealed class MixedSampleFallbackDecisionTests
     [InlineData(Format.D24UnormS8Uint, 0u)]
     [InlineData(Format.Undefined, 0u)]
     public void EveryColorFormatClassMapsToAnIntegerStorageTexelSize(Format format, uint expected) =>
-        Assert.Equal(expected, MixedSampleColorResolver.TexelBytes(format));
+        Assert.Equal(expected, MixedSampleColorResolver.TexelBytes(format.ToNeutral()));
 
     [Fact]
     public void TemporariesAreKeyedByFormatExtentLayersAndSamples()
     {
-        var key = new MixedSampleColorResolver.TemporaryKey(Format.R8G8B8A8Unorm, 960, 1080, 1, 4);
-        Assert.Equal(key, new MixedSampleColorResolver.TemporaryKey(Format.R8G8B8A8Unorm, 960, 1080, 1, 4));
-        Assert.NotEqual(key, key with { Format = Format.R8G8B8A8Srgb });
+        var key = new MixedSampleColorResolver.TemporaryKey(GpuFormat.R8G8B8A8Unorm, 960, 1080, 1, 4);
+        Assert.Equal(key, new MixedSampleColorResolver.TemporaryKey(GpuFormat.R8G8B8A8Unorm, 960, 1080, 1, 4));
+        Assert.NotEqual(key, key with { Format = GpuFormat.R8G8B8A8Srgb });
         Assert.NotEqual(key, key with { Width = 961 });
         Assert.NotEqual(key, key with { Height = 1081 });
         Assert.NotEqual(key, key with { Layers = 2 });
@@ -128,9 +131,9 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
     {
         var description = ImageDescription.Create();
         description.Data = new SharpEmu.HLE.GpuMemory.GuestSpan(address, (ulong)Size * Size * bytes * samples);
-        description.PixelFormat = format;
+        description.PixelFormat = format.ToNeutral();
         description.GuestFormat = guest;
-        description.Extent = new Extent3D(Size, Size, 1);
+        description.Extent = new GpuExtent3D(Size, Size, 1);
         description.Pitch = Size;
         description.BytesPerBlock = bytes;
         description.Samples = samples;
@@ -240,7 +243,7 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
                 var assembly = new PipelineInputAssemblyStateCreateInfo { SType = StructureType.PipelineInputAssemblyStateCreateInfo, Topology = PrimitiveTopology.TriangleList };
                 var viewport = new PipelineViewportStateCreateInfo { SType = StructureType.PipelineViewportStateCreateInfo, ViewportCount = 1, ScissorCount = 1 };
                 var raster = new PipelineRasterizationStateCreateInfo { SType = StructureType.PipelineRasterizationStateCreateInfo, PolygonMode = PolygonMode.Fill, CullMode = CullModeFlags.None, LineWidth = 1f };
-                var multisample = new PipelineMultisampleStateCreateInfo { SType = StructureType.PipelineMultisampleStateCreateInfo, RasterizationSamples = ImageDescription.VulkanSampleCount(samples) };
+                var multisample = new PipelineMultisampleStateCreateInfo { SType = StructureType.PipelineMultisampleStateCreateInfo, RasterizationSamples = ImageDescription.VulkanSampleCount(samples).ToVk() };
                 var depth = new PipelineDepthStencilStateCreateInfo { SType = StructureType.PipelineDepthStencilStateCreateInfo, DepthTestEnable = true, DepthWriteEnable = true, DepthCompareOp = CompareOp.LessOrEqual };
                 var attachment = new PipelineColorBlendAttachmentState { ColorWriteMask = ColorComponentFlags.RBit | ColorComponentFlags.GBit | ColorComponentFlags.BBit | ColorComponentFlags.ABit };
                 var blend = new PipelineColorBlendStateCreateInfo { SType = StructureType.PipelineColorBlendStateCreateInfo, AttachmentCount = 1, PAttachments = &attachment };
@@ -289,7 +292,7 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
     }
 
     private static MixedSampleTarget Target(CachedImage real, bool clear = false, ClearColorValue clearValue = default) =>
-        new(real, ColorFormat, new SubresourceRange(0, 1, 0, 1), clear, clearValue);
+        new(real, ColorFormat.ToNeutral(), new SubresourceRange(0, 1, 0, 1), clear, clearValue);
 
     private bool Ready(out HeadlessVulkan vulkan)
     {
@@ -314,7 +317,7 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
             depth.Transition(AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit, null, command);
             var depthView = depth.GetOrCreateView(ImageViewDescription.Default with
             {
-                Format = Format.D32Sfloat, Aspect = ImageAspectFlags.DepthBit, Usage = ImageUsageFlags.DepthStencilAttachmentBit,
+                Format = GpuFormat.D32Sfloat, Aspect = GpuImageAspect.DepthBit, Usage = GpuImageUsage.DepthStencilAttachmentBit,
             });
             var color = new RenderingAttachmentInfo
             {
@@ -419,7 +422,7 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
         harness.Run(() =>
         {
             var command = new CommandBuffer(harness.Scheduler.Current.Handle);
-            var depthLike = new MixedSampleTarget(real, Format.D32Sfloat, new SubresourceRange(0, 1, 0, 1), false, default);
+            var depthLike = new MixedSampleTarget(real, GpuFormat.D32Sfloat, new SubresourceRange(0, 1, 0, 1), false, default);
             Assert.ThrowsAny<Exception>(() => resolver.Begin(command, [depthLike], Size, Size, 1, 4));
             Assert.ThrowsAny<Exception>(() => resolver.Begin(command, [Target(real)], Size, Size, 1, 3));
         });

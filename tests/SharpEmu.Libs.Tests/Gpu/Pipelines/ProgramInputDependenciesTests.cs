@@ -106,7 +106,7 @@ public sealed class ProgramInputDependenciesTests : IDisposable
         registers.PixelInterpolatorSettings[0] = 3;
         byte[] modes = [1, 0, 0, 0, 0, 0, 0, 0];
         var maps = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
-        var info = PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, [0]);
+        var info = PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, semantics: [0]);
         registers.PixelInterpolatorSettings[0] = 9;
         registers.TargetOutputModes[0] = modes[0] = 0;
         maps[0] = default;
@@ -124,7 +124,7 @@ public sealed class ProgramInputDependenciesTests : IDisposable
         registers.PixelInputEnable = 1;
         registers.PixelInputAddress = 0;
         Assert.Throws<IndexOutOfRangeException>(() =>
-            PixelStageInputResolver.Resolve(_context, Shader(), registers, [], [], PixelInputInfo.InterpolatorCount + 1, [0]));
+            PixelStageInputResolver.Resolve(_context, Shader(), registers, [], [], PixelInputInfo.InterpolatorCount + 1, semantics: [0]));
     }
 
     [Theory]

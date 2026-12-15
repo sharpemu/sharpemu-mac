@@ -1,7 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan.Images;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -33,10 +35,10 @@ public sealed partial class GuestImageCacheTests
         harness.Write(source, BitConverter.GetBytes(0x12345678u));
         harness.Write(metadata, Enumerable.Repeat((byte)0xff, size).ToArray());
         var request = kind == MetadataKind.Htile
-            ? AsDepthTarget(LinearRequest(memory, 4, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
-                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32Sfloat)
-            : LinearRequest(memory, 4, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
-                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1);
+            ? AsDepthTarget(LinearRequest(memory, 4, GpuFormat.D32Sfloat, GuestPixelFormat.Bits32Float,
+                GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 4, 1), GpuFormat.D32Sfloat)
+            : LinearRequest(memory, 4, GpuFormat.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+                GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 4, 1);
         request.Description.Metadata.Kind = kind;
         request.Description.Metadata.Range = new GuestSpan(metadata, size);
         request.Description.Metadata.NativeColorClear = kind == MetadataKind.Cmask;
@@ -63,8 +65,8 @@ public sealed partial class GuestImageCacheTests
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x20000, ReadWrite);
         var htile = address + 0x10000;
-        var depth = AsDepthTarget(LinearRequest(address + 0x8000, 4, Format.D32Sfloat,
-            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        var depth = AsDepthTarget(LinearRequest(address + 0x8000, 4, GpuFormat.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 4, 1), GpuFormat.D32Sfloat);
         depth.Description.Metadata.Kind = MetadataKind.Htile;
         depth.Description.Metadata.Range = new GuestSpan(htile, 0x100);
         var identifier = harness.Acquire(ref depth);
@@ -92,8 +94,8 @@ public sealed partial class GuestImageCacheTests
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadata = address + 0x10000;
-        var target = AsColorTarget(LinearRequest(address, 8, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), 2, 4, 1));
+        var target = AsColorTarget(LinearRequest(address, 8, GpuFormat.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 2, 4, 1));
         var identifier = harness.Find(ref target);
         target.Description.TileMode = GuestTileMode.RenderTarget;
         target.Description.Metadata.Kind = MetadataKind.Dcc;
@@ -136,8 +138,8 @@ public sealed partial class GuestImageCacheTests
         var memory = harness.MapBacked(0x20000, ReadWrite);
         var metadata = memory + 0x10000;
         const int slice = 0x1000;
-        var request = LinearRequest(memory, 8, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), 2, 4, 1);
+        var request = LinearRequest(memory, 8, GpuFormat.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 2, 4, 1);
         var id = harness.Find(ref request);
         request.Role = role;
         var image = harness.Image(id);
@@ -242,8 +244,8 @@ public sealed partial class GuestImageCacheTests
         var keys = at + 0x10000;
         const uint slice = 4096;
         harness.Write(keys, Enumerable.Repeat((byte)0xff, (int)slice * 2).ToArray());
-        var request = LinearRequest(at, 8, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), 2, 4, 1);
+        var request = LinearRequest(at, 8, GpuFormat.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 2, 4, 1);
         var id = harness.Find(ref request);
         var image = harness.Image(id);
         image.Description.TileMode = GuestTileMode.RenderTarget;
@@ -275,8 +277,8 @@ public sealed partial class GuestImageCacheTests
         const uint layers = 32, slice = 4096;
         var at = harness.MapBacked(0x40000, ReadWrite);
         var keys = at + 0x10000;
-        var sample = LinearRequest(at, layers * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), layers, 4, 1);
+        var sample = LinearRequest(at, layers * 4, GpuFormat.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), layers, 4, 1);
         harness.Write(keys, Enumerable.Repeat((byte)0xff, (int)(layers * slice)).ToArray());
         sample.Description.Metadata.Kind = MetadataKind.Dcc;
         sample.Description.Metadata.Range = new GuestSpan(keys, slice * layers);
@@ -296,7 +298,7 @@ public sealed partial class GuestImageCacheTests
         if (fill == 0x40404040u)
         {
             // The same bytes can clear a different sample format in this validation.
-            sample.View = sample.View with { Format = Format.R32Sfloat };
+            sample.View = sample.View with { Format = GpuFormat.R32Sfloat };
             uses.Add(new(id, harness.Image(id), sample));
             Assert.False(harness.Images.ValidateSliceImages(uses, lookup, gen));
         }
@@ -314,8 +316,8 @@ public sealed partial class GuestImageCacheTests
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x20000, ReadWrite);
         var cmask = address + 0x10000;
-        var target = AsColorTarget(LinearRequest(address, 8, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
-            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1));
+        var target = AsColorTarget(LinearRequest(address, 8, GpuFormat.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+            GuestImageType.Color2D, new GpuExtent3D(1, 1, 1), 1, 4, 1));
         var identifier = harness.Find(ref target);
         target.Description.TileMode = GuestTileMode.RenderTarget;
         target.Description.Metadata.Kind = MetadataKind.Cmask;
@@ -345,8 +347,8 @@ public sealed partial class GuestImageCacheTests
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var memory = harness.MapBacked(0x10000, ReadWrite);
-        var texture = LinearRequest(memory, 0x8000, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
-            GuestImageType.Color2D, new Extent3D(128, 64, 1), 1, 4, 1);
+        var texture = LinearRequest(memory, 0x8000, GpuFormat.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+            GuestImageType.Color2D, new GpuExtent3D(128, 64, 1), 1, 4, 1);
         harness.Find(ref texture);
         var metadata = memory + 0x4000;
         Assert.False(harness.Images.TryAbsorbDccFill(metadata, 0x1000, 0x40404040u));

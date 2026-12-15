@@ -3,11 +3,12 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Rendering;
-using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
@@ -174,13 +175,13 @@ public sealed unsafe partial class RenderHostDeviceTests
                         render.BindResources(bindings);
                         harness.Scheduler.Flush();
                         if (publishBeforeDispatch) Assert.Equal((uint)original, PlannedBaseLow());
-                        render.CommitBindings(PipelineBindPoint.Compute, in pipeline, [bindings]);
+                        render.CommitBindings(GpuBindPoint.Compute, in pipeline, [bindings]);
                         render.BeginCheckedDispatch();
-                        render.BindPipeline(PipelineBindPoint.Compute, in pipeline);
+                        render.BindPipeline(GpuBindPoint.Compute, in pipeline);
                         writerTick = harness.Scheduler.CurrentTick;
                         render.Dispatch(4, 1, 1);
                         render.EndCheckedDispatch();
-                        render.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
+                        render.ShaderWriteBarrier(GpuPipelineStage.ComputeShaderBit);
                     }
                     if (submitWriter) harness.Scheduler.Flush();
                     Assert.Equal(BitConverter.GetBytes((uint)original), harness.ReadBacking(header + 48, sizeof(uint)));

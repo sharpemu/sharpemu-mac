@@ -7,7 +7,7 @@ using System.Reflection;
 using SharpEmu.HLE;
 using Xunit;
 using Equeue = SharpEmu.Libs.Kernel.KernelEventQueueCompatExports;
-using Runtime = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports;
+using RuntimeCompat = SharpEmu.Libs.Kernel.KernelRuntimeCompatExports;
 
 namespace SharpEmu.Libs.Tests.Kernel;
 
@@ -216,7 +216,7 @@ public sealed class KernelClockOverlapTests
         var worker = new Thread(() =>
         {
             start = GuestClockHold.GuestStopwatchTicks();
-            result = posix ? Runtime.PosixNanosleep(ctx) : Runtime.KernelNanosleep(ctx);
+            result = posix ? RuntimeCompat.PosixNanosleep(ctx) : RuntimeCompat.KernelNanosleep(ctx);
             end = GuestClockHold.GuestStopwatchTicks();
         }) { IsBackground = true };
         if (held) GuestClockHold.Pause();
@@ -254,7 +254,7 @@ public sealed class KernelClockOverlapTests
             if (sleep)
             {
                 ctx[CpuRegister.Rdi] = 250_000;
-                result = Runtime.KernelUsleep(ctx);
+                result = RuntimeCompat.KernelUsleep(ctx);
             }
             else
             {

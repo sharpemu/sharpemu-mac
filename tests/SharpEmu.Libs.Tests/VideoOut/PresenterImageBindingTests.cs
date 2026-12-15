@@ -155,8 +155,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             harness.Scheduler.Finish();
             Assert.False(selected.Registered);
             Assert.True(selected.Backing.Exists, "The sampled view's owner was destroyed before descriptor commit.");
-            presenter.RenderHost.CommitBindings(PipelineBindPoint.Compute, pipeline, [prepared]);
-            presenter.RenderHost.BindPipeline(PipelineBindPoint.Compute, pipeline);
+            presenter.RenderHost.CommitBindings(GpuBindPoint.Compute, pipeline, [prepared]);
+            presenter.RenderHost.BindPipeline(GpuBindPoint.Compute, pipeline);
             presenter.RenderHost.Dispatch(1, 1, 1);
             presenter.RenderHost.ShaderAccessBarrier();
             return selected;
@@ -956,8 +956,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         var sampledResource = presenter.Run(() => AcquireTexture(presenter, sampled));
         var storageResource = presenter.Run(() => AcquireTexture(presenter, storage));
         var mapping = ((ImageRequest)GetFieldValue(sampledResource, "Request")).View.Mapping;
-        Assert.Equal([ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero], new[] { mapping.R, mapping.G, mapping.B, mapping.A });
-        Assert.Equal(default(ComponentMapping), ((ImageRequest)GetFieldValue(storageResource, "Request")).View.Mapping);
+        Assert.Equal([GpuComponentSwizzle.Zero, GpuComponentSwizzle.Zero, GpuComponentSwizzle.Zero, GpuComponentSwizzle.Zero], new[] { mapping.R, mapping.G, mapping.B, mapping.A });
+        Assert.Equal(default(GpuComponentMapping), ((ImageRequest)GetFieldValue(storageResource, "Request")).View.Mapping);
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(sampledResource, "View")).Handle);
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(storageResource, "View")).Handle);
         Assert.NotSame(GetFieldValue(sampledResource, "CachedImage"), GetFieldValue(storageResource, "CachedImage"));
@@ -1317,13 +1317,13 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         var harness = presenter.Harness;
         var address = harness.MapBacked(0x20000, ReadWrite);
         var htile = address + 0x10000;
-        var color = AsColorTarget(LinearRequest(address, 256, Format.A2B10G10R10UnormPack32,
-            GuestPixelFormat.Bits10_10_10_2UNorm, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1));
-        var depth = AsDepthTarget(LinearRequest(address, 256, Format.D32Sfloat,
-            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        var color = AsColorTarget(LinearRequest(address, 256, GpuFormat.A2B10G10R10UnormPack32,
+            GuestPixelFormat.Bits10_10_10_2UNorm, GuestImageType.Color2D, new GpuExtent3D(64, 1, 1), 1, 4, 1));
+        var depth = AsDepthTarget(LinearRequest(address, 256, GpuFormat.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new GpuExtent3D(64, 1, 1), 1, 4, 1), GpuFormat.D32Sfloat);
         depth.Description.Metadata.Kind = MetadataKind.Htile;
         depth.Description.Metadata.Range = new GuestSpan(htile, 0x100);
-        var testOnly = new DepthStencilState(false, 0f, true, false, CompareOp.LessOrEqual, false, 0f, 1f, false, 0, false,
+        var testOnly = new DepthStencilState(false, 0f, true, false, GpuCompareOp.LessOrEqual, false, 0f, 1f, false, 0, false,
             StencilOperations.Default, default, StencilOperations.Default, default);
 
         presenter.Run(() =>
@@ -1342,7 +1342,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             {
                 var request = depth;
                 var identifier = images.FindImage(ref request);
-                var resolution = new DepthTargetResolution(request, Format.D32Sfloat, 64, 1, 1, HasStencil: false, HasHtile: true,
+                var resolution = new DepthTargetResolution(request, GpuFormat.D32Sfloat, 64, 1, 1, HasStencil: false, HasHtile: true,
                     address, 256, 0, 0, htile, 0x100, DepthClearEnabled: false, StencilClearEnabled: false, DepthWriteDisabled: true,
                     StencilWriteDisabled: true);
                 var state = new DepthAttachmentState(new DepthTargetState(resolution, testOnly), identifier);

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Vulkan.Images;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -247,7 +249,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             PixelInputEnable = 1u << 8, PixelInputAddress = 1u << 8,
-            PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Float) { ExportFormat = Gen5PixelExportFormat.Float16 }],
+            PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Float) { ExportFormat = Gen5ColorExportFormat.Fp16Abgr }],
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
@@ -317,7 +319,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var resolved = ImageRequestBuilders.DepthTarget(depth, _vulkan.DeviceInfo)!.Value.Request;
             return harness.Images.GetImage(harness.Images.FindImage(ref resolved));
         });
-        var bytes = harness.ReadImageBytes(attachment, Silk.NET.Vulkan.ImageAspectFlags.StencilBit);
+        var bytes = harness.ReadImageBytes(attachment, SharpEmu.Libs.Gpu.Abstractions.GpuImageAspect.StencilBit);
         Assert.Equal(exportSupported ? (compressed ? 0xA5 : 0x35) : 23, bytes[(Size / 2) * Size + Size / 2]);
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();

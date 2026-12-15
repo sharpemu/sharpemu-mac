@@ -3,7 +3,7 @@
 
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
-using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan;
 using Xunit;
 
 public sealed class GpuHangReportTests

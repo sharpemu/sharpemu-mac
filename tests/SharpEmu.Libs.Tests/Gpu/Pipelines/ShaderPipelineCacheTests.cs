@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
@@ -550,10 +551,10 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         state.SetBlendEnable(0, true);
         state.SetBlendEnable(1, true);
         var replayed = PipelineStaticParameters.FromBytes(state.Bytes);
-        Assert.False(replayed.BlendsAttachment(0, integerFormat));
-        Assert.True(replayed.BlendsAttachment(1, Format.R8G8B8A8Unorm));
+        Assert.False(replayed.BlendsAttachment(0, integerFormat.ToNeutral()));
+        Assert.True(replayed.BlendsAttachment(1, GpuFormat.R8G8B8A8Unorm));
         replayed.SetBlendBypass(1, true);
-        Assert.False(replayed.BlendsAttachment(1, Format.R8G8B8A8Unorm));
+        Assert.False(replayed.BlendsAttachment(1, GpuFormat.R8G8B8A8Unorm));
     }
 
     [Fact]

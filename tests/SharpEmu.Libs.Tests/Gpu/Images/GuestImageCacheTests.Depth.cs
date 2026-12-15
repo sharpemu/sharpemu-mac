@@ -238,8 +238,8 @@ public sealed unsafe partial class GuestImageCacheTests
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x10000, ReadWrite);
         const uint size = 8192, pixel = 0x56781234;
-        var request = LinearRequest(address, size, Format.R32Uint, GuestPixelFormat.Bits32UInt,
-            GuestImageType.Color2D, new Extent3D(64, 32, 1), 1, 4, 1);
+        var request = LinearRequest(address, size, GpuFormat.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new GpuExtent3D(64, 32, 1), 1, 4, 1);
         harness.Acquire(ref request);
         harness.Worker.Run(() =>
         {
@@ -258,7 +258,7 @@ public sealed unsafe partial class GuestImageCacheTests
             var dependency = bound.LastGpuWriteTickIn(offset, 4);
             if (dependency >= harness.Scheduler.CurrentTick) harness.Scheduler.Flush();
             else harness.Scheduler.EnsureSubmitted(dependency);
-            using var readback = new SharpEmu.Libs.Gpu.Vulkan.VulkanAsyncReadback(
+            using var readback = new SharpEmu.Gpu.Vulkan.VulkanAsyncReadback(
                 _vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
             uint read = 0;
             readback.Read([new(bound, offset, 4)], dependency, (_, bytes) => read = BitConverter.ToUInt32(bytes));
@@ -411,8 +411,8 @@ public sealed unsafe partial class GuestImageCacheTests
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x10000, ReadWrite);
-        var depth = AsDepthTarget(LinearRequest(address, 8, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
-            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        var depth = AsDepthTarget(LinearRequest(address, 8, GpuFormat.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new GpuExtent3D(2, 1, 1), 1, 4, 1), GpuFormat.D32Sfloat);
         var depthId = harness.Acquire(ref depth);
         harness.Worker.Run(() =>
         {
@@ -424,11 +424,11 @@ public sealed unsafe partial class GuestImageCacheTests
             harness.Vulkan.Vk.CmdClearDepthStencilImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
         });
         harness.MarkGpuWritten(depthId);
-        var texture = LinearRequest(address, 8, Format.R32Uint, GuestPixelFormat.Bits32UInt,
-            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1);
+        var texture = LinearRequest(address, 8, GpuFormat.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new GpuExtent3D(2, 1, 1), 1, 4, 1);
         var textureId = harness.Acquire(ref texture);
         Assert.Equal(Format.R32Uint, harness.Image(textureId).Backing.Format);
-        Assert.Equal(Bytes(0x3ec00000u, 0x3ec00000u), harness.ReadImageBytes(harness.Image(textureId), ImageAspectFlags.ColorBit));
+        Assert.Equal(Bytes(0x3ec00000u, 0x3ec00000u), harness.ReadImageBytes(harness.Image(textureId), GpuImageAspect.ColorBit));
         harness.Shutdown();
     }
 
@@ -996,12 +996,12 @@ public sealed unsafe partial class GuestImageCacheTests
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x20000, ReadWrite);
-        var color = AsColorTarget(LinearRequest(address, 64, Format.A2B10G10R10UnormPack32, GuestPixelFormat.Bits10_10_10_2UNorm,
-            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1));
-        var depth = AsDepthTarget(LinearRequest(address, 64, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
-            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        var color = AsColorTarget(LinearRequest(address, 64, GpuFormat.A2B10G10R10UnormPack32, GuestPixelFormat.Bits10_10_10_2UNorm,
+            GuestImageType.Color2D, new GpuExtent3D(4, 4, 1), 1, 4, 1));
+        var depth = AsDepthTarget(LinearRequest(address, 64, GpuFormat.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new GpuExtent3D(4, 4, 1), 1, 4, 1), GpuFormat.D32SfloatS8Uint);
         depth.Description.Stencil = new GuestSpan(address + 0x10000, 16);
-        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        depth.View = depth.View with { Aspect = GpuImageAspect.DepthBit | GpuImageAspect.StencilBit };
         ResourceSlotIdentifier Draw(ImageRequest request)
         {
             var local = request;
@@ -1040,7 +1040,7 @@ public sealed unsafe partial class GuestImageCacheTests
 
         Assert.Equal(images, harness.Images.ImageCount);
         Assert.Equal(Bytes(Enumerable.Repeat(0xc00003ffu, 16).ToArray()), harness.ReadImageBytes(harness.Image(colorImage)));
-        Assert.Equal(Bytes(Enumerable.Repeat(0x3ec00000u, 16).ToArray()), harness.ReadImageBytes(harness.Image(depthImage), ImageAspectFlags.DepthBit));
+        Assert.Equal(Bytes(Enumerable.Repeat(0x3ec00000u, 16).ToArray()), harness.ReadImageBytes(harness.Image(depthImage), GpuImageAspect.DepthBit));
         harness.Shutdown();
     }
 
@@ -1140,12 +1140,12 @@ public sealed unsafe partial class GuestImageCacheTests
         {
             _harness = harness;
             _address = address;
-            _color = AsColorTarget(LinearRequest(address, Bytes, Format.A2B10G10R10UnormPack32, GuestPixelFormat.Bits10_10_10_2UNorm,
-                GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1));
-            var depth = AsDepthTarget(LinearRequest(address, Bytes, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
-                GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+            _color = AsColorTarget(LinearRequest(address, Bytes, GpuFormat.A2B10G10R10UnormPack32, GuestPixelFormat.Bits10_10_10_2UNorm,
+                GuestImageType.Color2D, new GpuExtent3D(64, 1, 1), 1, 4, 1));
+            var depth = AsDepthTarget(LinearRequest(address, Bytes, GpuFormat.R32Sfloat, GuestPixelFormat.Bits32Float,
+                GuestImageType.Color2D, new GpuExtent3D(64, 1, 1), 1, 4, 1), GpuFormat.D32SfloatS8Uint);
             depth.Description.Stencil = new GuestSpan(address + 0x10000, 64);
-            depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+            depth.View = depth.View with { Aspect = GpuImageAspect.DepthBit | GpuImageAspect.StencilBit };
             _depth = depth;
         }
 
@@ -1167,14 +1167,14 @@ public sealed unsafe partial class GuestImageCacheTests
 
         public ImageRequest DepthRequest => _depth;
 
-        public ImageRequest ReadRequest => LinearRequest(_address, Bytes, Format.R32Sfloat, GuestPixelFormat.Bits32Float, GuestImageType.Color2D,
-            new Extent3D(64, 1, 1), 1, 4, 1);
+        public ImageRequest ReadRequest => LinearRequest(_address, Bytes, GpuFormat.R32Sfloat, GuestPixelFormat.Bits32Float, GuestImageType.Color2D,
+            new GpuExtent3D(64, 1, 1), 1, 4, 1);
 
         public byte[] ReadR32()
         {
             var read = ReadRequest;
             var image = _harness.Image(_harness.Acquire(ref read));
-            return _harness.ReadImageBytes(image, image.Description.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit);
+            return _harness.ReadImageBytes(image, image.Description.IsDepth ? GpuImageAspect.DepthBit : GpuImageAspect.ColorBit);
         }
 
         // Binds the depth target for a test that writes neither aspect.

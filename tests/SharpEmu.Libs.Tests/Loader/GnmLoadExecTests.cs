@@ -128,9 +128,11 @@ public sealed class GnmLoadExecTests : IDisposable
             Path.Combine(_directory, "another.bin"), exits.Add));
         var native = Assert.Single(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5),
             export => export.Nid == "JoBqSQt1yyA");
-        Assert.Equal(Generation.Gen5, native.Target);
-        Assert.Equal(typeof(SystemServiceLoadExecExports), native.Function.Method.DeclaringType);
-        Assert.Equal(nameof(SystemServiceLoadExecExports.LoadExec), native.Function.Method.Name);
+        // The merge keeps one sceSystemServiceLoadExec export (the fork's Gen4|Gen5 SystemServiceExports one, with
+        // upstream's "exit" handling folded in); the GnmMode registry still overrides Gen4 with the session.
+        Assert.True(native.Target.HasFlag(Generation.Gen5));
+        Assert.Equal(typeof(SystemServiceExports), native.Function.Method.DeclaringType);
+        Assert.Equal(nameof(SystemServiceExports.SystemServiceLoadExec), native.Function.Method.Name);
     }
 
     private static CpuContext Context(string path, string[] arguments)

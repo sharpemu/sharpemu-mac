@@ -8,6 +8,10 @@ namespace SharpEmu.Libs.Tests.Logging;
 
 public sealed class BuildInfoChannelTests
 {
+    // Upstream's rows are written for its canonical repository; the fork passes it explicitly because
+    // BuildInfo takes the canonical repository from build metadata (sharpemu/sharpemu-mac in this fork).
+    private const string CanonicalRepository = "sharpemu/sharpemu";
+
     [Theory]
     [InlineData("Release", "sharpemu/sharpemu", "push", "refs/tags/v0.0.9-violet", "d191aad", BuildChannel.Release)]
     [InlineData("Release", "SharpEmu/SharpEmu", "push", "refs/heads/main", "d191aad", BuildChannel.Nightly)]
@@ -26,7 +30,7 @@ public sealed class BuildInfoChannelTests
         string? sha,
         BuildChannel expected)
     {
-        Assert.Equal(expected, BuildInfo.ResolveChannel(configuration, repository, eventName, gitRef, sha));
+        Assert.Equal(expected, BuildInfo.ResolveChannel(configuration, repository, CanonicalRepository, eventName, gitRef, sha));
     }
 
     [Theory]
@@ -37,6 +41,6 @@ public sealed class BuildInfoChannelTests
     [InlineData("pull_request", "refs/pull/1/merge", false)]
     public void IsOfficial_TreatsReleaseTagPushesAsOfficial(string eventName, string gitRef, bool expected)
     {
-        Assert.Equal(expected, BuildInfo.IsOfficial("Release", "sharpemu/sharpemu", eventName, gitRef, "d191aad"));
+        Assert.Equal(expected, BuildInfo.IsOfficial("Release", "sharpemu/sharpemu", CanonicalRepository, eventName, gitRef, "d191aad"));
     }
 }
