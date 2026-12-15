@@ -199,10 +199,10 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         if (result == Result.Timeout)
         {
             if (!wait) return false;
-            var started = VideoOut.GpuWaitSiteProfile.Begin();
-            using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.GpuCompletionWait))
+            var started = SharpEmu.Libs.VideoOut.GpuWaitSiteProfile.Begin();
+            using (SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.GpuCompletionWait))
                 result = _device.Vk.WaitSemaphores(_device.Device, &info, ulong.MaxValue);
-            VideoOut.GpuWaitSiteProfile.End(started);
+            SharpEmu.Libs.VideoOut.GpuWaitSiteProfile.End(started);
         }
 
         Require(result, "vkWaitSemaphores(mapped readback)");

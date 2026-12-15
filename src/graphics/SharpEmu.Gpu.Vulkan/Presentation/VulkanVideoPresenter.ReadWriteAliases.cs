@@ -76,6 +76,6 @@ internal static unsafe partial class VulkanVideoPresenter
             target.Description.Resources == source.Description.Resources && target.Description.Type == source.Description.Type &&
             target.Backing.MipLevels == source.Backing.MipLevels && target.Backing.Layers == source.Backing.Layers &&
             (target.Backing.Usage & ImageUsageFlags.SampledBit) != 0 &&
-            ViewFormatRules.AreImageViewFormatsCompatible(target.Backing.Format, view.Format, target.Backing.Flags);
+            ViewFormatRules.AreImageViewFormatsCompatible(target.Backing.Format.ToNeutral(), view.Format, target.Backing.Flags.ToNeutral());
     }
 }

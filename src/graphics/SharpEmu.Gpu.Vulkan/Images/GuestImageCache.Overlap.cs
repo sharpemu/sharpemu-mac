@@ -357,7 +357,7 @@ public sealed partial class GuestImageCache
         var rawD32Texture =
             role == ImageRole.Texture && cachedInfo.IsDepth &&
             cachedInfo.GuestFormat == GuestPixelFormat.Bits32Float && requested.GuestFormat == GuestPixelFormat.Bits32UInt &&
-            requested.PixelFormat == Format.R32Uint && cached.Backing.Samples == 1 && requested.Samples == 1 &&
+            requested.PixelFormat == GpuFormat.R32Uint && cached.Backing.Samples == 1 && requested.Samples == 1 &&
             requested.Data == cachedInfo.Data && SameExtent(requested.Extent, cachedInfo.Extent) && requested.Resources == cachedInfo.Resources &&
             requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.SameTiling(cachedInfo) &&
             !requested.HasStencil && !cachedInfo.HasStencil && !requested.HasMetadata &&
@@ -385,7 +385,7 @@ public sealed partial class GuestImageCache
                 // A matching combined image can keep its stencil plane while a depth-only view is bound.
                 // A widened host depth format still needs conversion to preserve the requested precision.
                 var depthAspectOnly = !exactFormat && !requested.HasStencil && cachedInfo.HasStencil &&
-                    DepthFormatRule.AspectTransferFormat(cached.Backing.Format) == requested.PixelFormat &&
+                    DepthFormatRule.AspectTransferFormat(cached.Backing.Format.ToNeutral()) == requested.PixelFormat &&
                     requested.GuestFormat == cachedInfo.GuestFormat && requested.Data == cachedInfo.Data &&
                     requested.Type == cachedInfo.Type && requested.SameTiling(cachedInfo) &&
                     requested.Resources == cachedInfo.Resources && requested.Samples == cachedInfo.Samples &&
@@ -515,7 +515,7 @@ public sealed partial class GuestImageCache
                 plane.IsDefinitelyCpuDirty || plane.IsBufferModified || plane.RawWriteAfterGpuWrite) continue;
 
             var info = StencilPlaneDescription(plane, depth);
-            info.PixelFormat = Format.R8Uint;
+            info.PixelFormat = GpuFormat.R8Uint;
             info.Stencil = default;
             info.Metadata = default;
             info.MipLayout[0] = new MipLevelLayout { Size = range.Size, Pitch = info.Pitch, Height = info.Extent.Height };

@@ -236,7 +236,7 @@ internal static unsafe partial class VulkanVideoPresenter
             RecordOverlayLayers(imageIndex, frameSlot, paused.IsHdr, systemOnly: true);
             if (PerfOverlay.DrawOnScreen)
             {
-                RecordOverlayBlit(imageIndex, frameSlot);
+                RecordOverlay(imageIndex, frameSlot, paused.IsHdr);
             }
 
             if (_hdrOutputActive)

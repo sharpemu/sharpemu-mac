@@ -436,7 +436,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // a formatted one binds a texel view sized by element count.
         private static bool IsSparseCandidate(SharpEmu.ShaderCompiler.Resources.BufferResource resource) => !resource.Written && !resource.Formatted;
 
-        public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
+        public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref GpuExtent2D extent, bool exactFormat)
         {
             var id = FindImage(ref request, exactFormat);
             var image = Image(id);
@@ -455,7 +455,7 @@ internal static unsafe partial class VulkanVideoPresenter
             extent.Height = Math.Min(extent.Height, Math.Max(1u, Math.Min(backing.Extent.Height, logical.Height) >> level));
             request.View = view with
             {
-                Format = request.Role == ImageRole.DepthTarget ? backing.Format : view.Format,
+                Format = request.Role == ImageRole.DepthTarget ? backing.Format.ToNeutral() : view.Format,
                 LayerCount = Math.Min(view.LayerCount, layers - view.BaseLayer),
             };
             return id;
@@ -566,7 +566,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // What the bind does to each aspect, from the draw's depth and stencil state: the stencil plane is claimed only by a bind that
         // tests or writes stencil.
         private static DepthTargetUse DepthUseOf(in DepthAttachmentState depth) =>
-            new(depth.Target.State.AttachmentWriteAspects(depth.Target.Target.Format), depth.Target.State.StencilTestEnabled);
+            new(depth.Target.State.AttachmentWriteAspects(depth.Target.Target.Format).ToVk(), depth.Target.State.StencilTestEnabled);
 
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
         {

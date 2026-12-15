@@ -85,7 +85,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             var page = address & ~(TrackerLayout.PageBytes - 1);
             var pageEnd = page + TrackerLayout.PageBytes;
             var total = 0;
-            var groups = new Dictionary<(ulong Address, ulong Size, Format Format), int>();
+            var groups = new Dictionary<(ulong Address, ulong Size, GpuFormat Format), int>();
             var lines = new List<string>();
             _slots.ForEach((identifier, image) =>
             {
@@ -567,12 +567,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         var format = request.View.Format;
-        if (image.Backing.Format == format || !ViewFormatRules.AreCompatible(image.Backing.Format, format))
+        if (image.Backing.Format == format.ToVk() || !ViewFormatRules.AreCompatible(image.Backing.Format.ToNeutral(), format))
         {
             return false;
         }
 
-        var usage = _device.SupportsColorAttachment(format) ? ImageUsageFlags.ColorAttachmentBit : ImageUsageFlags.StorageBit;
+        var usage = _device.SupportsColorAttachment(format.ToVk()) ? ImageUsageFlags.ColorAttachmentBit : ImageUsageFlags.StorageBit;
         return (image.Backing.Usage & usage) == 0;
     }
 
@@ -1112,11 +1112,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // Whether a read of this image's memory in this view format resolves to the other target of its kept pair, which the GPU
     // wrote later, and that target serves the view as it is: the depth image a depth-compatible view, the colour image a view
     // of a compatible format. Another format would need the newer bytes converted into a new image (ResolveDepthOverlap).
-    internal static bool ReadsNewerKeptAlias(CachedImage image, Format viewFormat) =>
+    internal static bool ReadsNewerKeptAlias(CachedImage image, GpuFormat viewFormat) =>
         NewerKeptAlias(ImageRole.Texture, image) is { } newer &&
         (newer.Description.IsDepth
-            ? ViewFormatRules.IsSupportedSampledDepthFormat(newer.Backing.Format, viewFormat)
-            : ViewFormatRules.AreImageViewFormatsCompatible(newer.Backing.Format, viewFormat, newer.Backing.Flags));
+            ? ViewFormatRules.IsSupportedSampledDepthFormat(newer.Backing.Format.ToNeutral(), viewFormat)
+            : ViewFormatRules.AreImageViewFormatsCompatible(newer.Backing.Format.ToNeutral(), viewFormat, newer.Backing.Flags.ToNeutral()));
 
     // A packed attachment's mark keeps the proxy in step with the title: its draws write the proxy. A write to the title itself
     // (a guest upload) still invalidates it, through the write's barrier.

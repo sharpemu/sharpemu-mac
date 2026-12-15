@@ -13,6 +13,7 @@ using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.VideoOut;
 using Silk.NET.Vulkan;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
 using SharpEmu.Gpu.Vulkan.Scheduling;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Diagnostics;
@@ -221,7 +222,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _ => throw SubmissionScheduler.Fatal("The utility buffer usage is invalid."),
     };
 
-    internal GpuCommands.IndirectArgumentWrites IndirectArgumentWrites { get; } = new();
+    internal SharpEmu.Libs.Gpu.GpuCommands.IndirectArgumentWrites IndirectArgumentWrites { get; } = new();
 
     // A CPU write fault: true when the range is tracked and any GPU data reached guest memory.
     bool IGuestBufferStore.MarkCpuWrite(ulong address, ulong size)

@@ -1427,7 +1427,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal("The last provoking vertex requires VK_EXT_provoking_vertex with provokingVertexLast and provokingVertexModePerPipeline.");
 
             var topology = description.StaticParameters.Topology;
-            if (topology == PrimitiveTopology.PatchList)
+            if (topology == GpuPrimitiveTopology.PatchList)
                 throw SubmissionScheduler.Fatal("The last provoking vertex is unsupported with guest rectangle or tessellation patches.");
 
             if (description.PixelInfo is not { } pixel)
@@ -1440,7 +1440,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // compiled for this mode the translator has already checked explicit flat reads.
             if (_rectangleStageCode.TryGetValue(description.PixelProgram.Module, out var code) &&
                 RequiresCapability(code, SpirvCapability.FragmentBarycentricKhr) &&
-                (topology is PrimitiveTopology.TriangleStrip or PrimitiveTopology.TriangleFan ||
+                (topology is GpuPrimitiveTopology.TriangleStrip or GpuPrimitiveTopology.TriangleFan ||
                  description.VertexStage.Stage == ShaderStageKind.Mesh ||
                  (description.PixelStage?.PixelProvokingVertexLast != true && pixel.InterpolatorSettings.Any(value => (value & 0x400u) != 0))))
             {
@@ -1865,7 +1865,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // A caller asking for plain fill takes the guest's polygon mode; rectangle fill stays as asked.
                 if (polygonMode == PolygonMode.Fill)
                 {
-                    polygonMode = parameters.PolygonMode;
+                    polygonMode = parameters.PolygonMode.ToVk();
                     if (polygonMode != PolygonMode.Fill && !_supportsFillModeNonSolid)
                     {
                         if (Interlocked.Exchange(ref _warnedFillModeNonSolid, 1) == 0)
@@ -2007,7 +2007,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         for (var index = 0; index < colorCount; index++)
                         {
-                            colorSamples[index] = ImageDescription.VulkanSampleCount(parameters.ColorSamples);
+                            colorSamples[index] = ImageDescription.VulkanSampleCount(parameters.ColorSamples).ToVk();
                         }
 
                         sampleCountInfo = new AttachmentSampleCountInfoAMD
@@ -2017,8 +2017,8 @@ internal static unsafe partial class VulkanVideoPresenter
                             PColorAttachmentSamples = colorSamples,
                             // The depth attachment is bound even when this draw does not test depth.
                             DepthStencilAttachmentSamples =
-                                rendering.DepthFormat != Format.Undefined || rendering.StencilFormat != Format.Undefined
-                                    ? ImageDescription.VulkanSampleCount(parameters.Samples)
+                                rendering.DepthFormat != GpuFormat.Undefined || rendering.StencilFormat != GpuFormat.Undefined
+                                    ? ImageDescription.VulkanSampleCount(parameters.Samples).ToVk()
                                     : 0,
                         };
                         renderingInfo.PNext = &sampleCountInfo;

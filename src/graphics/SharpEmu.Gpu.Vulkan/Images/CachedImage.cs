@@ -884,7 +884,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         {
             SType = StructureType.ImageViewUsageCreateInfo,
             PNext = normalized.MinLod > 0 && _device.ImageViewMinLodSupported ? &minLod : null,
-            Usage = normalized.Usage != 0 ? normalized.Usage : image.Usage & ~ImageUsageFlags.StorageBit,
+            Usage = normalized.Usage != 0 ? normalized.Usage.ToVk() : image.Usage & ~ImageUsageFlags.StorageBit,
         };
         var create = new ImageViewCreateInfo
         {

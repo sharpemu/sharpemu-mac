@@ -71,6 +71,10 @@ public static class VulkanTypeConversions
 
     public static GpuStencilOp ToNeutral(this StencilOp value) => (GpuStencilOp)value;
 
+    public static PolygonMode ToVk(this GpuPolygonMode value) => (PolygonMode)value;
+
+    public static GpuPolygonMode ToNeutral(this PolygonMode value) => (GpuPolygonMode)value;
+
     public static ImageViewType ToVk(this GpuImageViewType value) => (ImageViewType)value;
 
     public static GpuImageViewType ToNeutral(this ImageViewType value) => (GpuImageViewType)value;

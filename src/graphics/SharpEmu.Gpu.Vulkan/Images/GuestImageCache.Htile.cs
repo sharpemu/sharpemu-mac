@@ -313,7 +313,7 @@ public sealed partial class GuestImageCache
         }
 
         var stencil = image.Description.Metadata.StencilCompressed &&
-                      (ViewFormatRules.FullAspects(image.Backing.Format) & ImageAspectFlags.StencilBit) != 0;
+                      (ViewFormatRules.FullAspects(image.Backing.Format.ToNeutral()) & GpuImageAspect.StencilBit) != 0;
         var texels = (ulong)width * height;
         var stencilOffset = (texels * depthBytes + 255) & ~255UL;
         var linear = _tiler.GetScratchBuffer(stencil ? stencilOffset + texels : texels * depthBytes);

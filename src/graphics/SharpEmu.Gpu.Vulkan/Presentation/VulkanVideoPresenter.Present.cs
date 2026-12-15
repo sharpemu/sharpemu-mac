@@ -346,8 +346,8 @@ internal static unsafe partial class VulkanVideoPresenter
     // reinterprets the bytes when both formats have the same texel size.
     internal static Format GetFlipSnapshotFormat(Format declaredFormat, Format backingFormat)
     {
-        var declaredBytes = Gpu.Images.ViewFormatRules.BlockBytes(declaredFormat);
-        var sameTexelSize = declaredBytes != 0 && declaredBytes == Gpu.Images.ViewFormatRules.BlockBytes(backingFormat);
+        var declaredBytes = SharpEmu.Libs.Gpu.Images.ViewFormatRules.BlockBytes(declaredFormat.ToNeutral());
+        var sameTexelSize = declaredBytes != 0 && declaredBytes == SharpEmu.Libs.Gpu.Images.ViewFormatRules.BlockBytes(backingFormat.ToNeutral());
         return GetPresentationSnapshotFormat(sameTexelSize ? declaredFormat : backingFormat);
     }
 

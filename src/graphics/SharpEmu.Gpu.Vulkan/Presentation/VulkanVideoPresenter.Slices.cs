@@ -106,7 +106,7 @@ internal static unsafe partial class VulkanVideoPresenter
         FormattableString.Invariant($"tail_producer=busy:{_tailByProducer[0].Take()},idle:{_tailByProducer[1].Take()},blocked:{_tailByProducer[2].Take()},space:{_tailByProducer[3].Take()},run:{_tailByProducer[4].Take()} ") +
         "round_trips=" + TakeRoundTrips() + " command_span_syncs=" + Presenter.TakeCommandSpanSyncs() + " " +
         Presenter.TakeCommandReadReport() + " " + SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeProgramReport() + " " +
-        SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeFastReport() + " " + SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakePairReport() + " " + SubmissionScheduler.TakeDeferredReport() + " " +
+        SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeFastReport() + " " + SubmissionScheduler.TakeDeferredReport() + " " +
         "serial_reasons=" + TakeSerialReasons() + " " + GuestImageCache.TakeSliceLookupReport() + " " + TakeGcReport() + " " + SharpEmu.Libs.Diagnostics.ItemCostTally.TakeReport() + " posts=" + TakePosts() +
         " inline_groups(groups/items/dispatches)=" + TakeInlineGroups();
 
@@ -385,7 +385,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var description = request.Description;
             var view = request.View;
-            var layers = description.IsVolume && view.Type == ImageViewType.Type3D ? description.Extent.Depth : view.LayerCount;
+            var layers = description.IsVolume && view.Type == GpuImageViewType.Type3D ? description.Extent.Depth : view.LayerCount;
             return new NativeClearKey(image, description.Metadata.Range.Address, description.Metadata.ColorMetadataBaseLayer, view.BaseLayer, layers);
         }
 
@@ -1829,7 +1829,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             // Marking the HTile stale changes image cache state, so the join does it in stream order. Whether the slices look stale
             // now says nothing: a read the render thread has yet to record may clear them before this segment's bind.
-            if (HtileMarkOf(in depth, depth.Target.State.AttachmentWriteAspects(resolution.Format) != ImageAspectFlags.None, out var mark))
+            if (HtileMarkOf(in depth, depth.Target.State.AttachmentWriteAspects(resolution.Format) != GpuImageAspect.None, out var mark))
             {
                 var marks = Requests.HtileMarks;
                 if (marks.Count == 0 || marks[^1] != mark)

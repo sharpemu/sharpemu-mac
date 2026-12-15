@@ -42,7 +42,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var count = info.Images.Count;
             if (count < 2 || program.Frontend is not null ||
-                Gpu.Images.ImageClearTrace.Enabled || MeshDrawTrace.Active || Presenter.ShouldTraceTextureBindings())
+                SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled || MeshDrawTrace.Active || Presenter.ShouldTraceTextureBindings())
             {
                 return null;
             }

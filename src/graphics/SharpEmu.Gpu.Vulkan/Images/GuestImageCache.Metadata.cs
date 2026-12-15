@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Gpu.Vulkan.Scheduling;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.VideoOut;
@@ -717,7 +718,7 @@ public sealed partial class GuestImageCache
     }
 
     // Reuse only the last all-layer proof during this validation, while the cache read lock is held.
-    private readonly record struct InertDccKeys(ulong Address, ulong SliceSize, uint Layers, Format Format, bool Native);
+    private readonly record struct InertDccKeys(ulong Address, ulong SliceSize, uint Layers, GpuFormat Format, bool Native);
 
     private bool SampledDccKeysAreInert(in ImageDescription description, in ImageRequest request, ref InertDccKeys lastInert)
     {

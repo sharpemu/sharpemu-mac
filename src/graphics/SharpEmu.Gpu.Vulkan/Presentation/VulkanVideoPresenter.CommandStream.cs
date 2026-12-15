@@ -542,7 +542,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Work submitted to the GPU has not completed. The frame pacer asks while the stream waits on a label, when the render
         // thread may be idle, so it polls the timeline itself; a failed poll answers no, which keeps the pacer's old rule.
-        private static bool GpuWorkOutstanding(SharpEmu.Libs.Gpu.Scheduling.TickTimeline timeline)
+        private static bool GpuWorkOutstanding(SharpEmu.Gpu.Vulkan.Scheduling.TickTimeline timeline)
         {
             var last = timeline.LastSubmittedTick;
             if (timeline.IsTickComplete(last))
@@ -1683,7 +1683,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // The refresh can end the tick; the copy records into the buffer that is current now.
                 var commandBuffer = BeginBatchedGuestCommands();
                 var extent = source.Backing.Extent;
-                snapshot = CreateGuestFlipSnapshot(GetFlipSnapshotFormat(request.Description.PixelFormat, source.Backing.Format),
+                snapshot = CreateGuestFlipSnapshot(GetFlipSnapshotFormat(request.Description.PixelFormat.ToVk(), source.Backing.Format),
                     extent.Width, extent.Height, displayBuffer.Address, version);
                 source.Transition(AccessFlags.TransferReadBit, null, commandBuffer);
                 var toTransferDst = new ImageMemoryBarrier2

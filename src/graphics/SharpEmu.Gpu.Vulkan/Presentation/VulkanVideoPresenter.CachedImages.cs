@@ -593,7 +593,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var useWrites = GetDepthWriteAspects(depth, state);
             depth.View = _imageCache.AcquireDepthTargetView(depth.ImageIdentifier, depth.Request,
-                new DepthTargetUse(useWrites, state.StencilTestEnable && (ViewFormatRules.DepthAspects(depth.Format) & ImageAspectFlags.StencilBit) != 0));
+                new DepthTargetUse(useWrites, state.StencilTestEnable && (ViewFormatRules.DepthAspects(depth.Format.ToNeutral()) & GpuImageAspect.StencilBit) != 0));
             var command = BeginBatchedGuestCommands();
             var resolution = depth.Resolution;
             var view = depth.Request.View;
@@ -748,7 +748,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private static bool SamplesStencilAspect(TextureResource binding, CachedImage attachment)
         {
             ref readonly var description = ref binding.Request.Description;
-            return !binding.IsStorage && binding.Request.View.Format is Format.R8Uint or Format.S8Uint &&
+            return !binding.IsStorage && binding.Request.View.Format is GpuFormat.R8Uint or GpuFormat.S8Uint &&
                 FitsStencilPlane(description, attachment) && description.Resources.Levels == 1 &&
                 description.Resources.Layers == attachment.Backing.Layers &&
                 description.Extent.Width == attachment.Backing.Extent.Width && description.Extent.Height == attachment.Backing.Extent.Height;
