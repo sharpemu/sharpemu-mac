@@ -60,6 +60,7 @@ internal static unsafe class PosixFaultBridge
     // they occupy in the Win64 CONTEXT's FltSave area.
     internal const int FxsaveXmmOffset = 160;
     internal const int XmmBlockSize = 16 * 16;
+    internal const int FxsaveImageSize = DirectExecutionFaultFrame.FxsaveSize;
 
     // Host stack below the saved host RSP that is still treated as the host frames in use.
     private const ulong HostStackSearchBytes = 0x100_0000;
@@ -101,6 +102,8 @@ internal static unsafe class PosixFaultBridge
         _ = platform.Capabilities;
         _ = platform.TryReadHostMemory((ulong)(&source), &destination, 1);
         _ = platform.TryReadExecutableHostMemory((ulong)(&source), &destination, 1);
+        // Guest signal delivery asks for the host stack inside the handler; bind its P/Invokes here.
+        _ = platform.TryGetCurrentThreadHostStack(out _, out _);
     }
 
     internal static void Install(in DirectExecutionFaultHandlers handlers)
@@ -472,10 +475,25 @@ internal static unsafe class PosixFaultBridge
         *(uint*)(contextRecord + DirectExecutionFaultFrame.EflagsOffset) =
             (uint)*(ulong*)(registers + PosixSignalLayout.RflagsOffset);
 
-        // Copy the vector registers that instruction recovery can change.
-        // Keep all other floating-point state unchanged.
-        byte* vectorRegisters = PosixSignalLayout.GetVectorRegisterAddress(ucontext, registers);
-        if (vectorRegisters != null)
+        // The whole FXSAVE image (x87, MXCSR, XMM0-15) goes into FltSave, as a Windows CONTEXT
+        // carries it: guest signal delivery hands it to the guest handler's ucontext and loads it
+        // back from there. Where the frame cannot hold the image, only the vector registers that
+        // instruction recovery can change are copied and all other floating-point state is kept.
+        byte* fxsaveImage = PosixSignalLayout.GetFxsaveImageAddress(ucontext, registers);
+        byte* vectorRegisters = fxsaveImage != null
+            ? fxsaveImage + FxsaveXmmOffset
+            : PosixSignalLayout.GetVectorRegisterAddress(ucontext, registers);
+        if (fxsaveImage != null)
+        {
+            Buffer.MemoryCopy(
+                fxsaveImage,
+                contextRecord + DirectExecutionFaultFrame.FltSaveOffset,
+                FxsaveImageSize,
+                FxsaveImageSize);
+            *(uint*)(contextRecord + DirectExecutionFaultFrame.MxcsrOffset) =
+                *(uint*)(fxsaveImage + DirectExecutionFaultFrame.FxsaveMxcsrOffset);
+        }
+        else if (vectorRegisters != null)
         {
             Buffer.MemoryCopy(
                 vectorRegisters,
@@ -485,6 +503,8 @@ internal static unsafe class PosixFaultBridge
         }
         // Tell the shared recovery chain whether it may change vector registers.
         DirectExecutionFaultContext.VectorRegistersBridged = vectorRegisters != null;
+        DirectExecutionFaultContext.FloatingPointStateBridged = fxsaveImage != null;
+        DirectExecutionFaultContext.UpperYmmRegisters = (nint)PosixSignalLayout.GetUpperYmmAddress(ucontext, registers);
 
         DirectExecutionFaultFrame.Record record = default;
         record.ExceptionAddress = (void*)DirectExecutionFaultFrame.ReadRegister(contextRecord, DirectExecutionFaultFrame.RipOffset);
@@ -568,7 +588,16 @@ internal static unsafe class PosixFaultBridge
         var rflags = (ulong*)(registers + PosixSignalLayout.RflagsOffset);
         *rflags = (*rflags & 0xFFFF_FFFF_0000_0000UL) |
             *(uint*)(contextRecord + DirectExecutionFaultFrame.EflagsOffset);
-        if (vectorRegisters != null)
+        if (fxsaveImage != null)
+        {
+            // FltSave's MXCSR is the one written back; delivery and its return keep CONTEXT.MxCsr equal to it.
+            Buffer.MemoryCopy(
+                contextRecord + DirectExecutionFaultFrame.FltSaveOffset,
+                fxsaveImage,
+                FxsaveImageSize,
+                FxsaveImageSize);
+        }
+        else if (vectorRegisters != null)
         {
             Buffer.MemoryCopy(
                 contextRecord + DirectExecutionFaultFrame.Xmm0Offset,

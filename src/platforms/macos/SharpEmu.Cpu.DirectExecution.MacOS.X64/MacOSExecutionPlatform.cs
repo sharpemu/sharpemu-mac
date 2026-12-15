@@ -179,6 +179,15 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
     }
 
     /// <remarks>
+    /// pthread_get_stackaddr_np reports the stack's top (highest address) and
+    /// pthread_get_stacksize_np its size, for the main thread as well as for
+    /// threads the runtime or the engine created. Both only read the pthread
+    /// structure, so they are safe inside the fault handler once bound.
+    /// </remarks>
+    public bool TryGetCurrentThreadHostStack(out ulong bottom, out ulong top) =>
+        MacOSExecutionStubs.TryGetCurrentThreadStack(out bottom, out top);
+
+    /// <remarks>
     /// Emits nothing. There is no thread block whose stack bounds emitted code
     /// may swap: gs addresses the pthread TSD, not a TEB, and writing stack
     /// bounds into it corrupts unrelated thread-specific slots. The fault

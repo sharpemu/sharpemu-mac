@@ -793,13 +793,14 @@ public static class KernelSystemInfoExports
                 return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
             }
 
-            // Guest handlers run only for a guest SIGSEGV (stack overflow access violation)
-            // on native Windows execution; everything else is recorded and never delivered.
-            var delivered = signal == Sigsegv && OperatingSystem.IsWindows();
+            // Guest handlers run for a SIGSEGV raised by an access fault in guest code that no host
+            // handler explains (native execution on Windows and macOS); every other signal is
+            // recorded and never delivered.
+            var delivered = signal == Sigsegv && (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS());
             if (handler > SigIgn && !delivered && Interlocked.Exchange(ref _signalDeliveryReported, 1) == 0)
             {
                 Console.Error.WriteLine(
-                    $"[LOADER][WARN] sigaction: guest handler 0x{handler:X16} for signal {signal} is recorded, but SharpEmu delivers only SIGSEGV for guest memory faults on Windows.");
+                    $"[LOADER][WARN] sigaction: guest handler 0x{handler:X16} for signal {signal} is recorded, but SharpEmu delivers only SIGSEGV for guest memory faults (Windows and macOS).");
             }
         }
 

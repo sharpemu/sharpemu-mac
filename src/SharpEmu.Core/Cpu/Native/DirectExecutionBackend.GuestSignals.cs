@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
+using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.Core.Loader;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
@@ -21,6 +22,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	private const int GuestSegvAccerr = 2;
 	private const uint GuestPageFaultTrap = 12;
 	private const uint StatusPrivilegedInstruction = 0xC0000096u;
+	private const uint StatusIllegalInstructionCode = 0xC000001Du;
 	private const uint StatusAccessViolation = 0xC0000005u;
 
 	private const int GuestSiginfoSize = 80;
@@ -73,13 +75,21 @@ public sealed unsafe partial class DirectExecutionBackend
 	private readonly ConcurrentDictionary<ulong, GuestSignalThread> _guestSignalThreads = new();
 	private nint _guestSignalReturnStub;
 	private long _guestSignalDeliveries;
-	private long _guestSignalsUndelivered;
+	private long _guestSignalReturns;
+	private long _guestSignalsRefused;
+
+	/// <summary>Guest SIGSEGVs delivered to a guest handler.</summary>
+	internal long GuestSignalDeliveryCount => Interlocked.Read(ref _guestSignalDeliveries);
+
+	/// <summary>Guest signal handlers that returned and resumed the interrupted guest context.</summary>
+	internal long GuestSignalReturnCount => Interlocked.Read(ref _guestSignalReturns);
 
 	/// <summary>
-	/// Guest SIGSEGVs a guest handler was installed for but that this host could not deliver
-	/// (delivery is implemented for native Windows execution only; port item B11-2).
+	/// Guest faults in guest code a guest SIGSEGV handler was installed for, that this host
+	/// refused to deliver (nested fault in the handler, no signal stack, no return stub, or a
+	/// fault frame without the floating-point state the guest ucontext needs). Each is logged.
 	/// </summary>
-	internal long UndeliveredGuestSignalCount => Interlocked.Read(ref _guestSignalsUndelivered);
+	internal long RefusedGuestSignalCount => Interlocked.Read(ref _guestSignalsRefused);
 
 	private sealed class GuestSignalThread
 	{
@@ -98,14 +108,16 @@ public sealed unsafe partial class DirectExecutionBackend
 		return handle != 0 ? handle : (1UL << 63) | GetCurrentThreadId();
 	}
 
+	// Delivers a guest SIGSEGV the way the PS5 kernel does: the handler runs on a signal stack
+	// with (signo, siginfo or si_code, ucontext), and returning from it resumes the context saved
+	// in the ucontext, which the handler may have edited. Only a fault in guest code (stack pointer
+	// on a guest stack) that no host handler above explained reaches this point: GPU write
+	// tracking, PageGuard, lazy commit, the guest allocator hole and the TBB worker abort all run
+	// first. Windows builds the frame from its CONTEXT; a POSIX bridge provides the same CONTEXT
+	// view from the signal frame, including the FXSAVE image (FloatingPointStateBridged) and the
+	// upper YMM halves (UpperYmmRegisters), and sigreturn applies the edits.
 	private bool TryDeliverGuestSignal(EXCEPTION_RECORD* exceptionRecord, void* contextRecord, ulong rip, ulong rsp)
 	{
-		if (!OperatingSystem.IsWindows())
-		{
-			ReportUndeliverableGuestSignal(exceptionRecord, rip);
-			return false;
-		}
-
 		if (exceptionRecord->ExceptionCode != StatusAccessViolation ||
 			exceptionRecord->NumberParameters < 2 || rip == StackCheckGuardValue || IsUnresolvedSentinel(rip) ||
 			IsUnresolvedSentinel((ulong)exceptionRecord->ExceptionAddress) ||
@@ -121,6 +133,13 @@ public sealed unsafe partial class DirectExecutionBackend
 			Console.Error.WriteLine(
 				$"[LOADER][ERROR] Guest SIGSEGV inside its own handler is not delivered: rip=0x{rip:X16} " +
 				$"address=0x{exceptionRecord->ExceptionInformation[1]:X16}");
+			Interlocked.Increment(ref _guestSignalsRefused);
+			return false;
+		}
+
+		if (!OperatingSystem.IsWindows() && !DirectExecutionFaultContext.FloatingPointStateBridged)
+		{
+			RefuseGuestSignal("the fault frame does not carry the FXSAVE image the guest ucontext needs", rip);
 			return false;
 		}
 
@@ -131,11 +150,13 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		if (thread.StackBase == 0 && !TryMapGuestSignalStack(out thread.StackBase))
 		{
+			Interlocked.Increment(ref _guestSignalsRefused);
 			return false;
 		}
 
 		if (!EnsureGuestSignalReturnStub())
 		{
+			RefuseGuestSignal("the signal return stub could not be allocated", rip);
 			return false;
 		}
 
@@ -213,33 +234,21 @@ public sealed unsafe partial class DirectExecutionBackend
 		return true;
 	}
 
-	// Delivery builds a Win64 CONTEXT-based frame and a kernel32 return stub, so it only runs
-	// on native Windows execution. Elsewhere a guest that installed a SIGSEGV handler expects it
-	// to run on this fault; it never will, so say so (first few, then powers of two) and count it
-	// instead of letting the fault fall through as if no handler existed.
-	private void ReportUndeliverableGuestSignal(EXCEPTION_RECORD* exceptionRecord, ulong rip)
+	private void RefuseGuestSignal(string reason, ulong rip)
 	{
-		if (exceptionRecord->ExceptionCode != StatusAccessViolation ||
-			!KernelPosixCompatExports.TryGetSignalAction(GuestSigsegv, out var handler, out _))
-		{
-			return;
-		}
-
-		var count = Interlocked.Increment(ref _guestSignalsUndelivered);
-		if (count <= 4 || (count & (count - 1)) == 0)
-		{
-			var address = exceptionRecord->NumberParameters >= 2 ? exceptionRecord->ExceptionInformation[1] : 0;
-			Console.Error.WriteLine(
-				$"[LOADER][ERROR] Guest SIGSEGV handler 0x{handler:X16} is not called on this host " +
-				$"(guest signal delivery is implemented for native Windows execution only), undelivered #{count}: " +
-				$"rip=0x{rip:X16} address=0x{address:X16}");
-		}
+		Interlocked.Increment(ref _guestSignalsRefused);
+		Console.Error.WriteLine($"[LOADER][ERROR] Guest SIGSEGV is not delivered: {reason}; rip=0x{rip:X16}");
 	}
 
 	private bool TryCompleteGuestSignalReturn(EXCEPTION_RECORD* exceptionRecord, void* contextRecord, ulong rip)
 	{
+		// The stub is HLT on Windows (STATUS_PRIVILEGED_INSTRUCTION) and UD2 elsewhere: HLT in user
+		// mode is a #GP that POSIX reports as a SIGSEGV with no fault address (Rosetta 2 included,
+		// measured), which the GPU and lazy-commit paths would look at first; UD2 is an unambiguous
+		// SIGILL.
 		var stub = _guestSignalReturnStub;
-		if (stub == 0 || exceptionRecord->ExceptionCode != StatusPrivilegedInstruction || rip != (ulong)stub)
+		if (stub == 0 || rip != (ulong)stub ||
+			exceptionRecord->ExceptionCode != (OperatingSystem.IsWindows() ? StatusPrivilegedInstruction : StatusIllegalInstructionCode))
 		{
 			return false;
 		}
@@ -273,6 +282,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		new ReadOnlySpan<byte>(fpstate, FxsaveSize).CopyTo(new Span<byte>((byte*)contextRecord + ContextFltSaveOffset, FxsaveSize));
 		*(uint*)((byte*)contextRecord + ContextMxcsrOffset) = *(uint*)(fpstate + FxsaveMxcsrOffset);
 		RestoreUpperYmm(contextRecord, fpstate + GuestXsaveUpperYmmOffset, (*(ulong*)(fpstate + GuestXsaveHeaderOffset) & XstateMaskAvx) != 0);
+		Interlocked.Increment(ref _guestSignalReturns);
 		return true;
 	}
 
@@ -282,6 +292,18 @@ public sealed unsafe partial class DirectExecutionBackend
 		if (state == 0)
 		{
 			return false;
+		}
+
+		if (!OperatingSystem.IsWindows())
+		{
+			// No swappable stack bounds here (EmitHostStackBounds emits nothing): a saved host RSP
+			// says this thread entered guest code, and the platform reports the host thread's stack.
+			if (*(ulong*)state == 0 || !ExecutionPlatform.TryGetCurrentThreadHostStack(out var bottom, out var top))
+			{
+				return false;
+			}
+
+			return rsp < bottom || rsp >= top;
 		}
 
 		var hostTop = *(ulong*)(state + 8);
@@ -323,7 +345,15 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		memory[0] = 0xF4;
+		if (OperatingSystem.IsWindows())
+		{
+			memory[0] = 0xF4; // hlt
+		}
+		else
+		{
+			memory[0] = 0x0F; // ud2
+			memory[1] = 0x0B;
+		}
 		uint oldProtect;
 		if (!VirtualProtect(memory, 4096, 32u, &oldProtect))
 		{
@@ -342,6 +372,18 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private static bool CaptureUpperYmm(void* contextRecord, byte* destination)
 	{
+		if (!OperatingSystem.IsWindows())
+		{
+			var live = (byte*)DirectExecutionFaultContext.UpperYmmRegisters;
+			if (live == null)
+			{
+				return false;
+			}
+
+			new ReadOnlySpan<byte>(live, UpperYmmBytes).CopyTo(new Span<byte>(destination, UpperYmmBytes));
+			return true;
+		}
+
 		if ((*(uint*)((byte*)contextRecord + ContextFlagsOffset) & ContextXstateFlag) == 0 ||
 			GetXStateFeaturesMask(contextRecord, out var mask) == 0 || (mask & XstateMaskAvx) == 0)
 		{
@@ -360,6 +402,27 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private static void RestoreUpperYmm(void* contextRecord, byte* source, bool present)
 	{
+		if (!OperatingSystem.IsWindows())
+		{
+			var live = (byte*)DirectExecutionFaultContext.UpperYmmRegisters;
+			if (live == null)
+			{
+				return;
+			}
+
+			var halves = new Span<byte>(live, UpperYmmBytes);
+			if (present)
+			{
+				new ReadOnlySpan<byte>(source, UpperYmmBytes).CopyTo(halves);
+			}
+			else
+			{
+				halves.Clear();
+			}
+
+			return;
+		}
+
 		if ((*(uint*)((byte*)contextRecord + ContextFlagsOffset) & ContextXstateFlag) == 0 ||
 			GetXStateFeaturesMask(contextRecord, out var mask) == 0)
 		{
@@ -386,7 +449,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	}
 
 	// Upstream declares this next to its stack-bounds code, which the fork moved into the Windows
-	// execution platform (WindowsStackBounds); delivery above is Windows-only, so it stays here.
+	// execution platform (WindowsStackBounds). Only the Windows branch of IsGuestStackFault calls it.
 	[DllImport("kernel32.dll", ExactSpelling = true)]
 	private static extern void GetCurrentThreadStackLimits(out ulong lowLimit, out ulong highLimit);
 

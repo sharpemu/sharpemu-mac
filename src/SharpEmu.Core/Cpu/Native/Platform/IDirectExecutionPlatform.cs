@@ -191,6 +191,20 @@ public unsafe interface IDirectExecutionPlatform
     bool TryGetCommittedStackRegion(ulong stackPointer, out ulong bottom, out ulong top);
 
     /// <summary>
+    /// Bounds of the calling host thread's own stack, where the platform keeps
+    /// no swappable bounds the entry stubs record. Guest signal delivery uses it
+    /// to tell a fault in guest code (stack pointer on a guest stack) from one in
+    /// host code. Called inside a fault handler, so it must not allocate or take
+    /// locks; a platform warms it in its fault-path warm-up. False where unknown,
+    /// which refuses delivery.
+    /// </summary>
+    bool TryGetCurrentThreadHostStack(out ulong bottom, out ulong top)
+    {
+        bottom = top = 0;
+        return false;
+    }
+
+    /// <summary>
     /// Emits the thread-block stack-bounds save (<paramref name="save"/>) or
     /// restore into the stub at <paramref name="code"/>, advancing
     /// <paramref name="offset"/>. Emits nothing where the platform has no
