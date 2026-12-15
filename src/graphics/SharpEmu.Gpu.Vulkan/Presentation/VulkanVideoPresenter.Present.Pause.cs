@@ -31,6 +31,18 @@ internal static unsafe partial class VulkanVideoPresenter
     private static Action<CapturedFrame?>? _frameCaptureRequests;
     private static PausedFrame? _pausedFrame;
 
+    // The neutral service (SharpEmu.Libs.VideoOut.PresenterFrameCapture) the system menu and screenshots call.
+    private sealed class FrameCaptureService : IPresenterFrameCapture
+    {
+        internal static readonly FrameCaptureService Instance = new();
+
+        public void RequestFrameCapture(Action<CapturedFrame?> callback) => VulkanVideoPresenter.RequestFrameCapture(callback);
+
+        public void CancelFrameCapture(Action<CapturedFrame?> callback) => VulkanVideoPresenter.CancelFrameCapture(callback);
+
+        public void ShowPausedFrame(PausedFrame? frame) => VulkanVideoPresenter.ShowPausedFrame(frame);
+    }
+
     internal static void RequestFrameCapture(Action<CapturedFrame?> callback)
     {
         lock (_gate)

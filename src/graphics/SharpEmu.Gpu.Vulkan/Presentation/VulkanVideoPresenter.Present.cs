@@ -390,6 +390,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
     private static void StartPresenterLocked()
     {
+        // The system UI (pause menu, screenshots) reaches this presenter through the neutral service seam.
+        PresenterFrameCapture.Service = FrameCaptureService.Instance;
         if (HostMainThread.IsAvailable)
         {
             // AppKit windowing traps when touched off the process
@@ -461,6 +463,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 _closed = true;
                 _thread = null;
                 _activePresenter = null;
+                if (ReferenceEquals(PresenterFrameCapture.Service, FrameCaptureService.Instance))
+                {
+                    PresenterFrameCapture.Service = null;
+                }
+
                 System.Threading.Monitor.PulseAll(_gate);
             }
         }

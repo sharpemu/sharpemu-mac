@@ -254,7 +254,7 @@ internal sealed class ReadbackLanding
             }
         }
 
-        if (!backing.TryWriteBacking(address, bytes) && !KernelMemoryCompatExports.TryWritePrtBacking(backing, address, bytes))
+        if (!backing.TryWriteBacking(address, bytes) && !SharpEmu.Libs.Gpu.GuestBackingServices.TryWritePrtBacking(backing, address, bytes))
         {
             return false;
         }
@@ -311,7 +311,7 @@ internal sealed class ReadbackLanding
     // A residency change can leave holes in a queued window. Compare the resident bytes
     // and apply the same page mask when landing each accepted run.
     private static bool TryReadCurrent(IGuestBackedSpace backing, ulong address, Span<byte> bytes) =>
-        backing.TryReadBacking(address, bytes) || KernelMemoryCompatExports.TryReadPrtBacking(backing, address, bytes);
+        backing.TryReadBacking(address, bytes) || SharpEmu.Libs.Gpu.GuestBackingServices.TryReadPrtBacking(backing, address, bytes);
 
     private static ulong HashPage(ReadOnlySpan<byte> bytes, int start) =>
         XxHash3.HashToUInt64(bytes.Slice(start, Math.Min(PageBytes, bytes.Length - start)));
