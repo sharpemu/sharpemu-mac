@@ -49,6 +49,22 @@ public static class AgcBackendServices
     public static void MirrorShaderSnapshot(ulong codeAddress, Gpu.Pipelines.ShaderDescriptorSnapshot snapshot) =>
         AgcExports.MirrorShaderSnapshot(codeAddress, snapshot);
 
+    /// <summary>
+    /// Which flip packet sceAgcDcbSetFlip records: <paramref name="setting"/> (SHARPEMU_AGC_NATIVE_FLIP) "1" or "0" forces
+    /// the native release-memory flip or the emulator's NOP flip; otherwise the backend's
+    /// <see cref="IGuestGpuBackend.RecordsNativeAgcFlips"/> decides. With no backend at all (the shared engine on its own,
+    /// as its tests run it) the packet is the native one, which the engine's interpreter takes itself.
+    /// </summary>
+    public static (bool Native, string Reason) SelectFlipPackets(string? setting, IGuestGpuBackend? backend) => setting switch
+    {
+        "1" => (true, "SHARPEMU_AGC_NATIVE_FLIP=1"),
+        "0" => (false, "SHARPEMU_AGC_NATIVE_FLIP=0"),
+        _ when backend is null => (true, "no GPU backend registered"),
+        _ => (backend.RecordsNativeAgcFlips,
+            $"the {backend.BackendName} backend {(backend.RecordsNativeAgcFlips ? "takes" : "does not take")} native flips; " +
+            "SHARPEMU_AGC_NATIVE_FLIP=1 or =0 forces either"),
+    };
+
     public static ulong? ParseOptionalHexAddress(string? value) =>
         AgcExports.ParseOptionalHexAddress(value);
 

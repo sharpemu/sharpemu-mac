@@ -29,6 +29,9 @@ internal sealed class HeadlessCommandStreamBackend : IGuestGpuBackend
 
     public string BackendName => GuestGpu.HostBackendName;
 
+    // The streams run through the shared engine's own interpreter and host, which release a native flip themselves.
+    public bool RecordsNativeAgcFlips => true;
+
     public void SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots) =>
         _streams(memory).Submit(queue, address, dwordCount, submissionId, geometrySnapshots);
 

@@ -248,10 +248,34 @@ public static partial class AgcExports
 
     // The flip as the library records it: a release-memory whose context names a flip reserved here
     // (VideoOutExports.ReserveAgcFlip), which the interpreter releases at its stream position, with the display buffer's
-    // label. SHARPEMU_AGC_NATIVE_FLIP=0 records the emulator's one-packet NOP flip instead (FlipPacket), which the
-    // Metal host takes through its posted flips (TryPostPublicationFlip); the native form does not reach that path yet.
-    private static readonly bool NativeAgcFlipPackets =
-        Environment.GetEnvironmentVariable("SHARPEMU_AGC_NATIVE_FLIP") != "0";
+    // label. A backend without that path (IGuestGpuBackend.RecordsNativeAgcFlips false: Metal, whose host has no
+    // PrepareRecordedGpuFlip, and the two-process split, whose GPU process holds none of this process's flip state)
+    // gets the emulator's one-packet NOP flip instead (EmitCustomFlipPacket), which the Metal host takes through its
+    // posted flips (TryPostPublicationFlip). SHARPEMU_AGC_NATIVE_FLIP=1 or =0 forces either form. Chosen once, at the
+    // first recorded flip, and logged.
+    private static int _flipPacketForm; // 0 not chosen yet, 1 native, 2 NOP
+
+    private static bool NativeAgcFlipPackets
+    {
+        get
+        {
+            var form = Volatile.Read(ref _flipPacketForm);
+            if (form == 0)
+            {
+                var (native, reason) = AgcBackendServices.SelectFlipPackets(
+                    Environment.GetEnvironmentVariable("SHARPEMU_AGC_NATIVE_FLIP"),
+                    GuestGpu.IsRegistered ? GuestGpu.Current : null);
+                if (Interlocked.CompareExchange(ref _flipPacketForm, native ? 1 : 2, 0) == 0)
+                {
+                    Console.Error.WriteLine($"[AGC][INFO] Flip packets: {(native ? "native release-memory flips" : "emulator NOP flips")} ({reason}).");
+                }
+
+                form = Volatile.Read(ref _flipPacketForm);
+            }
+
+            return form == 1;
+        }
+    }
 
     private static int EmitCustomFlipPacket(CpuContext ctx, ulong commandBufferAddress, int videoOutHandle,
         int displayBufferIndex, int flipMode, ulong flipArg)

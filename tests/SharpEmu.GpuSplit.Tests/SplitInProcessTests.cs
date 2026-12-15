@@ -666,6 +666,23 @@ public sealed unsafe class SplitInProcessTests
         Assert.False(Gen5ShaderTranslator.TryGetFusedProgramDescriptor(space, 0xF00D_8000, out _));
     }
 
+    // The GPU process holds none of the guest process's VideoOut flip state, so a native AGC flip reserved in A would be
+    // looked up in B's empty copy and dropped: the split backend asks for the NOP flip packet unless the switch forces it.
+    [MacOSFact]
+    public void TheSplitBackendRecordsTheNopFlipPacketUnlessForced()
+    {
+        using var split = new InProcessSplit();
+        var backend = split.Session.Backend;
+        Assert.False(backend.RecordsNativeAgcFlips);
+        Assert.False(AgcBackendServices.SelectFlipPackets(null, backend).Native);
+        Assert.False(AgcBackendServices.SelectFlipPackets("", backend).Native);
+        Assert.True(AgcBackendServices.SelectFlipPackets("1", backend).Native);
+        Assert.False(AgcBackendServices.SelectFlipPackets("0", backend).Native);
+        Assert.Contains("does not take native flips", AgcBackendServices.SelectFlipPackets(null, backend).Reason);
+        // Without a backend (the shared engine's own tests) the interpreter takes the native packet itself.
+        Assert.True(AgcBackendServices.SelectFlipPackets(null, null).Native);
+    }
+
     [Fact]
     public void DescriptorRecordsRoundTripAndRefuseAMalformedLength()
     {
