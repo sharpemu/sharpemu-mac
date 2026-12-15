@@ -62,7 +62,7 @@ public sealed class KernelHostMappingTests
         elf[6] = 1;
         elf[7] = 9;
         elf[8] = 2;
-        BinaryPrimitives.WriteUInt16LittleEndian(elf[0x10..], 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(elf[0x10..], 0xFE18); // PS5 module
         BinaryPrimitives.WriteUInt16LittleEndian(elf[0x12..], 62);
         BinaryPrimitives.WriteUInt32LittleEndian(elf[0x14..], 1);
         BinaryPrimitives.WriteUInt64LittleEndian(elf[0x18..], EntryOffset);

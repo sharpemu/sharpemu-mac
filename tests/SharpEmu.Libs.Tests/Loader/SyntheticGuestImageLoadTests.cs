@@ -123,7 +123,7 @@ public sealed class SyntheticGuestImageLoadTests
         elf[6] = 1; // EV_CURRENT
         elf[7] = 9; // ELFOSABI_FREEBSD
         elf[8] = 2; // ABI version
-        BinaryPrimitives.WriteUInt16LittleEndian(elf[0x10..], 3);  // ET_DYN
+        BinaryPrimitives.WriteUInt16LittleEndian(elf[0x10..], 0xFE10); // PS5 executable (the loader refuses ET_DYN, upstream #1242)
         BinaryPrimitives.WriteUInt16LittleEndian(elf[0x12..], 62); // EM_X86_64
         BinaryPrimitives.WriteUInt32LittleEndian(elf[0x14..], 1);
         BinaryPrimitives.WriteUInt64LittleEndian(elf[0x18..], SegmentVirtualAddress); // e_entry
