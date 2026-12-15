@@ -1527,7 +1527,7 @@ public static partial class Gen5MslTranslator
                 EmitFormatLoadPrelude(source);
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0);
         }
 
         // The helpers after the resource struct. A pair lock reads through the coherent
@@ -1577,7 +1577,9 @@ public static partial class Gen5MslTranslator
 
             if ((preludes & (Gen5MslPreludes.CoherentLoads | Gen5MslPreludes.PairLocks)) != 0)
             {
-                source.Append(MslTemplates.Render("coherent_load_prelude"));
+                source.Append(MslTemplates.Render(
+                    "coherent_load_prelude",
+                    ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0))));
             }
 
             if ((preludes & Gen5MslPreludes.PairLocks) != 0)
@@ -3628,6 +3630,8 @@ public static partial class Gen5MslTranslator
                     return TryEmitDataSharePermute(instruction, control, out error);
                 case "DsNop":
                     return true;
+                case "DsBvhStackPush8Pop1RtnB32":
+                    return TryEmitBvhStack(instruction, control, out error);
                 case "DsWriteB8":
                 case "DsWriteB16":
                 case "DsWriteB8D16Hi":

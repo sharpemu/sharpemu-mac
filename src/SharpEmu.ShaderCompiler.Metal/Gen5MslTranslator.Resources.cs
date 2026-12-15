@@ -467,14 +467,24 @@ public static partial class Gen5MslTranslator
         // sharpemu_resolve_device_address, which a multi-dword record resolves once, stays inline,
         // and only the programs CompactMemoryAccessPolicy selects take this form. Below its threshold
         // both stay static inline and the module text is unchanged.
-        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false) =>
+        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
                 ("device_address_linkage", outOfLineDeviceAddresses ? "__attribute__((noinline)) static" : "static inline"),
+                ("missing_device_word", MissingDeviceWord(walksBvh)),
                 ("address_mask", FormatULong(DeviceAddressPaging.AddressMask)),
                 ("page_bits", DeviceAddressPaging.PageBits.ToString(CultureInfo.InvariantCulture)),
                 ("page_offset_mask", FormatULong(DeviceAddressPaging.PageOffsetMask)),
                 ("search_steps", AddressRangeSearchSteps.ToString(CultureInfo.InvariantCulture))));
+
+        // What a dword of a page the dispatch has not mapped reads (resource_prelude.msl and
+        // coherent_load_prelude.msl): all ones in a program with a BVH intersection (upstream
+        // 3b5896ee4 MissingDeviceWord), the null-node value, so the guest's list walks, which end
+        // on a negative link, stop over a missing page instead of spinning on zeros until the GPU
+        // times out with the fault never processed; zero elsewhere. Either value is a placeholder:
+        // the fault bitmap names the page and the host maps it. The templates carry no comment for
+        // this so the source of a program without a BVH stays byte-identical (MslGoldenTests).
+        internal static string MissingDeviceWord(bool walksBvh) => walksBvh ? "0xFFFFFFFFu" : "0u";
 
         // The argument buffer struct: one field per layout descriptor in layout order.
         private void EmitResourceStruct(StringBuilder source)
