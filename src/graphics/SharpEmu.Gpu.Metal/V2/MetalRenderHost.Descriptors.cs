@@ -497,10 +497,12 @@ internal sealed partial class MetalRenderHost
 
         for (var index = 0; index < info.Images.Count; index++)
         {
+            // The half of a run-time compare pair the shader does not sample for this T# binds null (DepthCompare.cs).
+            var words = BoundImageWords(info.Images[index], snapshot.Images[index]);
             if (index == movie.Luma || index == movie.Chroma)
             {
                 prepared.MemoHits[index] = null;
-                PrepareHostMovieBinding(prepared, info.Images[index], snapshot.Images[index], index);
+                PrepareHostMovieBinding(prepared, info.Images[index], words, index);
                 continue;
             }
 
@@ -508,7 +510,7 @@ internal sealed partial class MetalRenderHost
             {
                 if (StagePlanVerify)
                 {
-                    VerifyPlannedImage(prepared, info.Images[index], snapshot.Images[index], index, planned);
+                    VerifyPlannedImage(prepared, info.Images[index], words, index, planned);
                 }
 
                 prepared.MemoHits[index] = null;
@@ -522,12 +524,12 @@ internal sealed partial class MetalRenderHost
             }
             else
             {
-                var hit = TryTextureMemo(prepared, info.Images[index], snapshot.Images[index], index, packet, out var found);
+                var hit = TryTextureMemo(prepared, info.Images[index], words, index, packet, out var found);
                 if (storePlan)
                 {
                     _stagePlanEntries[index] = found;
                 }
-                else if (plan is not null && TextureMemoApplies(info.Images[index], snapshot.Images[index]))
+                else if (plan is not null && TextureMemoApplies(info.Images[index], words))
                 {
                     // A memoisable key that had no entry when the plan was made: the plan takes the one found now.
                     _stagePlanImageLookups++;
@@ -540,7 +542,7 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
-            ResolveImageBinding(prepared, info.Images[index], snapshot.Images[index], index, packet);
+            ResolveImageBinding(prepared, info.Images[index], words, index, packet);
         }
 
         // All image requests, including movie replacements and texture memo hits, are current.
@@ -658,7 +660,8 @@ internal sealed partial class MetalRenderHost
         // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
         RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, info.Images, snapshot.Images);
         WriteStoreComponentWidths(shaderData, layout, info, snapshot.Images);
-        return true;
+        // The compare function of each bound S# and the view each compare pair samples (MetalRenderHost.DepthCompare.cs).
+        return WriteRuntimeDepthCompare(shaderData, layout, info, snapshot);
     }
 
     // An integer image store keeps the low bits of each register (a write-only 16_SINT image is stored as unsigned bits
@@ -683,6 +686,11 @@ internal sealed partial class MetalRenderHost
             }
         }
 
+        if (RuntimeDepthCompareMismatch(layout, program.Resources!.Info, snapshot) is { } compare)
+        {
+            return Fatal($"The run-time depth compare words name more resources than the draw binds: hash=0x{program.Hash:X16} {compare}.");
+        }
+
         return Fatal($"The shader data could not be written: hash=0x{program.Hash:X16}.");
     }
 
@@ -695,6 +703,7 @@ internal sealed partial class MetalRenderHost
                 $"An image descriptor is too short: image={index} words={words.Length} hash=0x{prepared.Program.Hash:X16}.");
         }
 
+        words = BoundImageWords(image, words);
         var storage = image.ResourceClass == MslImageResourceClass.Storage;
         var resolution = packet is not null && packet.HasResolution(index)
             ? packet.Resolutions![index]

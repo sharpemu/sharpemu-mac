@@ -199,8 +199,8 @@ internal sealed partial class MetalRenderHost
         var images = info.Images.Count <= MetalBindingPacket.MaximumEntries ? info.Images.Count : 0;
         for (var index = 0; index < images; index++)
         {
-            var words = snapshot.Images[index];
             var image = info.Images[index];
+            var words = BoundImageWords(image, snapshot.Images[index]);
             var shape = ShapeOf(image);
             if (image.ResourceClass != MslImageResourceClass.Storage)
             {

@@ -99,7 +99,7 @@ internal sealed partial class MetalRenderHost
         for (var index = 0; index < info.Images.Count; index++)
         {
             var storage = info.Images[index].ResourceClass == MslImageResourceClass.Storage;
-            textures.Add(AgcBackendServices.TryDecodeTextureDescriptor(snapshot.Images[index], out var descriptor)
+            textures.Add(AgcBackendServices.TryDecodeTextureDescriptor(BoundImageWords(info.Images[index], snapshot.Images[index]), out var descriptor)
                 ? new GuestDrawTexture(
                     descriptor.Address, descriptor.Width, descriptor.Height, descriptor.Format, descriptor.NumberType,
                     [], false, storage, DstSelect: descriptor.DstSelect)
