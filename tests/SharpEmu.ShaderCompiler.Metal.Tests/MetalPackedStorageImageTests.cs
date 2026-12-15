@@ -9,7 +9,7 @@ using Xunit.Abstractions;
 namespace SharpEmu.ShaderCompiler.Metal.Tests;
 
 /// <summary>
-/// A packed 16-bit UNORM storage image (5_6_5, 1_5_5_5, 4_4_4_4) runs on the device as the image cache binds it: its
+/// A packed 16-bit UNORM storage image (5_6_5, 5_5_5_1, 1_5_5_5, 4_4_4_4) runs on the device as the image cache binds it: its
 /// packed texture (created with the cache's usage) viewed as R16Uint, which Metal can write where the packed formats
 /// cannot. The translated store packs the guest's channels into the 16-bit word with the layout and rounding of
 /// upstream's Gen5SpirvTranslator (40d6eee47e); each case is checked against the word computed here from the guest
@@ -30,6 +30,7 @@ public sealed class MetalPackedStorageImageTests(ITestOutputHelper output)
     [InlineData(GuestImageFormat.Format5x6x5Unorm, 40u)]
     [InlineData(GuestImageFormat.Format5x3x1Unorm, 41u)]
     [InlineData(GuestImageFormat.Format5x3x1Unorm, 43u)]
+    [InlineData(GuestImageFormat.Format1x5x3Unorm, 41u)]
     [InlineData(GuestImageFormat.Format4x4Unorm, 42u)]
     public void AStoreWritesTheGuestWordThroughTheUintView(uint format, uint packedPixelFormat)
     {
@@ -59,12 +60,15 @@ public sealed class MetalPackedStorageImageTests(ITestOutputHelper output)
         }
     }
 
-    // The guest layout of each format (Gen5SpirvTranslator.TryGetPackedImageConversion): bits and first bit per channel.
+    // The guest layout of each format (Gen5SpirvTranslator.TryGetPackedImageConversion since 3b5896ee4, first component
+    // in the low bits; GuestSurfaceFormats views 5_5_5_1 as A1R5G5B5/BGRA and 1_5_5_5, 4_4_4_4 as R5G5B5A1, R4G4B4A4/ABGR):
+    // bits and first bit per channel.
     private static (uint[] Bits, uint[] Offsets) Layout(uint format) => format switch
     {
         GuestImageFormat.Format5x6x5Unorm => ([5, 6, 5], [0, 5, 11]),
-        GuestImageFormat.Format5x3x1Unorm => ([5, 5, 5, 1], [11, 6, 1, 0]),
-        GuestImageFormat.Format4x4Unorm => ([4, 4, 4, 4], [12, 8, 4, 0]),
+        GuestImageFormat.Format5x3x1Unorm => ([5, 5, 5, 1], [0, 5, 10, 15]),
+        GuestImageFormat.Format1x5x3Unorm => ([1, 5, 5, 5], [0, 1, 6, 11]),
+        GuestImageFormat.Format4x4Unorm => ([4, 4, 4, 4], [0, 4, 8, 12]),
         _ => throw new ArgumentOutOfRangeException(nameof(format)),
     };
 

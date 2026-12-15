@@ -162,20 +162,21 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        // A packed 16-bit UNORM storage image (5_6_5, 1_5_5_5, 4_4_4_4; ResourceMaterializer keeps the format as its
+        // A packed 16-bit UNORM storage image (5_6_5, 5_5_5_1, 1_5_5_5, 4_4_4_4; ResourceMaterializer keeps the format as its
         // conversion format) is bound through an R16Uint view of its texture: Metal cannot write the packed formats
         // (Apple GPUs list no shader write for B5G6R5Unorm, A1BGR5Unorm, ABGR4Unorm, BGR5A1Unorm, and the validation
         // layer refuses the binding), but an R16Uint view of them is valid and holds the same bits. The texel is
         // converted here, with the layout and rounding of Gen5SpirvTranslator.TryGetPackedImageConversion (upstream
-        // 40d6eee47e): each component a field of the 16-bit word, read as bits * (1 / max) and written as
-        // round(clamp(x, 0, 1) * max).
+        // 40d6eee47e, low field first since 3b5896ee4): each component a field of the 16-bit word, the first component
+        // in the low bits, read as bits * (1 / max) and written as round(clamp(x, 0, 1) * max).
         private static bool TryGetPacked16Layout(uint format, out uint[] bits, out uint[] offsets)
         {
             (bits, offsets) = format switch
             {
                 GuestImageFormat.Format5x6x5Unorm => (new uint[] { 5, 6, 5 }, new uint[] { 0, 5, 11 }),
-                GuestImageFormat.Format5x3x1Unorm => (new uint[] { 5, 5, 5, 1 }, new uint[] { 11, 6, 1, 0 }),
-                GuestImageFormat.Format4x4Unorm => (new uint[] { 4, 4, 4, 4 }, new uint[] { 12, 8, 4, 0 }),
+                GuestImageFormat.Format5x3x1Unorm => (new uint[] { 5, 5, 5, 1 }, new uint[] { 0, 5, 10, 15 }),
+                GuestImageFormat.Format1x5x3Unorm => (new uint[] { 1, 5, 5, 5 }, new uint[] { 0, 1, 6, 11 }),
+                GuestImageFormat.Format4x4Unorm => (new uint[] { 4, 4, 4, 4 }, new uint[] { 0, 4, 8, 12 }),
                 _ => ([], []),
             };
             return bits.Length != 0;
@@ -191,7 +192,11 @@ public static partial class Gen5MslTranslator
         // The four float channels of a store as the 16-bit word written through the view.
         private string PackPacked16Texel(IReadOnlyList<string> channels, uint format)
         {
-            TryGetPacked16Layout(format, out var bits, out var offsets);
+            if (!TryGetPacked16Layout(format, out var bits, out var offsets))
+            {
+                throw new InvalidOperationException($"packed 16-bit storage format {format} has no component layout");
+            }
+
             var parts = new string[bits.Length];
             for (var component = 0; component < bits.Length; component++)
             {
