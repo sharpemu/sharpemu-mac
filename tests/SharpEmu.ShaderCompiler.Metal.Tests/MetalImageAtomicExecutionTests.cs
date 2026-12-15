@@ -140,6 +140,73 @@ public sealed class MetalImageAtomicExecutionTests(ITestOutputHelper output)
         Assert.Equal(expected, MetalNative.ReadAtomicUlongTexture(texture, Width, Height));
     }
 
+    // Twin of upstream Gen5ImageAtomic64Tests.AStoreToA64BitAtomicTexelWritesItsR64Image (8b5ac76eb EmitWideImageStore): a
+    // store to the 32_32 texel a 64-bit atomic uses goes through the same ulong (R64) texture, its enabled data dwords the
+    // low and high halves and a half without one written as zero. The maximum keeps the larger seed, so the texel the
+    // store leaves is its own.
+    [Theory]
+    [InlineData(ShaderStage.Compute, 3u, 0x00000004_00000002UL)]
+    [InlineData(ShaderStage.Pixel, 3u, 0x00000004_00000002UL)]
+    [InlineData(ShaderStage.Compute, 1u, 0x00000000_00000002UL)]
+    public void AStoreToA64BitAtomicTexelWritesItsUlongTexture(ShaderStage stage, uint storeDmask, ulong expectedTexel)
+    {
+        Assert.True(
+            Gen5ImageFixtures.TryCompile(
+                "ImageAtomicUmax",
+                Gen5ImageFixtures.ImageType2D,
+                out var shader,
+                out var error,
+                dmask: 3,
+                unifiedFormat: 62u,
+                stage: stage,
+                addressValues: [1, 0],
+                storeValues: [2u, 4u],
+                followingOpcode: "ImageStore",
+                glc: false,
+                storeDmask: storeDmask),
+            error);
+        Assert.Contains("texture2d<ulong, access::read_write>", shader!.Source, StringComparison.Ordinal);
+        if (stage != ShaderStage.Compute || !RequireDevice())
+        {
+            return;
+        }
+
+        const ulong Untouched = 0xFEEDFACE_DEADBEEF;
+        ulong[] seed = [Untouched, 0x00000005_00000000UL, Untouched, Untouched];
+        var texture = MetalNative.CreateAtomicUlongTexture(Width, Height, seed);
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out error), $"{error}\n{shader.Source}");
+        Assert.True(
+            MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[16],
+                new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out _, out error, texture),
+            error);
+
+        ulong[] expected = [Untouched, expectedTexel, Untouched, Untouched];
+        Assert.Equal(expected, MetalNative.ReadAtomicUlongTexture(texture, Width, Height));
+    }
+
+    // A load of the texel a 64-bit atomic uses is a sampled access in the shared resource model
+    // (MemoryAccessInfo.ImageClass), so it reads its own uint view of the image and never the ulong texture, which takes
+    // only the atomics and whole-texel stores (anything else on it is refused, as upstream's EmitWideImageStore guard does).
+    [Fact]
+    public void ALoadOfA64BitAtomicTexelReadsItsOwnUintView()
+    {
+        Assert.True(
+            Gen5ImageFixtures.TryCompile(
+                "ImageAtomicUmax",
+                Gen5ImageFixtures.ImageType2D,
+                out var shader,
+                out var error,
+                dmask: 3,
+                unifiedFormat: 62u,
+                addressValues: [1, 0],
+                storeValues: [2u, 4u],
+                followingOpcode: "ImageLoad",
+                glc: false),
+            error);
+        Assert.Contains("texture2d<ulong, access::read_write>", shader!.Source, StringComparison.Ordinal);
+        Assert.Contains("texture2d<uint>", shader.Source, StringComparison.Ordinal);
+    }
+
     // Upstream 8c32abf9dd binds a 32_SINT atomic image (and, as before, a 32_FLOAT one) as uint: the image cache keeps
     // the guest's own texture (R32Sint, created with the atomic usage; R32Float, which Metal refuses that usage for) and
     // binds the R32Uint view the request builder asks for. Each atomic runs through that view on the device and leaves

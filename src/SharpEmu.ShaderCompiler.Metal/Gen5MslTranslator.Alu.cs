@@ -984,9 +984,16 @@ public static partial class Gen5MslTranslator
         // the per-thread exec, a fragment's helper lanes included (EXEC starts true in all of them and
         // V_READFIRSTLANE broadcasts from the first lane of sharpemu_ballot(exec)), so no lane outside the guest EXEC
         // can take part, which is what the SPIR-V translator's paired-lane and helper-exclusion cases guard against.
+        // A pixel program that leaves its helpers out of the entry EXEC (PixelExecExcludesHelpers) can bring them
+        // back with whole-quad mode, so there it proves nothing, as upstream.
         // Independent of guard elision: this is a proof about the program, not an elision.
         private bool VectorWriteCoversRead(uint writePc, uint readPc)
         {
+            if (PixelExecExcludesHelpers)
+            {
+                return false;
+            }
+
             _writeCoverExecFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(
                 _request.Program,
                 wave32: _waveLaneCount == 32,

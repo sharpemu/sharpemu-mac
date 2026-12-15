@@ -163,8 +163,9 @@ public sealed class Gen5MslArgumentLayout
                     Add(binding.Kind, MslArgumentFieldKind.Pointer, CallMarksName, 1, ResourceBytes);
                     break;
                 case DescriptorBindingKind.ImageAtomicLocks:
-                    // Gen5MslTranslator.RefusesUnportedResourceFeatures refuses such a program.
-                    throw new NotSupportedException("an 8-bit image atomic lock buffer (ImageAtomicLocks) has no Metal argument field yet");
+                    // No field: an R8_UINT image atomic locks a slot of the pair-lock table every program has
+                    // (PairLocksName, Gen5MslTranslator.ByteImageAtomics.cs), so the host binds nothing new.
+                    break;
                 default:
                     Add(binding.Kind, MslArgumentFieldKind.Textures, ImageClassName(binding.Kind), count, ResourceBytes);
                     break;

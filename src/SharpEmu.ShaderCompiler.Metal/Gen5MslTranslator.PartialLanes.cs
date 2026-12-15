@@ -35,7 +35,7 @@ public static partial class Gen5MslTranslator
         {
             if (HostSubgroupMayBePartial)
             {
-                source.AppendLine($"    {GuestExecName} = (ulong)sharpemu_ballot(true);");
+                source.AppendLine($"    {GuestExecName} = (ulong)sharpemu_ballot({EntryLaneCondition});");
             }
         }
 

@@ -72,6 +72,11 @@ public static partial class Gen5MslTranslator
             SamplerResource? samplerInfo;
             int resourceIndex;
             {
+                if (TryEmitCompareViewPair(instruction, image, out var pairEmitted, out error))
+                {
+                    return pairEmitted;
+                }
+
                 if (TryGetImageElementCases(instruction, image, out var selector, out var elements, out error))
                 {
                     if (TryIndexImageCandidates(instruction, selector, elements))
@@ -168,7 +173,19 @@ public static partial class Gen5MslTranslator
 
             if (instruction.Opcode.StartsWith("ImageAtomic", StringComparison.Ordinal))
             {
-                return TryEmitImageAtomic(instruction, image, texture, imageClass, out error);
+                // An integer atomic on an R8_UINT image is a locked byte read-modify-write (ImageAtomicLocks).
+                return resourceIndex >= 0 && resourceIndex < _request.Resources.Info.Images.Count &&
+                    _request.Resources.Info.Images[resourceIndex].ConversionFormat == GuestImageFormat.Format8Uint
+                    ? TryEmitByteImageAtomic(instruction, image, texture, imageClass, out error)
+                    : TryEmitImageAtomic(instruction, image, texture, imageClass, out error);
+            }
+
+            // Besides its atomics, an image typed ulong for 64-bit atomics takes only a whole-texel store (upstream
+            // 8b5ac76eb refuses the rest the same way); a load would read the R64 view as one 32-bit channel.
+            if (kind == "ulong" && (!isStorage || image.D16 || instruction.Opcode is not ("ImageStore" or "ImageStoreMip")))
+            {
+                error = $"{instruction.Opcode} addresses an image that only 64-bit atomics use";
+                return false;
             }
 
             if ((flags & Gen5ImageOp.Store) != 0)
@@ -200,7 +217,21 @@ public static partial class Gen5MslTranslator
                 }
 
                 var components = new string[4];
-                if (packed16Format != DescriptorConstants.InvalidFormat)
+                if (kind == "ulong")
+                {
+                    // A store to the 32_32 texel of a 64-bit atomic image goes through its ulong (R64) texture
+                    // (upstream 8b5ac76eb EmitWideImageStore): the enabled data dwords are the low and high halves
+                    // in order, and a half without one is written as zero.
+                    var halves = new string[2];
+                    var next = 0u;
+                    for (var half = 0; half < halves.Length; half++)
+                    {
+                        halves[half] = (image.Dmask & (1u << half)) != 0 ? $"(ulong)v[{image.VectorData + next++}]" : "0ul";
+                    }
+
+                    components = [Temp("ulong", $"{halves[0]} | ({halves[1]} << 32)"), "0ul", "0ul", "0ul"];
+                }
+                else if (packed16Format != DescriptorConstants.InvalidFormat)
                 {
                     // The R16Uint view of a packed 16-bit UNORM image takes the guest's 16-bit word: a _PCK store's
                     // raw low bits of its first texel dword, any other store its channels packed after the select.
@@ -549,29 +580,7 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            // The address is bounds-checked like a store: Metal leaves an atomic on
-            // an out-of-range texel undefined, so an invalid guest address drops.
-            var spatial = new string[imageClass.SpatialComponents];
-            var guards = new List<string>(4);
-            for (var component = 0; component < spatial.Length; component++)
-            {
-                spatial[component] = Temp("int", $"as_type<int>({ImageIntegerAddress(image, component)})");
-                guards.Add($"{spatial[component]} >= 0");
-                guards.Add($"{spatial[component]} < (int){ImageExtentQuery(texture, imageClass, component, null)}");
-            }
-
-            var layerArgument = string.Empty;
-            if (imageClass.Arrayed)
-            {
-                var layer = Temp("int", $"as_type<int>({ImageIntegerAddress(image, imageClass.SpatialComponents)})");
-                guards.Add($"{layer} >= 0");
-                guards.Add($"{layer} < (int){texture}.get_array_size()");
-                layerArgument = $", (uint){layer}";
-            }
-
-            var coordinate = spatial.Length == 1
-                ? $"uint2((uint){spatial[0]}, 0u)"
-                : $"{imageClass.IntegerCoordinateType}({string.Join(", ", spatial.Select(part => $"(uint){part}"))})";
+            var (spatial, guards, coordinate, layerArgument) = ImageAtomicAddress(image, texture, imageClass);
             var data = Temp("uint", $"v[{image.VectorData}]");
             // IMAGE_ATOMIC_CMPSWAP and FCMPSWAP read the new value from VDATA and
             // the comparator from the register after it. VDATA is an 8-bit field,
@@ -666,6 +675,37 @@ public static partial class Gen5MslTranslator
             _indent--;
             Line("}");
             return true;
+        }
+
+        // The address is bounds-checked like a store: Metal leaves an atomic on
+        // an out-of-range texel undefined, so an invalid guest address drops.
+        private (string[] Spatial, List<string> Guards, string Coordinate, string LayerArgument) ImageAtomicAddress(
+            Gen5ImageControl image,
+            string texture,
+            MslImageClass imageClass)
+        {
+            var spatial = new string[imageClass.SpatialComponents];
+            var guards = new List<string>(4);
+            for (var component = 0; component < spatial.Length; component++)
+            {
+                spatial[component] = Temp("int", $"as_type<int>({ImageIntegerAddress(image, component)})");
+                guards.Add($"{spatial[component]} >= 0");
+                guards.Add($"{spatial[component]} < (int){ImageExtentQuery(texture, imageClass, component, null)}");
+            }
+
+            var layerArgument = string.Empty;
+            if (imageClass.Arrayed)
+            {
+                var layer = Temp("int", $"as_type<int>({ImageIntegerAddress(image, imageClass.SpatialComponents)})");
+                guards.Add($"{layer} >= 0");
+                guards.Add($"{layer} < (int){texture}.get_array_size()");
+                layerArgument = $", (uint){layer}";
+            }
+
+            var coordinate = spatial.Length == 1
+                ? $"uint2((uint){spatial[0]}, 0u)"
+                : $"{imageClass.IntegerCoordinateType}({string.Join(", ", spatial.Select(part => $"(uint){part}"))})";
+            return (spatial, guards, coordinate, layerArgument);
         }
 
         // Reads the texel, derives the replacement from what it observed and swaps
