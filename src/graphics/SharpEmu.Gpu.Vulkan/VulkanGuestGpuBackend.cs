@@ -22,6 +22,8 @@ internal sealed class VulkanGuestGpuBackend : IGuestGpuBackend
 
     public bool LinkedShaderCallsSupported => true;
 
+    public bool RecordsNativeAgcFlips => true;
+
 
     private static readonly IGuestCompiledShader DepthOnlyFragmentShader =
         new VulkanCompiledGuestShader(SpirvFixedShaders.CreateDepthOnlyFragment());
