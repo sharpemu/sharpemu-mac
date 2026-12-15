@@ -85,6 +85,8 @@ internal static class Mtl
     public const nint CullModeBack = 2;
     public const nint DepthClipModeClip = 0;
     public const nint DepthClipModeClamp = 1;
+    public const nint TriangleFillModeFill = 0;
+    public const nint TriangleFillModeLines = 1;
 
     // MTLBarrierScope and MTLRenderStages.
     public const nuint BarrierScopeBuffers = 1;

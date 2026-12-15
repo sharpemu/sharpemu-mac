@@ -1603,7 +1603,26 @@ internal sealed partial class MetalRenderHost
         _indexType = MetalV2Formats.IndexType(type);
     }
 
-    public void SetDynamicState(in DynamicDrawState state) => _dynamicState = state;
+    public void SetDynamicState(in DynamicDrawState state)
+    {
+        _dynamicState = state;
+        // The shared state's depth clamp (upstream b72ec2421): the viewport's own depth bounds, or none when the guest
+        // sets DB_RENDER_OVERRIDE2.DISABLE_VIEWPORT_CLAMP. Metal keeps fragment depth inside the viewport's [znear, zfar]
+        // clamped to [0, 1] (HostViewport), which is the clamped case for a viewport inside [0, 1]; a clamp reaching
+        // outside [0, 1] cannot be honoured, so it is counted and reported (port: B4 metal-render-state).
+        if (state.DepthClampMin < 0f || state.DepthClampMax > 1f)
+        {
+            Interlocked.Increment(ref _unhonouredDepthClamps);
+            MetalV2Diagnostics.WarnOnce(
+                "depth-clamp-outside-unit",
+                $"Metal clamps fragment depth to [0, 1]; a draw asks for depth clamped to [{state.DepthClampMin}, {state.DepthClampMax}] " +
+                $"(viewport depth {state.ViewportMinDepth}..{state.ViewportMaxDepth}); counted in unhonoured_depth_clamps.");
+        }
+    }
+
+    private static long _unhonouredDepthClamps;
+
+    internal static long UnhonouredDepthClamps => Interlocked.Read(ref _unhonouredDepthClamps);
 
     public void BindPipeline(GpuBindPoint bindPoint, in PipelineHandle pipeline)
     {

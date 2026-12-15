@@ -111,6 +111,26 @@ public static class DepthTargetResolver
 
     // Without shader stencil export (VK_EXT_shader_stencil_export) the pixel program exports no reference, and the draw's
     // fixed reference applies.
+    // A pixel shader exports the stencil reference the draw's stencil state uses, on a host without
+    // IRenderHost.SupportsShaderStencilExport (Metal): the state uses the register's reference instead, so the draw is
+    // counted and reported once rather than silently drawn with another reference (the host's port implements the export).
+    private static long _unhonouredStencilExports;
+    private static int _unhonouredStencilExportReported;
+
+    public static long UnhonouredStencilExports => Interlocked.Read(ref _unhonouredStencilExports);
+
+    private static void NoteUnhonouredStencilExport(ContextRegisters context)
+    {
+        Interlocked.Increment(ref _unhonouredStencilExports);
+        if (Interlocked.Exchange(ref _unhonouredStencilExportReported, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                "[GPU][WARN] A pixel shader exports the stencil reference its draw tests or writes with, and this host cannot " +
+                $"take it: the register reference 0x{context.StencilMask.TestValue:X2} is used instead (counted in " +
+                "DepthTargetResolver.UnhonouredStencilExports).");
+        }
+    }
+
     internal static bool UsesPixelStencilReference(ContextRegisters context, bool shaderStencilExport)
     {
         var depth = context.DepthTarget;
@@ -183,6 +203,10 @@ public static class DepthTargetResolver
 
             frontMasks = new StencilMasks(masks.Mask, frontWriteMask, masks.TestValue);
             var exportedReference = UsesPixelStencilReference(context, shaderStencilExport);
+            if (!shaderStencilExport && UsesPixelStencilReference(context, shaderStencilExport: true))
+            {
+                NoteUnhonouredStencilExport(context);
+            }
             front = ConvertFace(control.Fail, control.Pass, control.DepthFail,
                 (GpuCompareOp)depth.StencilCompare, masks.OperationValue, ref frontMasks, exportedReference, fatal);
             if (depth.BackFaceEnabled)

@@ -3003,6 +3003,9 @@ internal sealed partial class MetalRenderHost :
             $"prefetch=[{FormatPrefetchCounters()}] " +
             // The command thread's synchronous calls and their wait, its wait for room in the queue, and its items.
             $"cthread=[{FormatCommandThreadCounters()}] " +
+            // Draws whose shared depth clamp reached outside [0, 1], which Metal cannot honour (SetDynamicState), and
+            // the refusals of the new shared render state Metal lacks so far (MetalRenderHost.Unported.cs).
+            $"unhonoured_depth_clamps={UnhonouredDepthClamps} {FormatUnportedCounters()} " +
             (NativeOcclusionEnabled ? $"occlusion=[dumps={_oqDumps} reductions={_oqReductions} buffers={_oqBatches.Count} budget_waits={_oqBudgetWaits} unused_passes={_oqUnusedPasses} initialized_slots={_oqInitializedSlots}] " : string.Empty) +
             // Sampled bindings the texture memo answered, those whose stamp failed between the preparation
             // and the bind, lookups made in full, results memoised, and entries held.

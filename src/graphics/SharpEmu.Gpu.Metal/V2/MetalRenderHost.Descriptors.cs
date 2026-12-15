@@ -2800,6 +2800,8 @@ internal sealed partial class MetalRenderHost
                     descriptor, MetalNative.Selector("setLodMaxClamp:"), words.MaxLod / 256.0f);
             }
 
+            NoteSamplerReduction(in words, integerView,
+                IsLinearFilter(minify) || IsLinearFilter(magnify) || mipFilter == 2);
             if (words.DepthCompareFunction != 0)
             {
                 MetalV2Native.SendVoidValue(

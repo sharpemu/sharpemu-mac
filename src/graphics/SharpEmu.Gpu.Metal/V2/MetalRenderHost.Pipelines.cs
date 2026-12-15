@@ -942,6 +942,16 @@ internal sealed partial class MetalRenderHost
         return new MetalPipelineCompiler.Result(state, rectangleStates, vertexLayout, ReleaseState);
     }
 
+    // PA_SU_SC_MODE_CNTL's polygon mode (the shared key's PolygonMode, upstream 458c18e18): line mode draws triangle
+    // edges, as Metal's line fill mode does. Metal has no point fill mode, so a point-mode draw is refused, as every
+    // non-fill mode was before the shared validation accepted them (port: B4 metal-render-state).
+    internal static nint FillModeOf(GpuPolygonMode mode) => mode switch
+    {
+        GpuPolygonMode.Fill => Mtl.TriangleFillModeFill,
+        GpuPolygonMode.Line => Mtl.TriangleFillModeLines,
+        _ => throw GpuFatal.Fatal($"Metal cannot draw polygon mode {mode}: it fills triangles or draws their edges only."),
+    };
+
     // The pipeline entry for finished states. On the worker, so the entry table and the
     // identifier counter stay single threaded; reads only the modules' reflection.
     private PipelineHandle RegisterGraphicsPipeline(GraphicsPipelineDescription description, MetalPipelineCompiler.Result compiled)
@@ -977,7 +987,7 @@ internal sealed partial class MetalRenderHost
             CullsEverything = parameters.CullFront && parameters.CullBack,
             Winding = parameters.FrontFaceClockwise ? Mtl.WindingClockwise : Mtl.WindingCounterClockwise,
             DepthClipMode = parameters.DepthClipEnable ? Mtl.DepthClipModeClip : Mtl.DepthClipModeClamp,
-            FillMode = 0,
+            FillMode = FillModeOf(parameters.PolygonMode),
             StaticParameters = parameters,
             HasDepth = depthFormatOf(description) != MtlFormat.Invalid,
             HasStencil = description.Rendering.StencilFormat != GpuFormat.Undefined,
