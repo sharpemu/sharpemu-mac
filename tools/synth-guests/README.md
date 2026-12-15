@@ -9,9 +9,34 @@ Small freestanding PS5-style guest programs that reproduce the wait/sync pattern
 CPU in SharpEmu, plus a headless harness that measures what a run costs the host. They are the A/B bench for CPU fixes:
 same guest, two emulator settings (or two builds), compare.
 
-The guests are plain ET_DYN ELFs (clang + ld.lld, OSABI 9 / ABI version 2, every import is a NID symbol name) and
-run unchanged on any SharpEmu host, Linux or macOS. The harness (`run.sh`, `ab.sh`, `compare.py`) is Linux-only
-(it uses `/proc` and `perf`).
+The guests are PS5 executable images that SharpEmu's loader accepts like a title's eboot, and run unchanged on any
+SharpEmu host, Linux or macOS. The harness (`run.sh`, `ab.sh`, `compare.py`) is Linux-only (it uses `/proc` and `perf`).
+
+### Image format
+
+clang + ld.lld link each guest as an x86-64 shared object; `ps5-image.py` makes it a PS5 executable (build.sh runs it in
+two steps, see its docstring). What the loader requires (`SelfLoader`: `ValidateElfHeader`, `ValidateDynamicTable`,
+`IsPs5ImportName`) and what the guests carry:
+
+* ELF header: `e_type` 0xFE10 (PS5 executable), `EI_OSABI` 9 (FreeBSD), `EI_ABIVERSION` 2 (PS5: loaded as Gen5 at
+  0x800000000), `EI_VERSION` / `e_version` 1, `e_shentsize` 64. Section headers stay, so `objdump` still disassembles
+  by symbol.
+* Imports are named `NID#<library id>#<module id>` (ids in the NID alphabet, `B` = 1). `prelink` renames the bare-NID
+  symbols in the objects before the link (`llvm-objcopy --redefine-sym`), so `.dynstr`, `.dynsym` and `.hash` are the
+  linker's own. Each NID's export name and library come from the emulator's export registry (`[SysAbiExport]`
+  `LibraryName`; `tools/re/nidmap.py` resolves every guest import to its name, library and module); the module is the
+  system module that exports the library: `libKernel` in `libkernel`, `libSceAgc` in `libSceAgc`. `SharpEmuNap` is
+  SharpEmu's own `libKernel` NID (`IdleNapExports`). A symbol missing from `IMPORTS` in `ps5-image.py` fails the build.
+* Dynamic table: the standard tags lld writes (`DT_STRTAB`/`STRSZ`, `DT_SYMTAB`/`SYMENT` 24, `DT_RELA`/`RELASZ`/
+  `RELAENT` 24, `DT_JMPREL`/`PLTRELSZ`, `DT_PLTREL` = `DT_RELA`, `DT_PLTGOT`, `DT_HASH`; no `DT_TEXTREL`, `DT_DEBUG`, or
+  PS4 offset twin of any of them), plus `DT_SCE_MODULE_INFO` (0x61000043, this guest, id 0), one `DT_SCE_NEEDED_MODULE`
+  (0x61000045) per module and one `DT_SCE_IMPORT_LIB` (0x61000049) per library (value `id << 48 | version << 32 |
+  .dynstr offset`), and `DT_SCE_SYMTABSZ` (0x6100003F). lld cannot write SCE tags, so the link reserves their slots
+  and strings with `-soname` / `--auxiliary=<name>` placeholders, and `finish` rewrites those entries in place.
+* Not emitted, because the loader does not require them: `PT_SCE_PROCPARAM` (optional; the guests never call
+  `sceKernelGetProcParam`), the `*_ATTR` tags and `DT_SCE_FINGERPRINT` (nothing reads them), and a fake-SELF wrapper
+  (the loader takes a bare ELF). Defined symbols the guests export (`_start`, `memcpy`, ...) keep their plain names:
+  the loader resolves them locally, and hiding them would change the generated code.
 
 Specs referenced below are the P1 static model of DS (`p1-static-model.md`, section numbers).
 
@@ -95,11 +120,13 @@ tools/synth-guests/build.sh jobpool -- -DWORKERS=13 -DPARKED=3 -DDURATION_S=20
 tools/synth-guests/build.sh -o /tmp/g scream -- -DRATE=0
 ```
 
-Needs clang, ld.lld, objdump, python3. The emulator build is described in the repo docs (profile `linux`:
+Needs clang, ld.lld, llvm-objcopy, objdump (GNU or LLVM; `OBJDUMP` picks it, build.sh prefers `llvm-objdump`)
+and python3. On macOS: `brew install llvm lld` (build.sh finds them in Homebrew's kegs; Apple's clang compiles
+fine). The emulator build is described in the repo docs (profile `linux`:
 `dotnet build src/SharpEmu.CLI -c Release -p:SharpEmuBuildProfile=linux`); the harness looks for it at
 `artifacts/profiles/linux/bin/Release/net10.0/linux-x64/SharpEmu` (override with `SHARPEMU_BIN` or `--bin`).
-Build fails if a guest has a non-NID undefined symbol (a compiler helper such as `__udivti3` would become an unresolved
-import at run time) or if jobpool's loop shapes drift.
+Build fails if a guest has an undefined symbol that is not a known NID (a compiler helper such as `__udivti3` would
+become an unresolved import at run time) or if jobpool's loop shapes drift.
 
 ## Knobs (all `-D`; defaults in the source headers)
 
