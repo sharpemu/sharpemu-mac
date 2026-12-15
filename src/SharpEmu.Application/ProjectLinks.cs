@@ -37,6 +37,13 @@ public static class ProjectLinks
 
     public static string ReleasesUrl => $"{RepositoryUrl}/releases/latest";
 
+    /// <summary>The page of one release of this repository, by tag.</summary>
+    public static string ReleaseTagUrl(string tag) => $"{RepositoryUrl}/releases/tag/{Uri.EscapeDataString(tag)}";
+
+    /// <summary>The page of one nightly build in the nightly repository, by tag.</summary>
+    public static string NightlyReleaseTagUrl(string tag) =>
+        $"https://github.com/{NightlyRepositorySlug}/releases/tag/{Uri.EscapeDataString(tag)}";
+
     public static string LatestCommitApiUrl =>
         $"https://api.github.com/repos/{RepositorySlug}/commits/main";
 

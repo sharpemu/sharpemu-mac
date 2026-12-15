@@ -50,6 +50,13 @@ public partial class UpdateDialog : SheetView
         };
         ReleasesTab.Click += (_, _) => SelectTab(BuildChannel.Release);
         NightlyTab.Click += (_, _) => SelectTab(BuildChannel.Nightly);
+        if (!Updater.SupportsInPlaceUpdate)
+        {
+            // A signed .app bundle cannot replace itself (Updater.SupportsInPlaceUpdate): the button opens the
+            // selected build's download page instead of claiming to install it.
+            InstallButton.Content = Localization.Instance.Get("Updater.OpenDownloadPage");
+        }
+
         InstallButton.Click += async (_, _) => await InstallAsync();
         CloseButton.Click += (_, _) => RequestCancel();
         Opened += async (_, _) => await LoadAsync();
@@ -303,6 +310,13 @@ public partial class UpdateDialog : SheetView
     {
         if (_selected is not { } entry || _installing || Updater.IsInstalled(entry, _currentSha))
         {
+            return;
+        }
+
+        if (!Updater.SupportsInPlaceUpdate)
+        {
+            ShowStatus(Localization.Instance.Get("Updater.Status.ManualDownload"));
+            OpenUrl(Updater.DownloadPageUrl(entry));
             return;
         }
 

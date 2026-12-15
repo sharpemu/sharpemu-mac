@@ -24,6 +24,85 @@ public interface ILauncherGamepadProvider
     void Shutdown();
 }
 
+/// <summary>One controller the launcher can map: the backend's device id, its name, its identity and whether the
+/// backend recognises it as a gamepad (a standard layout) rather than a bare joystick.</summary>
+/// <param name="Id">The backend's id for the device while it stays connected.</param>
+/// <param name="Guid">The stable device identity <see cref="InputSettings"/> keys per-controller profiles by.</param>
+/// <param name="Path">The backend's device path, which tells two identical controllers apart; null when it has none.</param>
+public readonly record struct ConnectedController(uint Id, string Name, string Guid, string? Path, bool IsGamepad);
+
+/// <summary>A controller's raw elements, as the binding capture reads them: buttons, axes and hats by index.</summary>
+public sealed class RawControllerInputs
+{
+    public bool[] Buttons { get; private set; } = [];
+
+    public short[] Axes { get; private set; } = [];
+
+    public byte[] Hats { get; private set; } = [];
+
+    public void CopyTo(RawControllerInputs destination)
+    {
+        destination.Resize(Buttons.Length, Axes.Length, Hats.Length);
+        Buttons.CopyTo(destination.Buttons, 0);
+        Axes.CopyTo(destination.Axes, 0);
+        Hats.CopyTo(destination.Hats, 0);
+    }
+
+    public void Resize(int buttons, int axes, int hats)
+    {
+        if (Buttons.Length != buttons)
+        {
+            Buttons = new bool[buttons];
+        }
+
+        if (Axes.Length != axes)
+        {
+            Axes = new short[axes];
+        }
+
+        if (Hats.Length != hats)
+        {
+            Hats = new byte[hats];
+        }
+    }
+}
+
+/// <summary>
+/// What the launcher's controller-mapping page needs from an input backend beyond navigation: the connected
+/// controllers, their raw elements for binding capture, the backend's default mapping and the user's profiles.
+/// </summary>
+/// <remarks>
+/// A provider that can serve the page implements this next to <see cref="ILauncherGamepadProvider"/>; whether it does is
+/// the capability (<see cref="LauncherGamepad.SupportsControllerMapping"/>). A provider that does not leaves the page
+/// saying controller mapping is not available on this input backend (keyboard mapping and mouse settings still work);
+/// it never shows an empty controller list as if nothing were connected. Called from the launcher's dispatcher thread.
+/// </remarks>
+public interface ILauncherControllerMapper
+{
+    /// <summary>Fills <paramref name="destination"/> with the connected controllers. False when the backend cannot list
+    /// them right now (a running game holds the devices); the page then says the controllers are in use.</summary>
+    bool ListControllers(List<ConnectedController> destination);
+
+    /// <summary>Reads one controller for the page: its raw elements into <paramref name="inputs"/> and, when the backend
+    /// knows its layout, its mapped state with <paramref name="profile"/>'s dead zones and touch-pad halves applied.
+    /// Keeps the device open for the next read until <see cref="ReleaseController"/>. False when it is gone.</summary>
+    bool TryReadController(uint controllerId, RawControllerInputs inputs, GamepadProfile? profile, out HostGamepadState state);
+
+    /// <summary>Closes the device <see cref="TryReadController"/> opened.</summary>
+    void ReleaseController();
+
+    /// <summary>The backend's default mapping for the controller, as an SDL game-controller mapping string; null when it
+    /// has none (an unrecognised joystick).</summary>
+    string? GetMapping(uint controllerId);
+
+    /// <summary>Whether this controller is one the launcher is navigating with, so a binding capture from it must not
+    /// also move the menu.</summary>
+    bool IsNavigating(uint controllerId);
+
+    /// <summary>Applies the user's per-controller profiles to navigation and to the backend's default mappings.</summary>
+    void SetMappings(InputSettings mappings);
+}
+
 /// <summary>
 /// Gamepad polling for launcher menu navigation, routed to whichever
 /// <see cref="ILauncherGamepadProvider"/> the application composed in. With no provider
@@ -58,6 +137,13 @@ public static class LauncherGamepad
     }
 
     public static void Shutdown() => Provider?.Shutdown();
+
+    /// <summary>Whether the registered provider can serve the controller-mapping page.</summary>
+    public static bool SupportsControllerMapping => ControllerMapper is not null;
+
+    /// <summary>The registered provider's controller-mapping surface; null when it has none (see
+    /// <see cref="ILauncherControllerMapper"/>) or no provider is registered.</summary>
+    public static ILauncherControllerMapper? ControllerMapper => Provider as ILauncherControllerMapper;
 
     private static ILauncherGamepadProvider? Provider
     {

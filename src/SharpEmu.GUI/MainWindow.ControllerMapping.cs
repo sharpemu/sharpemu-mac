@@ -32,6 +32,9 @@ public partial class MainWindow
     private uint? _controllerCaptureId;
     private long _controllerListRefreshAt;
     private bool _controllerListAvailable = true;
+    // False when the input backend has no controller-mapping surface (ILauncherControllerMapper): the page then says
+    // controller mapping is not available on this input backend instead of listing no controllers.
+    private bool _controllerMappingSupported = LauncherGamepad.SupportsControllerMapping;
     private bool _controllerControlsUpdating;
     private bool _controllerInspecting;
     private HoldToStop? _inputTest;
@@ -98,7 +101,7 @@ public partial class MainWindow
             _pressedKeys.Clear();
             StopInputTest();
         };
-        SdlLauncherGamepad.SetMappings(Input);
+        LauncherGamepad.ControllerMapper?.SetMappings(Input);
         RebuildInputDeviceChoices();
     }
 
@@ -205,7 +208,7 @@ public partial class MainWindow
             if (_controllerInspecting)
             {
                 _controllerInspecting = false;
-                SdlLauncherGamepad.ReleaseController();
+                LauncherGamepad.ControllerMapper?.ReleaseController();
             }
 
             return;
@@ -236,7 +239,8 @@ public partial class MainWindow
         }
 
         _controllerInspecting = true;
-        if (!SdlLauncherGamepad.TryReadController(controller.Id, _controllerInputs, Input.Find(controller.Guid), out var state))
+        if (LauncherGamepad.ControllerMapper is not { } mapper ||
+            !mapper.TryReadController(controller.Id, _controllerInputs, Input.Find(controller.Guid), out var state))
         {
             _controllerCapture?.RequestCancel();
             StopInputTest();
@@ -256,13 +260,27 @@ public partial class MainWindow
 
     private void RefreshControllerList()
     {
-        var available = SdlLauncherGamepad.ListControllers(_controllerScan);
-        if (available == _controllerListAvailable && _controllerScan.SequenceEqual(_connectedControllers))
+        var mapper = LauncherGamepad.ControllerMapper;
+        bool available;
+        if (mapper is null)
+        {
+            _controllerScan.Clear();
+            available = false;
+        }
+        else
+        {
+            available = mapper.ListControllers(_controllerScan);
+        }
+
+        var supported = mapper is not null;
+        if (available == _controllerListAvailable && supported == _controllerMappingSupported &&
+            _controllerScan.SequenceEqual(_connectedControllers))
         {
             return;
         }
 
         _controllerListAvailable = available;
+        _controllerMappingSupported = supported;
         _connectedControllers.Clear();
         _connectedControllers.AddRange(_controllerScan);
         RebuildInputDeviceChoices();
@@ -378,7 +396,7 @@ public partial class MainWindow
         }
 
         _controllerDefaultMapping = _editedController is { } edited && Input.Find(edited.Guid)?.Bindings is null
-            ? ControllerMapping.FromSdl(edited.Guid, edited.Name, SdlLauncherGamepad.GetMapping(edited.Id))
+            ? ControllerMapping.FromSdl(edited.Guid, edited.Name, LauncherGamepad.ControllerMapper?.GetMapping(edited.Id))
             : null;
         foreach (var row in _controllerRows)
         {
@@ -408,7 +426,10 @@ public partial class MainWindow
 
         ControllerBindingsHost.IsVisible = editing;
         ControllerEmptyText.IsVisible = !editing && !(absent && _controllerListAvailable);
-        ControllerEmptyText.Text = localization.Get(_controllerListAvailable ? "Options.Controllers.None" : "Options.Controllers.InUse");
+        ControllerEmptyText.Text = localization.Get(
+            !_controllerMappingSupported ? "Options.Controllers.Unsupported"
+            : _controllerListAvailable ? "Options.Controllers.None"
+            : "Options.Controllers.InUse");
         ControllerMappingRow.IsVisible = editing || profile is not null;
         ControllerMappingRow.Description = localization.Get(
             keyboard ? Input.Keyboard is null ? "Options.Controllers.Mapping.Default" : "Options.Controllers.Mapping.Custom"
@@ -536,7 +557,7 @@ public partial class MainWindow
     }
 
     private bool IsCapturingFromNavigationPad() =>
-        _controllerCaptureId is { } id && SdlLauncherGamepad.IsNavigating(id);
+        _controllerCaptureId is { } id && LauncherGamepad.ControllerMapper?.IsNavigating(id) == true;
 
     private void ClearFocusedControllerBinding()
     {
@@ -583,7 +604,7 @@ public partial class MainWindow
 
         profile.Name = controller.Name;
         var defaultBindings = profile.Bindings is null
-            ? ControllerMapping.FromSdl(controller.Guid, controller.Name, SdlLauncherGamepad.GetMapping(controller.Id)).Bindings
+            ? ControllerMapping.FromSdl(controller.Guid, controller.Name, LauncherGamepad.ControllerMapper?.GetMapping(controller.Id)).Bindings
             : null;
         if (result.Key is null || result.Source is not null)
         {
@@ -730,7 +751,7 @@ public partial class MainWindow
     {
         if (controllerMappings)
         {
-            SdlLauncherGamepad.SetMappings(Input);
+            LauncherGamepad.ControllerMapper?.SetMappings(Input);
             _controllerListRefreshAt = 0;
         }
 

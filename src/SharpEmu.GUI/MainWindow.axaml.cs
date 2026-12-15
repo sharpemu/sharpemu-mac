@@ -2171,7 +2171,7 @@ public partial class MainWindow : Window
 
     private static List<GameEntry> ScanFolders(IReadOnlyList<string> folders, IReadOnlySet<string> excludedPaths)
     {
-        var games = GameCatalog.ScanFolders(folders, excludedPaths, ArchiveMetadataPath, CompatibilityInfo, PackageInfo)
+        var games = GameCatalog.ScanFolders(folders, excludedPaths, ArchiveMetadataPath, CompatibilityInfo, IsListedPackage)
             .Select(CreateGameEntry).ToList();
         AddBundledDemo(games, excludedPaths);
         return games;
@@ -2190,19 +2190,15 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (GameCatalog.CreateGame(demo, ArchiveMetadataPath, CompatibilityInfo) is not { } entry)
-        {
-            return;
-        }
-
+        var entry = GameCatalog.CreateGame(demo, ArchiveMetadataPath, CompatibilityInfo);
         games.RemoveAll(game => string.Equals(game.Path, demo, GameLibraryPath.Comparison));
         games.Insert(0, CreateGameEntry(entry));
     }
 
-    // A .pkg runs in place, PS4 packages included: its metadata is read like an archive's. Patches, DLC and
-    // unreadable PS4 packages stay hidden.
-    private static CatalogPackage? PackageInfo(string packagePath) =>
-        IsBasePackage(packagePath) ? new CatalogPackage(RunsInPlace: true) : null;
+    // A .pkg runs in place, PS4 packages included: its metadata is read like an archive's. A file that is not a
+    // package, patches, DLC and unreadable PS4 packages stay hidden.
+    private static bool IsListedPackage(string packagePath) =>
+        GamePackage.IsPackagePath(packagePath) && IsBasePackage(packagePath);
 
     // True for a package of a base game; patches, DLC and unreadable PS4 packages are not listed. A PS5
     // package that cannot be read stays listed, so launching it reports why.
@@ -3138,7 +3134,6 @@ public partial class MainWindow : Window
         environment.TryAdd(
             GnmTrophyPackageReader.KeyEnvironmentName,
             string.IsNullOrEmpty(_settings.GnmTrophyKey) ? null : _settings.GnmTrophyKey);
-        environment.TryAdd(SharpEmu.Libs.Pad.InputSettings.EnvironmentVariable, _settings.Input.ToEnvironment());
         foreach (var (name, value) in EmulatorLaunchVariables.Build(_settings))
         {
             environment.TryAdd(name, value);

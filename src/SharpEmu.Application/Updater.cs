@@ -66,6 +66,15 @@ public static class Updater
     /// </remarks>
     public static bool SupportsInPlaceUpdate => !SharpEmuPaths.IsMacAppBundle;
 
+    /// <summary>
+    /// The GitHub page an entry is downloaded from by hand where <see cref="SupportsInPlaceUpdate"/> is false: the
+    /// release's page in this repository, or the nightly build's page in the nightly repository. Both list the macOS
+    /// app bundle (.zip) next to the archive the entry was matched by.
+    /// </summary>
+    public static string DownloadPageUrl(UpdateEntry entry) => entry.Channel == BuildChannel.Nightly
+        ? ProjectLinks.NightlyReleaseTagUrl(entry.Asset.TagName)
+        : ProjectLinks.ReleaseTagUrl(entry.Asset.TagName);
+
     public static bool IsInstalled(UpdateEntry entry, string? currentSha) =>
         currentSha is not null && entry.Sha.StartsWith(currentSha, StringComparison.OrdinalIgnoreCase);
 
