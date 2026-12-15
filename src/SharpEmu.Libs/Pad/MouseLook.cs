@@ -83,7 +83,7 @@ public static class MouseLook
 
     public static bool Enabled { get; private set; }
 
-    internal static void Configure(InputSettings settings)
+    public static void Configure(InputSettings settings)
     {
         lock (Gate)
         {
@@ -95,7 +95,7 @@ public static class MouseLook
         }
     }
 
-    internal static void Announce(InputSettings settings)
+    public static void Announce(InputSettings settings)
     {
         if (settings.ImmersiveMouse)
         {
@@ -104,7 +104,7 @@ public static class MouseLook
         }
     }
 
-    internal static void SetCaptured(bool captured)
+    public static void SetCaptured(bool captured)
     {
         lock (Gate)
         {
@@ -113,7 +113,7 @@ public static class MouseLook
         }
     }
 
-    internal static void AddMotion(float countsX, float countsY, long timestamp)
+    public static void AddMotion(float countsX, float countsY, long timestamp)
     {
         lock (Gate)
         {

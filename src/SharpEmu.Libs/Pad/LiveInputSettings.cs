@@ -35,7 +35,7 @@ public static class LiveInputSettings
         }
     }
 
-    internal static void Poll(long now)
+    public static void Poll(long now)
     {
         if (now < _nextChannelCheck)
         {
@@ -66,7 +66,7 @@ public static class LiveInputSettings
         _channelOpened = true;
     }
 
-    internal static void SetActiveController(string? guid, string? name)
+    public static void SetActiveController(string? guid, string? name)
     {
         var current = Volatile.Read(ref _activeController);
         if (guid is null)

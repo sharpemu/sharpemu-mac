@@ -9,7 +9,7 @@ using SkiaSharp;
 
 namespace SharpEmu.Libs.SystemUi;
 
-internal enum ScreenshotTrigger
+public enum ScreenshotTrigger
 {
     Keyboard,
     Controller,
@@ -18,7 +18,7 @@ internal enum ScreenshotTrigger
 
 internal sealed record ScreenshotResult(bool Saved, string? FileName, SKImage? Thumbnail);
 
-internal static class Screenshots
+public static class Screenshots
 {
     private const int ThumbnailWidth = 384;
 
@@ -26,7 +26,7 @@ internal static class Screenshots
     private static readonly ConcurrentQueue<ScreenshotResult> Completed = new();
     private static int _pending;
 
-    internal static void Take(ScreenshotTrigger trigger)
+    public static void Take(ScreenshotTrigger trigger)
     {
         if (SystemMenu.FrozenFrame is { } frozen)
         {

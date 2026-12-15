@@ -19,9 +19,9 @@ public static class SystemDialogInput
     private static uint _residualButtons;
     private static uint _menuResidualButtons;
 
-    internal static bool Capturing => Volatile.Read(ref _capturing) != 0;
+    public static bool Capturing => Volatile.Read(ref _capturing) != 0;
 
-    internal static bool MenuActive => Volatile.Read(ref _menuActive) != 0;
+    public static bool MenuActive => Volatile.Read(ref _menuActive) != 0;
 
     // A system menu (SystemMenu) takes the keyboard while it is open, so no dialog wants typed text under it.
     public static bool WantsText => Volatile.Read(ref _wantsText) != 0 && !MenuActive;

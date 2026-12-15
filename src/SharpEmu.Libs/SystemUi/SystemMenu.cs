@@ -21,7 +21,7 @@ internal enum SystemMenuAction
     Quit,
 }
 
-internal enum SystemMenuPointer
+public enum SystemMenuPointer
 {
     Move,
     Click,
@@ -29,7 +29,7 @@ internal enum SystemMenuPointer
     WheelDown,
 }
 
-internal static class SystemMenu
+public static class SystemMenu
 {
     private const int KeyBackspace = 0x08;
     private const int KeyEnter = 0x0D;
@@ -101,11 +101,11 @@ internal static class SystemMenu
         Quitting,
     }
 
-    internal static bool IsOpen => _state == MenuState.Open;
+    public static bool IsOpen => _state == MenuState.Open;
 
     internal static CapturedFrame? FrozenFrame => _state is MenuState.Open or MenuState.Quitting ? _frame : null;
 
-    internal static void AttachWindow(Action toggleFullscreen, Func<bool> isFullscreen)
+    public static void AttachWindow(Action toggleFullscreen, Func<bool> isFullscreen)
     {
         _toggleFullscreen = toggleFullscreen;
         _isFullscreen = isFullscreen;
@@ -116,7 +116,7 @@ internal static class SystemMenu
         SystemMenuHintLayer.Instance.Show();
     }
 
-    internal static void DetachWindow()
+    public static void DetachWindow()
     {
         Close();
         SystemMenuHintLayer.Instance.Hide();
@@ -124,7 +124,7 @@ internal static class SystemMenu
         _isFullscreen = null;
     }
 
-    internal static void Toggle()
+    public static void Toggle()
     {
         if (_state == MenuState.Closed)
         {
@@ -136,7 +136,7 @@ internal static class SystemMenu
         }
     }
 
-    internal static void Poll(long now)
+    public static void Poll(long now)
     {
         Screenshots.DeliverCompleted();
         var state = PadExports.ReadHostDialogState();
@@ -354,7 +354,7 @@ internal static class SystemMenu
         }
     }
 
-    internal static void Pointer(SystemMenuPointer action, float x, float y, float windowWidth, float windowHeight)
+    public static void Pointer(SystemMenuPointer action, float x, float y, float windowWidth, float windowHeight)
     {
         if (_state != MenuState.Open || _confirmQuit ||
             SystemMenuLayer.Instance.HitTest(x, y, windowWidth, windowHeight) is not { } hit)

@@ -5,6 +5,7 @@ using System.Runtime.Versioning;
 using SharpEmu.HLE.Host;
 using SharpEmu.Adapters.Sdl.Audio;
 using SharpEmu.Libs.Pad;
+using SharpEmu.Logging;
 using SDL;
 using static SDL.SDL3;
 
@@ -36,6 +37,12 @@ public sealed unsafe class SdlGamepadBridgeHost : IGamepadBridgeHost
     private readonly SdlGamepadOutput _output;
     private SDL_Gamepad* _gamepad;
     private TouchContactIds _touchIds = new();
+    private StickDeadZones _deadZones;
+    private TouchPadBindings _touchPad;
+    private byte _inputProfile;
+    private InputSettings _input = InputSettings.FromEnvironment();
+    private InputSettings? _pendingInput;
+    private string? _gamepadGuid;
     private string _gamepadName = string.Empty;
     private long _nextOpenAttempt;
     private long _nextAudioProbe;
@@ -87,6 +94,8 @@ public sealed unsafe class SdlGamepadBridgeHost : IGamepadBridgeHost
         }
     }
 
+    public void UpdateSettings(InputSettings settings) => Volatile.Write(ref _pendingInput, settings);
+
     public void Dispose()
     {
         if (_disposed)
@@ -124,6 +133,7 @@ public sealed unsafe class SdlGamepadBridgeHost : IGamepadBridgeHost
             return;
         }
 
+        SdlGamepadStateReader.AddMappings(_input);
         try
         {
             var events = stackalloc SDL_Event[32];
@@ -149,9 +159,15 @@ public sealed unsafe class SdlGamepadBridgeHost : IGamepadBridgeHost
 
     private void PollOnce(SDL_Event* events)
     {
+        if (Interlocked.Exchange(ref _pendingInput, null) is { } next)
+        {
+            ApplyInput(next);
+        }
+
         SDL_UpdateGamepads();
         var added = DrainEvents(events);
-        if (_gamepad is not null && !SDL_GamepadConnected(_gamepad))
+        if (_gamepad is not null && (!SDL_GamepadConnected(_gamepad) ||
+                                     (added && SdlGamepadStateReader.HasBetterGamepad(_gamepad, _input))))
         {
             CloseGamepad(announce: true);
         }
@@ -170,7 +186,8 @@ public sealed unsafe class SdlGamepadBridgeHost : IGamepadBridgeHost
             return;
         }
 
-        _section.WriteInput(SdlGamepadStateReader.ReadFull(_gamepad, _touchIds), _gamepadName);
+        _section.WriteInput(
+            SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones, _touchPad, _inputProfile), _gamepadName, _gamepadGuid);
         PublishAudioPads(force: false);
         _section.PollOutput(_output, _output);
         _section.PollAudio();
@@ -274,13 +291,15 @@ public sealed unsafe class SdlGamepadBridgeHost : IGamepadBridgeHost
 
     private void OpenGamepad()
     {
-        var gamepad = SdlGamepadStateReader.OpenPreferredGamepad();
+        var gamepad = SdlGamepadStateReader.OpenPreferredGamepad(_input);
         if (gamepad is null)
         {
             return;
         }
 
         _touchIds = new TouchContactIds();
+        _gamepadGuid = SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(gamepad));
+        ApplyProfile();
         _gamepadName = SdlGamepadStateReader.GetName(gamepad);
         SdlGamepadStateReader.EnableSensors(gamepad);
         lock (_gate)
@@ -294,6 +313,28 @@ public sealed unsafe class SdlGamepadBridgeHost : IGamepadBridgeHost
         Console.Error.WriteLine(
             $"[LOADER][INFO] gamepad bridge: gamepad connected: {_gamepadName} " +
             $"type={_output.Type} connection={SdlGamepadStateReader.GetConnection(gamepad)}");
+    }
+
+    private void ApplyInput(InputSettings next)
+    {
+        var previous = _input;
+        _input = next;
+        SdlGamepadStateReader.ReplaceMappings(previous, next);
+        if (_gamepad is not null && !SdlGamepadStateReader.SameDeviceChoice(previous, next))
+        {
+            CloseGamepad(announce: true);
+            _nextOpenAttempt = 0;
+            return;
+        }
+
+        ApplyProfile();
+    }
+
+    private void ApplyProfile()
+    {
+        _deadZones = _input.DeadZonesFor(_gamepadGuid);
+        _touchPad = _input.TouchPadFor(_gamepadGuid);
+        _inputProfile = _input.ProfileSlot(_gamepadGuid);
     }
 
     private void CloseGamepad(bool announce)

@@ -10,6 +10,19 @@ using SharpEmu.Libs.Pad;
 
 namespace SharpEmu.Adapters.Sdl.Input;
 
+// SYNC-ae261989d: upstream's JoystickSource.IsHeld, kept in the SDL adapter because the shared JoystickSource has no SDL types.
+internal static unsafe class JoystickSourceHost
+{
+    public static bool IsHeld(this JoystickSource source, SDL_Joystick* joystick) => source.Kind switch
+    {
+        JoystickSourceKind.Button => (bool)SDL_GetJoystickButton(joystick, source.Index),
+        JoystickSourceKind.Hat => (SDL_GetJoystickHat(joystick, source.Index) & source.Value) != 0,
+        JoystickSourceKind.AxisAbove => SDL_GetJoystickAxis(joystick, source.Index) > source.Value,
+        JoystickSourceKind.AxisBelow => SDL_GetJoystickAxis(joystick, source.Index) < source.Value,
+        _ => false,
+    };
+}
+
 internal static unsafe class SdlGamepadStateReader
 {
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");

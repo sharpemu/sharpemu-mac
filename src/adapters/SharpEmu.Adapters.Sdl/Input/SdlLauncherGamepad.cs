@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Pad;
 using SDL;
 using static SDL.SDL3;
 

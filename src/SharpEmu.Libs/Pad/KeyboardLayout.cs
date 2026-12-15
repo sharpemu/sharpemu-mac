@@ -118,7 +118,7 @@ public sealed class KeyboardLayout
         return inputProfile < layouts.Length ? layouts[inputProfile] : layouts[0];
     }
 
-    internal static void Configure(InputSettings settings) => _layouts = Build(settings);
+    public static void Configure(InputSettings settings) => _layouts = Build(settings);
 
     private static KeyboardLayout[] Build(InputSettings settings)
     {
