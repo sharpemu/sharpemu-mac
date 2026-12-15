@@ -289,11 +289,14 @@ public sealed partial class KeptStageInputsTests
         var first = Programs(cache, pixelActive: true);
         Assert.Same(first, Programs(cache, pixelActive: true));
         Report();
+        // The semantics are captured when the program is created (upstream capture-at-create, c55d1208f): a rewritten table
+        // reaches the draw through the guest registering the program again, whose new header record misses the memo.
         _guest.WriteWords(PixelSemantics, 1u << 24);
+        _guest.RegisterProgram(PixelAddress, PixelHeader, PipelineTestGuest.EndProgram, PixelUserDataBlock, PixelSemantics, 1);
         var custom = Programs(cache, pixelActive: true);
         Assert.NotSame(first, custom);
         Assert.Equal(1u, custom.PixelInput.CustomInterpolationMask);
-        Assert.Contains("semantics=1", Report());
+        Assert.Contains("header=1", Report());
     }
 
     [Fact]
