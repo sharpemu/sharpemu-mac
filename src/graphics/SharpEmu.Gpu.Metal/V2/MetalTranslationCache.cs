@@ -25,9 +25,10 @@ internal static class MetalTranslationCache
 {
     /// <summary>
     /// What the payload of a translation depends on beyond what TranslationDiskCache keys itself
-    /// (the builds of SharpEmu.ShaderCompiler and SharpEmu.Libs, the request, the SHARPEMU_
-    /// switches): the prewarm stamp (the translators' code, the backend, the math mode, the
-    /// host's translation switches, the device and the OS), the build of the MSL translator (any
+    /// (the build of SharpEmu.ShaderCompiler, the request, the shared and SPIR-V SHARPEMU_ switches it lists in
+    /// TranslationDiskCache.KeyedVariables): the prewarm stamp (the translators' code, the backend, the math mode, the
+    /// host's translation switches and every SHARPEMU_ switch the MSL translator reads, Gen5MslTranslationSwitches, the
+    /// device and the OS), the build of the MSL translator (any
     /// rebuild, as Vulkan keys on its SPIR-V translator's), the build of this assembly (the shader
     /// type the payload is read into) and the payload's format.
     /// </summary>
