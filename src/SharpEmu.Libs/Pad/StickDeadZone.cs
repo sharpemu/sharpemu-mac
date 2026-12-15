@@ -3,8 +3,6 @@
 
 namespace SharpEmu.Libs.Pad;
 
-public readonly record struct StickDeadZones(float Left, float Right);
-
 public static class StickDeadZone
 {
     public static (short X, short Y) Apply(short x, short y, float deadZone)

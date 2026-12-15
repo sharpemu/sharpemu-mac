@@ -162,6 +162,9 @@ public sealed class Gen5MslArgumentLayout
                     // The call marks bitset (CallMarks.Bytes) a call to a callee the program lacks sets.
                     Add(binding.Kind, MslArgumentFieldKind.Pointer, CallMarksName, 1, ResourceBytes);
                     break;
+                case DescriptorBindingKind.ImageAtomicLocks:
+                    // Gen5MslTranslator.RefusesUnportedResourceFeatures refuses such a program.
+                    throw new NotSupportedException("an 8-bit image atomic lock buffer (ImageAtomicLocks) has no Metal argument field yet");
                 default:
                     Add(binding.Kind, MslArgumentFieldKind.Textures, ImageClassName(binding.Kind), count, ResourceBytes);
                     break;

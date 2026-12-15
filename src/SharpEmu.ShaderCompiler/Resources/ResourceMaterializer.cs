@@ -1305,7 +1305,7 @@ public static partial class ResourceMaterializer
     {
         for (var word = 0; word < current.Length; word++)
         {
-            var mask = word == 5 ? ignoredEnableBits : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
+            var mask = word == 5 ? ResourceSnapshot.MipStatisticsEnableWordMask : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
             if (((current[word] ^ key[word]) & ~mask) != 0)
             {
                 return Fail();
@@ -4434,6 +4434,12 @@ public static partial class ResourceMaterializer
     // classes and indirect candidates, point samplers and the sampler each access uses.
     public static bool RecordMipStatistics { get; set; }
 
+    // Whether an image of this plan may record mip statistics. Eligibility only: the bound T#'s
+    // MIP_STATS_ENABLE decides at run time, so it is not part of the specialization.
+    private static bool RecordsMipStatistics(ShaderResourcePlan plan, ImageResourceClass resourceClass, uint bindlessSlot) =>
+        RecordMipStatistics && plan.Stage == ShaderStage.Pixel &&
+        resourceClass != ImageResourceClass.Storage && bindlessSlot == DescriptorConstants.NoIndex;
+
     /// <summary>
     /// Process-wide: plans evaluate through compiled resource transactions
     /// (CompiledResourceTransaction). The Metal backend turns it off and keeps the
@@ -4667,8 +4673,7 @@ public static partial class ResourceMaterializer
             // Eligibility only, from the plan: whether a sample records is the bound T#'s
             // MIP_STATS_ENABLE, which the shader reads at run time from the image's field
             // (MipStatistics.ImageField), so it is not part of the specialization.
-            image.MipStatistics = RecordMipStatistics && plan.Stage == ShaderStage.Pixel &&
-                image.ResourceClass != ImageResourceClass.Storage && image.BindlessSlot == DescriptorConstants.NoIndex;
+            image.MipStatistics = RecordsMipStatistics(plan, image.ResourceClass, image.BindlessSlot);
             if (specialized.EmulatedCompareFunction >= 0)
             {
                 // The shader compares instead; the host keeps a color view and a plain sampler.

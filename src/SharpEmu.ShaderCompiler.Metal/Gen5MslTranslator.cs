@@ -2342,7 +2342,7 @@ public static partial class Gen5MslTranslator
                 case "SIncperflevel":
                 case "SDecperflevel":
                 case "SWaitIdle":
-                case "STtracedataImm":
+                case "STtraceDataImm":
                 case "SVersion":
                 case "VPipeflush":
                 case "VClrexcp":

@@ -2998,7 +2998,7 @@ public static partial class Gen5SpirvTranslator
                 "SWaitcnt" or
                 "SInstPrefetch" or
                 "STtraceData" or
-                "STtracedataImm" or // the decoder's name for S_TTRACEDATA_IMM (upstream: STtraceDataImm)
+                "STtraceDataImm" or
                 // Wave scheduling priority hint; no effect on results.
                 "SSetprio" or
                 // NGG shaders bracket their exports with s_sendmsg

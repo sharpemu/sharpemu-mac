@@ -28,38 +28,9 @@ public sealed class KeyboardLayout
     public const int BackMouseButton = 0x05;
     public const int ForwardMouseButton = 0x06;
 
-    public static IReadOnlyList<int> ReservedKeys { get; } = [0x70, 0x71, 0x72, 0x74, 0x79, 0x7A, 0x7B];
+    public static IReadOnlyList<int> ReservedKeys => KeyboardKeyDefaults.ReservedKeys;
 
-    public static IReadOnlyDictionary<string, int[]> DefaultKeys { get; } = new Dictionary<string, int[]>(StringComparer.Ordinal)
-    {
-        ["a"] = [0x5A, 0x0D],
-        ["b"] = [0x58, 0x1B],
-        ["x"] = [0x43],
-        ["y"] = [0x56],
-        ["leftshoulder"] = [0x51],
-        ["rightshoulder"] = [0x45],
-        ["lefttrigger"] = [0x52],
-        ["righttrigger"] = [0x46],
-        ["leftstick"] = [],
-        ["rightstick"] = [],
-        ["start"] = [0x09, 0x08],
-        ["back"] = [],
-        ["touchpad"] = [],
-        ["touchpad-left"] = [0x54],
-        ["touchpad-right"] = [0x59],
-        ["dpup"] = [0x26],
-        ["dpdown"] = [0x28],
-        ["dpleft"] = [0x25],
-        ["dpright"] = [0x27],
-        ["-leftx"] = [0x41],
-        ["+leftx"] = [0x44],
-        ["-lefty"] = [0x57],
-        ["+lefty"] = [0x53],
-        ["-rightx"] = [0x4A],
-        ["+rightx"] = [0x4C],
-        ["-righty"] = [0x49],
-        ["+righty"] = [0x4B],
-    };
+    public static IReadOnlyDictionary<string, int[]> DefaultKeys => KeyboardKeyDefaults.DefaultKeys;
 
     public static IReadOnlyList<int> MouseButtons { get; } = [LeftMouseButton, RightMouseButton, MiddleMouseButton, BackMouseButton, ForwardMouseButton];
 

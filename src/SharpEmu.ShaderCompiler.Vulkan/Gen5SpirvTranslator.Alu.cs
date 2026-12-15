@@ -845,12 +845,14 @@ public static partial class Gen5SpirvTranslator
                         Bitcast(_floatType, fusedBits));
                     break;
                 }
-                case "VFmaLegacyF32":
-                case "VFmacLegacyF32":
+                // VOP3 0x140 / VOP2 0x06. The shared decoder keeps the PS5's gfx1013 names
+                // (V_MAD_LEGACY_F32 / V_MAC_LEGACY_F32); upstream calls them VFmaLegacyF32 / VFmacLegacyF32.
+                case "VMadLegacyF32":
+                case "VMacLegacyF32":
                 {
                     var a = GetFloatSource(instruction, 0);
                     var b = GetFloatSource(instruction, 1);
-                    var acc = instruction.Opcode == "VFmaLegacyF32" ? GetFloatSource(instruction, 2)
+                    var acc = instruction.Opcode == "VMadLegacyF32" ? GetFloatSource(instruction, 2)
                         : ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadV(destination)));
                     acc = EmitFlushF32DenormToSignedZero(acc);
                     var fused = Ext(50, _floatType, a, b, acc);

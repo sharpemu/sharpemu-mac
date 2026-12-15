@@ -60,6 +60,11 @@ public sealed class Gen5MslAluParityTests(ITestOutputHelper output)
         new object[] { "VAddI32", 0x7FFFFFFFu, 1u, 0u, 0u, 0u, 0u, 0u, 0u, true, 0x7FFFFFFFu },
         new object[] { "VAddI32", 0x80000000u, 0xFFFFFFFFu, 0u, 0u, 0u, 0u, 0u, 0u, true, 0x80000000u },
         new object[] { "VSubI32", 0x80000000u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, true, 0x80000000u },
+        // The decoder names VOP3 0x37F/0x376 with their clamp bit set VAddNcI32/VSubNcI32 (shared with SPIR-V).
+        new object[] { "VAddNcI32", 0x7FFFFFFFu, 1u, 0u, 0u, 0u, 0u, 0u, 0u, true, 0x7FFFFFFFu },
+        new object[] { "VAddNcI32", 0x80000000u, 0xFFFFFFFFu, 0u, 0u, 0u, 0u, 0u, 0u, true, 0x80000000u },
+        new object[] { "VSubNcI32", 0x80000000u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, true, 0x80000000u },
+        new object[] { "VSubNcI32", 0x7FFFFFFFu, 0xFFFFFFFFu, 0u, 0u, 0u, 0u, 0u, 0u, true, 0x7FFFFFFFu },
         // VSubrevI32 is VOP2 0x27, V_SUBREV_NC_U32 (gfx10 has no signed subrev): unsigned saturation.
         new object[] { "VSubrevI32", 1u, 0x80000000u, 0u, 0u, 0u, 0u, 0u, 0u, true, 0x7FFFFFFFu },
         new object[] { "VSubrevI32", 0xFFFFFFFFu, 0x7FFFFFFFu, 0u, 0u, 0u, 0u, 0u, 0u, true, 0u },

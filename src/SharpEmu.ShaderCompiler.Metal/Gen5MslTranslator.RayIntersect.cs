@@ -24,6 +24,14 @@ public static partial class Gen5MslTranslator
         private bool TryEmitRayIntersect(Gen5ShaderInstruction instruction, Gen5RayIntersectControl ray, out string error)
         {
             error = string.Empty;
+            if (ray.Bvh8)
+            {
+                // IMAGE_BVH8_INTERSECT_RAY (upstream 458c18e18) walks BVH8 nodes and writes the
+                // instance outputs; the BVH prelude only tests the BVH4 box and triangle nodes.
+                error = $"{instruction.Opcode}: BVH8 intersection has no MSL lowering yet";
+                return false;
+            }
+
             if (!_hasDeviceAddressTable)
             {
                 error = $"{instruction.Opcode}: BVH nodes are read through device addresses and the layout has no address range binding";

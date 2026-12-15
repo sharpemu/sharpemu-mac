@@ -32,7 +32,7 @@ public static partial class ResourceMaterializer
         {
             var image = info.Images[i];
             if (plan.DescriptorSources[(int)image.Source].IndirectImage is not { } selector) continue;
-            if (image.ResourceClass != ImageResourceClass.Sampled || source.Images[i].MipStatistics ||
+            if (image.ResourceClass != ImageResourceClass.Sampled || RecordsMipStatistics(plan, image.ResourceClass, source.Images[i].BindlessSlot) ||
                 (source.Images[i].IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
                 return source;
             var capacity = selector.SharedSelector ? MaxSharedCandidates + 1 : ShaderResourceInfo.MaxIndirectImageCandidates;

@@ -1087,7 +1087,7 @@ public static partial class Gen5ShaderTranslator
             0x23 => "SWaitcntDepctr",
             0x24 => "SRoundMode",
             0x25 => "SDenormMode",
-            0x28 => "STtracedataImm",
+            0x28 => "STtraceDataImm",
             _ => string.Empty,
         };
 

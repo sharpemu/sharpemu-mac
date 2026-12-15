@@ -664,7 +664,7 @@ internal sealed partial class MetalRenderHost
     // An integer image store keeps the low bits of each register (a write-only 16_SINT image is stored as unsigned bits
     // through its R16Uint view, upstream 99f9fe930), where a Metal write saturates a value its format cannot hold. The
     // MSL store narrows each component itself from the width code its bound T# gives (Gen5MslTranslator
-    // StoreComponentWidthCode): in bits 12-13 of the image's store channel map when it has one, in its width slot
+    // StoreComponentWidthCode): in bits 13-14 of the image's store channel map when it has one, in its width slot
     // (ImageStoreWidth) otherwise.
     internal static void WriteStoreComponentWidths(uint[] shaderData, BindingLayout layout, ShaderResourceInfo info,
         IReadOnlyList<uint[]> descriptors) =>

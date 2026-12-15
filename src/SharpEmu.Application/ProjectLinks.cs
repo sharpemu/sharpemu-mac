@@ -29,6 +29,8 @@ public static class ProjectLinks
     /// </summary>
     private const string FallbackRepositorySlug = "sharpemu/sharpemu-mac";
 
+    private const string NightlyRepositorySlug = "sharpemu/sharpemu-nightly";
+
     private static readonly string RepositorySlug = ResolveRepositorySlug();
 
     public static string RepositoryUrl => $"https://github.com/{RepositorySlug}";
@@ -38,11 +40,21 @@ public static class ProjectLinks
     public static string LatestCommitApiUrl =>
         $"https://api.github.com/repos/{RepositorySlug}/commits/main";
 
-    public static string LatestReleaseApiUrl =>
-        $"https://api.github.com/repos/{RepositorySlug}/releases/latest";
+    public static string ReleasesApiUrl =>
+        $"https://api.github.com/repos/{RepositorySlug}/releases?per_page=30";
 
-    public static string CompareCommitsApiUrl(string fromSha, string toSha) =>
-        $"https://api.github.com/repos/{RepositorySlug}/compare/{fromSha}...{toSha}";
+    /// <summary>
+    /// Main-branch builds; the fork's CI publishes its macOS streams to the same nightly repository
+    /// as upstream (.github/workflows/workflow.yml, NIGHTLY_REPO).
+    /// </summary>
+    public static string NightlyReleasesApiUrl(int page, int pageSize) =>
+        $"https://api.github.com/repos/{NightlyRepositorySlug}/releases?per_page={pageSize}&page={page}";
+
+    public static string CommitApiUrl(string sha) =>
+        $"https://api.github.com/repos/{RepositorySlug}/commits/{sha}";
+
+    public static string CompareApiUrl(string baseSha, string headSha) =>
+        $"https://api.github.com/repos/{RepositorySlug}/compare/{baseSha}...{headSha}";
 
     public static string CommitUrl(string sha) => $"{RepositoryUrl}/commit/{sha}";
 

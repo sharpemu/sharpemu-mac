@@ -464,7 +464,7 @@ public sealed class Gen5AluOpcodeDecodeTests
         { 0xBFA20000, 0x00000000, 1, "SWaitIdle" }, // s_wait_idle
         { 0xBFA40005, 0x00000000, 1, "SRoundMode" }, // s_round_mode 0x5
         { 0xBFA50005, 0x00000000, 1, "SDenormMode" }, // s_denorm_mode 0x5
-        { 0xBFA80001, 0x00000000, 1, "STtracedataImm" }, // s_ttracedata_imm 0x1
+        { 0xBFA80001, 0x00000000, 1, "STtraceDataImm" }, // s_ttracedata_imm 0x1
     };
 
     [Theory]

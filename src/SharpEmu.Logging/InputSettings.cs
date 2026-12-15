@@ -1,11 +1,19 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using SharpEmu.Logging;
 
 namespace SharpEmu.Libs.Pad;
+
+// The launcher settings (SharpEmu.Application, which references only SharpEmu.Logging) persist
+// InputSettings, so the input-settings contract and the pure data it validates against live in
+// this neutral assembly. The namespace stays SharpEmu.Libs.Pad so the emulator, the adapters and
+// the GUI name these types exactly as upstream does; the SDL- and HLE-bound parts stay in Libs.
+
+public readonly record struct StickDeadZones(float Left, float Right);
 
 public sealed class GamepadProfile
 {
@@ -107,8 +115,6 @@ public sealed class InputSettings
 
     public StickDeadZones DeadZonesFor(string? guid) => guid is not null && Find(guid) is { } profile ? profile.DeadZones : default;
 
-    internal TouchPadBindings TouchPadFor(string? guid) => TouchPadBindings.For(guid is null ? null : Find(guid));
-
     public byte ProfileSlot(string? guid)
     {
         var index = guid is null ? -1 : Gamepads.FindIndex(profile => string.Equals(profile.Guid, guid, StringComparison.OrdinalIgnoreCase));
@@ -155,9 +161,98 @@ public sealed class InputSettings
 
     private static Dictionary<string, int[]>? NormalizeKeys(Dictionary<string, int[]>? keys) =>
         keys?
-            .Where(entry => KeyboardLayout.DefaultKeys.ContainsKey(entry.Key))
+            .Where(entry => KeyboardKeyDefaults.DefaultKeys.ContainsKey(entry.Key))
             .ToDictionary(
                 entry => entry.Key,
-                entry => (entry.Value ?? []).Where(key => key is > 0 and < 256 && !KeyboardLayout.ReservedKeys.Contains(key)).Distinct().ToArray(),
+                entry => (entry.Value ?? []).Where(key => key is > 0 and < 256 && !KeyboardKeyDefaults.ReservedKeys.Contains(key)).Distinct().ToArray(),
                 StringComparer.Ordinal);
+}
+
+public enum JoystickSourceKind : byte
+{
+    None,
+    Button,
+    Hat,
+    AxisAbove,
+    AxisBelow,
+}
+
+public readonly record struct JoystickSource(JoystickSourceKind Kind, int Index, int Value)
+{
+    private const int HalfAxis = 16384;
+
+    public static JoystickSource Parse(string? source)
+    {
+        if (string.IsNullOrEmpty(source))
+        {
+            return default;
+        }
+
+        if (source[0] == 'b' && TryIndex(source.AsSpan(1), out var button))
+        {
+            return new JoystickSource(JoystickSourceKind.Button, button, 0);
+        }
+
+        if (source[0] == 'h' && source.IndexOf('.') is > 1 and var dot &&
+            TryIndex(source.AsSpan(1, dot - 1), out var hat) && TryIndex(source.AsSpan(dot + 1), out var mask) && mask is > 0 and < 16)
+        {
+            return new JoystickSource(JoystickSourceKind.Hat, hat, mask);
+        }
+
+        var inverted = source.EndsWith('~');
+        var text = source.AsSpan(0, source.Length - (inverted ? 1 : 0));
+        var half = text.Length > 0 && text[0] is '+' or '-' ? text[0] : '\0';
+        text = half == '\0' ? text : text[1..];
+        if (text.Length < 2 || text[0] != 'a' || !TryIndex(text[1..], out var axis) || (half != '\0' && inverted))
+        {
+            return default;
+        }
+
+        return half switch
+        {
+            '+' => new JoystickSource(JoystickSourceKind.AxisAbove, axis, HalfAxis),
+            '-' => new JoystickSource(JoystickSourceKind.AxisBelow, axis, -HalfAxis),
+            _ => new JoystickSource(inverted ? JoystickSourceKind.AxisBelow : JoystickSourceKind.AxisAbove, axis, 0),
+        };
+    }
+
+    private static bool TryIndex(ReadOnlySpan<char> text, out int value) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value);
+}
+
+/// <summary>The keyboard defaults and reserved keys <see cref="InputSettings.Normalize"/> validates against; <c>KeyboardLayout</c> exposes the same tables.</summary>
+public static class KeyboardKeyDefaults
+{
+    public static IReadOnlyList<int> ReservedKeys { get; } = [0x70, 0x71, 0x72, 0x74, 0x79, 0x7A, 0x7B];
+
+    public static IReadOnlyDictionary<string, int[]> DefaultKeys { get; } = new Dictionary<string, int[]>(StringComparer.Ordinal)
+    {
+        ["a"] = [0x5A, 0x0D],
+        ["b"] = [0x58, 0x1B],
+        ["x"] = [0x43],
+        ["y"] = [0x56],
+        ["leftshoulder"] = [0x51],
+        ["rightshoulder"] = [0x45],
+        ["lefttrigger"] = [0x52],
+        ["righttrigger"] = [0x46],
+        ["leftstick"] = [],
+        ["rightstick"] = [],
+        ["start"] = [0x09, 0x08],
+        ["back"] = [],
+        ["touchpad"] = [],
+        ["touchpad-left"] = [0x54],
+        ["touchpad-right"] = [0x59],
+        ["dpup"] = [0x26],
+        ["dpdown"] = [0x28],
+        ["dpleft"] = [0x25],
+        ["dpright"] = [0x27],
+        ["-leftx"] = [0x41],
+        ["+leftx"] = [0x44],
+        ["-lefty"] = [0x57],
+        ["+lefty"] = [0x53],
+        ["-rightx"] = [0x4A],
+        ["+rightx"] = [0x4C],
+        ["-righty"] = [0x49],
+        ["+righty"] = [0x4B],
+    };
 }

@@ -29,6 +29,34 @@ public static partial class Gen5MslTranslator
         return source.ToString();
     }
 
+    // Shared resource features upstream added for the SPIR-V translator that have no MSL lowering or Metal binding yet.
+    // A program that needs one is refused here: comparing with a wrong function or binding a lock buffer as a texture
+    // array would draw wrong without a word.
+    // - RuntimeDepthCompare.SamplerFunction: the shader compares with the S# function it reads from the CompareSamplers
+    //   shader data, which the Metal host does not write (and compare-pair colour views it does not bind).
+    // - DescriptorBindingKind.ImageAtomicLocks: an R8_UINT image atomic as a read-modify-write under a lock buffer.
+    private static bool RefusesUnportedResourceFeatures(ShaderCompileRequest request, out string error)
+    {
+        var images = request.Resources.Info.Images;
+        for (var index = 0; index < images.Count; index++)
+        {
+            if (images[index].EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction)
+            {
+                error = $"image {index}: a run-time depth compare function (RuntimeDepthCompare) has no MSL lowering yet";
+                return false;
+            }
+        }
+
+        if (request.Bindings.Find(DescriptorBindingKind.ImageAtomicLocks) is not null)
+        {
+            error = "an 8-bit image atomic through a lock buffer (ImageAtomicLocks) has no MSL lowering yet";
+            return false;
+        }
+
+        error = string.Empty;
+        return true;
+    }
+
     public static bool TryCompileProgram(
         ShaderCompileRequest request,
         out Gen5MslShader shader,
@@ -64,6 +92,11 @@ public static partial class Gen5MslTranslator
             (request.Bindings.Find(DescriptorBindingKind.CallRecords) is null || !request.Bindings.UsesBindlessHeap))
         {
             error = "the layout of a program that reads call records holds no call records or bindless heap";
+            return false;
+        }
+
+        if (!RefusesUnportedResourceFeatures(request, out error))
+        {
             return false;
         }
         try

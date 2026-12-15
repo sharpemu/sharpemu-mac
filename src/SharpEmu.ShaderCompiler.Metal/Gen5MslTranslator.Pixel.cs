@@ -9,8 +9,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 
 public static partial class Gen5MslTranslator
 {
-    /// <summary>Bit position of a storage image's store width code in its store channel map (whose maps use 12 bits).</summary>
-    public const int StoreWidthCodeShift = 12;
+    /// <summary>Bit position of a storage image's 2-bit store width code in its store channel map: the maps use bits 0-11
+    /// and bit 12 is the shared RuntimeImageSwizzle.HalfFloatStoreBit, so the code takes bits 13-14.</summary>
+    public const int StoreWidthCodeShift = 13;
 
     /// <summary>
     /// The width code of an image store's components for a T# format, which the host puts in the image's store channel map
@@ -868,7 +869,7 @@ public static partial class Gen5MslTranslator
             var map = Temp("uint",
                 $"{ShaderDataDword(_request.Bindings.StorageImageSwizzlesDword + (uint)slot / 2)} >> {(uint)slot % 2 * 16}u");
             // An integer store keeps the low bits of each register, where a Metal write saturates: each component is
-            // narrowed to the width its T# format gives (the map's bits 12-13, StoreComponentWidthCode) first, a signed
+            // narrowed to the width its T# format gives (the map's bits 13-14, StoreComponentWidthCode) first, a signed
             // one sign-extended from it.
             var width = kind == "float" ? null : Temp("uint", $"(({map}) >> {StoreWidthCodeShift}u) & 3u");
             for (var channel = 0u; channel < 4; channel++)

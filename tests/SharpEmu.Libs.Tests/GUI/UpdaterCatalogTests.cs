@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Net;
+using SharpEmu.Application;
 using SharpEmu.GUI;
 using SharpEmu.Logging;
 using Xunit;
