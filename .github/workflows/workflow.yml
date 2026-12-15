@@ -300,6 +300,7 @@ jobs:
       - name: Build release notes
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           MAX_COMMITS: 200
           RELEASE_TAG: ${{ needs.init.outputs.release-tag }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
@@ -310,14 +311,8 @@ jobs:
 
           previous_tag="$(git describe --tags --abbrev=0 --match 'v*' "${RELEASE_TAG}^" 2>/dev/null || true)"
 
-          if [ -n "${previous_tag}" ]; then
-            range="${previous_tag}..${RELEASE_TAG}"
-          else
-            range="${RELEASE_TAG}"
-          fi
-
           # The launcher's update check (SharpEmu.Application/Updater.cs) takes the release's commit from the
-          # words "commit <sha>" in this text, so both forms below spell it that way, without Markdown around it.
+          # "/commit/<full sha>" link in this text, so both forms below carry that link, without Markdown around it.
           # Hand-written notes for a version live in docs/macos/releases/<tag>.md and replace the commit list.
           notes_file="docs/macos/releases/${RELEASE_TAG}.md"
           if [ -f "${notes_file}" ]; then
@@ -332,8 +327,7 @@ jobs:
             exit 0
           fi
 
-          git log --no-merges --reverse --pretty=tformat:"%H%x1f%h%x1f%s" "${range}" > commits.txt
-          total="$(wc -l < commits.txt)"
+          changes="$(bash .github/scripts/release-changes.sh "${GITHUB_REPOSITORY}" "${previous_tag}" "${RELEASE_TAG}" "${MAX_COMMITS}")"
 
           {
             printf 'Automated SharpEmu v%s build from commit %s (%s/commit/%s).\n\n' \
@@ -345,17 +339,10 @@ jobs:
               printf '## Changes\n\n'
             fi
 
-            if [ "${total}" -eq 0 ]; then
+            if [ -z "${changes}" ]; then
               printf '_No commits since %s._\n' "${previous_tag}"
             else
-              head -n "${MAX_COMMITS}" commits.txt | while IFS=$'\x1f' read -r sha short subject; do
-                # shellcheck disable=SC2016 # literal Markdown backticks
-                printf -- '- %s ([`%s`](%s/commit/%s))\n' "${subject}" "${short}" "${REPO_URL}" "${sha}"
-              done
-
-              if [ "${total}" -gt "${MAX_COMMITS}" ]; then
-                printf '\n_…and %s more commits._\n' "$((total - MAX_COMMITS))"
-              fi
+              printf '%s\n' "${changes}"
             fi
 
             printf '\n'
@@ -459,6 +446,12 @@ jobs:
 
           committed="$(GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.committer.date')"
 
+          # GitHub lists releases by the day of the commit their tag points at, so each nightly needs its own commit.
+          read -r parent tree < <(GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/commits/HEAD" \
+            --jq '.sha + " " + .commit.tree.sha')
+          nightly_commit="$(GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/commits" \
+            -f message="Nightly ${SHORT_SHA}" -f tree="${tree}" -f "parents[]=${parent}" --jq '.sha')"
+
           publish() {
             local stream="$1"
             local archive="$2"
@@ -479,7 +472,7 @@ jobs:
 
             local previous changes
             previous="$(STREAM="${stream}" TAG="${tag}" GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${NIGHTLY_REPO}/releases?per_page=100" \
-              --jq '[.[] | select(.tag_name | test("^" + env.STREAM + "-[0-9a-f]{7,40}$")) | select(.tag_name != env.TAG) | (.body // "") | capture("Commit: (?<sha>[0-9a-f]{40})").sha] | first // empty')"
+              --jq '[.[] | select(.tag_name | test("^" + env.STREAM + "-[0-9a-f]{7,40}$")) | select(.tag_name != env.TAG)] | sort_by(.published_at) | last | (.body // "") | capture("Commit: (?<sha>[0-9a-f]{40})").sha')"
             changes="$(GH_TOKEN="${SOURCE_TOKEN}" bash .github/scripts/release-changes.sh "${GITHUB_REPOSITORY}" "${previous}" "${GITHUB_SHA}" 100)"
 
             {
@@ -494,8 +487,14 @@ jobs:
               fi
             } > "notes-${stream}.md"
 
+            if ! GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/refs" \
+                -f ref="refs/tags/${tag}" -f sha="${nightly_commit}" >/dev/null
+            fi
+
             GH_TOKEN="${NIGHTLY_TOKEN}" gh release create "${tag}" "${archive}" \
               -R "${NIGHTLY_REPO}" \
+              --verify-tag \
               --prerelease \
               --latest=false \
               --title "SharpEmu nightly ${stream} ${SHORT_SHA}" \

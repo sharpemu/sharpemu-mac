@@ -71,7 +71,8 @@ public static class ViewFormatRules
         GpuFormat.R4G4UnormPack8 or GpuFormat.R8Sint or GpuFormat.R8SNorm or GpuFormat.R8Srgb or GpuFormat.R8Sscaled or
         GpuFormat.R8Uint or GpuFormat.R8Unorm or GpuFormat.R8Uscaled => Bit8,
 
-        GpuFormat.A1R5G5B5UnormPack16 or GpuFormat.A4B4G4R4UnormPack16 or GpuFormat.A4R4G4B4UnormPack16 or
+        (GpuFormat)1000470000 /* A1B5G5R5_UNORM_PACK16 */ or GpuFormat.A1R5G5B5UnormPack16 or
+        GpuFormat.A4B4G4R4UnormPack16 or GpuFormat.A4R4G4B4UnormPack16 or
         GpuFormat.B4G4R4A4UnormPack16 or GpuFormat.B5G5R5A1UnormPack16 or GpuFormat.B5G6R5UnormPack16 or
         GpuFormat.R10X6UnormPack16 or GpuFormat.R12X4UnormPack16 or GpuFormat.R16Sfloat or GpuFormat.R16Sint or
         GpuFormat.R16SNorm or GpuFormat.R16Sscaled or GpuFormat.R16Uint or GpuFormat.R16Unorm or GpuFormat.R16Uscaled or
@@ -249,22 +250,22 @@ public static class ViewFormatRules
         return true;
     }
 
-    private static GpuComponentSwizzle ToComponentSwizzle(uint selector) => (ComponentSelector)selector switch
+    private static GpuComponentSwizzle ToComponentSwizzle(uint selector, ColorComponentMap order) => (ComponentSelector)selector switch
     {
         ComponentSelector.Zero => GpuComponentSwizzle.Zero,
         ComponentSelector.One => GpuComponentSwizzle.One,
-        ComponentSelector.Red => GpuComponentSwizzle.R,
-        ComponentSelector.Green => GpuComponentSwizzle.G,
-        ComponentSelector.Blue => GpuComponentSwizzle.B,
-        ComponentSelector.Alpha => GpuComponentSwizzle.A,
+        >= ComponentSelector.Red and <= ComponentSelector.Alpha =>
+            (GpuComponentSwizzle)((uint)GpuComponentSwizzle.R + order.Map(selector - (uint)ComponentSelector.Red)),
         _ => throw GpuFatal.Fatal($"The component selector is unknown: selector={selector}."),
     };
 
-    public static GpuComponentMapping ComponentMapping(uint swizzle) => new(
-        ToComponentSwizzle(DestinationSelect(swizzle, 0)),
-        ToComponentSwizzle(DestinationSelect(swizzle, 1)),
-        ToComponentSwizzle(DestinationSelect(swizzle, 2)),
-        ToComponentSwizzle(DestinationSelect(swizzle, 3)));
+    public static GpuComponentMapping ComponentMapping(uint swizzle) => ComponentMapping(swizzle, ColorComponentMap.Identity);
+
+    internal static GpuComponentMapping ComponentMapping(uint swizzle, ColorComponentMap order) => new(
+        ToComponentSwizzle(DestinationSelect(swizzle, 0), order),
+        ToComponentSwizzle(DestinationSelect(swizzle, 1), order),
+        ToComponentSwizzle(DestinationSelect(swizzle, 2), order),
+        ToComponentSwizzle(DestinationSelect(swizzle, 3), order));
 
     public static GpuFormat SrgbStorageFormat(GpuFormat imageFormat) => imageFormat switch
     {
@@ -284,9 +285,12 @@ public static class ViewFormatRules
         _ => GpuFormat.Undefined,
     };
 
-    public static GpuFormat PackedStorageFormat(GpuFormat imageFormat) => imageFormat switch
+    // A mutable color image can expose its packed texel bits through an integer view of the same class.
+    public static GpuFormat PackedStorageFormat(GpuFormat imageFormat) => FormatClass(imageFormat) switch
     {
-        GpuFormat.B5G6R5UnormPack16 or GpuFormat.R5G5B5A1UnormPack16 or GpuFormat.R4G4B4A4UnormPack16 => GpuFormat.R16Uint,
+        Bit8 => GpuFormat.R8Uint,
+        Bit16 => GpuFormat.R16Uint,
+        Bit32 => GpuFormat.R32Uint,
         _ => GpuFormat.Undefined,
     };
 

@@ -56,13 +56,11 @@ public static class SaveDataExports
     // Emulator guard against corrupt or misread sizes, not a platform limit.
     private const ulong SaveDataMemoryMaxSize = 64UL * 1024 * 1024;
     private static readonly object _stateGate = new();
-    private static readonly object _memoryGate = new();
     private static readonly HashSet<int> _preparedTransactionResources = [];
     private static readonly HashSet<int> _transactionResources = [];
     private static int _nextTransactionResource = 1;
     private static string? _titleId;
     private static int _legacySaveMigrationChecked;
-    private static float _convertProgress;
 
     public static void ConfigureApplicationInfo(string? titleId)
     {
@@ -74,8 +72,6 @@ public static class SaveDataExports
             _nextTransactionResource = 1;
         }
 
-        Volatile.Write(ref _convertProgress, 0.0f);
-
         lock (_eventGate)
         {
             _events.Clear();
@@ -83,7 +79,9 @@ public static class SaveDataExports
 
         lock (_mountGate)
         {
+            WaitForSlotOperationsLocked();
             _mounts.Clear();
+            _memorySlots.Clear();
         }
     }
 
@@ -109,6 +107,12 @@ public static class SaveDataExports
     private static readonly object _eventGate = new();
     private static readonly Queue<SaveDataEvent> _events = new();
     private static readonly object _mountGate = new();
+    // Save roots can be case-insensitive on any host. On a case-sensitive root this can return
+    // BUSY for distinct slots whose full paths differ only by case.
+    private static readonly StringComparer SlotPathComparer = StringComparer.OrdinalIgnoreCase;
+    private static readonly HashSet<string> _memorySlots = new(SlotPathComparer);
+    // A slot undergoing host I/O may also have a reserved, unpublished mount point.
+    private static readonly Dictionary<string, (string? MountPoint, string? DirName)> _slotOperations = new(SlotPathComparer);
     // mountPoint -> live mount, for umount/IsMounted/GetMountInfo.
     private static readonly Dictionary<string, MountEntry> _mounts = new(StringComparer.Ordinal);
 
@@ -306,7 +310,15 @@ public static class SaveDataExports
     }
 
     [SysAbiExport(Nid = "yKDy8S5yLA0", ExportName = "sceSaveDataTerminate", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataTerminate(CpuContext ctx) => SetReturn(ctx, 0);
+    public static int SaveDataTerminate(CpuContext ctx)
+    {
+        lock (_mountGate)
+        {
+            WaitForSlotOperationsLocked();
+            _memorySlots.Clear();
+            return SetReturn(ctx, 0);
+        }
+    }
 
     // ---- mount variants (all share the SceSaveDataMount layout) ----
     [SysAbiExport(Nid = "32HQAQdwM2o", ExportName = "sceSaveDataMount", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
@@ -385,29 +397,34 @@ public static class SaveDataExports
 
     private static int SaveDataDeleteCommon(CpuContext ctx)
     {
-        // SceSaveDataDelete: +0x00 userId, +0x08 dirName*, ... (dirName drives the slot).
+        // The delete and backup requests share the same layout. The user ID is at +0x00, the title ID pointer at +0x08
+        // (null selects the current title), and the directory name pointer at +0x10. Each name must be a single path
+        // segment so deletion stays inside the title's save root.
         var deleteAddress = ctx[CpuRegister.Rdi];
         if (deleteAddress == 0 ||
             !TryReadInt32(ctx, deleteAddress, out var userId) ||
-            !ctx.TryReadUInt64(deleteAddress + 0x08, out var dirNameAddress) ||
+            !ctx.TryReadUInt64(deleteAddress + 0x08, out var titleIdAddress) ||
+            !ctx.TryReadUInt64(deleteAddress + 0x10, out var dirNameAddress) ||
             dirNameAddress == 0 ||
             !TryReadFixedAscii(ctx, dirNameAddress, SaveDataDirNameSize, out var dirName) ||
-            string.IsNullOrWhiteSpace(dirName))
+            !IsPathComponent(dirName))
+        {
+            return SetReturn(ctx, OrbisSaveDataErrorParameter);
+        }
+
+        var titleId = ResolveConfiguredTitleId();
+        if (titleIdAddress != 0 &&
+            (!TryReadFixedAscii(ctx, titleIdAddress, SaveDataTitleIdSize, out titleId) || !IsPathComponent(titleId)))
         {
             return SetReturn(ctx, OrbisSaveDataErrorParameter);
         }
 
         try
         {
-            var slotDir = SaveDataStorage.SlotDir(ResolveTitleSaveRoot(userId, ResolveConfiguredTitleId()), dirName);
-            if (!Directory.Exists(slotDir))
-            {
-                return SetReturn(ctx, OrbisSaveDataErrorNotFound);
-            }
-
-            Directory.Delete(slotDir, recursive: true);
-            TraceSaveData($"delete user={userId} dir='{dirName}' path='{slotDir}'");
-            return SetReturn(ctx, 0);
+            var slotDir = SaveDataStorage.SlotDir(ResolveTitleSaveRoot(userId, titleId), dirName);
+            var result = DeleteSlot(slotDir, OrbisSaveDataErrorNotFound);
+            if (result == 0) TraceSaveData($"delete user={userId} dir='{dirName}' path='{slotDir}'");
+            return SetReturn(ctx, result);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -466,14 +483,7 @@ public static class SaveDataExports
                     return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
                 }
 
-                var metadata = SaveDataStorage.ReadMetadata(entry.SlotDir) with
-                {
-                    Title = ReadAsciiField(raw.Slice(0x00, 128)),
-                    SubTitle = ReadAsciiField(raw.Slice(0x80, 128)),
-                    Detail = ReadAsciiField(raw.Slice(0x100, 1024)),
-                    UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw[0x500..]),
-                };
-                SaveDataStorage.WriteMetadata(entry.SlotDir, metadata);
+                var metadata = WriteParamMetadata(entry.SlotDir, raw);
                 TraceSaveData($"set_param mount='{mountPoint}' title='{metadata.Title}'");
                 return SetReturn(ctx, 0);
             }
@@ -644,6 +654,90 @@ public static class SaveDataExports
     [SysAbiExport(Nid = "dQ2GohUHXzk", ExportName = "sceSaveDataAbort", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
     public static int SaveDataAbort(CpuContext ctx) => SetReturn(ctx, 0);
 
+    [SysAbiExport(Nid = "2mfSRGdshtk", ExportName = "sceSaveDataConvert", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
+    public static int SaveDataConvert(CpuContext ctx)
+    {
+        var address = ctx[CpuRegister.Rdi];
+        if (address == 0 || !TryReadInt32(ctx, address, out var user) ||
+            !ctx.TryReadUInt64(address + 8, out var sourcePtr) ||
+            !ctx.TryReadUInt64(address + 16, out var destPtr) ||
+            !ctx.TryReadUInt64(address + 24, out var blocks) ||
+            blocks is < SaveDataBlocksMin or > SaveDataBlocksMax ||
+            !TryReadConvertName(ctx, sourcePtr, out var source))
+            return SetReturn(ctx, OrbisSaveDataErrorParameter);
+
+        var dest = source;
+        if (destPtr != 0 && !TryReadConvertName(ctx, destPtr, out dest))
+            return SetReturn(ctx, OrbisSaveDataErrorParameter);
+        if (user < 0) return SetReturn(ctx, unchecked((int)0x809F0011));
+
+        var title = ResolveConfiguredTitleId();
+        var root = ResolveTitleSaveRoot(user, title);
+        var sourcePath = SaveDataStorage.SlotDir(root, source);
+        var destPath = SaveDataStorage.SlotDir(root, dest);
+        using (var operation = BeginSlotOperation(sourcePath, destPtr == 0 ? null : destPath))
+        {
+            if (!Directory.Exists(sourcePath)) return SetReturn(ctx, OrbisSaveDataErrorNotFound);
+            lock (_mountGate)
+            {
+                if (IsSlotOwnedLocked(operation.SlotDir)) return SetReturn(ctx, OrbisSaveDataErrorMountBusy);
+            }
+            if (destPtr != 0 && Directory.Exists(destPath)) return SetReturn(ctx, OrbisSaveDataErrorExists);
+
+            var result = 0;
+            var eventName = source;
+            try
+            {
+                var metadata = SaveDataStorage.ReadMetadata(sourcePath);
+                if (metadata.Blocks is < SaveDataBlocksMin or > SaveDataBlocksMax)
+                    result = unchecked((int)0x809F000F);
+                else
+                {
+                    if (blocks == metadata.Blocks) return SetReturn(ctx, OrbisSaveDataErrorNoNeedConvert);
+                    if (blocks < metadata.Blocks) return SetReturn(ctx, unchecked((int)0x809F0020));
+                    if (destPtr != 0) Directory.Move(sourcePath, destPath);
+                    try
+                    {
+                        SaveDataStorage.WriteMetadata(destPath, metadata with { Blocks = blocks });
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        if (destPtr != 0) Directory.Move(destPath, sourcePath);
+                        throw;
+                    }
+                    eventName = dest;
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                result = OrbisSaveDataErrorInternal;
+            }
+
+            EnqueueEvent(5, user, title, eventName, result);
+            return SetReturn(ctx, 0);
+        }
+    }
+
+    private static bool TryReadConvertName(CpuContext ctx, ulong address, out string name)
+    {
+        name = string.Empty;
+        if (address == 0 || !TryReadFixedAscii(ctx, address, SaveDataDirNameSize, out name) ||
+            name.Length is 0 or >= SaveDataDirNameSize || name is "." or ".." ||
+            name.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.' or '@')))
+            return false;
+
+        const string memorySlot = "sce_sdmemory";
+        var identity = name.AsSpan();
+        if (OperatingSystem.IsWindows())
+            identity = identity.TrimEnd(". ");
+
+        return !identity.StartsWith(memorySlot, StringComparison.OrdinalIgnoreCase) ||
+            identity[memorySlot.Length..] is not ("" or "1" or "2" or "3");
+    }
+
+    [SysAbiExport(Nid = "8EA5OMIL1lQ", ExportName = "sceSaveDataGetConvertProgress", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
+    public static int SaveDataGetConvertProgress(CpuContext ctx) => SaveDataGetProgress(ctx);
+
     // Cancels a prepared update. Writes go straight to the host directory, so only the prepared state is released.
     [SysAbiExport(Nid = "e6y3WMBYbiM", ExportName = "sceSaveDataCancel", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
     public static int SaveDataCancel(CpuContext ctx)
@@ -727,7 +821,7 @@ public static class SaveDataExports
         return SetReturn(ctx, 0);
     }
 
-    // ---- cancel / backup / conversion / system-only calls ----
+    // ---- cancel / backup / system-only calls (conversion: sceSaveDataConvert above) ----
     // Neither reference has a body for most of these (anyps5 leaves sceSaveDataCancel and
     // sceSaveDataPrepareForTransferring as "not implemented" stubs; CheckBackupData,
     // RestoreBackupData, GetDataBaseFilePath, DeleteUser and CheckSaveDataVersion appear in
@@ -778,86 +872,44 @@ public static class SaveDataExports
     public static int SaveDataCheckSaveDataVersion(CpuContext ctx) =>
         SetReturn(ctx, ctx[CpuRegister.Rdi] == 0 ? OrbisSaveDataErrorParameter : 0);
 
-    // sceSaveDataConvert: +0x00 userId, +0x08 SceSaveDataDirName* (anyps5, read from a title's
-    // call). This emulator writes one format only, so an existing save needs no conversion
-    // (NO_NEED_CONVERT, untouched) and a missing one is NOT_FOUND; titles treat both as "mount
-    // as usual". Progress follows (1.0 once an existing save is found, 0.0 otherwise).
-    [SysAbiExport(Nid = "2mfSRGdshtk", ExportName = "sceSaveDataConvert", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataConvert(CpuContext ctx)
-    {
-        Volatile.Write(ref _convertProgress, 0.0f);
-        var paramAddress = ctx[CpuRegister.Rdi];
-        if (paramAddress == 0)
-        {
-            return SetReturn(ctx, OrbisSaveDataErrorParameter);
-        }
-
-        if (!TryReadInt32(ctx, paramAddress, out var userId) ||
-            !ctx.TryReadUInt64(paramAddress + 0x08, out var dirNameAddress))
-        {
-            return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-        }
-
-        if (userId < 0)
-        {
-            return SetReturn(ctx, OrbisSaveDataErrorInvalidLoginUser);
-        }
-
-        if (dirNameAddress == 0 ||
-            !TryReadFixedAscii(ctx, dirNameAddress, SaveDataDirNameSize, out var dirName) ||
-            !IsValidDirName(dirName))
-        {
-            return SetReturn(ctx, OrbisSaveDataErrorParameter);
-        }
-
-        try
-        {
-            var slotDir = SaveDataStorage.SlotDir(ResolveTitleSaveRoot(userId, ResolveConfiguredTitleId()), dirName);
-            if (!Directory.Exists(slotDir))
-            {
-                return SetReturn(ctx, OrbisSaveDataErrorNotFound);
-            }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            return SetReturn(ctx, OrbisSaveDataErrorInternal);
-        }
-
-        Volatile.Write(ref _convertProgress, 1.0f);
-        TraceSaveData($"convert user={userId} dir='{dirName}' -> no_need_convert");
-        return SetReturn(ctx, OrbisSaveDataErrorNoNeedConvert);
-    }
-
-    [SysAbiExport(Nid = "8EA5OMIL1lQ", ExportName = "sceSaveDataGetConvertProgress", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataGetConvertProgress(CpuContext ctx)
-    {
-        var progressAddress = ctx[CpuRegister.Rdi];
-        if (progressAddress == 0)
-        {
-            return SetReturn(ctx, OrbisSaveDataErrorParameter);
-        }
-
-        Span<byte> progress = stackalloc byte[sizeof(float)];
-        BinaryPrimitives.WriteSingleLittleEndian(progress, Volatile.Read(ref _convertProgress));
-        return ctx.Memory.TryWrite(progressAddress, progress)
-            ? SetReturn(ctx, 0)
-            : SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-    }
-
     // Precedes sceSaveDataTransferringMount(Ps4); its arguments are unknown (anyps5 stubs it).
     // Transfer data is read in place by the mount, so there is nothing to prepare.
     [SysAbiExport(Nid = "RvID8BVeg+g", ExportName = "sceSaveDataPrepareForTransferring", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
     public static int SaveDataPrepareForTransferring(CpuContext ctx) => SetReturn(ctx, 0);
 
-    // ---- SaveDataMemory v1 aliases (identical arg layout to the v2 forms) ----
+    // ---- SaveDataMemory v1 (direct register arguments) ----
+    // int sceSaveDataSetupSaveDataMemory(SceUserServiceUserId userId, size_t memorySize, const SceSaveDataParam *param);
+    // param is optional and becomes the memory save's metadata. The Get/Set exports take
+    // (userId, buf, size, offset).
     [SysAbiExport(Nid = "v7AAAMo0Lz4", ExportName = "sceSaveDataSetupSaveDataMemory", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataSetupSaveDataMemory(CpuContext ctx) => SaveDataSetupSaveDataMemory2(ctx);
+    public static int SaveDataSetupSaveDataMemory(CpuContext ctx)
+    {
+        var userId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var memorySize = ctx[CpuRegister.Rsi];
+        var paramAddress = ctx[CpuRegister.Rdx];
+        return SetupSaveDataMemoryCore(ctx, userId, memorySize, resultAddress: 0, "memory-setup", paramAddress);
+    }
 
     [SysAbiExport(Nid = "7Bt5pBC-Aco", ExportName = "sceSaveDataGetSaveDataMemory", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataGetSaveDataMemory(CpuContext ctx) => SaveDataGetSaveDataMemory2(ctx);
+    public static int SaveDataGetSaveDataMemory(CpuContext ctx) =>
+        TransferSaveDataMemoryDirect(ctx, write: false);
 
     [SysAbiExport(Nid = "h3YURzXGSVQ", ExportName = "sceSaveDataSetSaveDataMemory", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataSetSaveDataMemory(CpuContext ctx) => SaveDataSetSaveDataMemory2(ctx);
+    public static int SaveDataSetSaveDataMemory(CpuContext ctx) =>
+        TransferSaveDataMemoryDirect(ctx, write: true);
+
+    private static SaveDataMetadata WriteParamMetadata(string slotDir, ReadOnlySpan<byte> raw)
+    {
+        var metadata = SaveDataStorage.ReadMetadata(slotDir) with
+        {
+            Title = ReadAsciiField(raw.Slice(0x00, 128)),
+            SubTitle = ReadAsciiField(raw.Slice(0x80, 128)),
+            Detail = ReadAsciiField(raw.Slice(0x100, 1024)),
+            UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw[0x500..]),
+        };
+        SaveDataStorage.WriteMetadata(slotDir, metadata);
+        return metadata;
+    }
 
     private static string ReadAsciiField(ReadOnlySpan<byte> field)
     {
@@ -1106,10 +1158,13 @@ public static class SaveDataExports
         try
         {
             var sanitizedTitleId = SanitizePathSegment(titleId.Trim());
-            var savePath = Path.Combine(
-                ResolveTitleSaveRoot(userId, sanitizedTitleId),
-                SanitizePathSegment(dirName));
-
+            // Host I/O on the slot is serialized with delete, convert and the memory save (BeginSlotOperation), and the
+            // mount point stays reserved, unpublished, until the mount completes.
+            using var slotOperation = BeginSlotOperation(
+                SaveDataStorage.SlotDir(ResolveTitleSaveRoot(userId, sanitizedTitleId), dirName));
+            var savePath = slotOperation.SlotDir;
+            string mountPoint;
+            bool existed;
             lock (_mountGate)
             {
                 // A save is busy while the same user already has the same title's directory
@@ -1124,14 +1179,16 @@ public static class SaveDataExports
                     return SetReturn(ctx, OrbisSaveDataErrorMountBusy);
                 }
 
-                var slot = Enumerable.Range(0, SaveDataMountMaxCount)
-                    .FirstOrDefault(index => !_mounts.ContainsKey($"/savedata{index}"), -1);
-                if (slot < 0)
+                var freePoint = Enumerable.Range(0, SaveDataMountMaxCount)
+                    .Select(index => $"/savedata{index}")
+                    .FirstOrDefault(point => !_mounts.ContainsKey(point) &&
+                        !_slotOperations.Values.Any(pending => pending.MountPoint == point));
+                if (freePoint is null)
                 {
                     return SetReturn(ctx, OrbisSaveDataErrorMountFull);
                 }
 
-                var existed = Directory.Exists(savePath);
+                existed = Directory.Exists(savePath);
                 if (!existed && open)
                 {
                     TraceSaveData($"{operation}.not_found user={userId} title={titleId} dir={dirName} mount_mode=0x{mountMode:X} root='{savePath}'");
@@ -1143,55 +1200,60 @@ public static class SaveDataExports
                     return SetReturn(ctx, OrbisSaveDataErrorExists);
                 }
 
-                var creating = !existed;
-                var recordsBlocks = creating ||
-                    (blocks != 0 && SaveDataStorage.ReadMetadata(savePath).Blocks == 0);
-                if (recordsBlocks && (blocks < MountBlocksMin || blocks > MountBlocksMax))
-                {
-                    TraceSaveData($"{operation}.bad_blocks user={userId} dir={dirName} blocks={blocks}");
-                    return SetReturn(ctx, OrbisSaveDataErrorParameter);
-                }
-
-                if (creating)
-                {
-                    var requiredBlocks = GetMissingBlocks(savePath, blocks);
-                    if (requiredBlocks != 0)
-                    {
-                        // The SDK reports how many more blocks the file system needs in
-                        // requiredBlocks; neither reference ever returns NO_SPACE_FS. Only
-                        // that field is written, the rest of the result is left as it was.
-                        TraceSaveData($"{operation}.no_space user={userId} dir={dirName} blocks={blocks} required={requiredBlocks}");
-                        return ctx.TryWriteUInt64(resultAddress + MountResultRequiredBlocksOffset, requiredBlocks)
-                            ? SetReturn(ctx, OrbisSaveDataErrorNoSpaceFs)
-                            : SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-                    }
-
-                    Directory.CreateDirectory(savePath);
-                }
-
-                var slotBlocks = ResolveSlotBlocks(savePath, recordsBlocks ? blocks : 0);
-                var mountPoint = $"/savedata{slot}";
-                Span<byte> result = stackalloc byte[MountResultSize];
-                result.Clear();
-                WriteAscii(result[..16], mountPoint);
-                BinaryPrimitives.WriteUInt32LittleEndian(
-                    result[MountResultStatusOffset..],
-                    creating ? MountStatusCreated : 0u);
-                if (!ctx.Memory.TryWrite(resultAddress, result))
-                {
-                    return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-                }
-
-                var entry = new MountEntry(savePath, dirName, userId, sanitizedTitleId, slotBlocks, mountMode);
-                _mounts[mountPoint] = entry;
-                KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, savePath, entry.ReadOnly);
-
-                TraceSaveData(
-                    $"{operation} user={userId} title={sanitizedTitleId} dir={dirName} blocks={blocks} " +
-                    $"system_blocks={systemBlocks} mount_mode=0x{mountMode:X} read_only={entry.ReadOnly} " +
-                    $"resource={resource} mount_point={mountPoint} created={creating} root='{savePath}'");
-                return SetReturn(ctx, 0);
+                mountPoint = freePoint;
+                _slotOperations[savePath] = (mountPoint, dirName);
             }
+
+            var creating = !existed;
+            var recordsBlocks = creating ||
+                (blocks != 0 && SaveDataStorage.ReadMetadata(savePath).Blocks == 0);
+            if (recordsBlocks && (blocks < MountBlocksMin || blocks > MountBlocksMax))
+            {
+                TraceSaveData($"{operation}.bad_blocks user={userId} dir={dirName} blocks={blocks}");
+                return SetReturn(ctx, OrbisSaveDataErrorParameter);
+            }
+
+            if (creating)
+            {
+                var requiredBlocks = GetMissingBlocks(savePath, blocks);
+                if (requiredBlocks != 0)
+                {
+                    // The SDK reports how many more blocks the file system needs in
+                    // requiredBlocks; neither reference ever returns NO_SPACE_FS. Only
+                    // that field is written, the rest of the result is left as it was.
+                    TraceSaveData($"{operation}.no_space user={userId} dir={dirName} blocks={blocks} required={requiredBlocks}");
+                    return ctx.TryWriteUInt64(resultAddress + MountResultRequiredBlocksOffset, requiredBlocks)
+                        ? SetReturn(ctx, OrbisSaveDataErrorNoSpaceFs)
+                        : SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+                }
+
+                Directory.CreateDirectory(savePath);
+            }
+
+            var slotBlocks = ResolveSlotBlocks(savePath, recordsBlocks ? blocks : 0);
+            Span<byte> result = stackalloc byte[MountResultSize];
+            result.Clear();
+            WriteAscii(result[..16], mountPoint);
+            BinaryPrimitives.WriteUInt32LittleEndian(
+                result[MountResultStatusOffset..],
+                creating ? MountStatusCreated : 0u);
+            if (!ctx.Memory.TryWrite(resultAddress, result))
+            {
+                return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+
+            var entry = new MountEntry(savePath, dirName, userId, sanitizedTitleId, slotBlocks, mountMode);
+            KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, savePath, entry.ReadOnly);
+            lock (_mountGate)
+            {
+                _mounts[mountPoint] = entry;
+            }
+
+            TraceSaveData(
+                $"{operation} user={userId} title={sanitizedTitleId} dir={dirName} blocks={blocks} " +
+                $"system_blocks={systemBlocks} mount_mode=0x{mountMode:X} read_only={entry.ReadOnly} " +
+                $"resource={resource} mount_point={mountPoint} created={creating} root='{savePath}'");
+            return SetReturn(ctx, 0);
         }
         catch (IOException)
         {
@@ -1350,18 +1412,16 @@ public static class SaveDataExports
         if (mountPointAddress != 0 && TryReadFixedAscii(ctx, mountPointAddress, 16, out var mountPoint) &&
             !string.IsNullOrEmpty(mountPoint))
         {
-            var removed = false;
             lock (_mountGate)
             {
-                removed = _mounts.Remove(mountPoint);
-            }
+                if (!_mounts.Remove(mountPoint))
+                {
+                    return SetReturn(ctx, OrbisSaveDataErrorNotMounted);
+                }
 
-            if (!removed)
-            {
-                return SetReturn(ctx, OrbisSaveDataErrorNotMounted);
+                // Unregistered under the gate, so a mount that reuses the point cannot be undone by this umount.
+                KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
             }
-
-            KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
             TraceSaveData($"umount mount='{mountPoint}' mode=0x{mode:X}");
             return SetReturn(ctx, 0);
         }
@@ -1565,6 +1625,11 @@ public static class SaveDataExports
 
         return total;
     }
+
+    // A title id or save directory name that names one folder: letters, digits and "_-.@", and not "." or "..".
+    private static bool IsPathComponent(string name) =>
+        name.Length != 0 && name is not ("." or "..") &&
+        name.All(static ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-' or '.' or '@');
 
     private static bool MatchPattern(string value, string pattern) =>
         MatchPattern(value.AsSpan(), pattern.AsSpan());
@@ -1830,36 +1895,80 @@ public static class SaveDataExports
         }
     }
 
-    internal static bool IsDialogSlotMounted(SaveDataDialogSlot slot)
+    // GetFullPath applies the host's normal path rules, including Win32 trailing dots and spaces.
+    private static string SlotIdentity(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+
+    private static SlotOperation BeginSlotOperation(string path, string? destination = null)
     {
+        var slotDir = SlotIdentity(path);
+        var destDir = destination == null ? null : SlotIdentity(destination);
         lock (_mountGate)
         {
-            foreach (var mount in _mounts.Values)
-            {
-                if (string.Equals(Path.GetFullPath(mount.SlotDir), Path.GetFullPath(slot.SlotDir),
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
+            while (_slotOperations.ContainsKey(slotDir) || (destDir != null && _slotOperations.ContainsKey(destDir)))
+                Monitor.Wait(_mountGate);
 
-        return false;
+            _slotOperations[slotDir] = default;
+            if (destDir != null) _slotOperations[destDir] = default;
+        }
+        return new SlotOperation(slotDir, destDir);
     }
 
-    internal static bool TryDeleteDialogSlot(SaveDataDialogSlot slot)
+    private readonly record struct SlotOperation(string SlotDir, string? Destination) : IDisposable
     {
-        if (IsDialogSlotMounted(slot))
+        public void Dispose()
         {
-            return false;
+            lock (_mountGate)
+            {
+                _slotOperations.Remove(SlotDir);
+                if (Destination != null) _slotOperations.Remove(Destination);
+                Monitor.PulseAll(_mountGate);
+            }
+        }
+    }
+
+    private static void WaitForSlotOperationsLocked()
+    {
+        while (_slotOperations.Count != 0) Monitor.Wait(_mountGate);
+    }
+
+    private static bool IsSlotMountedLocked(string slotDir) =>
+        _mounts.Values.Any(mount => SlotPathComparer.Equals(mount.SlotDir, slotDir));
+
+    private static bool IsSlotOwnedLocked(string slotDir) =>
+        _memorySlots.Contains(slotDir) || IsSlotMountedLocked(slotDir);
+
+    internal static bool IsDialogSlotMounted(SaveDataDialogSlot slot)
+    {
+        var slotDir = SlotIdentity(slot.SlotDir);
+        lock (_mountGate) return IsSlotOwnedLocked(slotDir);
+    }
+
+    private static int DeleteSlot(string slotDir, int missingResult)
+    {
+        using var operation = BeginSlotOperation(slotDir);
+        lock (_mountGate)
+        {
+            if (IsSlotOwnedLocked(operation.SlotDir)) return OrbisSaveDataErrorMountBusy;
         }
 
         try
         {
-            if (Directory.Exists(slot.SlotDir))
-            {
-                Directory.Delete(slot.SlotDir, recursive: true);
-            }
+            if ((File.GetAttributes(slotDir) & FileAttributes.Directory) == 0) return missingResult;
+
+            Directory.Delete(slotDir, recursive: true);
+            return 0;
+        }
+        catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return missingResult;
+        }
+    }
+
+    internal static bool TryDeleteDialogSlot(SaveDataDialogSlot slot)
+    {
+        try
+        {
+            if (DeleteSlot(slot.SlotDir, missingResult: 0) != 0) return false;
 
             TraceSaveData($"dialog_delete dir='{slot.DirName}' path='{slot.SlotDir}'");
             return true;
@@ -1973,15 +2082,34 @@ public static class SaveDataExports
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
+        return SetupSaveDataMemoryCore(ctx, userId, memorySize, resultAddress, "memory-setup2");
+    }
+
+    private static int SetupSaveDataMemoryCore(
+        CpuContext ctx,
+        int userId,
+        ulong memorySize,
+        ulong resultAddress,
+        string traceOp,
+        ulong paramAddress = 0)
+    {
         if (userId < 0 || memorySize == 0 || memorySize > SaveDataMemoryMaxSize)
         {
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
+        // Read the optional param before any setup side effect so a faulted
+        // pointer cannot leave created or grown state behind.
+        var rawParam = paramAddress != 0 ? new byte[SaveDataParamSize] : null;
+        if (rawParam is not null && !ctx.Memory.TryRead(paramAddress, rawParam))
+        {
+            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+
         try
         {
             var path = ResolveSaveDataMemoryPath(userId);
-            lock (_memoryGate)
+            using (var operation = BeginSlotOperation(Path.GetDirectoryName(path)!))
             {
                 var backing = new FileInfo(path);
                 var existedSize = backing.Exists ? (ulong)backing.Length : 0;
@@ -2000,7 +2128,13 @@ public static class SaveDataExports
                     stream.SetLength((long)memorySize);
                 }
 
-                TraceSaveData($"memory-setup2 user={userId} size=0x{memorySize:X} existed=0x{existedSize:X}");
+                if (rawParam is not null)
+                {
+                    WriteParamMetadata(operation.SlotDir, rawParam);
+                }
+
+                lock (_mountGate) _memorySlots.Add(operation.SlotDir);
+                TraceSaveData($"{traceOp} user={userId} size=0x{memorySize:X} existed=0x{existedSize:X}");
             }
 
             return ctx.SetReturn(0);
@@ -2074,6 +2208,16 @@ public static class SaveDataExports
         return ctx.SetReturn(0);
     }
 
+    private static int TransferSaveDataMemoryDirect(CpuContext ctx, bool write)
+    {
+        var userId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var bufAddress = ctx[CpuRegister.Rsi];
+        var bufSize = ctx[CpuRegister.Rdx];
+        var offset = ctx[CpuRegister.Rcx];
+        return TransferSaveDataMemoryCore(
+            ctx, userId, hasData: true, bufAddress, bufSize, offset, write, write ? "memory-set" : "memory-get");
+    }
+
     private static int TransferSaveDataMemory(CpuContext ctx, bool write)
     {
         var requestAddress = ctx[CpuRegister.Rdi];
@@ -2088,6 +2232,29 @@ public static class SaveDataExports
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
+        ulong bufAddress = 0;
+        ulong bufSize = 0;
+        ulong offset = 0;
+        if (dataAddress != 0 &&
+            !TryReadMemoryData(ctx, dataAddress, out bufAddress, out bufSize, out offset))
+        {
+            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+
+        return TransferSaveDataMemoryCore(
+            ctx, userId, hasData: dataAddress != 0, bufAddress, bufSize, offset, write, write ? "memory-set2" : "memory-get2");
+    }
+
+    private static int TransferSaveDataMemoryCore(
+        CpuContext ctx,
+        int userId,
+        bool hasData,
+        ulong bufAddress,
+        ulong bufSize,
+        ulong offset,
+        bool write,
+        string traceOp)
+    {
         if (userId < 0)
         {
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
@@ -2096,21 +2263,16 @@ public static class SaveDataExports
         try
         {
             var path = ResolveSaveDataMemoryPath(userId);
-            lock (_memoryGate)
+            using (BeginSlotOperation(Path.GetDirectoryName(path)!))
             {
                 if (!File.Exists(path))
                 {
                     return ctx.SetReturn(OrbisSaveDataErrorMemoryNotReady);
                 }
 
-                if (dataAddress == 0)
+                if (!hasData)
                 {
                     return ctx.SetReturn(0);
-                }
-
-                if (!TryReadMemoryData(ctx, dataAddress, out var bufAddress, out var bufSize, out var offset))
-                {
-                    return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
                 }
 
                 using var stream = new FileStream(
@@ -2151,8 +2313,7 @@ public static class SaveDataExports
                     ArrayPool<byte>.Shared.Return(buffer);
                 }
 
-                TraceSaveData(
-                    $"memory-{(write ? "set2" : "get2")} user={userId} offset=0x{offset:X} size=0x{bufSize:X}");
+                TraceSaveData($"{traceOp} user={userId} offset=0x{offset:X} size=0x{bufSize:X}");
                 return ctx.SetReturn(0);
             }
         }

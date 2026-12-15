@@ -35,6 +35,9 @@ public static partial class AgcExports
         public bool Cancelled;
         // 1 once the worker no longer touches the member.
         public int Resolved;
+        public IndirectArgumentWindow? ArgumentWindow;
+        public long WindowGeneration;
+        public IndirectArgumentWindow.Read[] ArgumentReads = [];
         public readonly List<PendingMark> Marks = new();
         public readonly ResolveReadLog Reads = new();
         public readonly ManualResetEventSlim Done = new(false);
@@ -47,6 +50,8 @@ public static partial class AgcExports
             Cancelled = false;
             Resolved = 0;
             FrontendImageVersion = 0;
+            ArgumentWindow = null;
+            ArgumentReads = [];
             Marks.Clear();
             Reads.ClearForPool();
             Done.Reset();
@@ -241,13 +246,16 @@ public static partial class AgcExports
 
             public DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
             {
+                var tally = VideoOut.RenderPhaseProfile.Enabled;
                 if (Volatile.Read(ref _poison) != int.MaxValue)
                 {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Rewind);
                     return DeferredIssue.Rewind;
                 }
 
                 if (_suppressed)
                 {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Suppressed);
                     return DeferredIssue.NotEligible;
                 }
 
@@ -256,6 +264,7 @@ public static partial class AgcExports
                 if (compute.Address == 0 || RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ))
                 {
                     BreakChain();
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Empty);
                     return DeferredIssue.NotEligible;
                 }
 
@@ -263,6 +272,7 @@ public static partial class AgcExports
                 if (kept is null)
                 {
                     BreakChain();
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(_owner._pipelines.DeferralBlocker(compute, initiator));
                     return DeferredIssue.NotEligible;
                 }
 
@@ -274,16 +284,19 @@ public static partial class AgcExports
                     _sameCount = 1;
                     if (!joins)
                     {
+                        if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Chain);
                         return DeferredIssue.NotEligible;
                     }
                 }
                 else if (++_sameCount < 3 && !joins)
                 {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Chain);
                     return DeferredIssue.NotEligible;
                 }
 
                 if (_issued == Capacity || _tableCount >= TableCapacity - 1)
                 {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Capacity);
                     return DeferredIssue.NotEligible;
                 }
 
@@ -292,10 +305,16 @@ public static partial class AgcExports
                 {
                     item.Reset();
                     _spare.Enqueue(item);
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Claim);
                     return DeferredIssue.NotEligible;
                 }
 
+                if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Issued);
+
                 var index = _issued;
+                item.ArgumentWindow = _owner._executor!.IndirectArguments;
+                item.WindowGeneration = item.ArgumentWindow?.Generation ?? 0;
+                item.ArgumentReads = item.ArgumentWindow?.WorkerReads ?? [];
                 item.SubmitId = site.SubmitId;
                 item.Index = index;
                 item.TableMark = _tableCount;
@@ -510,6 +529,15 @@ public static partial class AgcExports
                     record.Sequence = item.Sequence;
                     executor.CollectDispatchWrites(record, item.Marks);
                     item.Record = record;
+                    foreach (var read in item.ArgumentReads)
+                    {
+                        if (read.Invalidated || !Overlaps(item.Marks, read.Address, (uint)read.Size)) continue;
+                        // A run member never fetched the record itself: the command thread ends the record's window in
+                        // stream order (IndirectArgumentWindow.BeforeShaderWrite).
+                        record.WritesFetchedArguments = true;
+                        item.Refused = true;
+                        break;
+                    }
                 }
                 catch (Exception)
                 {
@@ -554,6 +582,7 @@ public static partial class AgcExports
 
                     foreach (var mark in item.Marks)
                     {
+                        item.ArgumentWindow?.NoteWrite(mark.Address, mark.Size, item.WindowGeneration);
                         pending.Mark(mark.Address, mark.Size, item.Sequence, mark.Kind);
                     }
 

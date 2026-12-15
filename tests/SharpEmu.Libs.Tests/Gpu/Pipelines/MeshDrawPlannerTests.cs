@@ -42,6 +42,8 @@ public sealed class MeshDrawPlannerTests
     [Theory]
     [InlineData(false, 0x2000u, true)]
     [InlineData(true, 0x2000u, true)]
+    [InlineData(true, 0x00012010u, true)]
+    [InlineData(true, 0x02012010u, false)]
     [InlineData(false, 0x02002000u, false)]
     [InlineData(false, 0x2004u, false)]
     [InlineData(false, 0u, false)]
@@ -63,6 +65,19 @@ public sealed class MeshDrawPlannerTests
     }
 
     [Theory]
+    [InlineData(1u)]
+    [InlineData(6u)]
+    public void NggExportStageUsesTheProgrammedRingItemSize(uint itemSize)
+    {
+        var banks = Banks();
+        banks.Context.ShaderStages = 0x00012010;
+        banks.Context.ShaderInterface.ExportRingItemSize = 0x8000 | itemSize;
+
+        var plan = Assert.IsType<MeshDrawPlan>(Create(banks, Limits));
+        Assert.Equal(itemSize, plan.Geometry.ExportRingItemSize);
+    }
+
+    [Theory]
     [InlineData("invocations")]
     [InlineData("workgroup")]
     [InlineData("vertices")]
@@ -77,7 +92,7 @@ public sealed class MeshDrawPlannerTests
             "workgroup" => Limits with { MaxWorkGroupSizeX = 31 },
             "vertices" => Limits with { OutputVertexCapacity = 63 },
             "primitives" => Limits with { OutputPrimitiveCapacity = 63 },
-            "shared-memory" => Limits with { MaxSharedMemoryBytes = 9491 },
+            "shared-memory" => Limits with { MaxSharedMemoryBytes = 9235 },
             _ => Limits,
         };
         Assert.Null(Create(Banks(), limits, limit == "subgroup" ? 16u : 32u));
@@ -89,7 +104,7 @@ public sealed class MeshDrawPlannerTests
         var limits = Limits with
         {
             MaxInvocations = 32, MaxWorkGroupSizeX = 32,
-            OutputVertexCapacity = 64, OutputPrimitiveCapacity = 64, MaxSharedMemoryBytes = 9492,
+            OutputVertexCapacity = 64, OutputPrimitiveCapacity = 64, MaxSharedMemoryBytes = 9236,
             MaxGroupCountX = 17, MaxGroupCountY = 23, MaxGroupTotalCount = 101,
         };
         var plan = Assert.IsType<MeshDrawPlan>(Create(Banks(), limits));

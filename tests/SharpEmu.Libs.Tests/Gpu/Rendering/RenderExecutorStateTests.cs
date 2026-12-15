@@ -56,6 +56,63 @@ public sealed class RenderExecutorStateTests : IDisposable
     }
 
     [Theory]
+    [InlineData(ChannelLayout.Bits5_6_5, 13, 0)]
+    [InlineData(ChannelLayout.Bits5_5_5_1, 0, 14)]
+    public void ConstantColorBlendUsesThePackedTargetsComponentOrder(ChannelLayout layout, byte source, byte destination)
+    {
+        var banks = Banks();
+        banks.Context.BlendColor = new() { Red = 0.125f, Green = 0.25f, Blue = 0.75f, Alpha = 0.5f };
+        banks.Context.BlendControls[0] = new() { Enable = true, ColorSourceFactor = source, ColorDestinationFactor = destination };
+        banks.Context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64, layout: layout);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+        var packed = Assert.Single(_host.DynamicStates);
+        Assert.Equal((0.75f, 0.25f, 0.125f, 0.5f), (packed.BlendRed, packed.BlendGreen, packed.BlendBlue, packed.BlendAlpha));
+
+        banks.Context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64);
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        _executor.DrawIndexed(2, banks, Indexed(3));
+        var rgba = _host.DynamicStates[1];
+        Assert.Equal((0.125f, 0.25f, 0.75f, 0.5f), (rgba.BlendRed, rgba.BlendGreen, rgba.BlendBlue, rgba.BlendAlpha));
+    }
+
+    [Theory]
+    [InlineData(13, 0.25f, 0.75f, 0.5f, 0.125f)]
+    [InlineData(19, 0.125f, 0.25f, 0.75f, 0.5f)]
+    public void BlendConstantsDistinguishComponentColorFromScalarAlpha(byte factor, float r, float g, float b, float a)
+    {
+        var banks = Banks();
+        var target = RegisterWords.Color(ColorBase, 64, 64, layout: ChannelLayout.Bits5_5_5_1);
+        banks.Context.ColorTargets[0] = target with { Info = target.Info | (2u << 11) };
+        banks.Context.BlendColor = new() { Red = 0.125f, Green = 0.25f, Blue = 0.75f, Alpha = 0.5f };
+        banks.Context.BlendControls[0] = new() { Enable = true, SeparateAlpha = false, ColorSourceFactor = factor };
+        var state = DrawAndTakeState(banks);
+        Assert.Equal((r, g, b, a), (state.BlendRed, state.BlendGreen, state.BlendBlue, state.BlendAlpha));
+    }
+
+    [Theory]
+    [InlineData(0xFFu, 0x0Fu, 0, false, 0.75f)] // No export to the identity target.
+    [InlineData(0xFFu, 0xFFu, 2, false, 0.75f)] // MIN ignores both factors.
+    [InlineData(0xFFu, 0xFFu, 3, false, 0.75f)] // MAX ignores both factors.
+    [InlineData(0xFFu, 0xFFu, 0, true, 0.75f)]  // Blend bypass.
+    [InlineData(0x2Fu, 0xFFu, 0, false, 0.75f)] // Both targets agree on green.
+    [InlineData(0x1Fu, 0xFFu, 0, false, 0.125f)] // Only host red has two different requirements.
+    public void ConstantColorBlendMergesOnlyChannelsUsedByBothTargets(uint mask, uint exports, byte function, bool bypass, float expectedRed)
+    {
+        var banks = Banks();
+        banks.Context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64, layout: ChannelLayout.Bits5_5_5_1);
+        var second = RegisterWords.Color(SecondColorBase, 64, 64);
+        banks.Context.ColorTargets[1] = second with { Info = second.Info | (bypass ? 1u << 16 : 0) };
+        banks.Context.RenderTargetMask = mask;
+        banks.Context.ShaderInterface.ColorShaderMask = 0xFF;
+        banks.Context.BlendColor = new() { Red = 0.125f, Green = 0.25f, Blue = 0.75f, Alpha = 0.5f };
+        banks.Context.BlendControls[0] = new() { Enable = true, ColorSourceFactor = 13 };
+        banks.Context.BlendControls[1] = new() { Enable = true, ColorDestinationFactor = 14, ColorFunction = function };
+        _pipelines.Graphics = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = exports }));
+        var state = DrawAndTakeState(banks);
+        Assert.Equal((expectedRed, 0.25f, 0.125f, 0.5f), (state.BlendRed, state.BlendGreen, state.BlendBlue, state.BlendAlpha));
+    }
+
+    [Theory]
     [InlineData(false, 0.5f, 0.5f, 0f, 1f)]
     [InlineData(true, 0.5f, 0.5f, 0.5f, 1f)]
     [InlineData(false, -0.5f, 0.5f, 1f, 0f)]
@@ -84,6 +141,31 @@ public sealed class RenderExecutorStateTests : IDisposable
             : (state.ViewportMaxDepth + state.ViewportMinDepth) / 2f;
         Assert.Equal(depthScale, hostScale);
         Assert.Equal(depthOffset, hostOffset);
+    }
+
+    [Theory]
+    [InlineData(-10000f, 10000f, 0u, -10000f, 10000f)]
+    [InlineData(1f, 0.25f, 0u, 0.25f, 1f)]
+    [InlineData(0f, 1f, 0x0001_0000u, -float.MaxValue, float.MaxValue)]
+    public void DynamicState_ClampsDepthToTheGuestViewportBounds(
+        float zMin, float zMax, uint renderOverride, float expectedMinimum, float expectedMaximum)
+    {
+        var banks = Banks();
+        banks.Context.ScreenViewport.Primary.MinDepth = zMin;
+        banks.Context.ScreenViewport.Primary.MaxDepth = zMax;
+        banks.Context.DepthRenderOverride = DepthRenderOverrideRegisters.Decode(renderOverride);
+
+        var state = DrawAndTakeState(banks);
+
+        Assert.Equal((expectedMinimum, expectedMaximum), (state.DepthClampMin, state.DepthClampMax));
+    }
+
+    [Fact]
+    public void ClearedContext_HasDepthBoundsZeroToOne()
+    {
+        var viewport = new ScreenViewportRegisters().Primary;
+
+        Assert.Equal((0f, 1f), (viewport.MinDepth, viewport.MaxDepth));
     }
 
     [Fact]
@@ -557,12 +639,33 @@ public sealed class RenderExecutorStateTests : IDisposable
     }
 
     [Fact]
-    public void Attachments_SingleSampleColorWithMultisampledDepthIsFatal()
+    public void Attachments_SingleSampleColorWithMultisampledDepthSubstitutesWithoutTheExtensions()
     {
         var banks = Banks(withDepth: true);
         banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 2);
-        var fatal = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(1, banks, Indexed(3)));
-        Assert.Contains("color=1 depth=4", fatal.Message);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal(1, _host.MixedSampleFallbackPreparations);
+        Assert.Equal(1u, rendering.SubstitutedColorSamples);
+        Assert.Equal(0u, rendering.ColorSamples);
+        Assert.Equal(4u, rendering.Samples);
+        Assert.Equal(1u, rendering.ColorAttachmentCount);
+    }
+
+    [Fact]
+    public void Attachments_SingleSampleColorWithMultisampledDepthKeepsTheExtensionPathWhenAvailable()
+    {
+        _host.SupportsMixedAttachmentSamples = true;
+        var banks = Banks(withDepth: true);
+        banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 2);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal(0, _host.MixedSampleFallbackPreparations);
+        Assert.Equal(0u, rendering.SubstitutedColorSamples);
+        Assert.Equal(1u, rendering.ColorSamples);
+        Assert.Equal(4u, rendering.Samples);
     }
 
     [Fact]
@@ -692,8 +795,9 @@ public sealed class RenderExecutorStateTests : IDisposable
         },
         { "copy centroid", banks => banks.Context.DepthTarget = banks.Context.DepthTarget with { RenderControl = 1u << 7 }, "renderControl=0x00000080" },
         { "copy sample", banks => banks.Context.DepthTarget = banks.Context.DepthTarget with { RenderControl = 2u << 8 }, "copySample=2" },
-        { "front polygon type", banks => banks.Context.RasterMode = new RasterModeRegisters { FrontPolygonType = 1 }, "type=1" },
-        { "back polygon type", banks => banks.Context.RasterMode = new RasterModeRegisters { BackPolygonType = 3 }, "type=3" },
+        { "front polygon type", banks => banks.Context.RasterMode = new RasterModeRegisters { PolygonMode = 1, FrontPolygonType = 3, BackPolygonType = 3 }, "polyMode=1 front=3 back=3" },
+        { "back polygon type", banks => banks.Context.RasterMode = new RasterModeRegisters { PolygonMode = 1, FrontPolygonType = 2, BackPolygonType = 5, CullBack = true }, "polyMode=1 front=2 back=5" },
+        { "mixed polygon types", banks => banks.Context.RasterMode = new RasterModeRegisters { PolygonMode = 1, FrontPolygonType = 1, BackPolygonType = 2 }, "polyMode=1 front=1 back=2" },
         { "provoking vertex", banks => banks.Context.RasterMode = new RasterModeRegisters { ProvokingVertexLast = true }, "provoking vertex" },
         { "perspective correction", banks => banks.Context.RasterMode = new RasterModeRegisters { PerspectiveCorrectionDisable = true }, "perspective correction" },
         { "inverted slices", banks => banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { View = 2 }, "start=2 last=0" },

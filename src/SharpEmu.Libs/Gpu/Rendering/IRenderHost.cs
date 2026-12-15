@@ -35,7 +35,18 @@ public readonly record struct ColorAttachmentAcquisition(
     GpuImageHandle View,
     uint Samples,
     bool MetadataClear,
-    GpuClearColor MetadataClearValue);
+    GpuClearColor MetadataClearValue)
+{
+    // Upstream types these as the Vulkan image cache's PackedColorBinding and CachedImage, which live in the Vulkan backend
+    // assembly here: the shared recorder only passes them through to RenderingAttachment, so they are backend-owned
+    // objects. Packed is the proxy binding of a packed color format the backend cannot attach directly (null otherwise),
+    // and PackedEncoding its shared part, which the recorder converts the clear with.
+    public object? Packed { get; init; }
+    internal PackedColorTarget? PackedEncoding { get; init; }
+
+    // The image the view belongs to.
+    public object? Backing { get; init; }
+}
 
 public readonly record struct DepthAttachmentAcquisition(GpuImageHandle View, uint Samples, bool MetadataClear);
 
@@ -92,7 +103,10 @@ public readonly record struct DynamicDrawState(
     uint DepthCountControl = 0,
     // The stencil operations and compares of front- and back-facing triangles (DB_STENCIL_CONTROL, DB_DEPTH_CONTROL).
     StencilOperations FrontStencilOperations = default,
-    StencilOperations BackStencilOperations = default);
+    StencilOperations BackStencilOperations = default,
+    // The guest's depth clamp range (Vulkan: VK_EXT_depth_clamp_control); the defaults leave [0, 1].
+    float DepthClampMin = 0f,
+    float DepthClampMax = 1f);
 
 // The host-side descriptors of one shader stage, prepared before the draw or dispatch records.
 public interface IPreparedBindings
@@ -124,6 +138,8 @@ public interface IRenderHost
 
     void EndComputeImageSnapshot(int sequence, IPreparedBindings bindings) { }
 
+    void TraceComputeInputs(in ShaderStageResources stage, ulong indirectArguments, uint groupsX, uint groupsY, uint groupsZ) { }
+
     void EndImageSnapshot(int sequence, ReadOnlySpan<ColorTargetState> targets) { }
 
     // Records a draw's color-target base for the image-clear trace; see docs/image-clear-tracing.md.
@@ -151,6 +167,20 @@ public interface IRenderHost
 
     bool SupportsTessellation => false;
 
+    bool SupportsLastProvokingVertex => false;
+
+    // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
+    bool SupportsShaderStencilExport => false;
+
+    // A draw may bind color attachments with fewer samples than its depth attachment
+    // (VK_NV_framebuffer_mixed_samples or VK_AMD_mixed_attachment_samples).
+    bool SupportsMixedAttachmentSamples => false;
+
+    // Called before the attachments of a draw whose one-sample color attachments pair with a multisample depth attachment on a
+    // device without SupportsMixedAttachmentSamples: the host draws the scope through multisample temporaries
+    // (RenderingState.SubstitutedColorSamples). A host that cannot refuses here, before the draw consumes any state.
+    void PrepareMixedSampleFallback() { }
+
     IImageFormatSupport FormatSupport { get; }
 
     // True while a command buffer is recording.
@@ -166,6 +196,7 @@ public interface IRenderHost
     ulong ClampMappedSize(ulong address, ulong size);
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
+    ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref GpuExtent2D extent, bool exactFormat);
 
     void BindRenderTarget(ResourceSlotIdentifier image);
 
@@ -454,6 +485,9 @@ public interface IRenderHost
     // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback.
     IIndirectDispatchArguments? PrepareIndirectDispatchArguments(ulong argumentsAddress) => null;
 
+    internal IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>
+        throw new NotSupportedException("The render host cannot bind fetched indirect arguments.");
+
     // Records the command from prepared arguments without acquiring more guest resources; the group counts are
     // permuted to the pipeline's physical axis order as for TryDispatchIndirect(ulong, ...).
     bool TryDispatchIndirect(IIndirectDispatchArguments arguments, ReadOnlySpan<int> physicalAxisOfLogical) => false;
@@ -564,6 +598,16 @@ public interface IRenderHost
     void NoteKernelFillFallback(string reason) { }
 
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
+
+    void NoteGpuWordCopy(ulong destination, ulong size) { }
+    void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
+    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
+
+    // A dispatch proven to write every byte of the range (a compute fill or copy the host did not take) is about to run: the
+    // images entirely inside the range take its bytes, those with GPU writes of their own too.
+    void NoteWholeWrite(ulong address, ulong size)
+    {
+    }
 
     Exception Fatal(string message);
 }

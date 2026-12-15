@@ -69,6 +69,12 @@ public static partial class AgcExports
         void NoteKnownWrite(KnownGpuWrite known, long sequence)
         {
         }
+
+        // A metadata (DCC/HTILE/CMASK) clear, fill or copy at this sequence; a later sample of that range waits for it.
+        // The Vulkan command thread records these (LatestPendingMetadataWrite); the Metal deferred thread does not yet.
+        void NoteMetadataWrite(long sequence, ulong address, ulong size)
+        {
+        }
     }
 
     // The snapshots the submit-time prepass captured for one submission.
@@ -248,6 +254,7 @@ public static partial class AgcExports
             }
         }
 
+        internal IndirectArgumentWindow? IndirectArguments => _executor?.IndirectArguments;
         internal PendingGpuWrites? PendingWrites => _executor?.PendingWrites;
 
         // The context bank of the queue whose slice runs now; the Metal host rebuilds its records from it.
@@ -273,21 +280,21 @@ public static partial class AgcExports
         private static void RecordKnownColorTargets(SubmittedDcbState state, RegisterBanks banks)
         {
             var stamp = banks.Stamp(RegisterStamp.ColorTargets);
-            if (stamp == state.KnownColorTargetsStamp)
-            {
-                return;
-            }
-
-            state.KnownColorTargetsStamp = stamp;
+            if (stamp != 0 && stamp == state.KnownColorTargetStamp) return;
+            // The mask and all slot words share this stamp. Publish it only after updating the whole table.
+            state.KnownColorTargetStamp = 0;
             var context = banks.Context;
-            for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
+            uint mask = context.RenderTargetMask;
+            for (int slot = 0; mask != 0; slot++, mask >>= 4)
             {
-                var words = context.ColorTargets[slot];
-                if (words.BaseAddress != 0 && context.RenderTargetMaskForSlot(slot) != 0)
+                if ((mask & 0xf) == 0) continue;
+                ref readonly var words = ref context.ColorTargets[slot];
+                if (words.BaseAddress != 0)
                 {
                     state.KnownColorTargets[words.BaseAddress] = words;
                 }
             }
+            state.KnownColorTargetStamp = stamp;
         }
 
         private sealed record PendingDraw : DeferredWork
@@ -457,7 +464,46 @@ public static partial class AgcExports
                     sink.NoteKnownWrite(known, record.Sequence);
                 }
 
-                sink.EnqueueDeferred(new ResolvedDispatchWork(record), isDraw: false);
+                owner._executor!.StartComputePipeline(record);
+                var sequence = sink.EnqueueDeferred(new ResolvedDispatchWork(record), isDraw: false);
+                if (!record.Skipped)
+                {
+                    NoteMetadataWrites(sink, record, sequence);
+                }
+            }
+
+            private static void NoteMetadataWrites(IDeferredWorkSink sink, ResolvedDispatch record, long sequence)
+            {
+                if (record.ImageClear is { } clear)
+                {
+                    sink.NoteMetadataWrite(sequence, clear.Descriptor.Address, clear.Size);
+                }
+
+                if (record.ConstantFill is { } fill)
+                {
+                    sink.NoteMetadataWrite(sequence, fill.Address, fill.Size);
+                }
+
+                if (record.BoundedFill is { } bounded)
+                {
+                    sink.NoteMetadataWrite(sequence, bounded.Address, bounded.Size);
+                }
+
+                if (record.BoundedCopy is { } copy)
+                {
+                    sink.NoteMetadataWrite(sequence, copy.Destination, copy.Words * sizeof(uint));
+                }
+
+                if (record.MetadataClear is { } probes)
+                {
+                    foreach (var probe in probes)
+                    {
+                        if (probe.Written)
+                        {
+                            sink.NoteMetadataWrite(sequence, probe.Address, probe.Size);
+                        }
+                    }
+                }
             }
         }
 
@@ -784,6 +830,7 @@ public static partial class AgcExports
 
             if (_resolvePool is { } pool && producing && _executor.DrawHasTargets(banks) && DrawKnownNotToWrite(banks))
             {
+                _executor.PrepareDeferredTargetWrites(banks);
                 var deferStarted = DcbParseProfile.Begin();
                 DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments);
                 DcbParseProfile.RecordDraw(deferStarted);
@@ -872,6 +919,7 @@ public static partial class AgcExports
             _activeCommandStreamHost = _host;
             var state = GetQueueState(queueId);
             state.AttachInterpreter(interpreter);
+            if (_executor is not null) _executor.IndirectArguments = interpreter.IndirectArguments;
             state.ActiveSubmissionId = submissionId;
             var snapshots = geometrySnapshots as SubmittedGeometrySnapshots;
             state.ActiveIndexSnapshots = snapshots?.IndexSnapshots;
@@ -936,7 +984,12 @@ public static partial class AgcExports
                 state.ActiveVertexSnapshots is { Count: > 0 } || state.ActiveIndexSnapshots is { Count: > 0 } ||
                 !_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) ||
                 !known.Group || known.Registrations != ShaderHeaderRegistry.Registrations ||
-                !(whole ? _executor.CanGroupIndexedConcurrently(banks, in first) : _executor.CanGroupIndexed(banks, in first))) return false;
+                // The whole-draw host checks on this thread without touching the executor's target state; the
+                // resolve-pool host also enters the run's targets in the indirect-arguments write interval, as DeferDraw does.
+                !(whole
+                    ? _executor.CanGroupIndexedConcurrently(banks, in first)
+                    : _executor.CanGroupIndexed(banks, in first) &&
+                      _executor.PrepareDeferredTargetWrites(banks, first.IndirectArgumentsAddress))) return false;
             Diagnostics.DispatchRunTally.NoteDraw();
             RecordIndexedDrawState(in first);
             var run = offsets.ToArray();

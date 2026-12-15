@@ -9,9 +9,9 @@ internal static class GameLibraryCache
     internal static List<GameEntry> Load(IReadOnlyList<string> folders) => GameCatalogCache.Load(folders)
         .Select(game => new GameEntry(game.Name, game.TitleId, game.Version, game.Path,
             game.SizeBytes, game.CoverPath, game.BackgroundPath, game.CompatibilityMode,
-            game.NeedsInstall, game.SupportsPs5Pro)).ToList();
+            game.SupportsPs5Pro, game.IsHomebrew)).ToList();
     internal static void Save(IReadOnlyList<string> folders, IReadOnlyList<GameEntry> games) =>
         GameCatalogCache.Save(folders, games.Select(game => new CatalogGame(game.Name, game.TitleId,
             game.Version, game.Path, game.SizeBytes, game.CoverPath, game.BackgroundPath, game.CompatibilityMode,
-            game.NeedsInstall, game.SupportsPs5Pro)).ToArray());
+            game.SupportsPs5Pro, game.IsHomebrew)).ToArray());
 }

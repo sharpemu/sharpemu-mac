@@ -96,11 +96,10 @@ public static class StageStaticKey
         key.Add(Bit(info.PositionY));
         key.Add(Bit(info.PositionZ));
         key.Add(Bit(info.PositionW));
-        key.Add(Bit(info.FrontFace));
-        key.Add(Bit(info.FrontFaceAllBits));
+        key.Add(info.FrontFaceFlags);
         key.Add(Bit(info.NoPerspective));
         key.Add(Bit(info.KillEnable));
-        key.Add(Bit(info.DepthExportEnable));
+        key.Add(info.DepthStencilExportFlags);
         key.Add(Bit(info.SampleMaskExportEnable));
         key.Add(Bit(info.StencilExportEnable));
         key.Add(info.DepthExportFormat is { } depthFormat ? (uint)depthFormat : uint.MaxValue);
@@ -152,6 +151,11 @@ public static class StageStaticKey
         if (info.Geometry.TaskLaunched)
         {
             key.Add(TaskLaunchedMark);
+        }
+
+        if (info.Geometry.ExportRingItemSize is { } size && size != 4u)
+        {
+            key.Add(size);
         }
     }
 

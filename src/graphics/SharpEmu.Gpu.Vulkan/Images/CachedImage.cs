@@ -115,12 +115,18 @@ public sealed unsafe partial class CachedImage : IDisposable
     // Set when the image is deleted while descriptor set 1 still holds its view; frees the slot after the current tick.
     // The heap runs it once it has rewritten the last element that names the image.
     public Action? DeferredErase;
+    // Counts backing exchanges: a view made before one belongs to the backing the exchange retired.
+    internal int BackingGeneration;
+    // Set when an exchange retires a backing while descriptor set 1 still holds a view of it; frees that backing after the
+    // current tick. The heap runs it once every element that names the image holds a view of the new backing.
+    internal Action? DeferredBackingRelease;
     public bool Registered;
     public uint QueryEpoch;
     public ulong WatchBegin;
     public ulong WatchEnd;
     public ResourceSlotIdentifier DepthOwner;
     public ulong LastAccessTick;
+    internal int GuestUploadCount;
     public int RecencyEntryIndex;
     // The frame of the use before the last one (collection ticks), or ulong.MaxValue for none. An image used in each of the
     // two frames before the current one is a recurring alias, which an overlapping request keeps registered.
@@ -134,7 +140,8 @@ public sealed unsafe partial class CachedImage : IDisposable
     public bool DimensionTwinStale;
 
     public CachedImage(GpuDeviceInfo device, SubmissionScheduler scheduler, IGuestBackedSpace guestBacking, in ImageDescription description,
-        ImageBackingPool? pool = null, Action? reportAllocationFailure = null, bool deviceLocalOnly = false)
+        ImageBackingPool? pool = null, Action? reportAllocationFailure = null, bool multisampleStorage = false,
+        bool deviceLocalOnly = false)
     {
         _device = device;
         _scheduler = scheduler;
@@ -156,7 +163,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         Backing.MipLevels = Math.Min(Description.Resources.Levels, MipChainLevels(Backing.ImageType, Backing.Extent));
         Backing.Samples = Description.Samples;
         Backing.Flags = CreateFlags(Description);
-        Backing.Usage = UsageFlags(device, Description);
+        Backing.Usage = UsageFlags(device, Description, multisampleStorage);
 
         var create = new ImageCreateInfo
         {
@@ -385,7 +392,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         return flags;
     }
 
-    private static ImageUsageFlags UsageFlags(GpuDeviceInfo device, in ImageDescription description)
+    private static ImageUsageFlags UsageFlags(GpuDeviceInfo device, in ImageDescription description, bool multisampleStorage)
     {
         var features = device.GetFormatProperties(description.PixelFormat.ToVk()).OptimalTilingFeatures;
         var usage = ImageUsageFlags.TransferSrcBit | ImageUsageFlags.TransferDstBit;
@@ -423,13 +430,23 @@ public sealed unsafe partial class CachedImage : IDisposable
             storageFeatures = device.GetFormatProperties(uintFormat.ToVk()).OptimalTilingFeatures;
         }
 
-        if (description.Samples == 1 && (storageFeatures & FormatFeatureFlags.StorageImageBit) != 0)
+        // A multisampled image stores samples only on a device that can, and only when it is not a color target or
+        // is a packed-color proxy that asks for it.
+        var canStoreSamples = description.Samples == 1 || (device.StorageImageMultisampleSupported &&
+            (multisampleStorage || (features & FormatFeatureFlags.ColorAttachmentBit) == 0));
+        if (canStoreSamples && (storageFeatures & FormatFeatureFlags.StorageImageBit) != 0)
         {
             usage |= ImageUsageFlags.StorageBit;
         }
 
         return usage;
     }
+
+    // This native R8 image holds the resolved stencil aspect saved when its depth target split.
+    internal bool HoldsSplitStencil;
+
+    // The target of the other kind kept apart over the same memory (GuestImageCache.KeepsTargetAliasApart).
+    internal CachedImage? KeptAlias;
 
     public void AssociateDepth(ResourceSlotIdentifier depthImage) => DepthOwner = depthImage;
 
@@ -455,7 +472,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
         else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
         {
-            _maybeCpuDirty = true;
+            // A definitely dirty image is uploaded again whatever its hash says; a maybe-dirty mark on top of it
+            // would send the next refresh down the hash path and skip that upload.
+            if (!_cpuDirty)
+            {
+                _maybeCpuDirty = true;
+            }
         }
         else
         {
@@ -538,8 +560,15 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     private static long _gpuWriteCounter;
 
+    // The newest GPU write sequence handed out so far, to every image.
+    internal static long CurrentGpuWriteSequence => Volatile.Read(ref _gpuWriteCounter);
+
     // Orders GPU writes between images; bumped whenever an acquire lets the GPU write this image.
     public long GpuWriteSequence { get; private set; }
+
+    private ImageReadbackOwnership? _readbackOwnership;
+    internal ImageReadbackOwnership ReadbackOwnership =>
+        _readbackOwnership ??= new(Description.Data, GpuWriteSequence);
 
     // The write sequence of the mip tail block image last copied into this chain's tail mips.
     public long MergedTailSequence;
@@ -548,11 +577,40 @@ public sealed unsafe partial class CachedImage : IDisposable
     // The image keeps its contents, but they are no longer known to be newer than the buffer's.
     public bool RawWriteAfterGpuWrite { get; private set; }
 
-    public void MarkRawWriteAfterGpuWrite() => RawWriteAfterGpuWrite = true;
+    // The GPU write sequence at the last such write: only later writes replace what it may have changed.
+    private long _rawWriteSequence;
 
-    public void MarkGpuModified()
+    public void MarkRawWriteAfterGpuWrite()
     {
-        RawWriteAfterGpuWrite = false;
+        RawWriteAfterGpuWrite = true;
+        _rawWriteSequence = Interlocked.Read(ref _gpuWriteCounter);
+    }
+
+    private bool EveryLayerWrittenSinceRawWrite()
+    {
+        if (_layerWriteSequences is not { } written)
+        {
+            return GpuWriteSequence > _rawWriteSequence;
+        }
+
+        foreach (var sequence in written)
+        {
+            if (sequence <= _rawWriteSequence)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public void MarkGpuModified() => MarkGpuModified(packedAttachment: false);
+
+    // A write of some layers (a target view's layers, a DCC clear of one layer) dates those layers alone. A bind that writes
+    // nothing (a read-only depth test) keeps the write order (advanceOrder false).
+    internal void MarkGpuModified(bool packedAttachment, uint firstLayer = 0, uint layerCount = uint.MaxValue, bool advanceOrder = true)
+    {
+        if (!packedAttachment) SyncedColor = null;
         _gpuModified = true;
         TouchResidency();
         if (DimensionTwin is { } twin)
@@ -561,9 +619,48 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
 
         _bufferHoldsGpuContents = false;
-        GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+        if (advanceOrder)
+        {
+            var before = GpuWriteSequence;
+            GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+            NoteLayerWrite(before, firstLayer, layerCount);
+            if (RawWriteAfterGpuWrite && EveryLayerWrittenSinceRawWrite())
+            {
+                RawWriteAfterGpuWrite = false;
+            }
+        }
+
+        _readbackOwnership = null;
         _guestPieceHashes = null;
         HeapChanged?.Invoke(this);
+    }
+
+    // The GPU write sequence of each layer (array layer, or depth slice of a volume), from the first write that covered only
+    // some of them; until then GpuWriteSequence dates every layer. A DCC fast clear of one layer compares that layer's writes
+    // with its keys (GuestImageCache.MaterializeDccClear).
+    private long[]? _layerWriteSequences;
+
+    internal long LayerWriteSequence(uint layer) =>
+        _layerWriteSequences is { } written && layer < (uint)written.Length ? written[layer] : GpuWriteSequence;
+
+    private void NoteLayerWrite(long before, uint first, uint count)
+    {
+        var layers = Description.IsVolume ? Description.Extent.Depth : Description.Resources.Layers;
+        if (layers <= 1 || first >= layers || count == 0 || (first == 0 && count >= layers))
+        {
+            // A write of every layer keeps the array, so an image written by layer is not given a new one each time.
+            if (_layerWriteSequences is { } all && all.Length == layers) Array.Fill(all, GpuWriteSequence);
+            else _layerWriteSequences = null;
+            return;
+        }
+
+        if (_layerWriteSequences is not { } written || written.Length != layers)
+        {
+            written = _layerWriteSequences = new long[layers];
+            Array.Fill(written, before);
+        }
+
+        written.AsSpan((int)first, (int)Math.Min(count, layers - first)).Fill(GpuWriteSequence);
     }
 
     public void ClearGpuModified() => _gpuModified = false;
@@ -597,13 +694,25 @@ public sealed unsafe partial class CachedImage : IDisposable
         ? GuestRangeOverlap.Pages(Description.Data.Address, Description.Data.Size, address, size)
         : GuestRangeOverlap.Bytes(Description.Data.Address, Description.Data.Size, address, size);
 
+    // The guest range whose CPU writes change this image: the levels it holds. A streamed texture's whole
+    // chain (Description.Data) is its identity, but the rest of it lies in memory its neighbours own.
+    public GuestSpan WatchedRange => Description.HeldGuestRange;
+
+    public bool WatchedOverlaps(ulong address, ulong size, bool pages = false)
+    {
+        var range = WatchedRange;
+        return pages
+            ? GuestRangeOverlap.Pages(range.Address, range.Size, address, size)
+            : GuestRangeOverlap.Bytes(range.Address, range.Size, address, size);
+    }
+
     public bool GpuOverlaps(ulong address, ulong size) => IsGpuModified && Overlaps(address, size);
 
     public bool SafeToDownload => IsGpuModified && !IsBufferModified && !IsCpuDirty;
 
     public bool IsWatched => WatchBegin != 0 && WatchEnd != 0;
 
-    public ulong AccountedSize => Backing.Exists ? (Description.HeldGuestSize + 1023) & ~1023UL : 0;
+    public ulong AccountedSize => Backing.Exists ? ((Description.HeldGuestSize + 1023) & ~1023UL) + ColorProxyBytes : 0;
 
     // The leading bytes of Description.Data the image's levels read from guest memory. An image of a
     // streamed texture's resident levels reads only the part that holds them; the unmapped rest of
@@ -620,8 +729,8 @@ public sealed unsafe partial class CachedImage : IDisposable
     public ulong HashGuestEdges()
     {
         const ulong pageMask = TrackerLayout.PageBytes - 1;
-        var range = Description.Data;
-        var end = range.Address + GuestReadSize;
+        var range = WatchedRange;
+        var end = Math.Min(range.End, Description.Data.Address + GuestReadSize);
         var headEnd = Math.Min(end, (range.Address + pageMask) & ~pageMask);
         var tailBegin = Math.Max(range.Address, end & ~pageMask);
         var headSize = headEnd - range.Address;
@@ -719,11 +828,13 @@ public sealed unsafe partial class CachedImage : IDisposable
             normalized = normalized with { Format = image.Format.ToNeutral(), Aspect = GpuImageAspect.StencilBit };
         }
 
-        normalized = normalized with { Usage = isStorage ? GpuImageUsage.StorageBit : 0 };
+        // Reinterpreted sampled views need not support the backing's attachment usage.
+        normalized = normalized with { Usage = isStorage ? GpuImageUsage.StorageBit :
+            normalized.Format != image.Format.ToNeutral() ? requested.Usage & (GpuImageUsage.SampledBit | GpuImageUsage.ColorAttachmentBit) : 0 };
         normalized = ClampToHostLevels(normalized, image.MipLevels, Description.Resources.Levels);
         var formatCompatible = normalized.Format != GpuFormat.Undefined && ViewFormatRules.AreImageViewFormatsCompatible(image.Format.ToNeutral(), normalized.Format, image.Flags.ToNeutral());
-        var usageValid = !isStorage || ((image.Usage & ImageUsageFlags.StorageBit) != 0 &&
-            (_device.GetFormatProperties(normalized.Format.ToVk()).OptimalTilingFeatures & FormatFeatureFlags.StorageImageBit) != 0);
+        var usageValid = (normalized.Usage.ToVk() & image.Usage) == normalized.Usage.ToVk() &&
+            (!isStorage || (_device.GetFormatProperties(normalized.Format.ToVk()).OptimalTilingFeatures & FormatFeatureFlags.StorageImageBit) != 0);
         var sliceView = image.ImageType == ImageType.Type3D && normalized.Type is GpuImageViewType.Type2D or GpuImageViewType.Type2DArray;
         var levelsValid = normalized.LevelCount != 0 && normalized.BaseLevel < image.MipLevels && normalized.LevelCount <= image.MipLevels - normalized.BaseLevel;
         var viewLayers = sliceView && levelsValid ? Math.Max(image.Extent.Depth >> (int)normalized.BaseLevel, 1) : image.Layers;
@@ -773,7 +884,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         {
             SType = StructureType.ImageViewUsageCreateInfo,
             PNext = normalized.MinLod > 0 && _device.ImageViewMinLodSupported ? &minLod : null,
-            Usage = isStorage ? image.Usage : image.Usage & ~ImageUsageFlags.StorageBit,
+            Usage = normalized.Usage != 0 ? normalized.Usage : image.Usage & ~ImageUsageFlags.StorageBit,
         };
         var create = new ImageViewCreateInfo
         {
@@ -803,6 +914,12 @@ public sealed unsafe partial class CachedImage : IDisposable
     // Immediate destruction; the owner waits for GPU work before disposing.
     public void Dispose()
     {
+        if (_colorProxies != null)
+            foreach (var proxy in _colorProxies.Values) proxy.Dispose();
+        _colorProxies?.Clear();
+        _packedBindings?.Clear();
+        ColorProxyBytes = 0;
+        SyncedColor = null;
         Volatile.Write(ref _viewSnapshot, []);
         foreach (var cached in Views)
         {
@@ -847,6 +964,11 @@ public sealed unsafe partial class CachedImage : IDisposable
             }
         }
 
+        // Packed-color bindings hold storage views of the old backing, which retire with it: they are rebuilt on the new
+        // backing, and the proxy is refilled from the image's contents on its next use.
+        _packedBindings?.Clear();
+        SyncedColor = null;
+        BackingGeneration++;
         _device.InvalidateDescriptorResources();
         TouchResidency();
         HeapChanged?.Invoke(this);

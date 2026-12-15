@@ -61,6 +61,25 @@ public sealed class App0ArchiveTests : IDisposable
     }
 
     [Fact]
+    public void ArchiveMountProtectsMissingFilesThroughWritableAliases()
+    {
+        const string alias = "/archivetest";
+        KernelMemoryCompatExports.RegisterGuestPathMount(alias, _root);
+        try
+        {
+            var missing = alias + "/new.bin";
+            Assert.True(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath(missing));
+            Assert.True(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath(alias + "/eboot.bin"));
+            App0Archive.Unmount();
+            Assert.False(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath(missing));
+        }
+        finally
+        {
+            KernelMemoryCompatExports.UnregisterGuestPathMount(alias);
+        }
+    }
+
+    [Fact]
     public void AStreamSeeksAndReadsLikeAFile()
     {
         using var stream = App0Archive.OpenRead(Path.Combine(_root, "data", "movies", "intro.bk2"))!;
@@ -214,6 +233,27 @@ public sealed class App0ArchiveTests : IDisposable
         var plain = Path.Combine(_directory, "plain.zar");
         File.WriteAllBytes(plain, Bytes(4096, 5));
         Assert.Null(ZArchiveCache.ExtractMetadata(plain, cacheParent));
+    }
+
+    [Fact]
+    public void ACacheWrittenByAnOlderFormatStartsOver()
+    {
+        var cacheParent = Path.Combine(_directory, "caches");
+        var archivePath = Path.Combine(_directory, "game.zar");
+        var cacheRoot = ZArchiveCache.GetCacheRoot(archivePath, cacheParent);
+        Directory.CreateDirectory(Path.Combine(cacheRoot, "sce_sys"));
+        var stale = Path.Combine(cacheRoot, "sce_sys", "npbind.dat");
+        File.WriteAllBytes(stale, [1, 2, 3]);
+        var archive = new FileInfo(archivePath);
+        File.WriteAllText(Path.Combine(cacheRoot, ".sharpemu-archive"), $"{archive.FullName}|{archive.Length}|{archive.LastWriteTimeUtc.Ticks}");
+
+        Assert.Equal(cacheRoot, ZArchiveCache.Prepare(archivePath, cacheParent));
+        Assert.False(File.Exists(stale));
+
+        Directory.CreateDirectory(Path.Combine(cacheRoot, "sce_sys"));
+        File.WriteAllBytes(stale, [1, 2, 3]);
+        ZArchiveCache.Prepare(archivePath, cacheParent);
+        Assert.True(File.Exists(stale));
     }
 
     [Fact]

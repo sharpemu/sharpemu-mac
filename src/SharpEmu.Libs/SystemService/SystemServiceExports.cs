@@ -384,11 +384,13 @@ public static class SystemServiceExports
 
     // The host has no shell to hand the launch to and the SDK documents no "unsupported"
     // code for it, so the launch calls report the kernel's EOPNOTSUPP like anyps5 does for
-    // the web browser. LoadExec("exit") and the title relaunch are not modelled.
+    // the web browser. LoadExec("exit") and the title relaunch are not modelled here.
+    // Gen4 only: the PS5 export is SystemServiceLoadExecExports.LoadExec, which ends the
+    // application on LoadExec("exit").
     [SysAbiExport(
         Nid = "JoBqSQt1yyA",
         ExportName = "sceSystemServiceLoadExec",
-        Target = Generation.Gen4 | Generation.Gen5,
+        Target = Generation.Gen4,
         LibraryName = "libSceSystemService")]
     public static int SystemServiceLoadExec(CpuContext ctx) =>
         ctx[CpuRegister.Rdi] == 0
@@ -481,7 +483,7 @@ public static class SystemServiceExports
     internal static void ResetForTests()
     {
         Volatile.Write(ref _noticeScreenSkipFlag, 0);
-        Volatile.Write(ref _systemLanguage, 1);
+        ConfigureApplicationInfo(null);
         lock (_eventLock)
             _events.Clear();
     }

@@ -232,6 +232,22 @@ public interface IShaderPipelineProvider
         GetGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList,
             startInstanceUserData);
 
+    // sampleShading: how the draw's pixel program reads its sample inputs (DrawSampleShading). Providers that do not translate
+    // programs ignore it.
+    GraphicsPrograms GetGraphicsPrograms(
+        RegisterBanks banks,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        bool pixelActive,
+        bool depthBound,
+        bool depthAspectBound,
+        bool stencilAspectBound,
+        bool triangleList,
+        int startInstanceUserData,
+        int baseVertexUserData,
+        DrawSampleShading sampleShading) =>
+        GetGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList,
+            startInstanceUserData, baseVertexUserData);
+
     // taskLaunch: an automatic indirect draw launched by the task stage (MeshTaskLaunch). Providers without task launches
     // never see it: the decision is made only while MeshTaskLaunch is active.
     GraphicsPrograms GetMeshGraphicsPrograms(
@@ -399,3 +415,8 @@ public interface IShaderPipelineProvider
 
 /// <summary>See <see cref="IShaderPipelineProvider.ProgramState"/>.</summary>
 public readonly record struct ProgramStateStamp(long ContentEpoch, long DeviceData, long Tables, long Registrations = 0);
+
+// How a draw's pixel program reads its "@ sample" inputs. Mixed: the color attachments hold fewer samples than the draw
+// rasterizes, so the program shades once per pixel and reads no sample id. SampleZero: PixelSampleZero's state, the
+// interpolation at sample 0's programmed location when the guest declares more coverage samples than the host rasterizes.
+public readonly record struct DrawSampleShading(bool Mixed, ulong SampleZero);

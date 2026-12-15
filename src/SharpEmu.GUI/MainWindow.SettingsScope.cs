@@ -57,6 +57,11 @@ public partial class MainWindow
                 ? Localization.Instance.Get("Options.RefreshRate.Automatic")
                 : $"{e.RefreshRate} Hz",
             e => ApplyGameHostMode(null, e.RefreshRate));
+        Add(GameFpsLimitRow, e => e.FpsLimit,
+            e => e.FpsLimit == 0
+                ? Localization.Instance.Get("Options.FpsLimit.Off")
+                : $"{e.FpsLimit} FPS",
+            e => PopulateGameFpsLimits(e.FpsLimit));
         Add(GameScalingModeRow, e => e.ScalingMode, e => Choice(_scalingModeChoices, e.ScalingMode, "Fit"),
             e => GameScalingModeBox.SelectedItem = FindChoice(_scalingModeChoices, e.ScalingMode, "Fit"));
         Add(GameGuestResolutionRow, e => e.GuestDisplayResolution,
@@ -232,7 +237,7 @@ public partial class MainWindow
     /// </summary>
     private async Task LaunchWithVariablesAsync()
     {
-        if (_isRunning || GameList.SelectedItem is not GameEntry { NeedsInstall: false } selected ||
+        if (_isRunning || GameList.SelectedItem is not GameEntry selected ||
             await SelectGameVersionAsync(selected) is not { } game)
         {
             return;

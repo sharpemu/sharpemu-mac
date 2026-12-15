@@ -16,13 +16,13 @@ internal static unsafe partial class VulkanVideoPresenter
         // This partial owns guest GPU submission execution and lifetime.
 
         // Batched submissions each carry up to a frame's worth of work, so a cap of
-        // 8 made draw preparation wait on the GPU once per frame; at 32 a title that
-        // submits a few hundred times a frame still waited about twice a frame, so
-        // the cap is 64. SHARPEMU_MAX_INFLIGHT_SUBMISSIONS overrides it.
+        // 8 made draw preparation wait on the GPU once per frame; at 64 a title that
+        // submits about two hundred times a frame still waited about once a frame, so
+        // the cap is 256. SHARPEMU_MAX_INFLIGHT_SUBMISSIONS overrides it.
         private static readonly int MaxInFlightGuestSubmissions =
             int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_MAX_INFLIGHT_SUBMISSIONS"), out var inFlight) && inFlight > 0
                 ? inFlight
-                : 64;
+                : 256;
         // Scheduler ticks: the last submitted tick and the highest tick known retired.
         private ulong _submitTimeline;
         private ulong _completedTimeline;
@@ -147,6 +147,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            if (_batchDrawCount != 0 && RenderDocCapture.IsAvailable)
+                RenderDocCapture.NoteGuestRenderingSubmission();
+
             _batchOpen = false;
             var resources = _batchResources.ToArray();
             var retireBuffers = _batchRetireBuffers.Count > 0 ? _batchRetireBuffers.ToArray() : [];
@@ -215,7 +218,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _commandStream.NotifyCompletedGpuTick(_scheduler.Timeline.CompletedTick);
-            PublishLodStatistics();
 
             ProcessDeferredTextureDestroys();
         }

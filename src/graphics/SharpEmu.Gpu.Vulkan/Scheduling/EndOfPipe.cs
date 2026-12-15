@@ -94,7 +94,7 @@ public sealed class EndOfPipe
             case EndOfPipeCompletion.Flip:
             {
                 var requestId = signal.CompletionData;
-                scheduler.QueuePriorityCompletionAction(() => _flips.CompleteFlip(requestId));
+                scheduler.QueuePriorityCompletionAction(() => _flips.CompleteFlip(requestId), presentation: signal.Destination is null);
                 return;
             }
 

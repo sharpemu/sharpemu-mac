@@ -164,7 +164,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
             HostAddressRange? startupReservation = adoptStartupAddressReservations
                 ? new HostAddressRange(WindowsGuestAddressReservation.DataStart, WindowsGuestAddressReservation.DataSize)
                 : null;
-            _backedSpace = new GuestSpaceOwner(viewHost, backingBytes, preReserveGuestAddressSpace, startupReservation);
+            _backedSpace = new GuestSpaceOwner(viewHost, backingBytes, preReserveGuestAddressSpace, startupReservation, demandCommitted: true);
             RunBackingSelfTest();
             _splitLayout = SelectSplitLayout(splitLayout);
         }
@@ -1272,6 +1272,28 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         }
     }
 
+    public bool TryGetMappingBounds(ulong address, out ulong begin, out ulong end)
+    {
+        _gate.EnterReadLock();
+        try
+        {
+            if (FindRegion(address, 1) is { } region)
+            {
+                begin = region.VirtualAddress;
+                end = region.VirtualAddress + region.Size;
+                return true;
+            }
+        }
+        finally
+        {
+            _gate.ExitReadLock();
+        }
+
+        begin = 0;
+        end = 0;
+        return false;
+    }
+
     public bool IsBackedRange(ulong address, ulong size)
     {
         // A backed range confirmed from the view snapshot needs no lock; a miss (partly
@@ -1947,6 +1969,55 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
             }
 
             Interlocked.Increment(ref _mappingGeneration);
+            return true;
+        }
+        finally
+        {
+            _gate.ExitWriteLock();
+        }
+    }
+
+    public bool TryAllowExecute(ulong address, ulong size)
+    {
+        if (size == 0 || size > ulong.MaxValue - address)
+        {
+            return false;
+        }
+
+        _gate.EnterWriteLock();
+        try
+        {
+            if (_backedSpace is null)
+            {
+                return true;
+            }
+
+            var end = address + size;
+            var searchStart = 0;
+            var searchEnd = _regions.Count;
+            while (searchStart < searchEnd)
+            {
+                var middle = searchStart + (searchEnd - searchStart) / 2;
+                if (_regions[middle].VirtualAddress <= address)
+                    searchStart = middle + 1;
+                else
+                    searchEnd = middle;
+            }
+
+            for (var index = Math.Max(0, searchStart - 1); index < _regions.Count; index++)
+            {
+                var region = _regions[index];
+                if (region.VirtualAddress >= end)
+                    break;
+                if (!region.IsBackedView || region.IsExecutable ||
+                    region.VirtualAddress + region.Size <= address)
+                    continue;
+                if (!_backedSpace.TryAllowExecute(region.VirtualAddress, region.Size))
+                    return false;
+                region.IsExecutable = true;
+                region.Protection = HostMemory.PAGE_EXECUTE_READWRITE;
+            }
+
             return true;
         }
         finally

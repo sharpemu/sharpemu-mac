@@ -45,6 +45,22 @@ public sealed class ContentUploadArena : IDisposable
     internal int IdentityKeys => _arenas.Sum(arena => arena.IdentityEntries.Count);
     internal int HashKeys => _arenas.Sum(arena => arena.Entries.Count);
     private int _active;
+    private bool _preparing;
+
+    // Preparation can submit its current tick before the draw or dispatch is recorded.
+    private const ulong PendingUse = ulong.MaxValue;
+    private ulong UseTick => _preparing ? PendingUse : _scheduler.CurrentTick;
+
+    internal void BeginPreparation() => _preparing = true;
+
+    internal void EndPreparation()
+    {
+        _preparing = false;
+        foreach (var arena in _arenas)
+        {
+            if (arena.LastUseTick == PendingUse) arena.LastUseTick = _scheduler.CurrentTick;
+        }
+    }
 
     private static readonly ThreadCounter _hits = new();
     private static readonly ThreadCounter _identityHits = new();
@@ -77,7 +93,7 @@ public sealed class ContentUploadArena : IDisposable
             return false;
         }
 
-        var tick = _scheduler.CurrentTick;
+        var tick = UseTick;
         for (var index = 0; index < _arenas.Length; index++)
         {
             var arena = _arenas[(_active + index) % _arenas.Length];
@@ -113,7 +129,7 @@ public sealed class ContentUploadArena : IDisposable
         }
 
         var hash = XxHash3.HashToUInt64(data);
-        var tick = _scheduler.CurrentTick;
+        var tick = UseTick;
         for (var index = 0; index < _arenas.Length; index++)
         {
             var arena = _arenas[(_active + index) % _arenas.Length];

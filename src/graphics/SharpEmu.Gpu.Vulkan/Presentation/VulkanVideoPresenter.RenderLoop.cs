@@ -71,12 +71,25 @@ internal static unsafe partial class VulkanVideoPresenter
                         Volatile.Read(ref _presenterCloseRequested) ||
                         _relay.HasPendingCommands ||
                         (commandThread is not null ? commandThread.HasWork : _vulkanReady && _commandStream.HasPending) ||
-                        HasReadyPresentationLocked())
+                        !PresentationPaused && HasReadyPresentationLocked())
                     {
                         return;
                     }
 
                     var waitMilliseconds = gpuWorkInFlight || _batchDrawCount > 0 ? 1 : 8;
+                    // A rendered flip held for its refresh or the frame limit is presented when it falls
+                    // due, not at the next poll.
+                    if (_pendingGuestImagePresentations.Count > 0 &&
+                        _pendingGuestImagePresentations.Peek() is var head &&
+                        IsPresentationRenderedLocked(in head) &&
+                        VideoOutExports.FlipPresentableAt(head.FlipRequestId,
+                            System.Diagnostics.Stopwatch.GetTimestamp()) is { } due)
+                    {
+                        var ticksPerMillisecond = System.Diagnostics.Stopwatch.Frequency / 1000;
+                        var dueIn = (due - System.Diagnostics.Stopwatch.GetTimestamp() + ticksPerMillisecond - 1) /
+                            ticksPerMillisecond;
+                        waitMilliseconds = (int)Math.Clamp(dueIn, 1, waitMilliseconds);
+                    }
 
                     var waitPhase = _commandStream.HasPending
                         ? RenderPhaseProfile.Phase.IdleBlockedCommands
@@ -155,6 +168,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            // A burst may end at the last pipeline creation. Poll here even when no new pipeline arrives.
+            CheckpointPipelineCache();
+
             // Reuse of a frame slot waits only on that slot's tick, keeping
             // up to MaxFramesInFlight frames pipelined between CPU and GPU.
             var frameSlot = _currentFrameSlot;
@@ -216,6 +232,11 @@ internal static unsafe partial class VulkanVideoPresenter
                                 ? "SDL drawable resize"
                             : "restored SDL window",
                     Result.SuboptimalKhr);
+                return;
+            }
+
+            if (TryPresentPausedFrame())
+            {
                 return;
             }
 
@@ -449,7 +470,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"Unsupported translated guest draw: {presentation.DrawKind}.");
             }
 
-            RecordOverlayLayers(imageIndex, frameSlot);
+            var frameCaptured = RecordFrameCapture(imageIndex);
+            RecordOverlayLayers(imageIndex, frameSlot, presentation.IsHdr);
 
             if (PerfOverlay.DrawOnScreen)
             {
@@ -504,6 +526,11 @@ internal static unsafe partial class VulkanVideoPresenter
             VideoOutBackendServices.ReportPresentedFrame();
             PerfOverlay.RecordPresent();
             RenderPhaseProfile.RecordFrame();
+            if (frameCaptured)
+            {
+                DeliverFrameCapture(frameSlot, presentation.IsHdr);
+            }
+
             if (_swapchainReadbackPending)
             {
                 // Diagnostics read back GPU memory and need this frame done.

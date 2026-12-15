@@ -240,6 +240,7 @@ public sealed partial class RenderExecutor
 
             record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
             record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             if (record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
@@ -303,21 +304,7 @@ public sealed partial class RenderExecutor
             program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null,
             record.MetadataClearCount != 0 || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null || record.ImageClear is not null,
             computeProgram.KnownWrite is not null);
-        StartComputePipeline(record);
         Record(record);
-    }
-
-    // The command thread resolves dispatches ahead of the render workers that record them, so the pipeline's compile
-    // starts here and runs while earlier work is recorded, instead of when the worker reaches the dispatch and waits for
-    // it. A dispatch a decoded clear, fill or copy may stand in for starts nothing, as it may never need the pipeline.
-    private void StartComputePipeline(ResolvedDispatch record)
-    {
-        if (record.MetadataClearCount == 0 && record.ConstantFill is null && record.BoundedFill is null && record.BoundedCopy is null &&
-            record.ImageClear is null && (record.IndirectArgumentsAddress != 0 || record.GpuThreadCounts ||
-                (record.GroupsX != 0 && record.GroupsY != 0 && record.GroupsZ != 0)))
-        {
-            _pipelines.StartComputePipeline(record.Program.Input, record.Program.Program);
-        }
     }
 
     // Whether a direct dispatch runs no group (Dispatch records it skipped).
@@ -385,9 +372,11 @@ public sealed partial class RenderExecutor
 
         record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
         record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-        if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null || record.ImageClear is not null))
+        if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
+                            record.ImageClear is not null || record.MaskedHtileClear is not null))
         {
             _pool.Return(record);
             return null;
@@ -414,8 +403,30 @@ public sealed partial class RenderExecutor
         record.IndirectArgumentsAddress = 0;
         record.GpuThreadCounts = false;
         record.HasStorageWrites = hasStorageWrites;
-        StartComputePipeline(record);
+        if (!serialOnly)
+        {
+            StartComputePipeline(record);
+        }
+
         return record;
+    }
+
+    // A dispatch queued for the render thread, which records dispatches in order and waits for each pipeline it needs,
+    // starts its pipeline's compile when it resolves. The compiles of the dispatches queued behind one that waits for its
+    // module then run on the free compiler slots meanwhile, instead of one at a time as the render thread reaches each.
+    // A dispatch decoded as a fill, copy or clear, which the recorder may consume without its pipeline, or that runs no
+    // group starts nothing. (Every direct dispatch carries metadata probes, which match only when the recorder checks them.)
+    internal void StartComputePipeline(ResolvedDispatch record)
+    {
+        if (!record.Skipped && record.Program is { Available: true, Consumed: false, ImageCopy: null } computeProgram &&
+            record.ConstantFill is null && record.BoundedFill is null && record.BoundedCopy is null && record.ImageClear is null &&
+            (record.IndirectArgumentsAddress != 0 || record.GpuThreadCounts ||
+             (record.GroupsX != 0 && record.GroupsY != 0 && record.GroupsZ != 0)))
+        {
+            // Only a provider that compiles asynchronously starts anything: a synchronous compile here would run before the
+            // dispatch is queued.
+            _pipelines.StartComputePipeline(computeProgram.Input, computeProgram.Program);
+        }
     }
 
     // A program linked with the callees of its hit-group tables can take the driver minutes to compile, and the game
@@ -491,6 +502,7 @@ public sealed partial class RenderExecutor
             _linkedCompileWaits.TryAdd(program.Hash, (waiting, knownSlow));
             var bound = knownSlow ? Math.Min(LinkedCompileWait, KnownSlowLinkedCompileWait) : LinkedCompileWait;
             using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.ComputePipelineWait))
+            using (SharpEmu.HLE.GuestClockHold.Scope.Begin())
             using (HostCompileStall.Shared.Begin())
             {
                 ready = WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
@@ -844,6 +856,46 @@ public sealed partial class RenderExecutor
     private const uint Format32SInt = 21;
     private const uint Format32Float = 22;
     private const ulong DescriptorAddressMask = 0x0000_FFFF_FFFF_FFFFul;
+
+    internal static HtileDepthClear? DecodeMaskedHtileClear(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
+    {
+        if (input.Stage.Program is not { UserDataBase: 0, HtileMaskShader: { } shader } program ||
+            shader.GroupRegister != input.WorkgroupRegister || !input.GroupIdX || input.GroupIdY || input.GroupIdZ || input.ThreadIdCount < 1 ||
+            input.ThreadsX != 64 || input.ThreadsY != 1 || input.ThreadsZ != 1 || groupsY != 1 || groupsZ != 1)
+        {
+            return null;
+        }
+
+        var userData = input.Stage.Resources.UserData;
+        var userCount = Math.Min(program.UserDataCount, (uint)userData.Length);
+        if (shader.AddressRegister + 1 >= userCount || shader.KeepRegister >= userCount || shader.ValueRegister >= userCount)
+        {
+            return null;
+        }
+
+        var address = userData[(int)shader.AddressRegister] | ((ulong)userData[(int)shader.AddressRegister + 1] << 32);
+        var value = userData[(int)shader.ValueRegister];
+        var keep = userData[(int)shader.KeepRegister];
+        var threads = (initiator & DispatchInitiatorUseThreadDimensions) != 0 ? groupsX : (ulong)groupsX * input.ThreadsX;
+        var size = threads * (4 * sizeof(uint));
+        // HTILE packs the depth range above bits 4..11. A depth-only clear preserves all of those
+        // stencil/VRS bits; a combined fast clear writes the stencil clear code and preserves bits 10..11.
+        // Both encodings below have ZMASK = 0 and an endpoint Z range.
+        const ulong blockSize = 0x8000;
+        var depthWord = (keep, value) switch
+        {
+            (0x00000ff0, 0x00000000 or 0xfffc0000) => value,
+            (0x00000c00, 0x000000f0 or 0xfffc00f0) => value & ~0x000000f0u,
+            _ => uint.MaxValue,
+        };
+        if (depthWord == uint.MaxValue || address == 0 || size == 0 ||
+            size > 1UL << 32 || (address | size) % blockSize != 0 || address > DescriptorAddressMask || size - 1 > DescriptorAddressMask - address)
+        {
+            return null;
+        }
+
+        return new HtileDepthClear(address, size, depthWord == 0xfffc0000 ? 1f : 0f);
+    }
 
     private KernelFillCandidate? DecodeBoundedFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {

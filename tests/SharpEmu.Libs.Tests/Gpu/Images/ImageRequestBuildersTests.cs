@@ -18,6 +18,21 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
 {
     private const ulong Base = 0x1_0000_0000;
 
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    [InlineData(3u)]
+    public void LinearMultisampleTextureIsRejected(uint logSamples)
+    {
+        using var fatal = new FatalScope();
+        uint[] Words(GuestTileMode mode) => RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm,
+            256, 256, GuestImageType.Color2DMsaa, mode, lastLevel: logSamples, maxMip: logSamples);
+        var shape = Sampled2D with { Multisampled = true };
+        Assert.Throws<SchedulerFatalException>(() => ImageRequestBuilders.Texture(Words(GuestTileMode.Linear), shape));
+        Assert.Equal(1u << (int)logSamples,
+            ImageRequestBuilders.Texture(Words(GuestTileMode.RenderTarget), shape).Request.Description.Samples);
+    }
+
     [Fact]
     public void InvalidTextureLayerReportsDescriptorAndShaderContext()
     {
@@ -87,6 +102,32 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Equal(GpuFormat.R32G32Uint, placeholder.Description.PixelFormat);
         Assert.Equal(GpuFormat.R32G32Uint, placeholder.View.Format);
         Assert.Equal(8u, placeholder.Description.BytesPerBlock);
+    }
+
+    // The hardware addresses a texture by its T#'s type: a 2D instruction reads a linear 1D texture's single row, and a 1D
+    // instruction a linear 2D texture one texel high, so the image is made in the dimension the shader reads it by.
+    [Theory]
+    [InlineData(GuestImageType.Color1D, false)]
+    [InlineData(GuestImageType.Color2D, true)]
+    public void LinearSingleRowTextureTakesTheDimensionItIsReadBy(GuestImageType type, bool oneDimensional)
+    {
+        var words = RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 13, 1, type);
+        var request = ImageRequestBuilders.Texture(words, Sampled2D with { OneDimensional = oneDimensional }).Request;
+        Assert.Equal(oneDimensional ? GuestImageType.Color1D : GuestImageType.Color2D, request.Description.Type);
+        Assert.Equal(oneDimensional ? GpuImageViewType.Type1D : GpuImageViewType.Type2D, request.View.Type);
+        Assert.Equal(13u, request.Description.Extent.Width);
+        Assert.Equal(1u, request.Description.Extent.Height);
+    }
+
+    // A texture more than one row high, or a tiled one, keeps its T#'s type: its rows are not one linear run.
+    [Fact]
+    public void TallOrTiledTexturesKeepTheirOwnType()
+    {
+        var tall = RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 16, 16, GuestImageType.Color2D);
+        Assert.Equal(GuestImageType.Color2D,
+            ImageRequestBuilders.Texture(tall, Sampled2D with { OneDimensional = true }).Request.Description.Type);
+        var tiled = RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 1, GuestImageType.Color1D, GuestTileMode.Standard64KB);
+        Assert.Equal(GuestImageType.Color1D, ImageRequestBuilders.Texture(tiled, Sampled2D).Request.Description.Type);
     }
 
     [Theory]
@@ -246,6 +287,24 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     }
 
     [Fact]
+    public void ColorTarget_Standard256BMatchesTheTextureOfItsMemory()
+    {
+        // The Last of Us Part I renders to 256-byte swizzled targets and samples them back as textures.
+        var resolution = ImageRequestBuilders.ColorTarget(RegisterWords.Color(Base, 60, 60, GuestTileMode.Standard256B), 0xF, 0, false);
+        var texture = ImageRequestBuilders.Texture(
+            RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 60, 60, GuestImageType.Color2D, GuestTileMode.Standard256B),
+            Sampled2D).Request.Description;
+
+        Assert.NotNull(resolution);
+        var target = resolution.Value.Request.Description;
+        Assert.Equal(GuestTileMode.Standard256B, target.TileMode);
+        Assert.Equal(new Extent3D(60, 60, 1), target.Extent);
+        Assert.Equal(64UL * 64 * 4, target.Data.Size);
+        Assert.Equal(texture.Data.Size, target.Data.Size);
+        Assert.Equal(texture.Pitch, target.Pitch);
+    }
+
+    [Fact]
     public void ColorTarget_LayeredViewCoversEveryLayer()
     {
         var resolution = ImageRequestBuilders.ColorTarget(RegisterWords.Color(Base, 64, 64, sliceMax: 3), 0xF, 0, false);
@@ -258,6 +317,25 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Equal(0u, request.View.BaseLayer);
         Assert.Equal(4u, request.View.LayerCount);
         Assert.Equal(4 * 16384UL, resolution.Value.BackingSize);
+    }
+
+    [Fact]
+    public void ColorTarget_TwoDimensionalViewDoesNotIncludeTrailingSurfaceLayers()
+    {
+        var words = RegisterWords.Color(Base, 1920, 1080, GuestTileMode.RenderTarget, depth: 1);
+        var one = ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value;
+        var two = ImageRequestBuilders.ColorTarget(words with { View = 1u << 13 }, 0xF, 0, false)!.Value;
+        var later = ImageRequestBuilders.ColorTarget(words with { View = (1u << 13) | 1u }, 0xF, 0, false)!.Value;
+
+        Assert.Equal(new SubresourceCount(1, 1), one.Request.Description.Resources);
+        Assert.Equal(1u, one.Request.View.LayerCount);
+        Assert.Equal(0x870000UL, one.BackingSize);
+        Assert.Equal(new SubresourceCount(1, 2), two.Request.Description.Resources);
+        Assert.Equal(2u, two.Request.View.LayerCount);
+        Assert.Equal(0x10E0000UL, two.BackingSize);
+        Assert.Equal(1u, later.BaseArrayLayer);
+        Assert.Equal(1u, later.Request.View.LayerCount);
+        Assert.Equal(0x10E0000UL, later.BackingSize);
     }
 
     [Fact]
@@ -761,6 +839,18 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Null(ImageRequestBuilders.DepthTarget(RegisterWords.Depth(Base, 64, 64, depthTest: false, depthWrite: false), _vulkan.DeviceInfo));
         var unbound = new DepthTargetWords(0, 0, 0, 0, false, 0, 0, 2, 0, 0, 0, 0, 0);
         Assert.Null(ImageRequestBuilders.DepthTarget(unbound, _vulkan.DeviceInfo));
+    }
+
+    [Theory]
+    [InlineData(0UL, 0u)]
+    [InlineData(Base, 0x003F003Fu)]
+    public void DepthTarget_InvalidFormatsLeaveTheAttachmentUnbound(ulong address, uint size)
+    {
+        using var fatal = new FatalScope();
+        var words = new DepthTargetWords(0x80000180, 0x20000180, 0x03000000, size, true, 0, 0, 2,
+            address, address, address, address, 0);
+
+        Assert.Null(ImageRequestBuilders.DepthTarget(in words, null!));
     }
 
     [Fact]

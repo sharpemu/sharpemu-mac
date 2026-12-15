@@ -308,7 +308,8 @@ public static class KernelPthreadCompatExports
         public bool PosixErrors { get; init; }
         public LinkedListNode<PthreadCondWaiter>? Node { get; set; }
         public PthreadMutexWaiter? MutexWaiter { get; set; }
-        public GuestTimer? TimeoutTimer { get; set; }
+        // The fork's deadline timer (Threading.GuestTimerService), not the kernel's GuestTimerThread timer of the same name.
+        public SharpEmu.Libs.Threading.GuestTimer? TimeoutTimer { get; set; }
         // Set when the waiter completes, for a waiter on a host thread.
         public ManualResetEventSlim? HostSignal { get; init; }
         public ulong SchedulerThread { get; init; }

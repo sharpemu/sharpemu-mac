@@ -20,11 +20,70 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
     public void Dispose() => _fatal.Dispose();
 
     [Fact]
+    public void DirectGraphicsCodeTracksChangesAtTheSameAddress()
+    {
+        var guest = new PipelineTestGuest();
+        guest.WriteWords(Code, 0xBF810000, 0xBF810000);
+        var registry = guest.Registry;
+
+        var first = registry.RequireEntry(Code, "vertex", allowRawCode: true);
+        Assert.Equal(4u, first.Shader.CodeSizeBytes);
+        Assert.Same(first, registry.RequireEntry(Code, "vertex", allowRawCode: true));
+
+        guest.WriteWords(Code, 0xBF800000, 0xBF810000);
+        var replacement = registry.RequireEntry(Code, "vertex", allowRawCode: true);
+        Assert.Equal(8u, replacement.Shader.CodeSizeBytes);
+        Assert.Empty(VertexInputResolver.RequireTables(guest.Context, replacement.Shader).InputSemantics);
+        Assert.Throws<SchedulerFatalException>(() => registry.RequireEntry(Code, "compute"));
+    }
+
+    [Fact]
+    public void RawCodeComparisonAllowsAnotherShaderLookup()
+    {
+        const ulong sameSlot = Code + 0x2000;
+        const ulong otherShader = Code + 0x100;
+        var guest = new PipelineTestGuest();
+        guest.WriteWords(Code, PipelineTestGuest.EndProgram);
+        guest.WriteWords(sameSlot, PipelineTestGuest.EndProgram);
+        guest.WriteWords(otherShader, PipelineTestGuest.EndProgram);
+        var memory = new ComparingMemory(guest.Memory);
+        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen5), _ => null, _ => null);
+
+        var original = registry.RequireEntry(Code, "compute", allowRawCode: true);
+        registry.RequireEntry(sameSlot, "same recent slot", allowRawCode: true);
+
+        var comparisons = 0;
+        memory.BeforeCompare = address =>
+        {
+            Assert.Equal(Code, address);
+            comparisons++;
+            return Task.Run(() => registry.RequireEntry(otherShader, "graphics", allowRawCode: true));
+        };
+
+        Assert.Same(original, registry.RequireEntry(Code, "compute", allowRawCode: true));
+        Assert.Equal(1, comparisons);
+    }
+
+    private sealed class ComparingMemory(ICpuMemory inner) : ICpuMemory
+    {
+        public Func<ulong, Task>? BeforeCompare { get; set; }
+
+        public bool TryRead(ulong address, Span<byte> destination) => inner.TryRead(address, destination);
+        public bool TryWrite(ulong address, ReadOnlySpan<byte> source) => inner.TryWrite(address, source);
+
+        public bool TryCompare(ulong address, ReadOnlySpan<byte> expected, out bool equal)
+        {
+            BeforeCompare?.Invoke(address).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            return inner.TryCompare(address, expected, out equal);
+        }
+    }
+
+    [Fact]
     public void FrontendHeadersReflectTheCurrentDrawUserDataAtTheSameCodeAddress()
     {
         var guest = new PipelineTestGuest();
         var frontend = new UserDataFrontend();
-        var registry = new ShaderHeaderRegistry(guest.Context, _ => 0, _ => null, frontend);
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => null, _ => null, frontend);
         var first = registry.RequireEntry(Code, "fetch", [1u]);
         var second = registry.RequireEntry(Code, "fetch", [2u]);
         Assert.Equal(4u, first.Shader.CodeSizeBytes);
@@ -52,7 +111,7 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
     {
         public ulong CacheDomain => 1;
         public RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default) =>
-            new(codeAddress, 0, userData[0] * 4, 0, 0, 0, 0, 0, 0);
+            new(codeAddress, 0, userData[0] * 4, 0, 0, 0, 0);
 
         public bool TryDecode(CpuContext context, RegisteredShader shader, out Gen5ShaderProgram program, out string error)
         {
@@ -73,8 +132,8 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
         guest.RegisterProgram(Code + 0x100, Header + 0x100, [0xBF800000, 0xBF810000]);
         guest.Write(Header + 0x54, BitConverter.GetBytes((ushort)entryScratch));
         guest.Write(Header + 0x154, BitConverter.GetBytes((ushort)continuationScratch));
-        var registry = new ShaderHeaderRegistry(guest.Context, _ => Header,
-            _ => new FusedProgramParts(Code + 0x100, Header + 0x100));
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => guest.Snapshot(Header),
+            _ => new FusedProgramParts(Code + 0x100, 8, (uint)continuationScratch));
         var registered = registry.Require(Code, "test");
         Assert.Equal((uint)entryScratch, registered.ScratchDwords);
         Assert.Equal((uint)continuationScratch, registered.ContinuationScratchDwords);
@@ -101,10 +160,8 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
     {
         var guest = new PipelineTestGuest();
         guest.RegisterProgram(Code, Header, PipelineTestGuest.EndProgram);
-        var continuationHeader = PipelineTestGuest.MemoryBase + PipelineTestGuest.MemorySize - 0x50;
-        guest.WriteWords(continuationHeader + 0x44, 4);
-        var registry = new ShaderHeaderRegistry(guest.Context, _ => Header,
-            _ => new FusedProgramParts(Code + 0x100, continuationHeader));
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => guest.Snapshot(Header),
+            _ => new FusedProgramParts(Code + 0x100, 4, null));
         var failure = Assert.Throws<SchedulerFatalException>(() => registry.Require(Code, "test"));
         Assert.Contains("continuation shader scratch size is unreadable", failure.Message);
     }

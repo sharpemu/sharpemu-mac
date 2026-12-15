@@ -18,7 +18,7 @@ public sealed class AmprCommandQueueTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
     [Fact]
-    public void ABufferWhoseWaitsAreMetRunsBeforeTheSubmitReturns()
+    public void AnIdleBufferWhoseWaitsAreMetUsesTheSelectedSubmitMode()
     {
         var context = CreateContext();
         Assert.True(context.TryWriteUInt64(Label, 5));
@@ -26,7 +26,8 @@ public sealed class AmprCommandQueueTests
 
         var submission = Submit(context, buffer, AmprExports.AmprEngine.Apr, 0x7101);
 
-        Assert.True(submission.CompletedInline);
+        Assert.Equal(!AmprExports.AsyncAprBuffers, submission.CompletedInline);
+        Assert.True(submission.Wait(Timeout));
         Assert.Equal(7UL, Read(context, Output));
     }
 
@@ -77,7 +78,8 @@ public sealed class AmprCommandQueueTests
         Assert.Equal(3UL, Read(context, SecondOutput));
 
         var otherPriority = Submit(context, Build(context, 2, [Write(SecondOutput, 4)]), AmprExports.AmprEngine.Apr, 0x7105);
-        Assert.True(otherPriority.CompletedInline);
+        Assert.Equal(!AmprExports.AsyncAprBuffers, otherPriority.CompletedInline);
+        Assert.True(otherPriority.Wait(Timeout));
         Assert.Equal(4UL, Read(context, SecondOutput));
 
         Assert.False(waiting.IsCompleted);
@@ -86,7 +88,7 @@ public sealed class AmprCommandQueueTests
     }
 
     [Fact]
-    public void WaitingForASubmissionReturnsItsResultOnceTheBufferFinishes()
+    public async Task WaitingForASubmissionReturnsItsResultOnceTheBufferFinishes()
     {
         const ulong resultAddress = MemoryBase + 0x900;
         const ulong submissionIdAddress = MemoryBase + 0x910;
@@ -110,10 +112,34 @@ public sealed class AmprCommandQueueTests
         var waiter = new CpuContext(context.Memory, Generation.Gen5);
         waiter[CpuRegister.Rdi] = submissionId;
         Assert.Equal(0, KernelAprCompatExports.KernelAprWaitCommandBuffer(waiter));
-        release.Wait(Timeout);
+        await release.WaitAsync(Timeout);
 
         Assert.Equal(5UL, Read(context, Output));
         Assert.Equal(0UL, Read(context, resultAddress));
+    }
+
+    [Fact]
+    public void WaitingAgainForAFinishedSubmissionSucceeds()
+    {
+        const ulong resultAddress = MemoryBase + 0x900;
+        const ulong submissionIdAddress = MemoryBase + 0x910;
+        var context = CreateContext();
+        var buffer = Build(context, 0, [Write(Output, 3)]);
+
+        context[CpuRegister.Rdi] = buffer;
+        context[CpuRegister.Rsi] = 0x7107;
+        context[CpuRegister.Rdx] = resultAddress;
+        context[CpuRegister.Rcx] = submissionIdAddress;
+        Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBufferAndGetResult(context));
+        Assert.True(context.TryReadUInt32(submissionIdAddress, out var submissionId));
+
+        var waiter = new CpuContext(context.Memory, Generation.Gen5);
+        waiter[CpuRegister.Rdi] = submissionId;
+        Assert.Equal(0, KernelAprCompatExports.KernelAprWaitCommandBuffer(waiter));
+        Assert.Equal(0, KernelAprCompatExports.KernelAprWaitCommandBuffer(waiter));
+
+        waiter[CpuRegister.Rdi] = uint.MaxValue;
+        Assert.NotEqual(0, KernelAprCompatExports.KernelAprWaitCommandBuffer(waiter));
     }
 
     private static CpuContext CreateContext() =>

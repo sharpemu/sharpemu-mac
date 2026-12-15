@@ -61,17 +61,20 @@ public static partial class Gen5ShaderTranslator
 
     /// <summary>
     /// Told of every fused program registered (entry, entry header, continuation, continuation
-    /// header) or unregistered (entry, zeros). The two-process split's guest process mirrors the
-    /// registry into the GPU process, whose command streams look programs up there.
+    /// header, and the descriptor values captured during the registering call) or unregistered
+    /// (entry, zeros, null). The two-process split's guest process mirrors the registry into the
+    /// GPU process, whose command streams look programs up there; the guest keeps its descriptors
+    /// only for the registering call, so the captured values must travel with the addresses.
     /// </summary>
-    public static Action<ulong, ulong, ulong, ulong>? FusedProgramObserver { get; set; }
+    public static Action<ulong, ulong, ulong, ulong, FusedProgramDescriptor?>? FusedProgramObserver { get; set; }
 
     /// <summary>
-    /// The GPU process's side of <see cref="FusedProgramObserver"/>: registers (all four set) or
-    /// unregisters (only the entry) one program over <paramref name="memory"/>, telling no observer.
+    /// The GPU process's side of <see cref="FusedProgramObserver"/>: registers (all four set, with
+    /// the captured <paramref name="descriptor"/>) or unregisters (only the entry) one program over
+    /// <paramref name="memory"/>, telling no observer.
     /// </summary>
     public static void MirrorFusedProgram(ICpuMemory memory, ulong entryAddress, ulong entryHeaderAddress, ulong continuationAddress,
-        ulong continuationHeaderAddress)
+        ulong continuationHeaderAddress, FusedProgramDescriptor? descriptor)
     {
         var registry = GetFusedPrograms(memory);
         if (entryHeaderAddress == 0 || continuationAddress == 0 || continuationHeaderAddress == 0)
@@ -80,7 +83,9 @@ public static partial class Gen5ShaderTranslator
             return;
         }
 
-        registry.Set(entryAddress, new FusedShaderParts(entryHeaderAddress, continuationAddress, continuationHeaderAddress));
+        // A mirrored program without the values its registering call captured would read as unreadable descriptors.
+        ArgumentNullException.ThrowIfNull(descriptor);
+        registry.Set(entryAddress, new FusedShaderParts(entryHeaderAddress, continuationAddress, continuationHeaderAddress, descriptor));
     }
 
     /// <summary>Every fused program registered over <paramref name="memory"/>: entry, entry header, continuation, continuation header.</summary>
@@ -89,10 +94,19 @@ public static partial class Gen5ShaderTranslator
             .Select(static pair => (pair.Key, pair.Value.EntryHeaderAddress, pair.Value.ContinuationAddress, pair.Value.ContinuationHeaderAddress))
             .ToArray();
 
+    /// <summary>The descriptor values captured when the fused program at <paramref name="entryAddress"/> was registered over <paramref name="memory"/>.</summary>
+    public static bool TryGetFusedProgramDescriptor(ICpuMemory memory, ulong entryAddress, out FusedProgramDescriptor descriptor)
+    {
+        GetFusedPrograms(memory).TryGet(entryAddress, out var parts);
+        descriptor = parts?.Descriptor!;
+        return parts is not null;
+    }
+
     private sealed record FusedShaderParts(
         ulong EntryHeaderAddress,
         ulong ContinuationAddress,
-        ulong ContinuationHeaderAddress);
+        ulong ContinuationHeaderAddress,
+        FusedProgramDescriptor Descriptor);
 
     private static FusedProgramRegistry GetFusedPrograms(ICpuMemory memory)
     {
@@ -139,13 +153,49 @@ public static partial class Gen5ShaderTranslator
             return;
         }
 
+        // The guest owns the descriptors only for the registering call, so everything the decoder and the
+        // pipeline cache need from them is read now.
+        RegisterFusedProgram(
+            ctx,
+            entryAddress,
+            entryHeaderAddress,
+            continuationAddress,
+            continuationHeaderAddress,
+            FusedProgramDescriptor.Capture(ctx, entryHeaderAddress, continuationHeaderAddress));
+    }
+
+    public static void RegisterFusedProgram(
+        CpuContext ctx,
+        ulong entryAddress,
+        ulong entryHeaderAddress,
+        ulong continuationAddress,
+        ulong continuationHeaderAddress,
+        FusedProgramDescriptor descriptor)
+    {
+        if (entryAddress == 0 ||
+            entryHeaderAddress == 0 ||
+            continuationAddress == 0 ||
+            continuationHeaderAddress == 0)
+        {
+            return;
+        }
+
         var registry = GetFusedPrograms(ctx.Memory);
         registry.Set(entryAddress, new FusedShaderParts(
             entryHeaderAddress,
             continuationAddress,
-            continuationHeaderAddress));
-        FusedProgramObserver?.Invoke(entryAddress, entryHeaderAddress, continuationAddress, continuationHeaderAddress);
+            continuationHeaderAddress,
+            descriptor));
+        FusedProgramObserver?.Invoke(entryAddress, entryHeaderAddress, continuationAddress, continuationHeaderAddress, descriptor);
         Interlocked.Increment(ref _fusedProgramRegistrations);
+    }
+
+    // The captured values of a fused program, when the guest joined two code objects.
+    public static bool TryGetFusedProgramDescriptor(CpuContext ctx, ulong entryAddress, out FusedProgramDescriptor descriptor)
+    {
+        GetFusedPrograms(ctx.Memory).TryGet(entryAddress, out var parts);
+        descriptor = parts?.Descriptor!;
+        return parts is not null;
     }
 
     public static bool UnregisterFusedProgram(CpuContext ctx, ulong entryAddress)
@@ -153,7 +203,7 @@ public static partial class Gen5ShaderTranslator
         var removed = GetFusedPrograms(ctx.Memory).Remove(entryAddress);
         if (removed)
         {
-            FusedProgramObserver?.Invoke(entryAddress, 0, 0, 0);
+            FusedProgramObserver?.Invoke(entryAddress, 0, 0, 0, null);
         }
 
         return removed;
@@ -221,7 +271,7 @@ public static partial class Gen5ShaderTranslator
             return TryDecodeFusedProgram(ctx, address, fusedParts, out program, out error);
         }
 
-        return TryDecodeProgramSegment(
+        var decoded = TryDecodeProgramSegment(
             ctx,
             address,
             maximumBytes: null,
@@ -233,8 +283,16 @@ public static partial class Gen5ShaderTranslator
             // path above and splice their continuation explicitly.
             stopAtSetProgramCounter: true,
             out program,
-            out _,
+            out var termination,
             out error);
+        // A switch lowered to a PC-relative jump table ends the first decode at its jump.
+        if (decoded && termination == ProgramTermination.SetProgramCounter &&
+            TryResolveJumpTableProgram(ctx, address, program, out var resolved))
+        {
+            program = resolved;
+        }
+
+        return decoded;
     }
 
     public static bool TryDecodeFunction(CpuContext context, ulong address,
@@ -280,12 +338,10 @@ public static partial class Gen5ShaderTranslator
         out string error)
     {
         program = new Gen5ShaderProgram(entryAddress, []);
-        if (!TryReadDeclaredShaderSize(ctx, parts.EntryHeaderAddress, out var entrySize, out error) ||
-            !TryReadDeclaredShaderSize(
-                ctx,
-                parts.ContinuationHeaderAddress,
-                out var continuationSize,
-                out error))
+        var entrySize = parts.Descriptor.EntrySizeBytes;
+        var continuationSize = parts.Descriptor.ContinuationSizeBytes;
+        if (!IsValidDeclaredShaderSize(parts.EntryHeaderAddress, entrySize, out error) ||
+            !IsValidDeclaredShaderSize(parts.ContinuationHeaderAddress, continuationSize, out error))
         {
             return false;
         }
@@ -355,8 +411,8 @@ public static partial class Gen5ShaderTranslator
 
         // Fused hull bindings can own a copy of a shared LS entry. Its header
         // still names the original code, where PC-relative constants reside.
-        if (ctx.TryReadUInt64(parts.EntryHeaderAddress + 0x10, out var originalEntry) &&
-            originalEntry != 0 && originalEntry != entryAddress)
+        var originalEntry = parts.Descriptor.OriginalEntryAddress;
+        if (originalEntry != 0 && originalEntry != entryAddress)
         {
             for (var index = 0; index < instructions.Count; index++)
                 instructions[index] = instructions[index] with
@@ -385,14 +441,9 @@ public static partial class Gen5ShaderTranslator
         return true;
     }
 
-    private static bool TryReadDeclaredShaderSize(
-        CpuContext ctx,
-        ulong headerAddress,
-        out uint sizeBytes,
-        out string error)
+    private static bool IsValidDeclaredShaderSize(ulong headerAddress, uint sizeBytes, out string error)
     {
-        if (!TryReadUInt32(ctx, headerAddress + ShaderSizeOffset, out sizeBytes) ||
-            sizeBytes == 0 ||
+        if (sizeBytes == 0 ||
             (sizeBytes & (sizeof(uint) - 1)) != 0 ||
             sizeBytes > MaximumDeclaredShaderSizeBytes)
         {
@@ -418,7 +469,8 @@ public static partial class Gen5ShaderTranslator
         out Gen5ShaderProgram program,
         out ProgramTermination termination,
         out string error,
-        bool coverForwardBranches = false)
+        bool coverForwardBranches = false,
+        IReadOnlyDictionary<uint, uint>? jumpTableTargets = null)
     {
         program = new Gen5ShaderProgram(address, []);
         termination = ProgramTermination.None;
@@ -500,6 +552,37 @@ public static partial class Gen5ShaderTranslator
                 }
             }
 
+            if (name == "DsBvhStackPush8Pop1RtnB32" &&
+                (((word & 0x2ffff) is < 8 or > 31) || ((words[1] >> 16) & 255) > 248 ||
+                 (words[1] >> 24) == (words[1] & 255)))
+            {
+                error = $"invalid BVH stack operands or capacity pc=0x{pc:X}";
+                return false;
+            }
+
+            if (name == "ImageBvh8IntersectRay")
+            {
+                var data = (words[1] >> 8) & 255;
+                var addressRegister = words[1] & 255;
+                var contiguous = words.Length == 2;
+                if ((word & 0x8F00) != 0x8F00 || (words[1] >> 30) != 0 ||
+                    words.Length is not (2 or 4) || data > 246 || (contiguous && addressRegister > 245))
+                {
+                    error = $"invalid BVH8 operand encoding pc=0x{pc:X}";
+                    return false;
+                }
+
+                var origin = contiguous ? addressRegister + 4 : words[2] >> 24;
+                var direction = contiguous ? addressRegister + 7 : words[3] & 255;
+                if (origin > 253 || direction > 253 || (origin < direction + 3 && direction < origin + 3) ||
+                    new uint[] { data + 2, data + 3, data + 6, data + 7 }.Any(reg =>
+                        (reg >= origin && reg < origin + 3) || (reg >= direction && reg < direction + 3)))
+                {
+                    error = $"overlapping or out-of-range BVH8 instance outputs pc=0x{pc:X}";
+                    return false;
+                }
+            }
+
             var instruction = CreateInstruction(pc, encoding, name, words);
             if (instruction.Control is Gen5GlobalMemoryControl
                 {
@@ -526,6 +609,15 @@ public static partial class Gen5ShaderTranslator
                     branchTargetPc);
             }
 
+            // A resolved jump table jump is a branch to its furthest case, not the end of the decode.
+            var isJumpTableJump = false;
+            if (jumpTableTargets is not null &&
+                jumpTableTargets.TryGetValue(instruction.Pc, out var jumpTableTarget))
+            {
+                isJumpTableJump = true;
+                furthestForwardBranchTarget = Math.Max(furthestForwardBranchTarget, jumpTableTarget);
+            }
+
             pc += sizeDwords * sizeof(uint);
             // An unconditional backward S_BRANCH with no forward target
             // pending is the last reachable instruction too: compilers place
@@ -540,7 +632,7 @@ public static partial class Gen5ShaderTranslator
                 return true;
             }
 
-            if (stopAtSetProgramCounter &&
+            if (stopAtSetProgramCounter && !isJumpTableJump &&
                 (string.Equals(name, "SSetpcB64", StringComparison.Ordinal) ||
                  IsSwapProgramCounterWithoutReturnAddress(instruction)) &&
                 (!coverForwardBranches || pc > furthestForwardBranchTarget))
@@ -1551,6 +1643,7 @@ public static partial class Gen5ShaderTranslator
             0x15B => "VSadHiU8",
             0x15C => "VSadU16",
             0x15D => "VSadU32",
+            0x171 => "VMsadU8",
             0x15E => "VCvtPkU8F32",
             0x15F => "VDivFixupF32",
             0x160 => "VDivFixupF64",
@@ -1567,7 +1660,6 @@ public static partial class Gen5ShaderTranslator
             0x16C => "VMulHiI32",
             0x16F => "VDivFmasF32",
             0x170 => "VDivFmasF64",
-            0x171 => "VMsadU8",
             0x172 => "VQsadPkU16U8",
             0x173 => "VMqsadPkU16U8",
             0x174 => "VTrigPreopF64",
@@ -1685,13 +1777,15 @@ public static partial class Gen5ShaderTranslator
             0x373 => "VMadU32U16",
             0x375 => "VMadI32I16",
             // V_ADD/SUB_NC_I32: the clamp bit saturates signed.
-            0x376 => "VSubI32",
-            0x37F => "VAddI32",
             0x346 => "VLshlAddU32",
             0x345 => "VXadU32",
             0x347 => "VAddLshlU32",
             0x36D => "VAdd3U32",
             0x36F => "VLshlOrU32",
+            // V_SUB_NC_I32 / V_ADD_NC_I32 (VOP3-only). Without CLAMP they wrap like V_SUB_NC_U32 / V_ADD_NC_U32 and
+            // take those names; CLAMP (bit 15) saturates them in the signed range, which only their own names express.
+            0x376 => ((word >> 15) & 1) != 0 ? "VSubNcI32" : "VSubI32",
+            0x37F => ((word >> 15) & 1) != 0 ? "VAddNcI32" : "VAddI32",
             0x178 => "VXor3B32",
             // VOP1 opcodes 0x50-0x53 are available through VOP3 as opcodes 0x1D0-0x1D3.
             0x1D2 => "VCvtU16F16",
@@ -1875,6 +1969,7 @@ public static partial class Gen5ShaderTranslator
             0x34 => "DsWrapRtnB32",
             0x35 => "DsSwizzleB32",
             0x36 => "DsReadB32",
+            0xE1 => "DsBvhStackPush8Pop1RtnB32",
             0x37 => "DsRead2B32",
             0x38 => "DsRead2St64B32",
             0x39 => "DsReadI8",
@@ -2432,6 +2527,17 @@ public static partial class Gen5ShaderTranslator
 
     public static bool IsImageLoadOperation(string name) =>
         name.StartsWith("ImageLoad", StringComparison.Ordinal);
+
+    // IMAGE_LOAD_MIP, IMAGE_LOAD_MIP_PCK and IMAGE_LOAD_MIP_PCK_SGN take the mip level after the coordinates.
+    public static bool IsImageLoadMipOperation(string name) =>
+        name is "ImageLoadMip" or "ImageLoadMipPck" or "ImageLoadMipPckSgn";
+
+    // The PCK loads return each component's raw bits (zero- or sign-extended) instead of the format-converted value.
+    public static bool IsImageLoadPackedOperation(string name) =>
+        name is "ImageLoadPck" or "ImageLoadPckSgn" or "ImageLoadMipPck" or "ImageLoadMipPckSgn";
+
+    public static bool IsImageLoadPackedSignedOperation(string name) =>
+        name is "ImageLoadPckSgn" or "ImageLoadMipPckSgn";
 
     public static bool IsStorageImageOperation(string name) =>
         name.StartsWith("ImageStore", StringComparison.Ordinal) ||
@@ -3060,7 +3166,7 @@ public static partial class Gen5ShaderTranslator
                         (extra >> 29) & 0x7,
                         0,
                         false,
-                        0,
+                        (word >> 11) & 3,
                         isExecCompare ? null : word & 0xFF);
                     break;
                 }
@@ -3110,6 +3216,9 @@ public static partial class Gen5ShaderTranslator
                     ((word >> 17) & 1) != 0);
                 sources = opcode switch
                 {
+                    "DsBvhStackPush8Pop1RtnB32" =>
+                        [Gen5Operand.Vector(vectorAddress), Gen5Operand.Vector(vectorData0),
+                         .. Enumerable.Range((int)vectorData1, 8).Select(r => Gen5Operand.Vector((uint)r))],
                     "DsAppend" or "DsConsume" or "DsReadAddtidB32" => [Gen5Operand.Scalar(124)],
                     // GWS resources are offset0[5:0] + M0[21:16]; DATA0, where an op takes
                     // one, sits in the ADDR field. DS_ORDERED_COUNT adds its ADDR-field VGPR
@@ -3201,6 +3310,7 @@ public static partial class Gen5ShaderTranslator
                 };
                 destinations = opcode switch
                 {
+                    "DsBvhStackPush8Pop1RtnB32" => [Gen5Operand.Vector(vectorDestination), Gen5Operand.Vector(vectorAddress)],
                     "DsAppend" or "DsConsume" or "DsOrderedCount" => [
                         Gen5Operand.Vector(vectorDestination),
                     ],
@@ -3529,10 +3639,20 @@ public static partial class Gen5ShaderTranslator
                 if (opcode.StartsWith("ImageBvh", StringComparison.Ordinal))
                 {
                     var a16 = ((extra >> 30) & 1) != 0;
-                    var rayControl = new Gen5RayIntersectControl(vectorAddress, addressRegisters, vectorData, scalarResource, a16);
+                    var bvh8 = opcode == "ImageBvh8IntersectRay";
+                    if (bvh8 && words.Length == 4)
+                    {
+                        // NSA names a base pair, extent, mask, two three-register bases and node.
+                        var origin = addressRegisters[4];
+                        var direction = addressRegisters[5];
+                        var node = addressRegisters[6];
+                        addressRegisters.RemoveRange(4, addressRegisters.Count - 4);
+                        addressRegisters.AddRange([origin, origin + 1, origin + 2, direction, direction + 1, direction + 2, node]);
+                    }
+                    var rayControl = new Gen5RayIntersectControl(vectorAddress, addressRegisters, vectorData, scalarResource, a16) { Bvh8 = bvh8 };
                     // Node pointer (2 dwords for BVH64), extent, origin, then direction and
                     // inverse direction, which A16 packs as halves into three dwords.
-                    var addressCount = (opcode == "ImageBvh64IntersectRay" ? 2 : 1) + 1 + 3 + (a16 ? 3 : 6);
+                    var addressCount = bvh8 ? 11 : (opcode == "ImageBvh64IntersectRay" ? 2 : 1) + 1 + 3 + (a16 ? 3 : 6);
                     var raySources = new List<Gen5Operand>(addressCount + 1);
                     for (var component = 0; component < addressCount; component++)
                     {
@@ -3542,7 +3662,10 @@ public static partial class Gen5ShaderTranslator
                     raySources.Add(Gen5Operand.Scalar(scalarResource));
                     sources = raySources;
                     destinations = Enumerable
-                        .Range((int)vectorData, (int)Gen5RayIntersectControl.ResultDwords)
+                        .Range((int)vectorData, (int)rayControl.DestinationDwords)
+                        .Select(index => (uint)index)
+                        .Concat(bvh8 ? Enumerable.Range(4, 6).Select(rayControl.GetAddressRegister) : [])
+                        .Distinct()
                         .Select(index => Gen5Operand.Vector((uint)index))
                         .ToArray();
                     control = rayControl;
@@ -3610,6 +3733,13 @@ public static partial class Gen5ShaderTranslator
             }
         }
 
+        if (opcode == "VSwapB32")
+        {
+            var source = sources[0];
+            var destination = destinations[0];
+            sources = [source, destination];
+            destinations = [destination, source];
+        }
         return new Gen5ShaderInstruction(pc, encoding, opcode, words, sources, destinations, control);
     }
 

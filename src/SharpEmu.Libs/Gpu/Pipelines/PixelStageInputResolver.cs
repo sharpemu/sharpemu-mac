@@ -12,6 +12,8 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 // The pixel stage's static inputs: interpolators, system inputs and the color targets it exports to.
 public static class PixelStageInputResolver
 {
+    private const uint PointSpriteTextureBit = 1u << 17;
+    private static int _pointSpriteReported;
     private const uint InputPerspectiveSample = 0x0001;
     private const uint InputPerspectiveCenter = 0x0002;
     private const uint InputPerspectiveCentroid = 0x0004;
@@ -28,6 +30,8 @@ public static class PixelStageInputResolver
     private const uint InputAncillary = 0x2000;
     private const uint InputSampleCoverage = 0x4000;
     private const uint InputPositionFixedPoint = 0x8000;
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS.
+    private const uint BarycentricFrontFaceAllBits = 1u << 24;
     private const uint SupportedInputBits =
         InputPerspectiveSample | InputPerspectiveCenter | InputPerspectiveCentroid | InputPerspectivePull |
         InputLinearSample | InputLinearCenter | InputLinearCentroid | InputLineStipple |
@@ -39,7 +43,8 @@ public static class PixelStageInputResolver
     {
         var enable = shaderInterface.PixelInputEnable;
         var address = shaderInterface.PixelInputAddress;
-        if ((enable & ~SupportedInputBits) != 0 || (address & ~SupportedInputBits) != 0 || enable != address)
+        // SPI_PS_INPUT_ADDR lays out the VGPRs, including slots reserved for disabled inputs.
+        if ((address & ~SupportedInputBits) != 0 || (enable & ~address) != 0)
         {
             throw GpuFatal.Fatal(
                 $"The pixel input registers are not supported: shader=0x{shaderAddress:X16} enable=0x{enable:X8} address=0x{address:X8}.");
@@ -57,42 +62,33 @@ public static class PixelStageInputResolver
         return registers;
     }
 
-    // The semantics a pixel program's header declares are static, but the guest owns the table, so every
-    // draw still reads it. One read for all of them: this was one guest read per input (up to 32), each
-    // taking the memory read lock, to decode a few words.
-    // semantics: the words a shader frontend already read (IShaderFrontend), instead of the guest table.
-    internal static uint CustomInterpolationMask(CpuContext context, RegisteredShader shader, uint semanticCount, uint[]? semantics = null)
+    // The custom-interpolation mask of the semantics a pixel program's header declares. The words were captured
+    // when the shader was created (the guest may reuse the descriptor's memory afterwards), so nothing reads the
+    // guest table here.
+    // semantics: the words a shader frontend already read (IShaderFrontend), instead of the captured ones.
+    internal static uint CustomInterpolationMask(RegisteredShader shader, uint semanticCount, uint[]? semantics = null)
     {
-        if (semanticCount == 0)
-        {
-            return 0;
-        }
-
-        Span<uint> words = stackalloc uint[PixelInputInfo.InterpolatorCount];
-        words = words[..(int)semanticCount];
-        if (semantics is not null)
-        {
-            semantics.AsSpan(0, (int)semanticCount).CopyTo(words);
-        }
-        else if (!context.Memory.TryRead(shader.InputSemanticsAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words)))
-        {
-            // A word is unmapped: read them one at a time to name it.
-            for (var index = 0u; index < semanticCount; index++)
-            {
-                if (!context.TryReadUInt32(shader.InputSemanticsAddress + index * sizeof(uint), out words[(int)index]))
-                {
-                    throw GpuFatal.Fatal($"The pixel input semantics are unreadable: shader=0x{shader.CodeAddress:X16} index={index}.");
-                }
-            }
-        }
-
         var customMask = 0u;
-        for (var index = 0; index < words.Length; index++)
+        for (var index = 0u; index < semanticCount; index++)
         {
-            var semantic = new ShaderInputSemantic(words[index]);
+            uint word;
+            if (semantics is not null)
+            {
+                word = semantics[index];
+            }
+            else if (index < shader.InputSemantics.Length)
+            {
+                word = shader.InputSemantics[index];
+            }
+            else
+            {
+                throw GpuFatal.Fatal($"The pixel input semantics are unreadable: shader=0x{shader.CodeAddress:X16} index={index}.");
+            }
+
+            var semantic = new ShaderInputSemantic(word);
             if (semantic.IsCustom && semantic.IsHalfFloat == 0)
             {
-                customMask |= 1u << index;
+                customMask |= 1u << (int)index;
             }
         }
 
@@ -106,14 +102,15 @@ public static class PixelStageInputResolver
         ReadOnlySpan<byte> targetOutputModes,
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         uint inputCount,
-        bool depthAspectBound,
+        bool depthAspectBound = true,
         bool stencilAspectBound = false,
         PixelInputArrays? reuse = null,
-        uint[]? semantics = null)
+        uint[]? semantics = null,
+        bool stencilBound = true)
     {
         var activeInputs = shaderInterface.PixelInputEnable & shaderInterface.PixelInputAddress;
         var semanticCount = Math.Min(Math.Min(shader.InputSemanticsCount, inputCount), (uint)PixelInputInfo.InterpolatorCount);
-        var customMask = CustomInterpolationMask(context, shader, semanticCount, semantics);
+        var customMask = CustomInterpolationMask(shader, semanticCount, semantics);
 
         Span<uint> interpolators = stackalloc uint[PixelInputInfo.InterpolatorCount];
         for (var index = 0u; index < inputCount; index++)
@@ -122,6 +119,11 @@ public static class PixelStageInputResolver
             interpolators[(int)index] = (shaderInterface.PixelInterpolatorWritten & (1u << (int)index)) != 0
                 ? shaderInterface.PixelInterpolatorSettings[index]
                 : index;
+            if ((interpolators[(int)index] & PointSpriteTextureBit) != 0 && Interlocked.Exchange(ref _pointSpriteReported, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] Point sprite texture coordinates are not emulated; point draws read the interpolated parameter: shader=0x{shader.CodeAddress:X16} input={index} setting=0x{interpolators[(int)index]:X8}.");
+            }
         }
 
         Span<byte> outputModes = stackalloc byte[PixelInputInfo.TargetCount];
@@ -134,13 +136,14 @@ public static class PixelStageInputResolver
 
         reuse ??= new PixelInputArrays();
         var control = shaderInterface.DepthShaderControl;
+        var stencilExport = stencilBound && control.StencilRefExportEnable;
         return new PixelInputInfo
         {
             InputCount = inputCount,
             SystemInputBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress),
             CustomInterpolationMask = customMask,
             PerspectiveCenterRegister = (activeInputs & InputPerspectiveCenter) != 0
-                ? ((activeInputs & InputPerspectiveSample) != 0 ? 2u : 0u)
+                ? ((shaderInterface.PixelInputAddress & InputPerspectiveSample) != 0 ? 2u : 0u)
                 : PixelInputInfo.NoPerspectiveCenterRegister,
             InterpolatorSettings = PixelInputArrays.Share(interpolators, ref reuse.Interpolators),
             TargetOutputModes = PixelInputArrays.Share(outputModes, ref reuse.OutputModes),
@@ -152,7 +155,7 @@ public static class PixelStageInputResolver
             PositionZ = (activeInputs & InputPositionZ) != 0,
             PositionW = (activeInputs & InputPositionW) != 0,
             FrontFace = (activeInputs & InputFrontFace) != 0,
-            FrontFaceAllBits = ((shaderInterface.BarycentricControl >> 24) & 1u) != 0,
+            FrontFaceAllBits = (activeInputs & InputFrontFace) != 0 && (shaderInterface.BarycentricControl & BarycentricFrontFaceAllBits) != 0,
             SampleShading = (activeInputs & (InputPerspectiveSample | InputLinearSample)) != 0,
             NoPerspective = (activeInputs & InputLinearCenter) != 0,
             KillEnable = control.KillEnable,
@@ -162,11 +165,12 @@ public static class PixelStageInputResolver
             // Likewise Metal rejects a stencil-writing fragment function without a stencil
             // attachment.
             StencilExportEnable = control.StencilExportEnable && stencilAspectBound,
+            StencilRefExportEnable = stencilExport,
             SampleMaskExportEnable = control.MaskExportEnable,
             DepthExportFormat = shaderInterface.DepthExportFormat is var zFormat and > 0 and <= 9
                 ? (SharpEmu.ShaderCompiler.Gen5ColorExportFormat)zFormat
                 : null,
-            EarlyDepth = TestsDepthBeforeShader(control),
+            EarlyDepth = TestsDepthBeforeShader(control, shaderInterface.AlphaToMask),
             ExecuteOnNoop = control.ExecuteOnNoop,
         };
     }
@@ -182,10 +186,12 @@ public static class PixelStageInputResolver
     //   those shaders stay on Metal's late order.
     // - A shader that kills or exports depth, stencil or coverage is decided after it ran, and Metal
     //   rejects depth or stencil outputs with the attribute.
-    internal static bool TestsDepthBeforeShader(in DepthShaderControlRegisters control) =>
+    // - Without DEPTH_BEFORE_SHADER, alpha to mask must gate the depth write, and early fragment tests
+    //   write depth before the shader's coverage: such a draw stays late.
+    internal static bool TestsDepthBeforeShader(in DepthShaderControlRegisters control, bool alphaToMask = false) =>
         !control.KillEnable && !control.DepthExportEnable && !control.StencilExportEnable && !control.MaskExportEnable &&
         (control.DepthBeforeShader ||
-         (control.DepthExportOrder != 0 && !control.ExecuteOnHierFail && !control.ExecuteOnNoop));
+         (control.DepthExportOrder != 0 && !control.ExecuteOnHierFail && !control.ExecuteOnNoop && !alphaToMask));
 }
 
 // The arrays of the last pixel input resolved. Nothing writes a resolved input's arrays, and

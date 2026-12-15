@@ -450,6 +450,16 @@ internal static partial class Program
         Log.Info(HostSystemInfo.RuntimeIsaSummary);
 
         ebootPath = Path.GetFullPath(ebootPath);
+        try
+        {
+            ebootPath = GamePatches.ResolveLaunchPath(ebootPath);
+        }
+        catch (InvalidDataException exception)
+        {
+            Log.Error(exception.Message);
+            return 2;
+        }
+
         runtimeOptions = runtimeOptions with
         {
             ModsDirectory = new SharpEmu.Core.Mods.GameModRepository(
@@ -588,6 +598,19 @@ internal static partial class Program
                 Log.Debug($"Running: {ebootPath}");
                 result = runtime.Run(ebootPath);
                 Log.Debug($"Result: {result}");
+            }
+            catch (HomebrewDisabledException)
+            {
+                Localization.Instance.Load(GuiSettings.Load().Language);
+                Log.Error(Localization.Instance.Get("Options.Homebrew.LaunchDisabled"));
+                return HomebrewSupport.DisabledExitCode;
+            }
+            catch (HomebrewModuleMissingException exception)
+            {
+                Localization.Instance.Load(GuiSettings.Load().Language);
+                var message = Localization.Instance.Get("Options.Homebrew.LaunchMissingModule");
+                Log.Error($"{message} ({exception.FileName})");
+                return HomebrewSupport.MissingModuleExitCode;
             }
             catch (Exception ex)
             {
@@ -848,7 +871,10 @@ internal static partial class Program
                     _preparedLaunch?.Path,
                     _preparedLaunch?.LogFile,
                     args,
-                    Environment.GetEnvironmentVariable));
+                    Environment.GetEnvironmentVariable)
+                {
+                    HomebrewModulePath = _preparedLaunch?.Runtime.DisableHomebrew == false ? HomebrewSupport.LibcPath : null,
+                });
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
@@ -1538,7 +1564,7 @@ internal static partial class Program
 
     private static void PrintUsage()
     {
-        Log.Info("Usage: SharpEmu.CLI [--strict[=on|off]] [--precompile-only] [--shader-prewarm-hold] [--shader-cache=<on|off>] [--shader-learn=<on|off>] [--trace-imports[=N]] [--cpu-engine=<native>] [--console=<ps5|ps5pro>] [--console-language=<language>] [--log-level=<level>] [--log-file[=<path>]] [--no-log-file] [--window-mode=<windowed|borderless|exclusive>] [--resolution=<WIDTHxHEIGHT>] [--guest-args=<\"ARGS\">] [--display=<N>] [--refresh-rate=<HZ>] [--scaling=<fit|cover|stretch|integer>] [--vsync=<on|off>] [--hdr=<auto|on|off>] [--overlay=<on|off>] [--overlay-mode=<full|minimal|titlebar>] [--overlay-preset=<name>] [--overlay-corner=<topleft|topright|bottomright|bottomleft>] [--debug-server[=host:port]] <path-to-eboot.bin|path-to-game.zar|path-to-ps5-game.pkg>");
+        Log.Info("Usage: SharpEmu.CLI [--strict[=on|off]] [--precompile-only] [--shader-prewarm-hold] [--shader-cache=<on|off>] [--shader-learn=<on|off>] [--trace-imports[=N]] [--cpu-engine=<native>] [--console=<ps5|ps5pro>] [--console-language=<language>] [--log-level=<level>] [--log-file[=<path>]] [--no-log-file] [--window-mode=<windowed|borderless|exclusive>] [--resolution=<WIDTHxHEIGHT>] [--guest-args=<\"ARGS\">] [--display=<N>] [--refresh-rate=<HZ>] [--fps-limit=<FPS|off>] [--scaling=<fit|cover|stretch|integer>] [--vsync=<on|off>] [--hdr=<auto|on|off>] [--overlay=<on|off>] [--overlay-mode=<full|minimal|titlebar>] [--overlay-preset=<name>] [--overlay-corner=<topleft|topright|bottomright|bottomleft>] [--debug-server[=host:port]] <path-to-eboot.bin|path-to-game.zar|path-to-game.pkg|path-to-game.exfat>");
         Log.Info("Install a fake PS4 or PS5 package: SharpEmu.CLI --install-pkg <path-to-game.pkg> [destination-folder]");
         Log.Info("Convert a fake PS4 or PS5 package to .zar: SharpEmu.CLI --pkg-to-zar <path-to-game.pkg> [destination.zar] [--consume-source]");
         Log.Info(@"Example: SharpEmu.CLI --cpu-engine=native --trace-imports=64 --log-level=debug --log-file ""E:\Games\...\eboot.bin""");
@@ -1623,6 +1649,7 @@ internal static partial class Program
         int? windowHeightOverride = null;
         int? displayIndexOverride = null;
         int? refreshRateOverride = null;
+        int? fpsLimitOverride = null;
         bool? vsyncOverride = null;
         HostHdrMode? hdrModeOverride = null;
         // SHARPEMU_DISPLAY_RESOLUTION is read here rather than where video-out answers the
@@ -1713,6 +1740,22 @@ internal static partial class Program
                     return false;
                 }
                 refreshRateOverride = refreshRate;
+                continue;
+            }
+            if (TrySplitOption(argument, "--fps-limit", out var fpsLimitText))
+            {
+                if (string.Equals(fpsLimitText, "off", StringComparison.OrdinalIgnoreCase))
+                {
+                    fpsLimitOverride = 0;
+                    continue;
+                }
+                if (!int.TryParse(fpsLimitText, out var fpsLimit) || fpsLimit < 0)
+                {
+                    ebootPath = string.Empty;
+                    runtimeOptions = default;
+                    return false;
+                }
+                fpsLimitOverride = fpsLimit;
                 continue;
             }
             if (TrySplitOption(argument, "--scaling", out var scalingText))
@@ -2042,6 +2085,7 @@ internal static partial class Program
             CpuEngine = cpuEngine,
             SystemLanguage = systemLanguage,
             Ps5Pro = consolePro,
+            DisableHomebrew = !launcher.HomebrewEnabled,
             StrictDynlibResolution = strictDynlibResolution ?? configured.Settings.StrictDynlibResolution,
             ImportTraceLimit = importTraceLimit,
         };
@@ -2059,6 +2103,7 @@ internal static partial class Program
             Height = windowHeightOverride ?? configuredVideoOptions.Height,
             DisplayIndex = displayIndexOverride ?? configuredVideoOptions.DisplayIndex,
             RefreshRate = refreshRateOverride ?? configuredVideoOptions.RefreshRate,
+            FpsLimit = fpsLimitOverride ?? configuredVideoOptions.FpsLimit,
             VSync = vsyncOverride ?? configuredVideoOptions.VSync,
             HdrMode = hdrModeOverride ?? configuredVideoOptions.HdrMode,
             DisplayResolution = displayResolutionOverride ?? configuredVideoOptions.DisplayResolution,
@@ -2104,6 +2149,7 @@ internal static partial class Program
                 Height = hasResolution ? configuredHeight : defaults.Height,
                 DisplayIndex = effective.DisplayIndex,
                 RefreshRate = effective.RefreshRate,
+                FpsLimit = effective.FpsLimit,
                 VSync = effective.VSync,
                 HdrMode = hdrMode,
                 DisplayResolution = displayResolution,

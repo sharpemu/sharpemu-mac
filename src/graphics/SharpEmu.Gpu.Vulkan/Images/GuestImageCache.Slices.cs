@@ -21,7 +21,20 @@ using SharpEmu.Gpu.Vulkan.Presentation;
 
 namespace SharpEmu.Gpu.Vulkan.Images;
 
-public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request);
+// What a depth bind does to the target's aspects. The stencil plane is the guest's memory: the depth image claims it only when
+// the bind tests or writes stencil (the DB leaves it alone otherwise), and takes its GPU ownership only when stencil is written.
+public readonly record struct DepthTargetUse(ImageAspectFlags Writes, bool StencilTested)
+{
+    public static DepthTargetUse Full { get; } = new(ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit, true);
+
+    public bool WritesAnyAspect => Writes != ImageAspectFlags.None;
+
+    public bool WritesStencil => (Writes & ImageAspectFlags.StencilBit) != 0;
+
+    public bool UsesStencil => StencilTested || WritesStencil;
+}
+
+public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request, DepthTargetUse? Depth = null);
 
 // Lookups and view acquisitions that only read the cache, for recording threads that run ahead of
 // the stream order; the mutations they skip are applied in stream order by ApplyUse.
@@ -56,6 +69,7 @@ public sealed partial class GuestImageCache
         DepthMetadataUnregistered,
         DepthStencil,
         DepthStencilAssociation,
+        TargetAlias,
     }
 
     private static readonly string[] SliceLookupFailureNames =
@@ -63,6 +77,7 @@ public sealed partial class GuestImageCache
         "display", "target_dcc_sync", "no_candidate", "format", "resources", "view_type", "unregistered", "texture_metadata", "texture_dcc_sync", "dcc_clear",
         "null_image", "depth_recreate", "grow", "park", "unresolved", "changed_at_join", "metadata_changed_at_join",
         "depth_unregistered", "depth_owner", "depth_rebind", "depth_metadata_address", "depth_metadata_size", "depth_metadata_kind", "depth_metadata_compression", "depth_metadata_unregistered", "depth_stencil", "depth_stencil_association",
+        "target_alias",
     ];
     private static readonly string[] SliceLookupRoleNames = ["texture", "storage", "color", "depth", "display"];
     private static readonly long[] SliceLookupFailures = new long[SliceLookupFailureNames.Length];
@@ -117,13 +132,27 @@ public sealed partial class GuestImageCache
         using var held = _lock.Read();
         if (ImageDescription.IsEmptyRange(request.Description.Data))
         {
-            return _nullImages.TryGetValue((request.Description.PixelFormat.ToVk(), request.Description.Type, Math.Max(request.Description.Samples, 1u)), out result) ||
+            return _nullImages.TryGetValue(NullImageKey(request), out result) ||
                 SliceLookupFailed(SliceLookupFailure.NullImage, request.Role);
         }
 
         if (request.Role == ImageRole.DisplaySurface)
         {
             return SliceLookupFailed(SliceLookupFailure.Display, request.Role);
+        }
+
+        // A stencil view of a depth image's stencil plane finds the plane's record, as the serial lookup does (LookUpImage):
+        // the record leads to the depth image (ImageRequestBuilders.ValidateTextureOwner).
+        if (ReadsStencilPlane(request))
+        {
+            foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
+            {
+                if (IsStencilPlaneRecordFor(candidate, request))
+                {
+                    result = candidate;
+                    return true;
+                }
+            }
         }
 
         if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
@@ -145,7 +174,7 @@ public sealed partial class GuestImageCache
 
             var viewMip = -1;
             var viewLayer = -1;
-            if (!result.IsValid && !TryResolveOverlapsForSlice(request.Description, request.Role, candidates, out result, out viewMip, out viewLayer, out var failure))
+            if (!result.IsValid && !TryResolveOverlapsForSlice(request.Description, request.Role, candidates, exactFormat, out result, out viewMip, out viewLayer, out var failure))
             {
                 return SliceLookupFailed(failure, request.Role);
             }
@@ -157,7 +186,10 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.Format, request.Role);
             }
 
-            if (resolved.Description.Resources < request.Description.Resources)
+            if (resolved.Description.Resources < request.Description.Resources ||
+                resolved.Description.FirstLevel > request.Description.FirstLevel ||
+                resolved.Description.FirstLevel + resolved.Description.Resources.Levels <
+                    request.Description.FirstLevel + request.Description.Resources.Levels)
             {
                 result = ResourceSlotIdentifier.Invalid;
                 return SliceLookupFailed(SliceLookupFailure.Resources, request.Role);
@@ -175,6 +207,10 @@ public sealed partial class GuestImageCache
             {
                 request.View = request.View with { BaseLevel = (uint)viewMip };
             }
+            else
+            {
+                request.View = ImageRequestBuilders.RebaseView(request.View, request.Description.FirstLevel - resolved.Description.FirstLevel);
+            }
 
             if (viewLayer >= 0)
             {
@@ -187,6 +223,20 @@ public sealed partial class GuestImageCache
         {
             result = ResourceSlotIdentifier.Invalid;
             return SliceLookupFailed(SliceLookupFailure.Unregistered, request.Role);
+        }
+
+        // Which target of a kept pair a use of the memory names depends on the writes before it in stream order, and a
+        // segment's own writes are applied only at its join: the serial path takes every use of a pair's memory.
+        if (image.KeptAlias is { Registered: true })
+        {
+            result = ResourceSlotIdentifier.Invalid;
+            return SliceLookupFailed(SliceLookupFailure.TargetAlias, request.Role);
+        }
+
+        if (request.Role == ImageRole.ColorTarget && ColorTargetNeedsNewBacking(image, request))
+        {
+            result = ResourceSlotIdentifier.Invalid;
+            return SliceLookupFailed(SliceLookupFailure.Grow, request.Role);
         }
 
         if (request.Role is ImageRole.Texture or ImageRole.StorageImage)
@@ -217,7 +267,7 @@ public sealed partial class GuestImageCache
 
     // The serial overlap loop restricted to the outcomes that leave the cache unchanged; false names
     // the mutation the render thread has to perform instead.
-    private bool TryResolveOverlapsForSlice(in ImageDescription requested, ImageRole role, List<ResourceSlotIdentifier> candidates,
+    private bool TryResolveOverlapsForSlice(in ImageDescription requested, ImageRole role, List<ResourceSlotIdentifier> candidates, bool exactFormat,
         out ResourceSlotIdentifier result, out int mip, out int layer, out SliceLookupFailure failure)
     {
         result = ResourceSlotIdentifier.Invalid;
@@ -228,7 +278,7 @@ public sealed partial class GuestImageCache
             mip = -1;
             layer = -1;
             var merged = result.IsValid ? _slots[result].Description : requested;
-            if (!TryResolveOverlapForSlice(merged, role, candidate, result, out var resolved, out var resolvedMip, out var resolvedLayer, out failure))
+            if (!TryResolveOverlapForSlice(merged, role, candidate, result, exactFormat, out var resolved, out var resolvedMip, out var resolvedLayer, out failure))
             {
                 return false;
             }
@@ -245,7 +295,7 @@ public sealed partial class GuestImageCache
         return result.IsValid;
     }
 
-    private bool TryResolveOverlapForSlice(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier candidate, ResourceSlotIdentifier merged,
+    private bool TryResolveOverlapForSlice(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier candidate, ResourceSlotIdentifier merged, bool exactFormat,
         out ResourceSlotIdentifier resolved, out int mip, out int layer, out SliceLookupFailure failure)
     {
         resolved = merged;
@@ -258,6 +308,17 @@ public sealed partial class GuestImageCache
         }
 
         ref readonly var cachedInfo = ref cached.Description;
+        if (requested.FirstLevel != 0 || cachedInfo.FirstLevel != 0)
+        {
+            if (ReplacesResidentLevels(requested, cached))
+            {
+                failure = SliceLookupFailure.Park;
+                return false;
+            }
+
+            return true;
+        }
+
         var currentTick = _scheduler.CurrentTick;
         var usedThisFrame = UsedThisFrameForOverlap(cached);
         var safeToDelete = !usedThisFrame && currentTick - Math.Min(currentTick, cached.LastAccessTick) > TicksBeforeRemoval;
@@ -267,7 +328,14 @@ public sealed partial class GuestImageCache
         {
             if (cachedInfo.IsDepth || requested.IsDepth)
             {
-                if (DepthOverlapRecreates(requested, role, cached))
+                // A target kept apart from one of the other kind is linked to it by the serial lookup (KeepsTargetAliasApart).
+                if (KeepsTargetAliasApart(requested, role, cached))
+                {
+                    failure = SliceLookupFailure.TargetAlias;
+                    return false;
+                }
+
+                if (DepthOverlapRecreates(requested, role, cached, exactFormat))
                 {
                     failure = SliceLookupFailure.DepthRecreate;
                     return false;
@@ -283,7 +351,7 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            if (requested.TileMode != cachedInfo.TileMode || (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
+            if (!requested.SameTiling(cachedInfo) || (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
             {
                 if (safeToDelete)
                 {
@@ -407,13 +475,13 @@ public sealed partial class GuestImageCache
 
     private bool DccClearMaterializationIsNoop(CachedImage image, in ImageRequest request)
     {
-        var description = request.Description;
+        ref readonly var description = ref request.Description;
         if (description.Metadata.Kind != MetadataKind.Dcc)
         {
             return true;
         }
 
-        if (!image.Description.Metadata.Equals(description.Metadata))
+        if (!image.Description.Metadata.SameAs(description.Metadata))
         {
             return false;
         }
@@ -454,7 +522,7 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            if (PackedClearValue.TryDecodeDccColor(view.Format, firstByte[0] * 0x01010101u, description.Metadata,
+            if (PackedClearValue.TryDecodeDccColor(request.ColorMetadataFormat, firstByte[0] * 0x01010101u, description.Metadata,
                     allowClearToRegister: request.Role == ImageRole.ColorTarget, out _))
             {
                 return false;
@@ -565,14 +633,14 @@ public sealed partial class GuestImageCache
 
         using var held = _lock.Read();
         var image = _slots.TryGet(imageIdentifier);
-        if (image is null || !image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind)
+        if (image is null || !image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || ColorTargetNeedsNewBacking(image, request))
         {
             return false;
         }
 
         if (request.Description.Metadata.Kind == MetadataKind.Dcc && request.Description.Metadata.Range.Size == 0)
         {
-            if (!image.Description.Metadata.Equals(request.Description.Metadata) ||
+            if (!image.Description.Metadata.SameAs(request.Description.Metadata) ||
                 !_surfaceMetadata.TryGetValue(request.Description.Metadata.Range.Address, out var metadata) ||
                 metadata.Kind != SurfaceMetadataKind.Dcc ||
                 metadata.Size < request.Description.DccSliceSize * request.Description.TransferLayers)
@@ -585,7 +653,7 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    public bool TryPrepareDepthTargetViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageView view)
+    public bool TryPrepareDepthTargetViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse use, out ImageView view)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         view = default;
@@ -632,18 +700,22 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.DepthStencil, request.Role);
             }
 
-            var association = ResourceSlotIdentifier.Invalid;
-            foreach (var candidate in CollectImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size))
+            // A bind that neither tests nor writes stencil claims no plane record (AcquireDepthTargetCore).
+            if (use.UsesStencil)
             {
-                if (_slots[candidate].Description.Data.Address == request.Description.Stencil.Address)
+                var association = ResourceSlotIdentifier.Invalid;
+                foreach (var candidate in CollectImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size))
                 {
-                    association = candidate;
+                    if (_slots[candidate].Description.Data.Address == request.Description.Stencil.Address)
+                    {
+                        association = candidate;
+                    }
                 }
-            }
 
-            if (!association.IsValid)
-            {
-                return SliceLookupFailed(SliceLookupFailure.DepthStencilAssociation, request.Role);
+                if (!association.IsValid)
+                {
+                    return SliceLookupFailed(SliceLookupFailure.DepthStencilAssociation, request.Role);
+                }
             }
         }
 
@@ -654,28 +726,48 @@ public sealed partial class GuestImageCache
     private static bool SameMetadataPlacement(in MetadataDescription cached, in MetadataDescription requested) =>
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
 
-    // Whether TryClearImageFromBuffer would select an image for the fill without recording anything.
-    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages)
+    // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
+    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "")
     {
-        if (!IsValidRange(address, size))
+        if (OverlapsRegisteredHtile(address, size))
+        {
+            return true;
+        }
+
+        if (!IsValidRange(address, size) || !_pageOwners.MayHaveGpuWrites(address, size))
         {
             return false;
         }
 
         using var held = _lock.Read();
+        List<ResourceSlotIdentifier>? predicted = null;
         foreach (var imageIdentifier in CollectImagesInRange(address, size))
         {
             var image = _slots[imageIdentifier];
             var range = image.Description.Data;
             if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
-                (wholeImages || address > range.Address || address + size < range.Address + range.Size) &&
-                image.SafeToDownload && !image.RawWriteAfterGpuWrite)
+                (wholeImages || (exactImages && address == range.Address && size == range.Size) ||
+                    address > range.Address || address + size < range.Address + range.Size) &&
+                image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
+                (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
             {
-                return true;
+                if (!SharpEmu.HLE.BranchPathCounters.Enabled)
+                {
+                    return true;
+                }
+
+                // Diagnostics keep scanning so every image that made the predicate true is named.
+                (predicted ??= []).Add(imageIdentifier);
             }
         }
 
-        return false;
+        if (predicted is null)
+        {
+            return false;
+        }
+
+        TracePredicted(caller, address, size, predicted.ToArray(), predicted.Select(id => _slots.TryGet(id)).ToArray());
+        return true;
     }
 
     public bool WouldClearImageFromBuffer(ulong address, ulong size, uint packedClear)
@@ -747,6 +839,7 @@ public sealed partial class GuestImageCache
         IReadOnlyList<(ResourceSlotIdentifier Image, ImageViewDescription View)>? depthClears = null)
     {
         using var held = _lock.Read();
+        InertDccKeys lastInert = default;
         foreach (var use in uses)
         {
             var image = _slots.TryGet(use.Image);
@@ -771,13 +864,19 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.ChangedAtJoin, use.Request.Role);
             }
 
-            var requestChanged = use.Request.Description.HasMetadata &&
-                                 !MetadataUnchangedSince(metadataGeneration, use.Request.Description.Metadata.Range.Address);
-            var imageChanged = image.Description.HasMetadata &&
-                               !MetadataUnchangedSince(metadataGeneration, image.Description.Metadata.Range.Address);
-            if ((requestChanged || imageChanged) &&
-                !ConsumedClearsOnly(in use, image, metadataGeneration, requestChanged, imageChanged,
-                    use.Request.Role == ImageRole.DepthTarget && HasDepthClear(depthClears, use.Image, use.Request.View)))
+            // Clear keys a host fill wrote change DCC and native CMask metadata, whose clears are read from them; an HTile use
+            // is changed by its own events alone, as on main.
+            if (metadataGeneration == _metadataGeneration) continue;
+            var request = use.Request;
+            var requestChanged = request.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
+                request.Description.Metadata.Range.Address, MetadataKeyRangeSize(request.Description), ReadsKeyBytes(request.Description.Metadata.Kind));
+            var imageChanged = image.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
+                image.Description.Metadata.Range.Address, MetadataKeyRangeSize(image.Description), ReadsKeyBytes(image.Description.Metadata.Kind));
+            if (!requestChanged && !imageChanged) continue;
+
+            var clearApplied = request.Role == ImageRole.DepthTarget && HasDepthClear(depthClears, use.Image, request.View);
+            if ((requestChanged && !ConsumedClearsOnly(request.Description, request, metadataGeneration, clearApplied, ref lastInert)) ||
+                (imageChanged && !ConsumedClearsOnly(image.Description, request, metadataGeneration, clearApplied, ref lastInert)))
             {
                 return SliceLookupFailed(SliceLookupFailure.MetadataChangedAtJoin, use.Request.Role);
             }
@@ -807,7 +906,7 @@ public sealed partial class GuestImageCache
 
     // Applies in stream order what a slice's recording thread only read: recency, refreshes from
     // guest memory, GPU ownership, metadata registration and readback scheduling.
-    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         using var held = _lock.Hold();
@@ -829,7 +928,7 @@ public sealed partial class GuestImageCache
                 AcquireColorTargetCore(imageIdentifier, image, in request);
                 break;
             case ImageRole.DepthTarget:
-                AcquireDepthTargetCore(imageIdentifier, image, in request);
+                AcquireDepthTargetCore(imageIdentifier, image, in request, depth ?? DepthTargetUse.Full, writes: true);
                 break;
             default:
                 throw SubmissionScheduler.Fatal($"The slice image role is invalid: role={request.Role}.");

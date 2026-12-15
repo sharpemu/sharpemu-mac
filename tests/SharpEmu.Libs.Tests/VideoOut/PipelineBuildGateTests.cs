@@ -10,38 +10,50 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 public sealed class PipelineBuildGateTests
 {
     [Fact]
-    public void ASecondCreationOfAKeyWaitsForTheFirstBuild()
+    public async Task ASecondCreationOfAKeyWaitsForTheFirstBuild()
     {
         var gate = new PipelineBuildGate();
-        var first = gate.Begin("key");
+        using var registered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        // The first build runs on a thread that lives until it finishes, as a pipeline creation does: the async test's own
+        // thread can end while it awaits, and a waiter reads the builder's priority.
+        var builder = new Thread(() =>
+        {
+            var build = gate.Begin("key");
+            registered.Set();
+            release.Wait();
+            gate.Finish(build);
+        });
+        builder.Start();
         Task<PipelineBuildGate.Build> second;
         try
         {
+            Assert.True(registered.Wait(TimeSpan.FromSeconds(5)));
             second = Task.Factory.StartNew(() => gate.Begin("key"), TaskCreationOptions.LongRunning);
-            Assert.False(second.Wait(200));
+            var delay = Task.Delay(200);
+            Assert.Same(delay, await Task.WhenAny(second, delay));
         }
         finally
         {
-            gate.Finish(first);
+            release.Set();
         }
 
-        Assert.True(second.Wait(5000));
-        gate.Finish(second.Result);
+        gate.Finish(await second.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(builder.Join(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
-    public void OtherKeysBuildSideBySide()
+    public async Task OtherKeysBuildSideBySide()
     {
         var gate = new PipelineBuildGate();
         var first = gate.Begin("first");
         var second = Task.Factory.StartNew(() => gate.Begin("second"), TaskCreationOptions.LongRunning);
-        Assert.True(second.Wait(5000));
-        gate.Finish(second.Result);
+        gate.Finish(await second.WaitAsync(TimeSpan.FromSeconds(5)));
         gate.Finish(first);
     }
 
     [Fact]
-    public void AWaiterLendsALowerPriorityBuilderItsPriorityUntilTheBuildEnds()
+    public async Task AWaiterLendsALowerPriorityBuilderItsPriorityUntilTheBuildEnds()
     {
         var gate = new PipelineBuildGate();
         using var registered = new ManualResetEventSlim();
@@ -67,8 +79,7 @@ public sealed class PipelineBuildGateTests
             release.Set();
             builder.Join();
             Assert.Equal(ThreadPriority.BelowNormal, after);
-            Assert.True(waiter.Wait(5000));
-            gate.Finish(waiter.Result);
+            gate.Finish(await waiter.WaitAsync(TimeSpan.FromSeconds(5)));
         }
         finally
         {

@@ -58,22 +58,30 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsDualSourceBlend;
         internal bool _supportsDepthBiasClamp;
         private bool _supportsShaderSignedZeroInfNanPreserveFloat32;
+        private bool _supportsShaderRoundingModeRteFloat32;
         internal bool _robustBufferAccess2Enabled;
         internal bool _nullDescriptorEnabled;
         private bool _nativeFloat16Conversions;
         private bool _supportsPipelineBinaries;
         private uint _maxColorAttachments;
+        private bool _storageImageMultisample;
         internal Device _device;
         private PipelineCache _pipelineCache;
         private string? _pipelineCachePath;
-        private bool _pipelineCacheDirty;
+        private long _pipelineCacheChanges;
+        private long _pipelineCacheSavedChanges;
+        private long _lastPipelineCreationTick;
+        private const long PipelineCacheQuietMs = 5_000;
         private long _lastPipelineCacheSaveTick;
         // Reading a mature driver cache can itself take several seconds. Keep the
         // render thread focused on pipeline warm-up; teardown still saves eagerly.
         private const long PipelineCacheCheckpointIntervalMs = 300_000;
         private const long PipelineCacheRetryMs = 1_000;
         private long _pipelineCacheRetryTick;
-        private const ulong MaxPipelineCacheBytes = 256UL * 1024 * 1024;
+        private Task? _pipelineCacheCheckpoint;
+        // Past this size the next launch starts a fresh cache, so every pipeline only it keeps compiles again (pipeline
+        // library parts never become binaries). A large title's cache passes 256 MiB within a few sessions.
+        private const ulong MaxPipelineCacheBytes = 1024UL * 1024 * 1024;
         private System.Collections.Concurrent.ConcurrentDictionary<string, byte>? _resetPipelineCachePaths;
         private nuint _pipelineCacheSavedBytes;
         private Queue _queue;
@@ -88,9 +96,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _relay.BindCurrentThread();
             WaitForRenderDocAttachIfRequested();
-            DriverShaderCacheFolder.Apply(VulkanPipelineCacheStorage.ResolvePath(
-                VideoOutExports.GetApplicationTitleId(),
-                Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH")));
+            DriverShaderCacheFolder.ApplyForTitle();
             _vk = Vk.GetApi();
             uint loaderVersion = Vk.Version10;
             Check(_vk.EnumerateInstanceVersion(ref loaderVersion), "vkEnumerateInstanceVersion");
@@ -126,9 +132,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 VideoOutExports.GetApplicationTitleId(),
                 Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH"));
             SharpEmu.ShaderCompiler.Resources.ShaderAnalysisCache.UseGameFolder(gameCache + ".analysis");
-            TranslationDiskCache.UseGameFolder(gameCache + ".translations",
-                BuildShaderPrewarmStamp(typeof(SharpEmu.Gpu.Vulkan.VulkanGuestGpuBackend), DriverCacheSignature()) + "|" +
-                typeof(SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator).Module.ModuleVersionId.ToString("N"));
+            // Its entries are the translator's output for their requests, so every build with the same translator shares
+            // them (TranslationDiskCache.Translator); the device's features are request fields, part of each key.
+            TranslationDiskCache.UseGameFolder(gameCache + ".translations", typeof(SharpEmu.Gpu.Vulkan.VulkanGuestGpuBackend).FullName);
             if (_supportsPipelineBinaries)
             {
                 InitializePipelineBinaries(VulkanPipelineCacheStorage.ResolvePath(
@@ -776,18 +782,25 @@ internal static unsafe partial class VulkanVideoPresenter
                 SType = StructureType.PhysicalDeviceSubgroupProperties,
                 PNext = &subgroupSizeControl,
             };
+            var driver = new PhysicalDeviceDriverProperties
+            {
+                SType = StructureType.PhysicalDeviceDriverProperties,
+                PNext = &subgroup,
+            };
             var properties2 = new PhysicalDeviceProperties2
             {
                 SType = StructureType.PhysicalDeviceProperties2,
-                PNext = &subgroup,
+                PNext = &driver,
             };
             if (IsDeviceExtensionAvailable(MeshShaderExtensionName))
             {
                 pushDescriptorProperties.PNext = &meshProperties;
             }
             _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties2);
+            _subgroupVotesAsBallots = SubgroupVotesAsBallotsFor(driver.DriverID);
             _supportsShaderSignedZeroInfNanPreserveFloat32 =
                 floatControls.ShaderSignedZeroInfNanPreserveFloat32;
+            _supportsShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32;
             // The 16-bit float controls of NativeFloat16Conversions, which must not need the same modes for 32 or 64 bits;
             // CreateDevice adds shaderFloat16. SHARPEMU_NATIVE_FLOAT16=0 keeps the integer conversions.
             _nativeFloat16Conversions = floatControls.ShaderRoundingModeRtefloat16 && floatControls.ShaderDenormPreserveFloat16 &&
@@ -811,8 +824,16 @@ internal static unsafe partial class VulkanVideoPresenter
                     meshProperties.MaxMeshPayloadAndOutputMemorySize,
                     ignoreMeshGranularity ? 1u : meshProperties.MeshOutputPerVertexGranularity,
                     ignoreMeshGranularity ? 1u : meshProperties.MeshOutputPerPrimitiveGranularity,
-                    meshProperties.MaxMeshOutputComponents);
+                    meshProperties.MaxMeshOutputComponents)
+                {
+                    MaxPayloadAndSharedMemoryBytes = meshProperties.MaxMeshPayloadAndSharedMemorySize,
+                    MaxClipDistances = properties.Limits.MaxClipDistances,
+                    MaxCullDistances = properties.Limits.MaxCullDistances,
+                    MaxCombinedClipAndCullDistances = properties.Limits.MaxCombinedClipAndCullDistances,
+                };
             }
+            _fragmentSubgroupQuad = (subgroup.SupportedOperations & SubgroupFeatureFlags.QuadBit) != 0 &&
+                (subgroup.SupportedStages & ShaderStageFlags.FragmentBit) != 0;
             SetNativeSubgroupCapabilities(subgroup.SubgroupSize, subgroup.SupportedStages);
             SetMipStatisticsCapabilities(true, subgroup.SupportedOperations, subgroup.SupportedStages);
             _fixedComputeSubgroup32 = subgroup.SubgroupSize == RdnaSubgroupSize &&
@@ -935,7 +956,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsFragmentShaderBarycentric;
         private bool _supportsPerVertexPixelInputs;
         private bool _supportsShaderLayer;
+        private bool _supportsShaderResourceMinLod;
+        private bool _supportsShaderViewportIndex;
+        internal bool _supportsShaderStencilExport;
         internal bool _supportsShaderClipDistance;
+        private bool _supportsShaderCullDistance;
         internal bool _supportsMeshShader;
         // Task shaders for task-launched mesh draws (MeshTaskLaunch), off with SHARPEMU_MESH_TASK_LAUNCH=0.
         internal bool _supportsTaskShader;
@@ -943,12 +968,21 @@ internal static unsafe partial class VulkanVideoPresenter
         internal delegate* unmanaged<CommandBuffer, uint, uint, uint, void> _cmdDrawMeshTasks;
         private const string FragmentShaderBarycentricExtensionName = "VK_KHR_fragment_shader_barycentric";
         private const string Maintenance5ExtensionName = "VK_KHR_maintenance5";
+        // SHARPEMU_GPU_CHECKPOINTS=1: see GpuHangReport.
+        private const string DeviceCheckpointsExtensionName = "VK_NV_device_diagnostic_checkpoints";
         private const string ImageViewMinLodExtensionName = "VK_EXT_image_view_min_lod";
         private const string FillRectangleExtensionName = "VK_NV_fill_rectangle";
+        private const string NvMixedSamplesExtensionName = "VK_NV_framebuffer_mixed_samples";
+        private const string AmdMixedSamplesExtensionName = "VK_AMD_mixed_attachment_samples";
+        // Color attachments may have fewer samples than the depth attachment (AMD hardware allows it).
+        internal bool _supportsMixedAttachmentSamples;
+        private string? _mixedSamplesExtensionName;
         private const string ShaderImageAtomicInt64ExtensionName = "VK_EXT_shader_image_atomic_int64";
         private const string ShaderClockExtensionName = "VK_KHR_shader_clock";
         private const string UnifiedImageLayoutsExtensionName = "VK_KHR_unified_image_layouts";
         private bool _supportsImageViewMinLod;
+        // Minimum and maximum sampler reductions (the sampler descriptor's FILTER_MODE).
+        private bool _supportsSamplerFilterMinmax;
         private string _deviceConfigurationSignature = "";
 
         private static string DeviceConfigurationSignature(byte** extensions, uint count, StreamlineRuntime? streamline)
@@ -1006,8 +1040,15 @@ internal static unsafe partial class VulkanVideoPresenter
             _supportsDepthBiasClamp = supportedFeatures.DepthBiasClamp;
             _supportsDepthBounds = supportedFeatures.DepthBounds;
             _supportsShaderClipDistance = supportedFeatures.ShaderClipDistance;
+            _supportsShaderCullDistance = supportedFeatures.ShaderCullDistance;
             _supportsFillRectangle = IsDeviceExtensionAvailable(FillRectangleExtensionName);
+            _mixedSamplesExtensionName = IsDeviceExtensionAvailable(NvMixedSamplesExtensionName) ? NvMixedSamplesExtensionName
+                : IsDeviceExtensionAvailable(AmdMixedSamplesExtensionName) ? AmdMixedSamplesExtensionName : null;
+            _supportsMixedAttachmentSamples = _mixedSamplesExtensionName is not null;
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Mixed color and depth sample counts: {_mixedSamplesExtensionName ?? "unsupported"}");
             _supportsRectangleGeometry = supportedFeatures.GeometryShader;
+            _supportsFillModeNonSolid = supportedFeatures.FillModeNonSolid;
             _supportsTessellation = supportedFeatures.TessellationShader;
             _supportsPreciseOcclusion = supportedFeatures.OcclusionQueryPrecise;
             var sparseTable = SparseAddressTable.CanEnable(_vk, _physicalDevice, _queueFamilyIndex, supportedFeatures);
@@ -1017,6 +1058,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SparseResidencyBuffer = sparseTable,
                 TessellationShader = supportedFeatures.TessellationShader,
                 DepthBounds = supportedFeatures.DepthBounds,
+                FillModeNonSolid = supportedFeatures.FillModeNonSolid,
                 GeometryShader = supportedFeatures.GeometryShader,
                 OcclusionQueryPrecise = supportedFeatures.OcclusionQueryPrecise,
                 IndependentBlend = supportedFeatures.IndependentBlend,
@@ -1028,12 +1070,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 ShaderClipDistance = supportedFeatures.ShaderClipDistance,
                 ShaderCullDistance = supportedFeatures.ShaderCullDistance,
                 ShaderImageGatherExtended = supportedFeatures.ShaderImageGatherExtended,
+                ShaderResourceMinLod = supportedFeatures.ShaderResourceMinLod,
+                ShaderStorageImageMultisample = _storageImageMultisample = supportedFeatures.ShaderStorageImageMultisample,
+                ShaderSampledImageArrayDynamicIndexing = supportedFeatures.ShaderSampledImageArrayDynamicIndexing,
                 ShaderStorageImageExtendedFormats = supportedFeatures.ShaderStorageImageExtendedFormats,
                 ShaderStorageImageReadWithoutFormat = supportedFeatures.ShaderStorageImageReadWithoutFormat,
                 ShaderStorageImageWriteWithoutFormat = supportedFeatures.ShaderStorageImageWriteWithoutFormat,
                 TextureCompressionBC = supportedFeatures.TextureCompressionBC,
                 RobustBufferAccess = supportedFeatures.RobustBufferAccess,
                 DepthBiasClamp = supportedFeatures.DepthBiasClamp,
+                DepthClamp = supportedFeatures.DepthClamp,
                 SampleRateShading = supportedFeatures.SampleRateShading,
                 SamplerAnisotropy = supportedFeatures.SamplerAnisotropy,
                 DrawIndirectFirstInstance = supportedFeatures.DrawIndirectFirstInstance,
@@ -1080,6 +1126,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     "[LOADER][WARN] GPU does not support dualSrcBlend " +
                     "blends that read SRC1 factors fall back to a single source.");
             }
+
+            _supportsShaderResourceMinLod = supportedFeatures.ShaderResourceMinLod;
 
             if (!supportedFeatures.ShaderImageGatherExtended)
             {
@@ -1255,14 +1303,50 @@ internal static unsafe partial class VulkanVideoPresenter
             _supportsPerVertexPixelInputs = _supportsFragmentShaderBarycentric &&
                 !IsDeviceExtensionAvailable(PortabilitySubsetExtensionName);
 
+            var provokingVertexFeatures = new PhysicalDeviceProvokingVertexFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceProvokingVertexFeaturesExt,
+            };
+            if (IsDeviceExtensionAvailable(ProvokingVertexExtensionName))
+            {
+                var query = new PhysicalDeviceFeatures2
+                {
+                    SType = StructureType.PhysicalDeviceFeatures2,
+                    PNext = &provokingVertexFeatures,
+                };
+                _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &query);
+                var provokingVertexProperties = new PhysicalDeviceProvokingVertexPropertiesEXT
+                {
+                    SType = StructureType.PhysicalDeviceProvokingVertexPropertiesExt,
+                };
+                var properties = new PhysicalDeviceProperties2
+                {
+                    SType = StructureType.PhysicalDeviceProperties2,
+                    PNext = &provokingVertexProperties,
+                };
+                _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties);
+                // Recording may bind both modes while the same rendering scope is open.
+                _supportsLastProvokingVertex = provokingVertexFeatures.ProvokingVertexLast && provokingVertexProperties.ProvokingVertexModePerPipeline;
+            }
+
             var depthClipEnableFeatures = new PhysicalDeviceDepthClipEnableFeaturesEXT
             {
                 SType = StructureType.PhysicalDeviceDepthClipEnableFeaturesExt,
             };
+            var shaderObjectFeatures = new PhysicalDeviceShaderObjectFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceShaderObjectFeaturesExt,
+                PNext = &depthClipEnableFeatures,
+            };
+            var depthClampControlFeatures = new PhysicalDeviceDepthClampControlFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceDepthClampControlFeaturesExt,
+                PNext = &shaderObjectFeatures,
+            };
             var depthClipControlFeatures = new PhysicalDeviceDepthClipControlFeaturesEXT
             {
                 SType = StructureType.PhysicalDeviceDepthClipControlFeaturesExt,
-                PNext = &depthClipEnableFeatures,
+                PNext = &depthClampControlFeatures,
             };
             var colorWriteEnableFeatures = new PhysicalDeviceColorWriteEnableFeaturesEXT
             {
@@ -1328,6 +1412,9 @@ internal static unsafe partial class VulkanVideoPresenter
             _nativeFloat16Conversions &= vulkan12Features.ShaderFloat16;
             Console.Error.WriteLine($"[LOADER][INFO] Vulkan native f16 conversions: {(_nativeFloat16Conversions ? "on" : "off")}");
             _supportsShaderLayer = vulkan12Features.ShaderOutputLayer;
+            _supportsShaderViewportIndex = vulkan12Features.ShaderOutputViewportIndex;
+            _supportsSamplerFilterMinmax = vulkan12Features.SamplerFilterMinmax;
+            _supportsShaderStencilExport = IsDeviceExtensionAvailable("VK_EXT_shader_stencil_export");
             var supportsViewportIndexLayer = IsDeviceExtensionAvailable("VK_EXT_shader_viewport_index_layer") &&
                 vulkan12Features.ShaderOutputViewportIndex && vulkan12Features.ShaderOutputLayer;
             _supportsShaderDrawParameters = drawParametersFeatures.ShaderDrawParameters;
@@ -1398,11 +1485,24 @@ internal static unsafe partial class VulkanVideoPresenter
             var colorWriteEnableExtension = (byte*)SilkMarshal.StringToPtr(ColorWriteEnableExtensionName);
             var depthClipControlExtension = (byte*)SilkMarshal.StringToPtr(DepthClipControlExtensionName);
             var depthClipEnableExtension = (byte*)SilkMarshal.StringToPtr(DepthClipEnableExtensionName);
+            var provokingVertexExtension = (byte*)SilkMarshal.StringToPtr(ProvokingVertexExtensionName);
+            // The guest viewport may map depth outside [0, 1], and a float depth buffer keeps those values.
+            _supportsDepthRangeUnrestricted = IsDeviceExtensionAvailable(DepthRangeUnrestrictedExtensionName);
+            var depthRangeUnrestrictedExtension = (byte*)SilkMarshal.StringToPtr(DepthRangeUnrestrictedExtensionName);
+            // Clamping to the guest's bounds needs clipping to stay a separate state, and bounds outside [0, 1].
+            _supportsGuestDepthClamp = depthClampControlFeatures.DepthClampControl && supportedFeatures.DepthClamp &&
+                _supportsDepthClipEnable && _supportsDepthRangeUnrestricted && IsDeviceExtensionAvailable(DepthClampControlExtensionName);
+            var depthClampControlExtension = (byte*)SilkMarshal.StringToPtr(DepthClampControlExtensionName);
+            // NVIDIA gives vkCmdSetDepthClampRangeEXT only when shader objects are enabled too.
+            var enableShaderObject = _supportsGuestDepthClamp && shaderObjectFeatures.ShaderObject && IsDeviceExtensionAvailable(ShaderObjectExtensionName);
+            var shaderObjectExtension = (byte*)SilkMarshal.StringToPtr(ShaderObjectExtensionName);
             var barycentricExtension = (byte*)SilkMarshal.StringToPtr(FragmentShaderBarycentricExtensionName);
+            var stencilExportExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_stencil_export");
             var viewportIndexLayerExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_viewport_index_layer");
             var maintenance5Extension = (byte*)SilkMarshal.StringToPtr(Maintenance5ExtensionName);
             var imageViewMinLodExtension = (byte*)SilkMarshal.StringToPtr(ImageViewMinLodExtensionName);
             var fillRectangleExtension = (byte*)SilkMarshal.StringToPtr(FillRectangleExtensionName);
+            var mixedSamplesExtension = _mixedSamplesExtensionName is null ? null : (byte*)SilkMarshal.StringToPtr(_mixedSamplesExtensionName);
             var meshExtension = (byte*)SilkMarshal.StringToPtr(MeshShaderExtensionName);
             var imageAtomicInt64Extension = (byte*)SilkMarshal.StringToPtr(ShaderImageAtomicInt64ExtensionName);
             var unifiedImageLayoutsExtension = (byte*)SilkMarshal.StringToPtr(UnifiedImageLayoutsExtensionName);
@@ -1418,13 +1518,22 @@ internal static unsafe partial class VulkanVideoPresenter
             var pipelineLibraryExtension = (byte*)SilkMarshal.StringToPtr(PipelineLibraryExtensionName);
             var graphicsPipelineLibraryExtension = (byte*)SilkMarshal.StringToPtr(GraphicsPipelineLibraryExtensionName);
             var deviceFaultExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_device_fault");
+            var enableCheckpoints = SharpEmu.Gpu.Vulkan.GpuHangReport.Enabled && IsDeviceExtensionAvailable(DeviceCheckpointsExtensionName);
+            var deviceCheckpointsExtension = (byte*)SilkMarshal.StringToPtr(DeviceCheckpointsExtensionName);
+            var deviceFaultEnabled = false;
             var streamlineDeviceExtensions = _streamline?.DeviceExtensions ?? [];
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[26 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[36 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
+                if (enableCheckpoints)
+                {
+                    extensions[extensionCount++] = deviceCheckpointsExtension;
+                }
+                if (_supportsShaderStencilExport)
+                    extensions[extensionCount++] = stencilExportExtension;
                 if (useMemoryBudget)
                     extensions[extensionCount++] = memoryBudgetExtension;
                 if (usePriority)
@@ -1460,6 +1569,26 @@ internal static unsafe partial class VulkanVideoPresenter
                     extensions[extensionCount++] = depthClipEnableExtension;
                 }
 
+                if (_supportsLastProvokingVertex)
+                {
+                    extensions[extensionCount++] = provokingVertexExtension;
+                }
+
+                if (_supportsDepthRangeUnrestricted)
+                {
+                    extensions[extensionCount++] = depthRangeUnrestrictedExtension;
+                }
+
+                if (_supportsGuestDepthClamp)
+                {
+                    extensions[extensionCount++] = depthClampControlExtension;
+                }
+
+                if (enableShaderObject)
+                {
+                    extensions[extensionCount++] = shaderObjectExtension;
+                }
+
                 if (supportsMaintenance8)
                 {
                     extensions[extensionCount++] = maintenance8Extension;
@@ -1493,6 +1622,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (calibratedTimestampsExtension is not null)
                 {
                     extensions[extensionCount++] = calibratedTimestampsExtension;
+                }
+
+                if (mixedSamplesExtension is not null)
+                {
+                    extensions[extensionCount++] = mixedSamplesExtension;
                 }
 
                 if (supportsImageInt64Atomics)
@@ -1548,7 +1682,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     ShaderBufferInt64Atomics = supportsBufferInt64Atomics,
                     ShaderFloat16 = _nativeFloat16Conversions,
                     ShaderOutputLayer = _supportsShaderLayer,
-                    ShaderOutputViewportIndex = supportsViewportIndexLayer,
+                    ShaderOutputViewportIndex = _supportsShaderViewportIndex,
+                    SamplerFilterMinmax = _supportsSamplerFilterMinmax,
                     DescriptorIndexing = _bindlessHeapSupported,
                     RuntimeDescriptorArray = _bindlessHeapSupported,
                     ShaderSampledImageArrayNonUniformIndexing = _bindlessHeapSupported,
@@ -1661,6 +1796,39 @@ internal static unsafe partial class VulkanVideoPresenter
                     renderingChain = &depthClipEnableFeatures;
                 }
 
+                if (_supportsLastProvokingVertex)
+                {
+                    provokingVertexFeatures = new PhysicalDeviceProvokingVertexFeaturesEXT
+                    {
+                        SType = StructureType.PhysicalDeviceProvokingVertexFeaturesExt,
+                        ProvokingVertexLast = true,
+                        PNext = renderingChain,
+                    };
+                    renderingChain = &provokingVertexFeatures;
+                }
+
+                if (_supportsGuestDepthClamp)
+                {
+                    depthClampControlFeatures = new PhysicalDeviceDepthClampControlFeaturesEXT
+                    {
+                        SType = StructureType.PhysicalDeviceDepthClampControlFeaturesExt,
+                        DepthClampControl = true,
+                        PNext = renderingChain,
+                    };
+                    renderingChain = &depthClampControlFeatures;
+                }
+
+                if (enableShaderObject)
+                {
+                    shaderObjectFeatures = new PhysicalDeviceShaderObjectFeaturesEXT
+                    {
+                        SType = StructureType.PhysicalDeviceShaderObjectFeaturesExt,
+                        ShaderObject = true,
+                        PNext = renderingChain,
+                    };
+                    renderingChain = &shaderObjectFeatures;
+                }
+
                 if (_supportsDepthClipControl)
                 {
                     depthClipControlFeatures = new PhysicalDeviceDepthClipControlFeaturesEXT
@@ -1702,7 +1870,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     renderingChain = &memoryPriority;
                 }
                 var reportDeviceFaults = false;
-                if (SharpEmu.Gpu.Vulkan.DeviceFaultReport.Requested && IsDeviceExtensionAvailable("VK_EXT_device_fault"))
+                if ((SharpEmu.Gpu.Vulkan.DeviceFaultReport.Requested || SharpEmu.Gpu.Vulkan.GpuHangReport.Enabled) && IsDeviceExtensionAvailable("VK_EXT_device_fault"))
                 {
                     var faultSupport = new PhysicalDeviceFeatures2
                     {
@@ -1711,6 +1879,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     };
                     _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &faultSupport);
                     reportDeviceFaults = faultFeatures.DeviceFault;
+                    deviceFaultEnabled = reportDeviceFaults;
                     if (reportDeviceFaults)
                     {
                         // VendorBinary is a separate feature; retain only the capabilities the driver reported.
@@ -1812,7 +1981,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Check(_vk.CreateDevice(_physicalDevice, &createInfo, null, out _device), "vkCreateDevice");
                 if (reportDeviceFaults)
                     SharpEmu.Gpu.Vulkan.DeviceFaultReport.Attach(_vk, _device, faultFeatures.DeviceFaultVendorBinary);
-                else if (SharpEmu.Gpu.Vulkan.DeviceFaultReport.Requested)
+                else if (SharpEmu.Gpu.Vulkan.DeviceFaultReport.Requested || SharpEmu.Gpu.Vulkan.GpuHangReport.Enabled)
                     Console.Error.WriteLine("[GPU][FAULT] VK_EXT_device_fault requested but unsupported");
                 Console.Error.WriteLine(_graphicsPipelineLibraries
                     ? "[LOADER][INFO] Vulkan graphics pipeline libraries: on (SHARPEMU_GRAPHICS_PIPELINE_LIBRARY=0 builds whole pipelines)"
@@ -1845,19 +2014,26 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)imageViewMinLodExtension);
                 SilkMarshal.Free((nint)unifiedImageLayoutsExtension);
                 SilkMarshal.Free((nint)fillRectangleExtension);
+                SilkMarshal.Free((nint)mixedSamplesExtension);
                 SilkMarshal.Free((nint)imageAtomicInt64Extension);
                 SilkMarshal.Free((nint)shaderClockExtension);
                 SilkMarshal.Free((nint)pipelineBinaryExtension);
                 SilkMarshal.Free((nint)pipelineLibraryExtension);
                 SilkMarshal.Free((nint)graphicsPipelineLibraryExtension);
                 SilkMarshal.Free((nint)deviceFaultExtension);
+                SilkMarshal.Free((nint)deviceCheckpointsExtension);
                 SilkMarshal.Free((nint)robustness2Extension);
                 SilkMarshal.Free((nint)portabilitySubsetExtension);
                 SilkMarshal.Free((nint)colorWriteEnableExtension);
                 SilkMarshal.Free((nint)depthClipControlExtension);
                 SilkMarshal.Free((nint)depthClipEnableExtension);
+                SilkMarshal.Free((nint)provokingVertexExtension);
+                SilkMarshal.Free((nint)depthRangeUnrestrictedExtension);
+                SilkMarshal.Free((nint)depthClampControlExtension);
+                SilkMarshal.Free((nint)shaderObjectExtension);
                 SilkMarshal.Free((nint)pushDescriptorExtension);
                 SilkMarshal.Free((nint)barycentricExtension);
+                SilkMarshal.Free((nint)stencilExportExtension);
                 SilkMarshal.Free((nint)viewportIndexLayerExtension);
                 SilkMarshal.Free((nint)meshExtension);
                 foreach (var pointer in dynamicExtensionPointers)
@@ -1870,7 +2046,9 @@ internal static unsafe partial class VulkanVideoPresenter
             BeginStreamlineAttach();
             _deviceInfo = new GpuDeviceInfo(_vk, _physicalDevice, _device)
             {
+                StorageImageMultisampleSupported = _storageImageMultisample,
                 ImageViewMinLodSupported = _supportsImageViewMinLod,
+                SamplerFilterMinmaxSupported = _supportsSamplerFilterMinmax,
                 MemoryBudgetSupported = useMemoryBudget,
                 SparseQueueFamily = _queueFamilyIndex,
                 SparseQueue = sparseTable ? _queue : default,
@@ -1882,6 +2060,20 @@ internal static unsafe partial class VulkanVideoPresenter
                 _deviceInfo.SharedQueueFamilies = [_queueFamilyIndex, readbackQueueFamily];
                 Console.Error.WriteLine($"[LOADER][INFO] Vulkan async readback queue: family={readbackQueueFamily} (main family={_queueFamilyIndex})");
             }
+            if (SharpEmu.Gpu.Vulkan.GpuHangReport.Enabled)
+            {
+                var hangQueues = new List<(string, Queue)> { ("graphics", _queue) };
+                if (_readbackQueueFamilyIndex is not null)
+                {
+                    hangQueues.Add(("readback", _readbackQueue));
+                }
+
+                SharpEmu.Gpu.Vulkan.GpuHangReport.Register(_vk, _device, enableCheckpoints, hangQueues.ToArray());
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] GPU hang diagnostics (SHARPEMU_GPU_CHECKPOINTS=1): checkpoints={(enableCheckpoints ? 1 : 0)} " +
+                    $"device_fault={(deviceFaultEnabled ? 1 : 0)} queues={hangQueues.Count}");
+            }
+
             CreateScheduler();
             CreateBufferCache();
             CreateImageCache();
@@ -2080,35 +2272,41 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void MarkPipelineCacheDirty()
         {
-            if (_pipelineCache.Handle == 0)
-            {
-                return;
-            }
-
-            _pipelineCacheDirty = true;
-            // Exporting MoltenVK's cache can itself serialize the compiler.
-            // Gameplay may discover dozens of expensive pipelines in one
-            // frame, so saving after every slow creation compounds a warm-up
-            // hitch into a multi-minute stall. Coalesce all creations into one
-            // periodic snapshot; shutdown still forces a final save.
-            CheckpointPipelineCache();
+            if (_pipelineCachePath is null) return;
+            Volatile.Write(ref _lastPipelineCreationTick, Environment.TickCount64);
+            Interlocked.Increment(ref _pipelineCacheChanges);
         }
 
         private void CheckpointPipelineCache()
         {
-            if (!_pipelineCacheDirty || _pipelineCachePath is null)
+            if (_pipelineCacheCheckpoint is { } writing)
+            {
+                if (!writing.IsCompleted) return;
+                FinishPipelineCacheCheckpoint();
+            }
+            if (_pipelineCachePath is null || Volatile.Read(ref _pipelineCacheChanges) == _pipelineCacheSavedChanges)
             {
                 return;
             }
 
             var now = Environment.TickCount64;
-            if (now - _lastPipelineCacheSaveTick < PipelineCacheCheckpointIntervalMs || now < _pipelineCacheRetryTick)
+            var burstFinished = _pipelineCacheShardDirectory is null && now - Volatile.Read(ref _lastPipelineCreationTick) >= PipelineCacheQuietMs;
+            if ((!burstFinished && now - _lastPipelineCacheSaveTick < PipelineCacheCheckpointIntervalMs) || now < _pipelineCacheRetryTick)
             {
                 return;
             }
 
             _pipelineCacheRetryTick = now + PipelineCacheRetryMs;
-            SavePipelineCache(force: false);
+            if (_pipelineCacheShardDirectory is null)
+                _pipelineCacheCheckpoint = Task.Run(() => SavePipelineCache(force: false));
+            else
+                SavePipelineCache(force: false);
+        }
+
+        private void FinishPipelineCacheCheckpoint()
+        {
+            _pipelineCacheCheckpoint?.GetAwaiter().GetResult();
+            _pipelineCacheCheckpoint = null;
         }
 
         // Compiles start under these locks (TryCreateComputePipeline, TryCreateGraphicsPipeline), from the command stream and
@@ -2140,24 +2338,28 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            if (!force && !_pipelineCacheDirty)
+            var changes = Volatile.Read(ref _pipelineCacheChanges);
+            if (!force && changes == _pipelineCacheSavedChanges)
             {
                 return;
             }
 
-            if (Volatile.Read(ref _shaderPrewarmCompletion) is null &&
+            if (changes == _pipelineCacheSavedChanges && Volatile.Read(ref _shaderPrewarmCompletion) is null &&
                 QueryPipelineCacheSize(_pipelineCache) is { } size && size == _pipelineCacheSavedBytes)
             {
-                _pipelineCacheDirty = false;
                 return;
             }
 
             if (SaveDriverPipelineCache(_pipelineCache, _pipelineCachePath, MaxPipelineCacheBytes, out var savedBytes))
             {
-                _pipelineCacheDirty = false;
+                _pipelineCacheSavedChanges = changes;
                 _pipelineCacheSavedBytes = savedBytes;
                 Console.Error.WriteLine(
                     $"[LOADER][INFO] Vulkan pipeline cache saved: path={_pipelineCachePath} bytes={savedBytes}");
+            }
+            else if (!force && changes == Volatile.Read(ref _pipelineCacheChanges))
+            {
+                _pipelineCacheRetryTick = Environment.TickCount64 + PipelineCacheCheckpointIntervalMs;
             }
         }
 
@@ -2201,34 +2403,36 @@ internal static unsafe partial class VulkanVideoPresenter
                     return true;
                 }
 
-                var data = new byte[checked((int)size)];
-                fixed (byte* dataPointer = data)
+                // Native memory, freed after the write: a large title's cache is hundreds of MiB, and a managed copy per
+                // checkpoint was a large-object array that only a full collection returns.
+                var exported = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc(size);
+                try
                 {
                     result = _vk.GetPipelineCacheData(
                         _device,
                         cache,
                         &size,
-                        dataPointer);
+                        exported);
+                    if (result != Result.Success)
+                    {
+                        Console.Error.WriteLine(
+                            $"[LOADER][WARN] Vulkan pipeline cache export failed: {result}");
+                        return false;
+                    }
+
+                    var data = new ReadOnlySpan<byte>(exported, checked((int)size));
+                    WritePipelineCacheFile(path, data);
+                    if (completion is not null && data.Length != 0)
+                    {
+                        ShaderPrewarmList.WriteStamp(completion.StampPath,
+                            ShaderPrewarmList.CacheStamp(completion.CoverageStamp, data));
+                    }
+                }
+                finally
+                {
+                    System.Runtime.InteropServices.NativeMemory.Free(exported);
                 }
 
-                if (result != Result.Success)
-                {
-                    Console.Error.WriteLine(
-                        $"[LOADER][WARN] Vulkan pipeline cache export failed: {result}");
-                    return false;
-                }
-
-                if (size != (nuint)data.Length)
-                {
-                    Array.Resize(ref data, checked((int)size));
-                }
-
-                WritePipelineCacheFile(path, data);
-                if (completion is not null && data.Length != 0)
-                {
-                    ShaderPrewarmList.WriteStamp(completion.StampPath,
-                        ShaderPrewarmList.CacheStamp(completion.CoverageStamp, data));
-                }
                 savedBytes = size;
                 return true;
             }
@@ -2249,7 +2453,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var temporaryPath = path + $".{Environment.ProcessId}.{Environment.CurrentManagedThreadId}.tmp";
-            File.WriteAllBytes(temporaryPath, PipelineCacheSignature.Wrap(DriverCacheSignature(), data));
+            using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+            {
+                PipelineCacheSignature.WriteTo(stream, DriverCacheSignature(), data);
+            }
+
             File.Move(temporaryPath, path, overwrite: true);
         }
 

@@ -314,7 +314,7 @@ public partial class MainWindow
         var entry = _allGames.FirstOrDefault(game => game.Path.Equals(launch.EbootPath, GameLibraryPath.Comparison));
         var packable = entry is null
             ? null
-            : GameVersions.PackableForGame(_allGames, entry)
+            : GameVersions.PackableForGame(EnabledGames(), entry)
                 .FirstOrDefault(game => game.Path.Equals(launch.EbootPath, GameLibraryPath.Comparison));
         var canPlayWithout = !SandboxLaunchPolicy.IsForcedOn(
             Environment.GetEnvironmentVariable(SandboxLaunchPolicy.Variable));
@@ -327,7 +327,7 @@ public partial class MainWindow
         else if (choice is SandboxVolumeChoice.PlayWithoutSandbox && await ConfirmSandboxOffAsync() && !_isRunning)
         {
             _launchWithoutSandboxOnce = true;
-            Launch(launch.EbootPath, launch.DisplayName, launch.TitleId);
+            Launch(launch.EbootPath, launch.DisplayName, launch.TitleId, consoleModelOverride: launch.ConsoleModel);
         }
     }
 }

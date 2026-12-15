@@ -3,6 +3,7 @@
 
 using SharpEmu.Libs.Gpu.Abstractions;
 using System.Runtime.CompilerServices;
+using SharpEmu.Libs.Gpu.Images;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
@@ -20,10 +21,20 @@ public readonly record struct RenderingAttachment(
     bool HasStencil,
     bool StencilClear)
 {
+    // Backend-owned (upstream's Vulkan PackedColorBinding and CachedImage, which live in the Vulkan backend assembly here):
+    // the packed-format proxy binding of the attachment, compared by reference.
+    public object? Packed { get; init; }
+
+    // The real image behind this attachment while a mixed-sample scope renders through a temporary (SubstitutedColorSamples).
+    public object? Backing { get; init; }
+
+    // The mip level and layers of the real image the attachment views.
+    internal SubresourceRange BackingRange { get; init; }
+
     // Compared by handle value: the generated comparison goes through the object comparer of ImageView
     // and boxes both views, which a draw pays for every attachment it re-checks.
     public bool Equals(RenderingAttachment other) =>
-        View.Handle == other.View.Handle &&
+        View.Handle == other.View.Handle && ReferenceEquals(Packed, other.Packed) &&
         Format == other.Format &&
         ClearWord0 == other.ClearWord0 &&
         ClearWord1 == other.ClearWord1 &&
@@ -61,6 +72,11 @@ public struct RenderingState : IEquatable<RenderingState>
     public uint Samples;
     // True when a pixel program runs with no attachment, so the area is real rather than a placeholder.
     public bool RasterizesWithoutAttachments;
+    // Sample count of the color attachments when it is below the depth attachment's; 0 when they match.
+    public uint ColorSamples;
+    // Sample count of the color attachments when the device cannot mix it with the depth attachment's: the host draws the scope
+    // through temporaries of the depth sample count and resolves them back (MixedSampleColorResolver); 0 otherwise.
+    public uint SubstitutedColorSamples;
 
     public readonly GpuFormat DepthFormat => DepthStencilAttachment.HasDepth ? DepthStencilAttachment.Format : GpuFormat.Undefined;
 
@@ -70,6 +86,7 @@ public struct RenderingState : IEquatable<RenderingState>
     {
         if (Width != other.Width || Height != other.Height || Layers != other.Layers ||
             ColorAttachmentCount != other.ColorAttachmentCount || Samples != other.Samples || RasterizesWithoutAttachments != other.RasterizesWithoutAttachments ||
+            ColorSamples != other.ColorSamples || SubstitutedColorSamples != other.SubstitutedColorSamples ||
             !DepthStencilAttachment.Equals(other.DepthStencilAttachment))
         {
             return false;
@@ -90,7 +107,8 @@ public struct RenderingState : IEquatable<RenderingState>
 
     public override readonly int GetHashCode()
     {
-        var hash = HashCode.Combine(Width, Height, Layers, ColorAttachmentCount, Samples, DepthStencilAttachment, RasterizesWithoutAttachments);
+        var hash = HashCode.Combine(Width, Height, Layers, ColorAttachmentCount, Samples, DepthStencilAttachment, RasterizesWithoutAttachments,
+            HashCode.Combine(ColorSamples, SubstitutedColorSamples));
         for (var i = 0; i < ColorAttachmentCount; i++)
         {
             hash = HashCode.Combine(hash, ColorAttachments[i]);

@@ -23,77 +23,84 @@ public static partial class AgcExports
         ExportName = "sceAgcCbSetShRegistersDirect",
         Target = Generation.Gen5,
         LibraryName = "libSceAgc")]
-    public static int CbSetShRegistersDirect(CpuContext ctx)
+    public static int CbSetShRegistersDirect(CpuContext ctx) =>
+        CbSetRegistersDirect(ctx, ItSetShReg);
+
+    // A title that sets its uconfig registers through this call issues no draw until they reach the command stream.
+    [SysAbiExport(
+        Nid = "03RZmELWWzw",
+        ExportName = "sceAgcCbSetUcRegistersDirect",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int CbSetUcRegistersDirect(CpuContext ctx) =>
+        CbSetRegistersDirect(ctx, ItSetUconfigReg);
+
+    // Cb*RegistersDirect(cb, {u32 offset, u32 value}[], count): one SET_*_REG packet per run of consecutive
+    // offsets, in table order. Returns the first packet's address.
+    private static int CbSetRegistersDirect(CpuContext ctx, uint op)
     {
         var commandBufferAddress = ctx[CpuRegister.Rdi];
         var registersAddress = ctx[CpuRegister.Rsi];
         var registerCount = (uint)ctx[CpuRegister.Rdx];
-        if (registerCount == 0)
-        {
-            if (Diagnostics.HleCallShapeProfile.Enabled) Diagnostics.HleCallShapeProfile.RecordShRegisters(0, false, false, 0, false, Diagnostics.HleCallShapeProfile.ShRegistersOutcome.Invalid);
-            return ReturnPointer(ctx, 0);
-        }
-
-        if (commandBufferAddress == 0 || registersAddress == 0 || registerCount > 4096)
-        {
-            if (Diagnostics.HleCallShapeProfile.Enabled) Diagnostics.HleCallShapeProfile.RecordShRegisters(registerCount, false, false, 0, false, Diagnostics.HleCallShapeProfile.ShRegistersOutcome.Invalid);
-            return ReturnPointer(ctx, 0);
-        }
-
-        // One bulk read of the (offset, value) list and one write per contiguous run, instead of
-        // two reads per register and a write per dword: each guest access pays the memory
-        // admission machinery. The register array is rented, not allocated, because this runs
-        // every frame.
-        var registerPool = System.Buffers.ArrayPool<RegisterDefaultValue>.Shared;
-        var registers = registerPool.Rent((int)registerCount);
-        uint[]? packet = null;
+        var tableBytes = (ulong)registerCount * 8;
         // SHARPEMU_PERF_HLE only: the call's shape, recorded once on the way out.
         var profile = Diagnostics.HleCallShapeProfile.Enabled;
+        if (commandBufferAddress == 0 || registersAddress == 0 || registerCount == 0 ||
+            tableBytes - 1 > ulong.MaxValue - registersAddress)
+        {
+            if (profile) Diagnostics.HleCallShapeProfile.RecordShRegisters(registerCount, false, false, 0, false, Diagnostics.HleCallShapeProfile.ShRegistersOutcome.Invalid);
+            return ReturnPointer(ctx, 0);
+        }
+
+        // The PM4 count limits one run. A guest table may contain any number of runs.
+        var capacity = (int)Math.Min(registerCount, 0x3FFFu);
+        if (registerCount > capacity && !ctx.Memory.CanRead(registersAddress, tableBytes))
+        {
+            // CanRead is optional. Check the complete source before emitting the first packet.
+            var probe = new byte[capacity * 8];
+            for (ulong offset = 0; offset < tableBytes; offset += (ulong)probe.Length)
+            {
+                var bytes = (int)Math.Min((ulong)probe.Length, tableBytes - offset);
+                if (!ctx.Memory.TryRead(registersAddress + offset, probe.AsSpan(0, bytes)))
+                {
+                    if (profile) Diagnostics.HleCallShapeProfile.RecordShRegisters(registerCount, false, false, 0, false, Diagnostics.HleCallShapeProfile.ShRegistersOutcome.ReadFailed);
+                    return ReturnPointer(ctx, 0);
+                }
+            }
+        }
+
+        // One bulk read of a chunk of (offset, value) pairs and one write per run (or one for the whole call), instead
+        // of two reads per register and a write per dword: each guest access pays the memory admission machinery. The
+        // buffers are rented, not allocated, because this runs every frame.
+        var registerPool = System.Buffers.ArrayPool<RegisterDefaultValue>.Shared;
+        var registers = registerPool.Rent(capacity);
+        uint[]? packet = null;
         var unsorted = false;
         var duplicates = false;
         var sourceOverlap = false;
         var runs = 0;
         var outcome = Diagnostics.HleCallShapeProfile.ShRegistersOutcome.ReadFailed;
+        HashSet<uint>? seen = profile ? new HashSet<uint>() : null;
         try
         {
-            if (!ctx.Memory.TryRead(
-                    registersAddress,
-                    System.Runtime.InteropServices.MemoryMarshal.AsBytes(registers.AsSpan(0, (int)registerCount))))
+            // The whole table in one chunk, and the buffer already has room for every run: one reservation, one state
+            // read and one write (cursor and packets together). Without that room the runs go one at a time below, each
+            // reaching the buffer's full callback with its own size.
+            if (CoalesceShRegisterRuns && registerCount <= capacity)
             {
-                return ReturnPointer(ctx, 0);
-            }
-
-            if (profile)
-            {
-                for (var index = 1; index < (int)registerCount; index++)
+                if (!TryReadRegisterChunk(0, (int)registerCount))
                 {
-                    unsorted |= registers[index].Offset < registers[index - 1].Offset;
+                    return ReturnPointer(ctx, 0);
                 }
-            }
 
-            registers.AsSpan(0, (int)registerCount).Sort(static (left, right) => left.Offset.CompareTo(right.Offset));
-            if (profile)
-            {
-                for (var index = 1; index < (int)registerCount; index++)
-                {
-                    duplicates |= registers[index].Offset == registers[index - 1].Offset;
-                }
-            }
-
-            var count = (int)registerCount;
-            // Every run's packet lands at the next cursor position, so when the buffer already has
-            // room for all of them they are one reservation, one state read and one write (cursor
-            // and packets together). Without that room the runs go one at a time below, each
-            // reaching the buffer's full callback with its own size, exactly as before.
-            if (CoalesceShRegisterRuns)
-            {
+                var count = (int)registerCount;
                 uint totalDwords = 0;
                 var runCount = 0;
                 for (var start = 0; start < count; runCount++)
                 {
                     var end = start + 1;
                     while (end < count && registers[end].Offset == registers[end - 1].Offset + 1) end++;
-                    totalDwords += (uint)(end - start) + 2; // at most 3 x 4096 dwords
+                    totalDwords += (uint)(end - start) + 2;
                     start = end;
                 }
 
@@ -103,7 +110,7 @@ public static partial class AgcExports
                     runs = runCount;
                     if (profile)
                     {
-                        sourceOverlap = batchAddress < registersAddress + registerCount * 8UL &&
+                        sourceOverlap = batchAddress < registersAddress + tableBytes &&
                             registersAddress < batchAddress + totalDwords * 4UL;
                     }
 
@@ -113,7 +120,7 @@ public static partial class AgcExports
                     {
                         var end = start + 1;
                         while (end < count && registers[end].Offset == registers[end - 1].Offset + 1) end++;
-                        packet[cursor++] = Pm4((uint)(end - start) + 2, ItSetShReg, 0);
+                        packet[cursor++] = Pm4((uint)(end - start) + 2, op, 0);
                         packet[cursor++] = registers[start].Offset & 0xFFFFu;
                         for (var index = start; index < end; index++) packet[cursor++] = registers[index].Value;
                         start = end;
@@ -130,52 +137,88 @@ public static partial class AgcExports
                 }
             }
 
+            packet ??= System.Buffers.ArrayPool<uint>.Shared.Rent(capacity + 2);
+            var runLength = 0;
+            uint previousOffset = 0;
             ulong firstCommandAddress = 0;
-            var startIndex = 0;
-            while (startIndex < count)
+            for (ulong offset = 0; offset < tableBytes; offset += (ulong)capacity * 8)
             {
-                var endIndex = startIndex + 1;
-                while (endIndex < count &&
-                       registers[endIndex].Offset == registers[endIndex - 1].Offset + 1)
+                var chunk = (int)(Math.Min((ulong)capacity * 8, tableBytes - offset) / 8);
+                if (!TryReadRegisterChunk(offset, chunk))
                 {
-                    endIndex++;
+                    return ReturnPointer(ctx, 0);
                 }
 
-                var valueCount = (uint)(endIndex - startIndex);
-                var packetDwords = valueCount + 2;
-                runs++;
-                if (!TryAllocateCommandDwords(ctx, commandBufferAddress, packetDwords, out var commandAddress))
+                for (var index = 0; index < chunk; index++)
                 {
-                    outcome = Diagnostics.HleCallShapeProfile.ShRegistersOutcome.NoRoom;
-                    return ReturnPointer(ctx, 0);
+                    var register = registers[index].Offset;
+                    if (runLength != 0 && (register != previousOffset + 1 || runLength == capacity))
+                    {
+                        if (!FinishRun())
+                        {
+                            return ReturnPointer(ctx, 0);
+                        }
+
+                        runLength = 0;
+                    }
+
+                    if (runLength == 0)
+                    {
+                        packet[1] = register & 0xFFFFu;
+                    }
+
+                    packet[2 + runLength++] = registers[index].Value;
+                    previousOffset = register;
+                }
+            }
+
+            if (!FinishRun())
+            {
+                return ReturnPointer(ctx, 0);
+            }
+
+            outcome = firstCommandAddress == 0
+                ? Diagnostics.HleCallShapeProfile.ShRegistersOutcome.NoRoom
+                : Diagnostics.HleCallShapeProfile.ShRegistersOutcome.Written;
+            return ReturnPointer(ctx, firstCommandAddress);
+
+            bool FinishRun()
+            {
+                var length = (uint)runLength + 2;
+                runs++;
+                // Allocation is per run. A shorter following run can fit even if this one did not; a leaf that
+                // declined the buffer's callback stops at once, so the full import path repeats the call.
+                if (!TryAllocateCommandDwords(ctx, commandBufferAddress, length, out var commandAddress))
+                {
+                    if (ctx.GuestCallbackDeclined)
+                    {
+                        outcome = Diagnostics.HleCallShapeProfile.ShRegistersOutcome.NoRoom;
+                        return false;
+                    }
+
+                    return true;
                 }
 
                 if (profile)
                 {
-                    sourceOverlap |= commandAddress < registersAddress + registerCount * 8UL &&
-                        registersAddress < commandAddress + packetDwords * 4UL;
+                    sourceOverlap |= commandAddress < registersAddress + tableBytes &&
+                        registersAddress < commandAddress + length * 4UL;
                 }
 
-                packet ??= System.Buffers.ArrayPool<uint>.Shared.Rent(count + 2);
-                packet[0] = Pm4(packetDwords, ItSetShReg, 0);
-                packet[1] = registers[startIndex].Offset & 0xFFFFu;
-                for (var index = startIndex; index < endIndex; index++)
-                {
-                    packet[2 + index - startIndex] = registers[index].Value;
-                }
-
-                if (!TryWriteCommandDwords(ctx, commandAddress, packet.AsSpan(0, (int)packetDwords)))
+                packet[0] = Pm4(length, op, 0);
+                if (!TryWriteCommandDwords(ctx, commandAddress, packet.AsSpan(0, (int)length)))
                 {
                     outcome = Diagnostics.HleCallShapeProfile.ShRegistersOutcome.WriteFailed;
-                    return ReturnPointer(ctx, 0);
+                    return false;
                 }
 
-                firstCommandAddress = firstCommandAddress == 0 ? commandAddress : firstCommandAddress;
-                startIndex = endIndex;
-            }
+                if (firstCommandAddress == 0)
+                {
+                    firstCommandAddress = commandAddress;
+                }
 
-            outcome = Diagnostics.HleCallShapeProfile.ShRegistersOutcome.Written;
-            return ReturnPointer(ctx, firstCommandAddress);
+                return true;
+            }
         }
         finally
         {
@@ -189,6 +232,28 @@ public static partial class AgcExports
             {
                 System.Buffers.ArrayPool<uint>.Shared.Return(packet);
             }
+        }
+
+        bool TryReadRegisterChunk(ulong byteOffset, int count)
+        {
+            if (!ctx.Memory.TryRead(
+                    registersAddress + byteOffset,
+                    System.Runtime.InteropServices.MemoryMarshal.AsBytes(registers.AsSpan(0, count))))
+            {
+                outcome = Diagnostics.HleCallShapeProfile.ShRegistersOutcome.ReadFailed;
+                return false;
+            }
+
+            if (seen is not null)
+            {
+                for (var index = 0; index < count; index++)
+                {
+                    unsorted |= index > 0 && registers[index].Offset < registers[index - 1].Offset;
+                    duplicates |= !seen.Add(registers[index].Offset);
+                }
+            }
+
+            return true;
         }
     }
 
@@ -204,12 +269,10 @@ public static partial class AgcExports
     {
         using var emitterMeasurement = AgcRegisterPacketProfile.Measure(AgcRegisterPacketProfile.Phase.Emitter);
         var commandBufferAddress = ctx[CpuRegister.Rdi];
-        var offset = (uint)ctx[CpuRegister.Rsi];
+        var offset = (uint)ctx[CpuRegister.Rsi] & 0xFFFFu;
         var valuesAddress = ctx[CpuRegister.Rdx];
         var valueCount = (uint)ctx[CpuRegister.Rcx];
         if (commandBufferAddress == 0 ||
-            offset == 0 ||
-            offset > 0x3FF ||
             !TryGetCbSetShRegisterRangeDirectLayout(valueCount, out var packetDwords, out _))
         {
             AgcRegisterPacketProfile.RecordResult(false);

@@ -178,8 +178,8 @@ public partial class MainWindow : Window
     private int _autoScrollTicks;
     private int _activePageIndex;
     private int _optionsSectionIndex;
-    private Updater.UpdateInfo? _availableUpdate;
-    private string _updateStatusKey = "Updater.Status.Ready";
+    private Updater.UpdateEntry? _pendingUpdate;
+    private string _updateStatusKey = Updater.IsSupported ? "Updater.Status.Ready" : "Updater.Status.Unofficial";
     private object?[] _updateStatusArgs = [BuildInfo.CommitSha ?? "dev"];
 
     // Discord Rich Presence state.
@@ -365,6 +365,7 @@ public partial class MainWindow : Window
                 LaunchSelected();
             }
         };
+        LaunchProButton.Click += (_, _) => LaunchSelected(proMode: true);
         ClearLogButton.Click += (_, _) => { _consoleLines.Clear(); _allConsoleLines.Clear(); };
         CopyLogButton.Click += async (_, _) => await CopyConsoleAsync();
         DetachConsoleButton.Click += (_, _) => ShowConsoleWindow();
@@ -389,6 +390,7 @@ public partial class MainWindow : Window
         WireOverlayEditor();
         BuildEnvironmentSettingRows();
         BuildScopedRows();
+        InitializeControllerMapping();
         HideUnsupportedPlatformOptions();
         InitializeOptionGroupDividers();
 
@@ -424,6 +426,7 @@ public partial class MainWindow : Window
             ScheduleSettingsSave();
         };
         InitializePssrControls();
+        InitializeHomebrewControls();
         PortableDataToggle.IsCheckedChanged += (_, _) =>
         {
             var enabled = PortableDataToggle.IsChecked == true;
@@ -434,7 +437,10 @@ public partial class MainWindow : Window
                 PortableDataToggle.IsChecked = !enabled;
             }
         };
-        UpdateButton.Click += async (_, _) => await OnUpdateButtonAsync();
+        UpdateButton.Click += async (_, _) => await OpenUpdateDialogAsync(
+            BuildInfo.Channel == BuildChannel.Nightly ? BuildChannel.Nightly : BuildChannel.Release);
+        UpdateNoticeButton.Click += async (_, _) => await OpenUpdateDialogAsync(
+            _pendingUpdate?.Channel ?? BuildChannel.Release);
         SelectLogFilePathButton.Click += async (_, _) => await SelectLogFilePathAsync();
         OpenLogsFolderButton.Click += (_, _) => OpenLogsFolder();
         DefaultProfileBox.TextChanged += (_, _) =>
@@ -459,6 +465,7 @@ public partial class MainWindow : Window
         GameList.AddHandler(ContextRequestedEvent, OnGameContextRequested, RoutingStrategies.Tunnel);
         AddHandler(KeyDownEvent, OnPreviewKeyDown, RoutingStrategies.Tunnel);
         CtxLaunch.Click += (_, _) => LaunchSelected();
+        CtxLaunchPro.Click += (_, _) => LaunchSelected(proMode: true);
         CtxLaunchVariables.Click += async (_, _) => await LaunchWithVariablesAsync();
         CtxCreateShortcut.Click += async (_, _) => await CreateSelectedGameShortcutAsync();
         CtxOpenFolder.Click += (_, _) => OpenSelectedGameFolder();
@@ -467,6 +474,7 @@ public partial class MainWindow : Window
             await CopyToClipboardAsync((GameList.SelectedItem as GameEntry)?.TitleId);
         CtxGameSettings.Click += (_, _) => OpenSelectedGameSettings();
         CtxPatches.Click += async (_, _) => await OpenSelectedGamePatchesAsync();
+        CtxAddons.Click += async (_, _) => await OpenSelectedGameAddonsAsync();
         CtxMods.Click += async (_, _) => await OpenSelectedGameModsAsync();
         CtxTrophies.Click += (_, _) => OpenSelectedGameTrophies();
         InitializeTrophies();
@@ -477,7 +485,7 @@ public partial class MainWindow : Window
         Opened += async (_, _) => await OnOpenedAsync();
         Closing += async (_, args) =>
         {
-            if (Sheets.Top is UpscalerInstallDialog installer && !installer.Installation.IsCompleted)
+            if (Sheets.Top is InstallProgressDialog installer && !installer.Installation.IsCompleted)
             {
                 args.Cancel = true;
                 installer.RequestCancel();
@@ -763,10 +771,12 @@ public partial class MainWindow : Window
         OptionsLoggingNav,
         OptionsGraphicsNav,
         OptionsOverlayNav,
+        OptionsControllersNav,
         OptionsPssrNav,
         OptionsEnvironmentNav,
         OptionsLauncherNav,
         OptionsGnmModeNav,
+        OptionsHomebrewNav,
         OptionsAboutNav,
     ];
 
@@ -776,10 +786,12 @@ public partial class MainWindow : Window
         OptionsLoggingPanel,
         OptionsGraphicsPanel,
         OptionsOverlayPanel,
+        OptionsControllersPanel,
         OptionsPssrPanel,
         OptionsEnvironmentPanel,
         OptionsLauncherPanel,
         OptionsGnmModePanel,
+        OptionsHomebrewPanel,
         OptionsAboutPanel,
     ];
 
@@ -805,6 +817,10 @@ public partial class MainWindow : Window
         else if (panels[section] == OptionsLoggingPanel)
         {
             RefreshLogsFolderText();
+        }
+        else if (panels[section] == OptionsHomebrewPanel)
+        {
+            UpdateHomebrewModuleStatus();
         }
 
         UpdateOverlayEditorActive();
@@ -984,7 +1000,10 @@ public partial class MainWindow : Window
 
     private void PollGamepad()
     {
-        if (!LauncherGamepad.TryGetState(out var pad))
+        TakeInputSettingsFromGame();
+        var gamepadConnected = LauncherGamepad.TryGetState(out var pad);
+        PollControllerMappingPage(gamepadConnected, pad);
+        if (!gamepadConnected)
         {
             _previousPadButtons = HostGamepadButtons.None;
             SetGamepadConnected(false);
@@ -1002,6 +1021,12 @@ public partial class MainWindow : Window
         {
             // Ignore input while the launcher is in the background, e.g. the
             // game window is focused and using the same controller.
+            _previousPadButtons = pad.Buttons;
+            return;
+        }
+
+        if (IsNavigationPaused())
+        {
             _previousPadButtons = pad.Buttons;
             return;
         }
@@ -1302,6 +1327,7 @@ public partial class MainWindow : Window
         UpdateEmptyStateTexts();
         UpdateLibraryLayoutButton();
         UpdateTitleMusicControls();
+        RebuildInputDeviceChoices();
         if (_isGameSettingsOpen || _globalGameSettingsAttached)
         {
             UpdateGameCustomEnvironmentSummary();
@@ -1380,7 +1406,7 @@ public partial class MainWindow : Window
         {
             // Discord does not render activities without timestamps, so the
             // browsing state carries the launcher's start time.
-            var gameCount = GameVersions.Group(_allGames).Count();
+            var gameCount = GameVersions.Group(EnabledGames()).Count();
             var count = gameCount == 1
                 ? Localization.Instance.Get("Page.GameCount.One")
                 : Localization.Instance.Format("Page.GameCount.Other", gameCount);
@@ -1615,6 +1641,7 @@ public partial class MainWindow : Window
         RefreshChoices(_overlayThemeChoices);
         RefreshChoices(_overlayFontChoices);
         RefreshPssrChoices();
+        UpdateHomebrewModuleStatus();
         RefreshEnvironmentSettingChoices();
     }
 
@@ -1670,76 +1697,53 @@ public partial class MainWindow : Window
         return index < 0 ? 0 : index;
     }
 
-    private async Task OnUpdateButtonAsync()
+    private async Task OpenUpdateDialogAsync(BuildChannel tab)
     {
-        if (_availableUpdate is null)
+        var notifyNightly = _settings.NotifyNightlyUpdates;
+        var result = await Sheets.ShowAsync(new UpdateDialog(_settings, ScheduleSettingsSave, tab));
+        if (result is true)
         {
-            await CheckForUpdatesAsync();
-            return;
-        }
-
-        // A signed .app bundle cannot be rewritten in place, so point the user
-        // at the release instead of pretending the install succeeded.
-        if (!Updater.SupportsInPlaceUpdate)
-        {
-            SetUpdateStatus("Updater.Status.ManualDownload");
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = ProjectLinks.ReleasesUrl,
-                UseShellExecute = true
-            });
-            return;
-        }
-
-        UpdateButton.IsEnabled = false;
-        try
-        {
-            var progress = new Progress<int>(value =>
-                SetUpdateStatus("Updater.Status.Downloading", value));
-            await Updater.DownloadAndRestartAsync(_availableUpdate, progress);
             SetUpdateStatus("Updater.Status.Installing");
             Close();
+            return;
         }
-        catch (InvalidDataException)
+
+        if (notifyNightly != _settings.NotifyNightlyUpdates && _settings.CheckForUpdatesOnStartup)
         {
-            SetUpdateStatus("Updater.Status.ChecksumFailed");
-            UpdateButton.IsEnabled = true;
-        }
-        catch
-        {
-            SetUpdateStatus("Updater.Status.Failed");
-            UpdateButton.IsEnabled = true;
+            await CheckForUpdatesAsync();
         }
     }
 
     private async Task CheckForUpdatesAsync()
     {
-        _availableUpdate = null;
-        UpdateButton.IsEnabled = false;
+        _pendingUpdate = null;
+        UpdateNoticeButton.IsVisible = false;
+        if (!Updater.IsSupported || BuildInfo.CommitSha is not { } currentSha)
+        {
+            SetUpdateStatus("Updater.Status.Unofficial");
+            return;
+        }
+
         SetUpdateStatus("Updater.Status.Checking");
         try
         {
-            _availableUpdate = await Updater.CheckAsync(BuildInfo.CommitSha);
+            _pendingUpdate = await Updater.FindNewestUpdateAsync(currentSha, _settings.NotifyNightlyUpdates);
+            UpdateNoticeButton.IsVisible = _pendingUpdate is not null;
             SetUpdateStatus(
-                _availableUpdate is null ? "Updater.Status.Current" : "Updater.Status.Available",
-                _availableUpdate?.Sha ?? BuildInfo.CommitSha ?? "dev");
+                _pendingUpdate is null ? "Updater.Status.Current" : "Updater.Status.Available",
+                _pendingUpdate?.Title ?? currentSha);
         }
         catch (OperationCanceledException)
         {
             SetUpdateStatus("Updater.Status.Timeout");
         }
-        catch (PlatformNotSupportedException)
+        catch (Updater.RateLimitedException)
         {
-            SetUpdateStatus("Updater.Status.Unsupported");
+            SetUpdateStatus("Updater.Status.RateLimited");
         }
         catch
         {
             SetUpdateStatus("Updater.Status.Failed");
-        }
-        finally
-        {
-            UpdateButton.IsEnabled = true;
-            RefreshUpdateText();
         }
     }
 
@@ -1753,8 +1757,7 @@ public partial class MainWindow : Window
     private void RefreshUpdateText()
     {
         UpdateStatusText.Text = Localization.Instance.Format(_updateStatusKey, _updateStatusArgs);
-        UpdateButton.Content = Localization.Instance.Get(
-            _availableUpdate is null ? "Updater.Check" : "Updater.DownloadRestart");
+        UpdateButton.Content = Localization.Instance.Get("Updater.Check");
     }
 
     private void UpdateLogFilePathText()
@@ -2125,7 +2128,7 @@ public partial class MainWindow : Window
     /// </summary>
     private static long ComputeInstallSize(string ebootPath)
     {
-        // An archive or package is the whole game; the folder it sits in may hold other games.
+        // An archive, package or disk image is the whole game; the folder it sits in may hold other games.
         if (ZArchiveCache.IsMountablePath(ebootPath) || ebootPath.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
         {
             try
@@ -2166,35 +2169,55 @@ public partial class MainWindow : Window
         return total;
     }
 
-    private static List<GameEntry> ScanFolders(IReadOnlyList<string> folders, IReadOnlySet<string> excludedPaths) =>
-        GameCatalog.ScanFolders(folders, excludedPaths, ArchiveMetadataPath, CompatibilityInfo, PackageInfo).Select(game => new GameEntry(game.Name,
-            game.TitleId, game.Version, game.Path, game.SizeBytes, game.CoverPath, game.BackgroundPath, game.CompatibilityMode,
-            game.NeedsInstall, game.SupportsPs5Pro)).ToList();
-
-    // A PS5 .pkg runs in place, its metadata read like an archive's. A PS4 .pkg is listed dimmed, to
-    // install; patches, DLC and unreadable files stay hidden.
-    private static CatalogPackage? PackageInfo(string packagePath)
+    private static List<GameEntry> ScanFolders(IReadOnlyList<string> folders, IReadOnlySet<string> excludedPaths)
     {
-        if (Ps5PackageSource.IsPackagePath(packagePath))
+        var games = GameCatalog.ScanFolders(folders, excludedPaths, ArchiveMetadataPath, CompatibilityInfo, PackageInfo)
+            .Select(CreateGameEntry).ToList();
+        AddBundledDemo(games, excludedPaths);
+        return games;
+    }
+
+    private static GameEntry CreateGameEntry(CatalogGame game) => new(game.Name,
+        game.TitleId, game.Version, game.Path, game.SizeBytes, game.CoverPath, game.BackgroundPath, game.CompatibilityMode,
+        game.SupportsPs5Pro, game.IsHomebrew);
+
+    private static void AddBundledDemo(List<GameEntry> games, IReadOnlySet<string> excludedPaths)
+    {
+        BundledDemo.RemoveLegacyPackage(AppContext.BaseDirectory);
+        var demo = BundledDemo.FindPackage(AppContext.BaseDirectory);
+        if (demo is null || excludedPaths.Contains(demo))
         {
-            return new CatalogPackage(RunsInPlace: true);
+            return;
         }
 
-        if (!GamePackage.IsPackagePath(packagePath))
+        if (GameCatalog.CreateGame(demo, ArchiveMetadataPath, CompatibilityInfo) is not { } entry)
         {
-            return null;
+            return;
         }
 
+        games.RemoveAll(game => string.Equals(game.Path, demo, GameLibraryPath.Comparison));
+        games.Insert(0, CreateGameEntry(entry));
+    }
+
+    // A .pkg runs in place, PS4 packages included: its metadata is read like an archive's. Patches, DLC and
+    // unreadable PS4 packages stay hidden.
+    private static CatalogPackage? PackageInfo(string packagePath) =>
+        IsBasePackage(packagePath) ? new CatalogPackage(RunsInPlace: true) : null;
+
+    // True for a package of a base game; patches, DLC and unreadable PS4 packages are not listed. A PS5
+    // package that cannot be read stays listed, so launching it reports why.
+    private static bool IsBasePackage(string fullPath)
+    {
         try
         {
-            using var package = GamePackage.Open(packagePath);
-            return package.IsGameApplication ? new CatalogPackage(RunsInPlace: false, package.Title, package.TitleId) : null;
+            using var package = GamePackage.OpenInfo(fullPath);
+            return package.IsGameApplication;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             Console.Error.WriteLine(
-                $"[GUI][WARN] Could not read package '{packagePath}': {exception.Message}");
-            return null;
+                $"[GUI][WARN] Could not read package '{fullPath}': {exception.Message}");
+            return Ps5PackageSource.IsPackagePath(fullPath);
         }
     }
 
@@ -2223,6 +2246,7 @@ public partial class MainWindow : Window
     private static string? FindCoverFor(string path) => GameCatalog.FindCoverFor(path);
     private static string? FindBackgroundFor(string path) => GameCatalog.FindBackgroundFor(path);
     private static string GameNameFor(string path) => GameCatalog.GameNameFor(path);
+
 
     // ---- Game context menu ----
 
@@ -2497,10 +2521,13 @@ public partial class MainWindow : Window
 
         GameList.SelectedItem = game;
         CtxLaunch.IsEnabled = !_isRunning;
+        CtxLaunchPro.IsVisible = game.HasProVersion &&
+            !string.Equals(_settings.ConsoleModel, "PS5Pro", StringComparison.OrdinalIgnoreCase);
+        CtxLaunchPro.IsEnabled = !_isRunning;
         CtxLaunchVariables.IsEnabled = !_isRunning;
         CtxCopyTitleId.IsEnabled = game.TitleId is not null;
         CtxGameSettings.IsEnabled = true;
-        CtxPackZar.IsEnabled = GameVersions.PackableForGame(_allGames, game).Count > 0;
+        CtxPackZar.IsEnabled = GameVersions.PackableForGame(EnabledGames(), game).Count > 0;
         CtxInstallPkg.IsVisible = game.IsPackage;
         CtxInstallPkg.IsEnabled = !_isRunning;
         CtxTrophies.IsEnabled = !string.IsNullOrWhiteSpace(game.TitleId);
@@ -2515,7 +2542,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var versions = GameVersions.PackableForGame(_allGames, selected);
+        var versions = GameVersions.PackableForGame(EnabledGames(), selected);
         if (await SelectGameVersionAsync(versions, forPacking: selected.HasMultipleVersions) is not { } game)
         {
             return;
@@ -2691,7 +2718,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var versions = GameVersions.ForGame(_allGames, game);
+        var versions = GameVersions.ForGame(EnabledGames(), game);
         foreach (var version in versions)
         {
             if (!_settings.ExcludedGames.Contains(version.Path, GameLibraryPath.Comparer))
@@ -2701,7 +2728,7 @@ public partial class MainWindow : Window
         }
 
         _settings.Save();
-        _allGames.RemoveAll(candidate => GameVersions.SameGame(candidate, game));
+        _allGames.RemoveAll(candidate => versions.Contains(candidate));
         GameList.SelectedItem = null;
         RefreshVisibleGames();
     }
@@ -2713,7 +2740,7 @@ public partial class MainWindow : Window
         var selectedPath = selectedBefore?.Path;
         var desired = new List<GameEntry>(_allGames.Count);
 
-        foreach (var versions in GameVersions.Group(_allGames))
+        foreach (var versions in GameVersions.Group(EnabledGames()))
         {
             var hasProVersion = versions.Any(game => game.SupportsPs5Pro);
             foreach (var version in versions)
@@ -2975,7 +3002,7 @@ public partial class MainWindow : Window
             FileTypeFilter = new[]
             {
                 new FilePickerFileType(Localization.Instance.Get("Dialog.PsExecutables"))
-                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg" } },
+                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg", "*.exfat" } },
                 FilePickerFileTypes.All,
             },
         });
@@ -2987,31 +3014,38 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void LaunchSelected()
+    private async void LaunchSelected(bool proMode = false)
     {
-        if (GameList.SelectedItem is AddFolderTile)
+        if (!proMode && GameList.SelectedItem is AddFolderTile)
         {
             StartAddFolderFromTile();
+            return;
         }
-        else if (!_isRunning && GameList.SelectedItem is GameEntry { NeedsInstall: true } package)
-        {
-            await OfferInstallPackageAsync(package);
-        }
-        else if (!_isRunning && GameList.SelectedItem is GameEntry selected &&
-                 await SelectGameVersionAsync(selected) is { } game)
-        {
-            if (game.IsPackage && PkgZarConverter.FindPendingDestination(game.Path) is { } pending)
-            {
-                await ResumePendingConversionAsync(game.Path, pending);
-                return;
-            }
 
-            Launch(game.Path, game.Name, game.TitleId);
+        if (_isRunning || GameList.SelectedItem is not GameEntry selected)
+        {
+            return;
         }
+
+        var selection = proMode
+            ? SelectGameVersionAsync(GameVersions.ProEnhancedForGame(EnabledGames(), selected))
+            : SelectGameVersionAsync(selected);
+        if (await selection is not { } game || (proMode && !game.SupportsPs5Pro))
+        {
+            return;
+        }
+
+        if (game.IsPackage && PkgZarConverter.FindPendingDestination(game.Path) is { } pending)
+        {
+            await ResumePendingConversionAsync(game.Path, pending);
+            return;
+        }
+
+        Launch(game.Path, game.Name, game.TitleId, consoleModelOverride: proMode ? "PS5Pro" : null);
     }
 
     private Task<GameEntry?> SelectGameVersionAsync(GameEntry game) =>
-        SelectGameVersionAsync(GameVersions.ForGame(_allGames, game));
+        SelectGameVersionAsync(GameVersions.ForGame(EnabledGames(), game));
 
     private async Task<GameEntry?> SelectGameVersionAsync(IReadOnlyList<GameEntry> versions, bool forPacking = false)
     {
@@ -3024,7 +3058,7 @@ public partial class MainWindow : Window
             ? versions[0]
             : await Sheets.ShowAsync(new GameVersionDialog(versions, forPacking)) as GameEntry;
         return !_isClosing && chosen is not null
-            ? _allGames.FirstOrDefault(game => game.Path.Equals(chosen.Path, GameLibraryPath.Comparison))
+            ? EnabledGames().FirstOrDefault(game => game.Path.Equals(chosen.Path, GameLibraryPath.Comparison))
             : null;
     }
 
@@ -3032,17 +3066,24 @@ public partial class MainWindow : Window
         string ebootPath,
         string displayName,
         string? titleId = null,
-        IReadOnlyList<string>? oneOffVariables = null)
+        IReadOnlyList<string>? oneOffVariables = null,
+        string? consoleModelOverride = null)
     {
-        if (_isRunning || Sheets.Top is UpscalerInstallDialog)
+        if (_isRunning || Sheets.Top is InstallProgressDialog)
         {
             return;
         }
 
-        var resolvedTitleId = string.IsNullOrWhiteSpace(titleId)
-            ? _allGames.FirstOrDefault(game =>
-                game.Path.Equals(ebootPath, GameLibraryPath.Comparison))?.TitleId
-            : titleId;
+        var game = _allGames.FirstOrDefault(entry => entry.Path.Equals(ebootPath, GameLibraryPath.Comparison));
+        if (game is not null && !IsGameEnabled(game))
+        {
+            var reason = Localization.Instance.Get("Options.Homebrew.LaunchDisabled");
+            AppendConsoleLine(reason, ErrorLineBrush);
+            ShowLaunchFailed(displayName, HomebrewSupport.DisabledExitCode, reason);
+            return;
+        }
+
+        var resolvedTitleId = string.IsNullOrWhiteSpace(titleId) ? game?.TitleId : titleId;
         // Compatibility-mode (GNM) executables carry their title id outside param.json.
         resolvedTitleId ??= GnmRuntime.ReadApplicationInfo(ebootPath).TitleId;
         var configuration = LaunchConfiguration.Load(ebootPath, resolvedTitleId).WithOneOff(oneOffVariables);
@@ -3080,14 +3121,14 @@ public partial class MainWindow : Window
             _settings.ConsoleLanguage,
             effective,
             BuildLaunchEnvironment(configuration),
-            ConsoleModel: _settings.ConsoleModel,
+            ConsoleModel: consoleModelOverride ?? _settings.ConsoleModel,
             WithoutSandbox: _launchWithoutSandboxOnce);
         _launchWithoutSandboxOnce = false;
 
         StartPendingSession();
     }
 
-    // The GNM trophy key, the keyboard's default text and the overlays' theme and language are
+    // The GNM trophy key, the controller mapping, the keyboard's default text and the overlays' theme and language are
     // launcher settings rather than a game's; a custom variable that names one still wins.
     private IReadOnlyDictionary<string, string?> BuildLaunchEnvironment(LaunchConfiguration configuration)
     {
@@ -3097,6 +3138,7 @@ public partial class MainWindow : Window
         environment.TryAdd(
             GnmTrophyPackageReader.KeyEnvironmentName,
             string.IsNullOrEmpty(_settings.GnmTrophyKey) ? null : _settings.GnmTrophyKey);
+        environment.TryAdd(SharpEmu.Libs.Pad.InputSettings.EnvironmentVariable, _settings.Input.ToEnvironment());
         foreach (var (name, value) in EmulatorLaunchVariables.Build(_settings))
         {
             environment.TryAdd(name, value);
@@ -3157,6 +3199,8 @@ public partial class MainWindow : Window
             3 => "Exit.RuntimeException",
             4 => "Exit.EmulationError",
             -1073741819 => "Exit.EmulationError",
+            HomebrewSupport.DisabledExitCode => "Options.Homebrew.LaunchDisabled",
+            HomebrewSupport.MissingModuleExitCode => "Options.Homebrew.LaunchMissingModule",
             _ => "Exit.Unknown",
         };
         var stoppedByUser = exitCode == EmulatorProcess.HostStopExitCode;
@@ -3201,7 +3245,11 @@ public partial class MainWindow : Window
         }
 
         // The setting, unless this launch was chosen to run without the sandbox once; SHARPEMU_SANDBOX=0/1 still wins.
-        var process = new EmulatorProcess { SandboxEnabled = _settings.RunInSandbox && !launch.WithoutSandbox };
+        var process = new EmulatorProcess
+        {
+            SandboxEnabled = _settings.RunInSandbox && !launch.WithoutSandbox,
+            HomebrewModulePath = _settings.HomebrewEnabled ? HomebrewSupport.LibcPath : null,
+        };
         process.OutputReceived += OnEmulatorOutput;
         process.Exited += code => Dispatcher.UIThread.Post(() => OnEmulatorExited(code));
         process.SandboxActionBlocked += () => Dispatcher.UIThread.Post(ShowSandboxBlockedWarning);
@@ -3358,6 +3406,7 @@ public partial class MainWindow : Window
         }
 
 
+        LaunchProButton.IsVisible = !_isRunning && GameList.SelectedItem is GameEntry { HasProVersion: true };
         GameSettingsButton.IsEnabled =
             GameList.SelectedItem is GameEntry;
         // Launch variables only mean something before a launch; hidden rather than greyed
@@ -3366,6 +3415,7 @@ public partial class MainWindow : Window
         LaunchVariablesButton.IsEnabled = GameList.SelectedItem is GameEntry;
         _libraryMenu.OpenFileButton.IsEnabled = !_isRunning;
         UpdateUpscalerInstallButtons();
+        HomebrewInstallButton.IsEnabled = !_isRunning;
     }
 
     // ---- Console ----

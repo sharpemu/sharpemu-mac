@@ -39,7 +39,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private SliceSegment? _replaySegment;
         private DrawScopeToken _replayScope;
         private long _replayOwners;
-        private static readonly string[] ReplayHostMissNames = ["unsealed", "recording", "generation", "epoch", "segment", "scope", "owners", "layout", "patch"];
+        private long _replayObservations;
+        private TextureResource[]? _replayTextures0;
+        private TextureResource[]? _replayTextures1;
+        private static readonly string[] ReplayHostMissNames =
+            ["unsealed", "recording", "generation", "epoch", "segment", "scope", "owners", "layout", "patch", "observation"];
         private static readonly long[] _replayHostMisses = new long[ReplayHostMissNames.Length];
 
         internal static string TakeReplayHostMisses()
@@ -70,8 +74,10 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _replayCaptured = false;
             _replaySealed = false;
+            _replayTextures0 = null;
+            _replayTextures1 = null;
             if (!DrawReplayCapture || bindPoint != PipelineBindPoint.Graphics || entry.UsesBindlessHeap || stages.Length is < 1 or > 2 ||
-                _preparation?.StencilStorageImages is not null)
+                _preparation?.StencilStorageImages is not null || _preparationBoundUnreadableBuffer)
             {
                 return;
             }
@@ -85,6 +91,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     return;
                 }
+
+                if (_replayTextures0 is null) _replayTextures0 = stage.Textures;
+                else _replayTextures1 = stage.Textures;
 
                 foreach (var texture in stage.Textures)
                 {
@@ -116,7 +125,13 @@ internal static unsafe partial class VulkanVideoPresenter
         void IRenderHost.SealDrawReplay()
         {
             _replaySealed = false;
-            if (!_replayCaptured || !_renderingActive)
+            // The stage arrays live until the draw's preparation ends: only the seal of the draw that captured them reads them.
+            var textures0 = _replayTextures0;
+            var textures1 = _replayTextures1;
+            _replayTextures0 = null;
+            _replayTextures1 = null;
+            // A replay skips the descriptor commit, which ends a packed scope before a draw that reads its attachment.
+            if (!_replayCaptured || !_renderingActive || ReadsPackedAttachment(textures0) || ReadsPackedAttachment(textures1))
             {
                 return;
             }
@@ -128,6 +143,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _replaySegment = _segment;
             _replayScope = DrawScope;
             _replayOwners = _worker ? 0 : _bufferCache.OwnerGeneration;
+            _replayObservations = _worker ? 0 : _presenter.Observations;
             _replaySealed = true;
         }
 
@@ -168,6 +184,13 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_worker && _bufferCache.OwnerGeneration != _replayOwners)
             {
                 return ReplayHostMiss(6);
+            }
+
+            // Guest CPU stores before an observation must reach this draw's bindings. A segment a worker records takes its
+            // uploads in the prologue, after the whole segment was queued.
+            if (!_worker && _presenter.Observations != _replayObservations)
+            {
+                return ReplayHostMiss(9);
             }
 
             var entry = RequirePipelineEntry(in pipeline);
@@ -219,9 +242,10 @@ internal static unsafe partial class VulkanVideoPresenter
         private SliceSegment? _dispatchSegment;
         private DrawScopeToken _dispatchScope;
         private long _dispatchOwners;
+        private long _dispatchObservations;
         private static readonly string[] DispatchHostMissNames =
             ["unsealed", "recording", "generation", "epoch", "segment", "scope", "owners", "layout", "patch", "written", "dirty", "texel",
-             "table_set", "table_layout", "table_shadow"];
+             "table_set", "table_layout", "table_shadow", "observation"];
         private static readonly long[] _dispatchHostMisses = new long[DispatchHostMissNames.Length];
 
         internal static string TakeDispatchHostMisses()
@@ -256,7 +280,10 @@ internal static unsafe partial class VulkanVideoPresenter
             _dispatchCaptured = false;
             _dispatchSealed = false;
             _holdingStorage = false;
-            if (!DispatchReplayCapture || entry.UsesBindlessHeap || stages.Length != 1 || _preparation?.StencilStorageImages is not null)
+            // A replay checks buffer owners, which a map into unowned memory leaves unchanged: a null binding of an unreadable
+            // buffer would outlive the map, so such a dispatch is prepared again.
+            if (!DispatchReplayCapture || entry.UsesBindlessHeap || stages.Length != 1 || _preparation?.StencilStorageImages is not null ||
+                _preparationBoundUnreadableBuffer)
             {
                 return;
             }
@@ -323,6 +350,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _dispatchSegment = _segment;
             _dispatchScope = DrawScope;
             _dispatchOwners = _worker ? 0 : _bufferCache.OwnerGeneration;
+            _dispatchObservations = _worker ? 0 : _presenter.Observations;
             _dispatchSealed = true;
         }
 
@@ -373,6 +401,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     return DispatchHostMiss(6);
                 }
 
+                if (_presenter.Observations != _dispatchObservations)
+                {
+                    return DispatchHostMiss(15);
+                }
+
                 for (var index = 0; index < _dispatchStorageCount; index++)
                 {
                     var held = _dispatchStorage[index];
@@ -386,7 +419,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         continue;
                     }
 
-                    var (buffer, offset, _) = ObtainStorageBuffer(held.Address, held.Size, held.Resource, default, _dispatchProgramHash);
+                    var heldSize = held.Size;
+                    var (buffer, offset, _) = ObtainStorageBuffer(held.Address, ref heldSize, held.Resource, default, _dispatchProgramHash);
                     if (!ReferenceEquals(buffer, held.Buffer) || offset != held.Offset)
                     {
                         return DispatchHostMiss(held.Resource.Written ? 9 : 11);

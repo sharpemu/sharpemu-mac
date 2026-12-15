@@ -4,7 +4,10 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Host;
+using SharpEmu.Logging;
+using SharpEmu.Libs.Overlay;
 using SharpEmu.Libs.Pad;
+using SharpEmu.Libs.SystemUi;
 using SDL;
 using static SDL.SDL3;
 using SharpEmu.Libs.VideoOut;
@@ -31,9 +34,13 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         (GamepadBridgeClient.IsConfigured ? 0 : SDL_InitFlags.SDL_INIT_GAMEPAD);
     private static readonly long CursorHideDelayTicks = 2 * Stopwatch.Frequency;
     private static readonly long InputPollTicks = Stopwatch.Frequency / 250;
+    private static readonly SharpEmuLogger Log = SharpEmuLog.For("VideoOut");
 
     private readonly HostVideoOptions _options;
     private readonly SdlGraphicsApi _graphicsApi;
+    private InputSettings _input = LiveInputSettings.Current;
+    private int _inputVersion = LiveInputSettings.Version;
+    private BridgeControllerGuid _bridgeGuid;
     private readonly Action? _toggleBackendHud;
     private readonly Action? _requestPssrCapture;
     private readonly object _gamepadGate = new();
@@ -42,6 +49,9 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     private bool _textInputActive;
     private SDL_Gamepad* _gamepad;
     private readonly TouchContactIds _touchIds = new();
+    private StickDeadZones _deadZones;
+    private TouchPadBindings _touchPad;
+    private byte _inputProfile;
     private readonly SdlGamepadOutput _output;
     private readonly GamepadBridgeClient? _bridge;
     private readonly BridgeEvent[] _bridgeEvents = new BridgeEvent[64];
@@ -51,6 +61,9 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     private bool _fullscreen;
     private bool _focused = true;
     private bool _cursorVisible = true;
+    private bool _mouseCaptured;
+    private ulong _eventClockNanoseconds;
+    private long _eventClockTimestamp;
     private long _cursorHideDeadline;
     private bool _surfaceRestorePending;
     private bool _hdrStateChangePending;
@@ -112,10 +125,16 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         {
             Console.Error.WriteLine($"[LOADER][WARN] SDL initial fullscreen sync failed: {GetError()}");
         }
+        PublishDisplayScale();
         HostWindowInput.Connect(_bridge is null ? this : _bridge.Output);
         HostControllerLink.Connect(_bridge?.ControllerLink);
+        SystemMenu.AttachWindow(ToggleFullscreen, () => _fullscreen);
+        KeyboardLayout.Configure(_input);
+        MouseLook.Configure(_input);
+        MouseLook.Announce(_input);
         if (!GamepadBridgeClient.IsConfigured)
         {
+            SdlGamepadStateReader.AddMappings(_input);
             OpenFirstGamepad();
         }
 
@@ -349,6 +368,13 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.WindowEvents))
                     {
                         PumpEvents();
+                        UpdateMouseCapture();
+                        LiveInputSettings.Poll(pollTimestamp);
+                        if (LiveInputSettings.Version != _inputVersion)
+                        {
+                            ApplyInputSettings();
+                        }
+
                         RefreshOverlayTitle();
                     }
                     if (Volatile.Read(ref _closeRequested) != 0)
@@ -364,6 +390,8 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     {
                         SampleGamepad(updateDevices: false);
                     }
+
+                    SystemMenu.Poll(pollTimestamp);
                 }
 
                 var now = timer.Elapsed.TotalSeconds;
@@ -399,7 +427,9 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         }
 
         _disposed = true;
+        SystemMenu.DetachWindow();
         PerfOverlay.Shutdown();
+        ReleaseMouse();
         SDL_ShowCursor();
         HostWindowInput.Disconnect();
         CloseGamepad();
@@ -436,6 +466,8 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             _lastEventPumpTimestamp = timestamp;
         }
         SyncTextInput();
+        _eventClockNanoseconds = SDL_GetTicksNS();
+        _eventClockTimestamp = Stopwatch.GetTimestamp();
         SDL_Event windowEvent;
         while (PollWindowEvent(&windowEvent))
         {
@@ -478,6 +510,12 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                         PublishDisplayRefreshRate();
                     }
 
+                    if (windowEvent.Type is SDL_EventType.SDL_EVENT_WINDOW_DISPLAY_CHANGED or
+                        SDL_EventType.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED)
+                    {
+                        PublishDisplayScale();
+                    }
+
                     break;
                 case SDL_EventType.SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
                     _hdrStateChangePending = true;
@@ -490,27 +528,38 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     SystemDialogInput.OnText(PtrToStringUTF8(windowEvent.text.text) ?? string.Empty);
                     break;
                 case SDL_EventType.SDL_EVENT_MOUSE_MOTION:
-                    ShowCursorTemporarily();
-                    ForwardPointer(OverlayPointerKind.Move, windowEvent.motion.x, windowEvent.motion.y,
-                        ((uint)windowEvent.motion.state & 4u) != 0 ? OverlayMouseButton.Right : OverlayMouseButton.Left);
-                    break;
-                case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_DOWN:
-                    ShowCursorTemporarily();
-                    // The overlay's widgets take clicks first; a double-click elsewhere toggles fullscreen.
-                    if (!ForwardPointer(OverlayPointerKind.Down, windowEvent.button.x, windowEvent.button.y,
-                            MapButton(windowEvent.button.button)) &&
-                        windowEvent.button.button == 1 && windowEvent.button.clicks == 2)
+                    if (_mouseCaptured)
                     {
-                        ToggleFullscreen();
+                        MouseLook.AddMotion(windowEvent.motion.xrel, windowEvent.motion.yrel, EventTimestamp(windowEvent.motion.timestamp));
+                    }
+                    else
+                    {
+                        ShowCursorTemporarily();
+                        ForwardPointer(OverlayPointerKind.Move, windowEvent.motion.x, windowEvent.motion.y,
+                            ((uint)windowEvent.motion.state & 4u) != 0 ? OverlayMouseButton.Right : OverlayMouseButton.Left);
+                        PointAtSystemMenu(SystemMenuPointer.Move, windowEvent.motion.x, windowEvent.motion.y);
                     }
                     break;
+                case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_DOWN:
                 case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_UP:
-                    ForwardPointer(OverlayPointerKind.Up, windowEvent.button.x, windowEvent.button.y,
-                        MapButton(windowEvent.button.button));
+                    HandleMouseButton(windowEvent.button);
                     break;
                 case SDL_EventType.SDL_EVENT_MOUSE_WHEEL:
-                    ForwardPointer(OverlayPointerKind.Scroll, windowEvent.wheel.mouse_x, windowEvent.wheel.mouse_y,
-                        OverlayMouseButton.None, windowEvent.wheel.y);
+                    if (_mouseCaptured)
+                    {
+                        break;
+                    }
+
+                    // The overlay's widgets take the wheel first, then an open system menu.
+                    if (!ForwardPointer(OverlayPointerKind.Scroll, windowEvent.wheel.mouse_x, windowEvent.wheel.mouse_y,
+                            OverlayMouseButton.None, windowEvent.wheel.y) &&
+                        windowEvent.wheel.y != 0)
+                    {
+                        PointAtSystemMenu(
+                            windowEvent.wheel.y > 0 ? SystemMenuPointer.WheelUp : SystemMenuPointer.WheelDown,
+                            windowEvent.wheel.mouse_x,
+                            windowEvent.wheel.mouse_y);
+                    }
                     break;
                 case SDL_EventType.SDL_EVENT_WINDOW_MOUSE_LEAVE:
                     PerfOverlay.HandlePointer(new OverlayPointerEvent(OverlayPointerKind.Leave, -1, -1, OverlayMouseButton.None));
@@ -518,6 +567,11 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                 case SDL_EventType.SDL_EVENT_GAMEPAD_ADDED:
                     if (_gamepad is null)
                     {
+                        OpenFirstGamepad();
+                    }
+                    else if (SdlGamepadStateReader.HasBetterGamepad(_gamepad, _input))
+                    {
+                        CloseGamepad();
                         OpenFirstGamepad();
                     }
                     break;
@@ -573,9 +627,15 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
 
     private void SampleBridgeGamepad()
     {
-        if (_bridge is null || !_bridge.TryReadState(out var state, out var name))
+        if (_bridge is null || !_bridge.TryReadState(out var state, out var name, out var guid))
         {
             return;
+        }
+
+        if (!guid.Equals(_bridgeGuid))
+        {
+            _bridgeGuid = guid;
+            LiveInputSettings.SetActiveController(guid.IsEmpty ? null : guid.ToString(), name);
         }
 
         if (!state.Connected)
@@ -599,6 +659,14 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         }
 
         HostWindowInput.SetGamepad(name, state);
+    }
+
+    private void PublishDisplayScale()
+    {
+        if (_window is not null)
+        {
+            OverlayStyle.HostDisplayScale = SDL_GetWindowDisplayScale(_window);
+        }
     }
 
     private void SyncTextInput()
@@ -723,6 +791,14 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                 _overlayKeysDown.Add(keyEvent.key);
                 return;
             }
+            else if (keyEvent.key == SDL_Keycode.SDLK_F3)
+            {
+                SystemMenu.Toggle();
+            }
+            else if (keyEvent.key == SDL_Keycode.SDLK_F5)
+            {
+                Screenshots.Take(ScreenshotTrigger.Keyboard);
+            }
             else if (IsCaptureKey(keyEvent.key))
             {
                 RenderDocCapture.RequestCapture();
@@ -743,7 +819,7 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             return;
         }
 
-        if (TryMapVirtualKey(keyEvent.key, out var virtualKey))
+        if (TryMapVirtualKey(keyEvent.key, keyEvent.scancode, out var virtualKey))
         {
             HostWindowInput.SetKey(virtualKey, down);
         }
@@ -786,6 +862,123 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             ((keys & SDL_Keymod.SDL_KMOD_SHIFT) != 0 ? OverlayModifiers.Shift : 0) |
             ((keys & SDL_Keymod.SDL_KMOD_CTRL) != 0 ? OverlayModifiers.Control : 0);
         return PerfOverlay.HandlePointer(new OverlayPointerEvent(kind, x, y, button, modifiers, scroll));
+    }
+
+    private void HandleMouseButton(SDL_MouseButtonEvent buttonEvent)
+    {
+        if (_mouseCaptured)
+        {
+            if (MouseButtonKey(buttonEvent.button) is { } key)
+            {
+                HostWindowInput.SetKey(key, buttonEvent.down);
+            }
+
+            return;
+        }
+
+        if (!buttonEvent.down)
+        {
+            ForwardPointer(OverlayPointerKind.Up, buttonEvent.x, buttonEvent.y, MapButton(buttonEvent.button));
+            return;
+        }
+
+        ShowCursorTemporarily();
+        // The overlay's widgets take clicks first, then an open system menu; a double-click elsewhere toggles fullscreen.
+        if (ForwardPointer(OverlayPointerKind.Down, buttonEvent.x, buttonEvent.y, MapButton(buttonEvent.button)))
+        {
+            return;
+        }
+
+        if (SystemMenu.IsOpen)
+        {
+            if (buttonEvent.button == 1)
+            {
+                PointAtSystemMenu(SystemMenuPointer.Click, buttonEvent.x, buttonEvent.y);
+            }
+
+            return;
+        }
+
+        if (buttonEvent.button == 1 && buttonEvent.clicks == 2)
+        {
+            ToggleFullscreen();
+        }
+    }
+
+    private void PointAtSystemMenu(SystemMenuPointer action, float x, float y)
+    {
+        if (!SystemMenu.IsOpen || _window is null)
+        {
+            return;
+        }
+
+        int width;
+        int height;
+        if (SDL_GetWindowSize(_window, &width, &height))
+        {
+            SystemMenu.Pointer(action, x, y, width, height);
+        }
+    }
+
+    private static int? MouseButtonKey(byte button) => button switch
+    {
+        1 => KeyboardLayout.LeftMouseButton,
+        2 => KeyboardLayout.MiddleMouseButton,
+        3 => KeyboardLayout.RightMouseButton,
+        4 => KeyboardLayout.BackMouseButton,
+        5 => KeyboardLayout.ForwardMouseButton,
+        _ => null,
+    };
+
+    private long EventTimestamp(ulong eventNanoseconds)
+    {
+        var age = _eventClockNanoseconds - Math.Min(eventNanoseconds, _eventClockNanoseconds);
+        return _eventClockTimestamp - (long)(age * (double)Stopwatch.Frequency / 1_000_000_000);
+    }
+
+    private void UpdateMouseCapture()
+    {
+        var wanted = MouseLook.Enabled && _focused && !SystemDialogInput.MenuActive && !SystemDialogInput.Capturing;
+        if (wanted == _mouseCaptured || _window is null)
+        {
+            return;
+        }
+
+        if (!wanted)
+        {
+            ReleaseMouse();
+            return;
+        }
+
+        if (!SDL_SetWindowRelativeMouseMode(_window, true))
+        {
+            Log.Warn($"The cursor could not be held in the game window for immersive keyboard and mouse ({GetError()}); the mouse still moves the right stick.");
+        }
+
+        _mouseCaptured = true;
+        MouseLook.SetCaptured(true);
+    }
+
+    private void ReleaseMouse()
+    {
+        if (!_mouseCaptured)
+        {
+            return;
+        }
+
+        _mouseCaptured = false;
+        MouseLook.SetCaptured(false);
+        if (_window is not null)
+        {
+            SDL_SetWindowRelativeMouseMode(_window, false);
+        }
+
+        foreach (var key in KeyboardLayout.MouseButtons)
+        {
+            HostWindowInput.SetKey(key, false);
+        }
+
+        UpdateCursorVisibility();
     }
 
     internal static bool IsCaptureKey(SDL_Keycode key) => key == SDL_Keycode.SDLK_F12;
@@ -931,12 +1124,15 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     {
         lock (_gamepadGate)
         {
-            _gamepad = SdlGamepadStateReader.OpenPreferredGamepad();
+            _gamepad = SdlGamepadStateReader.OpenPreferredGamepad(_input);
             if (_gamepad is null)
             {
                 return;
             }
 
+            var guid = SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(_gamepad));
+            ApplyProfile(guid);
+            LiveInputSettings.SetActiveController(guid, SdlGamepadStateReader.GetName(_gamepad));
             _output.Gamepad = _gamepad;
             _output.Type = SdlGamepadStateReader.MapGamepadType(SDL_GetRealGamepadType(_gamepad));
             SdlGamepadStateReader.EnableSensors(_gamepad);
@@ -946,6 +1142,37 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             $"[LOADER][INFO] SDL gamepad connected: {DescribeGamepad()} " +
             $"type={_output.Type} connection={SdlGamepadStateReader.GetConnection(_gamepad)}");
         SampleGamepad();
+    }
+
+    private void ApplyInputSettings()
+    {
+        _inputVersion = LiveInputSettings.Version;
+        var previous = _input;
+        _input = LiveInputSettings.Current;
+        if (GamepadBridgeClient.IsConfigured)
+        {
+            return;
+        }
+
+        SdlGamepadStateReader.ReplaceMappings(previous, _input);
+        if (_gamepad is null || !SdlGamepadStateReader.SameDeviceChoice(previous, _input))
+        {
+            CloseGamepad();
+            OpenFirstGamepad();
+            return;
+        }
+
+        lock (_gamepadGate)
+        {
+            ApplyProfile(SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(_gamepad)));
+        }
+    }
+
+    private void ApplyProfile(string? guid)
+    {
+        _deadZones = _input.DeadZonesFor(guid);
+        _touchPad = _input.TouchPadFor(guid);
+        _inputProfile = _input.ProfileSlot(guid);
     }
 
     private void CloseGamepad()
@@ -962,6 +1189,7 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         }
 
         HostWindowInput.ClearGamepad();
+        LiveInputSettings.SetActiveController(null, null);
     }
 
     private void SampleGamepad(bool updateDevices = true)
@@ -982,7 +1210,7 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
 
             if (updateDevices)
                 SDL_UpdateGamepads();
-            var state = SdlGamepadStateReader.ReadFull(_gamepad, _touchIds);
+            var state = SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones, _touchPad, _inputProfile);
             HostWindowInput.SetGamepad(
                 DescribeGamepad(),
                 state);
@@ -993,22 +1221,67 @@ public sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
 
     private string DescribeGamepad() => SdlGamepadStateReader.GetName(_gamepad);
 
-    private static bool TryMapVirtualKey(SDL_Keycode key, out int virtualKey)
+    private static bool TryMapVirtualKey(SDL_Keycode key, SDL_Scancode scancode, out int virtualKey)
     {
-        virtualKey = key switch
-        {
-            SDL_Keycode.SDLK_BACKSPACE => 0x08,
-            SDL_Keycode.SDLK_TAB => 0x09,
-            SDL_Keycode.SDLK_RETURN => 0x0D,
-            SDL_Keycode.SDLK_ESCAPE => 0x1B,
-            SDL_Keycode.SDLK_LEFT => 0x25,
-            SDL_Keycode.SDLK_UP => 0x26,
-            SDL_Keycode.SDLK_RIGHT => 0x27,
-            SDL_Keycode.SDLK_DOWN => 0x28,
-            SDL_Keycode.SDLK_DELETE => 0x2E,
-            >= SDL_Keycode.SDLK_A and <= SDL_Keycode.SDLK_Z => 0x41 + (int)(key - SDL_Keycode.SDLK_A),
-            _ => 0,
-        };
+        virtualKey = key is >= SDL_Keycode.SDLK_A and <= SDL_Keycode.SDLK_Z
+            ? 0x41 + (int)(key - SDL_Keycode.SDLK_A)
+            : scancode switch
+            {
+                >= SDL_Scancode.SDL_SCANCODE_1 and <= SDL_Scancode.SDL_SCANCODE_9 => 0x31 + (scancode - SDL_Scancode.SDL_SCANCODE_1),
+                SDL_Scancode.SDL_SCANCODE_0 => 0x30,
+                SDL_Scancode.SDL_SCANCODE_RETURN => 0x0D,
+                SDL_Scancode.SDL_SCANCODE_ESCAPE => 0x1B,
+                SDL_Scancode.SDL_SCANCODE_BACKSPACE => 0x08,
+                SDL_Scancode.SDL_SCANCODE_TAB => 0x09,
+                SDL_Scancode.SDL_SCANCODE_SPACE => 0x20,
+                SDL_Scancode.SDL_SCANCODE_MINUS => 0xBD,
+                SDL_Scancode.SDL_SCANCODE_EQUALS => 0xBB,
+                SDL_Scancode.SDL_SCANCODE_LEFTBRACKET => 0xDB,
+                SDL_Scancode.SDL_SCANCODE_RIGHTBRACKET => 0xDD,
+                SDL_Scancode.SDL_SCANCODE_BACKSLASH or SDL_Scancode.SDL_SCANCODE_NONUSHASH => 0xDC,
+                SDL_Scancode.SDL_SCANCODE_SEMICOLON => 0xBA,
+                SDL_Scancode.SDL_SCANCODE_APOSTROPHE => 0xDE,
+                SDL_Scancode.SDL_SCANCODE_GRAVE => 0xC0,
+                SDL_Scancode.SDL_SCANCODE_COMMA => 0xBC,
+                SDL_Scancode.SDL_SCANCODE_PERIOD => 0xBE,
+                SDL_Scancode.SDL_SCANCODE_SLASH => 0xBF,
+                SDL_Scancode.SDL_SCANCODE_NONUSBACKSLASH => 0xE2,
+                SDL_Scancode.SDL_SCANCODE_CAPSLOCK => 0x14,
+                >= SDL_Scancode.SDL_SCANCODE_F1 and <= SDL_Scancode.SDL_SCANCODE_F12 => 0x70 + (scancode - SDL_Scancode.SDL_SCANCODE_F1),
+                >= SDL_Scancode.SDL_SCANCODE_F13 and <= SDL_Scancode.SDL_SCANCODE_F24 => 0x7C + (scancode - SDL_Scancode.SDL_SCANCODE_F13),
+                SDL_Scancode.SDL_SCANCODE_PRINTSCREEN => 0x2C,
+                SDL_Scancode.SDL_SCANCODE_SCROLLLOCK => 0x91,
+                SDL_Scancode.SDL_SCANCODE_PAUSE => 0x13,
+                SDL_Scancode.SDL_SCANCODE_INSERT => 0x2D,
+                SDL_Scancode.SDL_SCANCODE_HOME => 0x24,
+                SDL_Scancode.SDL_SCANCODE_PAGEUP => 0x21,
+                SDL_Scancode.SDL_SCANCODE_DELETE => 0x2E,
+                SDL_Scancode.SDL_SCANCODE_END => 0x23,
+                SDL_Scancode.SDL_SCANCODE_PAGEDOWN => 0x22,
+                SDL_Scancode.SDL_SCANCODE_RIGHT => 0x27,
+                SDL_Scancode.SDL_SCANCODE_LEFT => 0x25,
+                SDL_Scancode.SDL_SCANCODE_DOWN => 0x28,
+                SDL_Scancode.SDL_SCANCODE_UP => 0x26,
+                SDL_Scancode.SDL_SCANCODE_NUMLOCKCLEAR => 0x90,
+                SDL_Scancode.SDL_SCANCODE_KP_DIVIDE => 0x6F,
+                SDL_Scancode.SDL_SCANCODE_KP_MULTIPLY => 0x6A,
+                SDL_Scancode.SDL_SCANCODE_KP_MINUS => 0x6D,
+                SDL_Scancode.SDL_SCANCODE_KP_PLUS => 0x6B,
+                SDL_Scancode.SDL_SCANCODE_KP_ENTER => KeyboardLayout.NumpadEnterKey,
+                >= SDL_Scancode.SDL_SCANCODE_KP_1 and <= SDL_Scancode.SDL_SCANCODE_KP_9 => 0x61 + (scancode - SDL_Scancode.SDL_SCANCODE_KP_1),
+                SDL_Scancode.SDL_SCANCODE_KP_0 => 0x60,
+                SDL_Scancode.SDL_SCANCODE_KP_PERIOD => 0x6E,
+                SDL_Scancode.SDL_SCANCODE_APPLICATION => 0x5D,
+                SDL_Scancode.SDL_SCANCODE_LCTRL => 0xA2,
+                SDL_Scancode.SDL_SCANCODE_LSHIFT => 0xA0,
+                SDL_Scancode.SDL_SCANCODE_LALT => 0xA4,
+                SDL_Scancode.SDL_SCANCODE_LGUI => 0x5B,
+                SDL_Scancode.SDL_SCANCODE_RCTRL => 0xA3,
+                SDL_Scancode.SDL_SCANCODE_RSHIFT => 0xA1,
+                SDL_Scancode.SDL_SCANCODE_RALT => 0xA5,
+                SDL_Scancode.SDL_SCANCODE_RGUI => 0x5C,
+                _ => 0,
+            };
         return virtualKey != 0;
     }
 

@@ -38,7 +38,13 @@ public sealed class ShaderInterfaceRegisters
     public uint BarycentricControl;
     public uint ColorShaderMask;
     public uint ScanShaderControl;
+    public uint ScratchRingSize;
     public DepthShaderControlRegisters DepthShaderControl;
+    // DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE: MRT0's alpha becomes the sample coverage, which gates color and depth writes.
+    public bool AlphaToMaskEnable;
+
+    // DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE turns alpha to mask off for the bound pixel shader.
+    public bool AlphaToMask => AlphaToMaskEnable && !DepthShaderControl.AlphaToMaskDisable;
 
     public uint ExportCount => 1u + ((VertexOutputConfiguration >> 1) & 0x1Fu);
 

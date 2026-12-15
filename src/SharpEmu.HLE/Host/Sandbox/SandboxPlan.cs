@@ -72,7 +72,10 @@ public sealed record SandboxInputs(
     IReadOnlyList<string> Arguments,
     Func<string, string?> GetVariable,
     SandboxConfinement Confinement = SandboxConfinement.AppContainer,
-    IReadOnlyList<string>? RuntimeDirectories = null);
+    IReadOnlyList<string>? RuntimeDirectories = null)
+{
+    public string? HomebrewModulePath { get; init; }
+}
 
 /// <summary>
 /// The folders an AppContainer child gets and the environment that makes it use exactly those folders. Inside the
@@ -156,7 +159,11 @@ public sealed record SandboxPlan(
             }
         }
 
-        var game = AddGame(builder, inputs, normalize, inheritedFiles);
+        var game = AddGame(builder, inputs, normalize, inheritedFiles, environment);
+        if (inputs.HomebrewModulePath is { } modulePath && File.Exists(modulePath))
+        {
+            builder.Add(normalize(modulePath), SandboxAccess.ReadExecute, "homebrew runtime library", isFile: true);
+        }
 
         // Everything the emulator keeps (settings read, saves, caches, logs, mods, temp) lives under user/. The data
         // root itself is not granted: it may be the emulator folder (read-only here) or a folder of the user's own.
@@ -430,7 +437,8 @@ public sealed record SandboxPlan(
     }
 
     private static GameInfo AddGame(
-        Builder builder, SandboxInputs inputs, Func<string, string> normalize, List<string> inheritedFiles)
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, List<string> inheritedFiles,
+        IDictionary<string, string> environment)
     {
         var seatbelt = inputs.Confinement == SandboxConfinement.Seatbelt;
         var dataRoot = normalize(inputs.DataRoot);
@@ -439,9 +447,9 @@ public sealed record SandboxPlan(
         if (!string.IsNullOrWhiteSpace(inputs.EbootPath))
         {
             var ebootPath = seatbelt ? normalize(inputs.EbootPath) : System.IO.Path.GetFullPath(inputs.EbootPath);
-            if (ZArchive.IsArchivePath(ebootPath) || (seatbelt && ZArchiveCache.IsMountablePath(ebootPath)))
+            if (App0SourceFactory.IsMountableImage(ebootPath))
             {
-                // AppContainer: the launcher opens the archive and the child reads it through the inherited handle (no
+                // AppContainer: the launcher opens the archive, package or disk image (.zar, .pkg, .exfat) and the child reads it through the inherited handle (no
                 // ACE, so it works on any drive). Seatbelt matches paths on any file system: the archive is granted by
                 // path. The runtime mounts it at a folder under the data root's user/zar-cache (ZArchiveCache).
                 if (seatbelt)
@@ -477,6 +485,9 @@ public sealed record SandboxPlan(
             builder.Add(app0Root, SandboxAccess.ReadExecute, "SHARPEMU_APP0_DIR", isGame: true);
         }
 
+        AddPatch(builder, inputs, normalize, dataRoot, inheritedFiles, environment);
+        AddDlcPackages(builder, inputs, normalize, dataRoot, inheritedFiles);
+
         // Add-on content: SHARPEMU_ADDCONT_DIR, else the addcont folder beside the game folder, when there is one.
         var addcont = inputs.GetVariable("SHARPEMU_ADDCONT_DIR");
         if (!string.IsNullOrWhiteSpace(addcont))
@@ -502,6 +513,83 @@ public sealed record SandboxPlan(
         }
 
         return new GameInfo(SandboxTitleId.Read(inputs.EbootPath, app0Root), appName);
+    }
+
+    // A patch of the game (an image's or a game folder's): a package is handed over like the game image (an
+    // inherited handle under AppContainer, a path grant under Seatbelt), a folder is granted for reading and named
+    // in SHARPEMU_PATCH_DIR (the child cannot list the folders around it).
+    private static void AddPatch(
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, string dataRoot, List<string> inheritedFiles,
+        IDictionary<string, string> environment)
+    {
+        var patchDirectory = inputs.GetVariable(GamePatches.PatchDirectoryVariable);
+        if (!string.IsNullOrWhiteSpace(patchDirectory))
+        {
+            builder.Add(normalize(patchDirectory), SandboxAccess.ReadExecute, GamePatches.PatchDirectoryVariable);
+        }
+
+        if (string.IsNullOrWhiteSpace(inputs.EbootPath) ||
+            System.IO.Path.GetFullPath(inputs.EbootPath) is not { } image ||
+            GamePatches.Find(image, patchDirectory) is not { } patch)
+        {
+            return;
+        }
+
+        if (patch.IsFolder)
+        {
+            builder.Add(normalize(patch.Path), SandboxAccess.ReadExecute, "game patch");
+            if (string.IsNullOrWhiteSpace(patchDirectory))
+            {
+                environment[GamePatches.PatchDirectoryVariable] = normalize(patch.Path);
+            }
+        }
+        else
+        {
+            HandOverPackage(builder, inputs, normalize, inheritedFiles, patch.Path, "game patch package");
+        }
+
+        builder.Add(System.IO.Path.Combine(dataRoot, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
+    }
+
+    // The DLC packages next to the game image or game folder are handed over like the image itself: the child cannot
+    // list their folder, and an exFAT drive has no ACLs to grant. Mounting one needs the archive cache folder.
+    private static void AddDlcPackages(
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, string dataRoot, List<string> inheritedFiles)
+    {
+        if (string.IsNullOrWhiteSpace(inputs.EbootPath) ||
+            System.IO.Path.GetFullPath(inputs.EbootPath) is not { } image ||
+            SandboxTitleId.Read(image, null) is not { } titleId)
+        {
+            return;
+        }
+
+        var found = AddonPackages.Find(image, titleId, inputs.GetVariable(AddonPackages.AddcontDirectoryVariable));
+        if (found.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var addon in found)
+        {
+            HandOverPackage(builder, inputs, normalize, inheritedFiles, addon.Path, "add-on package");
+        }
+
+        builder.Add(System.IO.Path.Combine(dataRoot, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
+    }
+
+    // AppContainer: the launcher opens the file and the child inherits the handle. Seatbelt: the file is granted by path.
+    private static void HandOverPackage(
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, List<string> inheritedFiles, string path,
+        string purpose)
+    {
+        if (inputs.Confinement == SandboxConfinement.Seatbelt)
+        {
+            builder.Add(normalize(path), SandboxAccess.ReadExecute, purpose, isFile: true);
+        }
+        else if (!inheritedFiles.Contains(path, StringComparer.OrdinalIgnoreCase))
+        {
+            inheritedFiles.Add(path);
+        }
     }
 
     private static string Normalize(string path) =>

@@ -19,7 +19,45 @@ public sealed partial class GuestImageCache
     private static long _dccSlicesCleared;
 
     public static string TakeDccReport() => FormattableString.Invariant(
-        $"[PERF][DCC_SYNC] gpu_syncs={Interlocked.Exchange(ref _dccSyncs, 0)} cleared={Interlocked.Exchange(ref _dccSlicesCleared, 0)} mixed={Interlocked.Exchange(ref _dccSlicesMixed, 0)} undecodable={Interlocked.Exchange(ref _dccSlicesUndecodable, 0)}");
+        $"[PERF][DCC_SYNC] gpu_syncs={Interlocked.Exchange(ref _dccSyncs, 0)} cleared={Interlocked.Exchange(ref _dccSlicesCleared, 0)} mixed={Interlocked.Exchange(ref _dccSlicesMixed, 0)} undecodable={Interlocked.Exchange(ref _dccSlicesUndecodable, 0)} key_writes={TakeMetadataByteWrites()} key_write_joins={Interlocked.Exchange(ref _metadataByteWriteMatches, 0)} late_skipped={Interlocked.Exchange(ref _dccLateClearsSkipped, 0)}");
+
+    // DCC keys of a sampled one-level image come in whole 4 KiB blocks per slice.
+    private static bool HasDccSliceLayout(GuestSpan range, uint layers)
+    {
+        const ulong metadataBlockSize = 0x1000;
+        return ImageDescription.IsValidRange(range) && range.Address % metadataBlockSize == 0 && layers != 0 &&
+               range.Size % layers == 0 && (range.Size / layers) % metadataBlockSize == 0;
+    }
+
+    // Whether the cache can make an image of a T# without failing: its texels and the compression metadata it enables are
+    // mapped, and DCC keys a sample reads (MaterializeDccClear) have their slice layout. The GPU reads a T# only when a
+    // shader samples it, so words that fail this are no texture to anything that has not seen a shader read them.
+    public bool CanMakeImageOf(in ImageRequest request)
+    {
+        var description = request.Description;
+        if (!HoldsMappedTexels(description))
+        {
+            return false;
+        }
+
+        var metadata = description.Metadata;
+        if (metadata.Kind == MetadataKind.None || metadata.Range.Size == 0)
+        {
+            return true;
+        }
+
+        return IsBackedImageRange(metadata.Range) &&
+               (metadata.Kind != MetadataKind.Dcc || metadata.NativeColorClear || description.Resources.Levels != 1 ||
+                HasDccSliceLayout(metadata.Range, description.TransferLayers));
+    }
+
+    // Whether the texels an image of this description reads are mapped. The upload reads the whole range of an image from
+    // level 0 (GuestReadSize); a streamed texture (FirstLevel above 0) reads the mapped prefix its resident levels lie in.
+    // A descriptor the guest left in a table names memory it may have unmapped since, whole or in part (Rayman Legends
+    // Retold unmaps a texture's 64 KiB pages one by one and keeps its T# in the bindless heap).
+    public bool HoldsMappedTexels(in ImageDescription description) =>
+        IsBackedImageRange(description.Data) &&
+        (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size));
 
     private unsafe void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier,
@@ -51,15 +89,11 @@ public sealed partial class GuestImageCache
 
             _surfaceMetadata.Remove(range.Address);
             NoteMetadataChange(range.Address);
+            RefreshHtileRanges(range.Address);
         }
 
         var layers = description.TransferLayers;
-        const ulong metadataBlockSize = 0x1000;
-        if (!ImageDescription.IsValidRange(range) ||
-            range.Address % metadataBlockSize != 0 ||
-            layers == 0 ||
-            range.Size % layers != 0 ||
-            (range.Size / layers) % metadataBlockSize != 0)
+        if (!HasDccSliceLayout(range, layers))
         {
             throw SubmissionScheduler.Fatal(
                 $"DCC slices must contain aligned 4 KiB blocks: address=0x{range.Address:X16} size=0x{range.Size:X} layers={layers}.");
@@ -79,6 +113,24 @@ public sealed partial class GuestImageCache
         var sliceSize = range.Size / layers;
         var synchronizedAddress = range.Address + sliceSize * first;
         var synchronizedSize = sliceSize * count;
+
+        // Each slice's GPU writes before this lookup (CachedImage.LayerWriteSequence). The clears and key fills below write
+        // the surface too, so a later slice of the same host fill compares with these, not with the clear of the slice
+        // before it; a clear at an earlier lookup of another slice dated that slice alone.
+        Span<long> writtenBefore = count <= 16 ? stackalloc long[16] : new long[count];
+        using (var held = _lock.Hold())
+        {
+            var image = _slots.TryGet(imageIdentifier);
+            if (image == null)
+            {
+                return;
+            }
+
+            for (uint slice = 0; slice < count; slice++)
+            {
+                writtenBefore[(int)slice] = image.LayerWriteSequence(imageFirst + slice);
+            }
+        }
 
         if (_bufferCache.HasGpuDirtyBytes(synchronizedAddress, synchronizedSize))
         {
@@ -102,7 +154,7 @@ public sealed partial class GuestImageCache
 
                 var code = firstByte[0];
                 if (!PackedClearValue.TryDecodeDccColor(
-                        request.View.Format,
+                        request.ColorMetadataFormat,
                         code * 0x01010101u,
                         description.Metadata,
                         allowClearToRegister: request.Role == ImageRole.ColorTarget,
@@ -135,13 +187,41 @@ public sealed partial class GuestImageCache
                     continue;
                 }
 
-                Interlocked.Increment(ref _dccSlicesCleared);
+                // A fast clear stands for the state of the surface when its keys were written. When the host wrote them (a
+                // compute clear turned into a fill) and the GPU wrote the surface after that, this lookup comes late: the clear
+                // was due before those writes, and making it now would erase them (a G-buffer written by a prepass after its
+                // keys were filled lost that pass's output for the frame). The keys are consumed without the clear.
+                bool late;
+                using (var held = _lock.Hold())
+                {
+                    var keys = _dccKeyFills.Newest(address, sliceSize);
+                    late = keys >= 0 && writtenBefore[(int)slice] > keys;
+                    // The fill below consumes the keys and their record; a display surface keeps both for its next lookup.
+                    if (request.Role != ImageRole.DisplaySurface)
+                    {
+                        _dccKeyFills.Forget(address, sliceSize);
+                    }
+                }
+
+                if (late)
+                {
+                    Interlocked.Increment(ref _dccLateClearsSkipped);
+                }
+                else
+                {
+                    Interlocked.Increment(ref _dccSlicesCleared);
+                }
 
                 // The fill that consumes the code is a GPU write into the surface's allocation. When the image's range covers the metadata it marks the image stale,
                 // so it comes first: the clear, which takes the ownership, has the last word.
                 if (request.Role != ImageRole.DisplaySurface)
                 {
                     _bufferCache.FillDccMetadata(address, sliceSize, uint.MaxValue);
+                }
+
+                if (late)
+                {
+                    continue;
                 }
 
                 using (var held = _lock.Hold())
@@ -210,12 +290,13 @@ public sealed partial class GuestImageCache
 
         scheduled.EndRendering();
         var command = new CommandBuffer(scheduled.Handle);
-        var needsAttachmentClear = request.View.Format.ToVk() != image.Backing.Format ||
+        var clearFormat = request.ColorMetadataFormat;
+        var needsAttachmentClear = clearFormat.ToVk() != image.Backing.Format ||
                                    (description.IsVolume && !fullImage);
         if (needsAttachmentClear)
         {
             var viewDescription = new ImageViewDescription(
-                request.View.Format,
+                clearFormat,
                 range.LayerCount == 1 ? GpuImageViewType.Type2D : GpuImageViewType.Type2DArray,
                 GpuImageAspect.ColorBit,
                 range.BaseLevel,
@@ -224,39 +305,11 @@ public sealed partial class GuestImageCache
                 range.LayerCount,
                 default,
                 GpuImageUsage.ColorAttachmentBit);
-            var view = image.GetOrCreateView(viewDescription);
-            image.Transition(
-                AccessFlags.ColorAttachmentWriteBit,
-                range,
-                command);
-            var attachment = new RenderingAttachmentInfo
+            for (uint level = range.BaseLevel; level < range.BaseLevel + range.LevelCount; level++)
             {
-                SType = StructureType.RenderingAttachmentInfo,
-                ImageView = view,
-                ImageLayout = ImageLayout.General,
-                LoadOp = AttachmentLoadOp.Clear,
-                StoreOp = AttachmentStoreOp.Store,
-                ClearValue = new ClearValue { Color = clear.ToVk() },
-            };
-            var rendering = new RenderingInfo
-            {
-                SType = StructureType.RenderingInfo,
-                RenderArea = new Rect2D(
-                    new Offset2D(0, 0),
-                    new Extent2D(
-                        Math.Max(description.Extent.Width >> (int)range.BaseLevel, 1),
-                        Math.Max(description.Extent.Height >> (int)range.BaseLevel, 1))),
-                LayerCount = range.LayerCount,
-                ColorAttachmentCount = 1,
-                PColorAttachments = &attachment,
-            };
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-            {
-                _device.Vk.CmdBeginRendering(command, &rendering);
-            }
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-            {
-                _device.Vk.CmdEndRendering(command);
+                var extent = new Extent2D(Math.Max(description.Extent.Width >> (int)level, 1),
+                    Math.Max(description.Extent.Height >> (int)level, 1));
+                ClearAttachment(image, viewDescription with { BaseLevel = level, LevelCount = 1 }, extent, clear, command);
             }
         }
         else
@@ -281,7 +334,7 @@ public sealed partial class GuestImageCache
             }
         }
 
-        TakeGpuOwnership(image);
+        TakeGpuOwnership(image, firstLayer: range.BaseLayer, layerCount: range.LayerCount);
     }
 
     private readonly MetadataWriteRanges _metadataWriteRanges = new();
@@ -310,7 +363,7 @@ public sealed partial class GuestImageCache
         return low;
     }
 
-    internal bool MayOverlapMetadata(ulong address, ulong size)
+    public bool MayOverlapMetadata(ulong address, ulong size)
     {
         return _metadataWriteRanges.Overlaps(address, size);
     }
@@ -320,16 +373,24 @@ public sealed partial class GuestImageCache
     private SurfaceMetadata ReplaceSurfaceMetadata(ulong address, SurfaceMetadata previous, SurfaceMetadata replacement)
     {
         RecordMetadataEvent("replace-other-kind", address);
+        if (previous.Kind == SurfaceMetadataKind.HTile)
+        {
+            _maskedHtileDepthClears.Remove(address);
+            previous.MaskedDepthClear = false;
+        }
         previous.ClearMask = 0;
         previous.FillSize = 0;
         previous.Invalidated = true;
         _surfaceMetadata[address] = replacement;
         NoteMetadataChange(address);
+        RefreshHtileRanges(address);
         return replacement;
     }
 
     private void InvalidateMetadataForCpuWrite(ulong address, ulong size)
     {
+        ForgetDccKeyFillsForCpuWrite(address, size);
+        ForgetMaskedHtileDepthClears(address, size);
         if (_surfaceMetadata.Count == 0 || !MayOverlapMetadata(address, size)) return;
         var end = address + size;
         for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count; index++)
@@ -345,6 +406,7 @@ public sealed partial class GuestImageCache
                 metadata.FillSize = 0;
                 metadata.Invalidated = true;
                 NoteMetadataChange(metadataAddress);
+                RefreshHtileRanges(metadataAddress);
             }
         }
     }
@@ -401,8 +463,15 @@ public sealed partial class GuestImageCache
 
     private const int MetadataEventSlots = 1024;
     // ClearOnly marks an event that changed only clear state: a slice's clear bit, a register clear or a tracked DCC fill.
-    private readonly (long Generation, ulong Address, bool ClearOnly)[] _metadataEvents = new (long, ulong, bool)[MetadataEventSlots];
+    // Size 0 names one registration by its address; a nonzero size is a range of metadata bytes written in guest memory
+    // (NoteMetadataBytesWritten) and matches every metadata range it overlaps.
+    private readonly (long Generation, ulong Address, ulong Size, bool ClearOnly)[] _metadataEvents =
+        new (long, ulong, ulong, bool)[MetadataEventSlots];
     private long _metadataGeneration = 1;
+    private static long _metadataByteWrites;
+    private static long _metadataByteWriteMatches;
+
+    internal static long TakeMetadataByteWrites() => Interlocked.Exchange(ref _metadataByteWrites, 0);
 
     public long MetadataGeneration => Volatile.Read(ref _metadataGeneration);
 
@@ -430,18 +499,96 @@ public sealed partial class GuestImageCache
             _metadataChangeSites.AddOrUpdate(FormattableString.Invariant($"{caller}@{line}"), 1, static (_, count) => count + 1);
         }
 
+        AppendMetadataEvent(address, 0, clearOnly);
+    }
+
+    private void AppendMetadataEvent(ulong address, ulong size, bool clearOnly)
+    {
         var generation = _metadataGeneration + 1;
-        _metadataEvents[generation & (MetadataEventSlots - 1)] = (generation, address, clearOnly);
+        _metadataEvents[generation & (MetadataEventSlots - 1)] = (generation, address, size, clearOnly);
         Volatile.Write(ref _metadataGeneration, generation);
     }
 
-    internal bool MetadataUnchangedSinceForTest(long generation, ulong address)
+    // A host fill published key bytes, or a bounded GPU copy was recorded into them. GPU-owned keys require readback
+    // before inspection (CanInspectDccKeys). A clear such keys hold is materialized at the next
+    // lookup of the surface, which reads them. A slice segment a worker recorded before this write found no keys, so its use
+    // of any surface whose metadata the range overlaps no longer holds at the join: the segment is recorded again in
+    // stream order, where the lookup clears the surface before the segment writes it. Without this event the segment was
+    // kept, the surface was written over its pending clear, and the next lookup (often a later pass's texture read) cleared
+    // the new contents.
+    public void NoteMetadataBytesWritten(ulong address, ulong size)
     {
-        using var held = _lock.Read();
-        return MetadataUnchangedSince(generation, address);
+        if (size == 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _metadataByteWrites);
+        if (_lock.IsWriteHeldByCurrentThread)
+        {
+            ForgetMaskedHtileDepthClears(address, size);
+            NoteDccKeyFill(address, size);
+            AppendMetadataEvent(address, size, clearOnly: false);
+            return;
+        }
+
+        using var held = _lock.Hold();
+        ForgetMaskedHtileDepthClears(address, size);
+        NoteDccKeyFill(address, size);
+        AppendMetadataEvent(address, size, clearOnly: false);
     }
 
-    private bool MetadataUnchangedSince(long generation, ulong address)
+    internal void NoteMetadataCopy(ulong address, ulong size)
+    {
+        if (MayOverlapMetadata(address, size)) NoteMetadataBytesWritten(address, size);
+    }
+
+    // The clear keys host fills wrote, with the GPU write sequence current then (caller holds the lock). A surface the GPU
+    // wrote after that point holds contents newer than the fast clear the keys stand for (MaterializeDccClear). A record
+    // lasts until a lookup consumes its keys, a newer fill replaces it, or a CPU write or an unmap ends it, however many
+    // other fills come between; keys from the CPU have none. A CPU write on a page a record touches takes the lock
+    // (MarkCpuWrite) and ends the records there.
+    private readonly DccKeyFillRanges _dccKeyFills = new();
+    private static long _dccLateClearsSkipped;
+
+    private void NoteDccKeyFill(ulong address, ulong size) =>
+        _dccKeyFills.Note(address, size, CachedImage.CurrentGpuWriteSequence);
+
+    // Read without the lock.
+    private bool MayHoldDccKeyFills(ulong address, ulong size) => _dccKeyFills.MayTouchPages(address, size);
+
+    // A CPU write over keys a host fill wrote makes them the CPU's, so their clear is current at the next lookup. The write
+    // leaves its whole page writable without another notification, so the records end on that page; a record's bytes on
+    // other pages stay.
+    private void ForgetDccKeyFillsForCpuWrite(ulong address, ulong size)
+    {
+        if (_dccKeyFills.Count == 0) return;
+        var (first, end) = WholePages(address, size);
+        _dccKeyFills.Forget(first, end - first);
+    }
+
+    private static (ulong First, ulong End) WholePages(ulong address, ulong size) =>
+        (address & ~(TrackerLayout.PageBytes - 1),
+            (address + Math.Max(size, 1UL) + TrackerLayout.PageBytes - 1) & ~(TrackerLayout.PageBytes - 1));
+
+    // A byte-write event is clear keys a host fill wrote. DCC and native CMask clears are read from those bytes at the next
+    // lookup (keyWrites); HTile reads no key bytes, so its state changes only through events at its registration's address.
+    private static bool ReadsKeyBytes(MetadataKind kind) => kind != MetadataKind.Htile;
+
+    private static bool EventMatches(in (long Generation, ulong Address, ulong Size, bool ClearOnly) entry, ulong address, ulong size,
+        bool keyWrites = true) =>
+        entry.Size == 0
+            ? entry.Address == address
+            : keyWrites && entry.Address < address + Math.Max(size, 1UL) && address < entry.Address + entry.Size;
+
+    internal bool MetadataUnchangedSinceForTest(long generation, ulong address, ulong size = 0, bool keyWrites = true)
+    {
+        using var held = _lock.Read();
+        return MetadataUnchangedSince(generation, address, size, keyWrites);
+    }
+
+    // Size is the metadata range's byte count (0 counts its first byte); it matters only for byte-write events.
+    private bool MetadataUnchangedSince(long generation, ulong address, ulong size = 0, bool keyWrites = true)
     {
         var current = _metadataGeneration;
         if (generation == current)
@@ -456,8 +603,14 @@ public sealed partial class GuestImageCache
 
         for (var at = current; at > generation; at--)
         {
-            if (_metadataEvents[at & (MetadataEventSlots - 1)].Address == address)
+            var entry = _metadataEvents[at & (MetadataEventSlots - 1)];
+            if (EventMatches(entry, address, size, keyWrites))
             {
+                if (entry.Size != 0)
+                {
+                    Interlocked.Increment(ref _metadataByteWriteMatches);
+                }
+
                 return false;
             }
         }
@@ -466,7 +619,7 @@ public sealed partial class GuestImageCache
     }
 
     // Whether every metadata event at the address since the generation changed only clear state.
-    private bool OnlyClearsSince(long generation, ulong address)
+    private bool OnlyClearsSince(long generation, ulong address, ulong size = 0, bool keyWrites = true)
     {
         var current = _metadataGeneration;
         if (current - generation >= MetadataEventSlots)
@@ -477,7 +630,7 @@ public sealed partial class GuestImageCache
         for (var at = current; at > generation; at--)
         {
             var entry = _metadataEvents[at & (MetadataEventSlots - 1)];
-            if (entry.Address == address && !entry.ClearOnly)
+            if (EventMatches(entry, address, size, keyWrites) && !entry.ClearOnly)
             {
                 return false;
             }
@@ -495,7 +648,7 @@ public sealed partial class GuestImageCache
             return true;
         }
 
-        var count = found.Kind == SurfaceMetadataKind.Dcc ? found.DccSliceCount : 32u;
+        var count = found.SliceCount;
         var first = 0u;
         var end = count;
         if (view.Type != GpuImageViewType.Type3D && view.LayerCount < count && view.BaseLayer < count)
@@ -520,28 +673,82 @@ public sealed partial class GuestImageCache
     // waits on a clear now: the recording worker stops at a pending clear, so it saw none, and the clear ran before the
     // segment. A use whose segment applies the view's pending clear at its join (clearApplied) may still find a covered
     // slice waiting on a clear.
-    private bool ConsumedClearsOnly(in ImageSliceUse use, CachedImage image, long generation, bool requestChanged, bool imageChanged,
-        bool clearApplied = false)
+    private bool ConsumedClearsOnly(in ImageDescription description, in ImageRequest request, long generation, bool clearApplied,
+        ref InertDccKeys lastInert)
     {
-        var view = use.Request.View;
-        if (requestChanged)
+        var metadata = description.Metadata;
+        var address = metadata.Range.Address;
+        if (OnlyClearsSince(generation, address, MetadataKeyRangeSize(description), ReadsKeyBytes(metadata.Kind)))
+            return clearApplied || !AnyCoveredSliceClear(address, request.View);
+
+        if (metadata.Kind != MetadataKind.Dcc || request.Role is not (ImageRole.Texture or ImageRole.StorageImage) ||
+            !OnlyClearsSince(generation, address, keyWrites: false))
+            return false;
+
+        // MaterializeDccClear removes this registration even when the sample cannot decode the key.
+        var requested = request.Description;
+        if (requested.Metadata.Kind == MetadataKind.Dcc && !requested.Metadata.NativeColorClear &&
+            requested.Metadata.Range.Size != 0 && requested.Resources.Levels == 1 &&
+            _surfaceMetadata.ContainsKey(requested.Metadata.Range.Address))
+            return false;
+
+        if (_surfaceMetadata.TryGetValue(address, out var registration))
         {
-            var address = use.Request.Description.Metadata.Range.Address;
-            if (!OnlyClearsSince(generation, address) || (!clearApplied && AnyCoveredSliceClear(address, in view)))
-            {
+            if (registration.Kind != SurfaceMetadataKind.Dcc || AnyCoveredSliceClear(address, request.View))
                 return false;
-            }
+        }
+        else if (metadata.Range.Size == 0 || !MetadataUnchangedSince(generation, address, keyWrites: false))
+        {
+            return false;
         }
 
-        if (imageChanged)
+        return SampledDccKeysAreInert(description, request, ref lastInert);
+    }
+
+    // An implicit render-target DCC range has a key allocation for every physical layer.
+    private static ulong MetadataKeyRangeSize(in ImageDescription description)
+    {
+        var range = description.Metadata.Range;
+        if (range.Size != 0 || description.Metadata.Kind != MetadataKind.Dcc) return range.Size;
+        var layers = description.TransferLayers;
+        var slice = description.DccSliceSize;
+        return layers != 0 && slice > (ulong.MaxValue - range.Address) / layers
+            ? ulong.MaxValue - range.Address : slice * layers;
+    }
+
+    // Reuse only the last all-layer proof during this validation, while the cache read lock is held.
+    private readonly record struct InertDccKeys(ulong Address, ulong SliceSize, uint Layers, Format Format, bool Native);
+
+    private bool SampledDccKeysAreInert(in ImageDescription description, in ImageRequest request, ref InertDccKeys lastInert)
+    {
+        var metadata = description.Metadata;
+        var range = metadata.Range;
+        var layers = description.TransferLayers;
+        if (description.Resources.Levels != 1 || layers == 0 || range.Size % layers != 0 || (metadata.NativeColorClear && range.Size == 0))
+            return false;
+
+        // Check every metadata slice: lookup can rebase the recorded view onto a different image layer.
+        var sliceSize = range.Size == 0 ? description.DccSliceSize : range.Size / layers;
+        if (sliceSize == 0 || sliceSize > int.MaxValue || ((range.Address | sliceSize) & 0xfff) != 0 ||
+            sliceSize > (ulong.MaxValue - range.Address) / layers || !CanInspectDccKeys(range.Address, sliceSize * layers))
+            return false;
+
+        var format = range.Size == 0 ? description.PixelFormat : request.ColorMetadataFormat;
+        var keys = new InertDccKeys(range.Address, sliceSize, layers, format, metadata.NativeColorClear);
+        if (keys == lastInert) return true;
+        Span<byte> first = stackalloc byte[1];
+        for (uint slice = 0; slice < layers; slice++)
         {
-            var address = image.Description.Metadata.Range.Address;
-            if (!OnlyClearsSince(generation, address) || (!clearApplied && AnyCoveredSliceClear(address, in view)))
-            {
-                return false;
-            }
+            var address = range.Address + sliceSize * slice;
+            if (!_backing.TryReadBacking(address, first)) return false;
+            var code = first[0];
+            var decodes = metadata.NativeColorClear
+                ? NativeColorClear.TryDecode(code, format, metadata.ColorAlphaOnLeastSignificantBits, out _)
+                : PackedClearValue.TryDecodeDccColor(format, code * 0x01010101u, metadata, allowClearToRegister: false, out _);
+            if (decodes && (!TryCheckUniformDccKey(address, sliceSize, code, out var uniform) || uniform)) return false;
         }
 
+        lastInert = keys;
         return true;
     }
 
@@ -561,7 +768,7 @@ public sealed partial class GuestImageCache
     // array can have more layers than 32 (a game can bind one of 36). CMask and FMask keep 32.
     private static uint SliceLimit(SurfaceMetadata metadata) => metadata.Kind switch
     {
-        SurfaceMetadataKind.Dcc => metadata.DccSliceCount,
+        SurfaceMetadataKind.Dcc => metadata.SliceCount,
         SurfaceMetadataKind.HTile => uint.MaxValue,
         _ => 32,
     };
@@ -581,6 +788,65 @@ public sealed partial class GuestImageCache
     }
 
     public bool IsMetadataCleared(ulong address, uint slice) => IsMetadataCleared(address, slice, out _);
+
+    // The native compute dispatch updates HTILE bytes. Keep the corresponding depth clear until the
+    // attachment consumes it, including dispatches that run before the first depth-target bind.
+    private readonly Dictionary<ulong, (ulong Size, float Depth)> _maskedHtileDepthClears = new();
+
+    internal void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+    {
+        using var held = _lock.Hold();
+        ForgetMaskedHtileDepthClears(address, size);
+        IncludeMetadataWriteRange(address, size);
+        _maskedHtileDepthClears[address] = (size, depth);
+        if (_surfaceMetadata.TryGetValue(address, out var metadata) && metadata.Kind == SurfaceMetadataKind.HTile)
+        {
+            ApplyMaskedHtileDepthClear(address, metadata);
+        }
+    }
+
+    private void ApplyMaskedHtileDepthClear(ulong address, SurfaceMetadata metadata)
+    {
+        if (!_maskedHtileDepthClears.TryGetValue(address, out var clear) || metadata.SliceCount != 1 || metadata.RangeSize != clear.Size)
+        {
+            if (metadata.MaskedDepthClear)
+            {
+                ForgetMaskedHtileDepthClears(address, metadata.RangeSize);
+            }
+            return;
+        }
+
+        if (!metadata.MaskedDepthClear || metadata.Invalidated)
+        {
+            metadata.Invalidated = false;
+            metadata.MaskedDepthClear = true;
+            metadata.SetSliceClear(0, true);
+            metadata.DepthClearValue = clear.Depth;
+            metadata.HasDepthClearValue = true;
+            NoteHtileRegistered(address, metadata);
+            NoteMetadataChange(address);
+        }
+    }
+
+    private void ForgetMaskedHtileDepthClears(ulong address, ulong size)
+    {
+        foreach (var (start, clear) in _maskedHtileDepthClears)
+        {
+            if (start >= address + size || address >= start + clear.Size)
+            {
+                continue;
+            }
+
+            // Dictionary.Remove keeps active enumerators valid on the runtime used by SharpEmu.
+            _maskedHtileDepthClears.Remove(start);
+            if (_surfaceMetadata.TryGetValue(start, out var metadata) && metadata.MaskedDepthClear)
+            {
+                metadata.MaskedDepthClear = false;
+                metadata.SetSliceClear(0, false);
+                NoteMetadataChange(start);
+            }
+        }
+    }
 
     public SurfaceMetadataKind? PeekSurfaceMetadataKind(ulong address)
     {
@@ -630,6 +896,8 @@ public sealed partial class GuestImageCache
             return false;
         }
 
+        _maskedHtileDepthClears.Remove(address);
+        found.MaskedDepthClear = false;
         found.ClearMask = uint.MaxValue;
         NoteMetadataChange(address, clearOnly: true);
         return true;
@@ -691,38 +959,47 @@ public sealed partial class GuestImageCache
 
     public static bool IsDccClearCode(byte code) => code is 0x00 or 0x20 or 0x40 or 0x80 or 0xc0;
 
+    // A fill that writes one repeated DCC clear code; 0x10 is the register-clear code.
+    internal static bool IsDccClearFill(uint value)
+    {
+        var code = (byte)value;
+        return value == code * 0x01010101u && (IsDccClearCode(code) || code == 0x10);
+    }
+
     public bool TryReadGuestDccClear(ulong metadataAddress, ulong sliceSize, uint slice, out ulong sliceAddress, out byte code)
     {
         sliceAddress = 0;
         code = 0;
-        if (metadataAddress == 0 || sliceSize == 0 || sliceSize > int.MaxValue ||
-            (ulong)slice > (ulong.MaxValue - metadataAddress) / sliceSize)
+        if (metadataAddress == 0 || sliceSize == 0 || (ulong)slice > (ulong.MaxValue - metadataAddress) / sliceSize)
         {
             return false;
         }
 
         var address = metadataAddress + (ulong)slice * sliceSize;
-        if (!IsValidRange(address, sliceSize) || _bufferCache.HasGpuDirtyBytes(address, sliceSize))
-        {
-            return false;
-        }
-
         Span<byte> first = stackalloc byte[1];
-        if (!_backing.TryReadBacking(address, first) || !IsDccClearCode(first[0]))
-        {
+        if (sliceSize > int.MaxValue || !CanInspectDccKeys(address, sliceSize) || !_backing.TryReadBacking(address, first) ||
+            !IsDccClearCode(first[0]) || !TryCheckUniformDccKey(address, sliceSize, first[0], out var uniform) || !uniform)
             return false;
-        }
 
+        sliceAddress = address;
+        code = first[0];
+        return true;
+    }
+
+    private bool CanInspectDccKeys(ulong address, ulong size) =>
+        IsValidRange(address, size) && !_bufferCache.HasGpuDirtyBytes(address, size);
+
+    private bool TryCheckUniformDccKey(ulong address, ulong sliceSize, byte code, out bool uniform)
+    {
+        uniform = false;
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(sliceSize, 64 * 1024));
         try
         {
             for (ulong position = 0; position < sliceSize;)
             {
                 var span = buffer.AsSpan(0, (int)Math.Min(sliceSize - position, (ulong)buffer.Length));
-                if (!_backing.TryReadBacking(address + position, span) || span.IndexOfAnyExcept(first[0]) >= 0)
-                {
-                    return false;
-                }
+                if (!_backing.TryReadBacking(address + position, span)) return false;
+                if (span.IndexOfAnyExcept(code) >= 0) return true;
 
                 position += (ulong)span.Length;
             }
@@ -732,8 +1009,7 @@ public sealed partial class GuestImageCache
             System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
         }
 
-        sliceAddress = address;
-        code = first[0];
+        uniform = true;
         return true;
     }
 
@@ -779,6 +1055,11 @@ public sealed partial class GuestImageCache
         }
 
         NoteMetadataChange(address, clearOnly: true);
+        if (slice == 0 && found.MaskedDepthClear)
+        {
+            _maskedHtileDepthClears.Remove(address);
+            found.MaskedDepthClear = false;
+        }
         found.SetSliceClear(slice, isClear);
 
         return true;
@@ -833,7 +1114,13 @@ public sealed partial class GuestImageCache
         }
 
         TakeGpuOwnership(image);
-        NoteMetadataChange(image.Description.Metadata.Range.Address, clearOnly: true);
+        var address = image.Description.Metadata.Range.Address;
+        NoteMetadataChange(address, clearOnly: true);
         metadata.SetSliceClear(0, false);
+        if (metadata.MaskedDepthClear)
+        {
+            _maskedHtileDepthClears.Remove(address);
+            metadata.MaskedDepthClear = false;
+        }
     }
 }

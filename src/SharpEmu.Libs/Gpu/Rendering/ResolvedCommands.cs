@@ -33,10 +33,12 @@ internal struct ColorTargetStates
 
 internal struct DrawState
 {
+    public TargetLayoutStamp Targets;
     public ColorTargetStates Colors;
     public uint ColorCount;
     public DepthAttachmentState Depth;
     public bool DepthResolved;
+    public bool WritesStencil;
     public bool PixelActive;
     public RenderingState Rendering;
     public GraphicsPrograms Programs;
@@ -47,14 +49,21 @@ internal struct DrawState
 
     public void Begin(int startInstanceUserData, int baseVertexUserData = -1)
     {
-        BaseVertexUserData = baseVertexUserData;
+        Targets = default;
         ColorCount = 0;
         Depth = default;
         DepthResolved = false;
         PixelActive = true;
         Rendering.ColorAttachmentCount = 0;
         Programs = null!;
+        SetDrawOffsets(startInstanceUserData, baseVertexUserData);
+    }
+
+    // A rented draw already has its initial state. Only these two offsets come from the new packet.
+    public void SetDrawOffsets(int startInstanceUserData, int baseVertexUserData)
+    {
         StartInstanceUserData = startInstanceUserData;
+        BaseVertexUserData = baseVertexUserData;
     }
 
     public static ReadOnlySpan<ColorTargetState> BoundColors(ref DrawState state) =>
@@ -68,6 +77,7 @@ internal enum ResolvedDrawKind
     ClearColorTargets,
     MultisampleResolve,
     DepthStencilCopy,
+    ColorFastClearElimination,
     Tessellation,
 }
 
@@ -115,6 +125,7 @@ internal sealed class ResolvedDraw
     public uint TargetVersion;
     public DynamicDrawState Dynamic;
     public bool WritesMemory;
+    public bool WritesGuestMemory;
     public GpuPipelineStage WriteStages;
     public bool SetBindDebug;
     public bool SetAutoDebug;
@@ -168,6 +179,7 @@ internal sealed class ResolvedDraw
         TargetVersion = source.TargetVersion;
         Dynamic = source.Dynamic;
         WritesMemory = source.WritesMemory;
+        WritesGuestMemory = source.WritesGuestMemory;
         WriteStages = source.WriteStages;
         SetBindDebug = source.SetBindDebug;
         SetAutoDebug = source.SetAutoDebug;
@@ -220,6 +232,7 @@ internal sealed class ResolvedDraw
         TargetVersion = 0;
         Dynamic = default;
         WritesMemory = false;
+        WritesGuestMemory = false;
         WriteStages = default;
         SetBindDebug = false;
         SetAutoDebug = false;
@@ -250,6 +263,7 @@ internal sealed class ResolvedDraw
 internal readonly record struct MetadataBufferProbe(ulong Address, ulong Size, bool Written, bool Read);
 
 internal readonly record struct ConstantFillCandidate(ulong Address, ulong Size, uint Value);
+internal readonly record struct HtileDepthClear(ulong Address, ulong Size, float Depth);
 
 internal readonly record struct BoundedCopyCandidate(ulong Destination, ulong Source, ulong Modulus, ulong Words);
 
@@ -295,11 +309,17 @@ internal sealed class ResolvedDispatch
     public MetadataClearProbe[] MetadataClearBuffer = [];
     public int MetadataClearCount;
 
+    // Indirect arguments read from guest memory when the packet was resolved (IRenderHost.PrepareFetchedDispatchArguments),
+    // and whether the dispatch writes them back.
+    public byte[]? FetchedArguments;
+    public bool WritesFetchedArguments;
+
     // The indirect arguments count threads the GPU converts to groups (IRenderHost.PrepareThreadDispatch, the Vulkan
     // host's form; ThreadsOnGpu is the Metal host's).
     public bool GpuThreadCounts;
     public ConstantFillCandidate? ConstantFill;
     public KernelFillCandidate? BoundedFill;
+    public HtileDepthClear? MaskedHtileClear;
     public BoundedCopyCandidate? BoundedCopy;
     public ComputeImageClear? ImageClear;
     public bool HasStorageWrites;
@@ -326,9 +346,12 @@ internal sealed class ResolvedDispatch
         Suspensions = null;
         Retried = false;
         MetadataClearCount = 0;
+        FetchedArguments = null;
+        WritesFetchedArguments = false;
         GpuThreadCounts = false;
         ConstantFill = null;
         BoundedFill = null;
+        MaskedHtileClear = null;
         BoundedCopy = null;
         ImageClear = null;
         HasStorageWrites = false;

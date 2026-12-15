@@ -30,7 +30,6 @@ public partial class MainWindow
         ConsoleModelBox.SelectionChanged += (_, _) =>
         {
             _settings.ConsoleModel = SelectedComboText(ConsoleModelBox, "PS5");
-            UpdatePssrAvailability();
             ScheduleSettingsSave();
         };
         PssrUpscalerBox.SelectionChanged += (_, _) =>
@@ -94,7 +93,6 @@ public partial class MainWindow
         PssrUpscalerBox.SelectedIndex = ChoiceIndex(
             PssrUpscalerChoices.Effective(_settings.PssrUpscaler, OperatingSystem.IsMacOS()),
             _pssrUpscalerChoices.Select(choice => choice.Value).ToArray());
-        UpdatePssrAvailability();
         UpdateDlssFilesStatus();
         UpdateFsrFilesStatus();
         UpdateXessFilesStatus();
@@ -143,21 +141,6 @@ public partial class MainWindow
         }
     }
 
-    private void UpdatePssrAvailability()
-    {
-        var pro = string.Equals(_settings.ConsoleModel, "PS5Pro", StringComparison.OrdinalIgnoreCase);
-        PssrProOnlyNotice.IsVisible = !pro;
-        PssrGeneralGroup.IsEnabled = pro;
-        PssrDlssGroup.IsEnabled = pro;
-        PssrDlssHeader.Opacity = PssrFsrHeader.Opacity = PssrXessHeader.Opacity = pro ? 1 : 0.5;
-        PssrFsrGroup.IsEnabled = pro;
-        PssrXessGroup.IsEnabled = pro;
-        PssrGeneralGroup.Opacity = pro ? 1 : 0.5;
-        PssrDlssGroup.Opacity = pro ? 1 : 0.5;
-        PssrFsrGroup.Opacity = pro ? 1 : 0.5;
-        PssrXessGroup.Opacity = pro ? 1 : 0.5;
-    }
-
     private string UpscalerExecutableDirectory() =>
         _emulatorExePath is { } executable && Path.GetDirectoryName(executable) is { Length: > 0 } directory
             ? directory
@@ -178,7 +161,7 @@ public partial class MainWindow
 
     private async Task InstallUpscalerAsync(SuperResolutionBackend backend)
     {
-        if (_isRunning || !UpscalerInstaller.IsSupported || Sheets.Top is UpscalerInstallDialog)
+        if (_isRunning || !UpscalerInstaller.IsSupported || Sheets.Top is InstallProgressDialog)
         {
             return;
         }
@@ -190,7 +173,9 @@ public partial class MainWindow
             SuperResolutionBackend.Xess => ($"Intel XeSS SDK {XessRuntimeFiles.SdkVersion}", XessDirectory()),
             _ => throw new ArgumentOutOfRangeException(nameof(backend)),
         };
-        if (await Sheets.ShowAsync(new UpscalerInstallDialog(sdk, backend, destination)) is not true)
+        var dialog = new InstallProgressDialog(sdk, destination,
+            (progress, token) => UpscalerInstaller.InstallAsync(backend, destination, progress, token));
+        if (await Sheets.ShowAsync(dialog) is not true)
         {
             return;
         }

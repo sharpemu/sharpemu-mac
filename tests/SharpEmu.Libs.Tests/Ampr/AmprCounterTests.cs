@@ -92,7 +92,7 @@ public sealed class AmprCounterTests
         Assert.Equal(0UL, AmprExports.ReadCounter(9, 1));
         Assert.True(f.Context.TryReadUInt32(DefaultCommandBuffer + 4, out var offset));
         Assert.True(f.Context.TryReadUInt32(DefaultCommandBuffer + 8, out var count));
-        Assert.Equal(0x8U, offset);
+        Assert.Equal(0x4U, offset);
         Assert.Equal(1U, count);
 
         Assert.Equal(0, f.Complete());
@@ -142,20 +142,38 @@ public sealed class AmprCounterTests
     }
 
     [Fact]
-    public void WaitOnCounterStaysBlockedUntilAnotherBufferWritesTheCounter()
+    public async Task WaitOnCounterStaysBlockedUntilAnotherBufferWritesTheCounter()
     {
         var f = new Fixture();
         Assert.Equal(0, f.Wait(12, 1, 3, compare: 0, maskOperation: 0, mask: 0));
         var waiting = Task.Run(f.Complete);
 
-        Assert.False(waiting.Wait(150), "the wait completed before the counter was written");
+        Assert.False(await Task.WhenAny(waiting, Task.Delay(150)) == waiting,
+            "the wait completed before the counter was written");
 
         // A second buffer on its own context writes the counter.
         var writer = new Fixture(MemoryBase + 0x500);
         Assert.Equal(0, writer.Write(12, 1, 3, Op.Store));
         Assert.Equal(0, writer.Complete());
-        Assert.True(waiting.Wait(TimeSpan.FromSeconds(10)), "the wait did not complete after the counter was written");
-        Assert.Equal(0, waiting.Result);
+        Assert.Equal(0, await waiting.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task GreaterThanCounterWaitStaysBlockedWhileTheCounterEqualsTheReference()
+    {
+        // A read buffer waits for counter 1 to pass 0 before it reads into memory that a mapping buffer maps and then
+        // signals by writing 1.
+        var reader = new Fixture();
+        Assert.Equal(0, reader.Wait(13, 1, 0, compare: 1, maskOperation: 0, mask: 0));
+        var waiting = Task.Run(reader.Complete);
+
+        Assert.False(await Task.WhenAny(waiting, Task.Delay(150)) == waiting,
+            "the wait completed while the counter still equalled its reference");
+
+        var writer = new Fixture(MemoryBase + 0x500);
+        Assert.Equal(0, writer.Write(13, 1, 1, Op.Store));
+        Assert.Equal(0, writer.Complete());
+        Assert.Equal(0, await waiting.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     [Fact]
@@ -194,10 +212,10 @@ public sealed class AmprCounterTests
         ctx[CpuRegister.Rdx] = 0;
         ctx[CpuRegister.Rcx] = 0;
         Assert.Equal(0, AmprExports.MeasureCommandSizeWriteCounter0400(ctx));
-        Assert.Equal(0x8UL, ctx[CpuRegister.Rax]);
+        Assert.Equal(0x4UL, ctx[CpuRegister.Rax]);
         ctx[CpuRegister.Rsi] = 0;
         Assert.Equal(0, AmprExports.MeasureCommandSizeWriteCounter0400(ctx));
-        Assert.Equal(0xCUL, ctx[CpuRegister.Rax]);
+        Assert.Equal(0x8UL, ctx[CpuRegister.Rax]);
 
         ctx[CpuRegister.Rdi] = 1;
         ctx[CpuRegister.Rsi] = 1;

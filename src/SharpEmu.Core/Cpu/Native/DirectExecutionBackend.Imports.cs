@@ -15,6 +15,7 @@ using SharpEmu.Core.Cpu;
 using SharpEmu.HLE;
 using SharpEmu.HLE.DsTrace;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.SystemUi;
 
 using SharpEmu.Core.Cpu.Native.Platform;
 
@@ -58,6 +59,12 @@ public sealed partial class DirectExecutionBackend
         // hangs off this object. A stub left by an abandoned crossing is cleared with it.
         var threadState = GuestThreadExecution.State;
         threadState.PreparedContextTransferStub = 0;
+		// The in-game system menu holds guest execution at its next import (GuestExecutionPause).
+		if (GuestExecutionPause.IsEngaged)
+		{
+			GuestExecutionPause.WaitWhileEngaged();
+		}
+
 		try
 		{
 			if (!(GCHandle.FromIntPtr(backendHandle).Target is DirectExecutionBackend directExecutionBackend))
@@ -1180,18 +1187,9 @@ public sealed partial class DirectExecutionBackend
 					NoteDsTraceBlockConsumed(in importStubEntry, num7, cpuContext, argPackPtr);
 				}
 				if (consumedThreadBlock &&
-					TryYieldGuestThreadToHostStub(argPackPtr, num, num7, importStubEntry.Nid, blockReason))
+					YieldBlockedImport(argPackPtr, num, num7, importStubEntry.Nid, blockReason,
+						blockContinuation, hasBlockContinuation, blockWakeKey, blockWaiter, blockDeadlineTimestamp))
 				{
-					if (hasBlockContinuation)
-					{
-						RegisterBlockedGuestThreadContinuation(
-							GuestThreadExecution.CurrentGuestThreadHandle,
-							blockContinuation,
-							blockWakeKey,
-							blockWaiter,
-							blockDeadlineTimestamp);
-					}
-
 					cpuContext[CpuRegister.Rax] = 0uL;
 				}
 			}
@@ -2017,18 +2015,9 @@ public sealed partial class DirectExecutionBackend
 			NoteDsTraceBlockConsumed(in importStubEntry, returnRip, cpuContext, argPackPtr);
 		}
 		if (consumedThreadBlock &&
-			TryYieldGuestThreadToHostStub(argPackPtr, dispatchIndex, returnRip, importStubEntry.Nid, blockReason))
+			YieldBlockedImport(argPackPtr, dispatchIndex, returnRip, importStubEntry.Nid, blockReason,
+				blockContinuation, hasBlockContinuation, blockWakeKey, blockWaiter, blockDeadlineTimestamp))
 		{
-			if (hasBlockContinuation)
-			{
-				RegisterBlockedGuestThreadContinuation(
-					GuestThreadExecution.CurrentGuestThreadHandle,
-					blockContinuation,
-					blockWakeKey,
-					blockWaiter,
-					blockDeadlineTimestamp);
-			}
-
 			cpuContext[CpuRegister.Rax] = 0uL;
 		}
 		if (probeLeafReturn)
@@ -2647,6 +2636,25 @@ public sealed partial class DirectExecutionBackend
 		Console.Error.WriteLine(
 			$"[LOADER][INFO] Guest entry exit at import#{dispatchIndex}: nid={nid} ret=0x{returnRip:X16} reason={reason} value=0x{value:X16}");
 		return true;
+	}
+
+	private bool YieldBlockedImport(nint argPackPtr, long dispatchIndex, ulong returnRip, string nid, string reason,
+		in GuestCpuContinuation continuation, bool hasContinuation, string wakeKey, IGuestThreadBlockWaiter? waiter, long deadline)
+	{
+		try
+		{
+			var yielded = TryYieldGuestThreadToHostStub(argPackPtr, dispatchIndex, returnRip, nid, reason);
+			if (yielded && hasContinuation && RegisterBlockedGuestThreadContinuation(
+				GuestThreadExecution.CurrentGuestThreadHandle, continuation, wakeKey, waiter, deadline))
+			{
+				waiter = null; // The thread table now owns the continuation.
+			}
+			return yielded;
+		}
+		finally
+		{
+			waiter?.Abandon();
+		}
 	}
 
 	private unsafe bool TryYieldGuestThreadToHostStub(nint argPackPtr, long dispatchIndex, ulong returnRip, string nid, string reason)

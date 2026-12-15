@@ -48,7 +48,10 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
     private HostAddressRange? _driverAperture;
 
     public GuestSpaceOwner(IHostViewMemory host, ulong backingSize, bool preReserveGuestAddressSpace = false,
-        HostAddressRange? startupReservation = null)
+        HostAddressRange? startupReservation = null) : this(host, backingSize, preReserveGuestAddressSpace, startupReservation, false) { }
+
+    public GuestSpaceOwner(IHostViewMemory host, ulong backingSize, bool preReserveGuestAddressSpace,
+        HostAddressRange? startupReservation, bool demandCommitted)
     {
         _host = host;
         Granularity = host.Granularity;
@@ -59,7 +62,7 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
         _startupReservation = startupReservation;
         _preReserveGuestAddressSpace = preReserveGuestAddressSpace;
         PreReserveGuestAddressSpace();
-        _views = new SharedBackingViews(host, backingSize);
+        _views = new SharedBackingViews(host, backingSize, demandCommitted);
         if (!_views.IsAvailable)
         {
             var megabytes = backingSize / (1024 * 1024);
@@ -435,6 +438,38 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
         }
     }
 
+    public bool TryAllowExecute(ulong address, ulong size)
+    {
+        if (!IsValidAlignedRange(address, size))
+        {
+            return false;
+        }
+
+        using (EnterMappingLock())
+        {
+            var end = address + size;
+            var range = FindMappedRangeAtOrBelow(address);
+            if (range.Size == 0 || range.Address + range.Size <= address)
+                range = _mapped.FindAtOrAbove(address);
+            while (range.Size != 0 && range.Address < end)
+            {
+                if (range.Kind == RangeKind.Backed)
+                {
+                    var start = Math.Max(address, range.Address);
+                    var stop = Math.Min(end, range.Address + range.Size);
+                    if (!_views.TryAllowExecute(start, stop - start))
+                    {
+                        return false;
+                    }
+                }
+
+                range = _mapped.FindAtOrAbove(range.Address + range.Size);
+            }
+
+            return true;
+        }
+    }
+
     // Page watchers protect host pages, which are smaller than the guest page.
     public bool SetTransientAccess(ulong address, ulong size, HostPageProtection protection)
     {
@@ -788,8 +823,14 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
         var ownedStart = _owned.Keys[ownedIndex];
         var ownedEnd = ownedStart + _owned.Values[ownedIndex];
-        if (address + size > ownedEnd || !TryTakeFreeRange(address, size) || !_host.FreeHole(address, size))
+        if (address + size > ownedEnd || !TryTakeFreeRange(address, size))
         {
+            return false;
+        }
+
+        if (!_host.FreeHole(address, size))
+        {
+            AddFreeRange(address, size);
             return false;
         }
 

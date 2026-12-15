@@ -5,6 +5,7 @@ using SharpEmu.GnmMode;
 using SharpEmu.HLE;
 using SharpEmu.HLE.FileSystem;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.SystemService;
 using SharpEmu.Libs.Tests.FileSystem;
 using SharpEmu.Libs.Tests.Kernel;
 using Xunit;
@@ -125,7 +126,11 @@ public sealed class GnmLoadExecTests : IDisposable
         Assert.Single(exits);
         Assert.Throws<InvalidDataException>(() => GnmLoadExecSession.Open(parent.FilePath,
             Path.Combine(_directory, "another.bin"), exits.Add));
-        // The fork exports JoBqSQt1yyA on Gen5 as well, so only the GNM registration is checked.
+        var native = Assert.Single(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5),
+            export => export.Nid == "JoBqSQt1yyA");
+        Assert.Equal(Generation.Gen5, native.Target);
+        Assert.Equal(typeof(SystemServiceLoadExecExports), native.Function.Method.DeclaringType);
+        Assert.Equal(nameof(SystemServiceLoadExecExports.LoadExec), native.Function.Method.Name);
     }
 
     private static CpuContext Context(string path, string[] arguments)

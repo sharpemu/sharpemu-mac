@@ -27,7 +27,7 @@ internal static partial class RegisterWriters
                      PaScConservativeRasterizationCntl,
                  })
         {
-            direct[offset] = IgnoreValues;
+            direct[offset] = IgnoreContextValue;
         }
 
         direct[DbStencilClear] = StencilClearPacket;
@@ -43,14 +43,14 @@ internal static partial class RegisterWriters
         }
 
         direct[CbTargetMask] = RenderTargetMaskPacket;
-        direct[DbAlphaToMask] = AlphaToMaskPacket;
         direct[PaScGenericScissorTl] = GenericScissorPacket;
         direct[DbStencilControl] = StencilControlPacket;
         direct[DbStencilRefMask] = StencilMaskPacket;
         direct[SpiPsInputCntl0] = PixelInterpolatorsPacket;
-        direct[SpiTmpringSize] = IgnoreOneValue;
+        direct[SpiTmpringSize] = ScratchRingSizePacket;
         direct[DbDepthControl] = DepthControlPacket;
         direct[DbEqaa] = EnhancedQualityAntialiasingPacket;
+        direct[DbAlphaToMask] = AlphaToMaskPacket;
         direct[CbColorControl] = ColorControlPacket;
         direct[DbDepthBoundsMin] = DepthBoundsPacket;
         direct[DbDepthBoundsMax] = DepthBoundsPacket;
@@ -109,6 +109,10 @@ internal static partial class RegisterWriters
         {
             var block = slot * ColorSlotStride;
             indirect[CbColor0Base + block] = ColorBaseLowEntry;
+            indirect[CbColor0Pitch + block] = IgnoreEntry;
+            indirect[CbColor0Slice + block] = IgnoreEntry;
+            indirect[CbColor0CmaskSlice + block] = IgnoreEntry;
+            indirect[CbColor0FmaskSlice + block] = IgnoreEntry;
             indirect[CbColor0BaseExt + slot] = ColorBaseHighEntry;
             indirect[CbColor0View + block] = ColorViewEntry;
             indirect[CbColor0Info + block] = ColorInfoEntry;
@@ -155,6 +159,11 @@ internal static partial class RegisterWriters
             indirect[offset] = BlendColorEntry;
         }
 
+        for (var offset = SxMrt0BlendOpt; offset < SxMrt0BlendOpt + ContextRegisters.ColorTargetCount; offset++)
+        {
+            indirect[offset] = IgnoreEntry;
+        }
+
         for (var offset = PaScClipRectRule; offset < PaScClipRect0Tl + ClipRectangleRegisterCount; offset++)
         {
             indirect[offset] = ClipRectangleEntry;
@@ -169,15 +178,41 @@ internal static partial class RegisterWriters
                  {
                      CbDccControl, DbSResultsCompareState0, DbSResultsCompareState1, DbRenderOverride2,
                      DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl, TaBcBaseAddr, TaBcBaseAddrHi, PaSuPointSize, PaSuPointMinMax,
-                     SpiTmpringSize, VgtDrawPayloadCntl, VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaScFovWindowLr, PaScFovWindowTb, PaScFsrEnable,
+                     VgtDrawPayloadCntl, VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaScFovWindowLr, PaScFovWindowTb, PaScFsrEnable,
                      FsrRecursions0, FsrRecursions1, PaScModeCntl1, PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PaSuVtxCntl, PsShaderSampleExclusionMask,
                      PaScBinnerCntl0, PaScBinnerCntl1, PaScConservativeRasterizationCntl,
+                     SxPsDownconvertControl, SxPsDownconvert, SxBlendOptEpsilon, SxBlendOptControl,
+                     PaScTileSteeringOverride, PaSuSmallPrimFilterCntl, PaScNggModeCntl, VgtVertexReuseBlockCntl, PaClNggCntl, PaScLineStipple, PaScLineCntl, PaClVrsCntl,
                  })
         {
             indirect[offset] = IgnoreEntry;
         }
 
+        indirect[SpiTmpringSize] = static (banks, _, value) => banks.ShaderInterfaceForWrite.ScratchRingSize = value;
         indirect[SpiVsOutConfig] = static (banks, _, value) => banks.ShaderInterfaceForWrite.VertexOutputConfiguration = value;
+        indirect[SpiInterpControl0] = IgnoreEntry;
+        indirect[DbVrsOverrideCntl] = static (banks, offset, value) =>
+        {
+            if ((value & 0xF0u) != 0 && Interlocked.Exchange(ref _coarseShadingRateReported, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] A coarse shading rate is drawn at the 1x1 rate: DB_VRS_OVERRIDE_CNTL value=0x{value:X8}.");
+            }
+        };
+        indirect[PaSuPrimFilterCntl] = static (banks, offset, value) =>
+        {
+            if ((value & 0xF0u) != 0)
+            {
+                throw banks.Fatal($"Primitive expansion is not emulated: PA_SU_PRIM_FILTER_CNTL offset=0x{offset:X4} value=0x{value:X8}.");
+            }
+        };
+        indirect[PaSuOverRasterizationCntl] = static (banks, offset, value) =>
+        {
+            if (RegisterField.Bit(value, 4))
+            {
+                throw banks.Fatal($"Provoking-vertex depth for over-rasterization is not emulated: PA_SU_OVER_RASTERIZATION_CNTL offset=0x{offset:X4} value=0x{value:X8}.");
+            }
+        };
         indirect[DbCountControl] = static (banks, _, value) =>
         {
             banks.Context.DepthCountControl = value;
@@ -213,7 +248,7 @@ internal static partial class RegisterWriters
         indirect[CbShaderMask] = static (banks, _, value) => banks.ShaderInterfaceForWrite.ColorShaderMask = value;
         indirect[PaScShaderControl] = static (banks, _, value) => banks.ShaderInterfaceForWrite.ScanShaderControl = value;
         indirect[CbTargetMask] = static (banks, _, value) => banks.Context.RenderTargetMask = value;
-        indirect[DbAlphaToMask] = static (banks, _, value) => banks.Context.AlphaToMask = value;
+        indirect[PaScModeCntl1] = static (banks, _, value) => banks.Context.ScanModeControl1 = value;
         indirect[PaScScreenScissorTl] = ScreenScissorTopLeftEntry;
         indirect[PaScScreenScissorBr] = ScreenScissorBottomRightEntry;
         indirect[PaScGenericScissorTl] = GenericScissorTopLeftEntry;
@@ -264,9 +299,61 @@ internal static partial class RegisterWriters
         indirect[CbColorControl] = static (banks, _, value) => banks.Context.ColorControl = ColorControlRegisters.Decode(value);
         indirect[DbDepthControl] = static (banks, _, value) => banks.Context.DepthTarget = banks.Context.DepthTarget with { DepthControl = value };
         indirect[DbEqaa] = static (banks, _, value) => banks.Context.EnhancedQualityAntialiasing = EnhancedQualityAntialiasingRegisters.Decode(value);
+        indirect[DbAlphaToMask] = AlphaToMaskEntry;
+    }
+
+    // DB_ALPHA_TO_MASK keeps ALPHA_TO_MASK_ENABLE; its dither offsets have no host equivalent. The bit decides whether
+    // the pixel shader runs and how it is compiled, which the shader interface stamp keys, so a change advances that
+    // stamp and a rewrite of the same bit leaves it alone.
+    private static void AlphaToMaskEntry(RegisterBanks banks, uint offset, uint value)
+    {
+        // The whole word too: the Metal pipeline reads the dither offsets and OFFSET_ROUND from it (ShaderPipelineCache).
+        banks.Context.AlphaToMask = value;
+        var enable = RegisterField.Bit(value, 0);
+        if (banks.Context.ShaderInterface.AlphaToMaskEnable == enable)
+        {
+            return;
+        }
+
+        banks.ShaderInterfaceForWrite.AlphaToMaskEnable = enable;
+        banks.MarkWritten(1u << (int)RegisterStamp.ShaderInterface);
+    }
+
+    private static uint AlphaToMaskPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values)
+    {
+        if (values.Length > RegisterBankLayout.ContextRegisterCount - offset)
+        {
+            throw PacketError(banks, "The context register range leaves the bank", in packet, offset, values.Length);
+        }
+
+        if (!values.IsEmpty)
+        {
+            AlphaToMaskEntry(banks, offset, values[0]);
+        }
+
+        for (var index = 1; index < values.Length; index++)
+        {
+            var register = offset + (uint)index;
+            if (RegisterWriteTable.ContextIndirect[register] is { } writer)
+            {
+                writer(banks, register, values[index]);
+            }
+            else
+            {
+                // A contiguous packet can cross holes on its way to another modeled register.
+                banks.UnmodeledTableRegistersForWrite[register] = values[index];
+            }
+        }
+
+        return (uint)values.Length;
     }
 
     private static uint IgnoreValues(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) => (uint)values.Length;
+
+    private static uint IgnoreContextValue(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
+        values.IsEmpty ? 0u : 1u;
+
+    private static int _coarseShadingRateReported;
 
     public static long DbCountControlWrites;
     public static long DbCountControlLastValue;
@@ -277,18 +364,15 @@ internal static partial class RegisterWriters
         Interlocked.Exchange(ref DbCountControlLastValue, value);
     }
 
-    private static uint IgnoreOneValue(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        RequireOneValue(banks, in packet, offset, values);
-
     private static void IgnoreEntry(RegisterBanks banks, uint offset, uint value)
     {
     }
 
     private static uint RequireOneValue(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values)
     {
-        if (values.Length != 1)
+        if (values.Length == 0)
         {
-            throw PacketError(banks, "The register packet must carry one value", in packet, offset, values.Length);
+            throw PacketError(banks, "The register packet carries no value", in packet, offset, values.Length);
         }
 
         return 1;
@@ -300,17 +384,18 @@ internal static partial class RegisterWriters
     // A direct writer that stores its values through the indirect writers of a fixed register range.
     private static uint ForwardRange(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values, uint first, uint last)
     {
-        if (values.Length == 0 || offset < first || offset + (uint)values.Length - 1 > last)
+        if (values.Length == 0 || offset < first || offset > last)
         {
             throw banks.Fatal($"The register packet is outside its range: offset=0x{offset:X4} count={values.Length} range=0x{first:X4}-0x{last:X4} header=0x{packet.Header:X8} address=0x{packet.PacketAddress:X16}.");
         }
 
-        for (var index = 0u; index < values.Length; index++)
+        var count = Math.Min((uint)values.Length, last - offset + 1);
+        for (var index = 0u; index < count; index++)
         {
             RegisterWriteTable.ContextIndirect[offset + index]!(banks, offset + index, values[(int)index]);
         }
 
-        return (uint)values.Length;
+        return count;
     }
 
     private static uint SingleValue(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values, RegisterWriter entry)
@@ -367,8 +452,8 @@ internal static partial class RegisterWriters
         return EachValue(banks, in packet, offset, values, ClipRectangleEntry);
     }
 
-    private static uint AlphaToMaskPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        SingleValue(banks, in packet, offset, values, RegisterWriteTable.ContextIndirect[DbAlphaToMask]!);
+    private static uint ScratchRingSizePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
+        SingleValue(banks, in packet, offset, values, RegisterWriteTable.ContextIndirect[SpiTmpringSize]!);
 
     private static uint RenderTargetMaskPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleValue(banks, in packet, offset, values, RegisterWriteTable.ContextIndirect[CbTargetMask]!);
@@ -857,11 +942,6 @@ internal static partial class RegisterWriters
 
     private static void ColorDccControlEntry(RegisterBanks banks, uint offset, uint value)
     {
-        if (RegisterField.Bit(value, 9) && RegisterField.Bit(value, 20))
-        {
-            throw banks.Fatal($"The color target sets both independent DCC block sizes: offset=0x{offset:X4} dccControl=0x{value:X8}.");
-        }
-
         ref var target = ref ColorTarget(banks, offset, CbColor0DccControl, ColorSlotStride);
         target = target with { DccControl = value };
     }
@@ -919,11 +999,6 @@ internal static partial class RegisterWriters
 
     private static void ColorAttrib3Entry(RegisterBanks banks, uint offset, uint value)
     {
-        if (RegisterField.Bit(value, 26) != RegisterField.Bit(value, 30))
-        {
-            throw banks.Fatal($"The color target metadata alignment differs between CMASK and DCC: offset=0x{offset:X4} attrib3=0x{value:X8}.");
-        }
-
         ref var target = ref ColorTarget(banks, offset, CbColor0Attrib3, 1);
         target = target with { Attrib3 = value };
     }

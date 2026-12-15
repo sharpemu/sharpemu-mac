@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
@@ -14,7 +15,7 @@ using Xunit;
 namespace SharpEmu.Libs.Tests.Gpu.Images;
 
 [Collection(SchedulingStateCollection.Name)]
-public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixture>
+public sealed class CachedImageTests : IClassFixture<HeadlessVulkanFixture>
 {
     private readonly HeadlessVulkan? _vulkan;
 
@@ -188,6 +189,29 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
         image.WatchBegin = 1;
         image.WatchEnd = 2;
         Assert.True(image.IsWatched);
+        harness.AssertNoValidationMessages();
+    }
+
+    // Horizon Zero Dawn: a byte write, then a write that only shares a page, left the image both definitely and maybe
+    // dirty; the refresh took the hash path, skipped the upload, and the next one failed to resolve the hash.
+    [Fact]
+    public void APageOnlyWriteDoesNotDowngradeADefinitelyDirtyImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new ImageTestHarness(_vulkan);
+        var imageBase = ArrayBackedSpace.Base + 0x800;
+        var image = harness.CreateImage(Color2D(64, 64, address: imageBase));
+        image.RefreshComplete();
+
+        image.InvalidateCpuWrite(imageBase + 0x100, 4);
+        image.InvalidateCpuWrite(ArrayBackedSpace.Base + 0x100, 0x10);
+
+        Assert.True(image.IsDefinitelyCpuDirty);
+        Assert.False(image.IsMaybeCpuDirty);
+        Assert.False(image.NeedsMaybeCpuHash);
+        image.RefreshComplete();
+        Assert.False(image.IsCpuDirty);
         harness.AssertNoValidationMessages();
     }
 
@@ -465,7 +489,7 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
     }
 
     [Fact]
-    public void GetOrCreateView_CachedLookupDoesNotWaitForTheCreationGate()
+    public async Task GetOrCreateView_CachedLookupDoesNotWaitForTheCreationGate()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var fatal = new FatalScope();
@@ -478,9 +502,9 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
         lock (image.Views)
         {
             lookup = Task.Run(() => image.GetOrCreateView(request));
-            completed = lookup.Wait(TimeSpan.FromSeconds(2));
+            completed = SpinWait.SpinUntil(() => lookup.IsCompleted, TimeSpan.FromSeconds(2));
         }
-        Assert.Equal(expected, lookup.GetAwaiter().GetResult());
+        Assert.Equal(expected, await lookup.WaitAsync(TimeSpan.FromSeconds(2)));
         Assert.True(completed);
     }
 
@@ -559,6 +583,31 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
     }
 
     [Fact]
+    public void Packed1555TransfersPreserveEveryGuestWord()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        var words = RegisterWords.Texture(ArrayBackedSpace.Base, GuestPixelFormat.Bits5_5_5_1UNorm, 256, 256);
+        var description = ImageRequestBuilders.Texture(words, new ShaderImageShape(false, false, false, false, TextureNumericClass.Float)).Request.Description;
+        Assert.Equal(2u, description.BytesPerBlock);
+        var data = new byte[256 * 256 * 2];
+        for (var word = 0; word <= ushort.MaxValue; word++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(word * 2), (ushort)word);
+        }
+
+        // Copy between the former texture backing and the backing selected by the current descriptor.
+        var source = harness.CreateImage(description);
+        var destination = harness.CreateImage(description with { PixelFormat = Format.R5G5B5A1UnormPack16 });
+        var copies = ImageTestHarness.WholeImageCopies(description, 0);
+        harness.UploadImage(source, data, copies);
+        Assert.Equal(data, harness.ReadImage(source, copies, (ulong)data.Length));
+        harness.Run(() => destination.CopyFrom(source));
+        Assert.Equal(data, harness.ReadImage(destination, copies, (ulong)data.Length));
+        harness.AssertNoValidationMessages();
+    }
+
+    [Fact]
     public void Copies_CrossImageTypesAndFormats()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -601,7 +650,7 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
     }
 
     [Fact]
-    public void ResolveFrom_CopiesSingleSampleAndResolvesMultisample()
+    public unsafe void ResolveFrom_CopiesSingleSampleAndResolvesMultisample()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var fatal = new FatalScope();

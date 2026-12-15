@@ -7,9 +7,15 @@ namespace SharpEmu.Libs.Overlay;
 
 public abstract class OverlayLayer
 {
+    public const int SystemOrder = 100;
+
     private long _revision;
 
-    public long Revision => Interlocked.Read(ref _revision);
+    public virtual long Revision => Interlocked.Read(ref _revision);
+
+    public virtual int Order => 0;
+
+    internal virtual int HorizontalOffset => 0;
 
     public abstract bool IsVisible { get; }
 
@@ -43,7 +49,8 @@ public static class OverlayLayers
     {
         lock (Gate)
         {
-            _layers = [.. _layers, layer];
+            var index = Array.FindIndex(_layers, existing => existing.Order > layer.Order);
+            _layers = index < 0 ? [.. _layers, layer] : [.. _layers[..index], layer, .. _layers[index..]];
         }
 
         NoteChanged();

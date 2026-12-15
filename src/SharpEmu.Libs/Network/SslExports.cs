@@ -25,6 +25,8 @@ public static class SslExports
     private const int SslErrorNotFound = unchecked((int)0x8095F004);
     private const int SslErrorInvalidId = unchecked((int)0x8095F006);
     private const int SslErrorInvalidPointer = unchecked((int)0x8095F007);
+    // Same code as SslErrorInvalidPointer: upstream names it INVALID_VALUE (sceSslLoadCert argument and SceSslData checks).
+    private const int SslErrorInvalidValue = SslErrorInvalidPointer;
     private const int SslErrorOutOfSize = unchecked((int)0x8095F008);
     private const int SslErrorInvalidArgument = unchecked((int)0x8095177A);
     private const int NetErrorNotConnected = unchecked((int)0x80410139);
@@ -42,6 +44,9 @@ public static class SslExports
         public int CaCount { get; set; }
 
         public bool HasClientIdentity { get; set; }
+
+        // CA entries plus client certificates accepted by sceSslLoadCert since the last unload.
+        public int LoadedCertCount { get; set; }
     }
 
     private sealed record SslConnection(int ContextId, int SocketId, string Host)
@@ -144,25 +149,77 @@ public static class SslExports
         LibraryName = "libSceSsl")]
     public static int SslLoadCert(CpuContext ctx)
     {
-        if (!_contexts.TryGetValue(unchecked((int)ctx[CpuRegister.Rdi]), out var context))
+        // Each SceSslData is { const char* ptr; size_t size }; every entry of the CA list and the client certificate and
+        // key, when given, must point at a non-empty readable buffer (upstream 8b5ac76eb, The Last of Us Part I).
+        var sslCtxId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var caCertNum = unchecked((int)ctx[CpuRegister.Rsi]);
+        var caListAddress = ctx[CpuRegister.Rdx];
+        var certAddress = ctx[CpuRegister.Rcx];
+        var privKeyAddress = ctx[CpuRegister.R8];
+        if (!_contexts.TryGetValue(sslCtxId, out var context))
         {
             return ctx.SetReturn(SslErrorInvalidId);
         }
 
-        var caCount = unchecked((int)ctx[CpuRegister.Rsi]);
-        var hasCert = ctx[CpuRegister.Rcx] != 0;
-        var hasKey = ctx[CpuRegister.R8] != 0;
-        if (caCount < 0 || (caCount > 0 && ctx[CpuRegister.Rdx] == 0) || hasCert != hasKey)
+        if (caCertNum < 0 || (caCertNum > 0 && caListAddress == 0))
         {
-            return ctx.SetReturn(SslErrorInvalidArgument);
+            return ctx.SetReturn(SslErrorInvalidValue);
+        }
+
+        Span<byte> entryPointerBytes = stackalloc byte[sizeof(ulong)];
+        for (var certIndex = 0; certIndex < caCertNum; certIndex++)
+        {
+            var pointerOffset = (ulong)certIndex * sizeof(ulong);
+            if (caListAddress > ulong.MaxValue - pointerOffset - (sizeof(ulong) - 1) ||
+                !ctx.Memory.TryRead(caListAddress + pointerOffset, entryPointerBytes))
+            {
+                return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+
+            var entryAddress = BinaryPrimitives.ReadUInt64LittleEndian(entryPointerBytes);
+            if (entryAddress == 0)
+            {
+                return ctx.SetReturn(SslErrorInvalidValue);
+            }
+
+            var entryValidation = ValidateSslData(ctx.Memory, entryAddress);
+            if (entryValidation != 0)
+            {
+                return ctx.SetReturn(entryValidation);
+            }
+        }
+
+        if (certAddress != 0)
+        {
+            var certValidation = ValidateSslData(ctx.Memory, certAddress);
+            if (certValidation != 0)
+            {
+                return ctx.SetReturn(certValidation);
+            }
+        }
+
+        if (privKeyAddress != 0)
+        {
+            var keyValidation = ValidateSslData(ctx.Memory, privKeyAddress);
+            if (keyValidation != 0)
+            {
+                return ctx.SetReturn(keyValidation);
+            }
+        }
+
+        if (!_contexts.ContainsKey(sslCtxId))
+        {
+            return ctx.SetReturn(SslErrorInvalidId);
         }
 
         lock (context)
         {
-            context.CaCount = checked(context.CaCount + caCount);
-            context.HasClientIdentity |= hasCert;
+            context.CaCount = checked(context.CaCount + caCertNum);
+            context.HasClientIdentity |= certAddress != 0;
+            context.LoadedCertCount = checked(context.LoadedCertCount + caCertNum + (certAddress != 0 ? 1 : 0));
         }
 
+        TraceSsl("load_cert", sslCtxId, unchecked((ulong)caCertNum));
         return ctx.SetReturn(0);
     }
 
@@ -182,6 +239,7 @@ public static class SslExports
         {
             context.CaCount = 0;
             context.HasClientIdentity = false;
+            context.LoadedCertCount = 0;
         }
 
         return ctx.SetReturn(0);
@@ -295,6 +353,56 @@ public static class SslExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceSsl")]
     public static int SslWrite(CpuContext ctx) => FailTransport(ctx);
+
+    internal static bool TryGetLoadedCertCountForTests(int sslCtxId, out int count)
+    {
+        if (_contexts.TryGetValue(sslCtxId, out var context))
+        {
+            lock (context)
+            {
+                count = context.LoadedCertCount;
+            }
+
+            return true;
+        }
+
+        count = 0;
+        return false;
+    }
+
+    private static int ValidateSslData(ICpuMemory memory, ulong sslDataAddress)
+    {
+        if (sslDataAddress > ulong.MaxValue - 15)
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        Span<byte> dataBytes = stackalloc byte[16];
+        if (!memory.TryRead(sslDataAddress, dataBytes))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        var ptr = BinaryPrimitives.ReadUInt64LittleEndian(dataBytes);
+        var size = BinaryPrimitives.ReadUInt64LittleEndian(dataBytes[8..]);
+        if (ptr == 0 || size == 0)
+        {
+            return SslErrorInvalidValue;
+        }
+
+        if (ptr > ulong.MaxValue - (size - 1))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        Span<byte> probe = stackalloc byte[1];
+        if (!memory.TryRead(ptr, probe) || !memory.TryRead(ptr + size - 1, probe))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        return 0;
+    }
 
     [SysAbiExport(
         Nid = "viRXSHZYd0c",

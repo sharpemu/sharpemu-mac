@@ -44,6 +44,7 @@ public sealed class ApplicationSettings
     public bool TrophySound { get; set; } = true;
 
     public string GnmTrophyKey { get; set; } = string.Empty;
+    public bool HomebrewEnabled { get; set; }
 
     /// <summary>The on-screen keyboard's default text (a game asking for a name); machine-wide.</summary>
     public string DefaultProfile { get; set; } = "Sharp";
@@ -93,6 +94,8 @@ public sealed class ApplicationSettings
 
     public bool CheckForUpdatesOnStartup { get; set; } = true;
 
+    public bool NotifyNightlyUpdates { get; set; }
+
     /// <summary>
     /// Run games in a sandbox: a Windows AppContainer, or on macOS a Seatbelt profile the game process applies to
     /// itself (with the GPU in its own process). Off by default; SHARPEMU_SANDBOX=0/1 in the
@@ -101,6 +104,8 @@ public sealed class ApplicationSettings
     public bool RunInSandbox { get; set; }
 
     public bool RunInSandboxChosenByUser { get; set; }
+
+    public SharpEmu.Libs.Pad.InputSettings Input { get; set; } = new();
 
     /// <summary>
     /// Discord application ID used for Rich Presence; the default is the
@@ -148,6 +153,7 @@ public sealed class ApplicationSettings
 
         settings.GameFolders = FilterNullOrEmpty(settings.GameFolders);
         settings.ExcludedGames = FilterNullOrEmpty(settings.ExcludedGames);
+        settings.Input = (settings.Input ?? new SharpEmu.Libs.Pad.InputSettings()).Normalize();
         settings.Language ??= "en";
         settings.DefaultProfile = NormalizeDefaultProfile(settings.DefaultProfile);
         settings.GnmTrophyKey = TryNormalizeTrophyKey(settings.GnmTrophyKey, out var trophyKey)

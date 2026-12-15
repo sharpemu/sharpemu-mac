@@ -69,10 +69,14 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     // the single-view path to pause without the shared-view gate held.
     private Action<ulong, int>? _beforeCanonicalAliasCopyForControl = null;
 
-    public SharedBackingViews(IHostViewMemory host, ulong size)
+    public SharedBackingViews(IHostViewMemory host, ulong size) : this(host, size, false) { }
+
+    internal SharedBackingViews(IHostViewMemory host, ulong size, bool demandCommitted)
     {
         _host = host;
-        _ = host.TryCreateBacking(size, out _backing, out _);
+        _ = demandCommitted
+            ? host.TryCreateDemandCommittedBacking(size, out _backing, out _)
+            : host.TryCreateBacking(size, out _backing, out _);
         if (_backing is { ChunkBytes: > 0, DiscardChunks: not null } chunked)
         {
             _chunkViews = new int[(chunked.Size + chunked.ChunkBytes - 1) / chunked.ChunkBytes];
@@ -328,7 +332,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             if (!TryEnterLifetimeAccess()) return false;
             try
             {
-                if (!IsAvailable || !IsWithinBacking(offset, size))
+                if (!IsAvailable || !IsWithinBacking(offset, size) || !_host.CommitBacking(_backing!, offset, size))
                 {
                     return false;
                 }
@@ -1373,6 +1377,57 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         RestoreViewMapping(old);
         RestoreAccess(access, old.Address, old.Size, old.Protection);
         return false;
+    }
+
+    public bool TryAllowExecute(ulong address, ulong size)
+    {
+        if (size == 0 || ulong.MaxValue - address < size)
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            WaitForCopies();
+            if (!IsAvailable)
+            {
+                return false;
+            }
+
+            var end = address + size;
+            var current = address;
+            while (current < end)
+            {
+                if (!TryFindRecord(current, 1, out var record))
+                {
+                    return false;
+                }
+
+                current = record.Address + record.Size;
+                if (record.Protection == HostPageProtection.ReadWriteExecute)
+                {
+                    continue;
+                }
+
+                var access = _host.QueryAccess(record.Address, record.Size);
+                if (!TryUnmapSingleView(record.Address, record.Size, out var holePreserved) || !holePreserved)
+                {
+                    return false;
+                }
+
+                if (!TryMapReservedRange(record.Address, record.Size, record.Offset,
+                        HostPageProtection.ReadWriteExecute, record.WasRestored, out _))
+                {
+                    RestoreViewMapping(record);
+                    RestoreAccess(access, record.Address, record.Size, record.Protection);
+                    return false;
+                }
+
+                RestoreAccess(access, record.Address, record.Size, HostPageProtection.ReadWriteExecute);
+            }
+
+            return true;
+        }
     }
 
     // A view's protection without write.

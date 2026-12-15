@@ -519,11 +519,13 @@ public static class AudioOutExports
             return ctx.SetReturn(AudioOutErrorInvalidPointer);
         }
 
+        // Outputs block on the device: they wait while the guest clock stands still (GuestClockHold).
+        GuestClockHold.WaitWhilePaused();
         var count = checked((int)outputCount);
         Span<byte> parameterBytes =
             stackalloc byte[AudioOutMaximumOutputCount * AudioOutOutputParamSize];
         parameterBytes = parameterBytes[..checked(count * AudioOutOutputParamSize)];
-        if (!ctx.Memory.TryRead(parameterAddress, parameterBytes))
+        if (!KernelMemoryCompatExports.TryReadCompat(ctx, parameterAddress, parameterBytes))
         {
             return ctx.SetReturn(AudioOutErrorInvalidPointer);
         }
@@ -550,6 +552,8 @@ public static class AudioOutExports
         // ABI: int32_t sceAudioOutOutput(int32_t handle, const void *ptr).
         // Returns the port's frame count, like sceAudioOutOutputs. A null ptr
         // queues nothing and only waits out the port's block time.
+        // An output blocks on the device: it waits while the guest clock stands still (GuestClockHold).
+        GuestClockHold.WaitWhilePaused();
         Span<OutputDescriptor> descriptor =
         [
             new OutputDescriptor(unchecked((int)ctx[CpuRegister.Rdi]), ctx[CpuRegister.Rsi]),
@@ -653,7 +657,7 @@ public static class AudioOutExports
                 try
                 {
                     var source = sourceBuffer.AsSpan(0, output.Port.BufferByteLength);
-                    if (!ctx.Memory.TryRead(output.SourceAddress, source))
+                    if (!KernelMemoryCompatExports.TryReadCompat(ctx, output.SourceAddress, source))
                     {
                         return AudioOutErrorInvalidPointer;
                     }
@@ -845,7 +849,8 @@ public static class AudioOutExports
                 port.Channels,
                 port.BytesPerSample,
                 port.IsFloat,
-                port.Volume,
+                // Gain carries the pad speaker mix level (sceAudioOutSetMixLevelPadSpk) onto the controller too.
+                port.Gain,
                 port.ControllerPair);
             return;
         }

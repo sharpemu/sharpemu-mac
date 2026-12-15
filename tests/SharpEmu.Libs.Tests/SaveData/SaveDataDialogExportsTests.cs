@@ -389,6 +389,47 @@ public sealed class SaveDataDialogExportsTests : IDisposable
         Assert.Equal(string.Empty, ReadAscii(ResultDirName, 32));
     }
 
+    // Upstream cfc69bed6: a user message without buttons, the progress system message and the progress bar keep
+    // running until the game closes them.
+    [Theory]
+    [InlineData(ModeUserMsg, 2, -1)]
+    [InlineData(ModeSystemMsg, -1, 5)]
+    [InlineData(ModeProgressBar, -1, -1)]
+    public void ButtonlessDialogsStayRunningUntilTheGameClosesThem(int mode, int userButtonType, int sysMsgType)
+    {
+        Assert.Equal(0, Initialize());
+        WriteParam(
+            mode,
+            userButtonType: userButtonType < 0 ? null : (uint)userButtonType,
+            sysMsgType: sysMsgType < 0 ? null : (uint)sysMsgType);
+        Assert.Equal(0, Open());
+        for (var poll = 0; poll < 4; poll++)
+        {
+            Assert.Equal(StatusRunning, Status());
+            Assert.Equal(StatusRunning, SaveDataDialogExports.SaveDataDialogGetStatus(_ctx));
+        }
+
+        Assert.Equal(0, Close());
+        Assert.Equal(StatusFinished, SaveDataDialogExports.SaveDataDialogGetStatus(_ctx));
+    }
+
+    // Upstream cfc69bed6: dialogs with buttons still complete without a host dialog. The fork reports one Running
+    // poll before answering (RunToFinished), where upstream finishes on the first poll.
+    [Theory]
+    [InlineData(ModeUserMsg, 0, -1)]
+    [InlineData(ModeSystemMsg, -1, 2)]
+    [InlineData(ModeSystemMsg, -1, -1)]
+    public void DialogsWithButtonsStillCompleteWithoutAHostDialog(int mode, int userButtonType, int sysMsgType)
+    {
+        Assert.Equal(0, Initialize());
+        WriteParam(
+            mode,
+            userButtonType: userButtonType < 0 ? null : (uint)userButtonType,
+            sysMsgType: sysMsgType < 0 ? null : (uint)sysMsgType);
+        Assert.Equal(0, Open());
+        RunToFinished();
+    }
+
     private byte[] ReadBytes(ulong address, int length)
     {
         var bytes = new byte[length];

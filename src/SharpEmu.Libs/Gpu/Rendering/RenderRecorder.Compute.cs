@@ -146,13 +146,23 @@ internal sealed partial class RenderRecorder
         var input = computeProgram.Input;
         var program = input.Stage.Program!;
         var shader = record.ShaderAddress;
+        if (DiagnosticComputeSkip.Matches(program.Hash, input.Stage.ShaderBase))
+        {
+            _host.ResetBindings();
+            return;
+        }
+
         if (record.IndirectArgumentsAddress == 0 && !record.Retried)
         {
             bool consumed;
             DispatchEffectKind effect;
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DispatchConsume))
             {
-                consumed = TryConsume(record, program, out var disposition, out effect);
+                // A dispatch that writes its fetched indirect arguments back is never consumed: the host stand-ins write
+                // nothing there.
+                string? disposition = null;
+                effect = DispatchEffectKind.Unknown;
+                consumed = !record.WritesFetchedArguments && TryConsume(record, program, out disposition, out effect);
                 if (consumed)
                 {
                     RenderExecutor.TraceFrameDispatch(_host, disposition!, shader, program.Hash, record.GroupsX, record.GroupsY, record.GroupsZ, 0);
@@ -196,8 +206,12 @@ internal sealed partial class RenderRecorder
             _host.AwaitProgramsBeforePreparation(computeProgram.Program, default);
         }
 
+        // A suspended dispatch reaches these again when it runs: the host calls must take a repeat.
+        NoteWholeWrites(record);
         ReleaseFragmentWrites();
         _host.EndRendering("dispatch");
+        if (record.MaskedHtileClear is { } pendingHtile)
+            _host.PrepareMaskedHtileDepthClear(pendingHtile.Address, pendingHtile.Size);
         if (program.UsesDeviceAddresses)
         {
             _host.BeforeDeviceAddressPreparation([input.Stage]);
@@ -239,6 +253,9 @@ internal sealed partial class RenderRecorder
                         while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
                         {
                             using var waitScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ComputePipelineWait);
+                            // The stream waits for a pipeline build: the guest clock stands still (GuestClockHold), and
+                            // the draw waits for a host compile (HostCompileStall).
+                            using var clockHold = SharpEmu.HLE.GuestClockHold.Scope.Begin();
                             using var stall = HostCompileStall.Shared.Begin();
                             var completion = _pipelines.GetComputePipelineCompletion(computeProgram.Program);
                             if (completion is null)
@@ -263,6 +280,12 @@ internal sealed partial class RenderRecorder
             }
         }
 
+        if (record.BoundedCopy is { } wordCopy)
+            _host.NoteGpuWordCopy(wordCopy.Destination, wordCopy.Words * sizeof(uint));
+
+        if (record.MaskedHtileClear is { } htile)
+            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth);
+
         _host.ResetBindings();
     }
 
@@ -270,12 +293,12 @@ internal sealed partial class RenderRecorder
         in PipelineHandle pipeline)
     {
         _dispatchReplayValid = false;
+        _host.TraceComputeInputs(input.Stage, record.IndirectArgumentsAddress, record.GroupsX, record.GroupsY, record.GroupsZ);
         {
             // The indirect arguments are registered before the resources bind, so acquiring them merges no owner the
             // dispatch already bound.
-            using var arguments = record.IndirectArgumentsAddress != 0
-                ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress)
-                : null;
+            using var arguments = record.FetchedArguments is { } fetched ? _host.PrepareFetchedDispatchArguments(fetched)
+                : record.IndirectArgumentsAddress != 0 ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress) : null;
             var bindings = PrepareBindings(input.Stage);
             if (program.UsesDeviceAddresses)
             {
@@ -497,6 +520,21 @@ internal sealed partial class RenderRecorder
         _host.SealDispatchReplay();
         _dispatchReplays.Increment();
         return true;
+    }
+
+    // A compute fill or copy the host did not take runs as a dispatch that writes every dword of its range. The images inside the
+    // range take the written bytes, those with GPU writes of their own too, which a raw binding alone leaves them.
+    private void NoteWholeWrites(ResolvedDispatch record)
+    {
+        if (record.BoundedFill is { } fill)
+        {
+            _host.NoteWholeWrite(fill.Address, fill.Size);
+        }
+
+        if (record.BoundedCopy is { } copy)
+        {
+            _host.NoteWholeWrite(copy.Destination, copy.Words * sizeof(uint));
+        }
     }
 
     // The host consumers, in the order the dispatch is offered to them. disposition names the one

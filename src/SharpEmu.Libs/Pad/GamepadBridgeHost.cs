@@ -97,7 +97,8 @@ public sealed class GamepadBridgeLauncherSection : IDisposable
         set => _section.Memory.AudioPads = value;
     }
 
-    public void WriteInput(in SharpEmu.HLE.Host.HostGamepadState state, string? name) => _section.Memory.WriteInput(state, name);
+    public void WriteInput(in SharpEmu.HLE.Host.HostGamepadState state, string? name, string? guid = null) =>
+        _section.Memory.WriteInput(state, name, guid);
 
     public void WriteDisconnected() => _section.Memory.WriteDisconnected();
 

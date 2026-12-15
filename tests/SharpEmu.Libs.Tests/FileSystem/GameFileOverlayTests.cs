@@ -29,7 +29,8 @@ public sealed class GameFileOverlayTests : IDisposable
         Environment.SetEnvironmentVariable("SHARPEMU_APP0_DIR", Root);
         GameFileOverlayFastPathTests.ForgetCachedApp0Root();
         Environment.SetEnvironmentVariable("SHARPEMU_AMPR_INDEX_CACHE", Path.Combine(_directory, "index"));
-        KernelMemoryCompatExports.RegisterGuestPathMount("/app0", Root);
+        // Read-only as on hardware, whatever SHARPEMU_WRITABLE_APP0 the run sets.
+        KernelMemoryCompatExports.RegisterGuestPathMount("/app0", Root, readOnly: true);
         KernelMemoryCompatExports.RegisterGuestPathMount("$", Root);
     }
 
@@ -217,8 +218,7 @@ public sealed class GameFileOverlayTests : IDisposable
         memory.WriteCString(address + 0x100, "/app0/added/new.bin");
         context[CpuRegister.Rdi] = address + 0x100;
         context[CpuRegister.Rsi] = 0x2;
-        // This fork reports a write open on the read-only app mount as EROFS (FreeBSD vn_open on
-        // MNT_RDONLY); upstream reports EPERM.
+        // A write open on the read-only app mount is EROFS (FreeBSD vn_open on MNT_RDONLY).
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_EROFS, KernelExports.KernelOpen(context));
         Assert.Equal(new byte[] { 3 }, File.ReadAllBytes(Path.Combine(Mod, "added", "new.bin")));
     }

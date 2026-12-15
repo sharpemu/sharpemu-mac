@@ -53,7 +53,10 @@ public sealed partial class ResourceTracker
         var keyInstruction = _graph.Program.Instructions.First(instruction => instruction.Pc == keyMemory.Pc);
         if (keyInstruction.Control is not Gen5ScalarMemoryControl { DynamicOffsetRegister: not null })
             return false;
-        var block = _graph.ControlFlow.Blocks.First(candidate => keyMemory.Pc >= candidate.StartPc && keyMemory.Pc < candidate.EndPc);
+        var blockIndex = _graph.ControlFlow.BlockOf(keyMemory.Pc);
+        if (blockIndex < 0)
+            return false;
+        var block = _graph.ControlFlow.Blocks[blockIndex];
         if (memoryIndices.Any(index => _plan.Memory[index].Pc < block.StartPc || _plan.Memory[index].Pc >= block.EndPc))
             return false;
 
@@ -95,7 +98,7 @@ public sealed partial class ResourceTracker
         if (laneRead || opaque)
         {
             // Every value below the guard, or every record of a V#'s table; the records past its end read as null.
-            if (!laneRead || !TryLaneSelectorBound(selector, _graph.ControlFlow.BlockOf(keyMemory.Pc), out var bound))
+            if (!laneRead || !TryLaneSelectorBound(selector, blockIndex, out var bound))
             {
                 if (readKind != ScalarValueKind.ScalarBufferWord) return false;
                 bound = MaxRecordDirectCandidates;
@@ -145,9 +148,9 @@ public sealed partial class ResourceTracker
         }
         else
         {
-            // Include the all-zero input result unless the scan's incoming edge proves it cannot occur.
+            // Include the all-zero input result unless the scan's incoming edge or a branch before the load proves it cannot occur.
             results = Enumerable.Range(0, 32).Select(index => (uint)index);
-            if (!_graph.HasNonZeroBitScanInput(selector)) results = results.Append(uint.MaxValue);
+            if (!_graph.ExcludesNoBitScanResult(selector, blockIndex)) results = results.Append(uint.MaxValue);
         }
 
         var candidates = new List<DirectImageCandidate>();

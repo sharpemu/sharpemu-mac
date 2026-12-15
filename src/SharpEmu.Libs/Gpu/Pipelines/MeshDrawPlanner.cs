@@ -17,6 +17,9 @@ internal static class MeshDrawPlanner
     // A primitive shader subgroup exports at most 256 primitives.
     private const uint MaximumSubgroupPrimitives = 256;
 
+    internal static uint SharedMemoryBytes(uint ldsDwords, uint vertexCapacity, uint wordsPerVertex) =>
+        checked((ldsDwords + 5 + vertexCapacity * wordsPerVertex) * sizeof(uint));
+
     internal static MeshDrawPlan? Create(VertexStageRegisters vertex,
         ShaderInterfaceRegisters shaderInterface, ContextRegisters context,
         UserConfigRegisters userConfig, MeshShaderLimits limits, uint subgroupSize)
@@ -29,7 +32,9 @@ internal static class MeshDrawPlanner
         var triangleStrip = userConfig.PrimitiveType == (uint)GuestPrimitiveType.TriangleStrip;
         var pointList = userConfig.PrimitiveType == (uint)GuestPrimitiveType.PointList;
         var lineList = userConfig.PrimitiveType == (uint)GuestPrimitiveType.LineList;
-        if (!fusedGeometry && ((context.ShaderStages & 0x0200203Fu) != 0x2000u || verticesPerPrimitive != 0))
+        var nggExport = RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages);
+        if (!fusedGeometry && (verticesPerPrimitive != 0 ||
+            ((context.ShaderStages & 0x0200203Fu) != 0x2000u && !nggExport)))
             return null;
         if ((!triangleStrip && !pointList && !lineList && userConfig.PrimitiveType != (uint)GuestPrimitiveType.TriangleList) ||
             ((pointList || lineList) && !fusedGeometry) ||
@@ -70,7 +75,8 @@ internal static class MeshDrawPlanner
         }
         var deviceInvocationCount = DeviceInvocations(threadsPerGroup, waveSize, subgroupSize);
         var localDataShareDwords = (uint)vertex.GeometryResource2.LocalDataShareSize * 128;
-        var sharedBytes = checked((localDataShareDwords + outputVertexCapacity + 5) * sizeof(uint));
+        // The compiled program determines which per-vertex staging arrays exist.
+        var sharedBytes = SharedMemoryBytes(localDataShareDwords, outputVertexCapacity, 0);
         if (inputPrimitiveCountPerWorkgroup == 0 || deviceInvocationCount > limits.MaxInvocations || deviceInvocationCount > limits.MaxWorkGroupSizeX ||
             subgroupSize is not (32 or 64) || subgroupSize > waveSize ||
             outputVertexCapacity > limits.OutputVertexCapacity || outputPrimitiveCapacity > limits.OutputPrimitiveCapacity ||
@@ -94,6 +100,7 @@ internal static class MeshDrawPlanner
                 InputTriangleStrip = triangleStrip,
                 InputPointList = pointList,
                 InputLineList = lineList,
+                ExportRingItemSize = nggExport ? shaderInterface.ExportRingItemSize & 0x7FFFu : null,
                 InputPrimitiveCountPerWorkgroup = inputPrimitiveCountPerWorkgroup,
                 InputVertexCountPerWorkgroup = pointList ? inputPrimitiveCountPerWorkgroup
                     : lineList ? inputPrimitiveCountPerWorkgroup * 2

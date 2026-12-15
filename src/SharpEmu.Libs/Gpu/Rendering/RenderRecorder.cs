@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -163,6 +164,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private static string DescribeUnreplayablePrograms() =>
         _unreplayablePrograms.IsEmpty ? "none" : string.Join(",", _unreplayablePrograms.Select(pair => FormattableString.Invariant($"{pair.Key}:{pair.Value}")));
 
+    private const uint DepthTargetBit = 1u << RenderingState.ColorAttachmentCapacity;
+
     private sealed class InPlaceDraw
     {
         public bool Valid;
@@ -175,12 +178,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         public ulong PixelProgram;
         public bool PixelActive;
         public uint FoundCount;
+        public TargetLayoutStamp FoundLayout;
+        public uint AdjustedTargets;
         public bool DepthResolved;
         public readonly ResourceSlotIdentifier[] Found = new ResourceSlotIdentifier[RenderingState.ColorAttachmentCapacity];
         public ResourceSlotIdentifier FoundDepth;
+        public readonly ColorTargetResolution[] RequestedColors = new ColorTargetResolution[RenderingState.ColorAttachmentCapacity];
         public readonly ColorTargetResolution[] FoundResolutions = new ColorTargetResolution[RenderingState.ColorAttachmentCapacity];
         public readonly uint[] FoundSlots = new uint[RenderingState.ColorAttachmentCapacity];
         public bool FoundDepthTarget;
+        public DepthTargetState RequestedDepth;
         public DepthTargetState FoundDepthState;
         public uint AcquiredCount;
         public readonly GpuImageHandle[] Views = new GpuImageHandle[RenderingState.ColorAttachmentCapacity];
@@ -195,8 +202,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // targets and their acquisition read (RenderExecutor.ResolveTargetLayout); with the wide reuse the
     // rest of the context and the programs may differ, since what the pixel program drops is checked
     // again after it is dropped (TryRestoreAttachments).
-    private bool RepeatsPreviousTargets(ResolvedDraw record, in DrawState state, DrawScopeToken token)
+    private bool RepeatsPreviousTargets(ResolvedDraw record, in DrawState state, DrawScopeToken token, out uint restoreMask)
     {
+        restoreMask = uint.MaxValue;
         var kept = _inPlace;
         if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled ||
             state.PixelActive != kept.PixelActive || state.ColorCount != kept.FoundCount || state.DepthResolved != kept.DepthResolved)
@@ -210,35 +218,47 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 ImageClearTrace.Enabled ? InPlaceMiss.Trace : InPlaceMiss.Shape);
         }
 
-        if (record.TargetVersion == kept.TargetVersion &&
-            ((RenderExecutor.WideTargetReuse && _host.ReusesTargetsAcrossPrograms) ||
-             (record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp &&
-              state.Programs.Vertex.Id == kept.VertexProgram && state.Programs.Pixel.Id == kept.PixelProgram)))
+        // A host that reuses targets across programs (ReusesTargetsAcrossPrograms, Metal) keys reuse on the target
+        // registers' values alone (the target version): any other value acquires again, since its acquisition reads
+        // registers the resolution does not keep (stencil masks, the target mask). With SHARPEMU_INPLACE_BY_TARGETS=0
+        // the draw repeats the previous targets only when its context, dynamic state, targets and programs are the
+        // previous draw's.
+        var wideReuse = RenderExecutor.WideTargetReuse && _host.ReusesTargetsAcrossPrograms;
+        if (wideReuse || !InPlaceByTargets)
         {
-            return true;
+            return (record.TargetVersion == kept.TargetVersion &&
+                    (wideReuse ||
+                     (record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp &&
+                      state.Programs.Vertex.Id == kept.VertexProgram && state.Programs.Pixel.Id == kept.PixelProgram))) ||
+                NoteInPlaceMiss(record.TargetVersion != kept.TargetVersion ? InPlaceMiss.TargetVersion : InPlaceMiss.Programs);
         }
 
-        // Other target registers, or other programs or context: the draw still repeats the previous targets when they
-        // resolve to the same attachments (SHARPEMU_INPLACE_BY_TARGETS=0 turns this off). A host that reuses targets
-        // across programs (ReusesTargetsAcrossPrograms, Metal) keys reuse on the registers' values alone: any other
-        // value acquires again, since its acquisition reads registers the resolution does not keep (stencil masks,
-        // the target mask).
-        var wideReuse = RenderExecutor.WideTargetReuse && _host.ReusesTargetsAcrossPrograms;
-        return (InPlaceByTargets && !wideReuse && SameResolvedTargets(in state, kept)) ||
+        // Otherwise the draw repeats the previous targets when they resolve to the same attachments, whatever the
+        // other registers and programs.
+        return SameResolvedTargets(in state, kept, ref restoreMask) ||
             NoteInPlaceMiss(record.TargetVersion != kept.TargetVersion ? InPlaceMiss.TargetVersion : InPlaceMiss.Programs);
     }
 
-    private static bool SameResolvedTargets(in DrawState state, InPlaceDraw kept)
+    // An unchanged target layout restores only the targets the found resolution adjusted (restoreMask).
+    private static bool SameResolvedTargets(in DrawState state, InPlaceDraw kept, ref uint restoreMask)
     {
+        var sameLayout = state.Targets.Matches(kept.FoundLayout);
         for (var index = 0; index < state.ColorCount; index++)
         {
-            if (state.Colors[index].Slot != kept.FoundSlots[index] || !SameColorTarget(in state.Colors[index].Resolution, in kept.FoundResolutions[index]))
+            if (state.Colors[index].Slot != kept.FoundSlots[index] ||
+                (!sameLayout && !SameColorTarget(in state.Colors[index].Resolution, in kept.RequestedColors[index])))
             {
                 return false;
             }
         }
 
-        return state.Depth.HasTarget == kept.FoundDepthTarget && (!state.Depth.HasTarget || SameDepthAttachment(in state.Depth.Target, in kept.FoundDepthState));
+        if (sameLayout)
+        {
+            restoreMask = kept.AdjustedTargets;
+            return true;
+        }
+
+        return state.Depth.HasTarget == kept.FoundDepthTarget && (!state.Depth.HasTarget || SameDepthAttachment(in state.Depth.Target, in kept.RequestedDepth));
     }
 
     private static bool SameColorTarget(in ColorTargetResolution current, in ColorTargetResolution kept) =>
@@ -274,19 +294,42 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private static bool SameBits(float left, float right) =>
         BitConverter.SingleToUInt32Bits(left) == BitConverter.SingleToUInt32Bits(right);
 
-    private void RestoreFoundTargets(ref DrawState state)
+    private void BindFoundTarget(ref ResourceSlotIdentifier image, ResourceSlotIdentifier found)
+    {
+        image = found;
+        _host.BindRenderTarget(found);
+    }
+
+    private void RestoreFoundTargets(ref DrawState state, uint restoreMask)
+    {
+        if (restoreMask != 0)
+        {
+            RestoreAdjustedTargets(ref state, restoreMask);
+            return;
+        }
+
+        var kept = _inPlace;
+        for (var index = 0; index < state.ColorCount; index++)
+            BindFoundTarget(ref state.Colors[index].Image, kept.Found[index]);
+        if (state.DepthResolved) BindFoundTarget(ref state.Depth.Image, kept.FoundDepth);
+    }
+
+    // Keep large resolution temporaries off the bind-only path.
+    private void RestoreAdjustedTargets(ref DrawState state, uint restoreMask)
     {
         var kept = _inPlace;
         for (var index = 0; index < state.ColorCount; index++)
         {
-            state.Colors[index].Image = kept.Found[index];
-            _host.BindRenderTarget(kept.Found[index]);
+            if ((restoreMask & (1u << index)) != 0)
+                state.Colors[index].Resolution = kept.FoundResolutions[index];
+            BindFoundTarget(ref state.Colors[index].Image, kept.Found[index]);
         }
 
         if (state.DepthResolved)
         {
-            state.Depth.Image = kept.FoundDepth;
-            _host.BindRenderTarget(kept.FoundDepth);
+            if ((restoreMask & DepthTargetBit) != 0)
+                state.Depth.Target = state.Depth.Target with { Target = kept.FoundDepthState.Target };
+            BindFoundTarget(ref state.Depth.Image, kept.FoundDepth);
         }
     }
 
@@ -323,23 +366,51 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         return true;
     }
 
-    private void NoteFoundTargets(ref DrawState state)
+    private void NoteFoundTargets(in DrawState requested, ref DrawState state)
     {
         var kept = _inPlace;
         kept.FoundCount = state.ColorCount;
+        kept.FoundLayout = requested.Targets;
+        kept.AdjustedTargets = 0;
         for (var index = 0; index < state.ColorCount; index++)
         {
             kept.Found[index] = state.Colors[index].Image;
+            kept.RequestedColors[index] = requested.Colors[index].Resolution;
             kept.FoundResolutions[index] = state.Colors[index].Resolution;
             kept.FoundSlots[index] = state.Colors[index].Slot;
+            ref readonly var original = ref kept.RequestedColors[index];
+            ref readonly var found = ref kept.FoundResolutions[index];
+            // View equality uses floating-point == and rejects a NaN even against itself.
+            if (float.IsNaN(original.Request.View.MinLod)) kept.FoundLayout = default;
+            if (original.Extent.Width != found.Extent.Width || original.Extent.Height != found.Extent.Height ||
+                original.BaseMipLevel != found.BaseMipLevel || original.BaseArrayLayer != found.BaseArrayLayer ||
+                !IdenticalAttachmentRequest(original.Request, found.Request))
+                kept.AdjustedTargets |= 1u << index;
         }
 
         kept.FoundDepthTarget = state.Depth.HasTarget;
+        kept.RequestedDepth = requested.Depth.Target;
         kept.FoundDepthState = state.Depth.Target;
+        if (requested.Depth.HasTarget && float.IsNaN(kept.RequestedDepth.Target.Request.View.MinLod)) kept.FoundLayout = default;
+        if (state.DepthResolved && (kept.RequestedDepth.Target.Width != kept.FoundDepthState.Target.Width ||
+            kept.RequestedDepth.Target.Height != kept.FoundDepthState.Target.Height ||
+            !IdenticalAttachmentRequest(kept.RequestedDepth.Target.Request, kept.FoundDepthState.Target.Request)))
+            kept.AdjustedTargets |= DepthTargetBit;
 
         kept.DepthResolved = state.DepthResolved;
         kept.FoundDepth = state.DepthResolved ? state.Depth.Image : default;
     }
+
+    // FindAttachment takes a request by reference. Any difference, including padding or an equal but
+    // distinct trace string, conservatively keeps the complete restore for this slot.
+    private static bool IdenticalAttachmentRequest(in ImageRequest left, in ImageRequest right) =>
+        left.Role == right.Role && ReferenceEquals(left.TraceTextureDescriptor, right.TraceTextureDescriptor) &&
+        left.TraceTextureMetadataAddress == right.TraceTextureMetadataAddress &&
+        left.TraceMetadataCompress == right.TraceMetadataCompress && left.TraceWriteCompress == right.TraceWriteCompress &&
+        IdenticalBytes(left.View, right.View) && IdenticalBytes(left.Description, right.Description);
+
+    private static bool IdenticalBytes<T>(in T left, in T right) where T : unmanaged =>
+        MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in left)).SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in right)));
 
     private void KeepTargets(ResolvedDraw record, ref DrawState state)
     {
@@ -524,6 +595,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             case ResolvedDrawKind.DepthStencilCopy:
                 CopyDepthStencil(record);
                 break;
+            case ResolvedDrawKind.ColorFastClearElimination:
+                // Acquiring a color target applies its pending native fast clear.
+                FindTargets(ref state);
+                break;
             case ResolvedDrawKind.Tessellation:
                 FindTargets(ref state);
                 RecordTessellation(record, ref state);
@@ -535,16 +610,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 break;
             case ResolvedDrawKind.Draw:
             {
-                var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope);
+                var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope, out var restoreMask);
                 if (inPlace)
                 {
-                    RestoreFoundTargets(ref state);
+                    RestoreFoundTargets(ref state, restoreMask);
                 }
                 else
                 {
                     DropInPlace(InPlaceDrop.Refound);
                     FindTargets(ref state);
-                    NoteFoundTargets(ref state);
+                    NoteFoundTargets(record.State, ref state);
                 }
 
                 RecordDrawCommands(record, ref state, inPlace, out issuedRun);
@@ -565,34 +640,38 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         for (var index = 0; index < state.ColorCount; index++)
         {
-            var request = state.Colors[index].Resolution.Request;
-            var image = _host.FindImage(ref request, exactFormat: false);
-            _host.BindRenderTarget(image);
-            state.Colors[index].Image = image;
+            state.Colors[index] = FindColorTarget(state.Colors[index], exactFormat: false);
         }
 
         if (state.DepthResolved)
         {
-            var request = state.Depth.Target.Target.Request;
-            var image = _host.FindImage(ref request, exactFormat: false);
-            _host.BindRenderTarget(image);
-            state.Depth.Image = image;
+            ref var depth = ref state.Depth;
+            var target = depth.Target.Target;
+            var request = target.Request;
+            var extent = new GpuExtent2D(target.Width, target.Height);
+            depth.Image = _host.FindAttachment(ref request, ref extent, exactFormat: false);
+            depth.Target = depth.Target with { Target = target with { Request = request, Width = extent.Width, Height = extent.Height } };
+            _host.BindRenderTarget(depth.Image);
         }
     }
 
-    private ColorTargetState FindExactTarget(ColorTargetState target)
+    private ColorTargetState FindColorTarget(ColorTargetState target, bool exactFormat)
     {
         var request = target.Resolution.Request;
-        var image = _host.FindImage(ref request, exactFormat: true);
-        _host.BindRenderTarget(image);
-        target.Image = image;
+        var extent = target.Resolution.Extent;
+        target.Image = _host.FindAttachment(ref request, ref extent, exactFormat);
+        target.Resolution = target.Resolution with
+        {
+            Request = request, Extent = extent, BaseMipLevel = request.View.BaseLevel, BaseArrayLayer = request.View.BaseLayer,
+        };
+        _host.BindRenderTarget(target.Image);
         return target;
     }
 
     private void ResolveMultisample(ResolvedDraw record)
     {
-        var from = FindExactTarget(record.ResolveSource);
-        var to = FindExactTarget(record.ResolveDestination);
+        var from = FindColorTarget(record.ResolveSource, exactFormat: true);
+        var to = FindColorTarget(record.ResolveDestination, exactFormat: true);
         if (!from.Image.IsValid || !to.Image.IsValid)
         {
             return;
@@ -670,6 +749,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
         }
     }
+
+    // Per-draw multisample diagnostics build strings on every draw: opt-in only.
+    private static readonly bool TraceMultisampleDraws =
+        Environment.GetEnvironmentVariable("SHARPEMU_TRACE_MULTISAMPLE_DRAWS") == "1";
+    private static int _mixedSampleFallbackLogged;
+
+    private static void NoteMixedSampleFallback(uint colorSamples, uint depthSamples)
+    {
+        if (Interlocked.Exchange(ref _mixedSampleFallbackLogged, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                "[GPU][INFO] Mixed color and depth sample counts without VK_NV_framebuffer_mixed_samples or VK_AMD_mixed_attachment_samples: " +
+                $"such draws use the temporary-multisample fallback (color={colorSamples} depth={depthSamples}): the color attachments are " +
+                "drawn through host temporaries of the depth sample count and resolved back when the rendering scope ends.");
+        }
+    }
+    private static readonly HashSet<string> _multisampleDrawsLogged = new();
 
     private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun)
     {
@@ -917,6 +1013,64 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     indirectArguments = _host.ObtainBuffer(emission.IndirectArgumentsAddress,
                         indirectBytes, isWritten: false);
                 }
+            }
+        }
+
+        // Diagnostic: every distinct multisampled draw setup, with the registers that decide per-sample shading and
+        // where the samples lie (DB_EQAA.PS_ITER_SAMPLES, PA_SC_AA_CONFIG, PA_SC_AA_SAMPLE_LOCS).
+        if (TraceMultisampleDraws && (state.Rendering.Samples > 1 || context.AntialiasingConfig.SampleCountLog2 != 0))
+        {
+            var eqaa = context.EnhancedQualityAntialiasing;
+            var aa = context.AntialiasingConfig;
+            var setup =
+                $"raster={state.Rendering.Samples} color={(state.Rendering.ColorSamples != 0 ? state.Rendering.ColorSamples : state.Rendering.SubstitutedColorSamples != 0 ? state.Rendering.SubstitutedColorSamples : state.Rendering.Samples)} " +
+                $"colors={state.ColorCount} depth={state.Depth.HasTarget} extent={state.Rendering.Width}x{state.Rendering.Height} " +
+                $"ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                $"ps.sampleInputs={(state.PixelActive && pixelInput is not null && pixelInput.SampleShading)} " +
+                $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} " +
+                $"aa.samplesLog2={aa.SampleCountLog2} aa.exposedLog2={aa.ExposedSamplesLog2} " +
+                $"scModeCntl1=0x{context.ScanModeControl1:X8} psIterSample={(context.ScanModeControl1 >> 16) & 1} " +
+                $"spiPsInputEna=0x{context.ShaderInterface.PixelInputEnable:X8} spiBarycCntl=0x{context.ShaderInterface.BarycentricControl:X8} " +
+                $"sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}";
+            lock (_multisampleDrawsLogged)
+            {
+                if (_multisampleDrawsLogged.Add(setup))
+                    Console.Error.WriteLine($"[GPU][INFO] multisample draw setup: {setup}");
+            }
+        }
+
+        if (SharpEmu.HLE.BranchPathCounters.Enabled)
+        {
+            if (state.Rendering.ColorSamples != 0)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.MixedSampleDraws);
+            if (state.Rendering.SubstitutedColorSamples != 0)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.MixedSampleFallbackDraws);
+        }
+
+        if (TraceMultisampleDraws && (state.Rendering.ColorSamples != 0 || state.Rendering.SubstitutedColorSamples != 0))
+        {
+            var mixedDraw =
+                $"mixed-sample draw: color={Math.Max(state.Rendering.ColorSamples, state.Rendering.SubstitutedColorSamples)} raster={state.Rendering.Samples} " +
+                $"vs=0x{vertexInput.Stage.Program?.Hash ?? 0:X16} ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                $"colors={state.ColorCount} extent={state.Rendering.Width}x{state.Rendering.Height} " +
+                $"topology={record.Topology} indexed={emission.Indexed} " +
+                $"depthTest={state.Depth.HasTarget} " +
+                (state.PixelActive && pixelInput is not null
+                    ? $"ps.sampleShading={pixelInput.SampleShading} ps.kill={pixelInput.KillEnable} ps.depthExport={pixelInput.DepthExportEnable} " +
+                      $"ps.sampleMaskExport={pixelInput.SampleMaskExportEnable} ps.stencilExport={pixelInput.StencilRefExportEnable} " +
+                      $"ps.earlyDepth={pixelInput.EarlyDepth} ps.inputs={pixelInput.InputCount} ps.scratch={pixelInput.ScratchDwords}"
+                    : "ps=inactive") +
+                $" eqaa.psIterSamplesLog2={context.EnhancedQualityAntialiasing.PixelShaderIterationSamples}" +
+                $" eqaa.maxAnchorLog2={context.EnhancedQualityAntialiasing.MaxAnchorSamples}" +
+                $" eqaa.staticAnchor={context.EnhancedQualityAntialiasing.StaticAnchorAssociations}" +
+                $" aa.samplesLog2={context.AntialiasingConfig.SampleCountLog2} aa.exposedLog2={context.AntialiasingConfig.ExposedSamplesLog2}" +
+                $" aa.maxDistance={context.AntialiasingConfig.MaxSampleDistance}" +
+                $" sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}" +
+                $" centroid=0x{context.SampleLocations.CentroidPriority:X16}";
+            lock (_multisampleDrawsLogged)
+            {
+                if (_multisampleDrawsLogged.Add(mixedDraw))
+                    Console.Error.WriteLine($"[GPU][INFO] {mixedDraw}");
             }
         }
 
@@ -1622,6 +1776,18 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             ColorAttachmentCount = state.ColorCount,
         };
         var attachmentSamples = 0u;
+        // A host with SupportsMixedDepthSamples (Metal) draws at the color's count and stands in for the depth target
+        // itself, and drop-depth draws without the depth: neither goes through multisample temporaries.
+        var substitute = state.ColorCount != 0 && state.Depth.HasTarget &&
+            !RenderExecutor.DropMixedSampleDepth && !_host.SupportsMixedDepthSamples &&
+            MixedSampleColorResolver.NeedsSubstitution(_host.SupportsMixedAttachmentSamples, state.Colors[0].Resolution.Samples,
+                state.Depth.Target.Target.Samples);
+        if (substitute)
+        {
+            _host.PrepareMixedSampleFallback();
+            NoteMixedSampleFallback(state.Colors[0].Resolution.Samples, state.Depth.Target.Target.Samples);
+        }
+
         for (var i = 0; i < state.ColorCount; i++)
         {
             ref var target = ref state.Colors[i];
@@ -1648,14 +1814,21 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 throw _host.Fatal($"Mixed color attachment sample counts are not supported: first={attachmentSamples} next={samples}.");
             }
 
+            if (substitute && acquired.Packed is not null)
+            {
+                throw _host.Fatal($"A packed color target cannot be drawn through a multisample temporary: slot={target.Slot} " +
+                    $"address=0x{target.Resolution.BaseAddress:X16} colorSamples={samples} depthSamples={state.Depth.Target.Target.Samples}.");
+            }
+
             var view = target.Resolution.Request.View;
             rendering.Width = Math.Min(rendering.Width, target.Resolution.Extent.Width);
             rendering.Height = Math.Min(rendering.Height, target.Resolution.Extent.Height);
             rendering.Layers = Math.Min(rendering.Layers, view.LayerCount);
             var clear = acquired.MetadataClear ? acquired.MetadataClearValue : target.Resolution.ColorClearValue;
+            if (acquired.PackedEncoding is { } encoding) clear = encoding.ConvertClear(clear);
             rendering.ColorAttachments[i] = new RenderingAttachment(
                 acquired.View,
-                view.Format,
+                target.Resolution.AttachmentFormat,
                 clear.Uint32_0,
                 clear.Uint32_1,
                 clear.Uint32_2,
@@ -1664,7 +1837,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 HasDepth: false,
                 DepthClear: false,
                 HasStencil: false,
-                StencilClear: false);
+                StencilClear: false) {
+                    Packed = acquired.Packed,
+                    Backing = substitute ? acquired.Backing : null,
+                    BackingRange = new SubresourceRange(view.BaseLevel, 1, view.BaseLayer, view.LayerCount),
+                };
         }
 
         if (state.Depth.HasTarget)
@@ -1686,25 +1863,40 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             else if (attachmentSamples != target.Samples &&
                 (RenderExecutor.DropMixedSampleDepth || attachmentSamples > target.Samples || !_host.SupportsMixedDepthSamples))
             {
-                // Otherwise colour with fewer samples than its depth (EQAA: Ghost of Tsushima's
-                // checkerboard G-buffer) is drawn at the colour's count, and the host stands in for
-                // the depth target with one of that many samples.
-                if (!RenderExecutor.DropMixedSampleDepth)
+                // SHARPEMU_MIXED_SAMPLES=drop-depth (experimental): a pass that tests color against depth of another
+                // sample count (Ghost of Tsushima's checkerboard) is drawn without its depth attachment, depth and
+                // stencil tests off, instead of stopping the GPU.
+                if (RenderExecutor.DropMixedSampleDepth)
+                {
+                    if (Interlocked.Exchange(ref _mixedSampleDepthWarned, 1) == 0)
+                    {
+                        Console.Error.WriteLine(
+                            $"[GPU][WARN] A pass mixing color and depth sample counts is drawn without its depth: color={attachmentSamples} depth={target.Samples}.");
+                    }
+
+                    state.Depth = default;
+                    goto DepthDone;
+                }
+
+                if (attachmentSamples > target.Samples)
                 {
                     throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={target.Samples}.");
                 }
 
-                // SHARPEMU_MIXED_SAMPLES=drop-depth (experimental): a pass that tests 1-sample color
-                // against multisampled depth (Ghost of Tsushima's checkerboard) is drawn without its
-                // depth attachment, depth and stencil tests off, instead of stopping the GPU.
-                if (Interlocked.Exchange(ref _mixedSampleDepthWarned, 1) == 0)
+                // Color with fewer samples than its depth on a host without SupportsMixedDepthSamples (which draws at
+                // the color's count and stands in for the depth target with one of that many samples, Metal):
+                // rasterization runs at the depth sample count. The color attachments keep theirs with the mixed-samples
+                // extensions; without them the host draws through temporaries of the depth sample count and resolves back.
+                if (_host.SupportsMixedAttachmentSamples)
                 {
-                    Console.Error.WriteLine(
-                        $"[GPU][WARN] A pass mixing color and depth sample counts is drawn without its depth: color={attachmentSamples} depth={target.Samples}.");
+                    rendering.ColorSamples = attachmentSamples;
+                }
+                else
+                {
+                    rendering.SubstitutedColorSamples = attachmentSamples;
                 }
 
-                state.Depth = default;
-                goto DepthDone;
+                attachmentSamples = target.Samples;
             }
 
             var loadState = depth.LoadState;
@@ -1716,7 +1908,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var aspects = ViewFormatRules.DepthAspects(target.Format);
             rendering.DepthStencilAttachment = new RenderingAttachment(
                 acquired.View,
-                target.Format,
+                view.Format,
                 BitConverter.SingleToUInt32Bits(depth.Target.State.DepthClearValue),
                 depth.Target.State.StencilClearValue,
                 0,
