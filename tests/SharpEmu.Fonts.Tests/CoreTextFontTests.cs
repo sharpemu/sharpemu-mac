@@ -78,6 +78,71 @@ public sealed class CoreTextFontTests(ITestOutputHelper output)
         output.WriteLine($"CoreText actual supplementary U+10480 glyph={supplementary.GlyphId}; coverage fallback Latin glyph={fallback.GlyphId}; out-of-range glyph-ID did not fallback.");
     }
     [Fact]
+    public void SystemFaceOutlineMatchesGlyphMetricsInPixelsYUp()
+    {
+        if (!NativeRequested()) return;
+        using var face = new CoreTextFontFactory().CreateSystemFace(FontStyle.Normal);
+        var glyph = face.GetGlyph(FontCharacter.FromUnicode('A'), 48, 48);
+        var outline = face.GetOutline(FontCharacter.FromUnicode('A'), 48, 48);
+        var points = outline.Points;
+        var tags = outline.Tags;
+        var ends = outline.ContourEnds;
+        // 'A' is an outer contour plus its counter; every tag is on-curve, conic or cubic.
+        Assert.True(ends.Length >= 2, $"Expected at least two contours, got {ends.Length}.");
+        Assert.True(tags.Length >= 6);
+        Assert.All(tags, tag => Assert.Contains(tag, new byte[] { 0, 1, 2 }));
+        var xs = Enumerable.Range(0, tags.Length).Select(i => points[i * 2]).ToArray();
+        var ys = Enumerable.Range(0, tags.Length).Select(i => points[i * 2 + 1]).ToArray();
+        // The bitmap's integer box encloses the outline: left bearing = floor(min x), top = ceil(max y) above the baseline.
+        Assert.InRange(xs.Min(), glyph.BearingX - 0.01f, glyph.BearingX + 1f);
+        Assert.InRange(ys.Max(), glyph.BearingY - 1f, glyph.BearingY + 0.01f);
+        Assert.InRange(xs.Max() - xs.Min(), glyph.Width - 2f, glyph.Width + 0.01f);
+        Assert.InRange(ys.Max() - ys.Min(), glyph.Height - 2f, glyph.Height + 0.01f);
+        Assert.InRange(ys.Min(), -1f, 1f); // 'A' sits on the baseline, y up
+        var wide = face.GetOutline(FontCharacter.FromUnicode('A'), 96, 48);
+        Assert.Equal(tags, wide.Tags);
+        Assert.Equal(ends, wide.ContourEnds);
+        var widePoints = wide.Points;
+        for (var i = 0; i < tags.Length; i++)
+        {
+            Assert.Equal(points[i * 2] * 2, widePoints[i * 2], 2);
+            Assert.Equal(points[i * 2 + 1], widePoints[i * 2 + 1], 2);
+        }
+        Assert.Empty(face.GetOutline(FontCharacter.FromUnicode(' '), 48, 48).Tags);
+        Assert.Empty(face.GetOutline(FontCharacter.FromGlyphId(ushort.MaxValue), 48, 48).Tags);
+        output.WriteLine($"CoreText actual system 'A' outline: {tags.Length} points, {ends.Length} contours, x {xs.Min()}..{xs.Max()}, y {ys.Min()}..{ys.Max()}; bitmap {glyph.Width}x{glyph.Height} bearing ({glyph.BearingX}, {glyph.BearingY}).");
+    }
+    [Fact]
+    public void TrueTypeOutlineKeepsFreeTypeWindingAndConicControls()
+    {
+        if (!NativeRequested()) return;
+        using var face = new CoreTextFontFactory().CreateMemoryFace(Arial(), 0);
+        Assert.NotNull(face);
+        var outline = face.GetOutline(FontCharacter.FromUnicode('O'), 64, 64);
+        var points = outline.Points;
+        var tags = outline.Tags;
+        var ends = outline.ContourEnds;
+        Assert.Equal(2, ends.Length);
+        Assert.Contains((byte)0, tags); // TrueType curves are quadratic: conic controls, no cubic ones
+        Assert.DoesNotContain((byte)2, tags);
+        double Area(int first, int last)
+        {
+            var sum = 0.0;
+            for (var i = first; i <= last; i++)
+            {
+                var j = i == last ? first : i + 1;
+                sum += points[i * 2] * points[j * 2 + 1] - points[j * 2] * points[i * 2 + 1];
+            }
+            return sum / 2;
+        }
+        var outer = Area(0, ends[0]);
+        var inner = Area(ends[0] + 1, ends[1]);
+        // TrueType outer contours run clockwise in FreeType's y-up space (negative area); the counter runs the other way.
+        Assert.True(Math.Abs(outer) > Math.Abs(inner));
+        Assert.True(outer < 0 && inner > 0, $"outer={outer}, inner={inner}");
+        output.WriteLine($"CoreText actual Arial 'O' outline: {tags.Length} points, areas outer={outer:F1} inner={inner:F1}.");
+    }
+    [Fact]
     public void InvalidMemoryDataAndCollectionIndexNeverSubstituteSystemFont()
     {
         if (!NativeRequested()) return;

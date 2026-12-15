@@ -97,34 +97,40 @@ public sealed class CoreTextFontFactory : IFontFactory
                 return glyph;
             }
         }
+        // Maps a request to a glyph of the sized face or, for a scalar it lacks, of CoreText's coverage fallback face.
+        // A glyph-ID request never falls back; an out-of-range ID maps to glyph 0. The caller releases `fallback`.
+        private static unsafe ushort ResolveGlyph(nint sized, FontCharacter character, out nint fallback, out bool usedFallback)
+        {
+            fallback = 0;
+            usedFallback = false;
+            if (character.IsGlyphId)
+                return character.Value < (ulong)Native.CTFontGetGlyphCount(sized) ? (ushort)character.Value : (ushort)0;
+            Span<char> chars = stackalloc char[2];
+            var count = new System.Text.Rune((int)character.Value).EncodeToUtf16(chars);
+            var glyph = MapGlyph(sized, chars[..count]);
+            if (glyph != 0) return glyph;
+            nint text;
+            fixed (char* charsPointer = chars) text = Native.CFStringCreateWithCharacters(0, charsPointer, count);
+            if (text == 0) throw new OutOfMemoryException("CoreFoundation could not own the character string.");
+            try
+            {
+                fallback = Native.CTFontCreateForString(sized, text, new Native.Range(0, count));
+                if (fallback != 0)
+                {
+                    var candidate = MapGlyph(fallback, chars[..count]);
+                    if (candidate != 0) { glyph = candidate; usedFallback = true; }
+                }
+            }
+            finally { Native.CFRelease(text); }
+            return glyph;
+        }
         private unsafe FontGlyphBitmap Rasterize(FontCharacter character, float width, float height)
         {
             var sized = Sized(width, height);
-            nint text = 0;
             nint fallback = 0;
             try
             {
-                ushort glyph;
-                bool usedFallback = false;
-                if (character.IsGlyphId)
-                    glyph = character.Value < (ulong)Native.CTFontGetGlyphCount(sized) ? (ushort)character.Value : (ushort)0;
-                else
-                {
-                    Span<char> chars = stackalloc char[2];
-                    var count = new System.Text.Rune((int)character.Value).EncodeToUtf16(chars);
-                    glyph = MapGlyph(sized, chars[..count]);
-                    if (glyph == 0)
-                    {
-                        fixed (char* charsPointer = chars) text = Native.CFStringCreateWithCharacters(0, charsPointer, count);
-                        if (text == 0) throw new OutOfMemoryException("CoreFoundation could not own the character string.");
-                        fallback = Native.CTFontCreateForString(sized, text, new Native.Range(0, count));
-                        if (fallback != 0)
-                        {
-                            var candidate = MapGlyph(fallback, chars[..count]);
-                            if (candidate != 0) { glyph = candidate; usedFallback = true; }
-                        }
-                    }
-                }
+                var glyph = ResolveGlyph(sized, character, out fallback, out var usedFallback);
                 var selected = usedFallback ? fallback : sized;
                 var bounds = Native.CTFontGetBoundingRectsForGlyphs(selected, 0, &glyph, null, 1);
                 var advance = Native.CTFontGetAdvancesForGlyphs(selected, 0, &glyph, null, 1) * width / height;
@@ -171,7 +177,44 @@ public sealed class CoreTextFontFactory : IFontFactory
             finally
             {
                 if (fallback != 0) Native.CFRelease(fallback);
-                if (text != 0) Native.CFRelease(text);
+                Native.CFRelease(sized);
+            }
+        }
+        public FontGlyphOutline GetOutline(FontCharacter character, float pixelWidth, float pixelHeight)
+        {
+            lock (gate)
+            {
+                ObjectDisposedException.ThrowIf(face == 0, this);
+                FontScale.Validate(pixelWidth, pixelHeight);
+                return BuildOutline(character, pixelWidth, pixelHeight);
+            }
+        }
+        // CoreGraphics paths are already y up with the pen at the origin, so only the horizontal scale is applied; the
+        // contours keep the font's own point order (the winding FreeType reports). TrueType glyphs arrive as quadratic
+        // segments (conic controls), CFF glyphs as cubic ones. The scalar the face cannot map, an out-of-range glyph
+        // ID and a glyph without contours (a space) give the empty outline.
+        private unsafe FontGlyphOutline BuildOutline(FontCharacter character, float width, float height)
+        {
+            var sized = Sized(width, height);
+            nint fallback = 0;
+            nint path = 0;
+            try
+            {
+                var glyph = ResolveGlyph(sized, character, out fallback, out var usedFallback);
+                if (glyph == 0 && !(character.IsGlyphId && character.Value == 0)) return FontGlyphOutline.Empty;
+                var transform = new Native.AffineTransform(width / (double)height, 0, 0, 1, 0, 0);
+                path = Native.CTFontCreatePathForGlyph(usedFallback ? fallback : sized, glyph, &transform);
+                if (path == 0) return FontGlyphOutline.Empty;
+                var builder = new OutlineBuilder();
+                var handle = GCHandle.Alloc(builder);
+                try { Native.CGPathApply(path, GCHandle.ToIntPtr(handle), &OutlineBuilder.Apply); }
+                finally { handle.Free(); }
+                return builder.Finish();
+            }
+            finally
+            {
+                if (path != 0) Native.CGPathRelease(path);
+                if (fallback != 0) Native.CFRelease(fallback);
                 Native.CFRelease(sized);
             }
         }
@@ -183,6 +226,99 @@ public sealed class CoreTextFontFactory : IFontFactory
             fixed (ushort* mapped = glyphs)
                 Native.CTFontGetGlyphsForCharacters(font, characters, mapped, chars.Length);
             return glyphs[0] != 0 ? glyphs[0] : glyphs[1];
+        }
+        // Collects CGPath elements into FreeType contours: a move starts a contour, a closing on-curve point that repeats
+        // the contour's first point is dropped (FreeType contours close implicitly), and a contour of fewer than two
+        // points is discarded.
+        private sealed class OutlineBuilder
+        {
+            private readonly List<float> points = [];
+            private readonly List<byte> tags = [];
+            private readonly List<ushort> ends = [];
+            private int contourStart;
+            private bool open;
+            private Exception? failure;
+
+            [UnmanagedCallersOnly]
+            internal static unsafe void Apply(nint info, Native.PathElement* element)
+            {
+                var builder = (OutlineBuilder)GCHandle.FromIntPtr(info).Target!;
+                if (builder.failure is not null) return;
+                try { builder.Add(element); }
+                catch (Exception exception) { builder.failure = exception; }
+            }
+
+            private unsafe void Add(Native.PathElement* element)
+            {
+                var p = element->Points;
+                switch (element->Type)
+                {
+                    case 0: // kCGPathElementMoveToPoint
+                        if (open) EndContour();
+                        open = true;
+                        Point(p[0], 1);
+                        break;
+                    case 1: // kCGPathElementAddLineToPoint
+                        Point(p[0], 1);
+                        break;
+                    case 2: // kCGPathElementAddQuadCurveToPoint
+                        Point(p[0], 0);
+                        Point(p[1], 1);
+                        break;
+                    case 3: // kCGPathElementAddCurveToPoint
+                        Point(p[0], 2);
+                        Point(p[1], 2);
+                        Point(p[2], 1);
+                        break;
+                    case 4: // kCGPathElementCloseSubpath
+                        if (open) EndContour();
+                        open = false;
+                        break;
+                    default:
+                        throw new NotSupportedException($"CoreGraphics path element type {element->Type} is not a glyph outline segment.");
+                }
+            }
+
+            private void Point(Native.Point point, byte tag)
+            {
+                if (!open) throw new NotSupportedException("CoreGraphics glyph path segment precedes its move.");
+                points.Add((float)point.X);
+                points.Add((float)point.Y);
+                tags.Add(tag);
+            }
+
+            private void EndContour()
+            {
+                var count = tags.Count - contourStart;
+                if (count > 1 && (tags[^1] & 1) != 0 &&
+                    points[^2] == points[contourStart * 2] && points[^1] == points[contourStart * 2 + 1])
+                {
+                    points.RemoveRange(points.Count - 2, 2);
+                    tags.RemoveAt(tags.Count - 1);
+                    count--;
+                }
+                if (count < 2)
+                {
+                    points.RemoveRange(contourStart * 2, points.Count - contourStart * 2);
+                    tags.RemoveRange(contourStart, tags.Count - contourStart);
+                }
+                else
+                {
+                    if (tags.Count - 1 > ushort.MaxValue)
+                        throw new NotSupportedException("CoreText glyph outline exceeds 65536 points.");
+                    ends.Add((ushort)(tags.Count - 1));
+                }
+                contourStart = tags.Count;
+            }
+
+            internal FontGlyphOutline Finish()
+            {
+                if (failure is not null) throw new NotSupportedException("CoreText glyph outline is invalid.", failure);
+                if (open) EndContour();
+                open = false;
+                return tags.Count == 0 ? FontGlyphOutline.Empty
+                    : new FontGlyphOutline(points.ToArray(), tags.ToArray(), ends.ToArray());
+            }
         }
         public void Dispose()
         {
