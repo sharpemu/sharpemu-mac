@@ -46,8 +46,9 @@ public sealed class AprAsyncSubmissionTests
         Assert.Equal(1UL, Read(FirstDoneAddress));
         Assert.Equal(0UL, Read(ResultAddress));
 
-        // The id is collected by the first wait.
-        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND, Wait(id));
+        // The first wait collects the submission; a later wait on an id this process issued reports it finished
+        // (upstream 458c18e18: Wwise waits again on an id it already waited for). Only a never-issued id is NOT_FOUND.
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, Wait(id));
     }
 
     [Fact]
