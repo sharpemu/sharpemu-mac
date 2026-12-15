@@ -161,7 +161,7 @@ internal static class SystemMenu
         _focus = 0;
         _confirmQuit = false;
         _controlsOpen = false;
-        VulkanVideoPresenter.RequestFrameCapture(CapturedCallback);
+        PresenterFrameCapture.RequestFrameCapture(CapturedCallback);
         Console.Error.WriteLine("[LOADER][INFO] system_menu.opening");
     }
 
@@ -175,10 +175,10 @@ internal static class SystemMenu
 
     private static void Enter(CapturedFrame? frame)
     {
-        VulkanVideoPresenter.CancelFrameCapture(CapturedCallback);
+        PresenterFrameCapture.CancelFrameCapture(CapturedCallback);
         GuestExecutionPause.Engage();
         _frame = frame;
-        VulkanVideoPresenter.ShowPausedFrame(Backdrop(frame));
+        PresenterFrameCapture.ShowPausedFrame(Backdrop(frame));
         _state = MenuState.Open;
         var current = PadExports.ReadHostDialogState();
         _sequence = PadExports.InputHistoryPosition;
@@ -197,9 +197,9 @@ internal static class SystemMenu
             return;
         }
 
-        VulkanVideoPresenter.CancelFrameCapture(CapturedCallback);
+        PresenterFrameCapture.CancelFrameCapture(CapturedCallback);
         SystemMenuLayer.Instance.Hide();
-        VulkanVideoPresenter.ShowPausedFrame(null);
+        PresenterFrameCapture.ShowPausedFrame(null);
         GuestExecutionPause.Release();
         SystemDialogInput.EndMenu();
         _state = MenuState.Closed;
@@ -666,7 +666,7 @@ internal static class SystemMenu
                               language.ValueKind == JsonValueKind.String
             ? language.GetString()
             : null;
-        var culture = OverlayText.Culture;
+        var culture = SharpEmu.Libs.Overlay.OverlayText.Culture;
         var sameLanguage = localized.EnumerateObject()
             .Select(static property => property.Name)
             .FirstOrDefault(name => name.StartsWith(culture.TwoLetterISOLanguageName + "-", StringComparison.OrdinalIgnoreCase));

@@ -1423,6 +1423,7 @@ public static partial class AjmExports
             return new Atrac9DecodeResult(Atrac9DecodeState.ResultInvalidParameter, 0, 0, 0, 0);
         }
 
+        var inputs = plan.Inputs;
         var inputLength = plan.InputLength;
         var outputs = plan.Outputs;
         var outputLength = plan.OutputLength;

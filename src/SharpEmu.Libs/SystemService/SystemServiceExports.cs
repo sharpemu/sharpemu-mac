@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.VideoOut;
 using System.Buffers.Binary;
@@ -384,18 +385,37 @@ public static class SystemServiceExports
 
     // The host has no shell to hand the launch to and the SDK documents no "unsupported"
     // code for it, so the launch calls report the kernel's EOPNOTSUPP like anyps5 does for
-    // the web browser. LoadExec("exit") and the title relaunch are not modelled here.
-    // Gen4 only: the PS5 export is SystemServiceLoadExecExports.LoadExec, which ends the
-    // application on LoadExec("exit").
+    // the web browser. The title relaunch is not modelled here.
+    // LoadExec("exit") ends the application without running exit handlers (upstream #1242);
+    // launching another executable is not modelled and reports EOPNOTSUPP.
     [SysAbiExport(
         Nid = "JoBqSQt1yyA",
         ExportName = "sceSystemServiceLoadExec",
-        Target = Generation.Gen4,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceSystemService")]
-    public static int SystemServiceLoadExec(CpuContext ctx) =>
-        ctx[CpuRegister.Rdi] == 0
-            ? ctx.SetReturn(OrbisSystemServiceErrorParameter)
-            : ctx.SetReturn(OrbisKernelErrorNotSupported);
+    public static int SystemServiceLoadExec(CpuContext ctx)
+    {
+        var pathAddress = ctx[CpuRegister.Rdi];
+        if (pathAddress == 0)
+        {
+            return ctx.SetReturn(OrbisSystemServiceErrorParameter);
+        }
+
+        if (!KernelMemoryCompatExports.TryReadNullTerminatedUtf8(ctx, pathAddress, 1024, out var path))
+        {
+            path = string.Empty;
+        }
+
+        if (path == "exit")
+        {
+            Console.Error.WriteLine("[LOADER][INFO] sceSystemServiceLoadExec(\"exit\") ends the application without running exit handlers.");
+            GuestThreadExecution.RequestCurrentEntryExit("sceSystemServiceLoadExec", 0);
+            return ctx.SetReturn(0);
+        }
+
+        Console.Error.WriteLine($"[LOADER][WARN] sceSystemServiceLoadExec(\"{path}\"): launching another executable is not supported; returning EOPNOTSUPP.");
+        return ctx.SetReturn(OrbisKernelErrorNotSupported);
+    }
 
     [SysAbiExport(
         Nid = "-+3hY+y8bNo",

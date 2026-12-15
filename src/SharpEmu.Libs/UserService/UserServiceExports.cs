@@ -35,7 +35,10 @@ public static class UserServiceExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
-    // Gen4 titles get this NID from the GnmMode override table.
+    // Gen4 titles get this NID from the GnmMode override table. Initialization is not tracked
+    // (the other exports work before it, titles rely on that); a repeated initialize is
+    // therefore accepted as a no-op. The login event state is only reset by Terminate, so
+    // Initialize2 after Initialize does not replay the login.
     [SysAbiExport(
         Nid = "az-0R6eviZ0",
         ExportName = "sceUserServiceInitialize2",
@@ -342,35 +345,6 @@ public static class UserServiceExports
         LibraryName = "libSceUserService")]
     public static int UserServiceGetAccessibilityZoomFollowFocus(CpuContext ctx) =>
         WriteUserSettingInt32(ctx, 0, "get_accessibility_zoom_follow_focus");
-
-    // Initialization is not tracked (the other exports work before it, titles rely on that);
-    // a repeated initialize is therefore accepted as a no-op. The login event state is only
-    // reset by Terminate, so Initialize2 after Initialize does not replay the login.
-    [SysAbiExport(
-        Nid = "az-0R6eviZ0",
-        ExportName = "sceUserServiceInitialize2",
-        Target = Generation.Gen4 | Generation.Gen5,
-        LibraryName = "libSceUserService")]
-    public static int UserServiceInitialize2(CpuContext ctx) =>
-        SetReturnWithTrace(ctx, 0, "initialize2");
-
-    [SysAbiExport(
-        Nid = "eNb53LQJmIM",
-        ExportName = "sceUserServiceGetForegroundUser",
-        Target = Generation.Gen4 | Generation.Gen5,
-        LibraryName = "libSceUserService")]
-    public static int UserServiceGetForegroundUser(CpuContext ctx)
-    {
-        var userIdAddress = ctx[CpuRegister.Rdi];
-        if (userIdAddress == 0)
-        {
-            return SetReturn(ctx, OrbisUserServiceErrorInvalidArgument);
-        }
-
-        return TryWriteInt32(ctx, userIdAddress, PrimaryUserId)
-            ? SetReturnWithTrace(ctx, 0, $"get_foreground_user user={PrimaryUserId} out=0x{userIdAddress:X16}")
-            : SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-    }
 
     // SceUserServiceRegisteredUserIdList: 16 int32 slots, used slots first, the rest -1.
     [SysAbiExport(

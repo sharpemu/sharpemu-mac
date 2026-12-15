@@ -31,7 +31,7 @@ internal sealed class GuestTimerServiceEqueueScheduler : IEqueueTimerScheduler
 {
     public static GuestTimerServiceEqueueScheduler Instance { get; } = new();
 
-    private sealed class Handle(GuestTimer timer) : IDisposable
+    private sealed class Handle(SharpEmu.Libs.Threading.GuestTimer timer) : IDisposable
     {
         public void Dispose() => GuestTimerService.Shared.Cancel(timer);
     }

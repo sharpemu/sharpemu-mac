@@ -48,6 +48,7 @@ public static partial class AmprExports
                         $"[LOADER][WARN] ampr.read_unknown_file_id id=0x{fileId:X8} size=0x{size:X} offset=0x{fileOffset:X}");
                 }
 
+                SharpEmu.HLE.GuestLoadProgress.NoteAmprRead(0, unknownId: true);
                 record.Result = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
                 return record;
             }
@@ -67,6 +68,12 @@ public static partial class AmprExports
             record.Result = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         record.Path = hostPath;
         record.Offset = fileOffset;
+        if (record.Result == 0)
+        {
+            // The read's start too: what lands in its destination while it runs is what a race shows.
+            SharpEmu.HLE.GpuWriteRing.RecordHle(command.Destination, command.Size, fileOffset, "hle:ampr-read-begin", hostPath);
+        }
+
         return record;
     }
 
@@ -74,6 +81,8 @@ public static partial class AmprExports
     {
         var command = read.Command;
         var ticks = Stopwatch.GetTimestamp() - read.Started;
+        SharpEmu.HLE.GuestLoadProgress.NoteAmprRead((long)read.Copied);
+        SharpEmu.HLE.GpuWriteRing.RecordHle(command.Destination, read.Copied, read.Offset, "hle:ampr-read", read.Path);
         IoStats.Read(read.Copied, ticks);
         if (_traceAmpr) AmprActivity.Read(read.Copied, ticks);
         TraceAmprRead(ctx, commandBuffer, command.FileId, command.Destination, command.Size,
@@ -114,7 +123,7 @@ public static partial class AmprExports
             }
             catch (UnauthorizedAccessException)
             {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(record.Path);
+                SharpEmu.HLE.Host.Sandbox.SandboxAccessLog.ReportBlocked(record.Path);
                 _result = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
             }
             catch (IOException) { _result = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND; }

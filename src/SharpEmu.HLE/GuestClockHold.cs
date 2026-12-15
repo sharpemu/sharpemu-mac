@@ -183,7 +183,7 @@ public static unsafe class GuestClockHold
     }
 
     // An armed relative wait needs the host deadline and the guest deadline at the same instant.
-    internal static long ReadWaitStart(out long host, out long generation)
+    public static long ReadWaitStart(out long host, out long generation)
     {
         for (;;)
         {
@@ -198,7 +198,7 @@ public static unsafe class GuestClockHold
     }
 
     // Counts the part of the interval covered by the recent pause history and the current pause.
-    internal static long HeldStopwatchTicks(long from, long to, out bool complete)
+    public static long HeldStopwatchTicks(long from, long to, out bool complete)
     {
         lock (Gate)
         {
@@ -251,7 +251,7 @@ public static unsafe class GuestClockHold
     // sleep. This hold then keeps the sleep until the guest time it asked for has passed. Each waits only while its own
     // condition holds, so a sleep both would hold returns when the later of the two lets it go, never after the one and
     // then the other in full. With either off, the other's hold is the whole of it.
-    internal static void FinishSleep(HostCompileStall stall, TimeSpan requested, long start, long generation, long duration)
+    public static void FinishSleep(HostCompileStall stall, TimeSpan requested, long start, long generation, long duration)
     {
         stall.HoldLongSleep(requested);
         FinishSleep(start, generation, duration);

@@ -812,7 +812,7 @@ public static class GuestThreadExecution
         return now + Math.Max(1, ticks);
     }
 
-    internal static long TimeoutStopwatchTicks(TimeSpan timeout) =>
+    public static long TimeoutStopwatchTicks(TimeSpan timeout) =>
         timeout.TotalSeconds >= long.MaxValue / (double)Stopwatch.Frequency
             ? long.MaxValue
             : (long)Math.Ceiling(timeout.TotalSeconds * Stopwatch.Frequency);

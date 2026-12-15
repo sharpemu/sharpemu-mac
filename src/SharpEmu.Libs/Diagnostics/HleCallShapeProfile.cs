@@ -48,13 +48,13 @@ internal static class HleCallShapeProfile
         Interlocked.Increment(ref _shCalls);
         Interlocked.Increment(ref _shOutcomes[(int)outcome]);
         if (outcome is ShRegistersOutcome.Invalid or ShRegistersOutcome.ReadFailed) return;
-        if (count > Agc.AgcExports.RegistersStubMaxRegisters) Interlocked.Increment(ref _shOverStubLimit);
+        if (count > Agc.AgcExports.ShRegistersStubMaxRegisters) Interlocked.Increment(ref _shOverStubLimit);
         if (unsorted) Interlocked.Increment(ref _shUnsorted);
         if (duplicates) Interlocked.Increment(ref _shDuplicates);
         if (sourceOverlap) Interlocked.Increment(ref _shSourceOverlap);
         if (runs > 0) Interlocked.Increment(ref _shRuns[runs switch { 1 => 0, 2 => 1, <= 4 => 2, <= 8 => 3, _ => 4 }]);
         // The shape the stub answers; such a call reaching the export was declined for something else.
-        if (count <= Agc.AgcExports.RegistersStubMaxRegisters && !unsorted && !duplicates && runs == 1 && !sourceOverlap)
+        if (count <= Agc.AgcExports.ShRegistersStubMaxRegisters && !unsorted && !duplicates && runs == 1 && !sourceOverlap)
             Interlocked.Increment(ref _shStubShaped);
     }
 
@@ -86,7 +86,7 @@ internal static class HleCallShapeProfile
             $"read_failed={Interlocked.Read(ref _shOutcomes[(int)ShRegistersOutcome.ReadFailed])} " +
             $"no_room={Interlocked.Read(ref _shOutcomes[(int)ShRegistersOutcome.NoRoom])} " +
             $"write_failed={Interlocked.Read(ref _shOutcomes[(int)ShRegistersOutcome.WriteFailed])} " +
-            $"over_{Agc.AgcExports.RegistersStubMaxRegisters}={Interlocked.Read(ref _shOverStubLimit)} " +
+            $"over_{Agc.AgcExports.ShRegistersStubMaxRegisters}={Interlocked.Read(ref _shOverStubLimit)} " +
             $"unsorted={Interlocked.Read(ref _shUnsorted)} duplicates={Interlocked.Read(ref _shDuplicates)} " +
             $"source_overlap={Interlocked.Read(ref _shSourceOverlap)} stub_shaped={Interlocked.Read(ref _shStubShaped)} " +
             $"runs{{1={Interlocked.Read(ref _shRuns[0])} 2={Interlocked.Read(ref _shRuns[1])} 3-4={Interlocked.Read(ref _shRuns[2])} " +

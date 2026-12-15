@@ -3066,6 +3066,12 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_EBADF;
         }
 
+        if (stream is GuestPipeEndStream pipeEnd)
+        {
+            // O_NONBLOCK (fcntl/ioctl FIONBIO) returns EAGAIN on an empty pipe.
+            return ReadGuestPipe(ctx, pipeEnd, bufferAddress, requested);
+        }
+
         FileIoProfile.NotePath(OpenFileName(stream));
 
         // A host movie watchdog may have closed the decoder while the guest

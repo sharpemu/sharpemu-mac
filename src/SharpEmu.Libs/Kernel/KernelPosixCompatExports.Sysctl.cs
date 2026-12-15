@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Concurrent;
-using System.Text;
 using SharpEmu.HLE;
 
 namespace SharpEmu.Libs.Kernel;
@@ -13,37 +12,7 @@ public static partial class KernelPosixCompatExports
     private const int Enoent = 2;
     private const int Esrch = 3;
     private const int Enomem = 12;
-    private const int Enametoolong = 63;
-    private const int MaximumSysctlName = 256;
     private const int GuestPageSize = 0x4000;
-    private const int KinfoProcSize = 1096;
-
-    private static readonly (int[] Mib, string Name, string Value)[] SysctlStrings =
-    [
-        ([1, 1], "kern.ostype", "FreeBSD"),
-        ([1, 2], "kern.osrelease", "0.0-prototype"),
-        ([1, 4], "kern.version", "FreeBSD 11.4-RELEASE\n"),
-        ([1, 10], "kern.hostname", ""),
-        ([6, 2], "hw.model", "100-000001020                                  "),
-        ([6, 1], "hw.machine", "amd64"),
-    ];
-
-    private static readonly (int[] Mib, string Name, int Value)[] SysctlIntegers =
-    [
-        ([1, 3], "kern.osrevision", 199506),
-        ([1, 8], "kern.argmax", 262144),
-        ([1, 18], "kern.ngroups", 1023),
-        ([1, 24], "kern.osreldate", 900000),
-        ([1, 46], "kern.sdk_version", 0x01000000),
-    ];
-
-    private static readonly (int[] Mib, string Name)[] SysctlComputed =
-    [
-        ([6, 7], "hw.pagesize"),
-        ([6, 3], "hw.ncpu"),
-        ([6, 5], "hw.physmem"),
-        ([6, 12], "hw.realmem"),
-    ];
 
     private static readonly Dictionary<int, long> SysconfConstants = new()
     {
@@ -63,8 +32,6 @@ public static partial class KernelPosixCompatExports
     };
 
     private static readonly ConcurrentDictionary<int, byte> _reportedSysconfNames = new();
-
-    private static readonly ConcurrentDictionary<string, byte> _reportedSysctlNames = new(StringComparer.Ordinal);
 
     [SysAbiExport(Nid = "mkawd0NA9ts", ExportName = "sysconf", Target = Generation.Gen5, LibraryName = "libkernel")]
     public static int Sysconf(CpuContext ctx)
@@ -96,137 +63,5 @@ public static partial class KernelPosixCompatExports
         };
 
         return result is { } value ? ReturnPosix(ctx, value) : PosixFailure(ctx, Einval);
-    }
-
-    private static int SysctlCopyOut(CpuContext ctx, ReadOnlySpan<byte> value, ulong oldValue, ulong oldLength)
-    {
-        if (oldValue == 0)
-        {
-            return oldLength != 0 && !GuestWriteU64(ctx, oldLength, (ulong)value.Length) ? PosixFailure(ctx, Efault) : ReturnPosix(ctx, 0);
-        }
-
-        ulong capacity = 0;
-        if (oldLength != 0 && !GuestReadU64(ctx, oldLength, out capacity)) return PosixFailure(ctx, Efault);
-        var copied = (int)Math.Min(capacity, (ulong)value.Length);
-        if ((copied != 0 && !GuestWrite(ctx, oldValue, value[..copied])) ||
-            (oldLength != 0 && !GuestWriteU64(ctx, oldLength, (ulong)copied)))
-        {
-            return PosixFailure(ctx, Efault);
-        }
-
-        return copied < value.Length ? PosixFailure(ctx, Enomem) : ReturnPosix(ctx, 0);
-    }
-
-    private static byte[] KinfoProcRecord()
-    {
-        var record = new byte[KinfoProcSize];
-        BitConverter.GetBytes(KinfoProcSize).CopyTo(record, 0);
-        BitConverter.GetBytes(Environment.ProcessId).CopyTo(record, 72);
-        BitConverter.GetBytes(1).CopyTo(record, 76);
-        "eboot.bin"u8.CopyTo(record.AsSpan(447));
-        return record;
-    }
-
-    private static bool MibEquals(ReadOnlySpan<int> name, int[] mib) => name.SequenceEqual(mib);
-
-    [SysAbiExport(Nid = "DFmMT80xcNI", ExportName = "sysctl", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int Sysctl(CpuContext ctx)
-    {
-        var nameAddress = ctx[CpuRegister.Rdi];
-        var nameLength = unchecked((uint)ctx[CpuRegister.Rsi]);
-        var oldValue = ctx[CpuRegister.Rdx];
-        var oldLength = ctx[CpuRegister.Rcx];
-        var newValue = ctx[CpuRegister.R8];
-        var newLength = ctx[CpuRegister.R9];
-        if (nameLength is < 2 or > 24) return PosixFailure(ctx, Einval);
-        var raw = new byte[nameLength * 4];
-        if (!GuestRead(ctx, nameAddress, raw)) return PosixFailure(ctx, Efault);
-        var name = new int[nameLength];
-        for (var index = 0; index < name.Length; index++) name[index] = BitConverter.ToInt32(raw, index * 4);
-        return SysctlCore(ctx, name, oldValue, oldLength, newValue, newLength);
-    }
-
-    [SysAbiExport(Nid = "MhC53TKmjVA", ExportName = "sysctlbyname", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int Sysctlbyname(CpuContext ctx)
-    {
-        if (!KernelMemoryCompatExports.TryReadNullTerminatedUtf8(ctx, ctx[CpuRegister.Rdi], MaximumSysctlName, out var requested))
-        {
-            return PosixFailure(ctx, Efault);
-        }
-
-        var mib = FindSysctlMib(requested);
-        if (mib is null)
-        {
-            if (_reportedSysctlNames.TryAdd(requested, 0))
-            {
-                Console.Error.WriteLine($"[LOADER][WARN] sysctlbyname: '{requested}' is not supported; returning ENOENT.");
-            }
-
-            return PosixFailure(ctx, Enoent);
-        }
-
-        return SysctlCore(ctx, mib, ctx[CpuRegister.Rsi], ctx[CpuRegister.Rdx], ctx[CpuRegister.Rcx], ctx[CpuRegister.R8]);
-    }
-
-    private static int[]? FindSysctlMib(string requested) =>
-        SysctlStrings.Where(entry => entry.Name == requested).Select(entry => entry.Mib)
-            .Concat(SysctlIntegers.Where(entry => entry.Name == requested).Select(entry => entry.Mib))
-            .Concat(SysctlComputed.Where(entry => entry.Name == requested).Select(entry => entry.Mib))
-            .FirstOrDefault();
-
-    private static int SysctlCore(CpuContext ctx, int[] name, ulong oldValue, ulong oldLength, ulong newValue, ulong newLength)
-    {
-        if (name.Length == 2 && name[0] == 0 && name[1] == 3)
-        {
-            if (newValue == 0 || newLength == 0) return PosixFailure(ctx, Enoent);
-            if (newLength >= MaximumSysctlName) return PosixFailure(ctx, Enametoolong);
-            var text = new byte[newLength];
-            if (!GuestRead(ctx, newValue, text)) return PosixFailure(ctx, Efault);
-            var requested = Encoding.ASCII.GetString(text).TrimEnd('\0');
-            var mib = FindSysctlMib(requested);
-            if (mib is null) return PosixFailure(ctx, Enoent);
-            var bytes = new byte[mib.Length * 4];
-            for (var index = 0; index < mib.Length; index++) BitConverter.GetBytes(mib[index]).CopyTo(bytes, index * 4);
-            return SysctlCopyOut(ctx, bytes, oldValue, oldLength);
-        }
-
-        foreach (var entry in SysctlStrings)
-        {
-            if (!MibEquals(name, entry.Mib)) continue;
-            return newValue != 0 ? PosixFailure(ctx, Eperm) : SysctlCopyOut(ctx, [.. Encoding.ASCII.GetBytes(entry.Value), 0], oldValue, oldLength);
-        }
-
-        foreach (var entry in SysctlIntegers)
-        {
-            if (!MibEquals(name, entry.Mib)) continue;
-            return newValue != 0 ? PosixFailure(ctx, Eperm) : SysctlCopyOut(ctx, BitConverter.GetBytes(entry.Value), oldValue, oldLength);
-        }
-
-        if (name.Length == 2 && name[0] == 6 && name[1] is 7 or 3 or 5 or 12)
-        {
-            if (newValue != 0) return PosixFailure(ctx, Eperm);
-            return name[1] switch
-            {
-                7 => SysctlCopyOut(ctx, BitConverter.GetBytes(GuestPageSize), oldValue, oldLength),
-                3 => SysctlCopyOut(ctx, BitConverter.GetBytes(Environment.ProcessorCount), oldValue, oldLength),
-                _ => SysctlCopyOut(ctx, BitConverter.GetBytes((ulong)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / GuestPageSize * GuestPageSize), oldValue, oldLength),
-            };
-        }
-
-        if (name.Length >= 3 && name[0] == 1 && name[1] == 14 && name[2] == 1)
-        {
-            if (newValue != 0) return PosixFailure(ctx, Eperm);
-            if (name.Length != 4) return PosixFailure(ctx, Einval);
-            if (name[3] != Environment.ProcessId) return PosixFailure(ctx, Esrch);
-            return SysctlCopyOut(ctx, KinfoProcRecord(), oldValue, oldLength);
-        }
-
-        var described = string.Join('.', name);
-        if (_reportedSysctlNames.TryAdd(described, 0))
-        {
-            Console.Error.WriteLine($"[LOADER][WARN] sysctl: MIB {described} is not supported; returning ENOENT.");
-        }
-
-        return PosixFailure(ctx, Enoent);
     }
 }

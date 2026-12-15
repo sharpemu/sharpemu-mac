@@ -15,6 +15,12 @@ public interface IGamepadBridgeHost : IDisposable
 
     /// <summary>The variable that tells the child which handle is the section.</summary>
     KeyValuePair<string, string> ChildEnvironment { get; }
+
+    /// <summary>
+    /// Hands input settings changed in the launcher to the bridge, which applies them to the controller it reads
+    /// for the child (bindings, touch pad and stick settings take effect without restarting the game).
+    /// </summary>
+    void UpdateSettings(InputSettings settings);
 }
 
 /// <summary>

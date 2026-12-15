@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.Host;
-using SDL;
-using static SDL.SDL3;
 
 namespace SharpEmu.Libs.Pad;
 
@@ -15,22 +13,18 @@ internal static class TouchPadPress
         : null;
 }
 
-internal static class JoystickSourceHost
+/// <summary>
+/// The per-controller touch-pad half bindings of the input settings. Reading whether a
+/// <see cref="JoystickSource"/> is held needs the host joystick API, so each input backend
+/// does that itself (the SDL adapter's <c>JoystickSourceHost.IsHeld</c>).
+/// </summary>
+public static class TouchPadSettings
 {
-    public static unsafe bool IsHeld(this JoystickSource source, SDL_Joystick* joystick) => source.Kind switch
-    {
-        JoystickSourceKind.Button => (bool)SDL_GetJoystickButton(joystick, source.Index),
-        JoystickSourceKind.Hat => (SDL_GetJoystickHat(joystick, source.Index) & source.Value) != 0,
-        JoystickSourceKind.AxisAbove => SDL_GetJoystickAxis(joystick, source.Index) > source.Value,
-        JoystickSourceKind.AxisBelow => SDL_GetJoystickAxis(joystick, source.Index) < source.Value,
-        _ => false,
-    };
-
     public static TouchPadBindings TouchPadFor(this InputSettings settings, string? guid) =>
         TouchPadBindings.For(guid is null ? null : settings.Find(guid));
 }
 
-internal readonly record struct TouchPadBindings(JoystickSource Left, JoystickSource Right)
+public readonly record struct TouchPadBindings(JoystickSource Left, JoystickSource Right)
 {
     public bool IsBound => Left.Kind != JoystickSourceKind.None || Right.Kind != JoystickSourceKind.None;
 

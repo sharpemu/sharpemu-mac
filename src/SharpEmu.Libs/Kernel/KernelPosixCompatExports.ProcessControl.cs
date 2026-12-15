@@ -114,13 +114,8 @@ public static partial class KernelPosixCompatExports
         if (signal is < 0 or > MaxSignal) return PosixFailure(ctx, Einval);
         if (signal == 0) return ReturnPosix(ctx, 0);
 
-        ulong handler;
-        int flags;
-        lock (_signalGate)
-        {
-            handler = BitConverter.ToUInt64(_signalDispositions[signal], 0);
-            flags = BitConverter.ToInt32(_signalDispositions[signal], SigactionFlagsOffset);
-        }
+        // The recorded disposition, SIG_IGN (1) included.
+        _ = KernelSystemInfoExports.TryGetSignalAction(signal, out var handler, out var flags);
 
         if (handler == 1) return ReturnPosix(ctx, 0);
         if (handler > 1) return CallSignalHandler(ctx, signal, handler, flags, call);

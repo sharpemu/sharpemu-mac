@@ -313,15 +313,15 @@ public sealed class Ngs2InfoExportsTests : IDisposable
         WriteFormat(format, type: 0x40, channels: 2, rate: 48000, config: [0xFE, 0x74, 0x0B, 0xF0]);
 
         Assert.Equal(Ok, CalcBlock(format, 1500, 600, block));
-        Assert.Equal(384UL, ReadU64(block));
-        Assert.Equal(768UL, ReadU64(block + 8));
-        Assert.Equal(476u, ReadU32(block + 20));
-        Assert.Equal(600u, ReadU32(block + 24));
+        Assert.Equal(384u, ReadU32(block));
+        Assert.Equal(768u, ReadU32(block + 4));
+        Assert.Equal(476u, ReadU32(block + 12));
+        Assert.Equal(600u, ReadU32(block + 16));
 
         Assert.Equal(Ok, CalcBlock(format, 1500, 0, block));
-        Assert.Equal(384UL, ReadU64(block));
-        Assert.Equal(0UL, ReadU64(block + 8));
-        Assert.Equal(0u, ReadU32(block + 20));
+        Assert.Equal(384u, ReadU32(block));
+        Assert.Equal(0u, ReadU32(block + 4));
+        Assert.Equal(0u, ReadU32(block + 12));
 
         Assert.Equal(InvalidOutAddress, CalcBlock(format, 0, 1, 0));
         WriteFormat(format, type: 0x40, channels: 1, rate: 48000, config: [0xFE, 0x74, 0x0B, 0xF0]);
@@ -338,15 +338,15 @@ public sealed class Ngs2InfoExportsTests : IDisposable
 
         WriteFormat(format, type: 0x12, channels: 2, rate: 48000, config: [0, 0, 0, 0]);
         Assert.Equal(Ok, CalcBlock(format, 10, 5, block));
-        Assert.Equal(40UL, ReadU64(block));
-        Assert.Equal(20UL, ReadU64(block + 8));
-        Assert.Equal(0u, ReadU32(block + 20));
-        Assert.Equal(5u, ReadU32(block + 24));
+        Assert.Equal(40u, ReadU32(block));
+        Assert.Equal(20u, ReadU32(block + 4));
+        Assert.Equal(0u, ReadU32(block + 12));
+        Assert.Equal(5u, ReadU32(block + 16));
 
         WriteFormat(format, type: 0x18, channels: 1, rate: 48000, config: [0, 0, 0, 0]);
         Assert.Equal(Ok, CalcBlock(format, 3, 2, block));
-        Assert.Equal(12UL, ReadU64(block));
-        Assert.Equal(8UL, ReadU64(block + 8));
+        Assert.Equal(12u, ReadU32(block));
+        Assert.Equal(8u, ReadU32(block + 4));
 
         WriteFormat(format, type: 0x99, channels: 1, rate: 48000, config: [0, 0, 0, 0]);
         Assert.Equal(UnknownWaveformFormat, CalcBlock(format, 0, 1, block));

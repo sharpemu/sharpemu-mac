@@ -13,16 +13,21 @@ public static partial class KernelMemoryCompatExports
     private const int Enotty = 25;
     private const int Erofs = 30;
     private const int Enosys = 78;
-    private const int AccessModeMask = 0x7;
-    private const int AccessWrite = 0x2;
     private const int AtCurrentDirectory = -100;
+    private const int AtSymlinkNoFollow = 0x200; // sys/fcntl.h
     private const uint IoctlSetNonBlocking = 0x8004667E;
     private const uint IoctlReadableBytes = 0x4004667F;
     private const uint IoctlSetCloseOnExec = 0x20006601;
     private const uint IoctlClearCloseOnExec = 0x20006602;
     private const int MaximumMadviseAdvice = 10;
 
+    // chdir(2) moves the working directory; until then relative guest paths resolve against
+    // the game image, which is GuestWorkingDirectory (/app0).
     private static string? _guestWorkingDirectory;
+
+    /// <summary>The working directory getcwd reports and relative paths resolve against.</summary>
+    internal static string CurrentGuestWorkingDirectory =>
+        Volatile.Read(ref _guestWorkingDirectory) ?? GuestWorkingDirectory;
     private static readonly ConcurrentDictionary<uint, byte> _reportedIoctlRequests = new();
     private static int _shmOpenReported;
 
@@ -91,34 +96,6 @@ public static partial class KernelMemoryCompatExports
         !string.IsNullOrWhiteSpace(hostPath) && (HostFileExists(hostPath) || HostDirectoryExists(hostPath));
 
     [SysAbiExport(
-        Nid = "8vE6Z6VEYyk",
-        ExportName = "access",
-        Target = Generation.Gen4 | Generation.Gen5,
-        LibraryName = "libKernel")]
-    public static int PosixAccess(CpuContext ctx)
-    {
-        var error = ReadGuestPathArgument(ctx, ctx[CpuRegister.Rdi], out var guestPath);
-        if (error != 0)
-        {
-            return PosixErrno(ctx, error);
-        }
-
-        var mode = unchecked((int)ctx[CpuRegister.Rsi]);
-        if ((mode & ~AccessModeMask) != 0)
-        {
-            return PosixErrno(ctx, Einval);
-        }
-
-        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
-        if (!HostPathExists(hostPath))
-        {
-            return PosixErrno(ctx, Enoent);
-        }
-
-        return (mode & AccessWrite) != 0 && readOnly ? PosixErrno(ctx, Erofs) : PosixSuccess(ctx);
-    }
-
-    [SysAbiExport(
         Nid = "6mMQ1MSPW-Q",
         ExportName = "chdir",
         Target = Generation.Gen4 | Generation.Gen5,
@@ -148,13 +125,6 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int PosixChmod(CpuContext ctx) => PosixPathResult(ctx, KernelChmod(ctx));
-
-    [SysAbiExport(
-        Nid = "DRGXpDDh8Ng",
-        ExportName = "lstat",
-        Target = Generation.Gen4 | Generation.Gen5,
-        LibraryName = "libKernel")]
-    public static int PosixLstat(CpuContext ctx) => PosixStat(ctx);
 
     [SysAbiExport(
         Nid = "GDuV00CHrUg",
@@ -302,32 +272,6 @@ public static partial class KernelMemoryCompatExports
         return result == (int)OrbisGen2Result.ORBIS_GEN2_OK ? 0 : PosixFailure(ctx, result);
     }
 
-    private const string DefaultGuestWorkingDirectory = "/app0";
-
-    [SysAbiExport(
-        Nid = "Qsxbb+aty0U",
-        ExportName = "__getcwd",
-        Target = Generation.Gen4 | Generation.Gen5,
-        LibraryName = "libKernel")]
-    public static int PosixGetcwdSyscall(CpuContext ctx)
-    {
-        var buffer = ctx[CpuRegister.Rdi];
-        var size = ctx[CpuRegister.Rsi];
-        if (size == 0)
-        {
-            return PosixErrno(ctx, Einval);
-        }
-
-        var directory = Volatile.Read(ref _guestWorkingDirectory) ?? DefaultGuestWorkingDirectory;
-        var bytes = System.Text.Encoding.UTF8.GetBytes(directory + "\0");
-        if ((ulong)bytes.Length > size)
-        {
-            return PosixErrno(ctx, Erange);
-        }
-
-        return buffer != 0 && ctx.Memory.TryWrite(buffer, bytes) ? PosixSuccess(ctx) : PosixErrno(ctx, Efault);
-    }
-
     [SysAbiExport(
         Nid = "pd02UI9TbOA",
         ExportName = "readlink",
@@ -385,7 +329,9 @@ public static partial class KernelMemoryCompatExports
             return PosixErrno(ctx, Efault);
         }
 
-        var result = KernelStatGuestPath(ctx, guestPath, statAddress);
+        // AT_SYMLINK_NOFOLLOW stats a link itself, as lstat does.
+        var followLinks = (unchecked((int)ctx[CpuRegister.Rcx]) & AtSymlinkNoFollow) == 0;
+        var result = KernelStatGuestPath(ctx, guestPath, statAddress, followLinks);
         return result == (int)OrbisGen2Result.ORBIS_GEN2_OK ? PosixSuccess(ctx) : PosixFailure(ctx, result);
     }
 

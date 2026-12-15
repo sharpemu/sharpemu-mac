@@ -201,10 +201,9 @@ public static class KernelPthreadBarrierCancelCompatExports
     // ---- cancellation ----
     //
     // Deferred cancellation only: pthread_cancel marks the target and the target acts at
-    // pthread_testcancel (exits with PTHREAD_CANCELED after running TLS and thread
-    // destructors, as pthread_exit). Blocking calls are not cancellation points here and
-    // asynchronous cancellation is not delivered; cleanup handlers pushed with
-    // pthread_cleanup_push are not run.
+    // pthread_testcancel (exits with PTHREAD_CANCELED after running the handlers pushed with
+    // pthread_cleanup_push, then TLS and thread destructors, as pthread_exit). Blocking calls
+    // are not cancellation points here and asynchronous cancellation is not delivered.
 
     [SysAbiExport(Nid = "0D4-FVvEikw", ExportName = "pthread_cancel", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
     public static int PosixPthreadCancel(CpuContext ctx) => CancelCore(ctx[CpuRegister.Rdi]);
@@ -261,6 +260,7 @@ public static class KernelPthreadBarrierCancelCompatExports
         }
 
         _ = _cancelStates.TryRemove(thread, out _);
+        KernelPosixCompatExports.RunCleanupHandlers(ctx);
         RunThreadExitDestructors(ctx);
         GuestThreadExecution.RequestCurrentEntryExit("pthread_testcancel", PthreadCanceled);
         ctx[CpuRegister.Rax] = PthreadCanceled;
@@ -334,13 +334,22 @@ public static class KernelPthreadBarrierCancelCompatExports
     public static int KernelSleep(CpuContext ctx)
     {
         var seconds = unchecked((uint)ctx[CpuRegister.Rdi]);
+        var sleepStart = GuestClockHold.GuestStopwatchTicks();
+        var sleepGeneration = GuestClockHold.Generation;
         if (seconds != 0)
         {
             GuestThreadExecution.Scheduler?.Pump(ctx, "sceKernelSleep");
             HostTiming.SleepMicroseconds(seconds * 1_000_000L);
         }
 
-        HostCompileStall.Shared.HoldLongSleep(TimeSpan.FromSeconds(seconds));
+        // The compile stall's hold of a long sleep, then the guest clock hold's: a sleep a hold overlapped lasts until
+        // the guest time it asked for has passed (the later of the two, never their sum).
+        GuestClockHold.FinishSleep(
+            HostCompileStall.Shared,
+            TimeSpan.FromSeconds(seconds),
+            sleepStart,
+            sleepGeneration,
+            seconds * System.Diagnostics.Stopwatch.Frequency);
         return 0;
     }
 

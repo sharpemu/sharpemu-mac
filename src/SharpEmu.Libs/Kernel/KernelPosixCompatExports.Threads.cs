@@ -1,19 +1,12 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Collections.Concurrent;
 using SharpEmu.HLE;
 
 namespace SharpEmu.Libs.Kernel;
 
 public static partial class KernelPosixCompatExports
 {
-    private const ulong ThreadCanceled = 1;
-
-    private static readonly ConcurrentDictionary<ulong, byte> _pendingCancellations = new();
-    private static int _cancellationReported;
-    private static int _cpuClockReported;
-
     [ThreadStatic]
     private static Stack<(ulong Routine, ulong Argument)>? _cleanupHandlers;
 
@@ -60,44 +53,5 @@ public static partial class KernelPosixCompatExports
         {
             Console.Error.WriteLine($"[LOADER][WARN] pthread cleanup handler 0x{routine:X16} could not run: {error}");
         }
-    }
-
-    [SysAbiExport(Nid = "0D4-FVvEikw", ExportName = "pthread_cancel", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int PthreadCancel(CpuContext ctx)
-    {
-        var thread = ctx[CpuRegister.Rdi];
-        if (thread == 0) return ReturnPosix(ctx, Esrch);
-        _pendingCancellations[thread] = 0;
-        if (Interlocked.Exchange(ref _cancellationReported, 1) == 0)
-        {
-            Console.Error.WriteLine(
-                $"[LOADER][WARN] pthread_cancel(0x{thread:X16}): the target acts on the request at pthread_testcancel; other cancellation points are not emulated.");
-        }
-
-        return ReturnPosix(ctx, 0);
-    }
-
-    [SysAbiExport(Nid = "nYBrkGDqxh8", ExportName = "pthread_testcancel", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int PthreadTestcancel(CpuContext ctx)
-    {
-        var self = KernelPthreadState.GetCurrentThreadHandle();
-        if (!KernelPthreadCompatExports.IsCancellationEnabled || !_pendingCancellations.TryRemove(self, out _))
-        {
-            return ReturnPosix(ctx, 0);
-        }
-
-        ctx[CpuRegister.Rdi] = ThreadCanceled;
-        return KernelExports.PosixPthreadExit(ctx);
-    }
-
-    [SysAbiExport(Nid = "nnoxZUHK+SA", ExportName = "pthread_getcpuclockid", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int PthreadGetcpuclockid(CpuContext ctx)
-    {
-        if (Interlocked.Exchange(ref _cpuClockReported, 1) == 0)
-        {
-            Console.Error.WriteLine("[LOADER][WARN] pthread_getcpuclockid: per-thread CPU-time clocks are not emulated; returning ENOENT.");
-        }
-
-        return ReturnPosix(ctx, Enoent);
     }
 }

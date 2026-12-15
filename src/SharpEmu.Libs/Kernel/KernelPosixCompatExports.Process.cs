@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 
@@ -11,14 +10,6 @@ public static partial class KernelPosixCompatExports
 {
     private const int Eagain = 35;
     private const int Erange = 34;
-    private const int RusageSize = 144;
-    private const int RusageChildren = -1;
-    private const int RusageSelf = 0;
-    private const int RusageThread = 1;
-    private const int SchedFifo = 1;
-    private const int SchedRr = 3;
-    private const int GuestPriorityMin = 256;
-    private const int GuestPriorityMax = 767;
     private const uint ErrorWorkingSetQuota = 1453;
     private const uint ErrorNotLocked = 158;
 
@@ -71,26 +62,6 @@ public static partial class KernelPosixCompatExports
         return mask == 0 || !GuestWrite(ctx, mask, bytes) ? PosixFailure(ctx, Efault) : ReturnPosix(ctx, 0);
     }
 
-    [SysAbiExport(Nid = "kg4x8Prhfxw", ExportName = "getuid", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int Getuid(CpuContext ctx) => ReturnPosix(ctx, 0);
-
-    [SysAbiExport(Nid = "tvpHe5kBO4E", ExportName = "geteuid", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int Geteuid(CpuContext ctx) => ReturnPosix(ctx, 0);
-
-    [SysAbiExport(Nid = "AfuS23bX6kg", ExportName = "getgid", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int Getgid(CpuContext ctx) => ReturnPosix(ctx, 0);
-
-    [SysAbiExport(Nid = "72rYuYoDTWk", ExportName = "getegid", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int Getegid(CpuContext ctx) => ReturnPosix(ctx, 0);
-
-    [SysAbiExport(Nid = "m0iS6jNsXds", ExportName = "sched_get_priority_min", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int SchedGetPriorityMin(CpuContext ctx) =>
-        unchecked((int)ctx[CpuRegister.Rdi]) is SchedFifo or SchedRr ? ReturnPosix(ctx, GuestPriorityMin) : PosixFailure(ctx, Einval);
-
-    [SysAbiExport(Nid = "CBNtXOoef-E", ExportName = "sched_get_priority_max", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int SchedGetPriorityMax(CpuContext ctx) =>
-        unchecked((int)ctx[CpuRegister.Rdi]) is SchedFifo or SchedRr ? ReturnPosix(ctx, GuestPriorityMax) : PosixFailure(ctx, Einval);
-
     [SysAbiExport(Nid = "oxMp8uPqa+U", ExportName = "pthread_set_name_np", Target = Generation.Gen5, LibraryName = "libkernel")]
     public static int PthreadSetNameNp(CpuContext ctx)
     {
@@ -101,71 +72,6 @@ public static partial class KernelPosixCompatExports
         }
 
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
-    }
-
-    [SysAbiExport(Nid = "hHlZQUnlxSM", ExportName = "getrusage", Target = Generation.Gen5, LibraryName = "libkernel")]
-    public static int Getrusage(CpuContext ctx)
-    {
-        var who = unchecked((int)ctx[CpuRegister.Rdi]);
-        var usageAddress = ctx[CpuRegister.Rsi];
-        if (who is not (RusageChildren or RusageSelf or RusageThread)) return PosixFailure(ctx, Einval);
-        if (usageAddress == 0) return PosixFailure(ctx, Efault);
-
-        var usage = new byte[RusageSize];
-        if (who != RusageChildren && !TryFillHostResourceUsage(who, usage))
-        {
-            Console.Error.WriteLine($"[LOADER][WARN] getrusage: who={who} has no host source on this platform; returning EINVAL.");
-            return PosixFailure(ctx, Einval);
-        }
-
-        return GuestWrite(ctx, usageAddress, usage) ? ReturnPosix(ctx, 0) : PosixFailure(ctx, Efault);
-    }
-
-    private static bool TryFillHostResourceUsage(int who, byte[] usage)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            long user;
-            long kernel;
-            if (who == RusageSelf)
-            {
-                using var process = Process.GetCurrentProcess();
-                user = process.UserProcessorTime.Ticks;
-                kernel = process.PrivilegedProcessorTime.Ticks;
-                BitConverter.GetBytes(process.PeakWorkingSet64 / 1024).CopyTo(usage, 32);
-            }
-            else if (!GetThreadTimes(GetCurrentThread(), out _, out _, out kernel, out user))
-            {
-                return false;
-            }
-
-            WriteTimeval(usage, 0, user / 10);
-            WriteTimeval(usage, 16, kernel / 10);
-            return true;
-        }
-
-        if (OperatingSystem.IsMacOS() && who == RusageThread)
-        {
-            return false;
-        }
-
-        if (HostGetrusage(who, usage) != 0)
-        {
-            return false;
-        }
-
-        if (OperatingSystem.IsMacOS())
-        {
-            BitConverter.GetBytes(BitConverter.ToInt64(usage, 32) / 1024).CopyTo(usage, 32);
-        }
-
-        return true;
-    }
-
-    private static void WriteTimeval(byte[] destination, int offset, long microseconds)
-    {
-        BitConverter.GetBytes(microseconds / 1_000_000).CopyTo(destination, offset);
-        BitConverter.GetBytes(microseconds % 1_000_000).CopyTo(destination, offset + 8);
     }
 
     [SysAbiExport(Nid = "mTBZfEal2Bw", ExportName = "mlock", Target = Generation.Gen5, LibraryName = "libkernel")]
@@ -251,20 +157,11 @@ public static partial class KernelPosixCompatExports
     [DllImport("kernel32")]
     private static extern nint GetCurrentProcess();
 
-    [DllImport("kernel32")]
-    private static extern nint GetCurrentThread();
-
     [DllImport("kernel32", SetLastError = true)]
     private static extern bool GetProcessWorkingSetSizeEx(nint process, out nuint minimum, out nuint maximum, out uint flags);
 
     [DllImport("kernel32", SetLastError = true)]
     private static extern bool SetProcessWorkingSetSizeEx(nint process, nuint minimum, nuint maximum, uint flags);
-
-    [DllImport("kernel32", SetLastError = true)]
-    private static extern bool GetThreadTimes(nint thread, out long creation, out long exit, out long kernel, out long user);
-
-    [DllImport("libc", EntryPoint = "getrusage", SetLastError = true)]
-    private static extern int HostGetrusage(int who, byte[] usage);
 
     [DllImport("libc", EntryPoint = "mlock", SetLastError = true)]
     private static extern int HostMlock(nint address, nuint length);

@@ -62,6 +62,30 @@ public static partial class KernelEventQueueCompatExports
     }
 
     /// <summary>
+    /// Readiness of descriptors with no per-descriptor notifier changed (a guest pipe was
+    /// written, drained or closed): re-evaluate every descriptor knote and poll waiter.
+    /// </summary>
+    internal static void NotifyAllDescriptorsChanged()
+    {
+        Knote[] knotes;
+        lock (_descriptorIndexGate)
+        {
+            knotes = [.. _descriptorKnotes.Values.SelectMany(static list => list)];
+        }
+
+        foreach (var knote in knotes)
+        {
+            if (knote.Filter is KernelEventFilterRead or KernelEventFilterWrite)
+            {
+                RefreshDescriptorKnote(knote);
+            }
+        }
+
+        _ = GuestThreadExecution.Scheduler?.WakeBlockedThreads(DescriptorReadinessWakeKey);
+        PulseHostPollWaiters();
+    }
+
+    /// <summary>
     /// knote_fdclose: closing a descriptor deletes every knote attached to it.
     /// </summary>
     internal static void OnDescriptorClosed(int fd)

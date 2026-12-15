@@ -15,7 +15,7 @@ internal interface IVdecswCodec : IDisposable
     void Reset();
 }
 
-/// <summary>FFmpeg H.264 session (Videodec2Decoder) behind <see cref="IVdecswCodec"/>.</summary>
+/// <summary>FFmpeg H.264 or HEVC session (Videodec2Decoder) behind <see cref="IVdecswCodec"/>.</summary>
 internal sealed class FfmpegVdecswCodec : IVdecswCodec
 {
     private readonly Videodec2Decoder _decoder;
@@ -26,9 +26,11 @@ internal sealed class FfmpegVdecswCodec : IVdecswCodec
 
     private FfmpegVdecswCodec(Videodec2Decoder decoder) => _decoder = decoder;
 
-    public static IVdecswCodec? TryCreate()
+    public static IVdecswCodec? TryCreate(uint codecType)
     {
-        var decoder = Videodec2Decoder.TryCreate();
+        var decoder = Videodec2Decoder.TryCreate(codecType == VdecswExports.CodecTypeHevc
+            ? FFmpeg.AutoGen.AVCodecID.AV_CODEC_ID_HEVC
+            : FFmpeg.AutoGen.AVCodecID.AV_CODEC_ID_H264);
         return decoder is null ? null : new FfmpegVdecswCodec(decoder);
     }
 

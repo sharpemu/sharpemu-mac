@@ -51,7 +51,6 @@ public static partial class NetExports
     private static readonly ConcurrentDictionary<int, ResolverContext> _resolvers = new();
     private static readonly ConcurrentDictionary<int, Socket> _sockets = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Socket, string> SocketNames = new();
-    internal static bool TryGetHostSocket(int id, out Socket? socket) => _sockets.TryGetValue(id, out socket);
     private static readonly object EpollGate = new();
     private static readonly Dictionary<int, NetEpollContext> _epolls = new();
     private static int _nextPoolId;
@@ -542,58 +541,6 @@ public static partial class NetExports
         (int)Math.Min(int.MaxValue, ((long)microseconds + 999) / 1000);
 
     [SysAbiExport(
-        Nid = "hoOAofhhRvE",
-        ExportName = "sceNetGetsockname",
-        Target = Generation.Gen4 | Generation.Gen5,
-        LibraryName = "libSceNet")]
-    public static int NetGetsockname(CpuContext ctx)
-    {
-        var id = unchecked((int)ctx[CpuRegister.Rdi]);
-        var address = ctx[CpuRegister.Rsi];
-        var addressLength = ctx[CpuRegister.Rdx];
-        if (!_sockets.TryGetValue(id, out var socket))
-        {
-            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
-        }
-
-        if (address == 0 || addressLength == 0)
-        {
-            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
-        }
-
-        Span<byte> lengthBytes = stackalloc byte[sizeof(uint)];
-        if (!ctx.Memory.TryRead(addressLength, lengthBytes))
-        {
-            return SetNetError(ctx, NetErrorFault, NetErrnoFault);
-        }
-
-        var endpoint = socket.LocalEndPoint as IPEndPoint;
-        var ip = endpoint?.Address.MapToIPv4() ?? IPAddress.Any;
-        var port = endpoint?.Port ?? 0;
-
-        Span<byte> guestAddress = stackalloc byte[16];
-        guestAddress.Clear();
-        guestAddress[0] = 16;
-        guestAddress[1] = 2;
-        BinaryPrimitives.WriteUInt16BigEndian(guestAddress[2..], unchecked((ushort)port));
-        ip.GetAddressBytes().CopyTo(guestAddress[4..]);
-        var copyLength = (int)Math.Min(BinaryPrimitives.ReadUInt32LittleEndian(lengthBytes), 16u);
-        BinaryPrimitives.WriteUInt32LittleEndian(lengthBytes, 16);
-        if (!ctx.Memory.TryWrite(address, guestAddress[..copyLength]) ||
-            !ctx.Memory.TryWrite(addressLength, lengthBytes))
-        {
-            return SetNetError(ctx, NetErrorFault, NetErrnoFault);
-        }
-
-        TraceNet("socket.getsockname", id, unchecked((ulong)port), 0, 0);
-        return ctx.SetReturn(0);
-    }
-
-    /// <summary>
-    /// POSIX alias of <see cref="NetSetsockopt"/>; identical
-    /// (fd, level, option, value, length) argument order.
-    /// </summary>
-    [SysAbiExport(
         Nid = "fFxGkxF2bVo",
         ExportName = "setsockopt",
         Target = Generation.Gen4 | Generation.Gen5,
@@ -768,10 +715,6 @@ public static partial class NetExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int PosixSend(CpuContext ctx) => SendConnected(ctx, posix: true);
-
-    [SysAbiExport(Nid = "beRjXBn-z+o", ExportName = "sceNetSend",
-        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceNet")]
-    public static int NetSend(CpuContext ctx) => SendConnected(ctx, posix: false);
 
     private static int SendConnected(CpuContext ctx, bool posix)
     {

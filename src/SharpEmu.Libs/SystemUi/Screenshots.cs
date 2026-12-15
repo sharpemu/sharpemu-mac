@@ -40,7 +40,7 @@ internal static class Screenshots
         }
 
         Console.Error.WriteLine($"[LOADER][INFO] screenshot.requested trigger={trigger}");
-        VulkanVideoPresenter.RequestFrameCapture(CapturedCallback);
+        PresenterFrameCapture.RequestFrameCapture(CapturedCallback);
     }
 
     internal static void DeliverCompleted()
@@ -79,7 +79,7 @@ internal static class Screenshots
         var handle = GCHandle.Alloc(pixels, GCHandleType.Pinned);
         try
         {
-            var directory = Path.Combine(SharpEmuPaths.DataRoot, "user", "screenshots", name);
+            var directory = Path.Combine(SharpEmu.Logging.SharpEmuPaths.DataRoot, "user", "screenshots", name);
             Directory.CreateDirectory(directory);
             var path = UniquePath(directory, $"{name}_{takenAt:yyyy-MM-dd_HH-mm-ss}");
             using var pixmap = new SKPixmap(info, handle.AddrOfPinnedObject(), frame.Width * 4);

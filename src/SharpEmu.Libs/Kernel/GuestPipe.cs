@@ -175,12 +175,21 @@ internal sealed class GuestPipe
             Interlocked.Increment(ref _activityVersion);
             Monitor.PulseAll(_activityGate);
         }
+
+        // poll/select/kevent waiters read pipe readiness through the descriptor core.
+        KernelEventQueueCompatExports.NotifyAllDescriptorsChanged();
     }
 }
 
+/// <summary>
+/// One descriptor over guest pipes: a pipe(2) end has one of the two, a socketpair end both.
+/// Writes never block: the buffer grows instead of stopping at the kernel's pipe capacity
+/// (deviations.md). A blocking read waits until data arrives or every writer is closed.
+/// </summary>
 internal sealed class GuestPipeEndStream(GuestPipe? readPipe, GuestPipe? writePipe) : Stream
 {
     private int _disposed;
+    private long _transferred;
 
     public GuestPipe? ReadPipe { get; } = readPipe;
 
@@ -196,9 +205,11 @@ internal sealed class GuestPipeEndStream(GuestPipe? readPipe, GuestPipe? writePi
 
     public override long Length => throw new NotSupportedException();
 
+    // The I/O cores trace the offset around each transfer; a pipe has none, so this is
+    // the byte count moved through this end.
     public override long Position
     {
-        get => throw new NotSupportedException();
+        get => Interlocked.Read(ref _transferred);
         set => throw new NotSupportedException();
     }
 
@@ -209,7 +220,13 @@ internal sealed class GuestPipeEndStream(GuestPipe? readPipe, GuestPipe? writePi
             throw new NotSupportedException();
         }
 
-        return ReadPipe.Read(buffer.AsSpan(offset, count), nonBlocking: false, out var read) == GuestPipeReadOutcome.Data ? read : 0;
+        if (ReadPipe.Read(buffer.AsSpan(offset, count), nonBlocking: false, out var read) != GuestPipeReadOutcome.Data)
+        {
+            return 0;
+        }
+
+        Interlocked.Add(ref _transferred, read);
+        return read;
     }
 
     public override void Write(byte[] buffer, int offset, int count)
@@ -218,6 +235,8 @@ internal sealed class GuestPipeEndStream(GuestPipe? readPipe, GuestPipe? writePi
         {
             throw new IOException("The pipe has no reader.");
         }
+
+        Interlocked.Add(ref _transferred, count);
     }
 
     public override void Flush()

@@ -47,8 +47,6 @@ public static class SaveDataDialogExports
     private const int ModeList = 1;
     private const int ModeUserMessage = 2;
     private const int ModeSystemMessage = 3;
-    private const int ModeProgressBar = 5;
-    private const int ButtonTypeNone = 2;
     private const int SystemMessageProgress = 5;
     private const int DispTypeSave = 1;
     private const int DispTypeLoad = 2;

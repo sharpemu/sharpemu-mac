@@ -250,7 +250,7 @@ public struct BridgeEvent
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
-internal unsafe struct BridgeControllerGuid : IEquatable<BridgeControllerGuid>
+public unsafe struct BridgeControllerGuid : IEquatable<BridgeControllerGuid>
 {
     public const int Length = 32;
 
