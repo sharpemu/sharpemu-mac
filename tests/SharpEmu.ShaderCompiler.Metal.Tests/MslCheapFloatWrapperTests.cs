@@ -43,7 +43,18 @@ public sealed class MslCheapFloatWrapperTests
             new Gen5MslCodegenOptions { CheapFloatWrappers = false }), error);
         Assert.Contains("(bits & 0x7F800000u) == 0u", cheap.Source);
         Assert.DoesNotContain("sharpemu_invalid_nan_f32(", Body(cheap.Source));
-        Assert.Contains("sharpemu_invalid_nan_f32(", Body(before.Source));
+        if (name == "log")
+        {
+            // V_LOG_F32 lowers to sharpemu_log2_f32 (upstream's polynomial, which handles the
+            // flush and the ISA's NaN itself) in both forms; the wrapper switch only changes the
+            // shared flush helper, and the device run below still compares the two.
+            Assert.Contains("sharpemu_log2_f32(", Body(cheap.Source));
+            Assert.Contains("sharpemu_log2_f32(", Body(before.Source));
+        }
+        else
+        {
+            Assert.Contains("sharpemu_invalid_nan_f32(", Body(before.Source));
+        }
         Assert.DoesNotContain("(bits & 0x7F800000u) == 0u", before.Source);
 
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")

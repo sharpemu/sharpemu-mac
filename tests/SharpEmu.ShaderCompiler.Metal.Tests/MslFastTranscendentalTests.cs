@@ -8,7 +8,8 @@ using Xunit.Abstractions;
 
 namespace SharpEmu.ShaderCompiler.Metal.Tests;
 
-// V_EXP_F32 and V_LOG_F32 lower to metal::fast:: exp2 and log2 around the same denormal
+// V_EXP_F32 lowers to metal::fast::exp2 (V_LOG_F32 to upstream's polynomial, sharpemu_log2_f32), and
+// this sweep still compares the fast and precise exp2 and log2 around the same denormal
 // flush the precise form used. This runs both forms over a sweep on the device and pins
 // that no input changes class, and reports the worst ulp difference per op.
 // V_SIN_F32 and V_COS_F32 stay precise: fast::sin and fast::cos return 0 for an infinite
@@ -49,7 +50,9 @@ kernel void fast_transcendental_test(device uint* b [[buffer(0)]], uint t [[thre
     {
         foreach (var (opcode, expected) in new[]
         {
-            ("VExpF32", "fast::exp2("), ("VLogF32", "fast::log2("),
+            // V_LOG_F32 is upstream's polynomial (sharpemu_log2_f32): exact on powers of two, 1 ulp where
+            // fast::log2 is 3 ulps above 1.0 (Gen5MslNumericSweepTests).
+            ("VExpF32", "fast::exp2("), ("VLogF32", "sharpemu_log2_f32("),
         })
         {
             var instruction = new Gen5ShaderInstruction(

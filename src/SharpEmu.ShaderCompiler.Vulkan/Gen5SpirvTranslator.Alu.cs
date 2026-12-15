@@ -846,7 +846,11 @@ public static partial class Gen5SpirvTranslator
                     break;
                 }
                 // VOP3 0x140 / VOP2 0x06. The shared decoder keeps the PS5's gfx1013 names
-                // (V_MAD_LEGACY_F32 / V_MAC_LEGACY_F32); upstream calls them VFmaLegacyF32 / VFmacLegacyF32.
+                // (V_MAD_LEGACY_F32 / V_MAC_LEGACY_F32); upstream calls them VFmaLegacyF32 / VFmacLegacyF32
+                // and fused them (gfx10.3 reading). On gfx10.1, the console's family, they round the
+                // product before the add, measured on gfx1010 hardware: (1 + 2^-12)^2 - 1 is 2^-11, not
+                // 2^-11 + 2^-24. The denormal addend, product and result flush to a zero of their sign in
+                // every FLOAT_MODE. The MSL translator lowers them the same way (EmitLegacyMultiply).
                 case "VMadLegacyF32":
                 case "VMacLegacyF32":
                 {
@@ -855,11 +859,11 @@ public static partial class Gen5SpirvTranslator
                     var acc = instruction.Opcode == "VMadLegacyF32" ? GetFloatSource(instruction, 2)
                         : ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadV(destination)));
                     acc = EmitFlushF32DenormToSignedZero(acc);
-                    var fused = Ext(50, _floatType, a, b, acc);
                     // A zero legacy product contributes +0, including when the other factor is NaN.
-                    var sumWithZero = SelectU(HasZeroExponent(acc), UInt(0), Bitcast(_uintType, acc));
-                    result = EmitFloatResult(instruction, Bitcast(_floatType, SelectU(
-                        HasZeroProduct(a, b), sumWithZero, Bitcast(_uintType, fused))));
+                    var product = Bitcast(_floatType, SelectU(HasZeroProduct(a, b), UInt(0),
+                        Bitcast(_uintType, EmitPreciseFloat(SpirvOp.FMul, a, b))));
+                    var sum = EmitPreciseFloat(SpirvOp.FAdd, EmitFlushF32DenormToSignedZero(product), acc);
+                    result = EmitFloatResult(instruction, EmitFlushF32DenormToSignedZero(sum));
                     break;
                 }
                 case "VMadF32":
