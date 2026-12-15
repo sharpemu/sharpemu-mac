@@ -250,8 +250,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             case GpuRemoteMessage.ShaderHeader:
             {
-                var message = GpuSplitWire.Read<ShaderHeaderMessage>(payload);
-                AgcBackendServices.MirrorShaderHeader(message.CodeAddress, message.HeaderAddress);
+                var snapshot = SplitConvert.ShaderSnapshotFromWire(payload, out var code);
+                AgcBackendServices.MirrorShaderSnapshot(code, snapshot);
                 break;
             }
 
@@ -266,9 +266,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             case GpuRemoteMessage.FusedProgram:
             {
-                var message = GpuSplitWire.Read<FusedProgramMessage>(payload);
+                var descriptor = SplitConvert.FusedDescriptorFromWire(payload, out var message);
                 Gen5ShaderTranslator.MirrorFusedProgram(
-                    _space!, message.Entry, message.EntryHeader, message.Continuation, message.ContinuationHeader);
+                    _space!, message.Entry, message.EntryHeader, message.Continuation, message.ContinuationHeader, descriptor);
                 break;
             }
 

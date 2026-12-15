@@ -264,11 +264,36 @@ public struct CpuWriteMessage
     public ulong Size;
 }
 
+/// <summary>
+/// One registration of the shader-header table with the descriptor snapshot the guest process captured while
+/// sceAgcCreateShader ran (the guest may reuse the descriptor's memory afterwards). Followed by
+/// <see cref="HeaderLength"/> header bytes, <see cref="SemanticsLength"/> input-semantic dwords and
+/// <see cref="DirectOffsetsLength"/> direct-resource offsets (u16), back to back.
+/// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct ShaderHeaderMessage
 {
     public ulong CodeAddress;
     public ulong HeaderAddress;
+    public uint CodeSizeBytes;
+    public uint ScratchDwords;
+    public uint InputSemanticsCount;
+    public uint DirectResourceCount;
+    /// <summary><see cref="ShaderHeaderFlags"/>.</summary>
+    public uint Flags;
+    public uint HeaderLength;
+    public uint SemanticsLength;
+    public uint DirectOffsetsLength;
+}
+
+[Flags]
+public enum ShaderHeaderFlags : uint
+{
+    None = 0,
+    HasUserData = 1 << 0,
+    UserDataReadable = 1 << 1,
+    /// <summary>The direct-resource offset table was read (it may be empty); clear: unreadable or absent.</summary>
+    HasDirectOffsets = 1 << 2,
 }
 
 /// <summary>What sceAgcDriverSetTFRing and sceAgcDriverSetHsOffchipParam set (TessellationRings).</summary>
@@ -281,7 +306,11 @@ public struct TessellationRingsMessage
     public uint OffchipParameter;
 }
 
-/// <summary>A fused program registered (all four set) or unregistered (only <see cref="Entry"/> set).</summary>
+/// <summary>
+/// A fused program registered (all four addresses set, with the descriptor values its registering call captured) or
+/// unregistered (only <see cref="Entry"/> set, the rest zero). A registration is followed by
+/// <see cref="EntryShRegisterCount"/> dwords of the entry's SH register pairs.
+/// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct FusedProgramMessage
 {
@@ -289,6 +318,22 @@ public struct FusedProgramMessage
     public ulong EntryHeader;
     public ulong Continuation;
     public ulong ContinuationHeader;
+    public ulong OriginalEntryAddress;
+    public uint EntrySizeBytes;
+    public uint ContinuationSizeBytes;
+    public uint ContinuationScratchDwords;
+    /// <summary><see cref="FusedProgramFlags"/>.</summary>
+    public uint Flags;
+    public uint EntryShRegisterCount;
+    public uint Reserved;
+}
+
+[Flags]
+public enum FusedProgramFlags : uint
+{
+    None = 0,
+    HasContinuationScratch = 1 << 0,
+    HasEntryShRegisters = 1 << 1,
 }
 
 [StructLayout(LayoutKind.Sequential)]

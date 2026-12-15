@@ -28,6 +28,7 @@ internal static class Mtl
     public const ulong TextureType2DArray = 3;
     public const ulong TextureType2DMultisample = 4;
     public const ulong TextureTypeCube = 5;
+    public const ulong TextureTypeCubeArray = 6;
     public const ulong TextureType3D = 7;
     public const ulong TextureType2DMultisampleArray = 8;
 

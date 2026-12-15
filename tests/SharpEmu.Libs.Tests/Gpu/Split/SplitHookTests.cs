@@ -184,8 +184,12 @@ public sealed class SplitHookTests : IDisposable
         var memory = new FakeCpuMemory(0x1000, 0x1000);
         var context = new CpuContext(memory, Generation.Gen5);
         var reported = new List<(ulong, ulong, ulong, ulong)>();
-        Gen5ShaderTranslator.FusedProgramObserver = (entry, header, continuation, continuationHeader) =>
+        var descriptors = new List<FusedProgramDescriptor?>();
+        Gen5ShaderTranslator.FusedProgramObserver = (entry, header, continuation, continuationHeader, descriptor) =>
+        {
             reported.Add((entry, header, continuation, continuationHeader));
+            descriptors.Add(descriptor);
+        };
 
         Gen5ShaderTranslator.RegisterFusedProgram(context, 0x1000, 0x1100, 0x2000, 0x2100);
         Assert.Equal(new[] { (0x1000ul, 0x1100ul, 0x2000ul, 0x2100ul) }, Gen5ShaderTranslator.SnapshotFusedPrograms(memory));
@@ -193,6 +197,9 @@ public sealed class SplitHookTests : IDisposable
         Assert.False(Gen5ShaderTranslator.UnregisterFusedProgram(context, 0x1000));
         Assert.Empty(Gen5ShaderTranslator.SnapshotFusedPrograms(memory));
         Assert.Equal(new[] { (0x1000ul, 0x1100ul, 0x2000ul, 0x2100ul), (0x1000ul, 0ul, 0ul, 0ul) }, reported);
+        // The registration reports the descriptor values its call captured (the split sends them); the unregistration none.
+        Assert.NotNull(descriptors[0]);
+        Assert.Null(descriptors[1]);
     }
 
     [Fact]

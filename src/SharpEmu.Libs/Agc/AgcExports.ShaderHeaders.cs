@@ -98,13 +98,23 @@ public static partial class AgcExports
             .ToArray();
 
     // A mirrored registration is a registration in the GPU process: programs kept across draws
-    // (ShaderHeaderRegistry.Registrations) must look their headers up again. The guest process captured its own
-    // snapshot when sceAgcCreateShader ran; only the address crosses the split, so this process captures again on first
-    // use (GetShaderSnapshot), from guest memory as it is then.
+    // (ShaderHeaderRegistry.Registrations) must look their headers up again. This address-only form captures on first
+    // use (GetShaderSnapshot), from guest memory as it is then, which a title that reuses the descriptor's memory
+    // defeats: the split sends the guest process's own snapshot instead (MirrorShaderSnapshot).
     internal static void MirrorShaderHeader(ulong codeAddress, ulong headerAddress)
     {
         _mirroredShaderHeaders[codeAddress] = headerAddress;
         _shaderHeadersByCode.TryRemove(codeAddress, out _);
+        Gpu.Pipelines.ShaderHeaderRegistry.NoteRegistration();
+    }
+
+    // The split's GPU process with the guest process's own snapshot (GpuSplit's ShaderHeader record): the entry is
+    // final, so no capture from this process's view of guest memory happens later.
+    internal static void MirrorShaderSnapshot(ulong codeAddress, ShaderDescriptorSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        _mirroredShaderHeaders.TryRemove(codeAddress, out _);
+        _shaderHeadersByCode[codeAddress] = snapshot;
         Gpu.Pipelines.ShaderHeaderRegistry.NoteRegistration();
     }
 }

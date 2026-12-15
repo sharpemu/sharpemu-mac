@@ -46,6 +46,11 @@ Revision 13 adds the `AllocateFlipId` reverse call and `ReserveFlipRequest.Alloc
 posted flips (`SHARPEMU_METAL_V2_ASYNC_FLIP`). The request record grows by eight bytes, so a revision-12 peer is
 refused on attach and in the hello exchange; both processes must use revision 13.
 
+Revision 16 makes the `ShaderHeader` and `FusedProgram` records carry the descriptor snapshots A captured when the guest
+registered the shader (below). The guest owns a shader's descriptors only for the registering call (UFC 6 builds them
+on its stack), so B must not read them from guest memory later. Both records grow and gain variable-length tails, so a
+revision-15 peer is refused on attach and in the hello exchange; both processes must use revision 16.
+
 ### Start
 
 | Record | Fields | Semantics |
@@ -63,8 +68,8 @@ fused program.
 | `SubmitCommandStream` | queue, address, dwordCount, submissionId, viewLogSequence | B first `GuestReplica.Sync(viewLogSequence)`, then `SubmitCommandStream`. |
 | `FlipRequest` | videoOutHandle, displayBufferIndex, address, width, height, pitch, hdrRequested, flipRequestId | `TrySubmitGuestImage`. A takes it as accepted when it sends; a refusal comes back as a `FlipEvent(Refused)` record, which A applies as `MarkFlipPresented` (the order against the export's own `CompleteFlip` does not matter). |
 | `CpuWrite` | address, size | A managed write that has landed, only for ranges the GPU-interest summary marks. B calls its stores' `MarkCpuWriteLanded` in ring order, before any later submission. |
-| `ShaderHeader` | codeAddress, headerAddress | Mirrors `AgcExports._shaderHeadersByCode` into B (lookups stay local in B). |
-| `FusedProgram` | entry, entryHeader, continuation, continuationHeader (zeros: unregistered) | Mirrors `Gen5ShaderTranslator`'s fused-program registry, which B's command streams read, keyed by B's address space. |
+| `ShaderHeader` | codeAddress, headerAddress, code size, scratch dwords, input-semantics count, direct-resource count, flags (has user data, user data readable, has direct offsets), table lengths + the 0x60 header bytes, input-semantic dwords, direct-resource offsets (u16) | Mirrors `AgcExports._shaderHeadersByCode` into B (lookups stay local in B) with A's `ShaderDescriptorSnapshot` (`AgcBackendServices.MirrorShaderSnapshot`): B never captures a descriptor from guest memory. A sends the snapshot its table holds when the registration is reported; a later registration of the same code sends its own. Encoded by `SplitConvert.ToWire`, a length mismatch is refused (`InvalidDataException`). |
+| `FusedProgram` | entry, entryHeader, continuation, continuationHeader (zeros: unregistered), original entry address, entry and continuation sizes, continuation scratch dwords, flags (scratch present, SH registers present), register count + the entry's SH register pairs | Mirrors `Gen5ShaderTranslator`'s fused-program registry, which B's command streams read, keyed by B's address space, with the `FusedProgramDescriptor` the registering call captured. An unregistration carries no descriptor. |
 | `Control` | EnsureStarted(w,h), HideSplashScreen, RequestClose, CountShaderCompilation, TextInput(on) | One-way calls of `IGuestGpuBackend`. RequestClose also requests B's session shutdown. TextInput follows A's `SystemDialogInput.WantsText` (the IME keyboard is up): B's window then turns key presses into typed text. |
 | `HostFrame` | width, height, total, offset + piece | `Submit` of a CPU frame (splash, video), in pieces of 256 KiB written back to back. |
 | `OverlayLayer` | id, visible, revision, surface size, place, size, total, offset + piece | An in-game overlay layer (IME keyboard, save data list) A painted for B's drawable (`SplitOverlayLayerSender`), in pieces of 256 KiB written back to back; visible 0 hides it. B's presenter draws it over every frame (`RemoteOverlayLayers` is its `OverlayLayerOutput.Source`). |

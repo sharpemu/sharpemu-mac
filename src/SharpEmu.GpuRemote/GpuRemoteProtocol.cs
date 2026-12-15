@@ -25,8 +25,10 @@ public static class GpuRemoteProtocol
     /// (the Metal host's posted flip captures).
     /// 14: <see cref="GpuRemoteMessage.SubmitCommandBytes"/> and <see cref="SubmitCommandStreamMessage.CopiedBytes"/>
     /// (a graphics submission's root buffer as it was at submit).
-    /// 15: <see cref="SplitStartMessage.ArenaAddress"/> (the guest allocator arena moves when its address is taken).</remarks>
-    public const uint Version = 15;
+    /// 15: <see cref="SplitStartMessage.ArenaAddress"/> (the guest allocator arena moves when its address is taken).
+    /// 16: <see cref="ShaderHeaderMessage"/> and <see cref="FusedProgramMessage"/> carry the descriptor snapshots the
+    /// guest process captured at registration, so the GPU process never reads a descriptor the guest has reused.</remarks>
+    public const uint Version = 16;
 
 }
 

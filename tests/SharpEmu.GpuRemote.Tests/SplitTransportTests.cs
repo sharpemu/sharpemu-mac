@@ -224,6 +224,9 @@ public sealed unsafe class SplitTransportTests
         Assert.Equal(32, sizeof(SpanRequest));
         Assert.Equal(48, sizeof(OverlayLayerMessage));
         Assert.Equal(8, sizeof(OverlaySurfaceMessage));
+        // Protocol 16: the descriptor snapshots' fixed parts (their tables follow the record).
+        Assert.Equal(48, sizeof(ShaderHeaderMessage));
+        Assert.Equal(64, sizeof(FusedProgramMessage));
         Assert.True(sizeof(InputMessage) < 512);
     }
 

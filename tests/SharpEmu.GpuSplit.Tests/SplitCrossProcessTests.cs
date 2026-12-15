@@ -60,11 +60,8 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
             var address = guest.Address;
             memory.Register(address, SharedGuestMemory.ViewBytes, ReadWrite);
             *guest.Pointer(0) = Marker;
-            Assert.True(session.Writer.Write(GpuRemoteMessage.ShaderHeader, new ShaderHeaderMessage { CodeAddress = 0x100, HeaderAddress = 0x200 }));
-            Assert.True(session.Writer.Write(GpuRemoteMessage.FusedProgram, new FusedProgramMessage
-            {
-                Entry = 0x300, EntryHeader = 0x400, Continuation = 0x500, ContinuationHeader = 0x600,
-            }));
+            session.SendShaderHeader(0x100, SplitInProcessTests.TestSnapshot(0x200, fill: 0x5A));
+            session.SendFusedProgram(0x300, 0x400, 0x500, 0x600, new SharpEmu.ShaderCompiler.FusedProgramDescriptor(0x40, 0x80, 12, 0x700, [0x10u, 0xAAu]));
 
             // The probe: a watch, every video-out question, a flip, an interrupt, a key, a read.
             var backend = session.Backend;

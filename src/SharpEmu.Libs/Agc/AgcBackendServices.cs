@@ -31,6 +31,24 @@ public static class AgcBackendServices
     public static void MirrorShaderHeader(ulong codeAddress, ulong headerAddress) =>
         AgcExports.MirrorShaderHeader(codeAddress, headerAddress);
 
+    /// <summary>
+    /// The descriptor snapshot sceAgcCreateShader captured for <paramref name="codeAddress"/> in this process: what the
+    /// two-process split sends with a <see cref="ShaderHeaderObserver"/> report, since the guest may reuse the
+    /// descriptor's memory once the call returns.
+    /// </summary>
+    public static bool TryGetShaderSnapshot(ulong codeAddress, out Gpu.Pipelines.ShaderDescriptorSnapshot snapshot)
+    {
+        snapshot = AgcExports.GetShaderSnapshot(codeAddress)!;
+        return snapshot is not null;
+    }
+
+    /// <summary>
+    /// The GPU process's side of a registration that carries its snapshot: the entry is the guest process's capture,
+    /// and nothing reads the guest descriptor again.
+    /// </summary>
+    public static void MirrorShaderSnapshot(ulong codeAddress, Gpu.Pipelines.ShaderDescriptorSnapshot snapshot) =>
+        AgcExports.MirrorShaderSnapshot(codeAddress, snapshot);
+
     public static ulong? ParseOptionalHexAddress(string? value) =>
         AgcExports.ParseOptionalHexAddress(value);
 

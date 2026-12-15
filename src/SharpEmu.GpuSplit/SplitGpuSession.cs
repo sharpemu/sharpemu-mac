@@ -12,6 +12,7 @@ using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Host.MacOS;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.Psml;
@@ -251,11 +252,10 @@ public sealed class SplitGpuSession : IDisposable
     // what they hold already; a registration racing the snapshot arrives twice, which is harmless.
     private void InstallGlobals()
     {
-        AgcBackendServices.ShaderHeaderObserver = (code, header) =>
-            Writer.Write(GpuRemoteMessage.ShaderHeader, new ShaderHeaderMessage { CodeAddress = code, HeaderAddress = header });
+        AgcBackendServices.ShaderHeaderObserver = SendShaderHeader;
         foreach (var (code, header) in AgcBackendServices.SnapshotShaderHeaders())
         {
-            _ = Writer.Write(GpuRemoteMessage.ShaderHeader, new ShaderHeaderMessage { CodeAddress = code, HeaderAddress = header });
+            SendShaderHeader(code, header);
         }
 
         TessellationRings.Observer = SendTessellationRings;
@@ -266,7 +266,11 @@ public sealed class SplitGpuSession : IDisposable
         {
             foreach (var (entry, entryHeader, continuation, continuationHeader) in Gen5ShaderTranslator.SnapshotFusedPrograms(guest))
             {
-                SendFusedProgram(entry, entryHeader, continuation, continuationHeader);
+                // A program unregistered since the snapshot has no descriptor left; its unregistration follows.
+                if (Gen5ShaderTranslator.TryGetFusedProgramDescriptor(guest, entry, out var descriptor))
+                {
+                    SendFusedProgram(entry, entryHeader, continuation, continuationHeader, descriptor);
+                }
             }
         }
 
@@ -341,14 +345,32 @@ public sealed class SplitGpuSession : IDisposable
         }
     }
 
-    private void SendFusedProgram(ulong entry, ulong entryHeader, ulong continuation, ulong continuationHeader) =>
-        _ = Writer.Write(GpuRemoteMessage.FusedProgram, new FusedProgramMessage
+    // The registration's captured descriptor values travel with the addresses: the guest owns its descriptors only for
+    // the registering call, so the GPU process must not read them from guest memory (UFC 6 builds them on its stack).
+    internal void SendFusedProgram(ulong entry, ulong entryHeader, ulong continuation, ulong continuationHeader,
+        FusedProgramDescriptor? descriptor) =>
+        _ = Writer.Write(GpuRemoteMessage.FusedProgram,
+            SplitConvert.ToWire(entry, entryHeader, continuation, continuationHeader, descriptor));
+
+    // A registration crosses with the snapshot sceAgcCreateShader captured in this process, for the same reason. The
+    // observer runs right after the table took the snapshot; a later registration of the same code replaced it and
+    // sends its own record, so a header that no longer matches is left to it.
+    internal void SendShaderHeader(ulong code, ulong header)
+    {
+        if (!AgcBackendServices.TryGetShaderSnapshot(code, out var snapshot))
         {
-            Entry = entry,
-            EntryHeader = entryHeader,
-            Continuation = continuation,
-            ContinuationHeader = continuationHeader,
-        });
+            throw new InvalidOperationException(
+                $"Shader header 0x{header:X16} of code 0x{code:X16} was reported without its descriptor snapshot.");
+        }
+
+        if (snapshot.HeaderAddress == header)
+        {
+            SendShaderHeader(code, snapshot);
+        }
+    }
+
+    internal void SendShaderHeader(ulong code, ShaderDescriptorSnapshot snapshot) =>
+        _ = Writer.Write(GpuRemoteMessage.ShaderHeader, SplitConvert.ToWire(code, snapshot));
 
     /// <summary>Window options configured after the start.</summary>
     public void SendVideoOptions(HostVideoOptions options)

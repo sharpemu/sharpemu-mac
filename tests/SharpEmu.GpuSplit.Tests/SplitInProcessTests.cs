@@ -9,6 +9,7 @@ using SharpEmu.HLE.Host;
 using SharpEmu.Host.MacOS;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Overlay;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.VideoOut;
@@ -545,14 +546,9 @@ public sealed unsafe class SplitInProcessTests
         frame[^1] = 0xA5;
         backend.Submit(frame, 600, 400);
         split.Session.SendVideoOptions(new HostVideoOptions { Width = 2560, Height = 1440 });
-        Assert.True(split.Session.Writer.Write(GpuRemoteMessage.ShaderHeader, new ShaderHeaderMessage { CodeAddress = 0xC0DE_0000, HeaderAddress = 0xC0DE_1000 }));
-        Assert.True(split.Session.Writer.Write(GpuRemoteMessage.FusedProgram, new FusedProgramMessage
-        {
-            Entry = 0xF00D_0000,
-            EntryHeader = 0xF00D_1000,
-            Continuation = 0xF00D_2000,
-            ContinuationHeader = 0xF00D_3000,
-        }));
+        split.Session.SendShaderHeader(0xC0DE_0000, TestSnapshot(0xC0DE_1000, fill: 0x5A));
+        split.Session.SendFusedProgram(0xF00D_0000, 0xF00D_1000, 0xF00D_2000, 0xF00D_3000,
+            new FusedProgramDescriptor(0x40, 0x80, 12, 0xF00D_4000, [0x10u, 0xAAu]));
         Assert.Equal(IdleOutcome.Completed, backend.SubmitDone(null!));
 
         Assert.Equal(new[] { "start 1280x720", "hide-splash", "count-shader", "frame 600x400 960000" }, split.Backend.Calls.Take(4));
@@ -614,6 +610,83 @@ public sealed unsafe class SplitInProcessTests
         backend.RequestClose();
         Wait.Until(() => split.Backend.Calls.Contains("close"), "the close");
         HostSessionControl.ResetShutdownRequest();
+    }
+
+    // A descriptor snapshot as sceAgcCreateShader captures it: a 0x60-byte header and the tables behind it.
+    internal static ShaderDescriptorSnapshot TestSnapshot(ulong headerAddress, byte fill)
+    {
+        var header = Enumerable.Repeat(fill, ShaderDescriptorSnapshot.HeaderStructBytes).ToArray();
+        return new ShaderDescriptorSnapshot(headerAddress, 0x180, 6, 3, [0x11u, 0x22u, 0x33u], true, 2, [0x8, 0x14], header);
+    }
+
+    // The title may overwrite a descriptor once its registering call returns (UFC 6 builds them on its stack): the
+    // GPU process works from the snapshot A captured then, not from guest memory as it is when B first needs it.
+    [MacOSFact]
+    public void DescriptorSnapshotsCrossWithTheirRegistrationsAndOutliveTheGuestBytes()
+    {
+        using var split = new InProcessSplit();
+        var backend = split.Session.Backend;
+        split.GuestMemory.Register(split.Guest.Address, SharedGuestMemory.ViewBytes, ReadWrite);
+        var space = split.Host.AddressSpace!;
+        var headerAddress = split.Guest.Address + 0x200;
+        var guestHeader = new Span<byte>((byte*)headerAddress, ShaderDescriptorSnapshot.HeaderStructBytes);
+        guestHeader.Fill(0x77);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(guestHeader[0x44..], 0x40); // the code size: 0x40 bytes
+        Assert.True(ShaderDescriptorSnapshot.TryCapture(space, headerAddress, out var created));
+        Assert.Equal(0x40u, created.CodeSizeBytes);
+
+        // The guest reuses the descriptor's memory before the GPU process looks the shader up.
+        guestHeader.Fill(0x99);
+        const ulong code = 0xC0DE_8000;
+        split.Session.SendShaderHeader(code, created);
+        var fused = new FusedProgramDescriptor(0x40, 0x80, null, 0xF00D_9000, [0x10u, 0xAAu, 0x11u, 0xBBu]);
+        split.Session.SendFusedProgram(0xF00D_8000, headerAddress, 0xF00D_A000, headerAddress + 0x100, fused);
+        Assert.Equal(IdleOutcome.Completed, backend.SubmitDone(null!));
+
+        Assert.True(ShaderDescriptorSnapshot.TryCapture(space, headerAddress, out var now));
+        Assert.Equal(0x99, now.HeaderBytes[0]);
+        Assert.True(AgcBackendServices.TryGetShaderSnapshot(code, out var mirrored));
+        Assert.Equal(created.HeaderBytes, mirrored.HeaderBytes);
+        Assert.Equal(0x40u, mirrored.CodeSizeBytes);
+        Assert.Equal(headerAddress, mirrored.HeaderAddress);
+        Assert.Equal(created.InputSemantics, mirrored.InputSemantics);
+        Assert.Equal(created.DirectResourceOffsets, mirrored.DirectResourceOffsets);
+        Assert.Equal(
+            (created.ScratchDwords, created.InputSemanticsCount, created.HasUserData, created.DirectResourceCount, created.UserDataReadable),
+            (mirrored.ScratchDwords, mirrored.InputSemanticsCount, mirrored.HasUserData, mirrored.DirectResourceCount, mirrored.UserDataReadable));
+
+        Assert.True(Gen5ShaderTranslator.TryGetFusedProgramDescriptor(space, 0xF00D_8000, out var program));
+        Assert.Equal((0x40u, 0x80u, (uint?)null, 0xF00D_9000ul), (program.EntrySizeBytes, program.ContinuationSizeBytes,
+            program.ContinuationScratchDwords, program.OriginalEntryAddress));
+        Assert.Equal(fused.EntryShRegisters, program.EntryShRegisters);
+
+        // An unregistration carries no descriptor.
+        split.Session.SendFusedProgram(0xF00D_8000, 0, 0, 0, null);
+        Assert.Equal(IdleOutcome.Completed, backend.SubmitDone(null!));
+        Assert.False(Gen5ShaderTranslator.TryGetFusedProgramDescriptor(space, 0xF00D_8000, out _));
+    }
+
+    [Fact]
+    public void DescriptorRecordsRoundTripAndRefuseAMalformedLength()
+    {
+        var snapshot = TestSnapshot(0x1234_0000, fill: 0x3C) with { DirectResourceOffsets = null, UserDataReadable = false };
+        var payload = SplitConvert.ToWire(0xABCD_0000, snapshot);
+        var back = SplitConvert.ShaderSnapshotFromWire(payload, out var code);
+        Assert.Equal(0xABCD_0000ul, code);
+        Assert.Equal(snapshot.HeaderBytes, back.HeaderBytes);
+        Assert.Equal(snapshot.InputSemantics, back.InputSemantics);
+        Assert.Null(back.DirectResourceOffsets);
+        Assert.False(back.UserDataReadable);
+        Assert.Throws<InvalidDataException>(() => SplitConvert.ShaderSnapshotFromWire(payload.AsSpan(0, payload.Length - 1), out _));
+
+        var registers = SplitConvert.ToWire(1, 2, 3, 4, new FusedProgramDescriptor(5, 6, 7, 8, null));
+        var descriptor = SplitConvert.FusedDescriptorFromWire(registers, out var header);
+        Assert.Equal((1ul, 2ul, 3ul, 4ul), (header.Entry, header.EntryHeader, header.Continuation, header.ContinuationHeader));
+        Assert.Equal((5u, 6u, (uint?)7u, 8ul), (descriptor!.EntrySizeBytes, descriptor.ContinuationSizeBytes,
+            descriptor.ContinuationScratchDwords, descriptor.OriginalEntryAddress));
+        Assert.Null(descriptor.EntryShRegisters);
+        Assert.Null(SplitConvert.FusedDescriptorFromWire(SplitConvert.ToWire(1, 0, 0, 0, null), out _));
+        Assert.Throws<InvalidDataException>(() => SplitConvert.FusedDescriptorFromWire([.. registers, 0, 0, 0, 0], out _));
     }
 
     [MacOSFact]
