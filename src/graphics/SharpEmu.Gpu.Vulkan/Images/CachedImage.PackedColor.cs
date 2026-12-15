@@ -1,14 +1,31 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
+using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Pipelines;
+using SharpEmu.Gpu.Vulkan.Scheduling;
+using SharpEmu.Gpu.Vulkan.Presentation;
 
-namespace SharpEmu.Libs.Gpu.Images;
+namespace SharpEmu.Gpu.Vulkan.Images;
 
 internal sealed record PackedColorBinding(CachedImage Title, CachedImage Proxy, PackedColorTarget Encoding,
-    ImageView Attachment, ImageView PackedStorage, ImageView ProxyStorage, SubresourceRange Range, uint FirstSlice)
+    ImageView Attachment, ImageView PackedStorage, ImageView ProxyStorage, SubresourceRange Range, uint FirstSlice) : IPackedColorAttachment
 {
     internal SpirvImageDim Dimension => Title.Backing.ImageType switch
     {
@@ -18,12 +35,13 @@ internal sealed record PackedColorBinding(CachedImage Title, CachedImage Proxy, 
     };
 }
 
-public sealed unsafe partial class CachedImage
+// The shared rendering records carry a cached image as the neutral IAttachmentImage (ColorAttachmentAcquisition.Backing).
+public sealed unsafe partial class CachedImage : IAttachmentImage
 {
     internal ulong ColorProxyBytes { get; private set; }
     internal PackedColorBinding? SyncedColor;
     internal Extent3D SyncedColorExtent;
-    private Dictionary<Format, CachedImage>? _colorProxies;
+    private Dictionary<GpuFormat, CachedImage>? _colorProxies;
     private Dictionary<ImageViewDescription, PackedColorBinding>? _packedBindings;
 
     internal PackedColorBinding PackedAttachment(ImageViewDescription view, PackedColorTarget encoding)
@@ -37,7 +55,7 @@ public sealed unsafe partial class CachedImage
         {
             var desc = ImageDescription.Create();
             desc.Type = Description.Type;
-            desc.Extent = Backing.Extent;
+            desc.Extent = Backing.Extent.ToNeutral();
             desc.Resources = new(Backing.MipLevels, Backing.Layers);
             desc.Samples = Backing.Samples;
             desc.Pitch = Backing.Extent.Width;
@@ -57,16 +75,16 @@ public sealed unsafe partial class CachedImage
         {
             Type = Backing.ImageType switch
             {
-                ImageType.Type1D => ImageViewType.Type1DArray,
-                ImageType.Type3D => ImageViewType.Type3D,
-                _ => ImageViewType.Type2DArray,
+                ImageType.Type1D => GpuImageViewType.Type1DArray,
+                ImageType.Type3D => GpuImageViewType.Type3D,
+                _ => GpuImageViewType.Type2DArray,
             },
             Format = ViewFormatRules.PackedStorageFormat(view.Format),
             BaseLayer = volume ? 0 : view.BaseLayer,
             LayerCount = volume ? 1 : view.LayerCount,
-            Usage = ImageUsageFlags.StorageBit, Mapping = default, MinLod = 0,
+            Usage = GpuImageUsage.StorageBit, Mapping = default, MinLod = 0,
         };
-        var attachment = proxy.GetOrCreateView(view with { Format = encoding.AttachmentFormat, Mapping = default, Usage = ImageUsageFlags.ColorAttachmentBit });
+        var attachment = proxy.GetOrCreateView(view with { Format = encoding.AttachmentFormat, Mapping = default, Usage = GpuImageUsage.ColorAttachmentBit });
         var binding = new PackedColorBinding(this, proxy, encoding, attachment, GetOrCreateView(storage),
             proxy.GetOrCreateView(storage with { Format = encoding.StorageFormat }),
             new(storage.BaseLevel, 1, storage.BaseLayer, storage.LayerCount), volume ? view.BaseLayer : 0);

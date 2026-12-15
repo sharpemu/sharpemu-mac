@@ -1,17 +1,28 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-namespace SharpEmu.Libs.VideoOut;
-
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using Silk.NET.Vulkan;
+using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Pipelines;
+using SharpEmu.Gpu.Vulkan.Scheduling;
+using SharpEmu.Gpu.Vulkan.Presentation;
 
-// This partial gives the read-only and the writable binding of one guest image in a stage one host image. On the GPU a
-// shader that reads an image and writes it in the same dispatch or draw sees one image: an in-place temporal history, a
-// G-buffer read-modify-write or a mip chain built level by level reads what earlier work wrote there. When the image cache
-// serves the two bindings from two host images of that guest image, the read-only one holds a copy that only guest
-// uploads refresh (a reflection history read that way froze and came back, and the reflection flickered).
+namespace SharpEmu.Gpu.Vulkan.Presentation;
+
 internal static unsafe partial class VulkanVideoPresenter
 {
     private sealed partial class RecordingHost

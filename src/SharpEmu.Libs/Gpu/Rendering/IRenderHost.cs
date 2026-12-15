@@ -38,14 +38,26 @@ public readonly record struct ColorAttachmentAcquisition(
     GpuClearColor MetadataClearValue)
 {
     // Upstream types these as the Vulkan image cache's PackedColorBinding and CachedImage, which live in the Vulkan backend
-    // assembly here: the shared recorder only passes them through to RenderingAttachment, so they are backend-owned
-    // objects. Packed is the proxy binding of a packed color format the backend cannot attach directly (null otherwise),
-    // and PackedEncoding its shared part, which the recorder converts the clear with.
-    public object? Packed { get; init; }
-    internal PackedColorTarget? PackedEncoding { get; init; }
+    // assembly here; they implement the neutral interfaces below. Packed is the proxy binding of a packed color format the
+    // backend cannot attach directly (null otherwise); the recorder converts the clear with its Encoding and passes it
+    // through to RenderingAttachment.
+    internal IPackedColorAttachment? Packed { get; init; }
 
     // The image the view belongs to.
-    public object? Backing { get; init; }
+    internal IAttachmentImage? Backing { get; init; }
+}
+
+// A backend's binding of a packed color target through a proxy attachment (upstream's PackedColorBinding): the shared
+// recorder reads only the encoding, to convert the clear value into the proxy's channel order.
+internal interface IPackedColorAttachment
+{
+    PackedColorTarget Encoding { get; }
+}
+
+// A backend image an attachment view belongs to (upstream's CachedImage): passed through the shared recorder to the
+// rendering state for the backend's mixed-sample scope, never read here.
+internal interface IAttachmentImage
+{
 }
 
 public readonly record struct DepthAttachmentAcquisition(GpuImageHandle View, uint Samples, bool MetadataClear);

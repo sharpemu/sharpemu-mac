@@ -942,7 +942,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             for (var index = 0; index < _renderingState.ColorAttachmentCount; index++)
             {
-                if (_renderingState.ColorAttachments[index].Packed is { } packed && packed.Title.Overlaps(address, size))
+                if (_renderingState.ColorAttachments[index].Packed is PackedColorBinding packed && packed.Title.Overlaps(address, size))
                 {
                     return true;
                 }
@@ -1483,7 +1483,7 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = 0; index < targets.Length; index++)
             {
                 var attachment = state.ColorAttachments[index];
-                if (attachment.Backing is not { } real || attachment.Packed is not null)
+                if (attachment.Backing is not CachedImage real || attachment.Packed is not null)
                 {
                     throw SubmissionScheduler.Fatal(
                         $"A mixed-sample scope has no plain color image to substitute: attachment={index} packed={attachment.Packed is not null}.");
@@ -1535,7 +1535,7 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = 0; index < state.ColorAttachmentCount; index++)
             {
                 var attachment = state.ColorAttachments[index];
-                if (attachment.Packed is { } packed)
+                if (attachment.Packed is PackedColorBinding packed)
                 {
                     _imageCache.PackedColors.Prepare(command, packed, state.Width, state.Height, state.Layers, attachment.IsClear);
                     _packAfterDraw = true;
@@ -1671,7 +1671,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _packAfterDraw = false;
                 for (var i = 0; i < completed.ColorAttachmentCount; i++)
-                    if (completed.ColorAttachments[i].Packed is { } packed)
+                    if (completed.ColorAttachments[i].Packed is PackedColorBinding packed)
                         _imageCache.PackedColors.Convert(command, packed, completed.Width, completed.Height, completed.Layers,
                             pack: true, preserveEncoding: !completed.ColorAttachments[i].IsClear);
             }

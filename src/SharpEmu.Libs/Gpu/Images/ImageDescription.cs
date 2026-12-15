@@ -91,6 +91,24 @@ public struct MipLevelLayouts
 {
     private MipLevelLayout[]? _levels;
 
+    // The same table: one shared array (copies of a description share it until a write), or equal levels. Conservative
+    // enough for RenderRecorder's attachment-request identity, which may only answer true when nothing differs.
+    internal readonly bool SameAs(in MipLevelLayouts other)
+    {
+        if (ReferenceEquals(_levels, other._levels)) return true;
+        ReadOnlySpan<MipLevelLayout> left = _levels, right = other._levels;
+        var count = Math.Max(left.Length, right.Length);
+        for (var i = 0; i < count; i++)
+        {
+            var a = i < left.Length ? left[i] : default;
+            var b = i < right.Length ? right[i] : default;
+            if (a.Offset != b.Offset || a.Size != b.Size || a.Pitch != b.Pitch || a.Height != b.Height || a.TailOffset != b.TailOffset)
+                return false;
+        }
+
+        return true;
+    }
+
     // Build a chain with one owned array instead of copying an increasingly long array for
     // every level. Existing value copies and the caller's input remain independent. As with
     // individual indexer writes, levels after the supplied prefix retain their old values.

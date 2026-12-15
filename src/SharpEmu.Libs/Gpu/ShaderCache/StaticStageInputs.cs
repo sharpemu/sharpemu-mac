@@ -388,19 +388,33 @@ internal static class StaticStageInputs
         return bytes;
     }
 
+    // Upstream's RegisteredShader no longer names the descriptor's user-data and input-semantics tables by address; it
+    // carries what was read from them when the shader was created (ShaderDescriptorSnapshot). The relocated header in
+    // the capture holds those tables, so they are captured from it the same way sceAgcCreateShader's registration does.
     private static RegisteredShader Registered(ShaderCodeCapture code, AgcShaderHeader header)
     {
         var bytes = code.Ranges.First(static range => range.Address == HeaderAddress).Bytes;
-        return new RegisteredShader(
+        var registered = new RegisteredShader(
             code.Address,
             HeaderAddress,
             code.CodeSize,
             BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(84)),
-            BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(8)),
-            BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(48)),
             header.InputSemanticCount,
             0,
             0);
+        if (!ShaderDescriptorSnapshot.TryCapture(code.CreateContext().Memory, HeaderAddress, out var snapshot))
+        {
+            return registered;
+        }
+
+        return registered with
+        {
+            InputSemantics = snapshot.InputSemantics,
+            HasUserData = snapshot.HasUserData,
+            UserDataReadable = snapshot.UserDataReadable,
+            DirectResourceCount = snapshot.DirectResourceCount,
+            DirectResourceOffsets = snapshot.DirectResourceOffsets,
+        };
     }
 
     private static bool WithPredictedSpecialization(ref ShaderCorpusRecord record, out string reason)

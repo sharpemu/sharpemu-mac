@@ -233,8 +233,6 @@ public sealed class GraphicsPrewarmList : IDisposable
                 {
                     CodeAddress = 0,
                     HeaderAddress = 0,
-                    UserDataAddress = 0,
-                    InputSemanticsAddress = 0,
                     ContinuationAddress = registered.ContinuationAddress == 0 ? 0 : registered.ContinuationAddress - registered.CodeAddress,
                 },
             });

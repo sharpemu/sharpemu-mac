@@ -239,11 +239,11 @@ public sealed unsafe partial class GuestImageCache
     {
         var clear = neutralClear.ToVk();
         PackedColorBinding? packed = null;
-        if (!_device.SupportsColorAttachment(view.Format.ToVk()) && PackedColorTarget.TryEncoding(view.Format.ToVk()) is { } encoding)
+        if (!_device.SupportsColorAttachment(view.Format.ToVk()) && PackedColorTarget.TryEncoding(view.Format) is { } encoding)
         {
             packed = PackedAttachment(image, view, encoding);
             PackedColors.Prepare(command, packed, extent.Width, extent.Height, view.LayerCount, clear: true);
-            clear = packed.Encoding.ConvertClear(clear);
+            clear = packed.Encoding.ConvertClear(neutralClear).ToVk();
         }
         else
         {

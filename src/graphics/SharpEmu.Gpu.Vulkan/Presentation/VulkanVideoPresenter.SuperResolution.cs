@@ -5,7 +5,7 @@ using System.Diagnostics;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Upscaling;
-using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut.Upscaling;
 using SharpEmu.Gpu.Vulkan.Upscaling;

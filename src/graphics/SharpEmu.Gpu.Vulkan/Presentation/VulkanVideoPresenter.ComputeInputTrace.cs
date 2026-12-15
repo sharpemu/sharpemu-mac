@@ -6,8 +6,25 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Pipelines;
+using SharpEmu.Gpu.Vulkan.Scheduling;
+using SharpEmu.Gpu.Vulkan.Presentation;
 
-namespace SharpEmu.Libs.VideoOut;
+namespace SharpEmu.Gpu.Vulkan.Presentation;
 
 internal static unsafe partial class VulkanVideoPresenter
 {

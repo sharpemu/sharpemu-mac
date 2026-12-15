@@ -360,7 +360,7 @@ public static partial class TileGeometry
                 offset ^= (y << 7) & 0xc00;
                 return offset;
             default:
-                throw SubmissionScheduler.Fatal($"The 4 KiB display tile block does not support this element size: bytes={bytesPerElement}.");
+                throw GpuFatal.Fatal($"The 4 KiB display tile block does not support this element size: bytes={bytesPerElement}.");
         }
     }
 
@@ -445,7 +445,7 @@ public static partial class TileGeometry
                 offset ^= (y << 9) & 0x4000;
                 return offset;
             default:
-                throw SubmissionScheduler.Fatal($"The 64 KiB display tile block does not support this element size: bytes={bytesPerElement}.");
+                throw GpuFatal.Fatal($"The 64 KiB display tile block does not support this element size: bytes={bytesPerElement}.");
         }
     }
 
@@ -504,7 +504,7 @@ public static partial class TileGeometry
                 offset ^= (y << 7) & 0xc00;
                 return offset;
             default:
-                throw SubmissionScheduler.Fatal($"The 4 KiB standard tile block does not support this element size: bytes={bytesPerElement}.");
+                throw GpuFatal.Fatal($"The 4 KiB standard tile block does not support this element size: bytes={bytesPerElement}.");
         }
     }
 
@@ -595,7 +595,7 @@ public static partial class TileGeometry
                 offset ^= (z << 8) & 0xc00;
                 return offset;
             default:
-                throw SubmissionScheduler.Fatal($"The 4 KiB standard volume tile block does not support this element size: bytes={bytesPerElement}.");
+                throw GpuFatal.Fatal($"The 4 KiB standard volume tile block does not support this element size: bytes={bytesPerElement}.");
         }
     }
 

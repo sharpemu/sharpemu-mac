@@ -1504,13 +1504,17 @@ public sealed partial class RenderExecutor
 
     // The color attachments hold fewer samples than the depth attachment (RenderRecorder.AcquireAttachments sets ColorSamples
     // for the same case): the draw shades once per pixel, so its pixel program must not read the sample id.
-    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, ref DrawState state)
+    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, ref DrawState state) =>
+        SampleShadingOf(banks, state.ColorCount != 0 ? state.Colors[0].Resolution.Samples : 0,
+            state.Depth.HasTarget ? state.Depth.Target.Target.Samples : 0);
+
+    // The same from the first bound color's sample count and the depth target's (0 for none), which ProgramInputsOf
+    // derives from the registers alone.
+    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, uint colorSamples, uint depthSamples)
     {
-        var mixed = HasMixedSamples(ref state);
+        var mixed = colorSamples != 0 && depthSamples != 0 && colorSamples < depthSamples;
         var context = banks.Context;
-        var rasterSamples = 1u;
-        if (state.ColorCount != 0) rasterSamples = Math.Max(rasterSamples, state.Colors[0].Resolution.Samples);
-        if (state.Depth.HasTarget) rasterSamples = Math.Max(rasterSamples, state.Depth.Target.Target.Samples);
+        var rasterSamples = Math.Max(1u, Math.Max(colorSamples, depthSamples));
         // PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE is bit 16; PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES is a log2.
         var aaSamples = 1u << Math.Min((int)context.AntialiasingConfig.SampleCountLog2, 4);
         var readsSampleZero = PixelSampleZero.ReadsSampleZero(aaSamples, rasterSamples, mixed, ((context.ScanModeControl1 >> 16) & 1) != 0);
@@ -1520,17 +1524,6 @@ public sealed partial class RenderExecutor
         if (sampleZero != 0 && SharpEmu.HLE.BranchPathCounters.Enabled)
             SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SampleZeroDraws);
         return new DrawSampleShading(mixed, sampleZero);
-    }
-
-    private static bool HasMixedSamples(ref DrawState state)
-    {
-        if (state.ColorCount == 0 || !state.Depth.HasTarget)
-        {
-            return false;
-        }
-
-        var colorSamples = state.Colors[0].Resolution.Samples;
-        return colorSamples != 0 && colorSamples < state.Depth.Target.Target.Samples;
     }
 
     private static long _synchronousResolveTicks;

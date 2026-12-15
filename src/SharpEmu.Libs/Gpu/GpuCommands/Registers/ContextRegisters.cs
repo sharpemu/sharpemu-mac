@@ -216,7 +216,6 @@ public struct DepthRenderOverrideRegisters
         ForceZDirty = (value & 0x0800_0000u) != 0,
         ForceStencilValid = (value & 0x4000_0000u) != 0,
         ForceStencilDirty = (value & 0x1000_0000u) != 0,
-        DisableViewportClamp = (value & 0x0001_0000u) != 0,
     };
 }
 

@@ -407,7 +407,18 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         left.Role == right.Role && ReferenceEquals(left.TraceTextureDescriptor, right.TraceTextureDescriptor) &&
         left.TraceTextureMetadataAddress == right.TraceTextureMetadataAddress &&
         left.TraceMetadataCompress == right.TraceMetadataCompress && left.TraceWriteCompress == right.TraceWriteCompress &&
-        IdenticalBytes(left.View, right.View) && IdenticalBytes(left.Description, right.Description);
+        IdenticalBytes(left.View, right.View) && IdenticalDescription(in left.Description, in right.Description);
+
+    // The fork keeps an ImageDescription's mip table out of line (MipLevelLayouts holds an array), so the description is not
+    // unmanaged and cannot be compared as bytes: every value field is, and the table is compared by MipLevelLayouts.SameAs.
+    private static bool IdenticalDescription(in ImageDescription left, in ImageDescription right) =>
+        IdenticalBytes(left.Data, right.Data) && IdenticalBytes(left.Stencil, right.Stencil) &&
+        IdenticalBytes(left.Metadata, right.Metadata) && left.HtileClearMask == right.HtileClearMask &&
+        left.PixelFormat == right.PixelFormat && left.GuestFormat == right.GuestFormat && left.Type == right.Type &&
+        IdenticalBytes(left.Extent, right.Extent) && left.Resources == right.Resources && left.Pitch == right.Pitch &&
+        left.BytesPerBlock == right.BytesPerBlock && left.Samples == right.Samples && left.TileMode == right.TileMode &&
+        left.PipeBankXor == right.PipeBankXor && left.Bgra16 == right.Bgra16 && left.FirstLevel == right.FirstLevel &&
+        left.MipLayout.SameAs(in right.MipLayout);
 
     private static bool IdenticalBytes<T>(in T left, in T right) where T : unmanaged =>
         MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in left)).SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in right)));
@@ -1780,7 +1791,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // itself, and drop-depth draws without the depth: neither goes through multisample temporaries.
         var substitute = state.ColorCount != 0 && state.Depth.HasTarget &&
             !RenderExecutor.DropMixedSampleDepth && !_host.SupportsMixedDepthSamples &&
-            MixedSampleColorResolver.NeedsSubstitution(_host.SupportsMixedAttachmentSamples, state.Colors[0].Resolution.Samples,
+            MixedSampleRules.NeedsSubstitution(_host.SupportsMixedAttachmentSamples, state.Colors[0].Resolution.Samples,
                 state.Depth.Target.Target.Samples);
         if (substitute)
         {
@@ -1825,7 +1836,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             rendering.Height = Math.Min(rendering.Height, target.Resolution.Extent.Height);
             rendering.Layers = Math.Min(rendering.Layers, view.LayerCount);
             var clear = acquired.MetadataClear ? acquired.MetadataClearValue : target.Resolution.ColorClearValue;
-            if (acquired.PackedEncoding is { } encoding) clear = encoding.ConvertClear(clear);
+            if (acquired.Packed is { } packed) clear = packed.Encoding.ConvertClear(clear);
             rendering.ColorAttachments[i] = new RenderingAttachment(
                 acquired.View,
                 target.Resolution.AttachmentFormat,

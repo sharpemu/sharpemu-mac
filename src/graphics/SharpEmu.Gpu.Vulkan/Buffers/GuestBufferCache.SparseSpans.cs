@@ -4,14 +4,25 @@
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Pipelines;
+using SharpEmu.Gpu.Vulkan.Scheduling;
+using SharpEmu.Gpu.Vulkan.Presentation;
 
-namespace SharpEmu.Libs.Gpu.Buffers;
+namespace SharpEmu.Gpu.Vulkan.Buffers;
 
-// A read binding over a range the title maps only in pieces: it reserves a large range of address space and maps parts of
-// it, and a buffer descriptor covers the whole reserve. A shader reads the mapped pages and finds their data; a page
-// between them reads zeros. A Vulkan buffer cannot span pages without memory, so such a binding goes to one sparse arena
-// over the whole span: every mapped run lives in the arena (its blocks bound to real memory), and the blocks between
-// runs stay on the arena's zero block.
 public sealed unsafe partial class GuestBufferCache
 {
     internal delegate bool SparseSpanResolver(ulong address, ulong size, ulong limit, List<GuestSpan> mapped, out ulong begin, out ulong end);

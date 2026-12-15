@@ -435,19 +435,6 @@ public sealed partial class GpuCommandInterpreter
         return 1;
     }
 
-    internal uint ContextControlPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
-    {
-        const uint EnableBits = 0x7FFFFFFFu;
-        RequireHeader(packet, PacketHeader.Make(3, PacketOpcode.ContextControl));
-        if ((payload[0] & EnableBits) != 0 || (payload[1] & EnableBits) != 0)
-        {
-            throw _host.Fatal(
-                $"The context-control packet enables register loads or shadowing, which are not emulated: load=0x{payload[0]:X8} shadow=0x{payload[1]:X8} address=0x{packet.PacketAddress:X16}.");
-        }
-
-        return 2;
-    }
-
     internal uint ContextStatePacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {
         if (packet.Length is not (3 or 5) || payload[0] > (uint)ContextStateOperation.PushClear)

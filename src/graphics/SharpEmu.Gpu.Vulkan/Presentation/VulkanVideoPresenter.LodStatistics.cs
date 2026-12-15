@@ -53,6 +53,12 @@ internal static unsafe partial class VulkanVideoPresenter
         bool SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(ulong destination, uint size) =>
             ((SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)this).TryRecordLodStatistics(0, destination, size);
 
+        // The interpreter's call carries the packet's reset flag (the fork's Metal host resets its counter bank on it). The
+        // Vulkan report keeps upstream's behaviour, which has no reset form, and records on the packet's queue.
+        bool SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(int queueId, ulong destination, uint size,
+            bool resetCounters) =>
+            ((SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)this).TryRecordLodStatistics(queueId, destination, size);
+
         bool SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(int queueId, ulong destination, uint size)
         {
             if (!ResourceMaterializer.RecordMipStatistics)

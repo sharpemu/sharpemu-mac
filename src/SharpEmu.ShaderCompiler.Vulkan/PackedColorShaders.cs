@@ -3,11 +3,8 @@
 
 namespace SharpEmu.ShaderCompiler.Vulkan;
 
-// Channel widths in increasing guest bit order. The shared-exponent encoding has three mantissas.
-public readonly record struct PackedColorLayout(uint Red, uint Green, uint Blue, uint Alpha, bool SharedExponent = false)
-{
-    public uint Bits => SharedExponent ? 32 : Red + Green + Blue + Alpha;
-}
+// PackedColorLayout (the channel widths these shaders pack and unpack) is backend-neutral and lives in
+// SharpEmu.ShaderCompiler, so the shared engine's PackedColorTarget can carry it.
 
 public static class PackedColorShaders
 {

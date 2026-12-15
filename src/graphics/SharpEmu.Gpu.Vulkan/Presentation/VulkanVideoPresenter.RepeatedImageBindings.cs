@@ -1,19 +1,29 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-namespace SharpEmu.Libs.VideoOut;
-
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Pipelines;
+using SharpEmu.Gpu.Vulkan.Scheduling;
+using SharpEmu.Gpu.Vulkan.Presentation;
 
-// This partial finds the image slots of one stage that bind the same image as an earlier slot. An indexed image table
-// reserves room for every candidate it may name, and the room it does not use holds null descriptors; two tables that
-// walk one list of records hold the same candidates. Such a slot has the same bound words and shape as the earlier one,
-// which is the binding memo's key, so its binding, view and layout are the earlier slot's: the stage resolves, acquires,
-// validates and transitions the earlier slot only, and the repeated slot copies its result.
+namespace SharpEmu.Gpu.Vulkan.Presentation;
+
 internal static unsafe partial class VulkanVideoPresenter
 {
     private static readonly ThreadCounter _repeatedSlots = new();

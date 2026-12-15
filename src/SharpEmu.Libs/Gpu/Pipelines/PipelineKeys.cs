@@ -8,14 +8,6 @@ using SharpEmu.Libs.Gpu.Rendering;
 
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
-// Matches the Vulkan enum VkPolygonMode: the rasterizer fill mode a pipeline is created with.
-public enum GpuPolygonMode
-{
-    Fill = 0,
-    Line = 1,
-    Point = 2,
-}
-
 // The fixed pipeline state packed into 168 bytes; two draws with equal bytes share a pipeline.
 public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParameters>
 {

@@ -1,15 +1,30 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-namespace SharpEmu.Libs.VideoOut;
-
-using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Overlay;
 using Silk.NET.Vulkan;
+using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Pipelines;
+using SharpEmu.Gpu.Vulkan.Scheduling;
+using SharpEmu.Gpu.Vulkan.Presentation;
 
-internal sealed record CapturedFrame(byte[] Pixels, int Width, int Height, bool IsHdr, float SdrWhiteLevel = 1f);
+namespace SharpEmu.Gpu.Vulkan.Presentation;
 
-internal sealed record PausedFrame(byte[] Pixels, int Width, int Height, bool IsHdr);
+// CapturedFrame and PausedFrame are backend-neutral (SharpEmu.Libs.VideoOut): the system menu and screenshots use them.
 
 internal static unsafe partial class VulkanVideoPresenter
 {

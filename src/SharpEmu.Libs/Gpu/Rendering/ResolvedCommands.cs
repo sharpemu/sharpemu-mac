@@ -260,7 +260,6 @@ internal sealed class ResolvedDraw
     }
 }
 
-internal readonly record struct MetadataBufferProbe(ulong Address, ulong Size, bool Written, bool Read);
 
 internal readonly record struct ConstantFillCandidate(ulong Address, ulong Size, uint Value);
 internal readonly record struct HtileDepthClear(ulong Address, ulong Size, float Depth);

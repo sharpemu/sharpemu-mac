@@ -376,7 +376,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     public int ResolveShardOf(RegisterBanks banks, bool compute) =>
         _shards.Length == 1 ? 0
-        : ResolveShards.ShardOf(compute ? ResolveShards.ComputeRoute(banks) : ResolveShards.DrawRoute(banks, RenderExecutor.PixelStageActive(banks)),
+        : ResolveShards.ShardOf(compute ? ResolveShards.ComputeRoute(banks) : ResolveShards.DrawRoute(banks, RenderExecutor.PixelStageActive(banks, _host.ShaderStencilExportSupported)),
             _shards.Length);
 
     // The sharded paths' use of the shared tier and of their own gates, for the prefetch line (TakeShardReport): shared
@@ -605,7 +605,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var context = banks.Context;
         if (_shards.Length > 1 && _resolveMemo is { Mode: ResolveMemoMode.On or ResolveMemoMode.Verify })
         {
-            var shardedFlags = new KeptGraphicsFlags(pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
+            var shardedFlags = KeptFlags(context, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
                 baseVertexUserData, sampleShading);
             return t_shardedDepth != 0 || Monitor.IsEntered(_resolveGate)
                 ? ResolveNestedShared(banks, targetExportMapping, shardedFlags)
@@ -617,7 +617,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         try
         {
             using var workScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
-            var flags = new KeptGraphicsFlags(pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
+            var flags = KeptFlags(context, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
                 baseVertexUserData, sampleShading);
             if (_resolveMemo is { Mode: ResolveMemoMode.On or ResolveMemoMode.Verify } memo)
             {
@@ -1083,11 +1083,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var vertexSource = _lastSources[(int)ShaderStage.Vertex];
         var pixelSource = pixelActive ? _lastSources[(int)ShaderStage.Pixel] : null;
         // A raw program (no shader header) is looked up with its stage's raw-code permission and its code rechecked at every
-        // draw (ShaderHeaderRegistry): the memo's plain header recheck cannot revalidate it. Counted with the headerless
-        // frontends, the other programs read without a header.
+        // draw (ShaderHeaderRegistry): the memo's plain header recheck cannot revalidate it.
         if (cause is null && UsesRawProgram(pixelActive))
         {
-            cause = ResolveMemoUncacheable.Frontend;
+            cause = ResolveMemoUncacheable.RawProgram;
         }
 
         if (cause is null && (vertexSource is null || vertexSource.Address != banks.Shader.Vertex.ExportAddress ||
@@ -1359,6 +1358,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // viewport registers, compared resolved), the depth aspects and triangle-list assembly (per-vertex pixel
     // inputs), so those are part of the check too. Called under _resolveGate: revalidation uses the
     // program cache's materializations.
+    // The kept-programs and memo key flags. Besides the executor's inputs they carry the two pixel-program inputs the
+    // resolution derives from registers the kept stamps (programs, user data, colour targets and shader interface) and
+    // the memo key do not cover: the provoking vertex (PA_SU_SC_MODE_CNTL, a pipeline-state register) and whether the
+    // draw exports the stencil reference (the depth-stencil registers DepthTargetResolver.UsesPixelStencilReference
+    // reads). Both are computed exactly as ResolveGraphicsProgramsCore computes them.
+    private KeptGraphicsFlags KeptFlags(ContextRegisters context, bool pixelActive, bool depthBound, bool depthAspectBound,
+        bool stencilAspectBound, bool triangleList, int startInstanceUserData, int baseVertexUserData, DrawSampleShading sampleShading) =>
+        new(pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData, baseVertexUserData, sampleShading,
+            ProvokingVertexLast: pixelActive && _context.TargetGeneration == Generation.Gen5 && context.RasterMode.ProvokingVertexLast,
+            StencilBound: pixelActive && stencilAspectBound && context.ShaderInterface.DepthShaderControl.StencilRefExportEnable &&
+                DepthTargetResolver.UsesPixelStencilReference(context, _host.ShaderStencilExportSupported));
+
     private bool TryKeepGraphicsPrograms(ContextRegisters context, KeptGraphicsPrograms kept, in KeptGraphicsStamps stamps, in KeptGraphicsFlags flags,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, out GraphicsPrograms programs)
     {
@@ -3985,8 +3996,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 internal readonly record struct KeptGraphicsStamps(ulong Programs, ulong VertexUserData, ulong PixelUserData, ulong Interface, long Registrations);
 
 // The executor's inputs a kept draw was resolved with.
+// ProvokingVertexLast and StencilBound: see ShaderPipelineCache.KeptFlags.
 internal readonly record struct KeptGraphicsFlags(bool PixelActive, bool DepthBound, bool DepthAspectBound, bool StencilAspectBound,
-    bool TriangleList, int StartInstanceUserData, int BaseVertexUserData = -1, DrawSampleShading SampleShading = default);
+    bool TriangleList, int StartInstanceUserData, int BaseVertexUserData = -1, DrawSampleShading SampleShading = default,
+    bool ProvokingVertexLast = false, bool StencilBound = false);
 
 // The programs of the last draw a thread resolved, with what they were resolved from (ShaderPipelineCache.TryKeepGraphicsPrograms).
 internal sealed class KeptGraphicsPrograms

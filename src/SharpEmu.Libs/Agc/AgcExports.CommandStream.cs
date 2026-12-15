@@ -494,14 +494,12 @@ public static partial class AgcExports
                     sink.NoteMetadataWrite(sequence, copy.Destination, copy.Words * sizeof(uint));
                 }
 
-                if (record.MetadataClear is { } probes)
+                // The fork's probes (MetadataClearProbe, a span over the record's buffer) carry the byte count as Bytes.
+                foreach (var probe in record.MetadataClear)
                 {
-                    foreach (var probe in probes)
+                    if (probe.Written)
                     {
-                        if (probe.Written)
-                        {
-                            sink.NoteMetadataWrite(sequence, probe.Address, probe.Size);
-                        }
+                        sink.NoteMetadataWrite(sequence, probe.Address, probe.Bytes);
                     }
                 }
             }

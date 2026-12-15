@@ -133,8 +133,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH"));
             SharpEmu.ShaderCompiler.Resources.ShaderAnalysisCache.UseGameFolder(gameCache + ".analysis");
             // Its entries are the translator's output for their requests, so every build with the same translator shares
-            // them (TranslationDiskCache.Translator); the device's features are request fields, part of each key.
-            TranslationDiskCache.UseGameFolder(gameCache + ".translations", typeof(SharpEmu.Gpu.Vulkan.VulkanGuestGpuBackend).FullName);
+            // them (TranslationDiskCache.Translator); the device's features are request fields, part of each key. The shared
+            // stamp names only the shared compiler (SharpEmu.Libs does not reference the SPIR-V translator), so the backend
+            // string carries the SPIR-V translator's build.
+            TranslationDiskCache.UseGameFolder(gameCache + ".translations",
+                typeof(SharpEmu.Gpu.Vulkan.VulkanGuestGpuBackend).FullName + "/" +
+                typeof(SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator).Module.ModuleVersionId.ToString("N"));
             if (_supportsPipelineBinaries)
             {
                 InitializePipelineBinaries(VulkanPipelineCacheStorage.ResolvePath(

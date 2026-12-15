@@ -3,18 +3,28 @@
 
 using SharpEmu.Libs.Gpu.Scheduling;
 using Silk.NET.Vulkan;
+using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Pipelines;
+using SharpEmu.Gpu.Vulkan.Scheduling;
+using SharpEmu.Gpu.Vulkan.Presentation;
 using VkSemaphore = Silk.NET.Vulkan.Semaphore;
 using VkBuffer = Silk.NET.Vulkan.Buffer;
 
-namespace SharpEmu.Libs.Gpu.Buffers;
+namespace SharpEmu.Gpu.Vulkan.Buffers;
 
-// One sparse Vulkan buffer over a whole guest mapping. Its address space is reserved once; device memory is bound to it
-// only for the ranges the cache registers (Cover). A guest buffer that lives here is a GpuBuffer that names this
-// handle with CpuAddress = Base, so merging two such buffers moves nothing: the bytes are already where the merged
-// range needs them, and the Vulkan handle and device address never change.
-// Blocks no Cover has reached stay bound to one shared zeroed block, so a stray read of them returns zeros: a driver can
-// report strict non-resident reads and still fault on them (see SparseAddressTable).
-// Bound memory is never given back before the arena is disposed.
 internal sealed unsafe class SparseGuestArena
 {
     // Memory is bound, and the zero block is shared, in units of this size at least.

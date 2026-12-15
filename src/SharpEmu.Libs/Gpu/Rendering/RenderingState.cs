@@ -21,12 +21,12 @@ public readonly record struct RenderingAttachment(
     bool HasStencil,
     bool StencilClear)
 {
-    // Backend-owned (upstream's Vulkan PackedColorBinding and CachedImage, which live in the Vulkan backend assembly here):
-    // the packed-format proxy binding of the attachment, compared by reference.
-    public object? Packed { get; init; }
+    // Backend-owned (upstream's Vulkan PackedColorBinding, in the Vulkan backend assembly here): the packed-format proxy
+    // binding of the attachment, compared by reference.
+    internal IPackedColorAttachment? Packed { get; init; }
 
     // The real image behind this attachment while a mixed-sample scope renders through a temporary (SubstitutedColorSamples).
-    public object? Backing { get; init; }
+    internal IAttachmentImage? Backing { get; init; }
 
     // The mip level and layers of the real image the attachment views.
     internal SubresourceRange BackingRange { get; init; }
@@ -75,7 +75,7 @@ public struct RenderingState : IEquatable<RenderingState>
     // Sample count of the color attachments when it is below the depth attachment's; 0 when they match.
     public uint ColorSamples;
     // Sample count of the color attachments when the device cannot mix it with the depth attachment's: the host draws the scope
-    // through temporaries of the depth sample count and resolves them back (MixedSampleColorResolver); 0 otherwise.
+    // through temporaries of the depth sample count and resolves them back (the Vulkan MixedSampleColorResolver; rules in MixedSampleRules); 0 otherwise.
     public uint SubstitutedColorSamples;
 
     public readonly GpuFormat DepthFormat => DepthStencilAttachment.HasDepth ? DepthStencilAttachment.Format : GpuFormat.Undefined;

@@ -4,16 +4,29 @@
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
-using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.Gpu.Vulkan;
+using SharpEmu.Gpu.Vulkan.Buffers;
+using SharpEmu.Gpu.Vulkan.Images;
+using SharpEmu.Gpu.Vulkan.Pipelines;
+using SharpEmu.Gpu.Vulkan.Scheduling;
+using SharpEmu.Gpu.Vulkan.Presentation;
 
-namespace SharpEmu.Libs.Gpu.Images;
+namespace SharpEmu.Gpu.Vulkan.Images;
 
-// A real color attachment a mixed-sample scope renders through a temporary.
 internal readonly record struct MixedSampleTarget(
     CachedImage Real,
-    Format AttachmentFormat,
+    GpuFormat AttachmentFormat,
     SubresourceRange Range,
     bool Clear,
     ClearColorValue ClearValue);
@@ -35,10 +48,10 @@ internal readonly record struct MixedSampleTarget(
 internal sealed unsafe class MixedSampleColorResolver : IDisposable
 {
     // The shaders unroll one step per sample.
-    internal const uint MaxSamples = 16;
+    internal const uint MaxSamples = MixedSampleRules.MaxSamples;
     private const int MaxKeptTemporaries = 24;
 
-    internal readonly record struct TemporaryKey(Format Format, uint Width, uint Height, uint Layers, uint Samples);
+    internal readonly record struct TemporaryKey(GpuFormat Format, uint Width, uint Height, uint Layers, uint Samples);
 
     internal readonly record struct PassKey(uint TexelBytes, uint Samples, bool Resolve);
 
@@ -99,20 +112,18 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
         catch { Dispose(); throw; }
     }
 
-    // A draw is substituted when the device cannot mix the counts and the colors hold fewer samples than the depth.
+    // The backend-neutral rules live in SharpEmu.Libs (MixedSampleRules) so the shared recorder can ask them.
     internal static bool NeedsSubstitution(bool supportsMixedAttachmentSamples, uint colorSamples, uint depthSamples) =>
-        !supportsMixedAttachmentSamples && colorSamples != 0 && colorSamples < depthSamples;
+        MixedSampleRules.NeedsSubstitution(supportsMixedAttachmentSamples, colorSamples, depthSamples);
 
-    // Whether a scope can resolve back: the scope may span only these sample counts and color texel sizes.
-    internal static bool IsSupportedSampleCount(uint depthSamples) => depthSamples >= 2 && depthSamples <= MaxSamples &&
-        (depthSamples & (depthSamples - 1)) == 0;
+    internal static bool IsSupportedSampleCount(uint depthSamples) => MixedSampleRules.IsSupportedSampleCount(depthSamples);
 
     // The texel size of a color attachment format whose bits an integer storage view can carry; 0 for none.
-    internal static uint TexelBytes(Format attachmentFormat)
+    internal static uint TexelBytes(GpuFormat attachmentFormat)
     {
-        if (DepthFormatRule.AspectTransferFormat(attachmentFormat) != Format.Undefined) return 0;
+        if (DepthFormatRule.AspectTransferFormat(attachmentFormat) != GpuFormat.Undefined) return 0;
         var bytes = ViewFormatRules.BlockBytes(attachmentFormat);
-        return ViewFormatRules.UintStorageFormat(attachmentFormat) != Format.Undefined &&
+        return ViewFormatRules.UintStorageFormat(attachmentFormat) != GpuFormat.Undefined &&
             MixedSampleShaders.StorageFormat(bytes) != SpirvImageFormat.Unknown ? bytes : 0;
     }
 
@@ -126,7 +137,7 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
         if (!real.Backing.Exists || real.Backing.ImageType != ImageType.Type2D) return "the color target is not a 2D image";
         if (real.Backing.Samples != 1) return $"the color target has {real.Backing.Samples} samples";
         if ((real.Backing.Usage & ImageUsageFlags.StorageBit) == 0) return "the color target image has no storage usage";
-        if (ViewFormatRules.UintStorageFormat(real.Backing.Format) != ViewFormatRules.UintStorageFormat(target.AttachmentFormat))
+        if (ViewFormatRules.UintStorageFormat(real.Backing.Format.ToNeutral()) != ViewFormatRules.UintStorageFormat(target.AttachmentFormat))
             return $"image format {(int)real.Backing.Format} and attachment format {(int)target.AttachmentFormat} differ in texel size";
         return null;
     }
@@ -162,8 +173,8 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
             var storage = ViewFormatRules.UintStorageFormat(target.AttachmentFormat);
             var key = new TemporaryKey(target.AttachmentFormat, width, height, layers, samples);
             var temporary = AcquireTemporary(in key, target.Real.Description.GuestFormat);
-            var realView = new ImageViewDescription(storage, ImageViewType.Type2DArray, ImageAspectFlags.ColorBit,
-                target.Range.BaseLevel, 1, target.Range.BaseLayer, layers, default, ImageUsageFlags.StorageBit);
+            var realView = new ImageViewDescription(storage, GpuImageViewType.Type2DArray, GpuImageAspect.ColorBit,
+                target.Range.BaseLevel, 1, target.Range.BaseLayer, layers, default, GpuImageUsage.StorageBit);
             var temporaryView = realView with { BaseLevel = 0, BaseLayer = 0 };
             items[index] = new Substitution
             {
@@ -172,7 +183,7 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
                 Key = key,
                 RealStorage = target.Real.GetOrCreateView(realView),
                 TemporaryStorage = temporary.GetOrCreateView(temporaryView),
-                Attachment = temporary.GetOrCreateView(temporaryView with { Format = target.AttachmentFormat, Usage = ImageUsageFlags.ColorAttachmentBit }),
+                Attachment = temporary.GetOrCreateView(temporaryView with { Format = target.AttachmentFormat, Usage = GpuImageUsage.ColorAttachmentBit }),
                 Range = new SubresourceRange(target.Range.BaseLevel, 1, target.Range.BaseLayer, layers),
                 TexelBytes = texelBytes,
             };
@@ -240,7 +251,7 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
         if (_all.Count >= MaxKeptTemporaries) RetireFreeTemporaries();
         var description = ImageDescription.Create();
         description.Type = GuestImageType.Color2D;
-        description.Extent = new Extent3D(key.Width, key.Height, 1);
+        description.Extent = new GpuExtent3D(key.Width, key.Height, 1);
         description.Resources = new SubresourceCount(1, key.Layers);
         description.Samples = key.Samples;
         description.Pitch = key.Width;

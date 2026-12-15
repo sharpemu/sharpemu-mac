@@ -1762,7 +1762,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
             var drawMark = MarkAllocation(AllocationStep.Begin, 0);
             job.Inputs = RenderExecutor.ProgramInputsOf(job.Banks, _host.FormatSupport, WorkerScratch.Enabled ? _fatal : _host.Fatal, job.Indexed,
-                job.StartInstanceUserData);
+                job.StartInstanceUserData, _host.SupportsShaderStencilExport);
             drawMark = MarkAllocation(AllocationStep.Inputs, drawMark);
             job.ProgramState = _executor.ProgramState;
             job.Programs = _executor.ResolveGraphicsPrograms(job.Banks, in job.Inputs);
