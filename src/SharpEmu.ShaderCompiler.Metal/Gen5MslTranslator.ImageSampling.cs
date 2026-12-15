@@ -737,9 +737,9 @@ public static partial class Gen5MslTranslator
             var hasCompare = (flags & Gen5ImageOp.Compare) != 0;
             if ((flags & Gen5ImageOp.Horizontal) != 0)
             {
-                if (imageClass.Dimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray)
+                if (imageClass.Dimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray or ImageDimension.Dim3D)
                 {
-                    error = "unsupported 1D horizontal image gather";
+                    error = $"unsupported {(imageClass.Dimension == ImageDimension.Dim3D ? "3D" : "1D")} horizontal image gather";
                     return false;
                 }
 
@@ -754,13 +754,8 @@ public static partial class Gen5MslTranslator
             }
 
             // The ISA gathers from 2D, 2D-array and cube images (Table 43); a 1D image is a
-            // height-one 2D texture here and gathers from its one row.
-            if (imageClass.Dimension == ImageDimension.Dim3D)
-            {
-                error = $"image dimension {imageClass.Dimension} does not support {opcode} on Metal";
-                return false;
-            }
-
+            // height-one 2D texture here and gathers from its one row. A 3D image (Horizon Zero
+            // Dawn gathers one) reads the footprint of its nearest slice (EmitVolumeGather).
             if (image.Unorm && imageClass.Cube)
             {
                 error = $"unnormalized-coordinate cube gather is not supported for {opcode}";
@@ -798,6 +793,15 @@ public static partial class Gen5MslTranslator
             var bias = (flags & Gen5ImageOp.Bias) != 0 ? Temp("float", SampleBias(image, address)) : "0.0f";
             var reference = hasCompare ? Temp("float", SampleReference(image, address)) : "0.0f";
             var coordinates = SampleCoordinates(image, address, imageClass);
+            if (imageClass.Dimension == ImageDimension.Dim3D)
+            {
+                sampled = EmitVolumeGather(
+                    image.Unorm ? NormalizeUnnormalizedCoordinates(coordinates, texture, imageClass) : coordinates,
+                    texture, samplerName, imageClass, offset, hasCompare ? GatherComponent(1) : GatherComponent(image.Dmask),
+                    hasCompare ? texel => CompareExpression(compareFunction, reference, $"(float){texel}", runtimeWord) : null);
+                return true;
+            }
+
             var layerArgument = SampleLayerArgument(image, address, imageClass, texture);
             var oneDimensional = imageClass.SpatialComponents == 1;
             var planar = oneDimensional ? Temp("float2", $"float2({coordinates}, 0.5f)") : coordinates;
@@ -926,6 +930,43 @@ public static partial class Gen5MslTranslator
                     : $"{texture}.sample({samplerName}, {centre}{layerArgument}, metal::level((float){mip}))[{component}]";
                 Line($"{result}[{texel}] = {value};");
             }
+        }
+
+        // Metal has no texture3d gather (nor does Vulkan, upstream ad3cecef7 EmitVolumeGather): the 2x2 footprint of
+        // the slice nearest the coordinate's z, in gather order (x0, y1), (x1, y1), (x1, y0), (x0, y0), with
+        // (x0, y0) = floor(xy * size - 0.5) plus the texel offset, each texel sampled at its centre at level 0 so the
+        // sampler still applies its addressing. A compare form tests each texel with the S# function.
+        private string EmitVolumeGather(
+            string coordinates,
+            string texture,
+            string samplerName,
+            MslImageClass imageClass,
+            string? offset,
+            uint component,
+            Func<string, string>? compare)
+        {
+            var kind = imageClass.ComponentKind;
+            var size = Temp("float3", $"float3((float){texture}.get_width(0), (float){texture}.get_height(0), (float){texture}.get_depth(0))");
+            var corner = Temp("int3", $"int3(floor({coordinates} * {size} - float3(0.5f, 0.5f, 0.0f)))");
+            if (offset is not null)
+            {
+                Line($"{corner}.xy += {offset}.xy;");
+            }
+
+            int[] columns = [0, 1, 1, 0];
+            int[] rows = [1, 1, 0, 0];
+            var texels = new string[4];
+            for (var texel = 0; texel < texels.Length; texel++)
+            {
+                var value = Temp(kind,
+                    $"{texture}.sample({samplerName}, (float3({corner} + int3({columns[texel]}, {rows[texel]}, 0)) + 0.5f) / {size}, " +
+                    $"metal::level(0.0f))[{component}]");
+                texels[texel] = compare is null
+                    ? value
+                    : $"({compare(value)}) ? {(kind == "float" ? "1.0f" : "1")} : {(kind == "float" ? "0.0f" : "0")}";
+            }
+
+            return Temp($"vec<{kind}, 4>", $"{VectorLiteral(kind)}({string.Join(", ", texels)})");
         }
 
         // GATHER4H returns four horizontally adjacent texels rather than a 2x2 footprint, which

@@ -49,6 +49,9 @@ public sealed class MetalImageGatherExecutionTests(ITestOutputHelper output)
         new object[] { "ImageGather4ClO", new[] { Offset(0, 1), F(U), F(V), F(1f) }, 1u, 1u, 0, 1 },
         new object[] { "ImageGather4BCl", new[] { F(0.5f), F(U), F(V), F(2f) }, 1u, 2u, 0, 0 },
         new object[] { "ImageGather4BClO", new[] { Offset(1, 1), F(0.5f), F(U), F(V), F(1f) }, 1u, 1u, 1, 1 },
+        // The PS5 gather-adjust forms (0xC0, 0xD0) gather as their base opcode, like upstream's decode (458c18e18).
+        new object[] { "ImageGather4A", new[] { F(U), F(V) }, 2u, 0u, 0, 0 },
+        new object[] { "ImageGather4AO", new[] { Offset(2, 1), F(U), F(V) }, 1u, 0u, 2, 1 },
     };
 
     [Theory]
@@ -94,6 +97,8 @@ public sealed class MetalImageGatherExecutionTests(ITestOutputHelper output)
     [InlineData("ImageGather4CLzO", 4u, -10, 0)]
     [InlineData("ImageGather4CBClO", 3u, 1, 1)]
     [InlineData("ImageGather4CCl", 2u, 0, 0)]
+    [InlineData("ImageGather4CA", 3u, 0, 0)]
+    [InlineData("ImageGather4CAO", 1u, 2, -1)]
     public void ColorCompareGatherTestsEachTexelWithTheSamplerFunction(
         string opcode, uint function, int offsetX, int offsetY)
     {
