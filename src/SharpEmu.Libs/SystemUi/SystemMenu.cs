@@ -90,8 +90,11 @@ public static class SystemMenu
     private static int _repeatDirection;
     private static long _repeatAt;
     private static OverlayInputScheme _scheme;
-    private static Action? _toggleFullscreen;
-    private static Func<bool>? _isFullscreen;
+    private static ISystemMenuHost? _host;
+
+    // The pad state the menu reads and what quitting does; tests inject their own.
+    internal static Func<PadState> PadStateSource = PadExports.ReadHostDialogState;
+    internal static Action QuitRequested = VideoOutExports.RequestQuitFromSystemMenu;
 
     private enum MenuState
     {
@@ -105,10 +108,17 @@ public static class SystemMenu
 
     internal static CapturedFrame? FrozenFrame => _state is MenuState.Open or MenuState.Quitting ? _frame : null;
 
-    public static void AttachWindow(Action toggleFullscreen, Func<bool> isFullscreen)
+    public static void AttachWindow(Action toggleFullscreen, Func<bool> isFullscreen) =>
+        AttachWindow(new LocalSystemMenuHost(toggleFullscreen, isFullscreen));
+
+    /// <summary>
+    /// Attaches the window the menu is drawn in. The split's guest process attaches the GPU process's window this way,
+    /// with its fullscreen state and performance overlay reached over the split.
+    /// </summary>
+    public static void AttachWindow(ISystemMenuHost host)
     {
-        _toggleFullscreen = toggleFullscreen;
-        _isFullscreen = isFullscreen;
+        ArgumentNullException.ThrowIfNull(host);
+        _host = host;
         _menuHoldSince = null;
         _menuHoldUsed = false;
         _shareDownSince = null;
@@ -116,13 +126,45 @@ public static class SystemMenu
         SystemMenuHintLayer.Instance.Show();
     }
 
+    /// <summary>
+    /// The window is gone (closed, or the GPU process that held it was lost): the menu closes whatever state it was in,
+    /// a quit in progress included, so the guest's execution pause and its clock hold are never left behind.
+    /// </summary>
     public static void DetachWindow()
     {
+        if (_state == MenuState.Quitting)
+        {
+            _state = MenuState.Open;
+        }
+
         Close();
         SystemMenuHintLayer.Instance.Hide();
-        _toggleFullscreen = null;
-        _isFullscreen = null;
+        _host = null;
     }
+
+    /// <summary>Whether the guest is held by the menu (tests).</summary>
+    internal static bool HoldsGuest => GuestExecutionPause.IsEngaged;
+
+    /// <summary>Puts the menu back to its first state (tests).</summary>
+    internal static void ResetForTests()
+    {
+        DetachWindow();
+        _state = MenuState.Closed;
+        _frame = null;
+        _focus = 0;
+        _controlsOpen = false;
+        _confirmQuit = false;
+        PadStateSource = PadExports.ReadHostDialogState;
+        QuitRequested = VideoOutExports.RequestQuitFromSystemMenu;
+    }
+
+    internal static bool IsQuitting => _state == MenuState.Quitting;
+
+    internal static bool IsOpening => _state == MenuState.Opening;
+
+    internal static int Focus => _focus;
+
+    internal static bool ConfirmingQuit => _confirmQuit;
 
     public static void Toggle()
     {
@@ -139,7 +181,7 @@ public static class SystemMenu
     public static void Poll(long now)
     {
         Screenshots.DeliverCompleted();
-        var state = PadExports.ReadHostDialogState();
+        var state = PadStateSource();
         WatchMenuShortcut(state.HostWindowFocused ? state.ControllerButtons : 0, now);
         WatchScreenshotShortcut(state.ControllerButtons, now);
         if (_state == MenuState.Opening && now - _openingSince >= OpenTimeoutTicks)
@@ -180,7 +222,7 @@ public static class SystemMenu
         _frame = frame;
         PresenterFrameCapture.ShowPausedFrame(Backdrop(frame));
         _state = MenuState.Open;
-        var current = PadExports.ReadHostDialogState();
+        var current = PadStateSource();
         _sequence = PadExports.InputHistoryPosition;
         _previousButtons = current.ControllerButtons | StickMask(current);
         _repeatDirection = 0;
@@ -496,10 +538,18 @@ public static class SystemMenu
                 Screenshots.Take(ScreenshotTrigger.Menu);
                 break;
             case SystemMenuAction.Fullscreen:
-                _toggleFullscreen?.Invoke();
+                _host?.ToggleFullscreen();
                 break;
             case SystemMenuAction.Performance:
-                PerfOverlay.Toggle();
+                if (_host is { } host)
+                {
+                    host.TogglePerformanceOverlay();
+                }
+                else
+                {
+                    PerfOverlay.Toggle();
+                }
+
                 break;
             case SystemMenuAction.Controls:
                 _controlsOpen = true;
@@ -534,15 +584,15 @@ public static class SystemMenu
         _confirmQuit = false;
         Publish();
         Console.Error.WriteLine("[LOADER][INFO] system_menu.quit");
-        VideoOutExports.RequestQuitFromSystemMenu();
+        QuitRequested();
     }
 
     private static void Publish()
     {
         _shownVersion = LiveInputSettings.Version;
         _shownController = LiveInputSettings.Controller;
-        var fullscreen = _isFullscreen?.Invoke() ?? false;
-        var performance = PerfOverlay.Enabled;
+        var fullscreen = _host?.IsFullscreen ?? false;
+        var performance = _host?.PerformanceOverlayEnabled ?? PerfOverlay.Enabled;
         var tiles = new SystemMenuTile[Actions.Length];
         for (var index = 0; index < Actions.Length; index++)
         {

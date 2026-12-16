@@ -22,7 +22,7 @@ internal static partial class RegisterWriters
                  {
                      DbRenderOverride2, DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl,
                      TaBcBaseAddr, TaBcBaseAddrHi, CbDccControl, VgtDrawPayloadCntl,
-                     VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaSuVtxCntl, PaScFovWindowLr, PaScFovWindowTb, PaScModeCntl1,
+                     VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaSuVtxCntl, PaScFovWindowLr, PaScFovWindowTb,
                      PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PsShaderSampleExclusionMask, PaScBinnerCntl0, PaScBinnerCntl1,
                      PaScConservativeRasterizationCntl,
                  })
@@ -67,6 +67,7 @@ internal static partial class RegisterWriters
         direct[PaSuPointMinMax] = PointSizePacket;
         direct[PaScModeCntl0] = ScanModeControlPacket;
         direct[PaScAaConfig] = AntialiasingConfigPacket;
+        direct[PaScModeCntl1] = ScanModeControl1Packet;
         for (var offset = PaScAaSampleLocations0; offset < PaScAaSampleLocations0 + SampleLocationRegisters.LocationCount; offset++)
         {
             direct[offset] = SampleLocationsPacket;
@@ -181,7 +182,7 @@ internal static partial class RegisterWriters
                      CbDccControl, DbSResultsCompareState0, DbSResultsCompareState1, DbRenderOverride2,
                      DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl, TaBcBaseAddr, TaBcBaseAddrHi,
                      VgtDrawPayloadCntl, VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaScFovWindowLr, PaScFovWindowTb, PaScFsrEnable,
-                     FsrRecursions0, FsrRecursions1, PaScModeCntl1, PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PaSuVtxCntl, PsShaderSampleExclusionMask,
+                     FsrRecursions0, FsrRecursions1, PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PaSuVtxCntl, PsShaderSampleExclusionMask,
                      PaScBinnerCntl0, PaScBinnerCntl1, PaScConservativeRasterizationCntl,
                      SxPsDownconvertControl, SxPsDownconvert, SxBlendOptEpsilon, SxBlendOptControl,
                      PaScTileSteeringOverride, PaSuSmallPrimFilterCntl, PaScNggModeCntl, VgtVertexReuseBlockCntl, PaClNggCntl, PaScLineStipple, PaScLineCntl, PaClVrsCntl,
@@ -515,6 +516,11 @@ internal static partial class RegisterWriters
 
     private static uint ScanModeControlPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleValue(banks, in packet, offset, values, RegisterWriteTable.ContextIndirect[PaScModeCntl0]!);
+
+    // PA_SC_MODE_CNTL_1: PS_ITER_SAMPLE (bit 16) decides whether a draw reads sample 0 (RenderExecutor.SampleShadingOf).
+    // SET_CONTEXT_REG used to drop it (only table writes landed), so per-sample draws were moved to sample 0.
+    private static uint ScanModeControl1Packet(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
+        SingleValue(banks, in packet, offset, values, RegisterWriteTable.ContextIndirect[PaScModeCntl1]!);
 
     private static uint AntialiasingConfigPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleValue(banks, in packet, offset, values, RegisterWriteTable.ContextIndirect[PaScAaConfig]!);

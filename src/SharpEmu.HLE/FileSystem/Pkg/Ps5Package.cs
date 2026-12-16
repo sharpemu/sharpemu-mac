@@ -183,7 +183,7 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
             File.WriteAllBytes(path, bytes);
         }
 
-        targets = DeduplicateTargets(targets);
+        targets = DeduplicateTargets(targets, destination);
 
         // Create every file at its final size first, so workers only write inside existing files and
         // never race to create or grow one.
@@ -248,11 +248,13 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
         });
     }
 
-    // Two inner files can map to one host path (names differing only by case on Windows). The old
-    // sequential loop let the later one overwrite the earlier, so only the last occurrence is kept.
-    private static List<(string Path, Ps5InnerFile File)> DeduplicateTargets(List<(string Path, Ps5InnerFile File)> targets)
+    // Two inner files can map to one host path (names differing only by case on a volume that folds case: NTFS and
+    // default APFS, by the destination volume's own rule, not the OS's). The old sequential loop let the later one
+    // overwrite the earlier, so only the last occurrence is kept; otherwise two workers would write one host file.
+    internal static List<(string Path, Ps5InnerFile File)> DeduplicateTargets(
+        List<(string Path, Ps5InnerFile File)> targets, string destination)
     {
-        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var seen = new HashSet<string>(HostVolumeCase.FoldsAt(destination) ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var kept = new List<(string Path, Ps5InnerFile File)>(targets.Count);
         for (var i = targets.Count - 1; i >= 0; i--)
         {

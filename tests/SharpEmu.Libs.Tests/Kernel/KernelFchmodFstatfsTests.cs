@@ -1,0 +1,207 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Buffers.Binary;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
+using Xunit;
+
+namespace SharpEmu.Libs.Tests.Kernel;
+
+// fchmod must never lock the emulator out of the host file it backs a guest descriptor with, and the mode the guest
+// set is what its fstat reports; _fstatfs reports the guest mount's read-only flag and the host volume of the file.
+[Collection(KernelMemoryCompatStateCollection.Name)]
+public sealed class KernelFchmodFstatfsTests : IDisposable
+{
+    private const ulong MemoryBase = 0x1_0000_0000;
+    private const ulong PathAddress = MemoryBase + 0x100;
+    private const ulong StatAddress = MemoryBase + 0x200;
+    private const ulong StatfsAddress = MemoryBase + 0x800;
+    private const ulong FsBase = MemoryBase + 0x2000;
+    private const int Erofs = 30;
+    private const int StatModeOffset = 8;
+    private const ulong StatfsFlagsOffset = 8;
+
+    private readonly string _identity = Guid.NewGuid().ToString("N");
+    private readonly string _hostRoot;
+    private readonly string _mountPoint;
+    private readonly FakeCpuMemory _memory = new(MemoryBase, 0x4000);
+    private readonly CpuContext _context;
+
+    public KernelFchmodFstatfsTests()
+    {
+        _mountPoint = $"/fchmod-{_identity}";
+        _hostRoot = Path.Combine(Path.GetTempPath(), $"sharpemu-fchmod-{_identity}");
+        Directory.CreateDirectory(_hostRoot);
+        _context = new CpuContext(_memory, Generation.Gen5) { FsBase = FsBase };
+    }
+
+    public void Dispose()
+    {
+        _ = KernelMemoryCompatExports.UnregisterGuestPathMount(_mountPoint);
+        Directory.Delete(_hostRoot, recursive: true);
+    }
+
+    [Theory]
+    [InlineData(0x000)]
+    [InlineData(0x124)]
+    public void FchmodKeepsTheHostOwnerReadWriteAndTheGuestSeesItsMode(int mode)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var hostPath = CreateFile("SAVE.DAT");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var fd = Open("SAVE.DAT", 0x2);
+        var adjusted = KernelPosixCompatExports.HostModeAdjustments;
+
+        Assert.Equal(0, Fchmod(fd, mode));
+
+        var host = (int)File.GetUnixFileMode(hostPath);
+        Assert.Equal(0x180, host & 0x180);
+        Assert.Equal(0, host & 0xE00);
+        Assert.Equal(adjusted + 1, KernelPosixCompatExports.HostModeAdjustments);
+        // The emulator can still open the file, directly and through the guest.
+        File.WriteAllBytes(hostPath, [2]);
+        var second = Open("SAVE.DAT", 0x2);
+        Assert.True(second >= 3);
+        Assert.Equal(0, Close(second));
+        Assert.Equal(mode, StatMode(fd) & 0xFFF);
+        Assert.Equal(0x8000, StatMode(fd) & 0xF000);
+        Assert.Equal(0, Close(fd));
+    }
+
+    [Fact]
+    public void FchmodNeverGivesTheHostSetuidSetgidOrStickyButTheGuestReadsThemBack()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var hostPath = CreateFile("SAVE.DAT");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var fd = Open("SAVE.DAT", 0x2);
+
+        Assert.Equal(0, Fchmod(fd, 0xFFF));
+
+        var host = File.GetUnixFileMode(hostPath);
+        Assert.False(host.HasFlag(UnixFileMode.SetUser) || host.HasFlag(UnixFileMode.SetGroup) || host.HasFlag(UnixFileMode.StickyBit));
+        Assert.Equal(0xFFF, StatMode(fd) & 0xFFF);
+        Assert.Equal(0, Close(fd));
+    }
+
+    [Fact]
+    public void FchmodOnAReadOnlyMountIsErofsAndLeavesTheFileAlone()
+    {
+        var hostPath = CreateFile("DATA.BIN");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, readOnly: true);
+        var fd = Open("DATA.BIN", 0x0);
+        Assert.True(fd >= 3);
+        var before = OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(hostPath);
+
+        Assert.Equal(-1, Fchmod(fd, 0));
+        Assert.True(KernelRuntimeCompatExports.TryGetErrno(_context, out var errno));
+        Assert.Equal(Erofs, errno);
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(before, File.GetUnixFileMode(hostPath));
+        }
+
+        Assert.Equal(0x1A4, StatMode(fd) & 0xFFF);
+        Assert.Equal(0, Close(fd));
+    }
+
+    [Fact]
+    public void FstatfsReportsTheGuestMountsReadOnlyFlagAndTheHostVolume()
+    {
+        CreateFile("DATA.BIN");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, readOnly: true);
+        var readOnlyFd = Open("DATA.BIN", 0x0);
+        var writableMount = _mountPoint + "-rw";
+        var writableRoot = _hostRoot + "-rw";
+        KernelMemoryCompatExports.RegisterGuestPathMount(writableMount, writableRoot);
+        File.WriteAllBytes(Path.Combine(writableRoot, "SAVE.DAT"), [1]);
+        _memory.WriteCString(PathAddress, $"{writableMount}/SAVE.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        _context[CpuRegister.Rsi] = 0x2;
+        Assert.Equal(0, KernelExports.KernelOpen(_context));
+        var writableFd = unchecked((int)_context[CpuRegister.Rax]);
+        try
+        {
+            Assert.Equal(1UL, StatfsFlags(readOnlyFd) & 1);
+            Assert.Equal(0UL, StatfsFlags(writableFd) & 1);
+
+            // Sizes come from the volume the file is on, not from whichever mount root prefixes its path.
+            var expected = new DriveInfo(Path.Combine(_hostRoot, "DATA.BIN"));
+            var record = ReadStatfs(readOnlyFd);
+            var blockSize = BinaryPrimitives.ReadUInt64LittleEndian(record.AsSpan(16));
+            Assert.True(blockSize > 0);
+            Assert.Equal((ulong)expected.TotalSize / blockSize, BinaryPrimitives.ReadUInt64LittleEndian(record.AsSpan(32)));
+            Assert.True(BinaryPrimitives.ReadUInt64LittleEndian(record.AsSpan(32)) > 0);
+        }
+        finally
+        {
+            Close(readOnlyFd);
+            Close(writableFd);
+            _ = KernelMemoryCompatExports.UnregisterGuestPathMount(writableMount);
+            Directory.Delete(writableRoot, recursive: true);
+        }
+    }
+
+    private string CreateFile(string name)
+    {
+        var path = Path.Combine(_hostRoot, name);
+        File.WriteAllBytes(path, [1]);
+        return path;
+    }
+
+    private int Open(string name, ulong flags)
+    {
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/{name}");
+        _context[CpuRegister.Rdi] = PathAddress;
+        _context[CpuRegister.Rsi] = flags;
+        Assert.Equal(0, KernelExports.KernelOpen(_context));
+        return unchecked((int)_context[CpuRegister.Rax]);
+    }
+
+    private int Close(int fd)
+    {
+        _context[CpuRegister.Rdi] = unchecked((uint)fd);
+        Assert.Equal(0, KernelMemoryCompatExports.KernelClose(_context));
+        return unchecked((int)_context[CpuRegister.Rax]);
+    }
+
+    private int Fchmod(int fd, int mode)
+    {
+        _context[CpuRegister.Rdi] = unchecked((uint)fd);
+        _context[CpuRegister.Rsi] = unchecked((uint)mode);
+        Assert.Equal(0, KernelPosixCompatExports.Fchmod(_context));
+        return unchecked((int)_context[CpuRegister.Rax]);
+    }
+
+    private int StatMode(int fd)
+    {
+        _context[CpuRegister.Rdi] = unchecked((uint)fd);
+        _context[CpuRegister.Rsi] = StatAddress;
+        Assert.Equal(0, KernelMemoryCompatExports.PosixFstat(_context));
+        var bytes = new byte[2];
+        Assert.True(_memory.TryRead(StatAddress + StatModeOffset, bytes));
+        return BinaryPrimitives.ReadUInt16LittleEndian(bytes);
+    }
+
+    private byte[] ReadStatfs(int fd)
+    {
+        _context[CpuRegister.Rdi] = unchecked((uint)fd);
+        _context[CpuRegister.Rsi] = StatfsAddress;
+        Assert.Equal(0, KernelPosixCompatExports.Fstatfs(_context));
+        Assert.Equal(0UL, _context[CpuRegister.Rax]);
+        var bytes = new byte[472];
+        Assert.True(_memory.TryRead(StatfsAddress, bytes));
+        return bytes;
+    }
+
+    private ulong StatfsFlags(int fd) => BinaryPrimitives.ReadUInt64LittleEndian(ReadStatfs(fd).AsSpan((int)StatfsFlagsOffset));
+}

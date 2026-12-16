@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs;
+using SharpEmu.HLE.FileSystem;
 using SharpEmu.Logging;
 
 namespace SharpEmu.Core.Runtime;
@@ -15,30 +16,43 @@ public static class HomebrewSupport
     public const int DisabledExitCode = 8;
     public const int MissingModuleExitCode = 9;
 
-    public static string ModulesDirectory => ModulesDirectoryFor(SharpEmuPaths.DataRoot, AppContext.BaseDirectory);
+    /// <summary>
+    /// The folder of the x64 emulator, which is where the demo package ships and what the data-root layout is
+    /// relative to. Not <see cref="AppContext.BaseDirectory"/>: the macOS GUI host is an arm64 process in another folder.
+    /// </summary>
+    public static string EmulatorDirectory => EmulatorLocator.DirectoryFor(AppContext.BaseDirectory);
+
+    public static string ModulesDirectory => ModulesDirectoryFor(SharpEmuPaths.DataRoot, EmulatorDirectory);
     public static string LibcPath => Path.Combine(ModulesDirectory, LibcFileName);
 
-    internal static string ModulesDirectoryFor(string dataRoot, string executableDirectory) =>
-        SamePath(dataRoot, executableDirectory)
+    internal static string ModulesDirectoryFor(string dataRoot, string emulatorDirectory) =>
+        SamePath(dataRoot, emulatorDirectory)
             ? Path.Combine(dataRoot, "user", "modules")
             : Path.Combine(dataRoot, "modules");
 
-    public static string DemoPackagePath(string executableDirectory) =>
-        Path.Combine(executableDirectory, DemoFolderName, DemoPackageName);
+    public static string DemoPackagePath(string emulatorDirectory) =>
+        Path.Combine(emulatorDirectory, DemoFolderName, DemoPackageName);
 
-    public static bool IsBundledDemo(string path) =>
-        SamePath(path, DemoPackagePath(AppContext.BaseDirectory));
+    public static bool IsBundledDemo(string path) => IsBundledDemo(path, EmulatorDirectory);
 
-    public static bool IsExecutionAllowed(bool isHomebrew, bool enabled, string path) =>
-        enabled || !RequiresSharedLibc(isHomebrew, path);
+    public static bool IsBundledDemo(string path, string emulatorDirectory) =>
+        SamePath(path, DemoPackagePath(emulatorDirectory));
 
-    internal static bool RequiresSharedLibc(bool isHomebrew, string path) =>
-        isHomebrew && !IsBundledDemo(path);
+    public static bool IsExecutionAllowed(bool isHomebrew, bool enabled, string path, string? emulatorDirectory = null) =>
+        enabled || !RequiresSharedLibc(isHomebrew, path, emulatorDirectory);
 
-    private static bool SamePath(string left, string right) =>
-        string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+    internal static bool RequiresSharedLibc(bool isHomebrew, string path, string? emulatorDirectory = null) =>
+        isHomebrew && !IsBundledDemo(path, emulatorDirectory ?? EmulatorDirectory);
+
+    // Two names are one path where the volume folds case (APFS and NTFS by default, not their case-sensitive
+    // variants): the rule is the volume's, probed, not the OS's.
+    private static bool SamePath(string left, string right)
+    {
+        var fullLeft = Path.TrimEndingDirectorySeparator(Path.GetFullPath(left));
+        return string.Equals(fullLeft,
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
-            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+            HostVolumeCase.FoldsAt(fullLeft) ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
 }
 
 public sealed class HomebrewDisabledException() : InvalidOperationException("Homebrew execution is disabled.");

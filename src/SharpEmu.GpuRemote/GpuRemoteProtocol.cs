@@ -32,8 +32,13 @@ public static class GpuRemoteProtocol
     /// and the display buffers' holds in the application block (read by the GPU process's display waits).
     /// 18: <see cref="VideoOptionsWire.FpsLimit"/> (the frame limit reaches the GPU process's copy of the options).
     /// 19: <see cref="GpuSplitNotice.GuestClockHeld"/> and <see cref="GpuSplitNotice.GuestClockReleased"/> (the GPU process's
-    /// guest clock holds stand the guest process's clock still).</remarks>
-    public const uint Version = 19;
+    /// guest clock holds stand the guest process's clock still).
+    /// 20: the system UI (pause menu, screenshots): <see cref="GpuRemoteMessage.SystemUiRequest"/>,
+    /// <see cref="GpuRemoteMessage.PausedFrame"/>, <see cref="GpuRemoteMessage.CapturedFrame"/>,
+    /// <see cref="GpuRemoteMessage.SystemMenuPointer"/>, the notices <see cref="GpuSplitNotice.ToggleSystemMenu"/> to
+    /// <see cref="GpuSplitNotice.HostDisplayScale"/>, and <see cref="OverlayLayerMessage.Order"/> /
+    /// <see cref="OverlayLayerMessage.HorizontalOffset"/> with layers keyed by their stable id.</remarks>
+    public const uint Version = 20;
 
 }
 
@@ -131,6 +136,23 @@ public enum GpuRemoteMessage : uint
     /// submitted it. The pieces go back to back, right before the <see cref="SubmitCommandStream"/> they belong to.
     /// </summary>
     SubmitCommandBytes = 29,
+
+    // Protocol 20: the system UI (pause menu, screenshots). Kept together; later additions go after them.
+
+    /// <summary>A → B: <see cref="SystemUiRequestMessage"/> (a frame capture, its cancel, the paused frame's end,
+    /// fullscreen and the performance overlay, which live with B's window).</summary>
+    SystemUiRequest = 30,
+
+    /// <summary>A → B: <see cref="FramePieceMessage"/>, then one piece of the paused frame B shows while the menu is
+    /// open. The pieces go back to back.</summary>
+    PausedFrame = 31,
+
+    /// <summary>B → A: <see cref="FramePieceMessage"/>, then one piece of a captured frame (no bytes: the capture
+    /// failed). The pieces go back to back.</summary>
+    CapturedFrame = 32,
+
+    /// <summary>B → A: <see cref="SystemMenuPointerMessage"/>, a pointer event in B's window while the menu is open.</summary>
+    SystemMenuPointer = 33,
 }
 
 /// <summary>Opcodes of the A → B synchronous call table.</summary>

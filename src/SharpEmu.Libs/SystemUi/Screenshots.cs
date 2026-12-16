@@ -43,6 +43,21 @@ public static class Screenshots
         PresenterFrameCapture.RequestFrameCapture(CapturedCallback);
     }
 
+    /// <summary>Whether a capture for a screenshot is outstanding (tests).</summary>
+    internal static bool CapturePending => Volatile.Read(ref _pending) != 0;
+
+    /// <summary>Takes the finished screenshots without showing them (tests).</summary>
+    internal static List<ScreenshotResult> TakeCompletedForTests()
+    {
+        var results = new List<ScreenshotResult>();
+        while (Completed.TryDequeue(out var result))
+        {
+            results.Add(result);
+        }
+
+        return results;
+    }
+
     internal static void DeliverCompleted()
     {
         while (Completed.TryDequeue(out var result))
@@ -71,7 +86,11 @@ public static class Screenshots
         ThreadPool.QueueUserWorkItem(_ => Completed.Enqueue(Write(frame, titleId, takenAt)));
     }
 
-    private static ScreenshotResult Write(CapturedFrame frame, string titleId, DateTime takenAt)
+    private static ScreenshotResult Write(CapturedFrame frame, string titleId, DateTime takenAt) =>
+        Write(frame, titleId, takenAt, SharpEmu.Logging.SharpEmuPaths.DataRoot);
+
+    /// <summary>Writes the PNG under <c>user/screenshots/&lt;title&gt;</c> of <paramref name="dataRoot"/> (tests pass their own).</summary>
+    internal static ScreenshotResult Write(CapturedFrame frame, string titleId, DateTime takenAt, string dataRoot)
     {
         var name = string.Concat(titleId.Select(static c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
         var info = new SKImageInfo(frame.Width, frame.Height, SKColorType.Bgra8888, SKAlphaType.Opaque);
@@ -79,7 +98,7 @@ public static class Screenshots
         var handle = GCHandle.Alloc(pixels, GCHandleType.Pinned);
         try
         {
-            var directory = Path.Combine(SharpEmu.Logging.SharpEmuPaths.DataRoot, "user", "screenshots", name);
+            var directory = Path.Combine(dataRoot, "user", "screenshots", name);
             Directory.CreateDirectory(directory);
             var path = UniquePath(directory, $"{name}_{takenAt:yyyy-MM-dd_HH-mm-ss}");
             using var pixmap = new SKPixmap(info, handle.AddrOfPinnedObject(), frame.Width * 4);

@@ -21,7 +21,8 @@ internal static partial class MetalV2Presenter
         OverlayLayerOutput.Source.Version != Volatile.Read(ref _overlayLayersPresentedVersion);
 
     // Runs on the window thread, inside the present encoder, after the frame is drawn.
-    private static void EncodeOverlayLayers(nint encoder)
+    // systemOnly: the paused presentation draws the system layers (the menu, its notices) only.
+    private static void EncodeOverlayLayers(nint encoder, bool systemOnly = false)
     {
         var source = OverlayLayerOutput.Source;
         // Read before collecting: a change made while the layers are collected presents again.
@@ -31,7 +32,7 @@ internal static partial class MetalV2Presenter
         var height = (int)_drawableHeight;
         if (width > 0 && height > 0)
         {
-            source.Collect(width, height, _overlayLayerFrames);
+            source.Collect(width, height, _overlayLayerFrames, systemOnly);
         }
 
         Volatile.Write(ref _overlayLayersPresentedVersion, version);
@@ -42,7 +43,7 @@ internal static partial class MetalV2Presenter
 
         _overlayLayerCompositor ??= new MetalOverlayLayerCompositor(_device);
         _ = _overlayLayerCompositor.Encode(
-            encoder, _overlayLayerFrames, width, height, _layerHdrActive, _edrCurrentHeadroom);
+            encoder, _overlayLayerFrames, width, height, _layerHdrActive, _edrCurrentHeadroom, systemOnly);
         _overlayLayerFrames.Clear();
     }
 

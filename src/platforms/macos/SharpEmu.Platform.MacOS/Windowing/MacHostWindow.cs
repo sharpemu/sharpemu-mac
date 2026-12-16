@@ -10,6 +10,8 @@ using SharpEmu.Libs.VideoOut;
 using SharpEmu.Libs.VideoOut.Overlay;
 using SharpEmu.Platform.MacOS.Input;
 
+using SharpEmu.Libs.SystemUi;
+
 namespace SharpEmu.Platform.MacOS.Windowing;
 
 /// <summary>
@@ -131,6 +133,9 @@ public sealed class MacHostWindow : IMetalHostWindow
             CreateWindow();
             PublishScreenRefreshRate(force: true);
             PerfOverlay.Configure(_options);
+            // The pause menu and screenshots (upstream #1212): in the guest process under the split, here otherwise.
+            SystemUiWindow.Attach(ToggleFullscreen, () => _fullscreen);
+            SystemUiWindow.SetHostDisplayScale((float)ContentsScale);
             ApplyConfiguredMode(_options.WindowMode);
             HostWindowInput.Connect(_gamepad);
             _gamepad.Poll();
@@ -236,6 +241,7 @@ public sealed class MacHostWindow : IMetalHostWindow
 
                     UpdateCursorAutoHide();
                     _gamepad.Poll();
+                    SystemUiWindow.Poll(Stopwatch.GetTimestamp());
                 }
                 finally
                 {
@@ -272,6 +278,8 @@ public sealed class MacHostWindow : IMetalHostWindow
         var pool = MacObjC.objc_autoreleasePoolPush();
         try
         {
+            // The menu closes with its window: the guest's pause and clock hold end here, not after the process.
+            SystemUiWindow.Detach();
             PerfOverlay.Shutdown();
             SetCursorVisible(true);
             HostWindowInput.Disconnect();
@@ -646,6 +654,12 @@ public sealed class MacHostWindow : IMetalHostWindow
         }
 
         _layerSize = bounds.Size;
+        if (scale != _contentsScale)
+        {
+            // Banners and the menu's hints are sized by the screen's backing scale (OverlayStyle.HostDisplayScale).
+            SystemUiWindow.SetHostDisplayScale((float)scale);
+        }
+
         _contentsScale = scale;
         MacObjC.SendVoidRect(_metalLayer, MacObjC.Selector("setFrame:"), bounds);
         MacObjC.SendVoidDouble(_metalLayer, MacObjC.Selector("setContentsScale:"), scale);
@@ -706,10 +720,18 @@ public sealed class MacHostWindow : IMetalHostWindow
             case EventLeftMouseDragged:
             case EventRightMouseDragged:
                 ShowCursorTemporarily();
+                PointAtSystemMenu(nsEvent, SystemMenuPointer.Move);
                 return ForwardPointer(nsEvent, OverlayPointerKind.Move,
                     type == EventRightMouseDragged ? OverlayMouseButton.Right : OverlayMouseButton.Left);
             case EventLeftMouseDown:
                 ShowCursorTemporarily();
+                // While the system menu is open it takes the clicks (no double-click fullscreen), unless the
+                // performance overlay is being edited.
+                if (!PerfOverlay.WantsPointer && PointAtSystemMenu(nsEvent, SystemMenuPointer.Click))
+                {
+                    return true;
+                }
+
                 // The overlay's widgets take clicks first; a double-click elsewhere toggles fullscreen.
                 if (ForwardPointer(nsEvent, OverlayPointerKind.Down, OverlayMouseButton.Left))
                 {
@@ -731,7 +753,16 @@ public sealed class MacHostWindow : IMetalHostWindow
             case EventRightMouseUp:
                 return ForwardPointer(nsEvent, OverlayPointerKind.Up, OverlayMouseButton.Right);
             case EventScrollWheel:
+            {
+                var delta = MacObjC.SendDouble(nsEvent, MacObjC.Selector("scrollingDeltaY"));
+                if (delta != 0 && !PerfOverlay.WantsPointer &&
+                    PointAtSystemMenu(nsEvent, delta > 0 ? SystemMenuPointer.WheelUp : SystemMenuPointer.WheelDown))
+                {
+                    return true;
+                }
+
                 return ForwardPointer(nsEvent, OverlayPointerKind.Scroll, OverlayMouseButton.None);
+            }
             case EventMouseExited:
                 PerfOverlay.HandlePointer(new OverlayPointerEvent(OverlayPointerKind.Leave, -1, -1, OverlayMouseButton.None));
                 return false;
@@ -748,6 +779,24 @@ public sealed class MacHostWindow : IMetalHostWindow
         var repeat = down && MacObjC.SendBool(nsEvent, MacObjC.Selector("isARepeat"));
         if (down && !repeat)
         {
+            // The system UI keys (one definition, SystemUiKeys: the menu on F6, screenshots on F5, the GPU capture on
+            // F12); their releases stay here too.
+            switch (MacSystemUiKeys.Route(keyCode, command))
+            {
+                case MacSystemUiKeyAction.ToggleMenu:
+                    SystemUiWindow.ToggleMenu();
+                    _overlayKeysDown.Add(keyCode);
+                    return true;
+                case MacSystemUiKeyAction.Screenshot:
+                    SystemUiWindow.TakeScreenshot(ScreenshotTrigger.Keyboard);
+                    _overlayKeysDown.Add(keyCode);
+                    return true;
+                case MacSystemUiKeyAction.GpuCapture:
+                    PresenterFrameCapture.RequestGpuCapture();
+                    _overlayKeysDown.Add(keyCode);
+                    return true;
+            }
+
             switch (keyCode)
             {
                 case MacVirtualKeyCode.Q when command:
@@ -855,6 +904,28 @@ public sealed class MacHostWindow : IMetalHostWindow
         // A drag that starts on a widget keeps going to the overlay; plain moves stay unconsumed
         // so the cursor logic keeps running.
         return consumed && kind != OverlayPointerKind.Move;
+    }
+
+    // Hands a pointer event to the system menu while it is open, in content-view points (top-left origin) with the view's
+    // size, as upstream's SDL window passes window coordinates. True when the menu is open and the event was in the view.
+    private bool PointAtSystemMenu(nint nsEvent, SystemMenuPointer action)
+    {
+        if (!SystemUiWindow.IsMenuOpen || _view == 0 || MacObjC.Send(nsEvent, MacObjC.Selector("window")) != _window)
+        {
+            return false;
+        }
+
+        var location = MacObjC.SendPoint(nsEvent, MacObjC.Selector("locationInWindow"));
+        var frame = MacObjC.SendRect(_view, MacObjC.Selector("frame"));
+        if (frame.Size.Width <= 0 || frame.Size.Height <= 0)
+        {
+            return false;
+        }
+
+        var x = (float)(location.X - frame.Origin.X);
+        var y = (float)(frame.Size.Height - (location.Y - frame.Origin.Y));
+        SystemUiWindow.Pointer(action, x, y, (float)frame.Size.Width, (float)frame.Size.Height);
+        return true;
     }
 
     private bool IsInsideContentView(nint nsEvent)

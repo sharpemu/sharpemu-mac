@@ -31,7 +31,7 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 13; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 20; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
@@ -68,6 +68,24 @@ A's clock (`GuestClockHold.Pause`/`Resume`) at once, not on the guest-call threa
 sends, and it is given back when B releases it, the session ends or B is lost. The TSC state B's clock keeps is not
 carried: B runs no guest code. A revision-18 peer is refused; both processes must use revision 19.
 
+Revision 20 adds the system UI (upstream #1212: the pause menu and screenshots). The menu, `Screenshots` and the PNG
+write are A's (`SplitSystemUi`, its own thread, like the window thread in one process); the window, the presenter and the
+keys are B's (`SplitSystemUiWindow`, the window's `SystemUiWindow.Sink`). New records, kept together after
+`SubmitCommandBytes`: `SystemUiRequest` (30) and `PausedFrame` (31) A → B, `CapturedFrame` (32) and `SystemMenuPointer`
+(33) B → A; notices 9-13 (`ToggleSystemMenu`, `TakeScreenshot`, `FullscreenState`, `PerformanceOverlayState`,
+`HostDisplayScale`). No new calls: the reverse opcodes stay at 15. Frames cross in pieces on the rings: 256 KiB A → B,
+64 KiB B → A (a quarter of the 256 KiB B → A ring; a 4K frame is 33 MB, about 500 pieces). Unlike host frames and
+overlay layers, these pieces do not hold the writer's gate for the whole frame: one sender per frame kind writes them in
+order and takes the gate per piece, so guest GPU traffic, B's protection requests and replies, and the window's records
+pass between them (the receivers assemble one frame of each kind at a time, which other records do not disturb). A frame
+header is checked before anything is allocated: sides 1..16384, total exactly width × height × 4 and at most 160 MiB
+(`FramePieceMessage.IsValidFrame`); anything else is refused and reported. There is no side channel for bulk bytes: the
+only shared memory between the processes is the channel region holding the rings (`GpuRemoteChannel`), so frames use
+the rings, as host frames and overlay layers do. The
+overlay layer record grows by `Order` and `HorizontalOffset` (56 bytes), its `Id` is the layer's stable id (no longer
+its index), and `Visible` 2 moves a layer B holds without its pixels (a banner sliding). A revision-19 peer is refused;
+both processes must use revision 20.
+
 ### Start
 
 | Record | Fields | Semantics |
@@ -92,6 +110,8 @@ fused program.
 | `OverlayLayer` | id, visible, revision, surface size, place, size, total, offset + piece | An in-game overlay layer (IME keyboard, save data list) A painted for B's drawable (`SplitOverlayLayerSender`), in pieces of 256 KiB written back to back; visible 0 hides it. B's presenter draws it over every frame (`RemoteOverlayLayers` is its `OverlayLayerOutput.Source`). |
 | `GamepadOutput` | rumble, trigger rumble, adaptive triggers, lightbar | To the pad, which lives with B's window. |
 | `VideoOptions` | window options | Options configured after the start. |
+| `SystemUiRequest` | kind, serial | Protocol 20. `CaptureFrame` (serial names the request; B asks its presenter once however often A asks), `CancelCapture`, `ClearPausedFrame` (the menu closed: B presents guest frames again), `ToggleFullscreen` and `TogglePerformanceOverlay` (run on B's window thread at its next poll: AppKit). |
+| `PausedFrame` | width, height, HDR, total, offset + piece | Protocol 20. The menu's dimmed backdrop, in 256 KiB pieces; B shows it (`PresenterFrameCapture.ShowPausedFrame`) once every piece arrived, and B's window counts the menu as open while it shows. |
 | `FrameBoundary` | ticket | The ordering half of a split `SubmitDone` (`BeginSubmitDone`): B queues the boundary behind the submissions before it and keeps its wait for `WaitFrameBoundary`. A sends it under its submission gate and waits after releasing it. |
 
 ### A -> B, synchronous (`SyncCalls`)
@@ -124,6 +144,9 @@ many, so they come after A's earlier records.
 | `VideoOutNotice` | kind, text | CancelOutstandingFlips, PresentationWindowClosed, ReportPresentedFrame, SelectedGpuName, TypedText (`SystemDialogInput.OnText` in A), DisplayRefreshRate (text: decimal hertz; B's `MacHostWindow` publishes the window screen's `maximumFramesPerSecond` into B's `HostVideoHost`, whose `DisplayRefreshRateChanged` sends it at the start and on every change; A publishes it into its own `HostVideoHost`, so `sceVideoOutIsOutputSupported` offers 119.88 Hz only on a screen of 119 Hz or more, unless `SHARPEMU_GUEST_REFRESH_RATE` overrides). |
 | `OverlaySurface` | width, height | B's drawable size, at the start and on every change: A paints the overlay layers for it. |
 | `Input` | focus, pressed keys, gamepad state and name | B polls its `HostWindowInput` every 4 ms and sends it when it changed; A applies it to its own `HostWindowInput`. |
+| `VideoOutNotice` 9-13 | kind, text | Protocol 20, queued to A's menu thread. `ToggleSystemMenu` (the menu key, F6 on macOS) and `TakeScreenshot` (F5) from B's window; `FullscreenState` and `PerformanceOverlayState` ("1"/"0", at the start and on every change, read at each window poll); `HostDisplayScale` (invariant decimal: the window's `backingScaleFactor`, at the start and on every change; A sets `OverlayStyle.HostDisplayScale`, which sizes banners and hints). |
+| `CapturedFrame` | width, height, HDR, SDR white level, total, offset, serial + piece | Protocol 20. B's capture of the next presented frame (guest frame only, no overlays), in 64 KiB pieces sent from a pool thread (B's window thread never waits on the ring); total 0: the capture failed. A delivers it to the waiting callbacks only when the serial is A's latest request (a late frame for a cancelled request is dropped). When the session ends or B is lost A answers a waiting capture with no frame and the menu closes, releasing the guest pause and its clock hold. |
+| `SystemMenuPointer` | action, x, y, window width, height | Protocol 20. Pointer moves, clicks and wheel steps in B's window while the menu is open, in content-view points (top-left origin) with the view's size, for `SystemMenu.Pointer` in A. |
 
 A's inbound thread applies protections itself and hands everything else to an event thread, in order, so a slow event
 (an event-queue lock, the video-out lock) never holds up a protection.

@@ -1466,6 +1466,7 @@ public static partial class Gen5MslTranslator
         private void EmitPixelInputState(StringBuilder source)
         {
             EmitBarycentricReconstruction(source);
+            EmitSampleZeroState(source);
             uint vgpr = 0;
 
             void Advance(int bit, uint dwordCount)
@@ -1512,8 +1513,9 @@ public static partial class Gen5MslTranslator
             Advance(6, 2);  // LINEAR_CENTROID
             // LINE_STIPPLE_TEX reads 0: line stipple is not emulated (as AnyPS5).
             Input(7, "0u");
-            Input(8, $"as_type<uint>({fragCoord}.x)");
-            Input(9, $"as_type<uint>({fragCoord}.y)");
+            // With PixelSampleZero.PositionFlag POS_X/Y_FLOAT sit at sample 0's programmed location.
+            Input(8, SampleZeroMovesPosition ? $"as_type<uint>({fragCoord}.x + {SampleZeroOffset}.x)" : $"as_type<uint>({fragCoord}.x)");
+            Input(9, SampleZeroMovesPosition ? $"as_type<uint>({fragCoord}.y + {SampleZeroOffset}.y)" : $"as_type<uint>({fragCoord}.y)");
             Input(10, $"as_type<uint>({fragCoord}.z)");
             // POS_W_FLOAT is W; [[position]].w is 1/W, like Vulkan's FragCoord.w.
             Input(11, $"as_type<uint>(1.0f / {fragCoord}.w)");
