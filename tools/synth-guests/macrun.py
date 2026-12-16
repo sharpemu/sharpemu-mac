@@ -28,7 +28,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 DEFAULT_APP = os.path.join(REPO, "artifacts/macos/SharpEmu.app/Contents/MacOS/SharpEmu")
 PROCESS_NAMES = ("SharpEmu", "SharpEmu.GpuHost")
-CRASH_DIR = os.path.expanduser("~/Library/Logs/DiagnosticReports")
+# ReportCrash writes a crashing user process's .ips to /Library/Logs/DiagnosticReports (root-owned) on current macOS, not
+# only under the user's Library: both are searched.
+CRASH_DIRS = (os.path.expanduser("~/Library/Logs/DiagnosticReports"), "/Library/Logs/DiagnosticReports")
 
 # Lines that make any run fail: the loader's fatal path and every "a thread / stream did not stop" shutdown warning.
 FATAL_RE = re.compile(r"\[FATAL\]|Unhandled exception")
@@ -155,7 +157,7 @@ def alive(pid):
 
 def crash_reports_since(t0):
     found = []
-    for path in glob.glob(os.path.join(CRASH_DIR, "*")):
+    for path in [p for d in CRASH_DIRS for p in glob.glob(os.path.join(d, "*"))]:
         base = os.path.basename(path)
         if base.startswith(PROCESS_NAMES) or "SharpEmu" in base:
             try:
@@ -172,7 +174,7 @@ def main():
     ap.add_argument("--app", default=os.environ.get("SHARPEMU_APP", DEFAULT_APP))
     ap.add_argument("--env", action="append", default=[], help="K=V for the emulator (repeatable)")
     ap.add_argument("--log", default=None, help="log path (default: <guest dir>/<guest>-<time>.log)")
-    ap.add_argument("--timeout", type=float, default=120, help="hard cap in seconds (SIGTERM, then SIGKILL 10 s later)")
+    ap.add_argument("--timeout", type=float, default=120, help="cap in seconds: SIGTERM, never SIGKILL (exit 4 if still alive 30 s later)")
     ap.add_argument("--sigterm-after", type=float, default=None, help="send SIGTERM this many seconds after the guest's @@ MARK start line")
     ap.add_argument("--exit-grace", type=float, default=5, help="seconds after a SIGTERM (or the end) for both processes to be gone")
     ap.add_argument("--wait-idle", type=float, default=600, help="seconds to wait for another SharpEmu to finish first")
@@ -212,8 +214,11 @@ def main():
         if now >= args.timeout and not timed_out:
             timed_out, term_at = True, time.time()
             proc.send_signal(signal.SIGTERM)
-        if timed_out and time.time() - term_at > 10:
-            proc.kill()
+        # Never SIGKILL: killing a process pair doing GPU work has been linked to GPU-driver kernel panics on macOS. A pair
+        # that ignores SIGTERM for 30 s is reported (and left running) instead.
+        if term_at is not None and time.time() - term_at > 30:
+            print(f"[macrun] the app (pid {proc.pid}) did not exit within 30 s of SIGTERM; left running, not killed", file=sys.stderr)
+            return 4
         time.sleep(0.05)
     rc = proc.returncode
     ended = time.time()
