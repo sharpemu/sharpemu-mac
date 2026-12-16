@@ -295,7 +295,10 @@ public sealed class KernelGuestVaMapTests
     public void PrtApertureSetsTheGpuPrtBit()
     {
         using var test = new BackedKernelMemory();
-        var address = test.Reserve(0x10000);
+        // An aperture must lie in the PRT area [0x10_0000_0000, 0xFC_0000_0000); Gen5 kernel-chosen
+        // placement starts at 0x2_0000_0000, below it, so the range is placed there explicitly.
+        var address = test.Reserve(0x10000, address: 0x7E_0000_0000UL);
+        Assert.Equal(0x7E_0000_0000UL, address);
         Assert.Equal(0, Query(test, address).State & 0x20);
         SetPrtAperture(test, 0, address, 0x10000);
         try

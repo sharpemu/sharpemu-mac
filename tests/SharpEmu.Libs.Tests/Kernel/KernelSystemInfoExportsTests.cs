@@ -305,6 +305,47 @@ public sealed class KernelSystemInfoExportsTests
         Assert.InRange(usec, 0, 999_999);
     }
 
+    // RUSAGE_THREAD and CLOCK_THREAD_CPUTIME_ID charge the calling thread its CPU time. Under
+    // Rosetta 2 the host's CLOCK_THREAD_CPUTIME_ID reports ~2% of it (7 ms for a 300 ms spin,
+    // measured), so a spin of 400 ms wall time must show at least 10% of it even on a loaded host.
+    [Fact]
+    public void GetrusageThreadChargesTheCallingThreadsCpu()
+    {
+        var ctx = NewContext(out var memory);
+        ctx[CpuRegister.Rdi] = 1; // RUSAGE_THREAD
+        ctx[CpuRegister.Rsi] = StructAddress;
+        Assert.Equal(0, KernelSystemInfoExports.PosixGetrusage(ctx));
+        var before = ThreadMicroseconds(memory);
+        Assert.Equal(0, KernelClocks.TryGetTime(KernelClocks.ThreadCputime, out var clockSeconds, out var clockNanos));
+        var clockBefore = clockSeconds * 1_000_000_000L + clockNanos;
+
+        var wall = System.Diagnostics.Stopwatch.StartNew();
+        var sink = 0UL;
+        while (wall.ElapsedMilliseconds < 400)
+        {
+            for (var i = 0; i < 100_000; i++)
+            {
+                sink = sink * 6364136223846793005UL + 1442695040888963407UL;
+            }
+        }
+
+        wall.Stop();
+        Assert.Equal(0, KernelSystemInfoExports.PosixGetrusage(ctx));
+        Assert.Equal(0, KernelClocks.TryGetTime(KernelClocks.ThreadCputime, out clockSeconds, out clockNanos));
+        var charged = ThreadMicroseconds(memory) - before;
+        var clockCharged = (clockSeconds * 1_000_000_000L + clockNanos - clockBefore) / 1000;
+        var wallMicroseconds = (long)(wall.Elapsed.TotalMilliseconds * 1000);
+        Assert.NotEqual(0UL, sink);
+        Assert.InRange(charged, wallMicroseconds / 10, wallMicroseconds + 50_000);
+        Assert.InRange(clockCharged, wallMicroseconds / 10, wallMicroseconds + 50_000);
+        Assert.InRange((long)ReadUInt64(memory, StructAddress + 8), 0, 999_999);
+        Assert.InRange((long)ReadUInt64(memory, StructAddress + 24), 0, 999_999);
+    }
+
+    private static long ThreadMicroseconds(FakeCpuMemory memory) =>
+        (long)ReadUInt64(memory, StructAddress) * 1_000_000 + (long)ReadUInt64(memory, StructAddress + 8) +
+        (long)ReadUInt64(memory, StructAddress + 16) * 1_000_000 + (long)ReadUInt64(memory, StructAddress + 24);
+
     [Fact]
     public void GetrusageRejectsUnknownWho()
     {

@@ -69,6 +69,26 @@ internal static unsafe class PosixSignalLayout
         return floatingPointState != null ? floatingPointState + PosixFaultBridge.FxsaveXmmOffset : null;
     }
 
+    /// <summary>The FXSAVE image the kernel's fpstate pointer names (the head of its XSAVE area).</summary>
+    internal static byte* GetFxsaveImageAddress(nint userContextAddress, byte* machineContext)
+    {
+        _ = userContextAddress;
+        return *(byte**)(machineContext + GregsFpstateOffset);
+    }
+
+    /// <summary>
+    /// Not bridged on Linux: the upper YMM halves live in the XSAVE area after
+    /// the FXSAVE image only when the frame's XSTATE_BV says so, and nothing on
+    /// this fork's targets reads them. A delivered guest signal reports them
+    /// absent (XSTATE_BV bit 2 clear) instead.
+    /// </summary>
+    internal static byte* GetUpperYmmAddress(nint userContextAddress, byte* machineContext)
+    {
+        _ = userContextAddress;
+        _ = machineContext;
+        return null;
+    }
+
     /// <summary>
     /// Linux carries the faulting address only in siginfo, so there is no
     /// fallback to read from the machine context.

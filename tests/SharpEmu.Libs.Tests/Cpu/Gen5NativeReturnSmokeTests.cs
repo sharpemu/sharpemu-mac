@@ -18,7 +18,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 public sealed class Gen5NativeReturnSmokeTests
 {
     private const ulong CallbackReturnValue = 0xFEDC_BA98_7654_3210UL;
-    private const string WorkerEnvironmentVariable = "SHARPEMU_NATIVE_RETURN_SMOKE_WORKER";
+    internal const string WorkerEnvironmentVariable = "SHARPEMU_NATIVE_RETURN_SMOKE_WORKER";
     // A worker is a whole `dotnet test` run: vstest start-up, a test host, and discovery over this
     // assembly's ~12k tests before the one filtered test runs for milliseconds. Under Rosetta on a
     // 3-core CI runner that wall time was 9-25 s per worker and 13.7-23.1 s for the first (cold) one in
@@ -26,7 +26,7 @@ public sealed class Gen5NativeReturnSmokeTests
     // siblings took 19-25 s in those runs); one of them had printed "Passed" and exited just as the
     // timeout fired. Same budget as GuestFaultWorker. A worker that hangs still fails here.
     private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(120);
-    private const string FaultWorkerReportVariable = "SHARPEMU_NATIVE_FAULT_SMOKE_REPORT";
+    internal const string FaultWorkerReportVariable = "SHARPEMU_NATIVE_FAULT_SMOKE_REPORT";
 
     [Fact]
     public async Task SyntheticGen5Entry_ReturnsToHost()
@@ -648,7 +648,11 @@ public sealed class Gen5NativeReturnSmokeTests
         }
     }
 
-    private static async Task<WorkerResult> RunIsolatedWorker(string testMethod, string? faultReport = null)
+    private static Task<WorkerResult> RunIsolatedWorker(string testMethod, string? faultReport = null) =>
+        RunIsolatedWorker(typeof(Gen5NativeReturnSmokeTests), testMethod, faultReport);
+
+    // Shared with the other native fixtures that need a real installed fault handler (one per process).
+    internal static async Task<WorkerResult> RunIsolatedWorker(Type testType, string testMethod, string? faultReport = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -659,10 +663,10 @@ public sealed class Gen5NativeReturnSmokeTests
             RedirectStandardError = true
         };
         startInfo.ArgumentList.Add("test");
-        startInfo.ArgumentList.Add(typeof(Gen5NativeReturnSmokeTests).Assembly.Location);
+        startInfo.ArgumentList.Add(testType.Assembly.Location);
         startInfo.ArgumentList.Add("--filter");
         startInfo.ArgumentList.Add(
-            $"FullyQualifiedName={typeof(Gen5NativeReturnSmokeTests).FullName}.{testMethod}");
+            $"FullyQualifiedName={testType.FullName}.{testMethod}");
         startInfo.Environment[WorkerEnvironmentVariable] = "1";
         startInfo.Environment[FaultWorkerReportVariable] = faultReport;
         startInfo.Environment["SHARPEMU_SENTINEL_PROBE"] = null;
@@ -797,7 +801,7 @@ public sealed class Gen5NativeReturnSmokeTests
     private static async Task<string> ReadOutput(Task<string> stdout, Task<string> stderr) =>
         await stdout + await stderr;
 
-    private static byte[] BuildSyntheticElf(byte[]? callbackInstructions)
+    internal static byte[] BuildSyntheticElf(byte[]? callbackInstructions)
     {
         const int elfHeaderSize = 0x40;
         const int programHeaderSize = 0x38;
@@ -852,5 +856,5 @@ public sealed class Gen5NativeReturnSmokeTests
         return image;
     }
 
-    private sealed record WorkerResult(bool Completed, int ExitCode, string Output);
+    internal sealed record WorkerResult(bool Completed, int ExitCode, string Output);
 }

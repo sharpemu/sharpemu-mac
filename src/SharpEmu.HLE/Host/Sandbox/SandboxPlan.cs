@@ -400,6 +400,8 @@ public sealed record SandboxPlan(
 
         builder.Add(System.IO.Path.Combine(gameLogs, cacheSegment), SandboxAccess.ReadWrite, $"game logs of {titleId}");
         builder.Add(User("temp", game.AppName ?? "default"), SandboxAccess.ReadWrite, "per-game scratch (/download0)");
+        // The system menu's screenshots (Screenshots.Write: user/screenshots/<title id, invalid characters as '_'>).
+        builder.Add(User("screenshots", saveSegment), SandboxAccess.ReadWrite, $"screenshots of {titleId}");
         builder.Add(logsRoot, SandboxAccess.ReadWrite, "logs");
         builder.Add(User("sandbox-temp"), SandboxAccess.ReadWrite, "sandbox temp");
         builder.Add(User("ampr-index"), SandboxAccess.ReadWrite, "APR index cache");

@@ -44,6 +44,15 @@ internal static unsafe class PosixSignalLayout
     // Vector registers sit at the same offset in both signal frame formats.
     // The system headers i386/_mcontext.h and mach/i386/_structs.h define it.
     private const int MachineContextVectorRegistersOffset = 352;
+
+    // __fs (x86_float_state64) follows __es (16) and __ss (168) at +184; its
+    // FXSAVE image starts after __fpu_reserved[2] (8 bytes) and runs 512 bytes
+    // (__fpu_fcw .. __fpu_rsrv4). In the AVX frame (__darwin_mcontext_avx64,
+    // uc_mcsize 1032 under Rosetta 2, measured) __fpu_reserved1 (4) and
+    // __avx_reserved1 (64) follow, then __fpu_ymmh0..15 at +772.
+    private const int MachineContextFxsaveOffset = 192;
+    private const int MachineContextUpperYmmOffset = 772;
+    private const int UpperYmmBytes = 16 * 16;
     private const int McontextTrapNumberOffset = 0;
     private const int McontextErrOffset = 4;
     private const int McontextFaultAddressOffset = 8;
@@ -68,6 +77,24 @@ internal static unsafe class PosixSignalLayout
         var machineContextSize = *(ulong*)((byte*)userContextAddress + UserContextMachineContextSizeOffset);
         return machineContextSize >= MachineContextVectorRegistersOffset + PosixFaultBridge.XmmBlockSize
             ? machineContext + MachineContextVectorRegistersOffset
+            : null;
+    }
+
+    /// <summary>The 512-byte FXSAVE image of the frame, or null when the frame is too small to hold it.</summary>
+    internal static byte* GetFxsaveImageAddress(nint userContextAddress, byte* machineContext)
+    {
+        var machineContextSize = *(ulong*)((byte*)userContextAddress + UserContextMachineContextSizeOffset);
+        return machineContextSize >= MachineContextFxsaveOffset + PosixFaultBridge.FxsaveImageSize
+            ? machineContext + MachineContextFxsaveOffset
+            : null;
+    }
+
+    /// <summary>The upper YMM halves of the frame, or null for a frame without AVX state.</summary>
+    internal static byte* GetUpperYmmAddress(nint userContextAddress, byte* machineContext)
+    {
+        var machineContextSize = *(ulong*)((byte*)userContextAddress + UserContextMachineContextSizeOffset);
+        return machineContextSize >= MachineContextUpperYmmOffset + UpperYmmBytes
+            ? machineContext + MachineContextUpperYmmOffset
             : null;
     }
 

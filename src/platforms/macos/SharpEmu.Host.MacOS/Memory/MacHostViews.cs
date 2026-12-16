@@ -239,6 +239,8 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
                 backing = new HostBackingObject((ulong)alias, size, PageSize, ReleaseOwnedBackingObject)
                 {
                     Descriptor = descriptor,
+                    // mmap(MAP_SHARED) of a shm object has a read-write maximum: never executable.
+                    ViewsCanExecute = false,
                     // Shareable (MacHostViews.Sharing.cs): the descriptor is all another process needs.
                     Export = UseShareableBacking ? SharedObjectExport(descriptor, size) : null,
                 };

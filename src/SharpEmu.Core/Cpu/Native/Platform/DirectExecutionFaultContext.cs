@@ -16,6 +16,37 @@ namespace SharpEmu.Core.Cpu.Native.Platform;
 public static class DirectExecutionFaultContext
 {
     [ThreadStatic]
+    private static bool _floatingPointStateBridged;
+
+    [ThreadStatic]
+    private static nint _upperYmmRegisters;
+
+    /// <summary>
+    /// Set by a POSIX fault bridge when the CONTEXT it built carries the whole
+    /// FXSAVE image (x87, MXCSR, XMM0-15) in FltSave and CONTEXT.MxCsr, and the
+    /// image is written back to the signal frame on resume. Guest signal delivery
+    /// needs it: the guest handler's ucontext holds that state and the guest may
+    /// edit it. Windows always provides the full CONTEXT.
+    /// </summary>
+    public static bool FloatingPointStateBridged
+    {
+        get => _floatingPointStateBridged;
+        set => _floatingPointStateBridged = value;
+    }
+
+    /// <summary>
+    /// Address of the faulting thread's live upper YMM halves (16 x 16 bytes,
+    /// YMM0-15 bits 128-255) inside the POSIX signal frame, or 0 when the frame
+    /// has no AVX state. Writes there take effect on resume. Windows reaches the
+    /// same state through the CONTEXT's XSTATE area instead.
+    /// </summary>
+    public static nint UpperYmmRegisters
+    {
+        get => _upperYmmRegisters;
+        set => _upperYmmRegisters = value;
+    }
+
+    [ThreadStatic]
     private static bool _vectorRegistersBridged;
 
     /// <summary>

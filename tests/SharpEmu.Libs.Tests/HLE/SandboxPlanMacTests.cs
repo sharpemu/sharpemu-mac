@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE.FileSystem;
 using SharpEmu.HLE.Host.Sandbox;
+using SharpEmu.Libs.Tests.FileSystem;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.HLE;
@@ -179,6 +180,127 @@ public sealed class SandboxPlanMacTests : IDisposable
         Assert.Contains($"(allow file-read* (subpath \"{game}\"))", text, StringComparison.Ordinal);
         Assert.DoesNotContain($"(allow file-map-executable (subpath \"{game}\"))", text, StringComparison.Ordinal);
         Assert.Contains($"(allow file-map-executable (subpath \"{Path.Combine(_root, "emulator")}\"))", text, StringComparison.Ordinal);
+    }
+
+    private const string PackageParam =
+        """{"titleId":"PPSA01234","applicationCategoryType":0,"contentVersion":"01.000.000"}""";
+
+    private string WritePackage(string relative, Ps5PkgTests.Spec spec)
+    {
+        var path = Path.Combine(_root, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, Ps5PkgTests.BuildPackage(spec).Bytes);
+        return path;
+    }
+
+    // Seatbelt cannot hand a file over by handle: the package game, its patch package and its DLC packages are each
+    // granted by path (read + map executable), and mounting them needs the archive cache under the data root.
+    [Fact]
+    public void APackageGameItsPatchPackageAndItsDlcAreGrantedByPath()
+    {
+        var data = Folder("data");
+        var game = WritePackage(Path.Combine("pkgs", "base.pkg"), new Ps5PkgTests.Spec { ParamJson = PackageParam });
+        var patch = WritePackage(Path.Combine("pkgs", "patch.pkg"),
+            new Ps5PkgTests.Spec { ParamJson = PackageParam.Replace("01.000.000", "01.008.000") });
+        var dlc = WritePackage(Path.Combine("pkgs", "dlc", "extra.pkg"), new Ps5PkgTests.Spec
+        {
+            ContentId = "EP9000-PPSA01234_00-TESTADDONLABEL01",
+            ParamJson = """{"titleId":"PPSA01234","localizedParameters":{"defaultLanguage":"en-US","en-US":{"titleName":"Extra"}}}""",
+        });
+        var unrelated = WritePackage(Path.Combine("pkgs", "other.pkg"), new Ps5PkgTests.Spec
+        {
+            ContentId = "EP9000-PPSA09999_00-OTHERTITLELABEL1",
+            ParamJson = """{"titleId":"PPSA09999"}""",
+        });
+
+        var plan = SandboxPlan.Build(Inputs(Folder("emulator"), data, game));
+
+        var image = Find(plan, game);
+        Assert.True(image.IsFile);
+        Assert.True(image.IsGame);
+        Assert.Equal(SandboxAccess.ReadExecute, image.Access);
+        foreach (var package in new[] { patch, dlc })
+        {
+            var granted = Find(plan, package);
+            Assert.True(granted.IsFile);
+            Assert.Equal(SandboxAccess.ReadExecute, granted.Access);
+        }
+
+        Assert.DoesNotContain(plan.Folders, folder => folder.Path == unrelated);
+        Assert.DoesNotContain(plan.Folders, folder => folder.Path == Path.Combine(_root, "pkgs"));
+        Assert.Empty(plan.InheritedFiles);
+        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(data, "user", "zar-cache")).Access);
+        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(data, "user", "savedata", "PPSA01234")).Access);
+    }
+
+    // A raw exFAT image (#1218) is mounted in place like an archive: granted by path, title id read from inside it.
+    [Fact]
+    public void AnExfatImageIsGrantedByPathAndKeysTheTitleFolders()
+    {
+        var data = Folder("data");
+        var image = Path.Combine(_root, "game.exfat");
+        File.WriteAllBytes(image, DiskImageBuilders.BuildExfat(
+            DiskImageBuilders.DirItem("sce_sys",
+                DiskImageBuilders.FileItem("param.json", DiskImageBuilders.Utf8("""{"titleId":"PPSA00321"}"""))),
+            DiskImageBuilders.FileItem("eboot.bin", [1, 2, 3])));
+
+        var plan = SandboxPlan.Build(Inputs(Folder("emulator"), data, image));
+
+        var granted = Find(plan, image);
+        Assert.True(granted.IsFile);
+        Assert.True(granted.IsGame);
+        Assert.Equal(SandboxAccess.ReadExecute, granted.Access);
+        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(data, "user", "zar-cache")).Access);
+        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(data, "user", "savedata", "PPSA00321")).Access);
+    }
+
+    // A folder patch beside a folder game is granted for reading and named to the child, which cannot list the
+    // folders around the game.
+    [Fact]
+    public void AFolderPatchIsGrantedAndNamedInThePatchVariable()
+    {
+        var game = Folder("games", "game");
+        File.WriteAllText(Path.Combine(Folder("games", "game", "sce_sys"), "param.json"),
+            """{"titleId":"PPSA09999","applicationCategoryType":0,"contentVersion":"01.000.000"}""");
+        File.WriteAllText(Path.Combine(game, "eboot.bin"), "x");
+        var patch = Folder("games", "game-108");
+        File.WriteAllText(Path.Combine(Folder("games", "game-108", "sce_sys"), "param.json"),
+            """{"titleId":"PPSA09999","applicationCategoryType":0,"contentVersion":"01.008.000"}""");
+
+        var plan = SandboxPlan.Build(Inputs(Folder("emulator"), Folder("data"), Path.Combine(game, "eboot.bin")));
+
+        Assert.Equal(SandboxAccess.ReadExecute, Find(plan, patch).Access);
+        Assert.False(Find(plan, patch).IsFile);
+        Assert.Equal(patch, plan.Environment[GamePatches.PatchDirectoryVariable]);
+    }
+
+    [Fact]
+    public void TheHomebrewModuleAndTheTitlesScreenshotFolderAreGranted()
+    {
+        var data = Folder("data");
+        var modules = Folder("data", "modules");
+        var module = Path.Combine(modules, "libSceLibcInternal.prx");
+        File.WriteAllBytes(module, [0x7F, (byte)'E', (byte)'L', (byte)'F']);
+        var game = GameWithTitle("game", "PPSA00042");
+        var plan = SandboxPlan.Build(Inputs(Folder("emulator"), data, Path.Combine(game, "eboot.bin")) with
+        {
+            HomebrewModulePath = module,
+        });
+
+        var granted = Find(plan, module);
+        Assert.True(granted.IsFile);
+        Assert.Equal(SandboxAccess.ReadExecute, granted.Access);
+        Assert.DoesNotContain(plan.Folders, folder => folder.Path == modules);
+        // Screenshots.Write saves under user/screenshots/<title>; only the launched title's folder is writable.
+        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(data, "user", "screenshots", "PPSA00042")).Access);
+        Assert.DoesNotContain(plan.Folders, folder => folder.Path == Path.Combine(data, "user", "screenshots"));
+
+        // A module path that does not exist grants nothing.
+        var missing = SandboxPlan.Build(Inputs(Folder("emulator"), data, Path.Combine(game, "eboot.bin")) with
+        {
+            HomebrewModulePath = Path.Combine(modules, "missing.prx"),
+        });
+        Assert.DoesNotContain(missing.Folders, folder => folder.Path.StartsWith(modules, StringComparison.Ordinal));
     }
 
     [Fact]

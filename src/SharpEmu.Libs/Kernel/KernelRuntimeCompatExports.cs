@@ -739,8 +739,13 @@ public static partial class KernelRuntimeCompatExports
             : Threading.GuestErrno.EFAULT;
     }
 
+    // Microseconds straight from the elapsed guest stopwatch ticks, as the native process-time stub
+    // computes them from the host counter (HostCounterTicksInNanoseconds).
     internal static ulong ReadProcessTimeMicroseconds()
-        => (ulong)((UInt128)ReadProcessTimeCounter() * 1_000_000 / ProcessTimeCounterFrequency);
+    {
+        var elapsedTicks = Math.Max(0, GuestClockHold.GuestStopwatchTicks() - _processStartCounter);
+        return (ulong)((UInt128)(ulong)elapsedTicks * 1_000_000 / (ulong)Stopwatch.Frequency);
+    }
 
     [SysAbiExport(
         Nid = "fgxnMeTNUtY",
@@ -760,28 +765,22 @@ public static partial class KernelRuntimeCompatExports
     internal static ulong ReadProcessTimeCounterAt(long timestamp)
     {
         var elapsedTicks = Math.Max(0, timestamp - _processStartCounter);
-        if (_stopwatchTicksAreNanoseconds)
-        {
-            return unchecked((ulong)elapsedTicks);
-        }
-
-        var whole = elapsedTicks / Stopwatch.Frequency;
-        var remainder = elapsedTicks % Stopwatch.Frequency;
-        return unchecked((ulong)(whole * (long)ProcessTimeCounterFrequency +
-            remainder * (long)ProcessTimeCounterFrequency / Stopwatch.Frequency));
+        return unchecked((ulong)((UInt128)(ulong)elapsedTicks * ProcessTimeCounterFrequency / (ulong)Stopwatch.Frequency));
     }
 
     /// <summary>
-    /// <c>sceKernelGetProcessTimeCounterFrequency</c>: a fixed 1 GHz on every
-    /// host (an intentional deviation). The counter is
-    /// scaled to it, so counter / frequency stays real seconds.
+    /// <c>sceKernelGetProcessTimeCounterFrequency</c>: the kernel's TSC frequency, as the console
+    /// reports it (the process time counter is a TSC count from process start; upstream
+    /// KernelGetProcessTimeCounterFrequency returns TscFrequency too). The counter is scaled to it, so
+    /// counter / frequency stays real seconds and its rate agrees with sceKernelReadTsc. The fork's
+    /// earlier fixed 1 GHz had no recorded reason; on hosts whose calibrated TSC is not 1 GHz a guest
+    /// pacing on sceKernelReadTsc against this counter saw the two clocks disagree.
     /// </summary>
-    internal const ulong ProcessTimeCounterFrequency = 1_000_000_000UL;
+    internal static ulong ProcessTimeCounterFrequency => TscFrequency;
 
     /// <summary>
-    /// True when the host Stopwatch already ticks in nanoseconds, so a native
-    /// stub reading the raw host counter agrees with
-    /// <see cref="ProcessTimeCounterFrequency"/>.
+    /// True when the host Stopwatch ticks in nanoseconds, so the native sceKernelGetProcessTime stub
+    /// can derive microseconds from the raw host counter as <see cref="ReadProcessTimeMicroseconds"/> does.
     /// </summary>
     public static bool HostCounterMatchesProcessTimeFrequency => _stopwatchTicksAreNanoseconds;
 

@@ -713,8 +713,15 @@ public static class KernelSystemInfoExports
             }
 
             case RusageThread:
-                KernelClocks.TryGetTime(KernelClocks.ThreadCputime, out var seconds, out var nanoseconds);
-                WriteTimeval(buffer.AsSpan(0), seconds * 1_000_000 + nanoseconds / 1000);
+                // ru_utime and ru_stime of the calling thread, as FreeBSD fills them.
+                if (!HostThreadTimes.TryRead(out var userMicroseconds, out var systemMicroseconds))
+                {
+                    Console.Error.WriteLine("[LOADER][WARN] getrusage: RUSAGE_THREAD has no host source on this platform; returning EINVAL.");
+                    return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
+                }
+
+                WriteTimeval(buffer.AsSpan(0), userMicroseconds);
+                WriteTimeval(buffer.AsSpan(16), systemMicroseconds);
                 break;
             default:
                 return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
@@ -793,13 +800,14 @@ public static class KernelSystemInfoExports
                 return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
             }
 
-            // Guest handlers run only for a guest SIGSEGV (stack overflow access violation)
-            // on native Windows execution; everything else is recorded and never delivered.
-            var delivered = signal == Sigsegv && OperatingSystem.IsWindows();
+            // Guest handlers run for a SIGSEGV raised by an access fault in guest code that no host
+            // handler explains (native execution on Windows and macOS); every other signal is
+            // recorded and never delivered.
+            var delivered = signal == Sigsegv && (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS());
             if (handler > SigIgn && !delivered && Interlocked.Exchange(ref _signalDeliveryReported, 1) == 0)
             {
                 Console.Error.WriteLine(
-                    $"[LOADER][WARN] sigaction: guest handler 0x{handler:X16} for signal {signal} is recorded, but SharpEmu delivers only SIGSEGV for guest memory faults on Windows.");
+                    $"[LOADER][WARN] sigaction: guest handler 0x{handler:X16} for signal {signal} is recorded, but SharpEmu delivers only SIGSEGV for guest memory faults (Windows and macOS).");
             }
         }
 

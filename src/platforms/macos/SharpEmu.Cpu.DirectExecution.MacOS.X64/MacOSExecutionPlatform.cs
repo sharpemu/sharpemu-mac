@@ -31,7 +31,11 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
     /// exception record, has no suspended thread-context capture, and the
     /// emitted native guest worker loop is not implemented here.
     /// </remarks>
-    public DirectExecutionCapabilities Capabilities => DirectExecutionCapabilities.EmittedTlsFastPath;
+    // Guest signals: PosixFaultBridge copies the FXSAVE image and the upper YMM halves of the Darwin
+    // mcontext (Rosetta 2 honours edits on sigreturn) and TryGetCurrentThreadHostStack tells the stacks apart.
+    public DirectExecutionCapabilities Capabilities =>
+        DirectExecutionCapabilities.EmittedTlsFastPath |
+        DirectExecutionCapabilities.GuestSignalDelivery;
 
     /// <remarks>
     /// The 0x7FFx window Windows leaves free is occupied on macOS by the dyld
@@ -177,6 +181,15 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
         top = 0;
         return false;
     }
+
+    /// <remarks>
+    /// pthread_get_stackaddr_np reports the stack's top (highest address) and
+    /// pthread_get_stacksize_np its size, for the main thread as well as for
+    /// threads the runtime or the engine created. Both only read the pthread
+    /// structure, so they are safe inside the fault handler once bound.
+    /// </remarks>
+    public bool TryGetCurrentThreadHostStack(out ulong bottom, out ulong top) =>
+        MacOSExecutionStubs.TryGetCurrentThreadStack(out bottom, out top);
 
     /// <remarks>
     /// Emits nothing. There is no thread block whose stack bounds emitted code

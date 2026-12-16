@@ -198,6 +198,25 @@ public static partial class KernelMemoryCompatExports
         return TryWriteCompat(ctx, infoAddress, payload) ? 0 : MemoryFault;
     }
 
+    private static void TraceVirtualQuery(CpuContext ctx, ulong queryAddress, ulong flags, VirtualRange? range)
+    {
+        if (!ShouldTraceDirectMemory())
+            return;
+        _ = ctx.TryReadUInt64(ctx[CpuRegister.Rsp], out var returnRip);
+        if (range is not { } found)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][TRACE] virtual_query: ret=0x{returnRip:X16} addr=0x{queryAddress:X16} flags={flags} no_region");
+            return;
+        }
+
+        var region = found.Region;
+        Console.Error.WriteLine(
+            $"[LOADER][TRACE] virtual_query: ret=0x{returnRip:X16} addr=0x{queryAddress:X16} flags={flags} " +
+            $"region=0x{found.Start:X16}..0x{found.End:X16} direct={region.IsDirect} flexible={region.IsFlexible} " +
+            $"dstart=0x{region.DirectStart:X} type={region.MemoryType} prot=0x{region.Protection:X}");
+    }
+
     [SysAbiExport(
         Nid = "rVjRvHJ0X6c",
         ExportName = "sceKernelVirtualQuery",
@@ -214,7 +233,12 @@ public static partial class KernelMemoryCompatExports
             (ctx.TargetGeneration == Generation.Gen5 && infoSize != OrbisVirtualQueryInfoSize))
             return MemoryInvalidArgument;
         if (!TryResolveVirtualRange(queryAddress, findNext: (flags & 1) != 0, out var range))
+        {
+            TraceVirtualQuery(ctx, queryAddress, flags, null);
             return MemoryAccessDenied;
+        }
+
+        TraceVirtualQuery(ctx, queryAddress, flags, range);
         var result = WriteVirtualQueryInfo(ctx, infoAddress, range, queryAddress);
         if (result == 0)
             ctx[CpuRegister.Rax] = 0;

@@ -60,6 +60,28 @@ public static partial class KernelMemoryCompatExports
                 out var readable,
                 out _,
                 out var readFlags);
+            var writable = false;
+            var writeKnown = false;
+            if (!entry.Known || entry.WantWrite)
+            {
+                writeKnown = KernelEventQueueCompatExports.TryGetDescriptorState(
+                    entry.Fd,
+                    KernelEventQueueCompatExports.KernelEventFilterWrite,
+                    1,
+                    out writable,
+                    out _,
+                    out _);
+            }
+
+            // A write-only descriptor (a pipe's write end, a file opened O_WRONLY) has no read state but is open:
+            // FreeBSD reports it writable and never readable, not POLLNVAL.
+            if (!entry.Known && writeKnown)
+            {
+                entry.Known = true;
+                readable = false;
+                readFlags = 0;
+            }
+
             if (!entry.Known)
             {
                 if (countUnknown)
@@ -79,13 +101,7 @@ public static partial class KernelMemoryCompatExports
 
             if (entry.WantWrite)
             {
-                _ = KernelEventQueueCompatExports.TryGetDescriptorState(
-                    entry.Fd,
-                    KernelEventQueueCompatExports.KernelEventFilterWrite,
-                    1,
-                    out entry.Writable,
-                    out _,
-                    out _);
+                entry.Writable = writable;
             }
 
             if (entry.Readable || entry.Writable || entry.Hangup)
@@ -113,7 +129,8 @@ public static partial class KernelMemoryCompatExports
     {
         lock (_fdGate)
         {
-            return _openFiles.ContainsKey(fd);
+            // A pipe end lives in the same table but hangs up once its writers are gone (pipe_poll's POLLHUP).
+            return _openFiles.TryGetValue(fd, out var stream) && stream is not GuestPipeEndStream;
         }
     }
 
