@@ -917,10 +917,15 @@ public sealed class KernelBackedMemoryTests
         Assert.True(test.Context.TryWriteUInt64(address, 55));
         KernelMemoryCompatExports.ResetBackingMappings(test.Memory);
         test.Memory.Clear();
+        Assert.False(test.Memory.IsBackedView(address));
         test.ResetOutput();
         test.Allocate(0, 0x4000);
-        Assert.Equal(address, test.Map(0, 0x4000, address));
-        Assert.True(test.Context.TryReadUInt64(address, out var value));
+        // The second map takes a kernel-chosen address. Clear released the host range, and this fixture
+        // does not reserve the guest address space the way the emulator does at startup, so in a test
+        // host that runs classes in parallel another memory's host mapping can take the first address
+        // before a fixed map of it (seen as ENOMEM from that map on x64).
+        var again = test.Map(0, 0x4000);
+        Assert.True(test.Context.TryReadUInt64(again, out var value));
         Assert.Equal(55UL, value);
     }
 
