@@ -273,17 +273,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ResourceSlotIdentifier result;
         bool scanDcc;
         long imageWriteSequence;
+        long[]? layerWrites;
         // One hold for the lookup and the DCC metadata the request brings: a texture
         // binding takes the lock once, and only a DCC slice scan takes it again.
         using (var held = _lock.Hold())
         {
             result = LookUpImageLocked(ref request, exactFormat);
-            scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence);
+            scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence, out layerWrites);
         }
 
         if (scanDcc)
         {
-            MaterializeDccClear(result, in request, metadataBaseLayer, imageWriteSequence);
+            MaterializeDccClear(result, in request, metadataBaseLayer, imageWriteSequence, layerWrites);
         }
 
         return result;
@@ -1585,6 +1586,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             NoteRefusedRewrite(image, whole: false);
             image.Uses.Storage = true;
             image.MarkGpuModified();
+            image.NoteLayerWrite(request.View.BaseLayer, Math.Max(request.View.LayerCount, 1));
             NoteLinearGpuWrite(image);
             image.GpuWriteSerial = _owner.CurrentSerial;
             image.NoteUse(image.GpuWriteSerial);
@@ -1758,7 +1760,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     _owner.HasPendingGpuWrite(metadataAddress + sliceSize * layer, sliceSize) ||
                     !TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code) ||
                     !PackedClearValue.TryDecodeDccColor(
-                        view.Format, code * 0x01010101u, description.Metadata,
+                        request.ColorMetadataFormat, code * 0x01010101u, description.Metadata,
                         allowClearToRegister: false, out clear))
                 {
                     continue;
@@ -1773,7 +1775,29 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 }
             }
 
-            ClearImageRange(imageIdentifier, view.Format, new SubresourceRange(view.BaseLevel, 1, layer, 1), in clear);
+            // The late rule of DecideDccClear: keys a host fill wrote stand for the layer as it was then; a layer the GPU
+            // wrote after the fill keeps that write, and the keys are consumed without the clear.
+            if (_dccKeyFills.Count != 0 && sliceSize != 0)
+            {
+                var sliceAddress = metadataAddress + sliceSize * layer;
+                var keys = _dccKeyFills.Newest(sliceAddress, sliceSize);
+                if (keys >= 0)
+                {
+                    _dccKeyFills.Forget(sliceAddress, sliceSize);
+                    if (image.LayerWriteSequence(layer) > keys)
+                    {
+                        Interlocked.Increment(ref _dccLateClearsSkipped);
+                        if (tracked)
+                        {
+                            SetMetadataSliceLocked(metadataAddress, layer, false);
+                        }
+
+                        continue;
+                    }
+                }
+            }
+
+            ClearImageRange(imageIdentifier, request.ColorMetadataFormat, new SubresourceRange(view.BaseLevel, 1, layer, 1), in clear);
             Interlocked.Increment(ref _sampledDccClears);
             if (tracked)
             {
@@ -1888,6 +1912,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.MarkGpuModified();
         }
 
+        image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
         image.NoteUse(image.GpuWriteSerial);
@@ -1990,6 +2015,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 image.MarkGpuModified(depthPlaneChanged: !stencilOnly);
             }
 
+            image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
             NoteLinearGpuWrite(image);
             image.GpuWriteSerial = _owner.CurrentSerial;
         }

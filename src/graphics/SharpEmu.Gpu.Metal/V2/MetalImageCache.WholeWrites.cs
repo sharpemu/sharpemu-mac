@@ -54,8 +54,15 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        var dccKeys = OverlapsDccMetadata(destination, size);
         using var held = _lock.Hold();
         ForgetMaskedHtileDepthClearsLocked(destination, size);
+        // Keys a word copy writes are host-written keys like a fill's (upstream NoteMetadataCopy -> NoteDccKeyFill): a
+        // surface the GPU writes after the copy is newer than the clear they stand for (DecideDccClear, late rule).
+        if (dccKeys)
+        {
+            NoteDccKeyFillLocked(destination, size);
+        }
     }
 
     private static bool IsInside(ulong start, ulong length, ulong address, ulong size) =>

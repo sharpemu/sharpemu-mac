@@ -380,7 +380,7 @@ internal sealed partial class MetalImageCache
         // A cached staged copy over the page is stale from here; the store may land once its watch is gone.
         var stagedHit = StagedRanges?.OnCpuWrite(address, size) ?? false;
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
-        if (!mayOwn && !MetadataWatchOverlaps(address, size))
+        if (!mayOwn && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
         {
             return stagedHit | fenced;
         }
@@ -453,7 +453,7 @@ internal sealed partial class MetalImageCache
         }
 
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
-        if (!mayOwn && !MetadataWatchOverlaps(address, size))
+        if (!mayOwn && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
         {
             return stagedHit;
         }
@@ -1601,6 +1601,7 @@ internal sealed partial class MetalImageCache
         Apply,
         Repeat,
         Drop,
+        Late,
     }
 
     /// <summary>
@@ -1611,7 +1612,8 @@ internal sealed partial class MetalImageCache
     /// claim takes the lock itself.
     /// </summary>
     private DccClearDecision DecideDccClear(
-        ResourceSlotIdentifier image, ulong address, ulong size, byte code, long imageWriteSequence)
+        ResourceSlotIdentifier image, ulong address, ulong size, byte code, long imageWriteSequence, long layerWriteSequence,
+        ImageRole role)
     {
         using var held = _lock.Hold();
         var deferred = _deferredDccSlices.Remove((image, address), out var deferredAt);
@@ -1625,7 +1627,51 @@ internal sealed partial class MetalImageCache
             return DccClearDecision.Repeat;
         }
 
+        // A fast clear stands for the surface as it was when its keys were written. When the host wrote them and the GPU
+        // wrote this layer after that, the lookup comes late: the clear was due before those writes, and applying it now
+        // would erase them (a G-buffer written by a prepass after its keys were filled). The keys are consumed (the claim
+        // stands) without the clear (upstream 3b5896ee4, GuestImageCache.Metadata MaterializeDccClear).
+        var keys = _dccKeyFills.Count == 0 ? -1 : _dccKeyFills.Newest(address, size);
+        var late = keys >= 0 && layerWriteSequence > keys;
+        // The claim consumes the keys and their record; a display surface keeps the record for its next lookup.
+        if (keys >= 0 && role != ImageRole.DisplaySurface)
+        {
+            _dccKeyFills.Forget(address, size);
+        }
+
+        if (late)
+        {
+            return DccClearDecision.Late;
+        }
+
         return deferred && imageWriteSequence > deferredAt ? DccClearDecision.Drop : DccClearDecision.Apply;
+    }
+
+    // The clear keys host fills wrote (RecordDccFill, TryAbsorbDccFill) that no lookup has consumed, with the GPU write
+    // sequence current then. A record lasts until a lookup consumes its keys, a newer fill replaces it, or a CPU write ends
+    // it; keys the CPU wrote have none. Caller holds the lock, except for MayTouchPages.
+    private readonly DccKeyFillRanges _dccKeyFills = new();
+    private long _dccLateClearsSkipped;
+
+    /// <summary>Host-filled DCC clears not applied because the GPU wrote the surface after the fill.</summary>
+    public long TakeDccLateClearsSkipped() => Interlocked.Exchange(ref _dccLateClearsSkipped, 0);
+
+    private void NoteDccKeyFillLocked(ulong address, ulong size) =>
+        _dccKeyFills.Note(address, size, MetalCachedImage.CurrentGpuWriteSequence);
+
+    // A CPU write over keys a host fill wrote makes them the CPU's, so their clear is current at the next lookup. The
+    // write leaves its whole page writable without another notification, so the records end on that page.
+    private void ForgetDccKeyFillsForCpuWriteLocked(ulong address, ulong size)
+    {
+        if (_dccKeyFills.Count == 0)
+        {
+            return;
+        }
+
+        const ulong Page = TrackerLayout.PageBytes;
+        var first = address & ~(Page - 1);
+        var end = (address + Math.Max(size, 1UL) + Page - 1) & ~(Page - 1);
+        _dccKeyFills.Forget(first, end - first);
     }
 
     private void WatchMetadataLocked(ulong address, ulong size)
@@ -1691,6 +1737,7 @@ internal sealed partial class MetalImageCache
     // and the watch is released so the store can land.
     private bool OnMetadataCpuWriteLocked(ulong address, ulong size)
     {
+        ForgetDccKeyFillsForCpuWriteLocked(address, size);
         const ulong Page = TrackerLayout.PageBytes;
         if (_metadataWatches.Count == 0 || size == 0)
         {
@@ -2059,6 +2106,7 @@ internal sealed partial class MetalImageCache
         using var held = _lock.Hold();
         ReArmMaterializedDccLocked(address, size);
         RecordDccFillLocked(address, size, code, clearCode);
+        NoteDccKeyFillLocked(address, size);
     }
 
     public bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue)
@@ -2078,6 +2126,7 @@ internal sealed partial class MetalImageCache
         using var held = _lock.Hold();
         // A guest fill of this metadata is the guest asking for the clear again.
         ReArmMaterializedDccLocked(address, size);
+        NoteDccKeyFillLocked(address, size);
         _surfaceMetadata.TryGetValue(address, out var found);
         // Only a fill this returns false for runs as written; one tracked here never does.
         RecordDccFillLocked(
@@ -2121,9 +2170,10 @@ internal sealed partial class MetalImageCache
     /// the image's GPU write sequence as it stood before that scan. Caller holds the lock.
     /// </summary>
     private bool AdoptDccMetadataLocked(
-        ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out long imageWriteSequence)
+        ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out long imageWriteSequence, out long[]? layerWrites)
     {
         imageWriteSequence = 0;
+        layerWrites = null;
         if (request.Description.Metadata.Kind != MetadataKind.Dcc ||
             _slots.TryGet(imageIdentifier) is not { } found)
         {
@@ -2145,6 +2195,17 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
+        // The layers' GPU write order before the scan clears anything, for the late rule (DecideDccClear); only taken
+        // while a host fill's keys are outstanding.
+        if (_dccKeyFills.Count != 0 && request.View.LayerCount != 0)
+        {
+            layerWrites = new long[request.View.LayerCount];
+            for (var index = 0u; index < request.View.LayerCount; index++)
+            {
+                layerWrites[index] = found.LayerWriteSequence(request.View.BaseLayer + index);
+            }
+        }
+
         _surfaceMetadata.Remove(range.Address);
         _adoptedDccMetadata[range.Address] = Math.Max(
             range.Size, _adoptedDccMetadata.TryGetValue(range.Address, out var adopted) ? adopted : 0);
@@ -2157,7 +2218,8 @@ internal sealed partial class MetalImageCache
     /// which is what makes the following draws and texture reads see the clear.
     /// </summary>
     private void MaterializeDccClear(
-        ResourceSlotIdentifier imageIdentifier, in ImageRequest request, uint metadataBaseLayer, long imageWriteSequence)
+        ResourceSlotIdentifier imageIdentifier, in ImageRequest request, uint metadataBaseLayer, long imageWriteSequence,
+        long[]? layerWrites = null)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DccClearScan);
         ref readonly var description = ref request.Description;
@@ -2307,8 +2369,10 @@ internal sealed partial class MetalImageCache
                         continue;
                     }
 
+                    // DCC describes the surface's texel, which a storage binding can reach through an integer view
+                    // (upstream ImageRequest.ColorMetadataFormat): the clear is decoded and applied in that format.
                     if (!PackedClearValue.TryDecodeDccColor(
-                            view.Format,
+                            request.ColorMetadataFormat,
                             code * 0x01010101u,
                             description.Metadata,
                             allowClearToRegister: request.Role == ImageRole.ColorTarget,
@@ -2386,7 +2450,8 @@ internal sealed partial class MetalImageCache
                 // times a frame, two render-pass teardowns apiece. The claim remembers
                 // what has been done; a rewrite of the metadata re-arms it, so a surface
                 // the game clears every frame keeps working.
-                var decision = DecideDccClear(imageIdentifier, address, sliceSize, code, imageWriteSequence);
+                var decision = DecideDccClear(imageIdentifier, address, sliceSize, code, imageWriteSequence,
+                    layerWrites is null || volume ? imageWriteSequence : layerWrites[(int)slice], request.Role);
                 if (DccTraceActive)
                 {
                     TraceDcc(imageIdentifier, in request, address, sliceSize, $"decision={decision} code=0x{code:X2} recorded={recorded}");
@@ -2404,9 +2469,15 @@ internal sealed partial class MetalImageCache
                     continue;
                 }
 
+                if (decision == DccClearDecision.Late)
+                {
+                    Interlocked.Increment(ref _dccLateClearsSkipped);
+                    continue;
+                }
+
                 if (run.Count != 0 && !run.Extends(imageFirst + slice, in clear))
                 {
-                    ClearDccRun(imageIdentifier, in view, in run);
+                    ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
                     run = default;
                 }
 
@@ -2420,7 +2491,7 @@ internal sealed partial class MetalImageCache
 
             if (run.Count != 0)
             {
-                ClearDccRun(imageIdentifier, in view, in run);
+                ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
             }
 
             if (markable && claimedSettled == count)
@@ -2465,7 +2536,7 @@ internal sealed partial class MetalImageCache
             clear.Uint32_2 == Clear.Uint32_2 && clear.Uint32_3 == Clear.Uint32_3;
     }
 
-    private void ClearDccRun(ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, in DccClearRun run)
+    private void ClearDccRun(ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, GpuFormat clearFormat, in DccClearRun run)
     {
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is null)
@@ -2476,7 +2547,7 @@ internal sealed partial class MetalImageCache
         Interlocked.Add(ref _dccSlicesCoalesced, run.Count - 1);
         ClearImageRange(
             imageIdentifier,
-            view.Format,
+            clearFormat,
             new SubresourceRange(view.BaseLevel, view.LevelCount, run.First, run.Count),
             in run.Clear);
     }
@@ -2583,6 +2654,12 @@ internal sealed partial class MetalImageCache
         NoteRefusedRewrite(image, fullImage);
         image.RefreshComplete();
         image.MarkGpuModified();
+        // A clear of some layers dates those alone (upstream TakeGpuOwnership(image, firstLayer, layerCount)).
+        if (!volume)
+        {
+            image.NoteLayerWrite(range.BaseLayer, layerCount);
+        }
+
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
     }
