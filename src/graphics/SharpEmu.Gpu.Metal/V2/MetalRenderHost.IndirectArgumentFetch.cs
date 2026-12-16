@@ -72,8 +72,11 @@ internal sealed partial class MetalRenderHost
 
     // A record GPU work may still write is read when its packet executes: keeping its operand would mean waiting for that
     // work here. The same owners a command-thread read of command memory goes to the worker for (ReadOnCommandThread),
-    // and the writes of records the executor made that have not been recorded yet.
-    bool ICommandStreamHost.HasGpuWrittenCommandData(ulong address, ulong size)
+    // and the writes of records the executor made that have not been recorded yet. Work the worker holds unrecorded is not
+    // in this answer: the window gets its writes when it is recorded, in stream order, before a held record is fetched
+    // again (SettleDeferredWork). That is not enough for a register or ticket table captured at submit, and GPU stores that
+    // already landed leave no trace here, so HasGpuWrittenCommandData keeps its default (true: tables are read again).
+    bool ICommandStreamHost.HasGpuWrittenIndirectArguments(ulong address, ulong size)
     {
         if (size == 0)
         {

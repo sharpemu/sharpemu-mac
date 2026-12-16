@@ -123,7 +123,7 @@ internal sealed class IndirectArgumentWindow(ICommandStreamHost host)
         if (ShaderWritesOverlap(address, (uint)size) ||
             (_targetsWritten && !TargetsMiss(page, pageLast) && TargetsOverlap(address, (uint)size)) ||
             OtherWritesOverlap(address, (uint)size)) return null;
-        if (host.HasGpuWrittenCommandData(address, (uint)size)) return null;
+        if (host.HasGpuWrittenIndirectArguments(address, (uint)size)) return null;
 
         if (!_registered)
         {
@@ -364,7 +364,7 @@ internal sealed class IndirectArgumentWindow(ICommandStreamHost host)
             }
             if (read.Bytes is not null) continue;
             // Another queue's GPU write can reach a fetched record; reading it now would wait for that GPU work.
-            if (host.HasGpuWrittenCommandData(read.Address, (uint)read.Size))
+            if (host.HasGpuWrittenIndirectArguments(read.Address, (uint)read.Size))
             {
                 read.Invalidated = true;
                 continue;

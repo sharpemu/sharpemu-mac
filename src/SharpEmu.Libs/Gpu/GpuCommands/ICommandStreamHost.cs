@@ -390,6 +390,12 @@ public interface ICommandStreamHost
 
     bool HasGpuWrittenCommandData(ulong address, ulong size) => true;
 
+    // The indirect-argument window's question (IndirectArgumentWindow.Fetch, PreserveReads): may GPU work still write
+    // this record? Separate from HasGpuWrittenCommandData, which also decides whether a register or ticket table captured
+    // at submit may be used: a host that answers the window exactly but cannot answer for tables (work it holds
+    // unrecorded, GPU stores that already landed) keeps re-reading tables.
+    bool HasGpuWrittenIndirectArguments(ulong address, ulong size) => HasGpuWrittenCommandData(address, size);
+
     bool HasPendingMemoryPublication(ulong address, ulong size) => false;
 
     // After a wait on another queue's unpublished label, this queue's writes must not land first.

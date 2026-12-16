@@ -235,6 +235,23 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     }
 
     /// <summary>
+    /// Under the two-process split the interpreter takes a register or ticket table captured at submit unless the host says
+    /// GPU work may have written it (HasGpuWrittenCommandData). Metal cannot tell for tables (work its worker holds
+    /// unrecorded, GPU stores that already landed), so it keeps answering true there, as before the window, while it answers
+    /// the window's own question (HasGpuWrittenIndirectArguments) for a record only the CPU wrote: no.
+    /// </summary>
+    [Fact]
+    public void TheHostKeepsReReadingCommandTablesWhileTheWindowTakesCpuRecords()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var record = rig.Memory.Upload<uint>([1u, 1u, 1u, 0u], 256);
+        SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost host = rig.Host;
+        Assert.True(host.HasGpuWrittenCommandData(record, 12));
+        Assert.False(host.HasGpuWrittenIndirectArguments(record, 12));
+    }
+
+    /// <summary>
     /// The CPU rewrites a kept record between two submissions with no synchronisation packet: the kept operand ends (the
     /// record's backing no longer holds it, IndirectArgumentWindow.Fetch via TryReadIndirectBacking) and the next submission's
     /// indirect dispatch runs the CPU's counts.
