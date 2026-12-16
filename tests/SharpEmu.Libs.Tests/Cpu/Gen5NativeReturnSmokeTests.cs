@@ -19,12 +19,10 @@ public sealed class Gen5NativeReturnSmokeTests
 {
     private const ulong CallbackReturnValue = 0xFEDC_BA98_7654_3210UL;
     internal const string WorkerEnvironmentVariable = "SHARPEMU_NATIVE_RETURN_SMOKE_WORKER";
-    // A worker is a whole `dotnet test` run: vstest start-up, a test host, and discovery over this
-    // assembly's ~12k tests before the one filtered test runs for milliseconds. Under Rosetta on a
-    // 3-core CI runner that wall time was 9-25 s per worker and 13.7-23.1 s for the first (cold) one in
-    // passing x64 runs. The two 30 s timeouts were that first worker on the slowest runners (its
-    // siblings took 19-25 s in those runs); one of them had printed "Passed" and exited just as the
-    // timeout fired. Same budget as GuestFaultWorker. A worker that hangs still fails here.
+    // A worker is `dotnet exec` of this assembly running the one method (IsolatedTestWorker). It used to
+    // be a whole `dotnet test` run (vstest, a test host, discovery over every test in the assembly): 9-25 s
+    // per worker under Rosetta on a 3-core CI runner, the cold first one up to 23 s, and two 30 s timeouts
+    // on the slowest runners. The budget stays that of GuestFaultWorker. A worker that hangs still fails here.
     private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(120);
     internal const string FaultWorkerReportVariable = "SHARPEMU_NATIVE_FAULT_SMOKE_REPORT";
 
@@ -663,8 +661,8 @@ public sealed class Gen5NativeReturnSmokeTests
             ["SHARPEMU_SENTINEL_PROBE"] = null,
         };
         var result = await SpawnedProcess.RunAsync(
-            ResolveDotnetHost(),
-            ["test", testType.Assembly.Location, "--filter", $"FullyQualifiedName={testType.FullName}.{testMethod}"],
+            IsolatedTestWorker.ResolveDotnetHost(),
+            IsolatedTestWorker.Arguments(testType, testMethod),
             environment,
             WorkerTimeout,
             DescribeTimedOutWorker);
@@ -738,27 +736,6 @@ public sealed class Gen5NativeReturnSmokeTests
         {
             return $"(not collected: {exception.GetType().Name}: {exception.Message})";
         }
-    }
-
-    private static string ResolveDotnetHost()
-    {
-        var configuredHost = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
-        if (!string.IsNullOrWhiteSpace(configuredHost))
-        {
-            return configuredHost;
-        }
-
-        var processPath = Environment.ProcessPath;
-        if (processPath is not null &&
-            string.Equals(
-                Path.GetFileNameWithoutExtension(processPath),
-                "dotnet",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            return processPath;
-        }
-
-        return "dotnet";
     }
 
     internal static byte[] BuildSyntheticElf(byte[]? callbackInstructions)
