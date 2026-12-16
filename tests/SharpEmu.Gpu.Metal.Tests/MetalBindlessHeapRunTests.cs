@@ -307,4 +307,24 @@ public sealed class MetalBindlessHeapRunTests
         Assert.Equal(heap.RecordWords(2), heap.Visits[2].Words);
         Assert.NotEqual(heap.Visits[1].Words, new FakeHeap(memory, MemoryBase, 64, indexes, sampler: false).RecordWords(1));
     }
+
+    // The span the heap epoch watches for stream writes (MetalRenderHost.NoteHeapStreamWrite) must reach the end of the
+    // last descriptor a view reads: a field near the end of its record's stride ends past Records * Stride.
+    [Theory]
+    [InlineData(64u, 0u, 4u, 4UL * 64)]
+    [InlineData(64u, 48u, 4u, 3UL * 64 + 48 + ImageBytes)]
+    [InlineData(ImageBytes, 0u, 5u, 5UL * ImageBytes)]
+    [InlineData(8u, 0u, 3u, 3UL * ImageBytes)]
+    [InlineData(64u, 48u, 0u, 0UL)]
+    public void TheWatchedSpanEndsWhereTheLastDescriptorEnds(uint stride, uint immediate, uint records, ulong expected)
+    {
+        var heap = new BindlessHeapDescriptor(Sampler: false, Base: 0x1000, Records: records, Stride: stride, Immediate: immediate);
+        var view = HeapView.Of(heap, 0, records);
+        var bytes = MetalRenderHost.HeapRecordSpanBytes(heap, view);
+        Assert.Equal(expected, bytes);
+        if (records != 0)
+        {
+            Assert.True(view.DescriptorAddress(heap, records - 1) + heap.DescriptorBytes <= heap.Base + bytes);
+        }
+    }
 }

@@ -64,6 +64,19 @@ internal sealed partial class MetalRenderHost
 
     internal void NoteHeapMemoryChanged() => _heapMemoryEpoch++;
 
+    // Bytes from the heap base to the end of the last descriptor a view reads. A record's descriptor starts FieldOffset
+    // into its stride (HeapView.DescriptorAddress), so the last one can end past Records * Stride.
+    internal static ulong HeapRecordSpanBytes(in BindlessHeapDescriptor heap, in HeapView view)
+    {
+        if (view.Records == 0)
+        {
+            return 0;
+        }
+
+        var lastDescriptorEnd = (ulong)(view.Records - 1) * view.Stride + view.FieldOffset + heap.DescriptorBytes;
+        return Math.Max(lastDescriptorEnd, (ulong)view.Records * Math.Max(heap.Stride, heap.DescriptorBytes));
+    }
+
     // Worker: a command write or transfer of the stream landed on these bytes.
     private void NoteHeapStreamWrite(ulong address, ulong size)
     {
@@ -79,7 +92,7 @@ internal sealed partial class MetalRenderHost
             foreach (var region in _heapRegionEntries.Keys)
             {
                 var heap = region.Heap;
-                var bytes = (ulong)region.View.Records * Math.Max(heap.Stride, heap.DescriptorBytes);
+                var bytes = HeapRecordSpanBytes(heap, region.View);
                 if (heap.Base != 0 && bytes != 0 && bytes <= ulong.MaxValue - heap.Base)
                 {
                     _heapSpans.Add(heap.Base, bytes);
