@@ -111,13 +111,22 @@ internal readonly record struct HostFileIdentity(ulong Device, ulong Inode, uint
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
 
+    /// <summary>FILETIME: two 32-bit halves, so the struct holding it is 4-byte aligned as in the Windows headers.</summary>
     [StructLayout(LayoutKind.Sequential)]
-    private struct ByHandleFileInformation
+    internal struct FileTime
+    {
+        public uint Low;
+        public uint High;
+    }
+
+    /// <summary>BY_HANDLE_FILE_INFORMATION (fileapi.h), 52 bytes.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ByHandleFileInformation
     {
         public uint FileAttributes;
-        public ulong CreationTime;
-        public ulong LastAccessTime;
-        public ulong LastWriteTime;
+        public FileTime CreationTime;
+        public FileTime LastAccessTime;
+        public FileTime LastWriteTime;
         public uint VolumeSerialNumber;
         public uint FileSizeHigh;
         public uint FileSizeLow;
