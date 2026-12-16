@@ -315,7 +315,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return meshSource;
         }
 
-        return new ShaderSource(header.Shader, hash, userData, userDataBase, stage);
+        // Upstream 3b5896ee4: a source is immutable, so a resolution of the same header, code identity and user data
+        // array shares the last one instead of allocating another (PrepareSource's _lastSources does the same per stage).
+        if (Volatile.Read(ref header.LastSource) is { } previous && previous.Stage == stage && previous.Hash == hash &&
+            previous.UserDataBase == userDataBase && ReferenceEquals(previous.UserData, userData) && previous.ExcludedUserDataRegisters == 0)
+            return previous;
+        var source = new ShaderSource(header.Shader, hash, userData, userDataBase, stage);
+        Volatile.Write(ref header.LastSource, source);
+        return source;
     }
 
     // Program resolution runs on the render thread and on a thread resolving draws ahead of it;
