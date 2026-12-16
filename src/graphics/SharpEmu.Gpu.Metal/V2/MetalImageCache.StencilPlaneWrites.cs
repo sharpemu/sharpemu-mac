@@ -81,6 +81,25 @@ internal sealed partial class MetalImageCache
         return false;
     }
 
+    /// <summary>Lock-free: whether a depth image's stencil plane may cover part of the range.</summary>
+    public bool MayHaveStencilPlaneUnder(ulong address, ulong size) =>
+        IsValidRange(address, size) && MayHaveStencilPlane(address, size);
+
+    // Before a bind of an image with a stencil plane takes the lock. A command-processor store into a plane that the CPU
+    // makes when its submission completes (RecordCommandProcessorWrite's completion path) marked the plane stale when it
+    // was recorded (PublishStencilPlanesUnderGpuWrite), so this bind may reload the plane from guest memory, and on the PS5
+    // the store lands before any later packet of its stream reads the bytes. The reload has to read the store, so it waits
+    // for that completion here, outside the lock the completion's InvalidateMemory takes. Upstream makes the store on the
+    // CPU at the packet, before the bind (GpuCommandInterpreter.WriteBytes); a GPU-copied store is ordered by
+    // LandHeldCopies instead.
+    private void LandCompletionStoresIntoPlane(in ImageDescription description)
+    {
+        if (description.HasStencil && IsValidRange(description.Stencil.Address, description.Stencil.Size))
+        {
+            _owner.LandCompletionStores(description.Stencil.Address, description.Stencil.Size);
+        }
+    }
+
     /// <summary>
     /// Called before a GPU or command-processor write into the range is recorded (a fill, a copy or DMA destination, a
     /// WRITE_DATA, a report): a depth image that still owes guest memory the stencil a pass wrote into a plane under the

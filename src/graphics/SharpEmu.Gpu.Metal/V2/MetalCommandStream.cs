@@ -1605,15 +1605,25 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // A stencil plane a pass still owes guest memory goes out now: its writeback is recorded ahead of this completion,
         // which runs once the GPU is past it, so the store lands over the published stencil; the store then marks the
         // plane stale (InvalidateMemory, MetalImageCache.StencilPlaneWrites.cs).
+        // The publish also marks the plane stale now, so the next bind that claims it reloads it from guest memory, which
+        // may be recorded before this store lands: the store is kept for such a bind to wait on (LandCompletionStores).
+        var planeStore = _imageCache.MayHaveStencilPlaneUnder(address, (ulong)source.Length)
+            ? new CompletionStore(address, (ulong)source.Length)
+            : null;
         _imageCache.PublishStencilPlanesUnderGpuWrite(address, (ulong)source.Length);
         var bytes = owned is not null && owned.Length == source.Length ? owned : source.ToArray();
         var landedKind = CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null;
         var lazy = RidesNextCommit(clock: false);
         Interlocked.Increment(ref _owedHostLabels);
-        QueueCompletion(() =>
+        var storeSerial = QueueCompletion(() =>
         {
             try
             {
+                if (planeStore is not null)
+                {
+                    CompletionStoreLandingForTest?.Invoke();
+                }
+
                 if (!_memory.TryWrite(address, bytes))
                 {
                     throw Fatal(
@@ -1628,9 +1638,93 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
             finally
             {
+                if (planeStore is not null)
+                {
+                    planeStore.Landed = true;
+                }
+
                 Interlocked.Decrement(ref _owedHostLabels);
             }
         }, lazy ? (address, bytes.Length) : null, probeRange: (address, bytes.Length));
+        if (planeStore is not null && !planeStore.Landed)
+        {
+            planeStore.Serial = storeSerial;
+            lock (_completionStores)
+            {
+                // Landed ones go here too, so stores no bind waits for do not pile up.
+                _completionStores.RemoveAll(static store => store.Landed);
+                _completionStores.Add(planeStore);
+            }
+        }
+    }
+
+    // A command-processor store into a stencil plane that a completion lands on the CPU. Serial is the submission whose
+    // completion lands it; Landed is set by that completion.
+    private sealed class CompletionStore(ulong address, ulong size)
+    {
+        public readonly ulong Address = address;
+        public readonly ulong Size = size;
+        public ulong Serial;
+        public volatile bool Landed;
+    }
+
+    private readonly List<CompletionStore> _completionStores = [];
+    private long _completionStoreWaits;
+
+    /// <summary>Binds that waited for a completion-landed command-processor store into their stencil plane.</summary>
+    public long TakeCompletionStoreWaits() => Interlocked.Exchange(ref _completionStoreWaits, 0);
+
+    /// <summary>Test seam: runs on the completion thread before a completion-landed store into a stencil plane lands.</summary>
+    internal Action? CompletionStoreLandingForTest { get; set; }
+
+    /// <summary>Test seam: runs on the worker before a bind waits for a completion-landed store into its stencil plane.</summary>
+    internal Action? CompletionStoreWaitForTest { get; set; }
+
+    // A WRITE_DATA lands before any later packet of its stream reads its bytes (upstream stores it on the CPU at the
+    // packet, GpuCommandInterpreter.WriteBytes; a GPU-copied store here is ordered by LandHeldCopies). One the CPU lands at
+    // completion is not ordered against the worker going on to record, so a bind that would reload a stencil plane the
+    // store made stale (MetalImageCache.LandCompletionStoresIntoPlane) waits here for that completion: its submission is
+    // committed (a lazy completion rides the open buffer) and its completion work has run when this returns.
+    void IMetalImageCacheOwner.LandCompletionStores(ulong address, ulong size)
+    {
+        // The worker adds the stores and records the binds, so an empty list here is not a race.
+        if (_completionStores.Count == 0)
+        {
+            return;
+        }
+
+        if (OnCommandThread)
+        {
+            RunTagged(() => ((IMetalImageCacheOwner)this).LandCompletionStores(address, size));
+            return;
+        }
+
+        ulong serial = 0;
+        lock (_completionStores)
+        {
+            _completionStores.RemoveAll(static store => store.Landed);
+            foreach (var store in _completionStores)
+            {
+                if (store.Serial > serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                {
+                    serial = store.Serial;
+                }
+            }
+        }
+
+        if (serial == 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _completionStoreWaits);
+        CompletionStoreWaitForTest?.Invoke();
+        if (serial > _previousSerial)
+        {
+            FlushCommandBuffer(MetalFlushCause.Completion);
+        }
+
+        WaitForCommittedSerial(serial, MetalWaitReason.ImageCache);
     }
 
     // SHARPEMU_METAL_V2_EARLY_LABEL_PROBE (MetalV2Diagnostics.EarlyLabelProbe): the serial whose completion
@@ -2986,7 +3080,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <paramref name="work"/>, and is never published early.
     /// </param>
     /// <param name="probeRange">SHARPEMU_FRAME_OVERLAP_PROBE=1 only: the bytes the work writes.</param>
-    private void QueueCompletion(
+    /// <returns>The serial whose completion runs the work, or 0 when it ran here already.</returns>
+    private ulong QueueCompletion(
         Action work,
         (ulong Address, int Bytes)? lazyLabel = null,
         Action? atRealCompletion = null,
@@ -3010,7 +3105,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             Interlocked.Increment(ref _inlineCompletionCount);
             work();
             atRealCompletion?.Invoke();
-            return;
+            return 0;
         }
 
         if (SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapProbe.Enabled)
@@ -3029,7 +3124,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         if (pending != 0 && pending <= _previousSerial)
         {
             Enqueue(pending);
-            return;
+            return pending;
         }
 
         var serial = SubmissionSerial;
@@ -3045,7 +3140,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
             _pendingLabelWrites++;
             Interlocked.Increment(ref _lazyLabelCompletions);
-            return;
+            return serial;
         }
 
         if (lazyLabel is { } open && pending == serial)
@@ -3054,11 +3149,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             _lazyLabelRanges.Add(open);
             _pendingLabelWrites++;
             Interlocked.Increment(ref _lazyLabelCompletions);
-            return;
+            return serial;
         }
 
         FlushCommandBuffer(MetalFlushCause.Completion);
-        return;
+        return serial;
 
         void Enqueue(ulong on) => _completions.Enqueue(on, () =>
         {

@@ -181,6 +181,65 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         Assert.Equal(Texels - 16, values.Count(value => value == Passed));
     }
 
+    // (b) with GPU labels off and the CPU's store held back until a later submission has finished on the GPU: the order in
+    // which (b) without a gate failed about half the time. The write marks the plane stale when it is recorded, and the
+    // stencil test's bind reloads it from guest memory; the store lands only when the write's submission completes, so the
+    // reload has to wait for that completion (MetalRenderHost.LandCompletionStores). Without the wait the gate opens only
+    // once the readback's submission has finished, so the reload reads the published pass (Passed everywhere).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStencilTestReadsAWriteTheCpuLandsAfterTheBindWasRecorded(bool laterSubmission)
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var d = NewRig(rig);
+        if (laterSubmission)
+        {
+            var pass = new ScenePm4();
+            FillStencil(d, pass, Passed);
+            rig.Submit(pass);
+        }
+        else
+        {
+            FillStencil(d, d.Pm4, Passed);
+        }
+
+        using var bindWaits = new ManualResetEventSlim();
+        var landedAtDeadline = 0;
+        host.CompletionStoreWaitForTest = bindWaits.Set;
+        host.CompletionStoreLandingForTest = () =>
+        {
+            // Until the bind waits for this store, or a submission after this one has finished on the GPU.
+            var completed = host.Completions.SignaledValue;
+            var deadline = Environment.TickCount64 + 10_000;
+            while (!bindWaits.Wait(1) && host.Completions.SignaledValue <= completed)
+            {
+                if (Environment.TickCount64 > deadline)
+                {
+                    Interlocked.Increment(ref landedAtDeadline);
+                    return;
+                }
+            }
+        };
+        _ = host.TakeCompletionStoreWaits();
+
+        WriteIntoPlane(rig, d.Pm4, d.Stencil, compute: false);
+        var stencil = d.QueueStencilReadback();
+        rig.Submit(d.Pm4);
+
+        var values = stencil();
+        host.CompletionStoreLandingForTest = null;
+        host.CompletionStoreWaitForTest = null;
+        Assert.Empty(rig.Fatals);
+        var histogram = string.Join(' ', values.GroupBy(value => value).Select(group => $"{group.Key:X2}x{group.Count()}"));
+        Assert.True(values.Count(value => value == Written) == 16, histogram);
+        Assert.Equal(Texels - 16, values.Count(value => value == Passed));
+        Assert.True(host.TakeCompletionStoreWaits() >= 1);
+        Assert.Equal(0, landedAtDeadline);
+    }
+
     // The pending stencil cannot be published before the write (its writeback records nothing): it is dropped, counted,
     // and no writeback puts it over the write later.
     [Theory]
