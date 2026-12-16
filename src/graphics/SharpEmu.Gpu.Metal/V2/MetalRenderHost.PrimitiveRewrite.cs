@@ -39,11 +39,15 @@ internal sealed partial class MetalRenderHost
     internal long RewrittenDraws => Interlocked.Read(ref _rewrittenDraws);
 
     /// <summary>
-    /// Draws that needed a rewrite and drew in Metal's own vertex order. Unreachable: the executor hands a draw that needs
-    /// one (RenderExecutor.RoutesForVertexOrderRewrite) its indirect arguments read on the CPU and, when GPU work may still
-    /// write them, its indices as host data read in stream order, so an indirect draw or a guest index range recorded GPU work may still write never gets here with
-    /// such a pipeline. Kept, with its warning, so a path that breaks that is seen. Mesh pipelines (ordered by the shared
-    /// recorder, MeshIndexAssembly) and rectangle lists (corners made by the host) are not rewritten and not counted.
+    /// Draws that needed a rewrite and drew in Metal's own vertex order. Unreachable: the executor decides from the draw's
+    /// resolved pixel program (RenderExecutor.ResolvedDrawRoutesForVertexOrderRewrite, a superset of this host's
+    /// Gen5MslPixelVertexOrder) whether a draw needs one, and hands such a draw its indirect arguments read on the CPU and,
+    /// when GPU work may still write them, its indices as host data read in stream order. An indirect draw that its
+    /// remembered pixel answer left on the GPU (RenderExecutor.PixelReadsVertexOrder, stale when code read raw at the
+    /// address changed) is started again on the CPU path once its program is resolved, before anything of it is recorded.
+    /// So an indirect draw or a guest index range recorded GPU work may still write does not get here with such a pipeline.
+    /// Kept, with its warning, so a path that breaks that is seen. Mesh pipelines (ordered by the shared recorder,
+    /// MeshIndexAssembly) and rectangle lists (corners made by the host) are not rewritten and not counted.
     /// </summary>
     internal long UnrewrittenDraws => Interlocked.Read(ref _unrewrittenDraws);
 

@@ -191,7 +191,9 @@ public interface IRenderHost
     // polygon-mode draws, by rewriting their vertex order on the CPU as it records them (Metal: MetalPrimitiveRewrite), so
     // such a draw has to reach it with its counts and its indices known: the executor reads an indirect draw's arguments
     // itself, and an indexed draw's indices when GPU work may still write them, in stream order
-    // (RenderExecutor.RoutesForVertexOrderRewrite).
+    // (RenderExecutor.RoutesForVertexOrderRewrite). Whether the pixel program reads a flat or per-vertex input is decided
+    // from the draw's resolved program; an indirect draw routed to the GPU on an earlier draw's answer that no longer holds
+    // is started again on the CPU path before any of it is recorded (RenderExecutor.ResolvedDrawRoutesForVertexOrderRewrite).
     bool RewritesVertexOrderOnCpu => false;
 
     // A draw routed for that rewrite reads [address, address + size) on the CPU: an indirect record (indirect: true), read

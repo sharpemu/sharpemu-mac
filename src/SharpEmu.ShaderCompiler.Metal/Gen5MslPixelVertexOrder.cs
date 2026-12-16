@@ -9,8 +9,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 /// copies <c>attrN_vK</c> of a mesh pipeline) or the barycentrics (<c>[[barycentric_coord]]</c>, which weigh the vertices in
 /// their order). Without any, the program's result is the same in every vertex order, so rotating a primitive's vertices
 /// for the last provoking vertex (the host's MetalPrimitiveRewrite) changes nothing it draws.
-/// The shared layer's guest-program test (Gen5PixelInputMapping.ReadsVertexOrder) is a superset of this one: a draw the
-/// executor leaves on the GPU path never has a pixel program this reports.
+/// The shared layer's guest-program test (Gen5PixelInputMapping.ReadsVertexOrder) is a superset of this one for the same
+/// program: a draw whose resolved pixel program the executor finds without such an input (RenderExecutor's
+/// ResolvedDrawRoutesForVertexOrderRewrite) never has a pixel program this reports.
 /// </summary>
 public static class Gen5MslPixelVertexOrder
 {
