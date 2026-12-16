@@ -1514,7 +1514,7 @@ public sealed partial class RenderExecutor
 
     // The same from the first bound color's sample count and the depth target's (0 for none), which ProgramInputsOf
     // derives from the registers alone.
-    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, uint colorSamples, uint depthSamples)
+    internal static DrawSampleShading SampleShadingOf(RegisterBanks banks, uint colorSamples, uint depthSamples)
     {
         var mixed = colorSamples != 0 && depthSamples != 0 && colorSamples < depthSamples;
         var context = banks.Context;

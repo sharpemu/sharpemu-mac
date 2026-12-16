@@ -70,7 +70,8 @@ internal static partial class MetalNative
         nuint pixelFormat,
         out uint[] texels,
         out string error,
-        (nuint Source, nuint Destination)? blendFactors = null)
+        (nuint Source, nuint Destination)? blendFactors = null,
+        uint sampleCount = 1)
     {
         texels = [];
         error = string.Empty;
@@ -85,6 +86,8 @@ internal static partial class MetalNative
         var descriptor = Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init"));
         SendVoid(descriptor, Selector("setVertexFunction:"), vertexFunction);
         SendVoid(descriptor, Selector("setFragmentFunction:"), fragmentFunction);
+        // A multisampled pass rasterizes sampleCount samples per pixel and resolves into the readback target.
+        SendInteger(descriptor, Selector("setRasterSampleCount:"), Math.Max(sampleCount, 1u));
         var attachment = SendIndexed(Send(descriptor, Selector("colorAttachments")), Selector("objectAtIndexedSubscript:"), 0);
         SendInteger(attachment, Selector("setPixelFormat:"), pixelFormat);
         if (blendFactors is { } blend)
@@ -121,9 +124,34 @@ internal static partial class MetalNative
 
         var pass = Send(objc_getClass("MTLRenderPassDescriptor"), Selector("renderPassDescriptor"));
         var passAttachment = SendIndexed(Send(pass, Selector("colorAttachments")), Selector("objectAtIndexedSubscript:"), 0);
-        SendVoid(passAttachment, Selector("setTexture:"), target);
+        if (sampleCount > 1)
+        {
+            var multisampleDescriptor = Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init"));
+            SendInteger(multisampleDescriptor, Selector("setPixelFormat:"), pixelFormat);
+            SendInteger(multisampleDescriptor, Selector("setTextureType:"), 4); // MTLTextureType2DMultisample
+            SendInteger(multisampleDescriptor, Selector("setWidth:"), width);
+            SendInteger(multisampleDescriptor, Selector("setHeight:"), height);
+            SendInteger(multisampleDescriptor, Selector("setSampleCount:"), sampleCount);
+            SendInteger(multisampleDescriptor, Selector("setStorageMode:"), 2); // Private
+            SendInteger(multisampleDescriptor, Selector("setUsage:"), 4); // RenderTarget
+            var multisample = Send(Device.Value, Selector("newTextureWithDescriptor:"), multisampleDescriptor);
+            if (multisample == 0)
+            {
+                error = $"failed to create the {sampleCount}x multisample render target";
+                return false;
+            }
+
+            SendVoid(passAttachment, Selector("setTexture:"), multisample);
+            SendVoid(passAttachment, Selector("setResolveTexture:"), target);
+            SendInteger(passAttachment, Selector("setStoreAction:"), 2); // MTLStoreActionMultisampleResolve
+        }
+        else
+        {
+            SendVoid(passAttachment, Selector("setTexture:"), target);
+            SendInteger(passAttachment, Selector("setStoreAction:"), 1); // MTLStoreActionStore
+        }
+
         SendInteger(passAttachment, Selector("setLoadAction:"), 2); // MTLLoadActionClear
-        SendInteger(passAttachment, Selector("setStoreAction:"), 1); // MTLStoreActionStore
         SendClearColor(passAttachment, Selector("setClearColor:"), default);
 
         var queue = Send(Device.Value, Selector("newCommandQueue"));

@@ -14,7 +14,7 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// (metal::vertex_value, MSL 4.0) and slots that share one VS parameter. The device
 /// tests draw through a real render pipeline and read the exported registers back.
 /// </summary>
-public sealed class Gen5MslPixelInputTests(ITestOutputHelper output)
+public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
 {
     internal const uint PerspCenter = 1u << 1;
     private const uint PullModel = 1u << 3;
@@ -430,11 +430,15 @@ public sealed class Gen5MslPixelInputTests(ITestOutputHelper output)
         bool frontFaceAllBits = false,
         uint customMask = 0,
         bool manualInterpolation = false,
-        bool fromPrimitive = false)
+        bool fromPrimitive = false,
+        ulong sampleZeroState = 0,
+        bool supportsPerVertex = true,
+        uint sampleCount = 1)
     {
         var shader = Compile(pixelWords, inputs, cntl: cntl ?? [0, 1], outputKind: outputKind,
-            frontFaceAllBits: frontFaceAllBits, customMask: customMask, supportsPerVertex: !manualInterpolation && !fromPrimitive,
-            manualInterpolation: manualInterpolation, fromPrimitive: fromPrimitive);
+            frontFaceAllBits: frontFaceAllBits, customMask: customMask,
+            supportsPerVertex: supportsPerVertex && !manualInterpolation && !fromPrimitive,
+            manualInterpolation: manualInterpolation, fromPrimitive: fromPrimitive, sampleZeroState: sampleZeroState);
         Assert.True(MetalNative.TryCompileLibrary(vertexSource, out var vertexLibrary, out var error), error);
         nint fragmentLibrary;
         Assert.True(
@@ -455,7 +459,8 @@ public sealed class Gen5MslPixelInputTests(ITestOutputHelper output)
                     ? MetalNative.Rgba32UintPixelFormat
                     : MetalNative.Rgba32FloatPixelFormat,
                 out var texels,
-                out error),
+                out error,
+                sampleCount: sampleCount),
             $"{error}\n{shader.Source}");
         return texels;
     }
@@ -997,10 +1002,12 @@ public sealed class Gen5MslPixelInputTests(ITestOutputHelper output)
         bool frontFaceAllBits = false,
         bool ieeeMode = false,
         bool fromPrimitive = false,
-        bool manualInterpolation = false)
+        bool manualInterpolation = false,
+        ulong sampleZeroState = 0,
+        bool perPixelSampleInputs = false)
     {
         var request = Request(words, inputs, enable ?? inputs, cntl ?? [], customMask, supportsPerVertex, outputKind,
-            frontFaceAllBits, ieeeMode, fromPrimitive, manualInterpolation);
+            frontFaceAllBits, ieeeMode, fromPrimitive, manualInterpolation, sampleZeroState, perPixelSampleInputs);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         return shader;
     }
@@ -1016,7 +1023,9 @@ public sealed class Gen5MslPixelInputTests(ITestOutputHelper output)
         bool frontFaceAllBits = false,
         bool ieeeMode = false,
         bool fromPrimitive = false,
-        bool manualInterpolation = false)
+        bool manualInterpolation = false,
+        ulong sampleZeroState = 0,
+        bool perPixelSampleInputs = false)
     {
         var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("pixel-inputs", words, 0, 0));
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, 0x5049_5850_494E_5055, 0, 16);
@@ -1040,6 +1049,8 @@ public sealed class Gen5MslPixelInputTests(ITestOutputHelper output)
             PixelManualInterpolation = manualInterpolation,
             PixelFrontFaceAllBits = frontFaceAllBits,
             IeeeMode = ieeeMode,
+            PixelSampleZeroState = sampleZeroState,
+            PixelPerPixelSampleInputs = perPixelSampleInputs,
         };
     }
 

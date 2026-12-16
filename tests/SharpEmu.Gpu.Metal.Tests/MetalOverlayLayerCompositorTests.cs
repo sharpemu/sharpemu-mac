@@ -101,6 +101,29 @@ public sealed class MetalOverlayLayerCompositorTests(ITestOutputHelper output)
         Assert.Equal(((byte)0, (byte)255, (byte)0, (byte)255), Get(image, 7, 7));
     }
 
+    [Fact]
+    public void APausedPassKeepsTheGamesLayerTexturesForTheResume()
+    {
+        if (!RequireDevice()) return;
+
+        var game = Solid(0, 1, 2, 2, 8, 8, 0, 0, 255, 255);
+        var system = new OverlayLayerFrame(1, 1, SurfaceWidth, SurfaceHeight, 6, 6, 8, 8,
+            Solid(1, 1, 6, 6, 8, 8, 255, 0, 0, 255).Pixels, order: OverlayLayer.SystemOrder);
+        using var compositor = new MetalOverlayLayerCompositor(Device.Value);
+        _ = Composite(compositor, [game, system], out var drawn);
+        Assert.Equal(2, drawn);
+
+        // The menu's pass draws the system layer only; the game's texture stays (before, it was released and uploaded
+        // again on every resume).
+        _ = Composite(compositor, [system], out drawn, systemOnly: true);
+        Assert.Equal(1, drawn);
+        Assert.Equal(2, compositor.CachedTextures);
+
+        // A full pass releases what is gone.
+        _ = Composite(compositor, [system], out drawn);
+        Assert.Equal(1, compositor.CachedTextures);
+    }
+
     private static OverlayLayerFrame Solid(int id, long revision, int left, int top, int width, int height,
         byte b, byte g, byte r, byte a)
     {
@@ -142,7 +165,8 @@ public sealed class MetalOverlayLayerCompositorTests(ITestOutputHelper output)
 
     // Clears a BGRA8 target to the frame colour, composites the layers in the same render pass, as
     // the presenter does after drawing the frame, and reads the target back.
-    private static unsafe byte[] Composite(MetalOverlayLayerCompositor compositor, IReadOnlyList<OverlayLayerFrame> frames, out int drawn)
+    private static unsafe byte[] Composite(MetalOverlayLayerCompositor compositor, IReadOnlyList<OverlayLayerFrame> frames, out int drawn,
+        bool systemOnly = false)
     {
         var device = Device.Value;
         var pool = Native.objc_autoreleasePoolPush();
@@ -175,7 +199,7 @@ public sealed class MetalOverlayLayerCompositorTests(ITestOutputHelper output)
                 Native.Selector("setClearColor:"),
                 new MtlClearColor { Red = FrameR / 255.0, Green = FrameG / 255.0, Blue = FrameB / 255.0, Alpha = 1 });
             var encoder = Native.Send(command, Native.Selector("renderCommandEncoderWithDescriptor:"), pass);
-            compositor.Encode(encoder, frames, SurfaceWidth, SurfaceHeight, hdr: false, headroom: 1);
+            compositor.Encode(encoder, frames, SurfaceWidth, SurfaceHeight, hdr: false, headroom: 1, systemOnly: systemOnly);
             drawn = compositor.DrawnLayers;
             Native.SendVoid(encoder, Native.Selector("endEncoding"));
 
