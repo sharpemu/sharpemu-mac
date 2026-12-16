@@ -10,8 +10,9 @@ and checks what a correct run must show:
     the end (every process seen under the app is tracked), no crash report newer than the run;
   * gpuflip: the guest's flips all verified, and the GPU process's shutdown summary ("[GPU-SPLIT] GPU host summary")
     shows every flip it was given presented and every submission completed (see check_gpuflip).
---sigterm-after S sends SIGTERM to the app S seconds after start (the guest result is then not required, only a prompt,
-crash-free exit of both processes). Never starts while another SharpEmu or SharpEmu.GpuHost runs (waits up to --wait-idle).
+--sigterm-after S sends SIGTERM to the app S seconds after the guest's "@@ MARK start" line (gpuflip: inside the flip loop),
+or after launch if no such line appears; the guest result is then not required, only a prompt, crash-free exit of both
+processes and a GPU summary that accounts for every flip. Never starts while another SharpEmu or SharpEmu.GpuHost runs (waits up to --wait-idle).
 Prints one "[macrun] ... ok=True|False" line and the reasons; exit status 0 only when ok.
 """
 import argparse
@@ -172,7 +173,7 @@ def main():
     ap.add_argument("--env", action="append", default=[], help="K=V for the emulator (repeatable)")
     ap.add_argument("--log", default=None, help="log path (default: <guest dir>/<guest>-<time>.log)")
     ap.add_argument("--timeout", type=float, default=120, help="hard cap in seconds (SIGTERM, then SIGKILL 10 s later)")
-    ap.add_argument("--sigterm-after", type=float, default=None, help="send SIGTERM to the app this many seconds after start")
+    ap.add_argument("--sigterm-after", type=float, default=None, help="send SIGTERM this many seconds after the guest's @@ MARK start line")
     ap.add_argument("--exit-grace", type=float, default=5, help="seconds after a SIGTERM (or the end) for both processes to be gone")
     ap.add_argument("--wait-idle", type=float, default=600, help="seconds to wait for another SharpEmu to finish first")
     args = ap.parse_args()
@@ -196,10 +197,16 @@ def main():
     seen = {proc.pid}
     timed_out = sigtermed = False
     term_at = None
+    mark_at = None
     while proc.poll() is None:
         now = time.time() - t0
         seen.update(descendants(proc.pid))
-        if args.sigterm_after is not None and not sigtermed and now >= args.sigterm_after:
+        if args.sigterm_after is not None and mark_at is None:
+            with open(log, errors="replace") as f:
+                if "@@ MARK start" in f.read():
+                    mark_at = now
+        since = now - (mark_at if mark_at is not None else 0.0)
+        if args.sigterm_after is not None and not sigtermed and since >= args.sigterm_after and (mark_at is not None or now >= args.timeout / 2):
             proc.send_signal(signal.SIGTERM)
             sigtermed, term_at = True, time.time()
         if now >= args.timeout and not timed_out:

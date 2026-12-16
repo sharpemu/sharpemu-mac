@@ -49,7 +49,7 @@
 #define HOLD_MS 300 /* the last frame stays up this long before the guest closes VideoOut */
 #endif
 #ifndef AGC
-#define AGC 0 /* 1: each frame also submits a DCB (WRITE_DATA + end-of-pipe label) and checks what the GPU wrote */
+#define AGC 1 /* 0: flips only (step 1). 1: each frame also submits a DCB (WRITE_DATA + end-of-pipe label) and checks what the GPU wrote */
 #endif
 #ifndef SLOTS
 #define SLOTS 4 /* AGC: data and label slots in rotation, so a stale value from an earlier frame cannot pass */
