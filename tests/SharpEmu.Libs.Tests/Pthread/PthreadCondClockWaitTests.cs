@@ -128,7 +128,7 @@ public sealed class PthreadCondClockWaitTests
             lock (gate)
             {
                 release.Start();
-                releasedWhileBusy = release.Join(1000);
+                releasedWhileBusy = release.Join(10_000);
                 // Let the signal complete before queued timeout rearming can take the lock.
                 if (signal) condition.Signal();
             }

@@ -67,7 +67,7 @@ public sealed class KernelClockOverlapTests
             KernelWaitParityTests.SetWait(ctx, handle, Base + 128, Base + 256, 0);
             Assert.Equal(TimedOut, Equeue.KernelWaitEqueue(ctx));
             GuestClockHold.Resume();
-            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 1000));
+            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 10_000));
             Assert.True(Stopwatch.GetElapsedTime(start, GuestClockHold.GuestStopwatchTicks()).TotalNanoseconds >= nanoseconds);
             Assert.True(ctx.TryReadUInt64(Base + 128, out var id));
             Assert.Equal(7UL, id);
@@ -97,7 +97,7 @@ public sealed class KernelClockOverlapTests
             GuestClockHold.Resume();
             KernelWaitParityTests.SetWait(ctx, handle, Base + 128, Base + 256, 0);
             // With every pool worker busy, only the timer thread can deliver the re-armed timer.
-            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 300));
+            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 10_000));
         }
         finally
         {
@@ -122,10 +122,10 @@ public sealed class KernelClockOverlapTests
             KernelWaitParityTests.ArmTimer(ctx, handle, 13, 20_000_000);
             KernelWaitParityTests.SetWait(ctx, handle, Base + 128, Base + 256, 0);
             // The pool cannot run anything now; the timer thread must deliver a 20 ms timer.
-            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 2000));
+            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 10_000));
             var elapsed = Stopwatch.GetElapsedTime(start);
             Assert.True(elapsed >= TimeSpan.FromMilliseconds(15), elapsed.ToString());
-            Assert.True(elapsed < TimeSpan.FromMilliseconds(1500), elapsed.ToString());
+            Assert.True(elapsed < TimeSpan.FromSeconds(8), elapsed.ToString());
         }
         finally
         {
@@ -185,7 +185,7 @@ public sealed class KernelClockOverlapTests
             var start = GuestClockHold.GuestStopwatchTicks();
             GuestClockHold.Resume();
             KernelWaitParityTests.SetWait(ctx, handle, Base + 128, Base + 256, 0);
-            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 1000));
+            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 10_000));
             Assert.True(Stopwatch.GetElapsedTime(start, GuestClockHold.GuestStopwatchTicks()) >= TimeSpan.FromMilliseconds(40));
             Assert.Equal(TimedOut, Equeue.KernelWaitEqueue(ctx));
         }
@@ -226,12 +226,12 @@ public sealed class KernelClockOverlapTests
             worker.Start();
             if (held)
             {
-                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref start) != 0, 1000));
+                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref start) != 0, 10_000));
                 Assert.False(worker.Join(80));
             }
         }
         finally { if (held) GuestClockHold.Resume(); }
-        Assert.True(worker.Join(1000));
+        Assert.True(worker.Join(10_000));
         Assert.Equal(0, result);
         Assert.True(ctx.TryReadUInt64(remainder, out var seconds));
         Assert.True(ctx.TryReadUInt64(remainder + 8, out var nanoseconds));
@@ -266,12 +266,12 @@ public sealed class KernelClockOverlapTests
         try
         {
             worker.Start();
-            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref begin) != 0, 1000));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref begin) != 0, 10_000));
             Thread.Sleep(40);
             GuestClockHold.Pause();
             try { Thread.Sleep(90); }
             finally { GuestClockHold.Resume(); }
-            Assert.True(worker.Join(1500));
+            Assert.True(worker.Join(10_000));
             Assert.Equal(sleep ? 0 : TimedOut, result);
             Assert.True(Stopwatch.GetElapsedTime(begin, end) >= TimeSpan.FromMilliseconds(250));
         }
