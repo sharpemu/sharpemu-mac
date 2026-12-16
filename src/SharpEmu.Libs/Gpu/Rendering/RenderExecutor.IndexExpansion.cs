@@ -54,7 +54,8 @@ public sealed partial class RenderExecutor
 
     // The triangle list the primitive assembler makes of these vertices (see IndexExpansion.TriangulateFans),
     // in scratch separate from the vertices'.
-    private ReadOnlySpan<uint> TriangulateFansScratch(GuestPrimitiveType type, ReadOnlySpan<uint> vertices, uint? restartIndex)
+    private ReadOnlySpan<uint> TriangulateFansScratch(GuestPrimitiveType type, ReadOnlySpan<uint> vertices, uint? restartIndex,
+        bool lastProvoking)
     {
         if (type == GuestPrimitiveType.QuadListLegacy && (vertices.Length & 0x3) != 0)
         {
@@ -63,7 +64,7 @@ public sealed partial class RenderExecutor
 
         var capacity = IndexExpansion.MaxTriangleListCount(type, vertices.Length);
         var output = IndexExpansionScratch.Current.List(capacity).AsSpan(0, capacity);
-        var written = IndexExpansion.TriangulateFans(type, vertices, restartIndex, output);
+        var written = IndexExpansion.TriangulateFans(type, vertices, restartIndex, output, lastProvoking);
         return output[..written];
     }
 
@@ -156,8 +157,13 @@ internal static class IndexExpansion
     /// and (q0, q2, q3), both taking q0 as their provoking vertex. Returns the index count written;
     /// the destination holds <see cref="MaxTriangleListCount"/> indices, and a quad count that is not
     /// a whole number of quads is the caller's to refuse.
+    /// With <paramref name="lastProvoking"/> (PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST) a fan triangle is listed as
+    /// (v[0], v[i+1], v[i+2]): the same winding, with the vertex the last mode names for a fan (v[i+2], as
+    /// VK_EXT_provoking_vertex's last mode and upstream's native fans have it) last, where a host's last-vertex rule for
+    /// a list takes it. Quads keep their order (each triangle's last vertex, q2 and q3).
     /// </summary>
-    public static int TriangulateFans(GuestPrimitiveType type, ReadOnlySpan<uint> vertices, uint? restartIndex, Span<uint> output)
+    public static int TriangulateFans(GuestPrimitiveType type, ReadOnlySpan<uint> vertices, uint? restartIndex, Span<uint> output,
+        bool lastProvoking = false)
     {
         if (type == GuestPrimitiveType.QuadListLegacy)
         {
@@ -187,9 +193,19 @@ internal static class IndexExpansion
 
             if (index - hub >= 2)
             {
-                output[count] = vertices[index - 1];
-                output[count + 1] = vertices[index];
-                output[count + 2] = vertices[hub];
+                if (lastProvoking)
+                {
+                    output[count] = vertices[hub];
+                    output[count + 1] = vertices[index - 1];
+                    output[count + 2] = vertices[index];
+                }
+                else
+                {
+                    output[count] = vertices[index - 1];
+                    output[count + 1] = vertices[index];
+                    output[count + 2] = vertices[hub];
+                }
+
                 count += 3;
             }
         }

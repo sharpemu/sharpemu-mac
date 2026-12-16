@@ -187,6 +187,12 @@ public interface IRenderHost
 
     bool SupportsLastProvokingVertex => false;
 
+    // The host draws last-provoking-vertex and polygon-mode draws by rewriting their vertex order on the CPU as it records
+    // them (Metal: MetalPrimitiveRewrite), so such a draw has to reach it with its counts and its indices known: the
+    // executor reads an indirect draw's arguments and an indexed draw's indices itself, in stream order
+    // (RenderExecutor.RewritesVertexOrderOnCpu).
+    bool RewritesVertexOrderOnCpu => false;
+
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
     bool SupportsShaderStencilExport => false;
 

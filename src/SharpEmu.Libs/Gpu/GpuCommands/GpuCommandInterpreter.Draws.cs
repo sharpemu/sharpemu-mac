@@ -35,7 +35,9 @@ public sealed partial class GpuCommandInterpreter
             IndexTypeAndSize > 1 || IndexBaseAddress == 0 || DrawIndirectArgumentsBase == 0 ||
             IndexedDrawTrace.Enabled || Rendering.RenderTrace.Enabled || Rendering.ScissorTrace.Instance is { Active: true } ||
             !Rendering.RenderExecutor.RunsPlainVertexProgram(TypedRegisters.Context.ShaderStages) ||
-            TypedRegisters.UserConfig.PrimitiveType != (uint)Rendering.GuestPrimitiveType.TriangleList)
+            TypedRegisters.UserConfig.PrimitiveType != (uint)Rendering.GuestPrimitiveType.TriangleList ||
+            (_host.RewritesVertexOrderOnCpu &&
+                (TypedRegisters.Context.RasterMode.ProvokingVertexLast || TypedRegisters.Context.RasterMode.PolygonMode != 0)))
             return 0;
 
         var locations = DrawRegisterLocations.FromPacket(words[2], words[3]);

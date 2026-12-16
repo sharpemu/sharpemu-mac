@@ -129,7 +129,8 @@ public sealed partial class RenderExecutor
                 (TracesIndirectArguments(banks) ||
                  (UsesMeshExecution(banks)
                     ? !CanDrawMeshIndirectOnGpu(banks, in arguments)
-                    : !CanDrawIndirectOnGpu(banks, in arguments) || TriangulatesFans(banks.UserConfig))))
+                    : !CanDrawIndirectOnGpu(banks, in arguments) || TriangulatesFans(banks.UserConfig) ||
+                        RewritesVertexOrderOnCpu(banks))))
             {
                 NoteCpuIndirectArguments(banks, in arguments);
                 DrawIndexedWithCpuArguments(submitId, banks, in arguments);
@@ -493,7 +494,8 @@ public sealed partial class RenderExecutor
                 ? banks.Context.PrimitiveResetIndex & IndexMask((GuestIndexType)arguments.IndexTypeAndSize)
                 : (uint?)null;
             var vertices = ReadGuestIndicesScratch(arguments.IndexAddress, arguments.IndexCount, (GuestIndexType)arguments.IndexTypeAndSize);
-            var list = TriangulateFansScratch((GuestPrimitiveType)userConfig.PrimitiveType, vertices, restartIndex);
+            var list = TriangulateFansScratch((GuestPrimitiveType)userConfig.PrimitiveType, vertices, restartIndex,
+                banks.Context.RasterMode.ProvokingVertexLast);
             if (list.Length == 0)
             {
                 Record(record);
@@ -519,6 +521,14 @@ public sealed partial class RenderExecutor
                 expandedIndices = ConvertRestartIndicesScratch(arguments.IndexAddress, arguments.IndexCount, indexType, restartIndex, out expandedLength);
                 indexType = GpuIndexType.Uint32;
             }
+        }
+
+        if (expandedIndices is null && RewritesVertexOrderOnCpu(banks))
+        {
+            // The host rewrites these indices as it records the draw; read here, in stream order, they are the ones GPU
+            // work before the draw wrote (the read waits for it), not bytes a recorded write may still change.
+            expandedLength = checked((int)indexSize);
+            expandedIndices = ReadIndexBytes(arguments.IndexAddress, expandedLength, "rewrite", arguments.IndexCount);
         }
 
         var indexSource = new IndexSource(
@@ -710,7 +720,8 @@ public sealed partial class RenderExecutor
         {
             if (arguments.IndirectArgumentsAddress != 0 &&
                 (TracesIndirectArguments(banks) ||
-                 !CanDrawAutoIndirectOnGpu(banks, in arguments) || TriangulatesFans(banks.UserConfig)))
+                 !CanDrawAutoIndirectOnGpu(banks, in arguments) || TriangulatesFans(banks.UserConfig) ||
+                 RewritesVertexOrderOnCpu(banks)))
             {
                 DrawAutoWithCpuArguments(submitId, banks, in arguments);
                 return;
@@ -1007,7 +1018,8 @@ public sealed partial class RenderExecutor
             }
 
             var vertices = SequentialVerticesScratch(arguments.VertexCount);
-            var list = TriangulateFansScratch((GuestPrimitiveType)userConfig.PrimitiveType, vertices, restartIndex: null);
+            var list = TriangulateFansScratch((GuestPrimitiveType)userConfig.PrimitiveType, vertices, restartIndex: null,
+                banks.Context.RasterMode.ProvokingVertexLast);
             if (list.Length == 0)
             {
                 record.ResetBindings = true;
@@ -1094,6 +1106,24 @@ public sealed partial class RenderExecutor
         record.SetAutoDebug = setAutoDebug;
         record.MustExecute = _drawMustExecute;
         record.ResetBindings = true;
+    }
+
+    // A draw whose vertex order the host rewrites on the CPU (IRenderHost.RewritesVertexOrderOnCpu: last provoking vertex,
+    // a polygon mode): it needs its counts and indices where it is recorded. An indirect one reads its arguments here
+    // (DrawIndexedWithCpuArguments, which waits for GPU work still writing them), and an indexed one carries its indices
+    // as host data read in stream order (the read waits for GPU work still writing them), so the host never meets one
+    // whose counts or indices are not known yet. Point lists, rectangle lists and mesh pipelines are not rewritten.
+    private bool RewritesVertexOrderOnCpu(RegisterBanks banks)
+    {
+        if (!_host.RewritesVertexOrderOnCpu)
+        {
+            return false;
+        }
+
+        var mode = banks.Context.RasterMode;
+        return (mode.ProvokingVertexLast || mode.PolygonMode != 0) && !UsesMeshExecution(banks) &&
+            (GuestPrimitiveType)banks.UserConfig.PrimitiveType is not (GuestPrimitiveType.None or GuestPrimitiveType.PointList) &&
+            !IsRectangleList(banks.UserConfig.PrimitiveType);
     }
 
     // Triangle fans, polygons and legacy quad lists, which a host without fans draws as

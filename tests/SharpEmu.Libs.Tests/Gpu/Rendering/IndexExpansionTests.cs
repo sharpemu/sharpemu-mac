@@ -147,6 +147,25 @@ public sealed class IndexExpansionTests
         }
     }
 
+    // PROVOKING_VTX_LAST: fan triangle i keeps its winding and lists v[i+2], the vertex the last mode names for a fan
+    // (VK_EXT_provoking_vertex, upstream's native fans), last; a restart starts a new hub. Quads keep their order.
+    [Fact]
+    public void TriangulateFans_InLastProvokingModeListsTheFansLastVertexLast()
+    {
+        uint[] vertices = [10, 11, 12, 13, 0xFFFF, 20, 21, 22];
+        var output = new uint[IndexExpansion.MaxTriangleListCount(GuestPrimitiveType.TriangleFan, vertices.Length)];
+        var written = IndexExpansion.TriangulateFans(GuestPrimitiveType.TriangleFan, vertices, 0xFFFFu, output, lastProvoking: true);
+        Assert.Equal(new uint[] { 10, 11, 12, 10, 12, 13, 20, 21, 22 }, output.AsSpan(0, written).ToArray());
+
+        written = IndexExpansion.TriangulateFans(GuestPrimitiveType.TriangleFan, vertices, 0xFFFFu, output, lastProvoking: false);
+        Assert.Equal(new uint[] { 11, 12, 10, 12, 13, 10, 21, 22, 20 }, output.AsSpan(0, written).ToArray());
+
+        uint[] quad = [1, 2, 3, 4];
+        var quadOutput = new uint[6];
+        IndexExpansion.TriangulateFans(GuestPrimitiveType.QuadListLegacy, quad, null, quadOutput, lastProvoking: true);
+        Assert.Equal(new uint[] { 1, 2, 3, 1, 3, 4 }, quadOutput);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

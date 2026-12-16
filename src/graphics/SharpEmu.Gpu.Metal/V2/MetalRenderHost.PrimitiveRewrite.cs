@@ -39,8 +39,11 @@ internal sealed partial class MetalRenderHost
     internal long RewrittenDraws => Interlocked.Read(ref _rewrittenDraws);
 
     /// <summary>
-    /// Draws that needed a rewrite and drew in Metal's own vertex order: indirect draws (their counts are on the GPU),
-    /// mesh and rectangle pipelines, and index buffers recorded GPU work may still write.
+    /// Draws that needed a rewrite and drew in Metal's own vertex order. Unreachable: the executor hands a draw that needs
+    /// one (IRenderHost.RewritesVertexOrderOnCpu) its indirect arguments read on the CPU and its indices as host data read
+    /// in stream order, so an indirect draw or a guest index range recorded GPU work may still write never gets here with
+    /// such a pipeline. Kept, with its warning, so a path that breaks that is seen. Mesh pipelines (ordered by the shared
+    /// recorder, MeshIndexAssembly) and rectangle lists (corners made by the host) are not rewritten and not counted.
     /// </summary>
     internal long UnrewrittenDraws => Interlocked.Read(ref _unrewrittenDraws);
 
@@ -49,6 +52,9 @@ internal sealed partial class MetalRenderHost
     /// lifted only because the draws of such a pipeline are rewritten (MetalPrimitiveRewrite.LastProvoking).
     /// </summary>
     bool SharpEmu.Libs.Gpu.Rendering.IRenderHost.SupportsLastProvokingVertex => true;
+
+    /// <summary>The rewrite reads counts and indices on the CPU as the draw is encoded (RenderExecutor.RewritesVertexOrderOnCpu).</summary>
+    bool SharpEmu.Libs.Gpu.Rendering.IRenderHost.RewritesVertexOrderOnCpu => true;
 
     // The rewrite a pipeline's draws take. Point polygon mode draws each triangle's vertices as points (the pipeline's
     // vertex function is then the point form, which writes [[point_size]]: UsesPointForm); last provoking vertex rotates
@@ -124,13 +130,15 @@ internal sealed partial class MetalRenderHost
         Interlocked.Increment(ref _unrewrittenDraws);
         MetalV2Diagnostics.WarnOnce(
             "primitive-rewrite-indirect",
-            $"An indirect draw of topology {entry.Topology} needs its vertex order rewritten (rewrite {entry.Rewrite}) and its " +
-            "counts are in GPU memory: it draws with Metal's own order (counted in unrewritten_draws).");
+            $"An indirect draw of topology {entry.Topology} needs its vertex order rewritten (rewrite {entry.Rewrite}) but reached " +
+            "the host with its counts in GPU memory, which RenderExecutor.RewritesVertexOrderOnCpu should have prevented: " +
+            "it draws with Metal's own order (counted in unrewritten_draws).");
     }
 
     // A direct draw of a rewriting pipeline: count vertices (or indices from firstIndexOrVertex of the bound index buffer).
-    // The indices are read on the CPU as the draw is encoded, so an index range recorded GPU work may still write is
-    // refused (counted, drawn unrewritten by the caller): false.
+    // The indices are read on the CPU as the draw is encoded. The executor hands such a draw its indices as host data read
+    // in stream order (RewritesVertexOrderOnCpu), so a guest index range recorded GPU work may still write does not reach
+    // here; one that did would be refused (counted, drawn unrewritten by the caller): false.
     private unsafe bool DrawRewritten(MetalPipelineEntry entry, bool indexed, uint count, uint instanceCount, uint firstIndexOrVertex,
         int baseVertex, uint firstInstance)
     {
@@ -153,7 +161,8 @@ internal sealed partial class MetalRenderHost
                 MetalV2Diagnostics.WarnOnce(
                     "primitive-rewrite-gpu-indices",
                     $"A draw needing its vertex order rewritten (rewrite {entry.Rewrite}) reads indices at 0x{address:X16} " +
-                    "that recorded GPU work may still write: it draws with Metal's own order (counted in unrewritten_draws).");
+                    "that recorded GPU work may still write, which RenderExecutor.RewritesVertexOrderOnCpu should have prevented: " +
+                    "it draws with Metal's own order (counted in unrewritten_draws).");
                 return false;
             }
         }
