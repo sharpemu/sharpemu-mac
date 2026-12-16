@@ -92,7 +92,11 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <AssemblyMetadata Condition="'$(GITHUB_RUN_ID)' != ''" Include="SharpEmu.BuildRunId" Value="$(GITHUB_RUN_ID)" />
   </ItemGroup>
 
-  <Target Name="SharpEmuLocalBuildSha" BeforeTargets="GetAssemblyAttributes" Condition="'$(GITHUB_SHA)' == ''">
+  <!-- Not in the translator assemblies (SharpEmu.ShaderCompiler, SharpEmu.ShaderCompiler.Vulkan), which keep the source
+       revision out of their version and remove every AssemblyMetadata: their module version id is part of each
+       translation cache key (TranslationDiskCache.Translator), so a commit stamp would miss every entry in each build. -->
+  <Target Name="SharpEmuLocalBuildSha" BeforeTargets="GetAssemblyAttributes"
+          Condition="'$(GITHUB_SHA)' == '' And '$(IncludeSourceRevisionInInformationalVersion)' != 'false'">
     <Exec Command="git rev-parse HEAD" WorkingDirectory="$(MSBuildThisFileDirectory)" ConsoleToMSBuild="true"
           StandardOutputImportance="low" IgnoreExitCode="true" ContinueOnError="true">
       <Output TaskParameter="ConsoleOutput" PropertyName="SharpEmuLocalBuildSha" />

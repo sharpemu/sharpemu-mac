@@ -29,34 +29,6 @@ public static partial class Gen5MslTranslator
         return source.ToString();
     }
 
-    // Shared resource features upstream added for the SPIR-V translator that have no MSL lowering or Metal binding yet.
-    // A program that needs one is refused here: comparing with a wrong function or binding a lock buffer as a texture
-    // array would draw wrong without a word.
-    // - RuntimeDepthCompare.SamplerFunction: the shader compares with the S# function it reads from the CompareSamplers
-    //   shader data, which the Metal host does not write (and compare-pair colour views it does not bind).
-    // - DescriptorBindingKind.ImageAtomicLocks: an R8_UINT image atomic as a read-modify-write under a lock buffer.
-    private static bool RefusesUnportedResourceFeatures(ShaderCompileRequest request, out string error)
-    {
-        var images = request.Resources.Info.Images;
-        for (var index = 0; index < images.Count; index++)
-        {
-            if (images[index].EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction)
-            {
-                error = $"image {index}: a run-time depth compare function (RuntimeDepthCompare) has no MSL lowering yet";
-                return false;
-            }
-        }
-
-        if (request.Bindings.Find(DescriptorBindingKind.ImageAtomicLocks) is not null)
-        {
-            error = "an 8-bit image atomic through a lock buffer (ImageAtomicLocks) has no MSL lowering yet";
-            return false;
-        }
-
-        error = string.Empty;
-        return true;
-    }
-
     public static bool TryCompileProgram(
         ShaderCompileRequest request,
         out Gen5MslShader shader,
@@ -95,10 +67,6 @@ public static partial class Gen5MslTranslator
             return false;
         }
 
-        if (!RefusesUnportedResourceFeatures(request, out error))
-        {
-            return false;
-        }
         try
         {
             BindingLayoutValidator.Validate(
@@ -411,6 +379,9 @@ public static partial class Gen5MslTranslator
                     case DescriptorBindingKind.CallMarks:
                         _hasCallMarks = true;
                         break;
+                    case DescriptorBindingKind.ImageAtomicLocks:
+                        // The byte image atomics lock pair-lock slots (Gen5MslTranslator.ByteImageAtomics.cs).
+                        break;
                     default:
                         DeclareImageClass(binding, info);
                         break;
@@ -505,14 +476,24 @@ public static partial class Gen5MslTranslator
         // sharpemu_resolve_device_address, which a multi-dword record resolves once, stays inline,
         // and only the programs CompactMemoryAccessPolicy selects take this form. Below its threshold
         // both stay static inline and the module text is unchanged.
-        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false) =>
+        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
                 ("device_address_linkage", outOfLineDeviceAddresses ? "__attribute__((noinline)) static" : "static inline"),
+                ("missing_device_word", MissingDeviceWord(walksBvh)),
                 ("address_mask", FormatULong(DeviceAddressPaging.AddressMask)),
                 ("page_bits", DeviceAddressPaging.PageBits.ToString(CultureInfo.InvariantCulture)),
                 ("page_offset_mask", FormatULong(DeviceAddressPaging.PageOffsetMask)),
                 ("search_steps", AddressRangeSearchSteps.ToString(CultureInfo.InvariantCulture))));
+
+        // What a dword of a page the dispatch has not mapped reads (resource_prelude.msl and
+        // coherent_load_prelude.msl): all ones in a program with a BVH intersection (upstream
+        // 3b5896ee4 MissingDeviceWord), the null-node value, so the guest's list walks, which end
+        // on a negative link, stop over a missing page instead of spinning on zeros until the GPU
+        // times out with the fault never processed; zero elsewhere. Either value is a placeholder:
+        // the fault bitmap names the page and the host maps it. The templates carry no comment for
+        // this so the source of a program without a BVH stays byte-identical (MslGoldenTests).
+        internal static string MissingDeviceWord(bool walksBvh) => walksBvh ? "0xFFFFFFFFu" : "0u";
 
         // The argument buffer struct: one field per layout descriptor in layout order.
         private void EmitResourceStruct(StringBuilder source)
@@ -2458,11 +2439,13 @@ public static partial class Gen5MslTranslator
             out int resourceIndex,
             (uint Resource, uint Element)? fixedElement = null,
             bool heapVolumeLayers = false,
-            ImageNumericClass heapNumericClass = ImageNumericClass.Float)
+            ImageNumericClass heapNumericClass = ImageNumericClass.Float,
+            int? compareView = null)
         {
             error = string.Empty;
             resourceIndex = -1;
             compareFunction = -1;
+            _compareSampler = -1;
             samplerInfo = null;
             packedFormat = DescriptorConstants.InvalidFormat;
             texture = string.Empty;
@@ -2485,7 +2468,8 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            resourceIndex = (int)(fixedElement?.Resource ?? entry.Resource);
+            // A compare pair's access reads the view TryEmitCompareViewPair selected.
+            resourceIndex = compareView ?? (int)(fixedElement?.Resource ?? entry.Resource);
             var imageInfo = info.Images[resourceIndex];
             var bindingKind = ImageDescriptorBinding.ForImage(imageInfo);
             if (bindingKind is null || !_imageClasses.TryGetValue(bindingKind.Value, out var imageClass))
@@ -2617,6 +2601,23 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
+                // The colour twin of a compare pair samples through the plain copy of its S#, the native view through
+                // the comparison copy (ResourceMaterializer splits a sampler both use).
+                if (compareView.HasValue && samplerIndex < (uint)info.Samplers.Count &&
+                    info.Samplers[(int)samplerIndex].DepthCompare != imageInfo.DepthCompare)
+                {
+                    var first = info.Samplers[(int)samplerIndex];
+                    var slot = info.Samplers.FindIndex(sampler => sampler.Source == first.Source &&
+                        sampler.ForcePointFiltering == first.ForcePointFiltering && sampler.DepthCompare == imageInfo.DepthCompare);
+                    if (slot < 0)
+                    {
+                        error = "compare pair view has no matching plain or comparison sampler";
+                        return false;
+                    }
+
+                    samplerIndex = (uint)slot;
+                }
+
                 var samplerElement = request.Bindings.Find(DescriptorBindingKind.Samplers)!.Resources.ToList()
                     .IndexOf(info.SamplerBinding(samplerIndex));
                 samplerName = Temp("sampler", $"{ResourcesName}.samplers[{samplerElement}]");
@@ -2627,6 +2628,9 @@ public static partial class Gen5MslTranslator
             // A compare access of a format with no host depth view tests the texel in the
             // shader with the paired S#'s function, which the materializer recorded.
             compareFunction = imageInfo.EmulatedCompareFunction;
+            // A run-time function (RuntimeDepthCompare.SamplerFunction) is read from the CompareSamplers entry of the
+            // record's plan sampler, the index RuntimeDepthCompare.Write packs (Gen5MslTranslator.DepthCompare.cs).
+            _compareSampler = entry.Sampler == MemoryAccessInfo.NoResource ? -1 : (int)entry.Sampler;
             packedFormat = imageInfo.PackedFormat;
             return true;
         }

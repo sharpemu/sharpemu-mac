@@ -17,6 +17,10 @@ public sealed partial class RenderExecutor
         stage.Program is { } program &&
         (program.WritesDeviceAddresses || WritesStorageImage(program) || HasBufferWrites(stage));
 
+    // Upstream's: a device-address access of either kind, or a storage image (ResolvedDraw.WritesMemory).
+    private static bool UsesNonBufferMemory(ShaderProgramInfo program) =>
+        program.UsesDeviceAddresses || WritesStorageImage(program);
+
     private static bool StoresToNonBufferMemory(ShaderProgramInfo program) =>
         program.WritesDeviceAddresses || program.CallRecordCallees.Count != 0 || WritesStorageImage(program);
 

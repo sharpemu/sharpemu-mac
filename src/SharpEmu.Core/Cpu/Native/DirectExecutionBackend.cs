@@ -1887,10 +1887,9 @@ public sealed unsafe partial class DirectExecutionBackend :
 			return false;
 		}
 
-		// The process-time counter is reported at a fixed 1 GHz; a stub reading the raw
-		// host counter only agrees with that when the host counter ticks in nanoseconds.
-		if (nid == "fgxnMeTNUtY" &&
-			!SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.HostCounterMatchesProcessTimeFrequency)
+		// The process-time counter runs at the kernel TSC frequency (sceKernelGetProcessTimeCounterFrequency),
+		// which a stub reading the raw host counter does not match: it stays on the export.
+		if (nid == "fgxnMeTNUtY")
 		{
 			address = 0;
 			return false;
@@ -3841,7 +3840,8 @@ public sealed unsafe partial class DirectExecutionBackend :
         var fieldLoadLength = EncodeTlsFieldLoad(fieldLoad, destinationRegister, displacement);
         // The first 64 Win64 TLS slots live directly in the TEB. Preserve the MOV, its
         // destination, flags and stack, including the 128 bytes below a guest leaf's RSP.
-        if (OperatingSystem.IsWindows() && _guestTlsBaseTlsIndex < 64)
+        if ((ExecutionPlatform.Capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) != 0 &&
+            _guestTlsBaseTlsIndex < 64)
         {
             Span<byte> load = stackalloc byte[instructionLength];
             new ReadOnlySpan<byte>((void*)address, instructionLength).CopyTo(load);

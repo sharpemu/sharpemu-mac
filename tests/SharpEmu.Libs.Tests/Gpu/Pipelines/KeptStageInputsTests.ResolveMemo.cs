@@ -289,11 +289,14 @@ public sealed partial class KeptStageInputsTests
         var first = Programs(cache, pixelActive: true);
         Assert.Same(first, Programs(cache, pixelActive: true));
         Report();
+        // The semantics are captured when the program is created (upstream capture-at-create, c55d1208f): a rewritten table
+        // reaches the draw through the guest registering the program again, whose new header record misses the memo.
         _guest.WriteWords(PixelSemantics, 1u << 24);
+        _guest.RegisterProgram(PixelAddress, PixelHeader, PipelineTestGuest.EndProgram, PixelUserDataBlock, PixelSemantics, 1);
         var custom = Programs(cache, pixelActive: true);
         Assert.NotSame(first, custom);
         Assert.Equal(1u, custom.PixelInput.CustomInterpolationMask);
-        Assert.Contains("semantics=1", Report());
+        Assert.Contains("header=1", Report());
     }
 
     [Fact]
@@ -414,12 +417,59 @@ public sealed partial class KeptStageInputsTests
         Assert.Equal(["CustomInterpolationMask", "DepthExportEnable", "DepthExportFormat", "Dx10Clamp", "EarlyDepth", "ExecuteOnNoop",
             "FloatMode", "FrontFace", "FrontFaceAllBits", "GuestWave32", "IeeeMode", "InputCount", "InterpolatorSettings", "KillEnable",
             "NoPerspective", "PerspectiveCenterRegister", "PositionW", "PositionX", "PositionY", "PositionZ", "SampleMaskExportEnable",
-            "SampleShading", "ScratchDwords", "Stage", "StencilExportEnable", "SystemInputBase", "TargetExportFormats",
+            "SampleShading", "ScratchDwords", "Stage", "StencilExportEnable", "StencilRefExportEnable", "SystemInputBase", "TargetExportFormats",
             "TargetExportMappings", "TargetOutputModes"], Names(typeof(PixelInputInfo)));
         Assert.Equal(["CallArguments", "CallRecordRanges", "CallRecords", "CallTargets", "CompileFallback", "GpuThreadLimits", "MeshDraw",
             "Program", "Resources", "ShaderBase", "TessellationData", "ThreadLimits"], Names(typeof(ShaderStageResources)));
-        // Origin and BindingPacket are the snapshot's bookkeeping, not what the draw binds.
-        Assert.Equal(["BindingPacket", "BindlessImages", "Buffers", "DeviceAddressRanges", "FlattenedResourceTable", "Heaps", "Images",
+        // Origin and BindingPacket are the snapshot's bookkeeping, not what the draw binds; so is CompactImageSpecialization
+        // (upstream 3b5896ee4), the specialization the stage's program was compiled with, which the comparer covers through
+        // the program's identity.
+        Assert.Equal(["BindingPacket", "BindlessImages", "Buffers", "CompactImageSpecialization", "DeviceAddressRanges", "FlattenedResourceTable", "Heaps", "Images",
             "MipStatistics", "Origin", "Samplers", "UserData"], Names(typeof(ResourceSnapshot)));
+    }
+    // The two pixel-program inputs the kept stamps and the memo key do not cover (ShaderPipelineCache.KeptFlags): a draw
+    // whose provoking vertex moves (PA_SU_SC_MODE_CNTL, a pipeline-state register) takes a pixel program built for it,
+    // kept programs or memo alike.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KeptAndMemoPrograms_FollowTheProvokingVertex(bool memo)
+    {
+        var cache = MemoCache(memo ? ResolveMemoMode.On : ResolveMemoMode.Off);
+        _ = Programs(cache, pixelActive: true);
+        var first = Programs(cache, pixelActive: true);
+        Assert.Same(first, Programs(cache, pixelActive: true));
+        WriteContext(ContextRegisterOffset.PaSuScModeCntl, 1u << 19);
+        var last = Programs(cache, pixelActive: true);
+        Assert.NotSame(first, last);
+        Assert.NotEqual(first.Pixel, last.Pixel);
+        Assert.True(_guest.Compiler.Requests.Last(request => request.Stage == ShaderStage.Pixel).PixelProvokingVertexLast);
+    }
+
+    // Likewise whether the draw exports the stencil reference: the depth-stencil registers DepthTargetResolver
+    // .UsesPixelStencilReference reads decide it, and a stencil pass that stops replacing with the reference drops it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KeptAndMemoPrograms_FollowTheStencilReferenceExport(bool memo)
+    {
+        _guest.Host.ShaderStencilExportSupported = true;
+        _banks.ShaderInterfaceForWrite.DepthShaderControl = DepthShaderControlRegisters.Decode(0x0002);
+        _banks.Context.DepthTarget = SharpEmu.Libs.Tests.Gpu.Images.RegisterWords.Depth(PipelineTestGuest.MemoryBase + 0x10_0000, 64, 64,
+            stencilBase: PipelineTestGuest.MemoryBase + 0x20_0000) with { DepthControl = 0x701 };
+        _banks.Context.StencilControl.Pass = 3;
+        _banks.Context.StencilMask.WriteMask = 255;
+        _banks.MarkWritten(RegisterStamps.ContextBits);
+        var cache = MemoCache(memo ? ResolveMemoMode.On : ResolveMemoMode.Off);
+        GraphicsPrograms Resolve() => cache.GetGraphicsPrograms(_banks, [], pixelActive: true, depthBound: true, depthAspectBound: true,
+            stencilAspectBound: true, triangleList: false, startInstanceUserData: -1);
+        _ = Resolve();
+        var first = Resolve();
+        Assert.Same(first, Resolve());
+        Assert.True(first.PixelInput.StencilRefExportEnable);
+        WriteContext(ContextRegisterOffset.DbStencilControl, 0);
+        var last = Resolve();
+        Assert.NotSame(first, last);
+        Assert.False(last.PixelInput.StencilRefExportEnable);
     }
 }

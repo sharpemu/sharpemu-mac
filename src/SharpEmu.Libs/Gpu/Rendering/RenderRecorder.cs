@@ -269,7 +269,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         current.MetadataFixedClearSupported == kept.MetadataFixedClearSupported &&
         current.ColorClearValue.Uint32_0 == kept.ColorClearValue.Uint32_0 && current.ColorClearValue.Uint32_1 == kept.ColorClearValue.Uint32_1 &&
         current.ColorClearValue.Uint32_2 == kept.ColorClearValue.Uint32_2 && current.ColorClearValue.Uint32_3 == kept.ColorClearValue.Uint32_3 &&
-        RenderExecutor.SameRequest(current.Request, kept.Request);
+        RenderExecutor.SameAttachmentRequest(current.Request, kept.Request);
 
     private static bool SameDepthTarget(in DepthTargetResolution current, in DepthTargetResolution kept) =>
         current.Format == kept.Format && current.Width == kept.Width && current.Height == kept.Height && current.Samples == kept.Samples &&
@@ -277,18 +277,22 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         current.DepthSize == kept.DepthSize && current.StencilAddress == kept.StencilAddress && current.StencilSize == kept.StencilSize &&
         current.HtileAddress == kept.HtileAddress && current.HtileSize == kept.HtileSize && current.DepthClearEnabled == kept.DepthClearEnabled &&
         current.StencilClearEnabled == kept.StencilClearEnabled && current.DepthWriteDisabled == kept.DepthWriteDisabled &&
-        current.StencilWriteDisabled == kept.StencilWriteDisabled && RenderExecutor.SameRequest(current.Request, kept.Request);
+        current.StencilWriteDisabled == kept.StencilWriteDisabled && RenderExecutor.SameAttachmentRequest(current.Request, kept.Request);
 
+    // What the acquisition of the attachment read from the depth-stencil state: the aspects it writes and its clears
+    // (upstream). The rest of the state (bounds, stencil masks and tests) is the current draw's and stays its own: the
+    // restore takes only the found target (RestoreAdjustedTargets), not the found state. The previous sync compared the
+    // whole state because its restore put the found state back; the clear value is still compared by its bits, so a -0
+    // clear acquires again.
     private static bool SameDepthAttachment(in DepthTargetState current, in DepthTargetState kept)
     {
-        // The whole depth and stencil state the acquisition read, floats by their bits: a -0 clear value, other
-        // depth bounds or another stencil write mask acquires the target again, as a written register does.
+        var format = current.Target.Format;
         return SameDepthTarget(current.Target, kept.Target) &&
-            current.State with { DepthClearValue = 0, DepthMinBounds = 0, DepthMaxBounds = 0 } ==
-            kept.State with { DepthClearValue = 0, DepthMinBounds = 0, DepthMaxBounds = 0 } &&
+            current.State.AttachmentWriteAspects(format) == kept.State.AttachmentWriteAspects(format) &&
+            current.State.DepthClearEnabled == kept.State.DepthClearEnabled &&
             SameBits(current.State.DepthClearValue, kept.State.DepthClearValue) &&
-            SameBits(current.State.DepthMinBounds, kept.State.DepthMinBounds) &&
-            SameBits(current.State.DepthMaxBounds, kept.State.DepthMaxBounds);
+            current.State.StencilClearEnabled == kept.State.StencilClearEnabled &&
+            current.State.StencilClearValue == kept.State.StencilClearValue;
     }
 
     private static bool SameBits(float left, float right) =>

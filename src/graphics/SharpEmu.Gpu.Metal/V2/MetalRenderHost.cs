@@ -2198,7 +2198,7 @@ internal sealed partial class MetalRenderHost :
         // runs, and almost none of them land anywhere the GPU has written. Two
         // comparisons answer that, and skipping the full test keeps a message send
         // and two range scans off the per-packet path.
-        if (!_gpuWrites.MayCover(address, size) && !_imageCache.MayOwn(address, size))
+        if (!_gpuWrites.MayCover(address, size) && !_imageCache.MayOwn(address, size) && !_imageCache.HasStaleHtile(address, size))
         {
             return _memory.TryRead(address, destination);
         }
@@ -2256,7 +2256,8 @@ internal sealed partial class MetalRenderHost :
     {
         _lastReadAddress = address;
         _lastReadSize = size;
-        if (_imageCache.HasGpuModifiedImageBytes(address, size))
+        // HTile words of rendered depth are generated on the GPU before they are read (MetalImageCache.Htile.cs).
+        if (_imageCache.HasGpuModifiedImageBytes(address, size) || _imageCache.HasStaleHtile(address, size))
         {
             AbandonSpeculativeWait(address, size);
             NoteHostReadWait(address, size, image: true);

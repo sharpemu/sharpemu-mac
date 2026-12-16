@@ -39,9 +39,9 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
     private const uint TypeBox32 = 5;
     private const uint TypeNull = 6;
 
-    private readonly record struct Ray(ulong Pointer, float Extent, float[] Origin, float[] Direction)
+    private readonly record struct Ray(ulong Pointer, float Extent, float[] Origin, float[] Direction, float[]? InverseDirection = null)
     {
-        public float[] Inverse => [1f / Direction[0], 1f / Direction[1], 1f / Direction[2]];
+        public float[] Inverse => InverseDirection ?? [1f / Direction[0], 1f / Direction[1], 1f / Direction[2]];
     }
 
     private sealed record Variant(bool Bvh64, bool A16, uint[] Descriptor);
@@ -305,7 +305,9 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
 
         for (var lane = 0; lane < 3; lane++)
             Assert.Equal([Invalid, Invalid, Invalid, Invalid], results[lane]);
-        Assert.Equal([0x7F80_0000u, 0x3F80_0000u, Invalid, 0u], results[3]);
+        // An unmapped triangle node misses with zeros after t = +inf over 1, as upstream 3b5896ee4
+        // stores them (dword 2 was 0xFFFFFFFF before); a barycentric miss gives the same zeros.
+        Assert.Equal([0x7F80_0000u, 0x3F80_0000u, 0u, 0u], results[3]);
         Assert.Equal([0x30u, 0x10u, 0x20u, Invalid], results[4]);
         var page = (uint)((GuestBase + GuestBytes) >> DeviceAddressPaging.PageBits);
         Assert.NotEqual(0u, faults[page >> 5] & (1u << (int)(page & 31)));
@@ -391,6 +393,318 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
     }
 
     // ---- guest BVH ----
+
+    // ---- upstream 3b5896ee4 twins: BVH4 slab planes round toward zero ----
+
+    // The plane distance (bound - origin) * inverse with each operation rounded toward zero, on the
+    // device's integer sequence, against exact arithmetic (Gen5BvhReference.PlaneTowardZero): words of
+    // every class, the limits of the exponent range, differences that nearly cancel or end near half
+    // a unit, products near a rounding tie and at the edge of overflow (upstream's
+    // NativePlaneDistanceMatchesTheExactOneWhereItIsInRange and
+    // BoxPlaneDistancesMatchTruncationAcrossFiniteBinary32Inputs operand sets).
+    [Fact]
+    public void BoxPlaneDistancesRoundTowardZeroOnTheDevice()
+    {
+        var random = new Random(1030);
+        var cases = new List<(float Bound, float Origin, float Inverse)>();
+        static float Word(uint word) => BitConverter.UInt32BitsToSingle(word);
+        float Any() => Word((uint)random.NextInt64(1L << 32));
+        float Exponent(int exponent) => Word(((uint)random.Next(2) << 31) | ((uint)exponent << 23) | (uint)random.Next(0x800000));
+        float Near(float value, int units) => Word((uint)((int)Bits(value) + units));
+        float Largest(int exponent) => Word(((uint)random.Next(2) << 31) | ((uint)exponent << 23) | (0x7fffffu - (uint)random.Next(4)));
+        cases.AddRange([(float.Epsilon, 0, 1), (float.MaxValue, -float.MaxValue, 0.5f), (MathF.BitIncrement(1), 1, float.Epsilon),
+            (0, -0f, float.MaxValue), (-0f, 0f, 1f), (-0f, -0f, 1f), (1f, 1f, -1f)]);
+        for (var i = 0; i < 4000; i++)
+            cases.Add((Any(), Any(), Any()));
+        int[] limits = [0, 1, 2, 23, 24, 25, 26, 102, 126, 127, 128, 152, 251, 252, 253, 254, 255];
+        foreach (var bound in limits)
+            foreach (var origin in limits)
+                for (var i = 0; i < 2; i++)
+                    cases.Add((Exponent(bound), Exponent(origin), Exponent(random.Next(0, 256))));
+        float[] specials = [0f, -0f, float.Epsilon, -float.Epsilon, float.MaxValue, -float.MaxValue, float.PositiveInfinity,
+            float.NegativeInfinity, float.NaN, 1f, -1f, MathF.ScaleB(1f, -102), MathF.ScaleB(1f, 126), MathF.ScaleB(1f, -126)];
+        foreach (var bound in specials)
+            foreach (var origin in specials)
+                foreach (var inverse in specials)
+                    cases.Add((bound, origin, inverse));
+        for (var i = 0; i < 1500; i++)
+        {
+            var bound = Exponent(random.Next(25, 253));
+            cases.Add((bound, Near(bound, random.Next(-3, 4)), Exponent(random.Next(1, 255))));
+            var half = MathF.CopySign(MathF.ScaleB(1f, MathF.ILogB(bound) - 24), random.Next(2) == 0 ? bound : -bound);
+            cases.Add((bound, Near(half, random.Next(-2, 3)), Exponent(random.Next(1, 255))));
+            var exponent = random.Next(25, 200);
+            cases.Add((Exponent(exponent), 0f, Exponent(Math.Clamp(174 - exponent + random.Next(-3, 4), 1, 254))));
+            float[] factors = [1.5f, 1.25f, 0.75f, 3f, 1f - MathF.ScaleB(1f, -24), 1f + MathF.ScaleB(1f, -23)];
+            cases.Add((bound, 0f, MathF.ScaleB(factors[random.Next(factors.Length)] * (random.Next(2) == 0 ? 1 : -1), random.Next(-60, 61))));
+            var large = random.Next(236, 253);
+            cases.Add((Largest(large), 0f, Largest(random.Next(100, 150))));
+            cases.Add((Largest(large), 0f, Largest(Math.Clamp(380 - large + random.Next(-3, 3), 1, 254))));
+            // Subnormal operands and results, which a flushing device would zero.
+            cases.Add((Word((uint)random.Next(0x800000)), Word((uint)random.Next(0x800000) | 0x80000000u), Exponent(random.Next(0, 140))));
+        }
+
+        var input = new byte[cases.Count * 16];
+        for (var i = 0; i < cases.Count; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(i * 16), Bits(cases[i].Bound));
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(i * 16 + 4), Bits(cases[i].Origin));
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(i * 16 + 8), Bits(cases[i].Inverse));
+        }
+        if (!RequireDevice()) return;
+        var source = Gen5MslTranslator.DeviceAddressPrelude() + MslTemplates.Render("bvh_prelude") + $$"""
+
+            kernel void box_planes(device uint* data [[buffer(0)]], uint lane [[thread_position_in_threadgroup]])
+            {
+                for (uint i = lane; i < {{cases.Count}}u; i += 256u)
+                {
+                    data[i * 4u + 3u] = sharpemu_bvh_box_plane(data[i * 4u], data[i * 4u + 1u], data[i * 4u + 2u]);
+                }
+            }
+            """;
+        Assert.True(MetalNative.TryCompileLibrary("#include <metal_stdlib>\nusing namespace metal;\n" + source, out var library, out var error), error);
+        Assert.True(MetalNative.TryExecuteOnBuffer(library, "box_planes", input, 256, out var result, out error), error);
+        var failures = 0;
+        for (var i = 0; i < cases.Count; i++)
+        {
+            var actual = BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(i * 16 + 12));
+            var expected = Gen5BvhReference.PlaneTowardZero(cases[i].Bound, cases[i].Origin, cases[i].Inverse);
+            if (actual == Bits(expected) || (float.IsNaN(F(actual)) && float.IsNaN(expected))) continue;
+            if (failures++ < 8)
+                output.WriteLine($"bound=0x{Bits(cases[i].Bound):X8} origin=0x{Bits(cases[i].Origin):X8} inverse=0x{Bits(cases[i].Inverse):X8}: gpu 0x{actual:X8}, exact 0x{Bits(expected):X8}");
+        }
+        Assert.Equal(0, failures);
+    }
+
+    // Upstream PointSlabRoundingControlsEntryToAnUnterminatedLeaf, the node half: a point box at
+    // x = -2^-26 from x = -1 is 1 - 2^-24 away toward zero (1 to nearest), before the other planes
+    // at 1, so the ray misses it; on the ray (x = 0) every plane is 1 and it hits.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PointSlabRoundingControlsEntry(bool bvh64)
+    {
+        var guest = new byte[GuestBytes];
+        float[] point = [-1f / (1 << 26), 0, 0, -1f / (1 << 26), 0, 0];
+        WriteBox32(guest, 0, [128, Invalid, Invalid, Invalid], [point, point, point, point]);
+        float[] onRay = [0, 0, 0, 0, 0, 0];
+        WriteBox32(guest, 2, [128, Invalid, Invalid, Invalid], [onRay, onRay, onRay, onRay]);
+        var results = Run(guest, new Variant(bvh64, false, Descriptor()),
+            [new Ray(Pointer(0, TypeBox32), 2f, [-1, -1, -1], [1, 1, 1]), new Ray(Pointer(2, TypeBox32), 2f, [-1, -1, -1], [1, 1, 1])]);
+        if (results is null) return;
+        Assert.Equal([Invalid, Invalid, Invalid, Invalid], results[0]);
+        Assert.Equal([128u, Invalid, Invalid, Invalid], results[1]);
+    }
+
+    // Upstream RoundedProductAndInvertedSlabsUseTheirPlaneDistances: the supplied reciprocal of
+    // x = 1 + 2^-23 is 1 - 2^-23 and the exact product 1 - 2^-46, which truncates below the planes
+    // at 1; an inverted slab takes its planes as they are.
+    [Fact]
+    public void RoundedProductAndInvertedSlabsUseTheirPlaneDistances()
+    {
+        var guest = new byte[GuestBytes];
+        var x = MathF.BitIncrement(1f);
+        float[] point = [x, 1, 1, x, 1, 1];
+        WriteBox32(guest, 0, [8, Invalid, Invalid, Invalid], [point, point, point, point]);
+        float[] inverted = [1, -1, -1, 0, 1, 1];
+        WriteBox32(guest, 2, [8, Invalid, Invalid, Invalid], [inverted, inverted, inverted, inverted]);
+        var results = Run(guest, new Variant(true, false, Descriptor()),
+        [
+            new Ray(Pointer(0, TypeBox32), 100f, [0, 0, 0], [x, 1, 1]),
+            new Ray(Pointer(2, TypeBox32), 1e8f, [-(1 << 25), 0, 0], [1, 0, 0]),
+            new Ray(Pointer(2, TypeBox32), 100f, [-2, 0, 0], [1, 0, 0]),
+        ]);
+        if (results is null) return;
+        Assert.Equal(Invalid, results[0][0]);
+        Assert.Equal(8u, results[1][0]);
+        Assert.Equal(Invalid, results[2][0]);
+    }
+
+    // Upstream ParallelRayTestsTheNearAndFarBoxFaces: a ray parallel to a face, on it (0 * inf is a
+    // NaN plane that gives way) or beside it.
+    [Theory]
+    [InlineData(-1f, 0u, true)]
+    [InlineData(1f, 0u, true)]
+    [InlineData(1.5f, 0u, false)]
+    [InlineData(1f, 0x80000000u, true)]
+    public void ParallelRayTestsTheNearAndFarBoxFaces(float originY, uint directionBits, bool hit)
+    {
+        var guest = new byte[GuestBytes];
+        float[] unit = [-1, -1, -1, 1, 1, 1];
+        WriteBox32(guest, 0, [8, Invalid, Invalid, Invalid], [unit, unit, unit, unit]);
+        var results = Run(guest, new Variant(true, false, Descriptor()),
+            [new Ray(Pointer(0, TypeBox32), 100f, [-5, originY, 0], [1, F(directionBits), 0])]);
+        if (results is null) return;
+        Assert.Equal([hit ? 8u : Invalid, Invalid, Invalid, Invalid], results[0]);
+    }
+
+    // Upstream BoxAtRayOriginSkipsNanPlanesButRequiresOneNumberOnEachSide.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void BoxAtRayOriginSkipsNanPlanesButRequiresOneNumberOnEachSide(bool half, bool bvh64)
+    {
+        var guest = new byte[GuestBytes];
+        var n = float.NaN;
+        float[][] bounds = [[0, 0, 0, 0, 0, 0], [n, 0, 0, 0, 0, 0], [n, n, n, 1, 1, 1], [-1, -1, -1, n, n, n]];
+        if (half) WriteBox16(guest, 0, [8, 16, 24, 32], bounds);
+        else WriteBox32(guest, 0, [8, 16, 24, 32], bounds);
+        var type = half ? TypeBox16 : TypeBox32;
+        var results = Run(guest, new Variant(bvh64, false, Descriptor(sort: false)),
+            [new Ray(Pointer(0, type), 100f, [0, 0, 0], [1, 1, 1]), new Ray(Pointer(0, type), 100f, [0, 0, 0], [0, 0, 0])]);
+        if (results is null) return;
+        Assert.Equal([8u, 16u, Invalid, Invalid], results[0]);
+        // A zero direction on every axis makes both sides of the point all NaN.
+        Assert.Equal(Invalid, results[1][0]);
+    }
+
+    // Upstream AbsentBoxChildSortsAfterPresentHits.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AbsentBoxChildSortsAfterPresentHits(bool half, bool bvh64)
+    {
+        var guest = new byte[GuestBytes];
+        float[][] boxes = [[1, -1, -1, 2, 1, 1], [7, -1, -1, 8, 1, 1], [3, -1, -1, 4, 1, 1], [5, 3, -1, 6, 4, 1]];
+        if (half) WriteBox16(guest, 0, [Invalid, 0x28, 0x18, 0x38], boxes);
+        else WriteBox32(guest, 0, [Invalid, 0x28, 0x18, 0x38], boxes);
+        var results = Run(guest, new Variant(bvh64, false, Descriptor()),
+            [new Ray(Pointer(0, half ? TypeBox16 : TypeBox32), 100f, [0, 0, 0], [1, 0, 0])]);
+        if (results is null) return;
+        Assert.Equal([0x18u, 0x28u, Invalid, Invalid], results[0]);
+    }
+
+    // Upstream SubnormalPlanesDecideTheChildByTheirValues: a child decides by its planes' IEEE values
+    // even where a device flushes subnormal float operands: an entry of 2^-148 after an exit of
+    // 2^-149 misses, and an exit of 2^-148 after an entry of 2^-149 hits.
+    [Fact]
+    public void SubnormalPlanesDecideTheChildByTheirValues()
+    {
+        var guest = new byte[GuestBytes];
+        var e = float.Epsilon;
+        WriteBox32(guest, 0, [8, Invalid, Invalid, Invalid], [[2 * e, 0, 0, 1, e, 1], [2 * e, 0, 0, 1, e, 1], [2 * e, 0, 0, 1, e, 1], [2 * e, 0, 0, 1, e, 1]]);
+        WriteBox32(guest, 2, [8, Invalid, Invalid, Invalid], [[e, 0, 0, 1, 2 * e, 1], [e, 0, 0, 1, 2 * e, 1], [e, 0, 0, 1, 2 * e, 1], [e, 0, 0, 1, 2 * e, 1]]);
+        var results = Run(guest, new Variant(true, false, Descriptor(sort: false)),
+        [
+            new Ray(Pointer(0, TypeBox32), 2f, [0, 0, 0], [1, 1, 1]),
+            new Ray(Pointer(2, TypeBox32), 2f, [0, 0, 0], [1, 1, 1]),
+        ]);
+        if (results is null) return;
+        Assert.Equal(Invalid, results[0][0]);
+        Assert.Equal(8u, results[1][0]);
+    }
+
+    // Upstream BoxPlaneDistancesMatchTruncationAcrossFiniteBinary32Inputs, through nodes: a point box
+    // whose x plane is the truncated distance hits when the other planes sit at that distance and
+    // misses when they are one representable step farther.
+    [Fact]
+    public void BoxPlaneDistancesMatchTruncationAcrossFiniteBinary32Inputs()
+    {
+        var random = new Random(650);
+        float Magnitude() => BitConverter.UInt32BitsToSingle((uint)random.Next(0x7f800000));
+        var checks = new List<(float Bound, float Origin, float Reciprocal)>
+        {
+            (float.Epsilon, 0, 1), (float.MaxValue, -float.MaxValue, 0.5f), (MathF.BitIncrement(1), 1, float.Epsilon), (0, -0f, float.MaxValue),
+        };
+        for (var i = 0; i < 12; i++)
+            checks.Add((i % 2 == 0 ? -Magnitude() : Magnitude(), Magnitude(), Magnitude()));
+        var guest = new byte[GuestBytes];
+        var rays = new List<Ray>();
+        for (var i = 0; i < checks.Count; i++)
+        {
+            var (bound, origin, reciprocal) = checks[i];
+            var distance = Gen5BvhReference.DifferenceTowardZero(bound, origin);
+            var inverse = bound < origin ? -reciprocal : reciprocal;
+            var expected = Gen5BvhReference.ProductTowardZero(distance, inverse);
+            var next = MathF.BitIncrement(expected);
+            WriteBox32(guest, (uint)(i * 4), [8, Invalid, Invalid, Invalid],
+                [[bound, expected, expected, bound, expected, expected], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]]);
+            WriteBox32(guest, (uint)(i * 4 + 2), [8, Invalid, Invalid, Invalid],
+                [[bound, next, expected, bound, next, expected], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]]);
+            float[] origins = [origin, 0, 0];
+            float[] inverses = [inverse, 1, 1];
+            rays.Add(new Ray(Pointer((uint)(i * 4), TypeBox32), float.PositiveInfinity, origins, [1, 1, 1], inverses));
+            rays.Add(new Ray(Pointer((uint)(i * 4 + 2), TypeBox32), float.PositiveInfinity, origins, [1, 1, 1], inverses));
+        }
+        var results = Run(guest, new Variant(true, false, Descriptor(sort: false)), rays);
+        if (results is null) return;
+        for (var i = 0; i < checks.Count; i++)
+        {
+            Assert.True(results[i * 2][0] == 8u, $"check {i}: the truncated plane misses");
+            Assert.True(results[i * 2 + 1][0] == Invalid, $"check {i}: the plane one step farther hits");
+        }
+    }
+
+    // Upstream TriangleIdPlacementKeepsDistanceAndWeights (B3-2): the ID byte's I and J name where a
+    // builder stored the input triangle's second and third vertices. The test runs on the stored
+    // vertices in their stored order, so a rotation keeps every result and a reflection reverses
+    // the winding: the same distance and normalized weights with every result's sign flipped.
+    [Theory]
+    [InlineData(1u, 2u, false)]
+    [InlineData(2u, 0u, false)]
+    [InlineData(0u, 1u, false)]
+    [InlineData(2u, 1u, true)]
+    [InlineData(0u, 2u, true)]
+    [InlineData(1u, 0u, true)]
+    public void TriangleIdPlacementKeepsDistanceAndWeights(uint i, uint j, bool reflected)
+    {
+        float[] a = [0, 2, 5], b = [2, -2, 5], c = [-2, -2, 5];
+        var guest = new byte[GuestBytes];
+        WriteTriangles(guest, 0, [a, b, c, [0, 0, 0]], 1 | 2 << 2);
+        var stored = new float[4][];
+        stored[3 - i - j] = a;
+        stored[i] = b;
+        stored[j] = c;
+        stored[3] = [0, 0, 0];
+        WriteTriangles(guest, 1, stored, i | j << 2);
+        float[] origin = [0.5f, -0.25f, 0];
+        float[] direction = [0, 0, 1];
+        var results = Run(guest, new Variant(true, false, Descriptor()),
+            [new Ray(Pointer(0, 0), 100f, origin, direction), new Ray(Pointer(1, 0), 100f, origin, direction)]);
+        if (results is null) return;
+        var plain = results[0];
+        Assert.Equal(5f, F(plain[0]) / F(plain[1]));
+        Assert.Equal(reflected ? plain.Select(word => word ^ 0x8000_0000u).ToArray() : plain, results[1]);
+    }
+
+    // Upstream MissingPage_ReadsAllOnesOnlyInAProgramThatWalksABvh (B3-3): in a program with a BVH
+    // intersection a dword of a page no range backs reads all ones, the absent-node link, so a list
+    // walk that ends on a negative link cannot spin over the missing page; the page still records its
+    // fault. Other programs read zero. GLC loads take the coherent helper, which does the same.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void MissingPageReadsAllOnesOnlyInAProgramThatWalksABvh(bool walksBvh, bool glc)
+    {
+        const ulong Missing = GuestBase + 0x10000;
+        var words = new List<uint>
+        {
+            0x7E0402FF, (uint)Missing,              // v_mov_b32 v2, lo(Missing)
+            0x7E0602FF, (uint)(Missing >> 32),      // v_mov_b32 v3, hi(Missing)
+            0xDC308000u | (glc ? 1u << 16 : 0u),    // global_load_dword v4, v[2:3], off [glc]
+            0x047D0002,
+            0xBF8C3F70,                             // s_waitcnt vmcnt(0)
+            0xE0700000, 0x80020400,                 // buffer_store_dword v4, off, s[8:11], 0
+        };
+        if (walksBvh)
+            words.AddRange([0xF1948F01, 2u | (16u << 8) | (3u << 16)]); // image_bvh8_intersect_ray v[16:25], v[2:12], s[12:15]
+        words.Add(0xBF810000);
+        var fixture = new Gen5ComputeFixture("bvh-missing-page", [.. words], StoreScalarResourceBase: 8, StoreBackingBytes: 64);
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
+        Assert.Contains($"valid ? *word : {(walksBvh ? "0xFFFFFFFFu" : "0u")};", shader.Source, StringComparison.Ordinal);
+        if (!RequireDevice()) return;
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var error), error);
+        var (tables, faultBuffer) = MetalNative.CreateGuestMapping(GuestBase, new byte[GuestBytes], FaultWords);
+        Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[64], new byte[PushData.ByteSize],
+            shader.ArgumentLayout!, Lanes, out var result, out _, out error, tables: tables), error);
+        Assert.Equal(walksBvh ? uint.MaxValue : 0u, BinaryPrimitives.ReadUInt32LittleEndian(result));
+        var page = (uint)(Missing >> DeviceAddressPaging.PageBits);
+        Assert.NotEqual(0u, MetalNative.ReadWords(faultBuffer, (int)FaultWords)[page >> 5] & (1u << (int)(page & 31)));
+    }
 
     private static ulong Pointer(uint index, uint type) => ((ulong)index << 3) | type;
 

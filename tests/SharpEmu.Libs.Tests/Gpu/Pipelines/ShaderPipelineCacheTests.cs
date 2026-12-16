@@ -246,7 +246,9 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         banks.Context.StencilMask.WriteMask = 255;
         var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
 
-        Assert.True(cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: true).Available);
+        // The fork's resolver takes the bound depth target's aspects from the caller: this target has a stencil plane.
+        Assert.True(cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: true, depthAspectBound: true,
+            stencilAspectBound: true, triangleList: false, startInstanceUserData: -1).Available);
         var pixel = guest.Compiler.Requests.Last(request => request.Stage == SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel);
         Assert.Equal(supported, pixel.SupportsShaderStencilExport);
         Assert.Equal(supported, pixel.PixelStencilRefExportEnable);

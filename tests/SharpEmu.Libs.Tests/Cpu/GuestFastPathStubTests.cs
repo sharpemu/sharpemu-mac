@@ -437,6 +437,25 @@ public sealed unsafe class GuestFastPathStubTests
         }
     }
 
+    // The native yield stub is a platform decision (DirectExecutionCapabilities.EmittedYieldStub), not an OS check in
+    // shared code: a platform without it, such as macOS, keeps the HLE yield export (the guest thread naps instead of
+    // spinning on a host yield).
+    [Theory]
+    [InlineData(DirectExecutionBackend.SchedYieldStubNid)]
+    [InlineData(DirectExecutionBackend.PosixPthreadYieldStubNid)]
+    [InlineData(DirectExecutionBackend.PthreadYieldStubNid)]
+    public void WithoutTheYieldCapabilityTheYieldImportsKeepTheirExport(string nid)
+    {
+        if (RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
+            (DirectExecutionPlatform.Current.Capabilities & DirectExecutionCapabilities.EmittedYieldStub) != 0)
+        {
+            Assert.NotNull(DirectExecutionBackend.TryEmitGuestQueryStub(nid, 0));
+            return;
+        }
+
+        Assert.Null(DirectExecutionBackend.TryEmitGuestQueryStub(nid, 0));
+    }
+
     [Theory]
     [InlineData(DirectExecutionBackend.PosixPthreadOnceStubNid)]
     [InlineData(DirectExecutionBackend.PthreadOnceStubNid)]

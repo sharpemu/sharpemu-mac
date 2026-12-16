@@ -159,15 +159,16 @@ public sealed class UnresidentBufferOrderTests
             typeof(KernelRuntimeCompatExports).GetField("_prtApertures", BindingFlags.NonPublic | BindingFlags.Static)!;
         private static readonly object Gate =
             typeof(KernelRuntimeCompatExports).GetField("_prtApertureGate", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        private readonly (ulong Base, ulong Size) _previous;
+        private readonly (ulong Base, ulong Size, ulong GuestBase) _previous;
 
         public PrtAperture(ulong address, ulong size)
         {
             lock (Gate)
             {
-                var apertures = ((ulong Base, ulong Size)[])Apertures.GetValue(null)!;
+                var apertures = ((ulong Base, ulong Size, ulong GuestBase)[])Apertures.GetValue(null)!;
                 _previous = apertures[Slot];
-                apertures[Slot] = (address, size);
+                // As sceKernelSetPrtAperture stores it: the resident (translated) base, the size and the guest base.
+                apertures[Slot] = (GuestVaHole.TranslateRange(address, size), size, address);
             }
         }
 
@@ -175,7 +176,7 @@ public sealed class UnresidentBufferOrderTests
         {
             lock (Gate)
             {
-                var apertures = ((ulong Base, ulong Size)[])Apertures.GetValue(null)!;
+                var apertures = ((ulong Base, ulong Size, ulong GuestBase)[])Apertures.GetValue(null)!;
                 apertures[Slot] = _previous;
             }
         }

@@ -3395,21 +3395,6 @@ public static partial class ResourceMaterializer
     private static bool RequiresPointSampler(ImageNumericClass numericClass, uint conversionFormat) =>
         numericClass == ImageNumericClass.Sint || conversionFormat != GuestImageFormat.Invalid;
 
-    // The depth compare function (sampler word 0, bits 12..14) of the sampler paired
-    // with an image; an image sampled with comparison always has one.
-    private static int SamplerCompareFunction(ShaderResourceInfo info, MaterializedSnapshot snapshot, uint image)
-    {
-        foreach (var pair in info.SampledPairs)
-        {
-            if (pair.Image == image && pair.Sampler < snapshot.Samplers.Length && snapshot.Samplers[pair.Sampler].Length != 0)
-            {
-                return (int)((snapshot.Samplers[pair.Sampler][0] >> 12) & 0x7);
-            }
-        }
-
-        return 0;
-    }
-
     // Each plan sampler's specialization, or an empty list when all are the default. The
     // LOD_BIAS is word 2 bits 13:0, signed 6.8. LOD_BIAS_SEC (bits 19:14) is scaled by the
     // T#'s PERF_MOD in a way the ISA does not specify; it is left out, a documented deviation
@@ -4283,9 +4268,11 @@ public static partial class ResourceMaterializer
                 ConversionFormat = conversionFormat,
                 ShaderSwizzle = conversionFormat != GuestImageFormat.Invalid ? descriptor[3] & 0xFFF : baseImage.ShaderSwizzle,
                 Cube = cube,
+                // The shader compares with the S# function it reads from shader data (RuntimeDepthCompare), as a direct
+                // image does: a literal function here would never equal the CanonicalPrewarm record of the same draw.
                 EmulatedCompareFunction = baseImage.DepthCompare &&
                     (!GuestImageFormat.HasDepthEquivalent(format) || GuestImageFormat.IsMipmapped(descriptor))
-                    ? SamplerCompareFunction(info, snapshot, (uint)root)
+                    ? RuntimeDepthCompare.SamplerFunction
                     : -1,
             };
             var found = classes.IndexOf(specialization);

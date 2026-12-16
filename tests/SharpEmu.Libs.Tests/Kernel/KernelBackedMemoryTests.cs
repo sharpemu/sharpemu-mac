@@ -20,6 +20,45 @@ namespace SharpEmu.Libs.Tests.Kernel;
 [Collection(KernelMemoryCompatStateCollection.Name)]
 public sealed class KernelBackedMemoryTests
 {
+    // Upstream #1242: the PS5 kernel places a Gen5 title's kernel-chosen mappings from 0x2_0000_0000.
+    // On macOS the x64 emulator process has that range free below the guard region
+    // [0xF_C000_0000, 0x70_0000_0000) and lands there; an arm64 test host keeps the low range to
+    // itself, so there the search only has to stay out of the guard. The off-switch restores the
+    // fork's 0x70_0000_0000 base.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Gen5KernelChosenMappingStartsAtTheConsolePlacementBase(bool lowPlacement)
+    {
+        KernelMemoryCompatExports.Gen5LowPlacementOverride = lowPlacement;
+        try
+        {
+            using var test = new BackedKernelMemory();
+            test.Allocate(0, 0x10000);
+            var address = test.Map(0, 0x10000);
+            Assert.True(test.Memory.IsBackedRange(address, 0x10000));
+            if (!lowPlacement)
+            {
+                Assert.True(!OperatingSystem.IsMacOS() || address >= 0x70_0000_0000UL, $"0x{address:X}");
+                return;
+            }
+
+            Assert.True(address >= 0x2_0000_0000UL, $"0x{address:X}");
+            if (OperatingSystem.IsMacOS())
+            {
+                Assert.False(address + 0x10000 > 0xF_C000_0000UL && address < 0x70_0000_0000UL, $"0x{address:X} is in the macOS guard region");
+                if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64)
+                {
+                    Assert.True(address < 0xF_C000_0000UL, $"0x{address:X}");
+                }
+            }
+        }
+        finally
+        {
+            KernelMemoryCompatExports.Gen5LowPlacementOverride = null;
+        }
+    }
+
     [Theory]
     [InlineData(2UL, false)]
     [InlineData(298UL, false)]

@@ -524,9 +524,15 @@ public sealed class SslOfflineLifecycleTests
     {
         var id = Init();
         Assert.Equal(ErrorInvalidId, Call(SslExports.SslLoadCert, 999, 0, 0, 0, 0));
-        Assert.Equal(ErrorInvalidArgument, Call(SslExports.SslLoadCert, unchecked((uint)id), 0xFFFFFFFF, 0, 0, 0));
-        Assert.Equal(ErrorInvalidArgument, Call(SslExports.SslLoadCert, unchecked((uint)id), 1, 0, 0, 0));
-        Assert.Equal(ErrorInvalidArgument, Call(SslExports.SslLoadCert, unchecked((uint)id), 0, 0, MemoryBase, 0));
+        // sceSslLoadCert reports a bad count, a null list and an empty SceSslData as INVALID_VALUE (0x8095F007, the
+        // same code as the null-pointer error), and every CA entry must point at a non-empty readable buffer
+        // (upstream 8b5ac76eb).
+        Assert.Equal(ErrorInvalidPointer, Call(SslExports.SslLoadCert, unchecked((uint)id), 0xFFFFFFFF, 0, 0, 0));
+        Assert.Equal(ErrorInvalidPointer, Call(SslExports.SslLoadCert, unchecked((uint)id), 1, 0, 0, 0));
+        Assert.Equal(ErrorInvalidPointer, Call(SslExports.SslLoadCert, unchecked((uint)id), 0, 0, MemoryBase, 0));
+        Assert.True(_memory.TryWrite(MemoryBase + 0x100, BitConverter.GetBytes(MemoryBase + 0x110)));
+        Assert.True(_memory.TryWrite(MemoryBase + 0x110, BitConverter.GetBytes(MemoryBase + 0x200)));
+        Assert.True(_memory.TryWrite(MemoryBase + 0x118, BitConverter.GetBytes(16UL)));
         Assert.Equal(0, Call(SslExports.SslLoadCert, unchecked((uint)id), 1, MemoryBase + 0x100, 0, 0));
 
         _memory.TryWrite(MemoryBase, new byte[24].Select(_ => (byte)0xAA).ToArray());

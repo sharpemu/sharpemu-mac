@@ -111,4 +111,24 @@ public enum DirectExecutionCapabilities
     /// gets the mutex stubs through that read; one with neither keeps them off.
     /// </summary>
     EmittedThreadBlockTlsSlots = 1 << 12,
+
+    /// <summary>
+    /// <c>sched_yield</c> and <c>pthread_yield</c> can be answered by emitted code that calls the platform's
+    /// <see cref="HostRuntimeFunction.SwitchToThread"/> and <see cref="HostRuntimeFunction.Sleep"/> routines with the
+    /// Win64 ABI. Platforms without it keep the HLE yield export (which on macOS naps the guest thread instead of
+    /// spinning).
+    /// </summary>
+    EmittedYieldStub = 1 << 13,
+
+    /// <summary>
+    /// Guest SIGSEGV handlers can be delivered: the fault path hands the recovery chain the whole
+    /// floating-point state a guest ucontext carries (the FXSAVE image and the upper YMM halves, in
+    /// the fault context itself under <see cref="FaultContextCarriesVectorRegisters"/>, otherwise
+    /// bridged per fault through <see cref="DirectExecutionFaultContext"/>), the edits the handler
+    /// makes are applied when the fault returns, and the engine can tell a guest stack from the host
+    /// thread's own (<see cref="SwappableThreadStackBounds"/> or
+    /// <see cref="IDirectExecutionPlatform.TryGetCurrentThreadHostStack"/>). Platforms without it
+    /// refuse every guest signal, logged and counted.
+    /// </summary>
+    GuestSignalDelivery = 1 << 14,
 }

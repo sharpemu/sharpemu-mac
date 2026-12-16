@@ -241,6 +241,7 @@ internal sealed partial class MetalRenderHost
             _imageCache.NoteDepthClearValue(resolution.HtileAddress, depth.Target.State.DepthClearValue);
         }
 
+        MarkHtileStaleForBind(in depth, imageIdentifier);
         var image = _imageCache.GetImage(imageIdentifier);
         if (_dumpSnapshots)
         {
@@ -504,7 +505,8 @@ internal sealed partial class MetalRenderHost
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            var layers = Math.Min(sourceRange.LayerCount, destinationRange.LayerCount);
+            var layers = ClampedCopyLayers(
+                source, destination, in sourceRange, in destinationRange, in extent, out var size, out var sourceLevel, out var destinationLevel);
             for (var layer = 0u; layer < layers; layer++)
             {
                 MetalNative.SendCopyTextureSlice(
@@ -512,17 +514,12 @@ internal sealed partial class MetalRenderHost
                     SelCopyTextureSlice,
                     source.Texture,
                     sourceRange.BaseLayer + layer,
-                    sourceRange.BaseLevel,
+                    sourceLevel,
                     default,
-                    new MtlSize
-                    {
-                        Width = Math.Max(extent.Width, 1),
-                        Height = Math.Max(extent.Height, 1),
-                        Depth = Math.Max(extent.Depth, 1),
-                    },
+                    size,
                     destination.Texture,
                     destinationRange.BaseLayer + layer,
-                    destinationRange.BaseLevel,
+                    destinationLevel,
                     default);
             }
         }

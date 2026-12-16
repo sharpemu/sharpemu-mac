@@ -20,7 +20,8 @@ public sealed class AgcShRegistersCoalesceTests
     private const ulong CallbackSpace = BaseAddress + 0x2000;
     private const int MemoryBytes = 0x4000;
 
-    // The Demon's Souls shape: unsorted, a duplicated register, 7 runs of up to 4 registers.
+    // The Demon's Souls shape: unsorted, a duplicated register. Sorted it would be 7 runs of up to 4 registers, but runs
+    // are cut in table order (upstream 3b5896ee4), and no entry follows its predecessor's offset: 14 one-register runs.
     private static readonly (uint Offset, uint Value)[] DsShape =
     [
         (0x41, 0xA1), (0x10, 0x01), (0x12, 0x03), (0x80, 0xB0), (0x11, 0x02), (0x40, 0xA0),
@@ -28,8 +29,8 @@ public sealed class AgcShRegistersCoalesceTests
         (0x08, 0x0E), (0x30, 0xD0),
     ];
 
-    // Total dwords for DsShape: 14 registers + 2 x 7 runs.
-    private const uint DsShapeDwords = 14 + 2 * 7;
+    // Total dwords for DsShape: 14 registers + 2 x 14 runs.
+    private const uint DsShapeDwords = 14 + 2 * 14;
 
     [Theory]
     [InlineData(1024u, 0u, false)]               // plenty of room

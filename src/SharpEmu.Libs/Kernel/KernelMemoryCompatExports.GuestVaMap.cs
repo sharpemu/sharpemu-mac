@@ -157,7 +157,7 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    private static int WriteVirtualQueryInfo(CpuContext ctx, ulong infoAddress, VirtualRange range)
+    private static int WriteVirtualQueryInfo(CpuContext ctx, ulong infoAddress, VirtualRange range, ulong queryAddress)
     {
         var region = range.Region;
         Span<byte> payload = stackalloc byte[OrbisVirtualQueryInfoSize];
@@ -173,7 +173,10 @@ public static partial class KernelMemoryCompatExports
             state |= VirtualQueryPooled;
         if (!region.IsReserved)
             state |= VirtualQueryCommitted;
-        if (!range.IsStack && KernelRuntimeCompatExports.OverlapsPrtAperture(range.Start, range.End - range.Start))
+        // GPU_PRT describes the queried byte, not the whole entry: an aperture can cover part of a reservation
+        // (upstream 3b5896ee4, Gen5 only). A find-next query that lands past a gap describes the entry's first byte.
+        if (ctx.TargetGeneration == Generation.Gen5 && !range.IsStack &&
+            KernelRuntimeCompatExports.ContainsConfiguredPrtRange(Math.Max(queryAddress, range.Start), 1))
             state |= VirtualQueryGpuPrt;
 
         var offset = region.IsDirect ? region.DirectStart
@@ -195,6 +198,25 @@ public static partial class KernelMemoryCompatExports
         return TryWriteCompat(ctx, infoAddress, payload) ? 0 : MemoryFault;
     }
 
+    private static void TraceVirtualQuery(CpuContext ctx, ulong queryAddress, ulong flags, VirtualRange? range)
+    {
+        if (!ShouldTraceDirectMemory())
+            return;
+        _ = ctx.TryReadUInt64(ctx[CpuRegister.Rsp], out var returnRip);
+        if (range is not { } found)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][TRACE] virtual_query: ret=0x{returnRip:X16} addr=0x{queryAddress:X16} flags={flags} no_region");
+            return;
+        }
+
+        var region = found.Region;
+        Console.Error.WriteLine(
+            $"[LOADER][TRACE] virtual_query: ret=0x{returnRip:X16} addr=0x{queryAddress:X16} flags={flags} " +
+            $"region=0x{found.Start:X16}..0x{found.End:X16} direct={region.IsDirect} flexible={region.IsFlexible} " +
+            $"dstart=0x{region.DirectStart:X} type={region.MemoryType} prot=0x{region.Protection:X}");
+    }
+
     [SysAbiExport(
         Nid = "rVjRvHJ0X6c",
         ExportName = "sceKernelVirtualQuery",
@@ -206,11 +228,18 @@ public static partial class KernelMemoryCompatExports
         var flags = ctx[CpuRegister.Rsi];
         var infoAddress = ctx[CpuRegister.Rdx];
         var infoSize = ctx[CpuRegister.Rcx];
-        if (infoAddress == 0 || infoSize < OrbisVirtualQueryInfoSize || (flags & ~1UL) != 0)
+        // Gen5 takes exactly the 72-byte info (upstream #1242); Gen4 accepts a larger buffer.
+        if (infoAddress == 0 || infoSize < OrbisVirtualQueryInfoSize || (flags & ~1UL) != 0 ||
+            (ctx.TargetGeneration == Generation.Gen5 && infoSize != OrbisVirtualQueryInfoSize))
             return MemoryInvalidArgument;
         if (!TryResolveVirtualRange(queryAddress, findNext: (flags & 1) != 0, out var range))
+        {
+            TraceVirtualQuery(ctx, queryAddress, flags, null);
             return MemoryAccessDenied;
-        var result = WriteVirtualQueryInfo(ctx, infoAddress, range);
+        }
+
+        TraceVirtualQuery(ctx, queryAddress, flags, range);
+        var result = WriteVirtualQueryInfo(ctx, infoAddress, range, queryAddress);
         if (result == 0)
             ctx[CpuRegister.Rax] = 0;
         return result;

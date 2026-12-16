@@ -14,8 +14,8 @@ behind App Sandbox), which each process applies to itself.
 
 | | Guest process (A, x86-64 under Rosetta) | GPU process (B, arm64) |
 | --- | --- | --- |
-| Read | the emulator folder or app bundle, the .NET runtime, the game folder or archive, add-on content, mods, patches, per-game settings | its own folder, the .NET runtime |
-| Read and write | `user/savedata/<title>`, `user/pipeline_cache/<title>`, the logs folder (other titles' `game_logs/<title>` excluded), `user/temp/<app>`, `user/sandbox-temp` (`TMPDIR`), `user/ampr-index`, `user/redzone_cache`, `user/zar-cache`, `user/shader_seeds`, `user/overlay`, folders named by the `SHARPEMU_*_DIR` variables | `user/pipeline_cache/<title>`, `user/shader_seeds`, the logs folder, `user/sandbox-temp`, Metal's caches in `DARWIN_USER_CACHE_DIR` |
+| Read | the emulator folder or app bundle, the .NET runtime, the game folder or image (`.zar`, `.pkg`, `.exfat`, by path), add-on content and DLC packages beside the game (by path), mods, the game's patch folder or package, the homebrew `modules/libSceLibcInternal.prx`, per-game settings | its own folder, the .NET runtime |
+| Read and write | `user/savedata/<title>`, `user/pipeline_cache/<title>`, `user/screenshots/<title>`, the logs folder (other titles' `game_logs/<title>` excluded), `user/temp/<app>`, `user/sandbox-temp` (`TMPDIR`), `user/ampr-index`, `user/redzone_cache`, `user/zar-cache`, `user/shader_seeds`, `user/overlay`, folders named by the `SHARPEMU_*_DIR` variables | `user/pipeline_cache/<title>`, `user/shader_seeds`, the logs folder, `user/sandbox-temp`, Metal's caches in `DARWIN_USER_CACHE_DIR` |
 | Services | CoreAudio output, the DualSense HID route, fonts | Metal and its compiler service, the window server, the display link, GameController and HID |
 | Refused | every other file of the user, starting a program, network (inbound and outbound), new shared-memory objects | game files, save data, every other file of the user, starting a program, network |
 

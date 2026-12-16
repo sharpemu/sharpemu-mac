@@ -27,8 +27,16 @@ public sealed class RenderExecutorDrawTests : IDisposable
 
     private readonly InputsCheckingPrefetch _prefetch;
 
+    // The shared engine's native color-clear metadata (ImageRequestBuilders.NativeColorClearMetadata, on by default) is
+    // process-wide, and the test assembly composes the Metal backend, whose factory turns it off
+    // (MetalGpuBackend.ConfigureSharedGpuCode) the first time any test, in any collection, reaches the backend's host (a
+    // shader compile, a VideoOut flip). These tests describe the engine with its default: after that point a pending CMASK
+    // clear lost its metadata, ColorMetadataModes(mode 2) acquired nothing, and the test failed in some full runs only.
+    private readonly bool _nativeColorClearMetadata = ImageRequestBuilders.NativeColorClearMetadata;
+
     public RenderExecutorDrawTests()
     {
+        ImageRequestBuilders.NativeColorClearMetadata = true;
         _executor = new RenderExecutor(_host, _pipelines);
         _prefetch = new InputsCheckingPrefetch(_host);
         _executor.Prefetch = _prefetch;
@@ -37,6 +45,7 @@ public sealed class RenderExecutorDrawTests : IDisposable
     // Every draw of these tests also checks that its program inputs follow from its registers.
     public void Dispose()
     {
+        ImageRequestBuilders.NativeColorClearMetadata = _nativeColorClearMetadata;
         _fatal.Dispose();
         Assert.Empty(_prefetch.Mismatches);
     }
@@ -768,6 +777,24 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Equal(acquires, _host.Calls.Contains("find_image 100000000 ColorTarget exact=False -> 1"));
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw", StringComparison.Ordinal));
         Assert.Contains("reset_bindings", _host.Calls);
+    }
+
+    // The fixture holds the engine's default whatever the composed backend set process-wide before it.
+    [Fact]
+    public void ColorMetadataModes_AcquireAPendingFastClearAfterTheBackendTurnedTheMetadataOff()
+    {
+        ImageRequestBuilders.NativeColorClearMetadata = false;
+        var fixture = new RenderExecutorDrawTests();
+        try
+        {
+            fixture.ColorMetadataModes_AcquireATargetWithAPendingFastClearOnlyForEliminateFastClear(2, acquires: true);
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+
+        Assert.False(ImageRequestBuilders.NativeColorClearMetadata);
     }
 
     [Theory]
@@ -1819,6 +1846,9 @@ public sealed class RenderExecutorDrawTests : IDisposable
         banks.MarkWritten(1u << (int)RegisterStamp.ShaderPrograms);
         Assert.True(_executor.DrawHasTargets(banks));
         if (!RenderTrace.Enabled) Assert.Equal(first, layout.Targets);
+        // The fork keeps the targets, and their witness, when the target registers are written again with the values
+        // they held (RenderExecutor.TargetValueReuse); a rebuild needs a value that changed.
+        banks.Context.DepthClearValue = 0.5f;
         banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
         Assert.True(_executor.DrawHasTargets(banks));
         Assert.NotEqual(first, layout.Targets);

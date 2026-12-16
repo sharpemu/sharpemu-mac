@@ -239,7 +239,8 @@ internal static partial class MetalNative
         IReadOnlyList<(uint Index, uint Value)>? constants = null,
         (DeviceTable Elements, DeviceTable Feedback)? heap = null,
         DeviceTable? callFaults = null,
-        Func<int, bool>? nullBuffer = null)
+        Func<int, bool>? nullBuffer = null,
+        Func<int, nint>? samplerOfElement = null)
     {
         result = [];
         stepCapHits = 0;
@@ -291,7 +292,7 @@ internal static partial class MetalNative
                         break;
                     case MslArgumentFieldKind.Samplers:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
-                            SendULong(sampler, Selector("gpuResourceID")));
+                            SendULong(samplerOfElement?.Invoke(element) ?? sampler, Selector("gpuResourceID")));
                         break;
                     case MslArgumentFieldKind.BindlessHeapElements:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), SendULong(heap!.Value.Elements.Buffer, Selector("gpuAddress")));
@@ -355,7 +356,7 @@ internal static partial class MetalNative
                     .. callFaults is { } faultTable ? (nint[])[faultTable.Buffer] : [],
                     .. textureOfClass is null ? Array.Empty<nint>() : layout.Fields
                         .Where(static field => field.FieldKind == MslArgumentFieldKind.Textures)
-                        .Select(field => textureOfClass(field.Kind)).Distinct(),
+                        .Select(field => textureOfClass(field.Kind)).Where(static bound => bound != 0).Distinct(),
                 ],
                 threadsPerThreadgroup,
                 buffer,

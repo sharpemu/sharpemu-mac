@@ -753,6 +753,13 @@ public sealed class GpuCommandInterpreterDrawTests
     public void AnOwnUnsynchronizedWriteKeepsTheFetchedCountsUntilASynchronization(string between, uint expected)
     {
         var runner = new StreamRunner();
+        // The fork marks a dispatch reached from the one before it through nothing but dispatches and register writes as
+        // one that may overlap it (bit 31 of the initiator, DispatchOverlap). Every synchronization here orders the next
+        // dispatch, so it stays unmarked; only the unsynchronized case is compared with the marking off.
+        if (between == "none")
+        {
+            runner.Interpreter.TrackDispatchOverlap = false;
+        }
         runner.Host.ArgumentWrites = new();
         runner.Host.WriteWords(Arguments, [72, 1, 1]);
         runner.Host.OnDispatch = () =>
@@ -789,6 +796,10 @@ public sealed class GpuCommandInterpreterDrawTests
     public void AGpuWrittenRecordIsNeverReadBackByTheWindow()
     {
         var runner = new StreamRunner();
+        // The fork marks a dispatch reached from the one before it through nothing but dispatches and register writes as
+        // one that may overlap it (bit 31 of the initiator, DispatchOverlap); this test is about the indirect-argument
+        // window, so the initiators are compared unmarked.
+        runner.Interpreter.TrackDispatchOverlap = false;
         runner.Host.ArgumentWrites = new();
         runner.Host.ResolvesIndirectDispatchOnGpu = true;
         runner.Host.GpuWrittenCommandData = (_, _) => true;
@@ -817,6 +828,10 @@ public sealed class GpuCommandInterpreterDrawTests
     public void AnotherPacketsWriteOverAFetchedRecordIsReadAtExecution()
     {
         var runner = new StreamRunner();
+        // The fork marks a dispatch reached from the one before it through nothing but dispatches and register writes as
+        // one that may overlap it (bit 31 of the initiator, DispatchOverlap); this test is about the indirect-argument
+        // window, so the initiators are compared unmarked.
+        runner.Interpreter.TrackDispatchOverlap = false;
         runner.Host.ArgumentWrites = new();
         runner.Host.WriteWords(Arguments, [72, 1, 1]);
         var dispatches = 0;

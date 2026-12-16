@@ -533,10 +533,11 @@ public sealed class ResourceMaterializerTests
 
     // A compare sample of a depth-equivalent format gets a host depth binding only for a single-level image. A mipmapped one
     // (Ghost of Tsushima's R32F depth pyramid, MAX_MIP 8) was written as colour, so the shader compares on its colour view with
-    // the S# function (LESS here) and the host keeps a plain sampler.
+    // the S# function, which it reads at run time from the CompareSamplers shader data (RuntimeDepthCompare.SamplerFunction,
+    // upstream #1210, so one program serves every function), and the host keeps a plain sampler.
     [Theory]
     [InlineData(0u, -1)]
-    [InlineData(8u, 1)]
+    [InlineData(8u, RuntimeDepthCompare.SamplerFunction)]
     public void ACompareSampleOfAMipmappedDepthFormatComparesInTheShader(uint maxMip, int expectedFunction)
     {
         uint[] words = [0x1000, Format32Float << 20, 3 | (3 << 14), 0xFAC | (maxMip << 16) | (ImageType2D << 28), 0, maxMip << 4, 0, 0];

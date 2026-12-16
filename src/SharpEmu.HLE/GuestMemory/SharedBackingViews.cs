@@ -18,6 +18,10 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
 
     private readonly IHostViewMemory _host;
     private readonly HostBackingObject? _backing;
+    private long _executeRefusals;
+
+    /// <summary>Guest requests to make backed memory executable that this host refused.</summary>
+    public long ExecuteRefusals => Interlocked.Read(ref _executeRefusals);
     private readonly object _lock = new();
     private readonly SortedList<ulong, ViewRecord> _views = new();
     // Small copies stay under the metadata lock to avoid reservation overhead.
@@ -1383,6 +1387,21 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     {
         if (size == 0 || ulong.MaxValue - address < size)
         {
+            return false;
+        }
+
+        // A backing whose views the host cannot make executable refuses here, before a view is
+        // remapped: the host would map it without execute and the access restore would then fail.
+        if (_backing is { ViewsCanExecute: false })
+        {
+            var refused = Interlocked.Increment(ref _executeRefusals);
+            if (refused <= 4 || (refused & (refused - 1)) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[MEMORY][ERROR] Guest execute on backed memory 0x{address:X}+0x{size:X} refused: this host maps " +
+                    $"the guest backing without execute (refusal #{refused}; macOS: SHARPEMU_GUEST_BACKING=shm or an arm64 process).");
+            }
+
             return false;
         }
 

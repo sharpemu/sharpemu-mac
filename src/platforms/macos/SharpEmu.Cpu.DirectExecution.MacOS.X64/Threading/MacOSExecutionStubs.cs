@@ -302,6 +302,31 @@ internal static unsafe class MacOSExecutionStubs
     [DllImport("libc")]
     private static extern int getloadavg(double* loadAverage, int count);
 
+    /// <summary>Bounds of the calling thread's own stack: [top - size, top).</summary>
+    internal static bool TryGetCurrentThreadStack(out ulong bottom, out ulong top)
+    {
+        var self = pthread_self();
+        top = (ulong)pthread_get_stackaddr_np(self);
+        var size = (ulong)pthread_get_stacksize_np(self);
+        if (top == 0 || size == 0 || size > top)
+        {
+            bottom = top = 0;
+            return false;
+        }
+
+        bottom = top - size;
+        return true;
+    }
+
+    [DllImport("libc")]
+    private static extern nint pthread_self();
+
+    [DllImport("libc")]
+    private static extern nint pthread_get_stackaddr_np(nint thread);
+
+    [DllImport("libc")]
+    private static extern nuint pthread_get_stacksize_np(nint thread);
+
     /// <summary>The one-minute load average, or -1 when it cannot be read.</summary>
     internal static double ReadLoadAverage()
     {

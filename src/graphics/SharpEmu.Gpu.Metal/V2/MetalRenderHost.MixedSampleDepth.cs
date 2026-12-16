@@ -131,7 +131,7 @@ internal sealed partial class MetalRenderHost
     private uint _mixedDepthLevel;
     private uint _mixedDepthSlice;
 
-    public bool SupportsMixedDepthSamples => true;
+    // SupportsMixedDepthSamples (MetalRenderHost.MixedSampleColor.cs) says whether this proxy or colour temporaries draw the pass.
 
     /// <summary>Passes drawn against a one-sample proxy of their depth target since the last call.</summary>
     internal long TakeMixedDepthPasses() => Interlocked.Exchange(ref _mixedDepthPasses, 0);

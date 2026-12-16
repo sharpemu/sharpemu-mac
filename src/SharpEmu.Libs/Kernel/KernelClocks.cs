@@ -8,9 +8,13 @@ using System.Runtime.InteropServices;
 namespace SharpEmu.Libs.Kernel;
 
 /// <summary>
-/// FreeBSD 11 clock ids (<c>sys/sys/time.h</c>) and their readings, shared by
-/// <c>clock_gettime</c>, <c>clock_getres</c>, <c>sceKernelClockGettime</c>
-/// and <c>sceKernelClockGetres</c>.
+/// Orbis clock ids and their readings, shared by <c>clock_gettime</c>,
+/// <c>clock_getres</c>, <c>sceKernelClockGettime</c> and <c>sceKernelClockGetres</c>.
+/// Ids 0-14 are FreeBSD 11's (<c>sys/sys/time.h</c>). Id 15 is not FreeBSD's
+/// CLOCK_PROCESS_CPUTIME_ID: the console kernel defines it as
+/// SCE_KERNEL_CLOCK_PROCTIME, the process time that <c>sceKernelGetProcessTime</c>
+/// reports in microseconds (shadPS4 <c>ORBIS_CLOCK_PROCTIME = 15</c>, read from
+/// <c>sceKernelGetProcessTime</c>; upstream 3b5896ee4).
 /// </summary>
 internal static class KernelClocks
 {
@@ -27,14 +31,15 @@ internal static class KernelClocks
     public const int MonotonicFast = 12;
     public const int Second = 13;
     public const int ThreadCputime = 14;
-    public const int ProcessCputime = 15;
+    public const int ProcTime = 15;
 
     private const long NanosPerSecond = 1_000_000_000L;
 
     // FreeBSD kern_clock_getres: the timecounter clocks report
     // 1e9 / tc_frequency + 1, which is 1 ns for the console's GHz-class TSC;
-    // VIRTUAL/PROF report howmany(1e9, hz) with hz = 1000; the CPU-time clocks
-    // report 1000 ns once 1e6 / cpu_tickrate rounds to zero.
+    // VIRTUAL/PROF report howmany(1e9, hz) with hz = 1000; the thread CPU-time
+    // clock reports 1000 ns once 1e6 / cpu_tickrate rounds to zero, and the
+    // process time clock counts whole microseconds.
     private const long TimecounterResolutionNanos = 1;
     private const long StatClockResolutionNanos = 1_000_000;
     private const long CpuTimeResolutionNanos = 1_000;
@@ -42,7 +47,7 @@ internal static class KernelClocks
     public static bool IsValid(int clockId) => clockId is
         Realtime or Virtual or Prof or Monotonic or Uptime or UptimePrecise or UptimeFast or
         RealtimePrecise or RealtimeFast or MonotonicPrecise or MonotonicFast or Second or
-        ThreadCputime or ProcessCputime;
+        ThreadCputime or ProcTime;
 
     /// <summary>Reads <paramref name="clockId"/>; EINVAL for an unknown id.</summary>
     public static int TryGetTime(int clockId, out long seconds, out long nanoseconds)
@@ -73,8 +78,12 @@ internal static class KernelClocks
                 nanos = Process.GetCurrentProcess().UserProcessorTime.Ticks * 100L;
                 break;
             case Prof:
-            case ProcessCputime:
                 nanos = ReadProcessCpuNanos();
+                break;
+            case ProcTime:
+                // The process time counter, in whole microseconds like sceKernelGetProcessTime: it stands still
+                // while the guest clock is held.
+                nanos = checked((long)KernelRuntimeCompatExports.ReadProcessTimeMicroseconds() * 1_000L);
                 break;
             case ThreadCputime:
                 nanos = ReadThreadCpuNanos();
@@ -105,7 +114,7 @@ internal static class KernelClocks
                 nanoseconds = StatClockResolutionNanos;
                 return 0;
             case ThreadCputime:
-            case ProcessCputime:
+            case ProcTime:
                 nanoseconds = CpuTimeResolutionNanos;
                 return 0;
             default:
@@ -141,6 +150,13 @@ internal static class KernelClocks
 
     private static long ReadThreadCpuNanos()
     {
+        // macOS: CLOCK_THREAD_CPUTIME_ID under-reports translated threads ~40x under Rosetta 2
+        // (HostThreadTimes); Windows has no clock_gettime. Linux keeps the nanosecond clock.
+        if (!OperatingSystem.IsLinux() && HostThreadTimes.TryRead(out var user, out var system))
+        {
+            return (user + system) * 1_000L;
+        }
+
         if (TryHostClock(HostThreadCpuClockId, out var nanos))
         {
             return nanos;
