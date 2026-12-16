@@ -3325,18 +3325,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var left = LinkedPreparationWait - (System.Diagnostics.Stopwatch.GetTimestamp() - started);
         if (left > 0 && !_slowPreparations.Contains(source.Hash))
         {
-            if (_programs.PendingPreparation(source.Hash) is { } task)
+            // The wait holds the guest clock and counts in the unavailable-program report, as an operation lookup's wait
+            // does (ShaderProgramCache.TryGetProgramForOperation, upstream). A failed link or translation surfaces at the
+            // next request, which refuses the program.
+            var boundMilliseconds = (int)Math.Clamp(left * 1000 / System.Diagnostics.Stopwatch.Frequency, 1, int.MaxValue);
+            if (_programs.WaitForPendingWork(source, boundMilliseconds))
             {
                 idleRetries = 0;
-                try
-                {
-                    task.Wait(TimeSpan.FromSeconds((double)left / System.Diagnostics.Stopwatch.Frequency));
-                }
-                catch (AggregateException)
-                {
-                    // A failed link or translation surfaces at the next request, which refuses the program.
-                }
-
                 return true;
             }
 

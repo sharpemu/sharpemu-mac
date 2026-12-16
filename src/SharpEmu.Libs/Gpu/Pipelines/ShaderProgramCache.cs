@@ -897,20 +897,6 @@ internal sealed partial class ShaderProgramCache
         }
     }
 
-    // The worker a pending program waits on: its deferred link, else its deferred translation; null when neither runs
-    // (the program is ready, refused, or a per-record link starts at its next request). Callers hold the pipeline gate
-    // that serializes TryGetProgram, so the translations are not changed meanwhile.
-    public Task? PendingPreparation(ulong hash)
-    {
-        lock (_callGate)
-        {
-            if (_pendingLinks.TryGetValue(hash, out var link))
-                return link.Link;
-        }
-
-        return _pendingTranslations.TryGetValue(hash, out var translation) ? translation.Translation : null;
-    }
-
     // False with no rejection while the program's link runs on a worker (DeferLinking).
     public bool TryGetProgram(ShaderSource source, StageCompileOptions options, bool strictShaders,
         ref uint pushDataCursor, out ShaderProgram program, out ShaderStageResources stage, out string rejection)
@@ -1219,7 +1205,12 @@ internal sealed partial class ShaderProgramCache
     //   worker never does.
     // - Task.WaitAny neither runs the task inline on this thread nor throws for a failed task, and the thread pool grows
     //   when its threads block, so the worker always gets a thread.
-    private bool WaitForPendingWork(ShaderSource source)
+    private bool WaitForPendingWork(ShaderSource source) => WaitForPendingWork(source, Timeout.Infinite);
+
+    // The same wait for at most boundMilliseconds (Timeout.Infinite: unbounded). The pipeline cache holds a dispatch through
+    // this form (ShaderPipelineCache.HoldPendingPreparation, bounded by SHARPEMU_LINKED_COMPILE_WAIT_MS): with the guest clock
+    // held and the wait counted, as an operation lookup waits. True when there was work to wait for, finished or not.
+    internal bool WaitForPendingWork(ShaderSource source, int boundMilliseconds)
     {
         Task? work = null;
         lock (_callGate)
@@ -1245,7 +1236,7 @@ internal sealed partial class ShaderProgramCache
         using (HostCompileStall.Shared.Begin())
         {
             // A failed link or translation is reported by the next resolve, as it is without the wait.
-            _ = Task.WaitAny(work);
+            _ = Task.WaitAny([work], boundMilliseconds);
         }
 
         var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
