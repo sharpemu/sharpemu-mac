@@ -273,6 +273,36 @@ internal sealed class MetalStagingPool : IDisposable
         VolatileBytes = volatileBytes;
     }
 
+    /// <summary>
+    /// Releases every slab the GPU is done with, warm set and idle cap included: the response
+    /// to a command buffer that ran out of GPU memory. Returns the bytes released.
+    /// </summary>
+    public ulong ReleaseIdle(ulong completedSerial)
+    {
+        _scratch.Clear();
+        foreach (var slab in _slabs)
+        {
+            if (slab.Serial <= completedSerial)
+            {
+                _scratch.Add(slab);
+            }
+        }
+
+        ulong released = 0;
+        foreach (var slab in _scratch)
+        {
+            released += slab.Size;
+            ReleaseSlab(slab);
+        }
+
+        _scratch.Clear();
+        IdleBytes = 0;
+        VolatileBytes = 0;
+        // The next Trim re-measures what is free.
+        _trimmedCompleted = ulong.MaxValue;
+        return released;
+    }
+
     public void Dispose()
     {
         if (_disposed)

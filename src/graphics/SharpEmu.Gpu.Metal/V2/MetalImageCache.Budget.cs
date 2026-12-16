@@ -76,6 +76,13 @@ internal sealed partial class MetalImageCache
         EvaluateBudgetLocked(now);
     }
 
+    /// <summary>Re-reads the budget from the host at the next use of the cache (after a GPU out-of-memory failure).</summary>
+    internal void ReevaluateBudgetNow()
+    {
+        using var held = _lock.Hold();
+        _nextBudgetEvaluation = 0;
+    }
+
     private void EvaluateBudgetLocked(long now)
     {
         _seenPressureEvents = _pressureEvents();

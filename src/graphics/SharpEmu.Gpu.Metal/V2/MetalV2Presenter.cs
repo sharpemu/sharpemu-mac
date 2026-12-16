@@ -423,22 +423,37 @@ internal static partial class MetalV2Presenter
         Volatile.Write(ref _closeRequested, true);
         MetalShaderPrewarm.Stop();
         _host?.CommandStream.Wake();
-        if (workerQos is not null)
+        // A worker waiting for the GPU returns at once: one seconds behind, or waiting on a
+        // serial nothing will signal, would otherwise outlast the join below. The host's own
+        // teardown waits for the GPU again once the worker has stopped.
+        var completions = _host?.Completions;
+        completions?.CancelWaits();
+        try
         {
-            if (!workerQos.IsCurrentThread && !workerQos.Join(2000))
+            if (workerQos is not null)
+            {
+                if (!workerQos.IsCurrentThread && !workerQos.Join(2000))
+                {
+                    Console.Error.WriteLine(
+                        "[METAL-V2][WARN] The GPU worker did not stop within two seconds: " +
+                        $"signalled={completions?.SignaledValue ?? 0} pending={completions?.PendingCount ?? 0}.");
+                }
+                return;
+            }
+
+            if (worker is null || worker == Thread.CurrentThread)
+            {
+                return;
+            }
+
+            if (!worker.Join(TimeSpan.FromSeconds(2)))
             {
                 Console.Error.WriteLine("[METAL-V2][WARN] The GPU worker did not stop within two seconds.");
             }
-            return;
         }
-        if (worker is null || worker == Thread.CurrentThread)
+        finally
         {
-            return;
-        }
-
-        if (!worker.Join(TimeSpan.FromSeconds(2)))
-        {
-            Console.Error.WriteLine("[METAL-V2][WARN] The GPU worker did not stop within five seconds.");
+            completions?.ResumeWaits();
         }
     }
 

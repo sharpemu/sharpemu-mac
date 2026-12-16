@@ -209,7 +209,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private readonly object _wakeGate = new();
     private readonly List<(ulong Serial, Action Work)> _pending = new();
     private readonly SharpEmu.HLE.Host.HostHelperThread _thread;
-    private readonly Action _wakeHandler;
+    private readonly Action<nint> _wakeHandler;
     private readonly bool _handlerBound;
     private ulong _publishedSerial;
     private ulong _drainedSerial;
@@ -219,6 +219,22 @@ internal sealed class MetalCompletionQueue : IDisposable
     private long _wakeWaitTicks;
     private long _handlerWakeups;
     private volatile bool _stopping;
+
+    // Set while the presenter stops the worker: a wait the worker is in returns, so the join
+    // does not sit out a GPU that is seconds behind (or a serial nothing will signal).
+    private volatile bool _waitsCancelled;
+
+    // Command buffers committed with the handler, by pointer, and the serials whose handler has
+    // not run yet: a submission's status is known only once its handler ran, and a failed one
+    // never signals the shared event.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<nint, ulong> _trackedBuffers = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> _awaitingHandler = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<MetalSubmissionFailure> _failures = new();
+    private readonly object _abandonGate = new();
+    private readonly SortedSet<ulong> _abandoned = new();
+    private ulong _abandonedThrough;
+    private int _abandonedCount;
+    private long _failedSubmissions;
 
     // bindHandler=false: a second queue (SHARPEMU_GATE_HOIST_PROBE) polls its event and leaves the one
     // global completed-handler binding with the host's queue.
@@ -242,9 +258,126 @@ internal sealed class MetalCompletionQueue : IDisposable
     public long HandlerWakeups => Interlocked.Read(ref _handlerWakeups);
 
     // Metal finished a command buffer: everyone watching the shared event looks again.
-    private void OnGpuCompleted()
+    private void OnGpuCompleted(nint commandBuffer)
     {
         Interlocked.Increment(ref _handlerWakeups);
+        if (commandBuffer != 0 && _trackedBuffers.TryRemove(commandBuffer, out var serial))
+        {
+            var status = MetalV2Native.SendValue(commandBuffer, SelStatus);
+            if (status == CommandBufferStatusError)
+            {
+                var error = MetalNative.Send(commandBuffer, SelError);
+                var code = error == 0 ? 0 : (long)MetalNative.Send(error, SelCode);
+                RecordFinished(serial, code == 0 ? -1 : code, MetalNative.DescribeError(error));
+            }
+            else
+            {
+                RecordFinished(serial, 0, null);
+            }
+
+            return;
+        }
+
+        WakeWaiters();
+    }
+
+    private static readonly nint SelStatus = MetalNative.Selector("status");
+    private static readonly nint SelError = MetalNative.Selector("error");
+    private static readonly nint SelCode = MetalNative.Selector("code");
+    private const nuint CommandBufferStatusError = 5;
+
+    /// <summary>MTLCommandBufferErrorOutOfMemory.</summary>
+    public const long OutOfMemoryErrorCode = 8;
+
+    /// <summary>
+    /// The command buffer about to be committed carries the handler: its serial is settled
+    /// only once the handler has read its status.
+    /// </summary>
+    public void Track(nint commandBuffer, ulong serial)
+    {
+        _awaitingHandler[serial] = 0;
+        _trackedBuffers[commandBuffer] = serial;
+    }
+
+    /// <summary>Whether a serial's command buffer was committed with the handler and the handler has not run.</summary>
+    public bool AwaitsHandler(ulong serial) => !_awaitingHandler.IsEmpty && _awaitingHandler.ContainsKey(serial);
+
+    /// <summary>
+    /// A submission finished: errorCode zero when it completed, otherwise the NSError code
+    /// (-1 when Metal gave none). A failed one never signals the shared event, so its serial
+    /// counts as signalled once every serial before it has been: the end-of-pipe work behind it
+    /// runs and a host wait for it returns. The handler calls this; so does a test that
+    /// stands in for a command buffer the GPU discarded.
+    /// </summary>
+    public void RecordFinished(ulong serial, long errorCode, string? description)
+    {
+        if (errorCode != 0)
+        {
+            Interlocked.Increment(ref _failedSubmissions);
+            _failures.Enqueue(new MetalSubmissionFailure(serial, errorCode, description ?? $"code {errorCode}"));
+            lock (_abandonGate)
+            {
+                _abandoned.Add(serial);
+                Volatile.Write(ref _abandonedCount, _abandoned.Count);
+            }
+        }
+
+        _awaitingHandler.TryRemove(serial, out _);
+        WakeWaiters();
+    }
+
+    /// <summary>Submissions the handler saw fail since startup.</summary>
+    public long FailedSubmissions => Interlocked.Read(ref _failedSubmissions);
+
+    /// <summary>The next failure the handler recorded, oldest first, for the worker to act on.</summary>
+    public bool TryTakeFailure(out MetalSubmissionFailure failure) => _failures.TryDequeue(out failure);
+
+    /// <summary>
+    /// The shared event's value with failed submissions counted as done: the newest serial
+    /// such that every serial up to it either signalled or failed.
+    /// </summary>
+    public ulong ResolveSignaled(ulong signaled)
+    {
+        if (Volatile.Read(ref _abandonedCount) == 0 && signaled >= Volatile.Read(ref _abandonedThrough))
+        {
+            return signaled;
+        }
+
+        lock (_abandonGate)
+        {
+            var value = Math.Max(signaled, _abandonedThrough);
+            while (_abandoned.Count != 0 && _abandoned.Min <= value + 1)
+            {
+                var next = _abandoned.Min;
+                _abandoned.Remove(next);
+                if (next == value + 1)
+                {
+                    value = next;
+                }
+            }
+
+            _abandonedThrough = value;
+            Volatile.Write(ref _abandonedCount, _abandoned.Count);
+            return value;
+        }
+    }
+
+    /// <summary>Makes every wait return at once, for the worker's shutdown; <see cref="ResumeWaits"/> undoes it.</summary>
+    public void CancelWaits()
+    {
+        _waitsCancelled = true;
+        WakeWaiters();
+        lock (_gate)
+        {
+            Monitor.PulseAll(_gate);
+        }
+    }
+
+    /// <summary>Waits block again: the host's own teardown waits for the GPU after the worker stopped.</summary>
+    public void ResumeWaits() => _waitsCancelled = false;
+
+    private void WakeWaiters()
+    {
         // The submission that woke us has completed: publish it for the hint readers.
         _ = SignaledValue;
         lock (_wakeGate)
@@ -261,7 +394,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     {
         get
         {
-            var signaled = MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue);
+            var signaled = ResolveSignaled(MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue));
             NoteSignaled(signaled);
             return signaled;
         }
@@ -434,7 +567,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         // same test here the wait becomes a hot spin that never ends: the worker
         // then misses its five-second shutdown deadline.
         var complainAfter = started + (System.Diagnostics.Stopwatch.Frequency * StallSeconds);
-        while (ReachedValue < serial && !_stopping)
+        while (ReachedValue < serial && !_stopping && !_waitsCancelled)
         {
             WaitForSignal(serial);
             if (System.Diagnostics.Stopwatch.GetTimestamp() < complainAfter)
@@ -457,7 +590,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         var signalled = System.Diagnostics.Stopwatch.GetTimestamp();
         lock (_gate)
         {
-            while (!_stopping && HasWorkAtOrBefore(serial))
+            while (!_stopping && !_waitsCancelled && HasWorkAtOrBefore(serial))
             {
                 Monitor.Wait(_gate, 2);
             }
@@ -628,7 +761,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             {
                 // Inside the lock the handler cannot pulse between the test and the
                 // wait, so a completion is never missed.
-                if (ReachedValue >= target || _stopping)
+                if (ReachedValue >= target || _stopping || _waitsCancelled)
                 {
                     return;
                 }
@@ -696,7 +829,7 @@ internal sealed class MetalCompletionQueue : IDisposable
 
         var frequency = System.Diagnostics.Stopwatch.Frequency;
         var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + frequency * timeoutMilliseconds / 1000;
-        while (!_stopping)
+        while (!_stopping && !_waitsCancelled)
         {
             lock (_wakeGate)
             {
@@ -727,7 +860,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private void PollForSignal(ulong target, long started, long spinDeadline, long pollDeadline)
     {
         _ = started;
-        while (ReachedValue < target)
+        while (ReachedValue < target && !_waitsCancelled)
         {
             var now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (now < spinDeadline)
@@ -859,6 +992,12 @@ internal sealed class MetalCompletionQueue : IDisposable
         Volatile.Write(ref _ended, ended);
         return ended;
     }
+}
+
+/// <summary>A submission whose command buffer failed: its serial, the NSError code and Metal's description.</summary>
+internal readonly record struct MetalSubmissionFailure(ulong Serial, long ErrorCode, string Description)
+{
+    public bool OutOfMemory => ErrorCode == MetalCompletionQueue.OutOfMemoryErrorCode;
 }
 
 /// <summary>How a host wait for one submission spent its time.</summary>

@@ -45,7 +45,7 @@ internal static unsafe class MetalCompletionSignal
     }
 
     private static readonly object _gate = new();
-    private static Action? _handler;
+    private static Action<nint>? _handler;
     private static nint _block;
     private static bool _attempted;
     private static long _invocations;
@@ -59,7 +59,7 @@ internal static unsafe class MetalCompletionSignal
     /// Routes every command-buffer completion to <paramref name="handler"/>. Returns
     /// false when the block could not be built, which leaves the caller polling.
     /// </summary>
-    public static bool TryBind(Action handler)
+    public static bool TryBind(Action<nint> handler)
     {
         lock (_gate)
         {
@@ -74,7 +74,7 @@ internal static unsafe class MetalCompletionSignal
         }
     }
 
-    public static void Unbind(Action handler)
+    public static void Unbind(Action<nint> handler)
     {
         lock (_gate)
         {
@@ -122,11 +122,12 @@ internal static unsafe class MetalCompletionSignal
     private static void Invoke(nint block, nint commandBuffer)
     {
         _ = block;
-        _ = commandBuffer;
         try
         {
             Interlocked.Increment(ref _invocations);
-            Volatile.Read(ref _handler)?.Invoke();
+            // The command buffer that completed, or the shared event when the block runs as an
+            // event listener's (MetalRenderHost.WriteFences.cs): the handler tells them apart.
+            Volatile.Read(ref _handler)?.Invoke(commandBuffer);
         }
         catch
         {

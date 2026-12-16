@@ -263,7 +263,9 @@ internal sealed partial class MetalRenderHost :
                 return known;
         }
 
-        var completed = MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue);
+        // A failed submission never signals: it counts as done once those before it are.
+        var signaled = MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue);
+        var completed = _completions is { } queue ? queue.ResolveSignaled(signaled) : signaled;
         _completions?.NoteSignaled(completed);
         return completed;
     }
@@ -456,6 +458,9 @@ internal sealed partial class MetalRenderHost :
         // So are the shader modules and pipeline states past their bound (ShaderCache).
         MaybeTrimShaderCache(completed);
         RetireUploadPreludes(completed);
+        // Memory held for submissions the GPU has not finished stays under its budget: past it
+        // the worker waits for the GPU here, before recording more.
+        BoundDeferredMemory();
         // Every watch whose submission the GPU has finished is checked here, on the one
         // thread that records them, rather than from the completion handler.
         _guard?.Verify(completed);
@@ -790,11 +795,20 @@ internal sealed partial class MetalRenderHost :
         // this watch exists for was lost twice.
         _slotTrap?.Verify(CompletedSerial);
         var serial = _submissionSerial;
-        MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _openOnHoist ? _hoistEvent : _sharedEvent, serial);
-        if (_completions.WantsCompletionHandler && !_openOnHoist)
+        // Test seam: the command buffer stands for one the GPU discarded (out of memory): it is
+        // never committed, signals nothing, and its handler reports the failure.
+        var discarded = SubmissionFailureInjection?.Invoke(serial) ?? 0;
+        if (discarded == 0)
         {
-            // The handler is a global block with no state: it only wakes whoever waits
-            // on the shared event, which the signal above has already advanced.
+            MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _openOnHoist ? _hoistEvent : _sharedEvent, serial);
+        }
+
+        if (_completions.WantsCompletionHandler && !_openOnHoist && discarded == 0)
+        {
+            // The handler is a global block with no state: it wakes whoever waits on the shared
+            // event, which the signal above has already advanced, and reads the buffer's status,
+            // so a failed submission is known even when the in-flight ring never samples it.
+            _completions.Track(_commandBuffer, serial);
             MetalNative.SendVoid(_commandBuffer, SelAddCompletedHandler, MetalCompletionSignal.Block);
         }
 
@@ -809,7 +823,15 @@ internal sealed partial class MetalRenderHost :
         NoteCommandBufferForTelemetry();
         MetalMemoryTelemetry.Commits.Add();
         Volatile.Write(ref _submittedSerial, serial);
-        MetalNative.SendVoid(_commandBuffer, SelCommit);
+        if (discarded == 0)
+        {
+            MetalNative.SendVoid(_commandBuffer, SelCommit);
+        }
+        else
+        {
+            _completions.RecordFinished(serial, discarded, "injected by a test: the command buffer was discarded");
+        }
+
         if (GateHoistProbe)
         {
             AfterGateHoistCommit(serial, cause == PassEndCause.Present);
@@ -1004,6 +1026,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         var completed = CompletedSerial;
+        ActOnSubmissionFailures(completed);
         if (completed > _notifiedCompletedSerial)
         {
             _notifiedCompletedSerial = completed;
@@ -1037,7 +1060,22 @@ internal sealed partial class MetalRenderHost :
             MetalNative.SendVoid(buffer, SelWaitUntilCompleted);
             status = MetalV2Native.SendValue(buffer, MetalNative.Selector("status"));
         }
-        SettleLabelReplays(serial, failed: status == CommandBufferStatusError);
+        if (_completions.WantsCompletionHandler)
+        {
+            // The handler read this buffer's status: its failure, if any, was counted, reported
+            // and its labels written by ActOnSubmissionFailures.
+            if (status == CommandBufferStatusError)
+            {
+                OcclusionAuditResolve(serial, false);
+                PassProfileResolve(serial, false, 0);
+                return;
+            }
+        }
+        else
+        {
+            SettleLabelReplays(serial, failed: status == CommandBufferStatusError);
+        }
+
         if (status == CommandBufferStatusError)
         {
             Interlocked.Increment(ref _failedSubmissions);
@@ -3112,6 +3150,8 @@ internal sealed partial class MetalRenderHost :
             $"images={_imageCache.ImageCount} image_mb={_imageCache.TotalUsedMemory / (1024 * 1024)} " +
             // Shared (CPU-visible) memory the transfer staging and the upload rings hold.
             $"{DescribeStagingWindow()} " +
+            // The device's whole allocation by class, the in-flight bound and GPU memory failures.
+            $"{DescribeGpuMemoryWindow()} " +
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +

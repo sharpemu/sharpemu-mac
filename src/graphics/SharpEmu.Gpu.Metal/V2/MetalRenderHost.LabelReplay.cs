@@ -47,8 +47,53 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    // Called as each submission is sampled, in serial order: a finished one drops what it
-    // carried, a failed one writes it.
+    // With the completion handler: every submission up to completed whose handler has run is
+    // settled, in serial order. A failed one (the handler said so) has its stores written;
+    // the others drop theirs. Sampling cannot decide this: the in-flight ring lets a
+    // submission go unsampled when it is full, and a failed one the ring let go had its
+    // stores dropped as if it had finished, so the guest waited on them forever.
+    private void SettleLabelReplaysThrough(ulong completed)
+    {
+        while (_labelReplays.TryPeek(out var replay) && replay.Serial <= completed && !_completions.AwaitsHandler(replay.Serial))
+        {
+            _labelReplays.Dequeue();
+            var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
+            if (newest == replay.Serial && _failedReplaySerials.Contains(replay.Serial))
+            {
+                WriteReplay(replay);
+            }
+
+            if (newest <= replay.Serial)
+            {
+                _labelReplayNewest.Remove(replay.GuestAddress);
+            }
+        }
+
+        if (_failedReplaySerials.Count != 0)
+        {
+            var settledBelow = _labelReplays.TryPeek(out var next) ? Math.Min(next.Serial, completed + 1) : completed + 1;
+            _failedReplaySerials.RemoveWhere(serial => serial < settledBelow);
+        }
+    }
+
+    private void WriteReplay(LabelReplay replay)
+    {
+        if (_memory.TryWrite(replay.GuestAddress, replay.Bytes))
+        {
+            _imageCache.InvalidateMemory(replay.GuestAddress, (ulong)replay.Bytes.Length);
+            Interlocked.Increment(ref _replayedLabels);
+            if (++_replayReports <= 32)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][WARN] A label the failed submission {replay.Serial} carried is written by the host: " +
+                    $"address=0x{replay.GuestAddress:X16} bytes={replay.Bytes.Length}.");
+            }
+        }
+    }
+
+    // Without the completion handler (SHARPEMU_METAL_V2_POLL_COMPLETIONS=1): called as each
+    // submission is sampled, in serial order: a finished one drops what it carried, a failed
+    // one writes it.
     private void SettleLabelReplays(ulong serial, bool failed)
     {
         while (_labelReplays.TryPeek(out var replay) && replay.Serial <= serial)
@@ -57,17 +102,7 @@ internal sealed partial class MetalRenderHost
             var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
             if (failed && replay.Serial == serial && newest == serial)
             {
-                if (_memory.TryWrite(replay.GuestAddress, replay.Bytes))
-                {
-                    _imageCache.InvalidateMemory(replay.GuestAddress, (ulong)replay.Bytes.Length);
-                    Interlocked.Increment(ref _replayedLabels);
-                    if (++_replayReports <= 32)
-                    {
-                        Console.Error.WriteLine(
-                            $"[METAL-V2][WARN] A label the failed submission {serial} carried is written by the host: " +
-                            $"address=0x{replay.GuestAddress:X16} bytes={replay.Bytes.Length}.");
-                    }
-                }
+                WriteReplay(replay);
             }
 
             if (newest <= replay.Serial)
