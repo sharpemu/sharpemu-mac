@@ -1231,10 +1231,7 @@ internal sealed partial class MetalRenderHost
         _bufferWordQueue.CompleteAdding();
         foreach (var builder in _bufferWordBuilders ?? [])
         {
-            if (!builder.IsCurrentThread)
-            {
-                builder.Join(TimeSpan.FromSeconds(30));
-            }
+            _ = builder.JoinOrReport(TimeSpan.FromSeconds(30));
         }
     }
 

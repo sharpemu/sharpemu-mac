@@ -3394,8 +3394,26 @@ internal sealed partial class MetalRenderHost :
         }
 
         _disposed = true;
-        // The frame pacer polls the shared event from its own thread: it stops before anything here is released (a host
-        // disposed without StopCommandThread, as the scene tests do, left it reading a freed event).
+        // The threads this host started end before anything they use is released. A host disposed without the
+        // presenter's shutdown (the scene tests make and drop hundreds) left its command thread and the
+        // translation's program resolvers parked for good: the stream stops as the presenter stops it, then the
+        // resolvers, which the command thread's items wait on, then the frame pacer, which polls the shared event.
+        try
+        {
+            using var pool = MetalAutoreleasePool.Enter();
+            ShutdownCommandStream();
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine($"[METAL-V2][WARN] The command stream could not stop: {exception.Message}");
+        }
+
+        // A command thread that did not end (reported by its Stop) still produces into the translation: it keeps it.
+        if (_commandThread is not { IsAlive: true })
+        {
+            _translation?.Dispose();
+        }
+
         Interlocked.Exchange(ref _framePacer, null)?.Dispose();
         try
         {

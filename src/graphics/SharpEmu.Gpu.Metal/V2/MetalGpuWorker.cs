@@ -836,7 +836,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             Monitor.PulseAll(_wakeGate);
         }
 
-        _thread.Join(TimeSpan.FromSeconds(2));
+        _ = _thread.JoinOrReport(TimeSpan.FromSeconds(2));
     }
 }
 

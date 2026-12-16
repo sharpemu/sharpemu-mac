@@ -401,9 +401,16 @@ internal sealed class MetalPipelineCompiler : IDisposable
         _disposed = true;
         _queue.CompleteAdding();
         Gate?.Set();
+        // Bounded: a compile the driver never returns is reported and left, with what it may still touch.
+        var ended = true;
         foreach (var thread in _threads)
         {
-            thread.Join();
+            ended &= thread.JoinOrReport(TimeSpan.FromSeconds(30));
+        }
+
+        if (!ended)
+        {
+            return;
         }
 
         foreach (var pending in _pending.Values)
