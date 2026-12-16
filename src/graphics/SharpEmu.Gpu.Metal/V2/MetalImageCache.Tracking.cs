@@ -606,6 +606,11 @@ internal sealed partial class MetalImageCache
             _surfaceMetadata.Remove(metadataAddress);
         }
 
+        // Host key fills and masked HTILE clears over the range describe the old surfaces: a surface the guest places in the
+        // reused memory owes neither (upstream GuestImageCache.Tracking Unregister). A kept fill record would date that
+        // surface's first GPU-written keys as late and skip their clear.
+        _dccKeyFills.Forget(address, size);
+        ForgetMaskedHtileDepthClearsLocked(address, size);
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
             if (_slots.TryGet(imageIdentifier) is not { } image)
