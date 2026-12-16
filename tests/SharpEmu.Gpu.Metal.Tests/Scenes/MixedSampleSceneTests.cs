@@ -103,6 +103,68 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
         Assert.Equal(0, depthPasses);
     }
 
+    // A pixel whose covered samples exclude sample 0 (a quad whose top edge is 0.2 into row Row covers samples 1-3 of that
+    // row, not sample 0 at y 0.125) is written for every colour format. The resolve compares each sample with the
+    // framebuffer-fetched texel and writes the first that differs: for the one- and two-channel formats, sample 0 (left at
+    // the target's value) compares equal only if the fetch and texture2d_ms::read fill the missing channels alike; if they
+    // did not, row Row would keep the background. The target starts at the background's value, so this pass does not hit
+    // the documented limit shared with upstream (two draws covering one pixel with different samples and colours resolve
+    // to the lowest differing sample, not the later draw).
+    [Theory]
+    [InlineData(10u, 0xFF0000FFu, 0xFF000000u)]
+    [InlineData(1u, 0xFFu, 0u)]
+    [InlineData(3u, 0x00FFu, 0u)]
+    public void APixelCoveredOnlyAtLaterSamplesIsWrittenForEveryChannelCount(uint format, uint red, uint black)
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            Output.WriteLine("Device scene: runs with SHARPEMU_TEST_REQUIRE_DEVICE=1.");
+            return;
+        }
+
+        using var rig = CreateRig()!;
+        rig.Host.MixedColorTemporaries = true;
+        var bytes = format switch { 1u => 1u, 3u => 2u, _ => 4u };
+        var color = rig.ColorTarget(Size, Size);
+        rig.Memory.Write<uint>(color, Enumerable.Repeat(black, (int)(SceneDraws.LinearPitchBytes(Size, 4) * Size / 4)).ToArray());
+        var depth = rig.Memory.Allocate(0x100000, 0x10000);
+        SceneState Pass(CompareFunc compare)
+        {
+            var state = State(color, depth, 2).DepthControl(true, true, compare);
+            state.ColorTarget(0, color, Size, Size, format: format, samplesLog2: 0);
+            return state;
+        }
+
+        var pm4 = new ScenePm4();
+        rig.DrawMesh(pm4, Pass(CompareFunc.Always), Rect(0.9f, 0, 0, 0, 0, 0, Size, Size));
+        rig.DrawMesh(pm4, Pass(CompareFunc.Less), Rect(0.5f, 1, 0, 0, 0, Row + 0.2f, Size, Size));
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        var raw = rig.ReadImage(color, Size, Size, bytes);
+        var errors = new List<string>();
+        for (var y = 0; y < Size; y++)
+        {
+            for (var x = 0; x < Size; x++)
+            {
+                uint got = 0;
+                for (var b = 0; b < bytes; b++)
+                {
+                    got |= (uint)raw[(int)(((y * Size) + x) * bytes) + b] << (8 * b);
+                }
+
+                var want = y >= Row ? red : black;
+                if (got != want && errors.Count < 24 && (errors.Count == 0 || !errors[^1].Contains($",{y})")))
+                {
+                    errors.Add($"format {format} ({x},{y}): got {SceneDraws.Hex(got)} want {SceneDraws.Hex(want)}");
+                }
+            }
+        }
+
+        var passes = rig.Host.TakeMixedColorPasses();
+        Assert.True(errors.Count == 0, $"passes={passes}\n" + string.Join('\n', errors));
+        Assert.True(passes >= 1, $"colour temporaries passes={passes}");
+    }
+
     // SHARPEMU_METAL_V2_MIXED_TEMPORARIES=0: the one-sample depth proxy tests each pixel at its centre and writes that
     // depth to every sample: row Row stays unwritten and column Column is hidden from pass 2.
     [Fact]
