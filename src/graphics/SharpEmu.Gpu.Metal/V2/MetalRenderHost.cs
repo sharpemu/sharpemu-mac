@@ -474,6 +474,7 @@ internal sealed partial class MetalRenderHost :
         (_stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(address, size));
 
     private long _windowViewOrderFailures;
+    private int _windowViewOrderFailureLogged;
 
     /// <summary>Window views bound over a held GPU write that did not land ahead of the bind.</summary>
     internal long TakeWindowViewOrderFailures() => Interlocked.Exchange(ref _windowViewOrderFailures, 0);
@@ -481,10 +482,14 @@ internal sealed partial class MetalRenderHost :
     void IMetalImageCacheOwner.NoteWindowViewOverHeldWrite(ulong address, ulong size)
     {
         Interlocked.Increment(ref _windowViewOrderFailures);
-        Console.Error.WriteLine(
-            $"[METAL-V2][ERROR] A texture that reads guest memory in place was bound before a held GPU write into its " +
-            $"bytes landed, so it reads the bytes from before the write: range=0x{address:X16}+0x{size:X} " +
-            $"held_copies={_deferredLabelCopies.Count} held_fills={_deferredFills.Count} serial={_submissionSerial}.");
+        if (Interlocked.Exchange(ref _windowViewOrderFailureLogged, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][ERROR] A texture that reads guest memory in place was bound before a held GPU write into its " +
+                $"bytes landed, so it reads the bytes from before the write: range=0x{address:X16}+0x{size:X} " +
+                $"held_copies={_deferredLabelCopies.Count} held_fills={_deferredFills.Count} serial={_submissionSerial}. " +
+                $"Later ones are counted only (TakeWindowViewOrderFailures).");
+        }
     }
 
     // Everything the cache and the transfers encode needs the encoders closed first.

@@ -1606,11 +1606,13 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         Interlocked.Increment(ref _hostCommandProcessorWrites);
         // The store lands on the CPU when this submission completes, but the PS5 makes it before any later packet of the
         // stream reads its bytes (upstream stores it at the packet, GpuCommandInterpreter.WriteBytes). So it is recorded
-        // for the cache as a GPU-copied store is (EncodeOrderedCopies): an image or stencil plane over the bytes publishes
-        // what it still owes now, its writeback recorded ahead of the completion that lands the store over it, and goes
-        // stale; and every later reader of the bytes - an image reload, a buffer binding, a copy source, indirect
-        // arguments - waits for the store to land first (OrderAfterCompletionStores), outside the cache lock the
-        // completion's InvalidateMemory takes.
+        // for the cache as a GPU-copied store is (EncodeOrderedCopies): a stencil plane over the bytes publishes the
+        // stencil its depth image still owes (PublishStencilPlanesUnderGpuWrite), and every image over them goes stale
+        // over the written bytes (InvalidateMemoryFromGpu: a GPU-written image keeps the texture's other bytes where it
+        // can, TryKeepGpuOwnershipOverGpuWriteLocked, and otherwise gives up what it had not published, as for a
+        // GPU-copied store; a window view's memos stop holding). No colour image is written back here. Every later
+        // reader of the bytes - an image reload, a buffer binding, a copy source, indirect arguments - waits for the
+        // store to land first (OrderAfterCompletionStores), outside the cache lock the completion takes.
         var size = (ulong)source.Length;
         _imageCache.PublishStencilPlanesUnderGpuWrite(address, size);
         _imageCache.InvalidateMemoryFromGpu(address, size);
@@ -1698,6 +1700,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
     private long _completionStoreWaits;
     private long _completionStoreOrderFailures;
+    private int _completionStoreOrderFailureLogged;
 
     /// <summary>Readers that waited for a completion-landed command-processor store into their bytes.</summary>
     public long TakeCompletionStoreWaits() => Interlocked.Exchange(ref _completionStoreWaits, 0);
@@ -1778,10 +1781,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         if (UnlandedCompletionStore(address, size, serial) is { } unlanded)
         {
             Interlocked.Increment(ref _completionStoreOrderFailures);
-            Console.Error.WriteLine(
-                $"[METAL-V2][ERROR] A reader of guest bytes was recorded before the command-processor store into them " +
-                $"landed (the completion queue is stopping): read=0x{address:X16}+0x{size:X} " +
-                $"store=0x{unlanded.Address:X16}+0x{unlanded.Size:X} serial={unlanded.Serial} completed={CompletedSerial}.");
+            // One line per host (a queue stopping with stores pending reaches every reader); the rest are counted.
+            if (Interlocked.Exchange(ref _completionStoreOrderFailureLogged, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][ERROR] A reader of guest bytes was recorded before the command-processor store into them " +
+                    $"landed (the completion queue is stopping): read=0x{address:X16}+0x{size:X} " +
+                    $"store=0x{unlanded.Address:X16}+0x{unlanded.Size:X} serial={unlanded.Serial} completed={CompletedSerial}. " +
+                    $"Later ones are counted only (TakeCompletionStoreOrderFailures).");
+            }
         }
     }
 
