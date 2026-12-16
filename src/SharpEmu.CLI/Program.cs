@@ -62,6 +62,15 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // First, before anything allocates much: under Rosetta every GC suspension after this stays off the
+        // thread_get_state path that can freeze the process (RosettaSafeFlush; SHARPEMU_ROSETTA_SAFE_FLUSH=0 keeps
+        // the runtime's). Every x86-64 process the emulator runs starts here: the emulator, the updater helper,
+        // the GNM re-exec and the sandbox probe.
+        if (OperatingSystem.IsMacOS())
+        {
+            Console.Error.WriteLine($"[HOST] {SharpEmu.GpuRemote.RosettaSafeFlush.Install()}");
+        }
+
         ConfigureManagedPluginResolution();
         if (args is [LaunchConfiguration.ShortcutArgument, var shortcutGame])
         {
