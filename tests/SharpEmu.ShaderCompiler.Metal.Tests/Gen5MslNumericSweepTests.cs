@@ -301,6 +301,45 @@ public sealed class Gen5MslNumericSweepTests(ITestOutputHelper output)
         Assert.Equal(0x3BFFu, results[0x8001] & 0xFFFF);
     }
 
+    // Twin of upstream Gen5FloatContractionTests.FractionClampsBelowOneWithOneCompareWhereNanIsPreserved, f32 half: V_FRACT_F32
+    // (VOP1 0x20) clamps a fraction that rounds to one (a tiny negative operand) to the largest value below one, 0x3F7FFFFF,
+    // an infinity is a NaN, a NaN stays a NaN, and every other value is S0 - floor(S0) rounded once.
+    [Fact]
+    public void FractF32NeverReachesOneAndKeepsNan()
+    {
+        var instruction = NumericSweep.Vop1(0x20);
+        if (!NumericSweep.RequireDevice()) { NumericSweep.Source(instruction); return; }
+        var random = new Random(0x5F32);
+        var inputs = new List<uint>
+        {
+            0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007FFFFF, 0x807FFFFF, 0x3F800000, 0xBF800000, 0x3F000000,
+            0xBF000000, 0x3FC00000, 0xBFC00000, 0x3F7FFFFF, 0xBF7FFFFF, 0x4B000000, 0xCB000000, 0x4AFFFFFF, 0xCAFFFFFF,
+            0x7F7FFFFF, 0xFF7FFFFF, 0x33800000, 0xB3800000, 0xB3000000, 0xB4000000, 0xB2FFFFFF, 0xB8000000, 0x2F800000,
+            0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001, 0xFFFFFFFF,
+        };
+        for (var i = 0; i < 20000; i++) inputs.Add((uint)random.NextInt64(0, 0x100000000L));
+        // Tiny negatives, where S0 - floor(S0) rounds to one.
+        for (var i = 0; i < 2000; i++) inputs.Add(0x80000000u | (uint)random.Next(0x2A000000, 0x34000000));
+        var results = NumericSweep.Run(instruction, inputs);
+        for (var i = 0; i < inputs.Count; i++)
+        {
+            var x = (double)F(inputs[i]);
+            var result = results[i];
+            if (double.IsNaN(x) || double.IsInfinity(x))
+            {
+                Assert.True(float.IsNaN(F(result)), $"fract(0x{inputs[i]:X8}) = 0x{result:X8}, expected NaN");
+                continue;
+            }
+
+            // A denormal operand reads as a signed zero; the fraction of a zero is a positive zero.
+            if (Math.Abs(x) < 1.1754943508222875e-38) x = 0;
+            var fraction = x - Math.Floor(x);
+            var rounded = (float)fraction;
+            var expected = rounded >= 1f ? 0x3F7FFFFFu : Bits(rounded);
+            Assert.True(expected == result, $"fract(0x{inputs[i]:X8}) = 0x{result:X8}, expected 0x{expected:X8}");
+        }
+    }
+
     /// <summary>Upstream's normalized encode: clamp, scale the exact value (exact in double: 24 x 16 bits),
     /// round to nearest even once; NaN gives 0.</summary>
     private static uint NormModel(uint bits, bool signed)
