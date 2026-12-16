@@ -156,6 +156,33 @@ public sealed class ComputeTicketTests
         Assert.Equal(0x1234u, program.Input.Stage.Resources.UserData[0]);
     }
 
+    // A worker still in its ticket when the pool stops is reported and left: Stop gives up after its bound and says
+    // so. Its join had no bound, and a translation's disposal (Sink = null) waited as long as the worker did.
+    [Fact]
+    public void StopGivesUpOnAWorkerStillInItsTicket()
+    {
+        using var fatal = new FatalScope();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var (cache, tickets) = CreateCache(workers: 1, beginWorker: _ =>
+        {
+            entered.Set();
+            release.Wait();
+        });
+        tickets.StopTimeout = TimeSpan.FromMilliseconds(100);
+        var banks = KeptBanks(cache, out _);
+        tickets.Request(Owner, PacketAddress, banks.Shader.Compute, 1, 1, 1, Initiator);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)), "No worker took the ticket");
+
+        var stop = Task.Run(tickets.Stop);
+        var returned = stop.Wait(TimeSpan.FromSeconds(10));
+        release.Set();
+
+        Assert.True(returned, "Stop waited for the worker");
+        Assert.False(stop.Result);
+        Assert.False(tickets.Stop());
+    }
+
     [Fact]
     public void AnUnfinishedTicketIsNotTaken()
     {

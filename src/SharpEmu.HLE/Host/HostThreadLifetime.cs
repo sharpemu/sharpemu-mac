@@ -63,6 +63,16 @@ public static class HostThreadLifetime
         return false;
     }
 
+    /// <summary>
+    /// <see cref="JoinOrReport(string, Func{TimeSpan, bool}, TimeSpan)"/> for a managed thread. The calling thread is
+    /// not joined (it would wait for itself the whole timeout): it has not ended, so the answer is false.
+    /// </summary>
+    public static bool JoinOrReport(Thread thread, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(thread);
+        return !ReferenceEquals(Thread.CurrentThread, thread) && JoinOrReport(thread.Name ?? "unnamed", thread.Join, timeout);
+    }
+
     public readonly struct Scope : IDisposable
     {
         private readonly StrongBox<int>? _box;
