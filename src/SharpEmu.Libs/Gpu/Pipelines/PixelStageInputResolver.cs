@@ -170,7 +170,7 @@ public static class PixelStageInputResolver
             DepthExportFormat = shaderInterface.DepthExportFormat is var zFormat and > 0 and <= 9
                 ? (SharpEmu.ShaderCompiler.Gen5ColorExportFormat)zFormat
                 : null,
-            EarlyDepth = TestsDepthBeforeShader(control, shaderInterface.AlphaToMask),
+            EarlyDepth = TestsDepthBeforeShader(control, shaderInterface.AlphaToMask, stencilExport),
             ExecuteOnNoop = control.ExecuteOnNoop,
         };
     }
@@ -191,9 +191,13 @@ public static class PixelStageInputResolver
     //   coverage is decided after it ran there.
     // - Without DEPTH_BEFORE_SHADER, alpha to mask must gate the depth write, and early fragment tests
     //   write depth before the shader's coverage: such a draw stays late.
-    internal static bool TestsDepthBeforeShader(in DepthShaderControlRegisters control, bool alphaToMask = false) =>
+    // - The stencil reference export counts as the request carries it (stencilExport): on a device without stencil export,
+    //   or without a stencil aspect, the program exports none, so it does not keep the test late (upstream ae261989d).
+    internal static bool TestsDepthBeforeShader(in DepthShaderControlRegisters control, bool alphaToMask = false,
+        bool? stencilExport = null) =>
         control.DepthBeforeShader ||
-        (!control.KillEnable && !control.DepthExportEnable && !control.StencilExportEnable && !control.MaskExportEnable &&
+        (!control.KillEnable && !control.DepthExportEnable && !(stencilExport ?? control.StencilExportEnable) &&
+         !control.MaskExportEnable &&
          control.DepthExportOrder != 0 && !control.ExecuteOnHierFail && !control.ExecuteOnNoop && !alphaToMask);
 }
 
