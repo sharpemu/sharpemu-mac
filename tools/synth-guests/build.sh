@@ -5,7 +5,7 @@
 # Usage: build.sh [-o OUT_DIR] [guest ...] [-- extra clang flags e.g. -DWORKERS=13 -DDURATION_S=20]
 # Builds PS5 executable images of the guests (e_type 0xFE10, OSABI 9 / ABI version 2, imports named NID#lib#module,
 # DT_SCE_* module and library entries) with host clang + ld.lld + llvm-objcopy and ps5-image.py. With no guest names
-# builds all of them: jobpool scream wakeping sleeplat baseline agcbuild tbbburst.
+# builds all of them: jobpool scream wakeping sleeplat baseline agcbuild tbbburst gpuflip.
 # Output: OUT_DIR/<guest>.bin  (default OUT_DIR=../../artifacts/synth-guests next to this directory's repo root).
 # Tools are taken from PATH, then from Homebrew's llvm / lld (macOS ships none of ld.lld, llvm-objcopy); CLANG,
 # LLVM_OBJCOPY and OBJDUMP override them.
@@ -21,7 +21,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 extra=("$@")
-[[ ${#guests[@]} -gt 0 ]] || guests=(jobpool scream wakeping sleeplat baseline agcbuild tbbburst)
+[[ ${#guests[@]} -gt 0 ]] || guests=(jobpool scream wakeping sleeplat baseline agcbuild tbbburst gpuflip)
 
 # find_tool NAME: NAME on PATH, else from Homebrew's llvm or lld keg (Apple silicon or Intel prefix).
 find_tool() {
