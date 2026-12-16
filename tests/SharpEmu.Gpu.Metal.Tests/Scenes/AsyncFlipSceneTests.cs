@@ -222,6 +222,21 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         Assert.Equal(1, session.Rig.Host.BlankFlipsPresented);
     }
 
+    // The frame pacer (SHARPEMU_MIN_GUEST_FPS) starts with the command thread and polls the host's shared event from its own
+    // thread: disposing the host stops it first, even without StopCommandThread (the scene rig disposes the host directly).
+    [Fact]
+    public void DisposingTheHostStopsTheFramePacer()
+    {
+        using var session = Open(asyncFlip: true);
+        if (session is null) return;
+        var pm4 = new ScenePm4();
+        Fill(pm4, session.Display, DisplayBytes, Color(0));
+        session.Rig.Submit(pm4);
+        Assert.Equal(SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps > 0, session.Rig.Host.FramePacerRunning);
+        session.Rig.Host.Dispose();
+        Assert.False(session.Rig.Host.FramePacerRunning);
+    }
+
     [Fact]
     public void ABurstOfPostedFlipsCompletesEveryFlipOnceInOrder()
     {

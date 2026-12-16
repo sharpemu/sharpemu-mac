@@ -805,6 +805,10 @@ public sealed unsafe class SplitInProcessTests
         split.Session.Dispose();
         Assert.False(split.Session.GuestClockHeld);
         Assert.Equal([true, false], split.GuestSide.ClockHolds);
+        // A hold notice taken after the session detached (still in the ring) does not pause the clock for good.
+        split.Session.HoldGuestClock(true);
+        Assert.False(split.Session.GuestClockHeld);
+        Assert.Equal([true, false], split.GuestSide.ClockHolds);
     }
 
     [MacOSFact]

@@ -982,4 +982,36 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         Assert.NotEqual(long.MaxValue, VideoOutExports.NextFlipPresentTimestamp(request, Stopwatch.GetTimestamp()));
         VideoOutExports.MarkFlipPresented(request);
     }
+
+    // The writer is the guest process's managed code: the scheduler or a GC may stop it inside a write for far longer
+    // than a spin. The GPU process's reader waits that out, and refuses only a write that never ends.
+    [Fact]
+    public unsafe void AnAgcStateReaderWaitsOutAStalledWriteAndRefusesOneThatNeverEnds()
+    {
+        var memory = (long*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)AgcBufferStateTable.Bytes, 8);
+        try
+        {
+            System.Runtime.InteropServices.NativeMemory.Clear(memory, (nuint)AgcBufferStateTable.Bytes);
+            var table = new AgcBufferStateTable(memory);
+            table.PublishEopOrder(5);
+            var sequence = Volatile.Read(ref memory[0]);
+            Volatile.Write(ref memory[0], sequence + 1);
+            var finisher = Task.Run(() =>
+            {
+                Thread.Sleep(200);
+                Volatile.Write(ref memory[0], sequence + 2);
+            });
+            Assert.Equal(5UL, table.CurrentEopOrder);
+            finisher.Wait();
+
+            var stuck = new AgcBufferStateTable(memory, giveUpMilliseconds: 50);
+            Volatile.Write(ref memory[0], sequence + 3);
+            Assert.Throws<InvalidOperationException>(() => stuck.CurrentEopOrder);
+            Assert.Throws<InvalidOperationException>(() => stuck.IsBufferSafe(1, 0, 0, 0));
+        }
+        finally
+        {
+            System.Runtime.InteropServices.NativeMemory.AlignedFree(memory);
+        }
+    }
 }

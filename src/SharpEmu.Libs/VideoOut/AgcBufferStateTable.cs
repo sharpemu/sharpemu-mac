@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
+
 namespace SharpEmu.Libs.VideoOut;
 
 /// <summary>
@@ -28,16 +30,26 @@ public sealed unsafe class AgcBufferStateTable
     private const int EopOrderWord = 1;
     private const int PortsWord = 2;
     private const int PortWords = 1 + 2 * BuffersPerPort;
-    private const int MaxReadSpins = 10_000;
+    // A reader spins this many times for a write in progress, then sleeps 1 ms per retry: the writer is the guest
+    // process's managed code (under Rosetta), which the scheduler or a GC may stop mid-write for many milliseconds.
+    private const int SpinsBeforeSleeping = 1_000;
+    // A write still in progress after this long means the writer stopped inside it (its process is gone or wedged).
+    private const long DefaultGiveUpMilliseconds = 60_000;
 
     /// <summary>The bytes the table needs.</summary>
     public const int Bytes = (PortsWord + MaxPorts * PortWords) * sizeof(long);
 
     private readonly long* _words;
+    private readonly long _giveUpTicks;
 
     /// <summary>A table over <see cref="Bytes"/> bytes at <paramref name="memory"/>, 8-byte aligned, shared or not.</summary>
-    public AgcBufferStateTable(void* memory)
+    public AgcBufferStateTable(void* memory) : this(memory, DefaultGiveUpMilliseconds)
     {
+    }
+
+    internal AgcBufferStateTable(void* memory, long giveUpMilliseconds)
+    {
+        _giveUpTicks = giveUpMilliseconds * Stopwatch.Frequency / 1000;
         if (memory == null || ((nint)memory & 7) != 0)
         {
             throw new ArgumentException("The AGC buffer state needs 8-byte aligned memory.", nameof(memory));
@@ -126,11 +138,12 @@ public sealed unsafe class AgcBufferStateTable
         get
         {
             var spinner = new SpinWait();
+            var started = 0L;
             while (true)
             {
                 var before = Volatile.Read(ref _words[SequenceWord]);
                 var order = (ulong)Volatile.Read(ref _words[EopOrderWord]);
-                if (ReadIsStable(before, ref spinner))
+                if (ReadIsStable(before, ref spinner, ref started))
                 {
                     return order;
                 }
@@ -147,6 +160,7 @@ public sealed unsafe class AgcBufferStateTable
         }
 
         var spinner = new SpinWait();
+        var started = 0L;
         while (true)
         {
             var sequence = Volatile.Read(ref _words[SequenceWord]);
@@ -165,7 +179,7 @@ public sealed unsafe class AgcBufferStateTable
                 break;
             }
 
-            if (ReadIsStable(sequence, ref spinner))
+            if (ReadIsStable(sequence, ref spinner, ref started))
             {
                 return !held;
             }
@@ -196,8 +210,8 @@ public sealed unsafe class AgcBufferStateTable
 
     private void EndWrite(long sequence) => Volatile.Write(ref _words[SequenceWord], sequence + 2);
 
-    // True when the values read after `before` came from one write; otherwise spins once (the caller reads again).
-    private bool ReadIsStable(long before, ref SpinWait spinner)
+    // True when the values read after `before` came from one write; otherwise waits a little (the caller reads again).
+    private bool ReadIsStable(long before, ref SpinWait spinner, ref long started)
     {
         Interlocked.MemoryBarrier();
         if ((before & 1) == 0 && Volatile.Read(ref _words[SequenceWord]) == before)
@@ -205,13 +219,28 @@ public sealed unsafe class AgcBufferStateTable
             return true;
         }
 
-        // A writer that died inside a write leaves the word odd; the guest process is gone with it.
-        if (spinner.Count >= MaxReadSpins)
+        var now = Stopwatch.GetTimestamp();
+        if (started == 0)
         {
-            throw new InvalidOperationException("The AGC buffer state stayed mid-write: its writer is gone.");
+            started = now;
+        }
+        else if (now - started > _giveUpTicks)
+        {
+            // The writer stopped inside a write: its process died or is wedged (the guest is stopped for a lost
+            // peer elsewhere). Refused loudly rather than answered from half-written holds.
+            throw new InvalidOperationException(
+                $"The AGC buffer state stayed mid-write for {(now - started) * 1000 / Stopwatch.Frequency} ms: its writer stopped inside a write.");
         }
 
-        spinner.SpinOnce(sleep1Threshold: -1);
+        if (spinner.Count < SpinsBeforeSleeping)
+        {
+            spinner.SpinOnce(sleep1Threshold: -1);
+        }
+        else
+        {
+            Thread.Sleep(1);
+        }
+
         return false;
     }
 }

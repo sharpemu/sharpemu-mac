@@ -904,12 +904,15 @@ public sealed class SplitGpuSession : IDisposable
     // GPU process ends it, the session ends or the GPU process is lost.
     private readonly object _clockHoldGate = new();
     private bool _clockHeld;
+    // Set when the session detaches: a hold notice the reader takes after that (still in the ring, or sent while the GPU
+    // process winds down) must not pause this process's clock for good.
+    private bool _clockHoldClosed;
 
-    private void HoldGuestClock(bool held)
+    internal void HoldGuestClock(bool held)
     {
         lock (_clockHoldGate)
         {
-            if (_clockHeld == held)
+            if (_clockHoldClosed || _clockHeld == held)
             {
                 return;
             }
@@ -931,9 +934,23 @@ public sealed class SplitGpuSession : IDisposable
         }
     }
 
+    private void CloseGuestClockHold()
+    {
+        lock (_clockHoldGate)
+        {
+            if (_clockHeld)
+            {
+                _clockHeld = false;
+                _guest.HoldGuestClock(false);
+            }
+
+            _clockHoldClosed = true;
+        }
+    }
+
     private void Detach()
     {
-        HoldGuestClock(false);
+        CloseGuestClockHold();
         if (_agcBuffersPublished)
         {
             _agcBuffersPublished = false;

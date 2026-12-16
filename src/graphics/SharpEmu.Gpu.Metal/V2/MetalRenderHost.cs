@@ -3317,6 +3317,9 @@ internal sealed partial class MetalRenderHost :
         }
 
         _disposed = true;
+        // The frame pacer polls the shared event from its own thread: it stops before anything here is released (a host
+        // disposed without StopCommandThread, as the scene tests do, left it reading a freed event).
+        Interlocked.Exchange(ref _framePacer, null)?.Dispose();
         try
         {
             EndEncoders(PassEndCause.Other);

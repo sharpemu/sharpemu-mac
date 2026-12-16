@@ -206,6 +206,9 @@ internal sealed partial class MetalRenderHost
     // reaches the guest process's clock through GuestClockHold.Forward (split protocol 19).
     private SharpEmu.Libs.VideoOut.GuestFramePacer? _framePacer;
 
+    /// <summary>Whether the frame pacer runs (tests).</summary>
+    internal bool FramePacerRunning => Volatile.Read(ref _framePacer) is not null;
+
     private void StartFramePacer(DeferredCommandThread producer)
     {
         if (SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps <= 0 || _framePacer is not null)
@@ -221,7 +224,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // Committed GPU work not finished yet (read on the pacer's thread: the shared event and the published serial only).
-    private bool GpuWorkOutstanding() => SignaledSerial() < Volatile.Read(ref _submittedSerial);
+    private bool GpuWorkOutstanding() => !_disposed && SignaledSerial() < Volatile.Read(ref _submittedSerial);
 
     // Host work for the worker, queued behind the work before it when called on the command thread.
     private bool PostToWorker(Action action,
