@@ -67,6 +67,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_UI_LANGUAGE` | launcher language | Language of the in-game overlays; the launcher also passes the translated strings in `SHARPEMU_UI_STRINGS`. |
 | `SHARPEMU_DEFAULT_PROFILE` | launcher setting | Text the IME dialog offers when the title gives none. Set from the launcher's default profile name. |
 | `SHARPEMU_IME_AUTOFILL` | off | `1` finishes an IME dialog with the title's own text instead of opening the on-screen keyboard. `SHARPEMU_IME_DEFAULT_TEXT` does the same with the given text. |
+| `SHARPEMU_WINDOW_BACKGROUND` | off | `1` opens the game window without activating SharpEmu: behind the other windows, never the key window, always windowed (the configured fullscreen mode is ignored), and the cursor is never held. For automated runs on a Mac someone is using; frames are presented as usual. Clicking the window gives it focus as normal. |
 
 ## Metal memory
 

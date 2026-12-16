@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Pass/fail run of one synthetic guest through the built macOS app (harness.py is the Linux CPU bench).
 
-Starts `SharpEmu.app/Contents/MacOS/SharpEmu <guest.bin>` (SHARPEMU_SHADER_PREWARM=0 plus --env), output to a log,
+Starts `SharpEmu.app/Contents/MacOS/SharpEmu <guest.bin>` (SHARPEMU_SHADER_PREWARM=0, SHARPEMU_WINDOW_BACKGROUND=1 so the
+game window never takes focus from whoever uses the Mac, plus --env, which can override either), output to a log,
 and checks what a correct run must show:
   * the guest's own result: "Result=ORBIS_GEN2_OK", "@@ DONE", exit code 0, no "@@ ERROR" line, no fatal line;
   * a clean shutdown: no thread left running / could-not-stop warning, the process pair gone within --exit-grace seconds of
@@ -189,7 +190,7 @@ def main():
             return 3
         time.sleep(2)
 
-    env = dict(os.environ, SHARPEMU_SHADER_PREWARM="0")
+    env = dict(os.environ, SHARPEMU_SHADER_PREWARM="0", SHARPEMU_WINDOW_BACKGROUND="1")
     for kv in args.env:
         k, v = kv.split("=", 1)
         env[k] = v

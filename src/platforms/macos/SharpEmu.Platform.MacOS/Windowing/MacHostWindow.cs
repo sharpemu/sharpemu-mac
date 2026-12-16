@@ -111,7 +111,8 @@ public sealed class MacHostWindow : IMetalHostWindow
     private int _closeRequested;
     private bool _closedByUser;
     private bool _fullscreen;
-    private bool _focused = true;
+    private readonly MacWindowActivation _activation = MacWindowActivation.FromEnvironment();
+    private bool _focused;
     private bool _cursorVisible = true;
     private long _cursorHideDeadline;
     private bool _surfaceRestorePending = true;
@@ -132,6 +133,7 @@ public sealed class MacHostWindow : IMetalHostWindow
         _options = options.Normalize();
         _toggleBackendHud = toggleBackendHud;
         _baseTitle = title;
+        _focused = _activation.StartsFocused;
         // Immersive keyboard and mouse (upstream #1244): the window holds the cursor while the game side wants it.
         _mouseCapture = new MouseCaptureController(HoldCursor, FreeCursor, captured => InputWindow.Sink.SetCaptured(captured));
 
@@ -149,7 +151,7 @@ public sealed class MacHostWindow : IMetalHostWindow
             // The pause menu and screenshots (upstream #1212): in the guest process under the split, here otherwise.
             SystemUiWindow.Attach(ToggleFullscreen, () => _fullscreen);
             SystemUiWindow.SetHostDisplayScale((float)ContentsScale);
-            ApplyConfiguredMode(_options.WindowMode);
+            ApplyConfiguredMode(_activation.OpeningMode(_options.WindowMode));
             HostWindowInput.Connect(_gamepad);
             // The launch's mouse settings (in the guest process under the split, here otherwise).
             InputWindow.Sink.Attach();
@@ -157,7 +159,7 @@ public sealed class MacHostWindow : IMetalHostWindow
             Console.Error.WriteLine(
                 $"[LOADER][INFO] AppKit window ready: mode={_options.WindowMode} " +
                 $"size={_options.Width}x{_options.Height} display={_options.DisplayIndex} " +
-                $"scale={_contentsScale:F2}");
+                $"scale={_contentsScale:F2} background={(_activation.Background ? 1 : 0)}");
         }
         finally
         {
@@ -341,7 +343,11 @@ public sealed class MacHostWindow : IMetalHostWindow
         BuildMenuBar();
         // finishLaunching rather than run: the loop below owns event dispatch.
         MacObjC.SendVoid(_application, MacObjC.Selector("finishLaunching"));
-        MacObjC.SendVoidBool(_application, MacObjC.Selector("activateIgnoringOtherApps:"), true);
+        // SHARPEMU_WINDOW_BACKGROUND=1: an automated run never takes the frontmost app from the person using the Mac.
+        if (_activation.ActivatesApplication)
+        {
+            MacObjC.SendVoidBool(_application, MacObjC.Selector("activateIgnoringOtherApps:"), true);
+        }
         _distantPast = MacObjC.Send(
             MacObjC.Send(MacObjC.Class("NSDate"), MacObjC.Selector("distantPast")),
             MacObjC.Selector("retain"));
@@ -490,7 +496,12 @@ public sealed class MacHostWindow : IMetalHostWindow
         MacObjC.SendVoidBool(_view, MacObjC.Selector("setWantsLayer:"), true);
         MacObjC.SendVoid(_window, MacObjC.Selector("setContentView:"), _view);
         MacObjC.SendVoid(_window, MacObjC.Selector("makeFirstResponder:"), _view);
-        MacObjC.SendVoid(_window, MacObjC.Selector("makeKeyAndOrderFront:"), 0);
+        // In background mode the window is still ordered in (visible, so it presents and SyncWindowState does not read
+        // it as closed) but behind every other window and never key.
+        MacObjC.SendVoid(
+            _window,
+            MacObjC.Selector(_activation.OrdersFrontAsKey ? "makeKeyAndOrderFront:" : "orderBack:"),
+            0);
         SyncLayerGeometry(force: true);
     }
 
