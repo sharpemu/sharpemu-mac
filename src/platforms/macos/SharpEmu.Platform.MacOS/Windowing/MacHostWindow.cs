@@ -925,10 +925,8 @@ public sealed class MacHostWindow : IMetalHostWindow
             return;
         }
 
-        if (MacInputEvents.TryReadModifier(nsEvent, out _, out var virtualKey, out var down))
-        {
-            HostWindowInput.SetKey(virtualKey, down);
-        }
+        MacInputEvents.ReadModifier(nsEvent, out _, out var modifierFlags);
+        MacFocusInput.ModifierChanged(keyCode, modifierFlags);
     }
 
     private void ReleaseCapsLockWhenDue()

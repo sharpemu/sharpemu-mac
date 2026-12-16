@@ -3,6 +3,7 @@
 
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.Tests.Pad;
+using SharpEmu.Platform.MacOS.Input;
 using SharpEmu.Platform.MacOS.Windowing;
 using Xunit;
 
@@ -63,6 +64,41 @@ public sealed class MacFocusInputTests : IDisposable
     }
 
     [Fact]
+    public void TheRightKeysReleaseLetsGoOfTheLeftKeyPressedForFlagsWithoutDeviceBits()
+    {
+        // The user holds Right Option; the session's flags say only "Option".
+        MacFocusInput.Changed(true, MacModifierKeys.FlagOption);
+        Assert.Equal([LeftOption], PressedKeys());
+
+        // Its release is Right Option's flags-changed event: the left key pressed for it goes up too.
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.RightOption, 0);
+        Assert.Empty(PressedKeys());
+    }
+
+    [Fact]
+    public void AnEventWithDeviceBitsSettlesWhichSideIsHeld()
+    {
+        MacFocusInput.Changed(true, MacModifierKeys.FlagShift);
+        Assert.Equal([LeftShift], PressedKeys());
+
+        // Right Shift pressed with both sides' bits: the left one really is held and stays.
+        MacFocusInput.ModifierChanged(
+            MacVirtualKeyCode.RightShift,
+            MacModifierKeys.FlagShift | MacModifierKeys.DeviceLeftShift | MacModifierKeys.DeviceRightShift);
+        Assert.Equal([LeftShift, RightShift], PressedKeys());
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.RightShift, MacModifierKeys.FlagShift | MacModifierKeys.DeviceLeftShift);
+        Assert.Equal([LeftShift], PressedKeys());
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.Shift, 0);
+        Assert.Empty(PressedKeys());
+
+        // Held Command reported without bits, then Right Command pressed with only its own bit: the left one was not held.
+        MacFocusInput.Changed(true, MacModifierKeys.FlagCommand);
+        MacFocusInput.ModifierChanged(
+            MacVirtualKeyCode.RightCommand, MacModifierKeys.FlagCommand | MacModifierKeys.DeviceRightCommand);
+        Assert.Equal([RightCommand], PressedKeys());
+    }
+
+    [Fact]
     public void CapsLockOnAndNothingHeldPressNothing()
     {
         MacFocusInput.Changed(true, MacModifierKeys.FlagCapsLock);
@@ -82,7 +118,7 @@ public sealed class MacFocusInputTests : IDisposable
         _ = MacModifierKeys.CurrentFlags();
     }
 
-    private const ushort MacVirtualKeyCodeShift = SharpEmu.Platform.MacOS.Input.MacVirtualKeyCode.Shift;
+    private const ushort MacVirtualKeyCodeShift = MacVirtualKeyCode.Shift;
 
     private static int[] PressedKeys()
     {
