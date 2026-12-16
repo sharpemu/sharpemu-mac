@@ -2094,6 +2094,22 @@ internal static partial class Program
         {
             displayResolutionOverride = environmentResolution;
         }
+        if (fpsLimitOverride is null && Environment.GetEnvironmentVariable("SHARPEMU_FPS_LIMIT") is { Length: > 0 } fpsLimitSetting)
+        {
+            // As --fps-limit: frames per second or "off"; the flag wins. A value that is neither is refused loudly.
+            if (string.Equals(fpsLimitSetting, "off", StringComparison.OrdinalIgnoreCase))
+            {
+                fpsLimitOverride = 0;
+            }
+            else if (int.TryParse(fpsLimitSetting, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var environmentFpsLimit))
+            {
+                fpsLimitOverride = environmentFpsLimit;
+            }
+            else
+            {
+                Log.Warn($"SHARPEMU_FPS_LIMIT is not a frame rate or 'off': '{fpsLimitSetting}'; the configured limit stays.");
+            }
+        }
         var configuredVideoOptions = LoadConfiguredVideoOptions(configured.Settings);
         videoOptions = (configuredVideoOptions with
         {

@@ -164,6 +164,10 @@ public struct VideoOptionsWire
     public int OverlayEnabled;
     public int OverlayCorner;
     public int OverlayMode;
+
+    /// <summary>The frame limit (<c>--fps-limit</c>, 0 none; protocol 18).</summary>
+    public int FpsLimit;
+    public int Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential)]

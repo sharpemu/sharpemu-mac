@@ -28,6 +28,7 @@ internal static class SplitConvert
         OverlayEnabled = options.OverlayEnabled ? 1 : 0,
         OverlayCorner = (int)options.OverlayCorner,
         OverlayMode = (int)options.OverlayMode,
+        FpsLimit = options.FpsLimit,
     };
 
     public static HostVideoOptions FromWire(in VideoOptionsWire wire) => new HostVideoOptions
@@ -44,6 +45,7 @@ internal static class SplitConvert
         OverlayEnabled = wire.OverlayEnabled != 0,
         OverlayCorner = (PerformanceOverlayCorner)wire.OverlayCorner,
         OverlayMode = (PerformanceOverlayMode)wire.OverlayMode,
+        FpsLimit = wire.FpsLimit,
     }.Normalize();
 
     public static GamepadStateWire ToWire(in HostGamepadState state) => new()

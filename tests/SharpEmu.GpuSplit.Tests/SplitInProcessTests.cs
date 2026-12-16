@@ -545,7 +545,7 @@ public sealed unsafe class SplitInProcessTests
         var frame = new byte[600 * 400 * 4];
         frame[^1] = 0xA5;
         backend.Submit(frame, 600, 400);
-        split.Session.SendVideoOptions(new HostVideoOptions { Width = 2560, Height = 1440 });
+        split.Session.SendVideoOptions(new HostVideoOptions { Width = 2560, Height = 1440, FpsLimit = 45 });
         split.Session.SendShaderHeader(0xC0DE_0000, TestSnapshot(0xC0DE_1000, fill: 0x5A));
         split.Session.SendFusedProgram(0xF00D_0000, 0xF00D_1000, 0xF00D_2000, 0xF00D_3000,
             new FusedProgramDescriptor(0x40, 0x80, 12, 0xF00D_4000, [0x10u, 0xAAu]));
@@ -554,6 +554,8 @@ public sealed unsafe class SplitInProcessTests
         Assert.Equal(new[] { "start 1280x720", "hide-splash", "count-shader", "frame 600x400 960000" }, split.Backend.Calls.Take(4));
         Assert.Equal(0xA5, Assert.Single(split.Backend.Frames)[^1]);
         Assert.Equal(2560, split.ConfiguredVideo!.Width);
+        // Protocol 18: the frame limit crosses with the window options.
+        Assert.Equal(45, split.ConfiguredVideo.FpsLimit);
         Assert.Contains(new KeyValuePair<ulong, ulong>(0xC0DE_0000, 0xC0DE_1000), AgcBackendServices.SnapshotShaderHeaders());
         Assert.Contains((0xF00D_0000UL, 0xF00D_1000UL, 0xF00D_2000UL, 0xF00D_3000UL), Gen5ShaderTranslator.SnapshotFusedPrograms(split.Host.AddressSpace!));
 

@@ -29,8 +29,9 @@ public static class GpuRemoteProtocol
     /// 16: <see cref="ShaderHeaderMessage"/> and <see cref="FusedProgramMessage"/> carry the descriptor snapshots the
     /// guest process captured at registration, so the GPU process never reads a descriptor the guest has reused.
     /// 17: native AGC flips: <see cref="GpuRemoteReverseOpcode.FindAgcFlip"/>, <see cref="GpuRemoteReverseOpcode.ReleaseAgcFlip"/>
-    /// and the display buffers' holds in the application block (read by the GPU process's display waits).</remarks>
-    public const uint Version = 17;
+    /// and the display buffers' holds in the application block (read by the GPU process's display waits).
+    /// 18: <see cref="VideoOptionsWire.FpsLimit"/> (the frame limit reaches the GPU process's copy of the options).</remarks>
+    public const uint Version = 18;
 
 }
 

@@ -56,6 +56,11 @@ Revision 17 carries native AGC flips (upstream #1210, `sceAgcDcbSetFlip`'s relea
 display waits read. A revision-16 peer is refused on attach and in the hello exchange; both processes must use
 revision 17.
 
+Revision 18 adds `FpsLimit` to the video options in the start record (upstream #1233), so B's copy of the options
+carries the frame limit (`--fps-limit`, `SHARPEMU_FPS_LIMIT`). A paces flips by it (`FlipPresentableAt`), and B's flip
+pacer already sleeps until that time through `NextFlipPresentTimestamp`. The start record grows from 88 to 96 bytes, so
+a revision-17 peer is refused; both processes must use revision 18.
+
 ### Start
 
 | Record | Fields | Semantics |
