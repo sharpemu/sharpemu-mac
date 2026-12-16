@@ -127,6 +127,8 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         host.Completions.RecordFinished(failed, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory");
         Assert.True(wait.Wait(5000), "The wait for a failed submission did not return.");
         WaitForCompletions(host);
+        // The worker acts on the recorded failure at its next step.
+        host.PollGpuCompletions();
         Assert.NotEqual(0UL, failed);
         Assert.True(host.CompletedSerial >= failed);
         Assert.Equal(1L, host.OutOfMemoryFailures);
