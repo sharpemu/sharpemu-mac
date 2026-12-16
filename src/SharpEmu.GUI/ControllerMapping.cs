@@ -159,24 +159,26 @@ public static class ControllerMapping
 
     public static string? Binding(string? bindings, string element) => Sources(bindings, element).FirstOrDefault();
 
-    public static string Describe(string? bindings, string element)
+    public static string Describe(string? bindings, string element, Func<string, string?>? nameSource = null)
     {
         var sources = Sources(bindings, element).ToArray();
-        return sources.Length == 0 ? DescribeSource(null) : string.Join(" / ", sources.Select(DescribeSource));
+        return sources.Length == 0 ? DescribeSource(null) : string.Join(" / ", sources.Select(source => DescribeSource(source, nameSource)));
     }
 
-    public static string DescribeController(GamepadProfile? profile, string? defaultBindings, string element)
+    /// <param name="nameSource">The backend's readable name for a raw source (GameController's element names on
+    /// macOS); null or a null answer shows the index.</param>
+    public static string DescribeController(GamepadProfile? profile, string? defaultBindings, string element, Func<string, string?>? nameSource = null)
     {
         var device = element switch
         {
-            TouchPadLeft => profile?.TouchPadLeft is { } left ? DescribeSource(left) : null,
-            TouchPadRight => profile?.TouchPadRight is { } right ? DescribeSource(right) : null,
-            _ => Sources(profile?.Bindings ?? defaultBindings, element).Any() ? Describe(profile?.Bindings ?? defaultBindings, element) : null,
+            TouchPadLeft => profile?.TouchPadLeft is { } left ? DescribeSource(left, nameSource) : null,
+            TouchPadRight => profile?.TouchPadRight is { } right ? DescribeSource(right, nameSource) : null,
+            _ => Sources(profile?.Bindings ?? defaultBindings, element).Any() ? Describe(profile?.Bindings ?? defaultBindings, element, nameSource) : null,
         };
         var keys = DescribeProfileKeys(profile, element);
         return device is null ? keys ?? DescribeSource(null)
             : keys is null ? device
-            : $"{device} Â· {keys}";
+            : $"{device} · {keys}";
     }
 
     public static IReadOnlyList<string> KeyElements(string element) => element switch
@@ -420,12 +422,17 @@ public static class ControllerMapping
         }
     }
 
-    public static string DescribeSource(string? source)
+    public static string DescribeSource(string? source, Func<string, string?>? nameSource = null)
     {
         var localization = Localization.Instance;
         if (string.IsNullOrEmpty(source))
         {
             return localization.Get("Options.Controllers.Unbound");
+        }
+
+        if (nameSource?.Invoke(source.TrimEnd('~')) is { Length: > 0 } name)
+        {
+            return source.EndsWith('~') ? localization.Format("Options.Controllers.Source.Inverted", name) : name;
         }
 
         if (source[0] == 'b' && int.TryParse(source.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var button))
@@ -437,7 +444,7 @@ public static class ControllerMapping
             int.TryParse(source.AsSpan(1, dot - 1), NumberStyles.None, CultureInfo.InvariantCulture, out var hat) &&
             int.TryParse(source.AsSpan(dot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var direction))
         {
-            var arrow = direction switch { 1 => "â", 2 => "â", 4 => "â", 8 => "â", _ => direction.ToString(CultureInfo.InvariantCulture) };
+            var arrow = direction switch { 1 => "↑", 2 => "→", 4 => "↓", 8 => "←", _ => direction.ToString(CultureInfo.InvariantCulture) };
             return localization.Format("Options.Controllers.Source.Hat", hat, arrow);
         }
 
@@ -558,10 +565,10 @@ public static class ControllerMapping
         0x22 => "Page Down",
         0x23 => "End",
         0x24 => "Home",
-        0x25 => "â",
-        0x26 => "â",
-        0x27 => "â",
-        0x28 => "â",
+        0x25 => "←",
+        0x26 => "↑",
+        0x27 => "→",
+        0x28 => "↓",
         0x2C => "Print Screen",
         0x2D => "Insert",
         0x2E => "Delete",

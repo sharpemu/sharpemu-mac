@@ -785,7 +785,6 @@
   "Options.Controllers.Device.Desc": "Контроллер или клавиатура, которые управляют контроллером PS5 в играх. Назначения сохраняются для каждой модели контроллера.",
   "Options.Controllers.None": "Контроллер не подключён. Подключите его, чтобы назначить управление.",
   "Options.Controllers.InUse": "Запущенная игра использует контроллеры. Остановите её, чтобы изменить назначения. Мёртвые зоны стиков и настройки мыши по-прежнему можно изменить во внутриигровом меню (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Назначение",
   "Options.Controllers.Mapping.Default": "Назначение по умолчанию",
   "Options.Controllers.Mapping.Custom": "Своё назначение",

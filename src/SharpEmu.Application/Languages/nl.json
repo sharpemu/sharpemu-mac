@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "De controller of het toetsenbord dat in games de PS5-controller bedient. Toewijzingen worden per controllermodel opgeslagen.",
   "Options.Controllers.None": "Er is geen controller aangesloten. Sluit er een aan om de bediening toe te wijzen.",
   "Options.Controllers.InUse": "De actieve game gebruikt de controllers. Stop de game om de toewijzingen te wijzigen. Dode zones van de sticks en muisinstellingen kun je nog steeds wijzigen in het spelmenu (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Toewijzing",
   "Options.Controllers.Mapping.Default": "Standaardtoewijzing",
   "Options.Controllers.Mapping.Custom": "Aangepaste toewijzing",

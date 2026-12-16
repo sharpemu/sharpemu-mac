@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "Der Controller oder die Tastatur, die in Spielen den PS5-Controller steuert. Belegungen werden pro Controller-Modell gespeichert.",
   "Options.Controllers.None": "Kein Controller verbunden. Schließe einen an, um seine Tasten zu belegen.",
   "Options.Controllers.InUse": "Das laufende Spiel verwendet die Controller. Beende es, um ihre Belegung zu ändern. Stick-Totzonen und Mauseinstellungen lassen sich weiterhin im Spielmenü (F3) ändern.",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Belegung",
   "Options.Controllers.Mapping.Default": "Standardbelegung",
   "Options.Controllers.Mapping.Custom": "Eigene Belegung",

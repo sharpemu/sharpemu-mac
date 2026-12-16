@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "게임에서 PS5 컨트롤러를 조작하는 컨트롤러 또는 키보드입니다. 매핑은 컨트롤러 모델별로 저장됩니다.",
   "Options.Controllers.None": "연결된 컨트롤러가 없습니다. 컨트롤러를 연결하면 조작을 매핑할 수 있습니다.",
   "Options.Controllers.InUse": "실행 중인 게임이 컨트롤러를 사용하고 있습니다. 매핑을 바꾸려면 게임을 중지하세요. 스틱 데드존과 마우스 설정은 게임 내 메뉴(F3)에서 계속 바꿀 수 있습니다.",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "매핑",
   "Options.Controllers.Mapping.Default": "기본 매핑",
   "Options.Controllers.Mapping.Custom": "사용자 매핑",

@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "Il controller o la tastiera che comanda il controller PS5 nei giochi. Le mappature vengono salvate per ogni modello di controller.",
   "Options.Controllers.None": "Nessun controller collegato. Collegane uno per mapparne i comandi.",
   "Options.Controllers.InUse": "Il gioco in esecuzione sta usando i controller. Arrestalo per modificarne la mappatura. Le zone morte delle levette e le impostazioni del mouse si possono comunque modificare dal menu di gioco (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Mappatura",
   "Options.Controllers.Mapping.Default": "Mappatura predefinita",
   "Options.Controllers.Mapping.Custom": "Mappatura personalizzata",

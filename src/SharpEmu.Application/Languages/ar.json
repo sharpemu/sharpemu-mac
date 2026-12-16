@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "وحدة التحكم أو لوحة المفاتيح التي تتحكم في وحدة تحكم PS5 داخل الألعاب. تُحفظ التعيينات لكل طراز من وحدات التحكم.",
   "Options.Controllers.None": "لا توجد وحدة تحكم متصلة. صِل واحدة لتعيين عناصر التحكم فيها.",
   "Options.Controllers.InUse": "اللعبة قيد التشغيل تستخدم وحدات التحكم. أوقفها لتغيير تعييناتها. لا يزال بالإمكان تغيير المناطق الميتة للعصي وإعدادات الفأرة من قائمة اللعبة (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "التعيين",
   "Options.Controllers.Mapping.Default": "التعيين الافتراضي",
   "Options.Controllers.Mapping.Custom": "تعيين مخصص",

@@ -94,6 +94,36 @@ Game controllers are read through the GameController framework. The code
 for DualSense lightbar, haptics and adaptive triggers is in
 `src/platforms/macos/SharpEmu.Platform.MacOS/Input/`.
 
+### Controller and keyboard mapping
+
+**Options → Controllers** works on macOS as on Windows and Linux: pick the
+controller the game uses (or keyboard only), rebind any PS5 input by pressing
+the element to use, set stick dead zones, bind the two touch-pad halves, and
+remap the keyboard. Every controller the GameController framework lists is
+offered (DualSense, DualShock 4, Xbox, Switch Pro and the other pads macOS
+supports); a controller it does not recognise does not appear, on the launcher
+page or in the game.
+
+GameController reports logical elements, so a macOS controller is presented in
+a fixed layout: `b0`-`b16` are button A, B, X, Y, L1, R1, L3, R3, the
+Create/Share (options) button, Options (menu), the home button, the touch-pad
+click, the four paddles and the Xbox share button; `a0`-`a3` the sticks (Y grows
+downward), `a4`/`a5` the triggers; `h0` the d-pad. The page shows the names
+GameController gives these elements. A profile is keyed by an identity made from
+the product category, the profile class and the element set (it begins with
+`4743`), so it survives renaming the pad in Bluetooth settings, and two identical
+pads share it.
+
+The settings file is shared with the other platforms: profiles written on
+Windows or Linux (SDL identities and indices) are kept unchanged on a Mac and do
+not apply to its controllers, and the reverse; the keyboard layout and mouse
+settings apply everywhere.
+
+Changes made while a game runs reach it within 50 ms through a small file under
+`user/input-channel/` that the game's sandbox may only read; dead-zone changes
+made in the in-game menu come back to the launcher and are saved. The file is
+removed when the game exits.
+
 Window shortcuts:
 
 | Key | Action |

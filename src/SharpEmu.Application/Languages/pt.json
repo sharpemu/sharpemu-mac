@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "O comando ou o teclado que controla o comando PS5 nos jogos. Os mapeamentos são guardados por modelo de comando.",
   "Options.Controllers.None": "Nenhum comando ligado. Ligue um para mapear os seus controlos.",
   "Options.Controllers.InUse": "O jogo em execução está a usar os comandos. Pare-o para alterar os mapeamentos. As zonas mortas dos manípulos e as opções do rato ainda podem ser alteradas no menu do jogo (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Mapeamento",
   "Options.Controllers.Mapping.Default": "Mapeamento predefinido",
   "Options.Controllers.Mapping.Custom": "Mapeamento personalizado",

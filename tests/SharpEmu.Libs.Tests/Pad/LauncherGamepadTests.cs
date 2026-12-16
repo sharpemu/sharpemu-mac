@@ -1,47 +1,55 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Adapters.Sdl.Input;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Pad;
+using SharpEmu.Platform.MacOS.Input;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Pad;
 
-// The launcher's controller-mapping page is offered only when the composed input backend can serve it; otherwise the
-// page says mapping is unavailable instead of showing an empty controller list.
+// Every launcher input backend serves the controller-mapping page (ILauncherGamepadProvider extends
+// ILauncherControllerMapper), so the page has one code path on every platform and never an "unavailable" state.
 public sealed class LauncherGamepadTests : IDisposable
 {
     public void Dispose() => LauncherGamepad.ResetForTests();
 
     [Fact]
-    public void WithoutAProviderControllerMappingIsUnsupported()
+    public void WithoutAProviderThereIsNoMapper()
     {
         LauncherGamepad.ResetForTests();
 
-        Assert.False(LauncherGamepad.SupportsControllerMapping);
         Assert.Null(LauncherGamepad.ControllerMapper);
     }
 
     [Fact]
-    public void ANavigationOnlyProviderDoesNotSupportControllerMapping()
-    {
-        LauncherGamepad.RegisterProvider(new NavigationOnlyProvider());
-
-        Assert.False(LauncherGamepad.SupportsControllerMapping);
-        Assert.Null(LauncherGamepad.ControllerMapper);
-    }
-
-    [Fact]
-    public void AProviderWithAMapperSupportsControllerMapping()
+    public void TheRegisteredProviderIsTheMapper()
     {
         var provider = new MappingProvider();
         LauncherGamepad.RegisterProvider(provider);
 
-        Assert.True(LauncherGamepad.SupportsControllerMapping);
         Assert.Same(provider, LauncherGamepad.ControllerMapper);
     }
 
-    private class NavigationOnlyProvider : ILauncherGamepadProvider
+    [Theory]
+    [InlineData(typeof(SdlLauncherGamepadProvider))]
+    [InlineData(typeof(MacLauncherGamepadProvider))]
+    public void EveryPlatformProviderMapsControllers(Type provider) =>
+        Assert.True(typeof(ILauncherControllerMapper).IsAssignableFrom(provider));
+
+    [Fact]
+    public void OneControllerRecordAndOneRawInputTypeServeEveryBackend()
+    {
+        // The compile-fix phase left SDL-adapter copies of these; the GUI must see one type per concept.
+        var types = new[] { typeof(SdlLauncherGamepadProvider).Assembly, typeof(MacLauncherGamepadProvider).Assembly, typeof(LauncherGamepad).Assembly }
+            .SelectMany(assembly => assembly.GetTypes())
+            .Where(type => type.Name is nameof(ConnectedController) or nameof(RawControllerInputs))
+            .ToArray();
+        Assert.Equal([typeof(ConnectedController), typeof(RawControllerInputs)], types.OrderBy(type => type.Name).ToArray());
+    }
+
+    private sealed class MappingProvider : ILauncherGamepadProvider
     {
         public void EnsureStarted()
         {
@@ -56,14 +64,10 @@ public sealed class LauncherGamepadTests : IDisposable
         public void Shutdown()
         {
         }
-    }
 
-    private sealed class MappingProvider : NavigationOnlyProvider, ILauncherControllerMapper
-    {
         public bool ListControllers(List<ConnectedController> destination) => true;
 
-        public bool TryReadController(uint controllerId, RawControllerInputs inputs, GamepadProfile? profile,
-            out HostGamepadState state)
+        public bool TryReadController(uint controllerId, RawControllerInputs inputs, GamepadProfile? profile, out HostGamepadState state)
         {
             state = default;
             return false;
@@ -80,5 +84,7 @@ public sealed class LauncherGamepadTests : IDisposable
         public void SetMappings(InputSettings mappings)
         {
         }
+
+        public string? NameSource(uint controllerId, string source) => null;
     }
 }

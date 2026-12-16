@@ -306,7 +306,6 @@
   "Options.Controllers.Device.Desc": "Oyunlarda PS5 kontrolcüsünü yöneten kontrolcü veya klavye. Eşlemeler her kontrolcü modeli için kaydedilir.",
   "Options.Controllers.None": "Bağlı kontrolcü yok. Kontrollerini eşlemek için bir kontrolcü bağlayın.",
   "Options.Controllers.InUse": "Çalışan oyun kontrolcüleri kullanıyor. Eşlemelerini değiştirmek için oyunu durdurun. Çubuk ölü bölgeleri ve fare ayarları oyun içi menüden (F3) değiştirilebilir.",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Eşleme",
   "Options.Controllers.Mapping.Default": "Varsayılan eşleme",
   "Options.Controllers.Mapping.Custom": "Özel eşleme",

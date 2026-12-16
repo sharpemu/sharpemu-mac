@@ -8,44 +8,6 @@ using static SDL.SDL3;
 
 namespace SharpEmu.Adapters.Sdl.Input;
 
-public readonly record struct ConnectedController(uint Id, string Name, string Guid, string? Path, bool IsGamepad);
-
-public sealed class RawControllerInputs
-{
-    public bool[] Buttons { get; private set; } = [];
-
-    public short[] Axes { get; private set; } = [];
-
-    public byte[] Hats { get; private set; } = [];
-
-    public void CopyTo(RawControllerInputs destination)
-    {
-        destination.Resize(Buttons.Length, Axes.Length, Hats.Length);
-        Buttons.CopyTo(destination.Buttons, 0);
-        Axes.CopyTo(destination.Axes, 0);
-        Hats.CopyTo(destination.Hats, 0);
-    }
-
-    public void Resize(int buttons, int axes, int hats)
-    {
-        if (Buttons.Length != buttons)
-        {
-            Buttons = new bool[buttons];
-        }
-
-        if (Axes.Length != axes)
-        {
-            Axes = new short[axes];
-        }
-
-        if (Hats.Length != hats)
-        {
-            Hats = new byte[hats];
-        }
-    }
-}
-
-/// <summary>Cross-platform SDL gamepad polling for launcher navigation.</summary>
 public static unsafe class SdlLauncherGamepad
 {
     private const SDL_InitFlags InitFlags = SDL_InitFlags.SDL_INIT_GAMEPAD;

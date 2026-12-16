@@ -358,7 +358,6 @@
   "Options.Controllers.Device.Desc": "Mängupult või klaviatuur, mis juhib mängudes PS5 mängupulti. Määrangud salvestatakse iga mängupuldi mudeli jaoks.",
   "Options.Controllers.None": "Ühtegi mängupulti pole ühendatud. Ühenda üks, et selle nupud määrata.",
   "Options.Controllers.InUse": "Töötav mäng kasutab mängupulte. Peata see, et nende määranguid muuta. Juhtkangide surnud tsoone ja hiire seadeid saab endiselt muuta mängusisesest menüüst (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Määrang",
   "Options.Controllers.Mapping.Default": "Vaikemäärang",
   "Options.Controllers.Mapping.Custom": "Kohandatud määrang",
