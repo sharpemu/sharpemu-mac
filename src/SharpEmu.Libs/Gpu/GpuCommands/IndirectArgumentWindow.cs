@@ -446,13 +446,14 @@ internal sealed class IndirectArgumentWindow(ICommandStreamHost host)
     }
 }
 
-// CPU faults and explicit command-processor stores affect every guest queue.
-internal sealed class IndirectArgumentWrites
+// CPU faults and explicit command-processor stores affect every guest queue. Public for the extracted backends
+// (ICommandStreamHost.IndirectArgumentWrites); the windows themselves stay internal.
+public sealed class IndirectArgumentWrites
 {
     private IndirectArgumentWindow[] _windows = [];
 
     // Only the interpreter thread registers queues, once on their first indirect packet.
-    public void Register(IndirectArgumentWindow window) => Volatile.Write(ref _windows, [.. _windows, window]);
+    internal void Register(IndirectArgumentWindow window) => Volatile.Write(ref _windows, [.. _windows, window]);
 
     public void Invalidate(ulong address, ulong size)
     {

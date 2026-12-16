@@ -14,6 +14,29 @@ public sealed partial class RenderExecutor
     internal GpuCommands.IndirectArgumentWindow? IndirectArguments { get; set; }
     private readonly List<PendingMark> _argumentWriteRanges = new();
 
+    // Set while this executor records work behind the thread that owns IndirectArguments (a host that defers whole draws and
+    // dispatches to its render thread: CommandStreamTranslation.RunDeferred, DrainPendingDraws). That work is an earlier
+    // writer than the packets the owner has fetched since, never the executing packet itself: its writes end the records
+    // they reach (Invalidate) and the operands fetched later in the generation (NoteWrite), through the window's
+    // thread-safe calls, instead of preserving anything (BeforeShaderWrite belongs to the owner, in stream order).
+    internal bool IndirectArgumentsElsewhere { get; set; }
+
+    private long NoteDeferredWrites(GpuCommands.IndirectArgumentWindow window)
+    {
+        var generation = window.Generation;
+        foreach (var mark in _argumentWriteRanges)
+        {
+            window.Invalidate(mark.Address, mark.Size);
+            window.NoteWrite(mark.Address, mark.Size, generation);
+        }
+
+        var sequence = _recorder.NextSequence();
+        if (sequence != 0)
+            foreach (var mark in _argumentWriteRanges)
+                PendingWrites.Mark(mark.Address, mark.Size, sequence, mark.Kind);
+        return sequence;
+    }
+
     // An operand read can post work to the render thread. Take the writer's sequence only
     // after the read, and publish all its marks together.
     private long PreserveIndirectReads(out bool overlaps)
@@ -35,7 +58,7 @@ public sealed partial class RenderExecutor
             // A previous record can fail during collection, preservation or sequence allocation.
             _argumentWriteRanges.Clear();
             MarkPendingWrites(record, _argumentWriteRanges);
-            record.Sequence = PreserveIndirectReads(out _);
+            record.Sequence = IndirectArgumentsElsewhere ? NoteDeferredWrites(IndirectArguments) : PreserveIndirectReads(out _);
         }
         else
         {
@@ -49,11 +72,11 @@ public sealed partial class RenderExecutor
     {
         if (!record.Skipped && IndirectArguments is { } window)
         {
-            if (record.IndirectArgumentsAddress != 0)
+            if (record.IndirectArgumentsAddress != 0 && !IndirectArgumentsElsewhere)
                 record.FetchedArguments = window.DispatchOperand;
             _argumentWriteRanges.Clear();
             CollectDispatchWrites(record, _argumentWriteRanges);
-            record.Sequence = PreserveIndirectReads(out record.WritesFetchedArguments);
+            record.Sequence = IndirectArgumentsElsewhere ? NoteDeferredWrites(window) : PreserveIndirectReads(out record.WritesFetchedArguments);
         }
         else
         {

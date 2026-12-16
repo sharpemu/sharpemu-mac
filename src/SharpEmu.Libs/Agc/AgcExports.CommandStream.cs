@@ -66,6 +66,12 @@ public static partial class AgcExports
         {
         }
 
+        // Runs every queued item before returning (a synchronous call behind them). A sink that runs items as they are
+        // queued has nothing to do.
+        void RunQueued()
+        {
+        }
+
         void NoteKnownWrite(KnownGpuWrite known, long sequence)
         {
         }
@@ -370,6 +376,11 @@ public static partial class AgcExports
         {
             // The resolution of its program ahead of it, when the host prefetches dispatches.
             public ParallelProgramPrefetch.Job? Job { get; init; }
+
+            // An indirect dispatch whose record the indirect-argument window holds: the command thread waits while it runs,
+            // so the window sees its writes in stream order, with the packet's record still executing
+            // (IndirectArgumentWindow.Executing; RenderExecutor.IndirectArgumentsElsewhere stays false for it).
+            public bool InStreamOrder { get; init; }
         }
 
         private sealed record ResolvedDrawWork(ResolvedDraw Record) : DeferredWork;
@@ -507,6 +518,26 @@ public static partial class AgcExports
 
         public void RunDeferred(DeferredWork work)
         {
+            if (_executor is not { } executor)
+            {
+                RunDeferredWork(work);
+                return;
+            }
+
+            var elsewhere = executor.IndirectArgumentsElsewhere;
+            executor.IndirectArgumentsElsewhere = work is not PendingDispatch { InStreamOrder: true };
+            try
+            {
+                RunDeferredWork(work);
+            }
+            finally
+            {
+                executor.IndirectArgumentsElsewhere = elsewhere;
+            }
+        }
+
+        private void RunDeferredWork(DeferredWork work)
+        {
             switch (work)
             {
                 case DeferredDraw deferred:
@@ -611,6 +642,10 @@ public static partial class AgcExports
 
         public bool HasPendingDraws => _pendingDraws.Count != 0;
 
+        // Whether a dispatch or draw the executor recorded behind this thread still has to write these bytes
+        // (RenderExecutor.PendingWrites, marked when the record is made and released when it has been recorded).
+        public bool HasPendingRecordedWrite(ulong address, ulong size) => _executor?.PendingWrites.HasPending(address, size) == true;
+
         public int PendingDrawCount => _pendingDraws.Count;
 
         private bool _draining;
@@ -684,6 +719,9 @@ public static partial class AgcExports
             }
 
             _draining = true;
+            // The drained draws come before the packet being interpreted (RenderExecutor.IndirectArgumentsElsewhere).
+            var elsewhere = _executor?.IndirectArgumentsElsewhere ?? false;
+            if (_executor is not null) _executor.IndirectArgumentsElsewhere = true;
             try
             {
                 DrainPendingDrawsCore();
@@ -691,6 +729,7 @@ public static partial class AgcExports
             finally
             {
                 _draining = false;
+                if (_executor is not null) _executor.IndirectArgumentsElsewhere = elsewhere;
             }
         }
 
@@ -1105,9 +1144,16 @@ public static partial class AgcExports
                         ? parallel.SubmitCompute(snapshot, _dispatchesCrossDispatches ? sink.DispatchGate : sink.Gate,
                             dispatchInitiator & ~RenderExecutor.DispatchMayOverlapBit, endX, endY, endZ, indirectArgumentsAddress != 0)
                         : null;
+                    // The window holds this packet's record (IndirectArgumentWindow.Fetch registered it): the dispatch may
+                    // overwrite it, and only the owner, in stream order, can keep the operand the packet fetched. Run it
+                    // here and now; any other dispatch runs behind, an earlier writer as far as the window goes.
+                    var inStreamOrder = indirectArgumentsAddress != 0 && IndirectArguments is { } window &&
+                        window.Executing.Address == indirectArgumentsAddress && window.Overlaps(indirectArgumentsAddress, (ulong)window.Executing.Size);
                     sink.EnqueueDeferredDispatch(
-                        new PendingDispatch(submitId, state, snapshot, endX, endY, endZ, dispatchInitiator, indirectArgumentsAddress) { Job = job },
+                        new PendingDispatch(submitId, state, snapshot, endX, endY, endZ, dispatchInitiator, indirectArgumentsAddress)
+                            { Job = job, InStreamOrder = inStreamOrder },
                         hasJob: job is not null);
+                    if (inStreamOrder) sink.RunQueued();
                     return;
                 }
 

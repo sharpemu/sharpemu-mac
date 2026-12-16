@@ -125,8 +125,11 @@ public interface ICommandStreamHost
 {
     ICpuMemory Memory { get; }
 
-    internal IndirectArgumentWrites? IndirectArgumentWrites => null;
-    internal bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
+    // The indirect-argument window (IndirectArgumentWindow): a host that returns a tracker keeps the operand an indirect
+    // packet fetched when its own shader overwrites the record. Public so an extracted backend can take part.
+    IndirectArgumentWrites? IndirectArgumentWrites => null;
+    // The record's bytes as the CPU holds them, without waiting for GPU work; false when the host cannot tell.
+    bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
 
     IRenderHost? RenderHost => this as IRenderHost;
 
