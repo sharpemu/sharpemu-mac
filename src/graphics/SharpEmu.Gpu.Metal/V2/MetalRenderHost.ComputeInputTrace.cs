@@ -22,7 +22,9 @@ internal sealed partial class MetalRenderHost
     internal sealed class ComputeInputTraceSettings
     {
         public readonly HashSet<ulong> TraceHashes;
-        public readonly List<ulong> WatchAddresses;
+        // Immutable: one settings object (ComputeTraceConfigured) is shared by every host; a host keeps the watches a
+        // user-data watch adds in its own list (_computeTraceWatches).
+        public readonly IReadOnlyList<ulong> WatchAddresses;
         public readonly (ulong Hash, int High, int Low) WatchUserData;
 
         public ComputeInputTraceSettings(string? traceHashes, string? watchAddresses, string? watchUserData)
@@ -84,6 +86,9 @@ internal sealed partial class MetalRenderHost
     private ulong _watchPreviousHash;
     private ulong _watchPreviousShader;
     private long _watchDispatches;
+    // This host's watches: the settings' addresses, then those its user-data watch added (TraceComputeInputsLocked).
+    private List<ulong> _computeTraceWatches = [];
+    private ComputeInputTraceSettings? _computeTraceWatchesOf;
 
     public void TraceComputeInputs(in ShaderStageResources stage, ulong indirectArguments, uint groupsX, uint groupsY, uint groupsZ)
     {
@@ -104,7 +109,13 @@ internal sealed partial class MetalRenderHost
         ulong indirectArguments, uint groupsX, uint groupsY, uint groupsZ)
     {
         var output = ComputeTraceOutput;
-        var watches = settings.WatchAddresses;
+        if (!ReferenceEquals(_computeTraceWatchesOf, settings))
+        {
+            _computeTraceWatches = [.. settings.WatchAddresses];
+            _computeTraceWatchesOf = settings;
+        }
+
+        var watches = _computeTraceWatches;
         if (program.Hash == settings.WatchUserData.Hash && stage.Resources.UserData is { } watchedUserData &&
             Math.Max(settings.WatchUserData.High, settings.WatchUserData.Low) < watchedUserData.Length && watches.Count < 64)
         {
