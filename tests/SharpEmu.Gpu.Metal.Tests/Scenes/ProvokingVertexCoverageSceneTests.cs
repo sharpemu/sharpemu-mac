@@ -135,11 +135,11 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
 
     // The same reads of memory a dispatch writes, but through its global_store_dword (a raw pointer, no V#): an indexed
     // draw's indices, an indirect draw's record and an indexed indirect draw's record.
-    // Open (port-twins.md round 4): the three last-mode rows read the bytes from before the dispatch (nothing drawn) and
-    // the first-mode rows pass. The dispatch's device-address range is planned and written (0x1000000 bytes from the
-    // pointer) and is noted at its bind like a V# store; with SHARPEMU_METAL_V2_CONSERVATIVE_READS=1 all six pass, so the
-    // CPU read runs after the note but the host's answer for it does not see that 16 MiB write.
-    [Theory(Skip = "Open: a CPU read misses a dispatch's noted device-address write (port-twins.md round 4); fails on the device.")]
+    // The last mode reads these bytes on the CPU in stream order. The dispatch's 16 MiB device-address range (from the
+    // pointer) widened its V# store's record, noted just before in the same bind, but not the span MetalGpuWriteRanges.MayCover
+    // answers from, so before the fix the three last-mode rows read the bytes from before the dispatch (nothing drawn).
+    // The first mode reads them on the GPU, ordered by the command buffer, and passed either way.
+    [Theory]
     [InlineData(false, 0)]
     [InlineData(true, 0)]
     [InlineData(false, 1)]
