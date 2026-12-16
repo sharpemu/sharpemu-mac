@@ -36,6 +36,29 @@ public sealed unsafe partial class MetalImageAliasTests
         Assert.False(rig.Cache.GetImage(identifier).SupportsViewType(request.View));
     }
 
+    // Null descriptors (upstream 3b5896ee4): a storage binding's placeholder is its own, so a store through it never
+    // reaches the texel a sampled or depth-compare null of the same format reads; each role finds its placeholder again.
+    [Fact]
+    public void NullStoragePlaceholdersAreKeptApartFromSampledOnes()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        ResourceSlotIdentifier Find(bool storage, bool depthCompare = false)
+        {
+            var request = ImageRequestBuilders.NullTexture(new ShaderImageShape(
+                Volume: false, Arrayed: false, Cube: false, Storage: storage, DynamicMip: false,
+                NumericClass: TextureNumericClass.Float, DepthCompare: depthCompare));
+            return rig.Cache.FindImage(ref request);
+        }
+
+        var sampled = Find(storage: false);
+        var storage = Find(storage: true);
+        Assert.NotEqual(sampled, storage);
+        Assert.Equal(sampled, Find(storage: false));
+        Assert.Equal(storage, Find(storage: true));
+        Assert.NotEqual(storage, Find(storage: false, depthCompare: true));
+    }
+
     private static ImageRequest VolumeViewOfTexture(ulong address)
     {
         var request = Rig.Request(address, 64, ImageRole.Texture);

@@ -27,6 +27,13 @@ public sealed partial class MetalImageTransferTests
         "rgba16f 4kb full chain 2 layers",
         "rg32 64kb full chain",
         "rgba32f 4kb full chain",
+        "rgba8 256b colour target",
+        "rg32 256b colour target 2 layers",
+        "rgba8 4kb display xor 2 layers pbx",
+        "rgba16f 64kb display xor full chain pbx",
+        "rgba32f 4kb standard xor full chain 3 layers pbx",
+        "rg32 4kb standard xor",
+        "rgba8 64kb display xor 3 mips pbx",
     };
 
     // Elements under a dword go one pass on the way in only: the writeback merges
@@ -38,6 +45,9 @@ public sealed partial class MetalImageTransferTests
         "r16f 64kb 3 mips into the tail",
         "r8 render target",
         "r16 render target",
+        "r8 4kb display xor full chain pbx",
+        "rg8 64kb display xor 2 layers pbx",
+        "r16 4kb standard xor full chain pbx",
     };
 
     private static ImageDescription TextureTileCase(string name) => name switch
@@ -72,6 +82,27 @@ public sealed partial class MetalImageTransferTests
             200, 120, 1, 1, GuestTileMode.RenderTarget),
         "r16 render target" => Color2D(GuestPixelFormat.Bits16UNorm, GpuFormat.R16Unorm,
             160, 72, 1, 1, GuestTileMode.RenderTarget),
+        // TLOU Part I's 256-byte swizzled colour targets and its XOR tile modes, some with a pipe-bank XOR.
+        "rgba8 256b colour target" => Color2D(GuestPixelFormat.Bits8_8_8_8UNorm, GpuFormat.R8G8B8A8Unorm,
+            72, 40, 1, 1, GuestTileMode.Standard256B),
+        "rg32 256b colour target 2 layers" => Color2D(GuestPixelFormat.Bits32_32UInt, GpuFormat.R32G32Uint,
+            40, 24, 1, 2, GuestTileMode.Standard256B),
+        "rgba8 4kb display xor 2 layers pbx" => Color2D(GuestPixelFormat.Bits8_8_8_8UNorm, GpuFormat.R8G8B8A8Unorm,
+            128, 72, 1, 2, GuestTileMode.Display4KBXor, 0xa00),
+        "rgba16f 64kb display xor full chain pbx" => Color2D(GuestPixelFormat.Bits16_16_16_16Float, GpuFormat.R16G16B16A16Sfloat,
+            256, 128, 9, 1, GuestTileMode.Display64KBXor, 0x5a00),
+        "rgba32f 4kb standard xor full chain 3 layers pbx" => Color2D(GuestPixelFormat.Bits32_32_32_32Float, GpuFormat.R32G32B32A32Sfloat,
+            64, 64, 7, 3, GuestTileMode.Standard4KBXor, 0x300),
+        "rg32 4kb standard xor" => Color2D(GuestPixelFormat.Bits32_32UInt, GpuFormat.R32G32Uint,
+            96, 40, 1, 1, GuestTileMode.Standard4KBXor),
+        "rgba8 64kb display xor 3 mips pbx" => Color2D(GuestPixelFormat.Bits8_8_8_8UNorm, GpuFormat.R8G8B8A8Unorm,
+            512, 256, 3, 1, GuestTileMode.Display64KBXor, 0xff00),
+        "r8 4kb display xor full chain pbx" => Color2D(GuestPixelFormat.Bits8UNorm, GpuFormat.R8Unorm,
+            128, 128, 8, 1, GuestTileMode.Display4KBXor, 0x700),
+        "rg8 64kb display xor 2 layers pbx" => Color2D(GuestPixelFormat.Bits8_8UNorm, GpuFormat.R8G8Unorm,
+            300, 200, 1, 2, GuestTileMode.Display64KBXor, 0xf00),
+        "r16 4kb standard xor full chain pbx" => Color2D(GuestPixelFormat.Bits16UNorm, GpuFormat.R16Unorm,
+            96, 80, 7, 1, GuestTileMode.Standard4KBXor, 0x100),
         _ => throw new ArgumentOutOfRangeException(nameof(name)),
     };
 

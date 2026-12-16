@@ -39,6 +39,61 @@ internal sealed partial class MetalRenderHost
     // Records are read again after this many submissions, so a rewritten record gets its new texture.
     private const ulong HeapRevalidationSerials = 16;
 
+    // SHARPEMU_METAL_V2_HEAP_EPOCH=0 compares a view only every HeapRevalidationSerials submissions. Otherwise a view is
+    // compared again at the next draw that names it whenever guest memory may have changed under it since its last
+    // compare: a guest submission began (CPU stores before it), a guest-label wait or rewind passed (CPU stores it
+    // signals), or a command write or transfer landed on the records the views hold. So a record the guest rewrites
+    // between two draws resolves for the later draw instead of reading the old texture, or null, for up to 16
+    // submissions. Record bytes a shader leaves on the GPU are still not seen.
+    internal static readonly bool HeapEpochConfigured =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_EPOCH") != "0";
+
+    // Tests set it.
+    internal bool HeapEpochEnabled { get; set; } = HeapEpochConfigured;
+
+    // Worker: advances where guest memory under the heaps may have changed.
+    private long _heapMemoryEpoch;
+
+    // The records the held views reach, as one sorted union: a command write overlaps it exactly when it overlaps some
+    // view's records. Rebuilt before the next query after a view is added, moved or released.
+    private readonly SharpEmu.HLE.GpuMemory.SpanSet _heapSpans = new();
+    private bool _heapSpansDirty;
+
+    // Tests: compares of a view because its epoch was old.
+    internal long HeapEpochRevalidations { get; private set; }
+
+    internal void NoteHeapMemoryChanged() => _heapMemoryEpoch++;
+
+    // Worker: a command write or transfer of the stream landed on these bytes.
+    private void NoteHeapStreamWrite(ulong address, ulong size)
+    {
+        if (!HeapEpochEnabled || _heapRegionEntries.Count == 0)
+        {
+            return;
+        }
+
+        if (_heapSpansDirty)
+        {
+            _heapSpansDirty = false;
+            _heapSpans.Clear();
+            foreach (var region in _heapRegionEntries.Keys)
+            {
+                var heap = region.Heap;
+                var bytes = (ulong)region.View.Records * Math.Max(heap.Stride, heap.DescriptorBytes);
+                if (heap.Base != 0 && bytes != 0 && bytes <= ulong.MaxValue - heap.Base)
+                {
+                    _heapSpans.Add(heap.Base, bytes);
+                }
+            }
+        }
+
+        size = Math.Min(size, ulong.MaxValue - address);
+        if (size != 0 && !_heapSpans.IsEmpty && _heapSpans.Overlaps(address, size))
+        {
+            _heapMemoryEpoch++;
+        }
+    }
+
     // A heavy frame can take hundreds of submissions. Views stay resident across frames so a once-per-frame pass can read
     // them before the next completed submission resolves any missing entries.
     private const ulong HeapIdleSerials = 256;
@@ -75,6 +130,10 @@ internal sealed partial class MetalRenderHost
     {
         public readonly List<HeapEntry> Order = [];
         public ulong ValidatedSerial;
+        public long ValidatedEpoch = -1;
+        // The heap bytes the span union holds for the view.
+        public ulong SpanBase;
+        public uint SpanRecords;
         public ulong CurrentSerial = ulong.MaxValue;
         public long CurrentBinding = -1;
         public long CurrentImageSet = -1;
@@ -244,8 +303,21 @@ internal sealed partial class MetalRenderHost
             // Only a view some draw reads is compared with the guest's records: an idle view's memory may hold anything,
             // and is read again when a draw comes back to it. A run that moved to this heap is compared now: the records
             // that are the same textures at the new address keep their elements.
-            if (moved || serial - entries.ValidatedSerial >= HeapRevalidationSerials)
+            if (entries.SpanBase != region.Heap.Base || entries.SpanRecords != region.View.Records)
             {
+                entries.SpanBase = region.Heap.Base;
+                entries.SpanRecords = region.View.Records;
+                _heapSpansDirty = true;
+            }
+
+            var stale = HeapEpochEnabled && entries.ValidatedEpoch != _heapMemoryEpoch;
+            if (moved || stale || serial - entries.ValidatedSerial >= HeapRevalidationSerials)
+            {
+                if (stale && !moved)
+                {
+                    HeapEpochRevalidations++;
+                }
+
                 RevalidateHeapRegion(entries, serial);
             }
 
@@ -284,8 +356,9 @@ internal sealed partial class MetalRenderHost
         _heapEntries[(slot, index)] = entry;
         if (!_heapRegionEntries.TryGetValue(region, out var entries))
         {
-            entries = new HeapRegionEntries { ValidatedSerial = SubmissionSerial };
+            entries = new HeapRegionEntries { ValidatedSerial = SubmissionSerial, ValidatedEpoch = _heapMemoryEpoch };
             _heapRegionEntries.Add(region, entries);
+            _heapSpansDirty = true;
         }
 
         var position = entries.Order.Count;
@@ -308,6 +381,7 @@ internal sealed partial class MetalRenderHost
         var sampler = region.Heap.Sampler;
         if (_heapRegionEntries.Remove(region, out var entries))
         {
+            _heapSpansDirty = true;
             foreach (var entry in entries.Order)
             {
                 _heapEntries.Remove((entry.Slot, entry.Index));
@@ -402,6 +476,7 @@ internal sealed partial class MetalRenderHost
         }
 
         entries.ValidatedSerial = serial;
+        entries.ValidatedEpoch = _heapMemoryEpoch;
         Span<uint> words = stackalloc uint[8];
         foreach (var entry in entries.Order.ToArray())
         {

@@ -18,6 +18,8 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// </summary>
 public sealed partial class MetalImageTransferTests(ITestOutputHelper output)
 {
+    private const int XorTilerCaseCount = 20 + 20 + 15 + 20;
+
     [Fact]
     public void TilerSourcesCoverEveryKindDirectionAndElementSize()
     {
@@ -44,8 +46,8 @@ public sealed partial class MetalImageTransferTests(ITestOutputHelper output)
             }
         }
 
-        // Ten kinds take all five element sizes; Depth64KB stops at eight bytes.
-        Assert.Equal(2 * (10 * 5 + 4), variants);
+        // Fourteen kinds take all five element sizes (the four XOR kinds included); Depth64KB stops at eight bytes.
+        Assert.Equal(2 * (14 * 5 + 4), variants);
         var conversions = MetalTilerShaders.CreateConversionLibrary();
         foreach (var name in new[]
                  {
@@ -62,8 +64,10 @@ public sealed partial class MetalImageTransferTests(ITestOutputHelper output)
     public void CpuTwinCasesCoverEveryKindAndElementSize()
     {
         var cases = MetalTilerCases.All().ToList();
-        // The last ten are the GCN 1D-thin kind's (one per element size and direction).
-        Assert.Equal(44 + 39 + 9 + 15 + 10, cases.Count);
+        // The last ten are the GCN 1D-thin kind's (one per element size and direction). The XOR kinds add
+        // blocks and tails (4 kinds x 5 sizes each), thin layers (3 x 5) and the pipe-bank cases (4 x 5).
+        Assert.Equal(XorTilerCaseCount + 44 + 39 + 9 + 15 + 10, cases.Count);
+        Assert.Equal(4 * 5, cases.Count(tilerCase => tilerCase.Transfer.PipeBankXor != 0));
         Assert.All(cases, tilerCase => Assert.Equal((int)tilerCase.Transfer.TiledSize, tilerCase.Tiled.Length));
     }
 
@@ -154,7 +158,7 @@ public sealed partial class MetalImageTransferTests(ITestOutputHelper output)
         }
 
         output.WriteLine($"tiler cases={cases}");
-        Assert.Equal(44 + 39 + 9 + 15 + 10, cases);
+        Assert.Equal(XorTilerCaseCount + 44 + 39 + 9 + 15 + 10, cases);
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 

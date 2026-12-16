@@ -32,7 +32,7 @@ internal struct MetalDepthConversionLayout
     public ulong TargetSliceStride;
 }
 
-// The 13 dwords every block-copy kernel reads; the MSL TileArgs struct, field for field.
+// The 15 dwords every block-copy kernel reads; the MSL TileArgs struct, field for field.
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 internal struct MetalTileArguments
 {
@@ -50,6 +50,7 @@ internal struct MetalTileArguments
     public uint TailY;
     public uint Tail;
     public uint BaseY;
+    public uint PipeBankXor;
 }
 
 // The MSL RepackArgs struct.
@@ -644,6 +645,15 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             }
         }
 
+        // The pipe-bank XOR is the low bits of a 256-byte aligned base address (an XOR tile mode keeps it there), so
+        // it moves whole elements and whole dwords inside one block; anything else is not an address the GPU forms.
+        if (transfer.PipeBankXor != 0 && ((transfer.PipeBankXor & 0xffu) != 0 || transfer.PipeBankXor >= block.BlockSize))
+        {
+            throw GpuFatal.Fatal(
+                $"The tile transfer pipe-bank XOR is not a block-internal multiple of 256 bytes: kind={(uint)transfer.Kind} " +
+                $"pipeBankXor=0x{transfer.PipeBankXor:x} blockSize={block.BlockSize}.");
+        }
+
         var alignment = Math.Min(transfer.BytesPerElement, 4u);
         if (((transfer.LinearOffset | transfer.TiledOffset | pitchBytes | sliceBytes) & (alignment - 1u)) != 0)
         {
@@ -675,6 +685,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             TailY = transfer.TailY,
             Tail = transfer.Tail ? 1u : 0u,
             BaseY = transfer.BaseY,
+            PipeBankXor = transfer.PipeBankXor,
         };
     }
 

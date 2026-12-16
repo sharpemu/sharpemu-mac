@@ -142,7 +142,8 @@ internal sealed partial class MetalImageTransfer
         {
             if (plan.Tiles.Count != 1) return false;
             var tile = plan.Tiles[0];
-            if (tile.Tail || tile.BaseY != 0 || tile.SurfaceZ != 0 || tile.TiledOffset != 0 ||
+            // The fused alias kernel addresses elements without a pipe-bank XOR.
+            if (tile.Tail || tile.BaseY != 0 || tile.SurfaceZ != 0 || tile.TiledOffset != 0 || tile.PipeBankXor != 0 ||
                 tile.Width != width || tile.Height != height || tile.Depth != 1 ||
                 tile.TiledSize != description.Data.Size ||
                 (tile.TiledWidth != 0 && tile.TiledWidth != width) ||

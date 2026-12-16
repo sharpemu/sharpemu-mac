@@ -182,7 +182,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// <summary>The staged guest ranges whose page watches and invalidations share this cache's hooks.</summary>
     public MetalStagedRangeCache? StagedRanges { get; set; }
     private readonly SortedDictionary<ulong, SurfaceMetadata> _surfaceMetadata = new();
-    private readonly Dictionary<(GpuFormat Format, bool Volume), ResourceSlotIdentifier> _nullImages = new();
+    private readonly Dictionary<(GpuFormat Format, bool Volume, bool Storage), ResourceSlotIdentifier> _nullImages = new();
 
     // Evicted images whose Metal objects a recorded submission still names.
     private readonly List<(ulong Serial, MetalCachedImage Image)> _retiring = new();
@@ -2690,13 +2690,16 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
     }
 
-    // A descriptor with no memory still needs something to bind; one 1x1 image per format serves.
+    // A descriptor with no memory still needs something to bind; one 1x1 image per format serves. Storage bindings get
+    // their own (upstream 3b5896ee4): a shader's store through a null storage descriptor must not reach the texel a
+    // sampled or depth-compare null descriptor reads (a depth-compare view takes no zero swizzle).
     private ResourceSlotIdentifier GetNullImage(in ImageRequest request)
     {
         var format = request.Description.PixelFormat;
         // A volume's binding takes a volume: Metal has no 3D view of a flat texture.
         var volume = request.View.Type == GpuImageViewType.Type3D;
-        if (_nullImages.TryGetValue((format, volume), out var found) && _slots.TryGet(found) is not null)
+        var storage = request.Role == ImageRole.StorageImage || (request.View.Usage & GpuImageUsage.StorageBit) != 0;
+        if (_nullImages.TryGetValue((format, volume, storage), out var found) && _slots.TryGet(found) is not null)
         {
             return found;
         }
@@ -2712,9 +2715,9 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         description.Samples = 1;
         description.TileMode = GuestTileMode.Linear;
         description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = description.BytesPerBlock, Pitch = 1, Height = 1 };
-        var imageIdentifier = InsertImage(description);
+        var imageIdentifier = InsertImage(description, role: storage ? ImageRole.StorageImage : ImageRole.Texture);
         _slots[imageIdentifier].RefreshComplete();
-        _nullImages[(format, volume)] = imageIdentifier;
+        _nullImages[(format, volume, storage)] = imageIdentifier;
         return imageIdentifier;
     }
 
@@ -4121,6 +4124,47 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         _unpublishedLinearWrites.Clear();
+    }
+
+    // Upstream 4c7d4b550 "[GPU] Keep small linear image readbacks current" (SmallLinearReadbackBytes): a linear image of
+    // at most 256 bytes is a word or a small block the guest CPU polls (a counter, a constants block a shader filled),
+    // and it may poll it with no end-of-pipe label in between, so it is published at the end of every guest
+    // submission too, as upstream reads such an image back on every collection pass after the submission.
+    internal const ulong SmallLinearPublishBytes = 256;
+
+    private readonly List<MetalCachedImage> _smallLinearPublishScratch = [];
+
+    /// <summary>
+    /// Writes back the small linear images (<see cref="SmallLinearPublishBytes"/> or less) the GPU wrote since the last
+    /// publication; the command stream runs it after every completed guest submission. Larger linear images keep
+    /// waiting for an end-of-pipe write (<see cref="PublishLinearGpuWrites"/>) or a host read.
+    /// </summary>
+    public int PublishSmallLinearGpuWrites()
+    {
+        using var held = _lock.Hold();
+        if (_unpublishedLinearWrites.Count == 0)
+        {
+            return 0;
+        }
+
+        var small = _smallLinearPublishScratch;
+        foreach (var image in _unpublishedLinearWrites)
+        {
+            if (image.Description.Data.Size <= SmallLinearPublishBytes)
+            {
+                small.Add(image);
+            }
+        }
+
+        foreach (var image in small)
+        {
+            _unpublishedLinearWrites.Remove(image);
+            WriteBackToGuest(image, MetalWritebackCause.HostRead);
+        }
+
+        var published = small.Count;
+        small.Clear();
+        return published;
     }
 
     /// <summary>Writes every GPU-modified image back, then lets the CPU read guest memory.</summary>

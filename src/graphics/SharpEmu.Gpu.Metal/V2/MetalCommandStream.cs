@@ -79,6 +79,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             // for it (Demon's Souls begins ~190 submissions a frame).
             PostOrderingToWorker(() =>
             {
+                NoteHeapMemoryChanged();
                 NoteLabelStagedReadsSubmission();
                 NativeOcclusionBeginQueue(queueId);
                 CommitCoalescedIfOverdue();
@@ -88,12 +89,26 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         DrainDraws();
+        NoteHeapMemoryChanged();
         NoteLabelStagedReadsSubmission();
         NativeOcclusionBeginQueue(queueId);
         _submissionsStarted++;
         CommitCoalescedIfOverdue();
         _ = EnsureCommandBuffer();
         _translation!.BeginSubmission(queueId, submissionId, geometrySnapshots, CommandStream.GetInterpreter(queueId));
+    }
+
+    // A label wait or rewind the guest CPU orders its stores against: heap records it wrote before are compared again at
+    // the next draw that names their view.
+    void ICommandStreamHost.NoteGuestOrderPoint()
+    {
+        if (OnCommandThread)
+        {
+            PostOrderingToWorker(NoteHeapMemoryChanged);
+            return;
+        }
+
+        NoteHeapMemoryChanged();
     }
 
     void ICommandStreamHost.Flush()
@@ -658,7 +673,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         var drained = _translation is { HasPendingDraws: true };
         DrainDraws();
-        var collected = _imageCache.Collect();
+        // Before the collection, which may release one of them.
+        var published = _imageCache.PublishSmallLinearGpuWrites() != 0;
+        var collected = _imageCache.Collect() || published;
         _translation?.Prefetch?.NoteCollect(effect: drained || collected);
     }
 
