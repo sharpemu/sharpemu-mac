@@ -57,6 +57,11 @@ public sealed class Gen5MslMrtzExportTests(ITestOutputHelper output)
     // UINT16_ABGR: stencil in X[23:16].
     [InlineData(Gen5ColorExportFormat.Uint16Abgr, 0x3u, Compressed, 0x00A51234u, 0xA5u)]
     [InlineData(null, 0x3u, Compressed, 0x00A51234u, 0xA5u)]
+    // COMPR enables are per VGPR (RDNA2 ISA, EXP fields: "COMPR==1: export half-dword enable. Valid values are
+    // 0x0,3,c,f; [0] enables VSRC0 : R,G from one VGPR"). EN bit 0 alone therefore still enables the stencil half
+    // of VSRC0 (upstream 3b5896ee4 gates it on bit 1 only and drops it), and VSRC1 alone (0xC) carries no stencil.
+    [InlineData(Gen5ColorExportFormat.Uint16Abgr, 0x1u, Compressed, 0x00A51234u, 0xA5u)]
+    [InlineData(Gen5ColorExportFormat.Uint16Abgr, 0xCu, Compressed, 0x00A51234u, EncoderReference)]
     // 32_R carries no stencil, and a disabled Y channel exports none: the reference stays.
     [InlineData(Gen5ColorExportFormat.R32, 0xFu, 0u, 0x1A5u, EncoderReference)]
     [InlineData(Gen5ColorExportFormat.Abgr32, 0x1u, 0u, 0x1A5u, EncoderReference)]
