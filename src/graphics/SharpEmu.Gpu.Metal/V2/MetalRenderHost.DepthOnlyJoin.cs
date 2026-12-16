@@ -163,7 +163,7 @@ internal sealed partial class MetalRenderHost
     // whole space): a copy over one of them landed there, the open encoder ended first, which is
     // all a draw continuing the pass gets as well. What a join can still skip are the copies that
     // ordering did not cover: those held since, or all of them when copies land at encoder
-    // boundaries (bind time then orders none). Only one of those over a range the program reaches
+    // boundaries (bind time then orders them only under an open encoder). Only one of those over a range the program reaches
     // refuses the join. The TBDR line's join_device_ranges=[cleared,overlap,unordered] counts the
     // device-address stages a join checked: let through, refused for a copy over a range, refused
     // with no ordered ranges. SHARPEMU_METAL_V2_JOIN_DEVICE_RANGES=0 refuses them all again.
@@ -212,7 +212,8 @@ internal sealed partial class MetalRenderHost
     {
         // Copies are only appended until they land, and landing them starts a new epoch: in the
         // same epoch the copies held at the start were there for every range's check. Held to
-        // encoder boundaries instead, no copy was checked at all.
+        // encoder boundaries instead, bind time checked them only if an encoder was open then
+        // (HeldCopiesOrderBeforeBinds), so the join checks every held copy again.
         if (!LabelsAtCommit || stage.DeviceRangesEpoch != _labelScanEpoch)
         {
             stage.DeviceRangesEpoch = _labelScanEpoch;

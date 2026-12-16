@@ -104,6 +104,7 @@ internal sealed partial class MetalRenderHost
                 return false;
             }
 
+            OrderAfterCompletionStores(source, size);
             FlushGpuWrites(source, size, MetalWritebackCause.GuestCopy);
             OrderAfterDeferredCopies(source, size, LabelLandCause.Transfer);
             (sourceBuffer, sourceOffset, destinationBuffer, destinationOffset) = (origin.Buffer, origin.Offset, gds, destination);
@@ -116,6 +117,7 @@ internal sealed partial class MetalRenderHost
                 return false;
             }
 
+            _imageCache.PublishStencilPlanesUnderGpuWrite(destination, size);
             OrderAfterDeferredCopies(destination, size, LabelLandCause.Transfer);
             (sourceBuffer, sourceOffset, destinationBuffer, destinationOffset) = (gds, source, target.Buffer, target.Offset);
         }

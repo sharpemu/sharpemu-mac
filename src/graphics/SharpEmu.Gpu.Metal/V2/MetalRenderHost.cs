@@ -466,9 +466,43 @@ internal sealed partial class MetalRenderHost :
         return _commandBuffer;
     }
 
+    // Stores a recorded dispatch made into a staged copy of the bytes count too: they reach guest memory only when the
+    // open encoder ends (EncodeStagedStores), so a window view bound by the next dispatch of the same encoder read the
+    // bytes from before them.
+    bool IMetalImageCacheOwner.HeldWritesTouch(ulong address, ulong size) =>
+        (_deferredLabelCopies.Count != 0 && DeferredLabelCopiesTouch(address, size)) || DeferredFillsOver(address, size) ||
+        (_stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(address, size));
+
+    private long _windowViewOrderFailures;
+    private int _windowViewOrderFailureLogged;
+
+    /// <summary>Window views bound over a held GPU write that did not land ahead of the bind.</summary>
+    internal long TakeWindowViewOrderFailures() => Interlocked.Exchange(ref _windowViewOrderFailures, 0);
+
+    void IMetalImageCacheOwner.NoteWindowViewOverHeldWrite(ulong address, ulong size)
+    {
+        Interlocked.Increment(ref _windowViewOrderFailures);
+        if (Interlocked.Exchange(ref _windowViewOrderFailureLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A texture that reads guest memory in place was bound before a held GPU write into its " +
+                $"bytes landed, so it reads the bytes from before the write: range=0x{address:X16}+0x{size:X} " +
+                $"held_copies={_deferredLabelCopies.Count} held_fills={_deferredFills.Count} serial={_submissionSerial}. " +
+                $"Later ones are counted only (TakeWindowViewOrderFailures).");
+        }
+    }
+
+    /// <summary>Test seam: every transient ring as if full, so the next reservation wraps (MetalGuestMemory.FillRingsForTest).</summary>
+    internal void FillTransientRingsForTest() => _guestMemory.FillRingsForTest();
+
     // Everything the cache and the transfers encode needs the encoders closed first.
-    void IMetalImageCacheOwner.LandHeldCopies(ulong address, ulong size) =>
+    void IMetalImageCacheOwner.LandHeldCopies(ulong address, ulong size)
+    {
         OrderAfterDeferredCopies(address, size, LabelLandCause.Image);
+        OrderAfterStagedStores(address, size);
+    }
+
+    void IMetalImageCacheOwner.NoteUploadFromGuest(ulong address, ulong size) => NoteUploadOverCompletionStores(address, size);
 
     IMetalSubmissionContext IMetalImageCacheOwner.BeginTransfer(MetalTransferCause cause) =>
         BeginTransferTouching(cause, 0, 0);
@@ -1745,6 +1779,9 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // A command-processor store the CPU lands at completion, owed over these bytes, lands before the fill writes them.
+        OrderAfterCompletionStores(address, size);
+
         if (allowHost && TryFillGuestMemoryOnHost(address, size, value))
         {
             return;
@@ -1775,6 +1812,8 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // A stencil plane a pass still owes guest memory goes out before the fill (MetalImageCache.StencilPlaneWrites.cs).
+        _imageCache.PublishStencilPlanesUnderGpuWrite(address, size);
         // A label held for the commit over these bytes lands first, so the fill overwrites it in stream order.
         OrderAfterDeferredCopies(address, size, LabelLandCause.Transfer);
         if (TryDeferFillToPassEnd(address, size, value, in range) ||
@@ -1900,6 +1939,11 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // A command-processor store the CPU lands at completion is in the source before any path below reads it, and one
+        // owed over the destination lands before the copy writes it, not over the copy afterwards.
+        OrderAfterCompletionStores(source, size);
+        OrderAfterCompletionStores(destination, size);
+
         if (SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapProbe.Enabled && _overlapProbe!.Owes(source, size))
         {
             // SHARPEMU_FRAME_OVERLAP_PROBE=1: the source is a publication still queued, so the copy is one
@@ -1955,6 +1999,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         FlushGpuWrites(source, size, MetalWritebackCause.GuestCopy);
+        _imageCache.PublishStencilPlanesUnderGpuWrite(destination, size);
         // A label held for the commit over the source or the destination lands first, as a boundary used to land it.
         OrderAfterDeferredCopies(source, size, LabelLandCause.Transfer);
         OrderAfterDeferredCopies(destination, size, LabelLandCause.Transfer);
@@ -2138,6 +2183,14 @@ internal sealed partial class MetalRenderHost :
         if (OnCommandThread)
         {
             return ReadOnCommandThread(address, destination);
+        }
+
+        // A parse-time read (a packet operand, the words a recognised fill or copy kernel is decoded from) comes after a
+        // command-processor store into its bytes that the host lands at completion (CompletionLandedWriteSceneTests.AWordCopy...).
+        // The wait commits and waits on the worker only; another thread's read (a flip, a test) reads memory as it is.
+        if (_relay.IsGpuQueueThread)
+        {
+            OrderAfterCompletionStores(address, (ulong)destination.Length);
         }
 
         // A read of bytes an image the GPU drew into owns comes after the draws deferred before it.
@@ -2813,6 +2866,7 @@ internal sealed partial class MetalRenderHost :
         var memoStamp = !isWritten && ReadBindingMemoEnabled ? ReadBindingStamp() : default;
         // A buffer binding sees guest memory, so any image that owns these bytes
         // publishes them first; a written binding also invalidates those images.
+        OrderAfterCompletionStores(address, size);
         var flushFoundImage = _imageCache.FlushGpuWrites(address, size, MetalWritebackCause.BufferBinding, isWritten);
         // A read takes the storage path: its window, a guest view, or a staged copy that
         // holds the GPU's writes still in flight in this command buffer - whole, however

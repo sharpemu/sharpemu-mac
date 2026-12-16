@@ -113,7 +113,8 @@ internal sealed class MetalPendingWriteOverlay
     private void RecycleEntry(Entry entry)
     {
         var length = entry.Bytes.Length;
-        if (length == 0 || length > MaxPooledBytes || (length & 3) != 0 ||
+        // A held entry is never reused: its handle may still be released after a forget or a clear dropped it.
+        if (length == 0 || length > MaxPooledBytes || (length & 3) != 0 || entry.Serial == HeldSerial ||
             _spareEntryCount >= MaxPooledEntries)
         {
             return;
@@ -180,7 +181,43 @@ internal sealed class MetalPendingWriteOverlay
         }
     }
 
-    private void AddLocked(ulong address, ReadOnlySpan<byte> bytes, ulong serial, ReadOnlySpan<byte> baseline)
+    /// <summary>
+    /// Records the bytes of a write the host lands itself when its submission completes (a completion-landed
+    /// command-processor store): unlike <see cref="Add"/>, the entry does not retire when the GPU has finished that
+    /// submission, which is before the host has run its completion work, but only at <see cref="Release"/>, which the
+    /// landing calls once the bytes are in memory. A later write over the bytes forgets them as for any entry. The
+    /// returned handle is for <see cref="Release"/> only.
+    /// </summary>
+    public object AddHeld(ulong address, ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+        {
+            throw new ArgumentException("A held overlay entry needs bytes.", nameof(bytes));
+        }
+
+        lock (_gate)
+        {
+            return AddLocked(address, bytes, HeldSerial, default);
+        }
+    }
+
+    /// <summary>
+    /// Drops an entry <see cref="AddHeld"/> made: its bytes are in memory now. Reads answer the same bytes before and
+    /// after, so the version does not move.
+    /// </summary>
+    public void Release(object handle)
+    {
+        var entry = (Entry)handle;
+        lock (_gate)
+        {
+            RemoveLocked(entry);
+        }
+    }
+
+    // A held entry's serial: no completed serial reaches it, so only Release drops it.
+    private const ulong HeldSerial = ulong.MaxValue;
+
+    private Entry AddLocked(ulong address, ReadOnlySpan<byte> bytes, ulong serial, ReadOnlySpan<byte> baseline)
     {
         Interlocked.Increment(ref _version);
         var entry = RentEntry(bytes.Length);
@@ -209,6 +246,7 @@ internal sealed class MetalPendingWriteOverlay
 
         _order.Enqueue(entry);
         _count++;
+        return entry;
     }
 
     /// <summary>Drops every entry whose submission has completed.</summary>

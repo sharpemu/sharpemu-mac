@@ -393,6 +393,30 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         Assert.Equal(0x55UL, rig.Backing.Read64(LaterLabel));
     }
 
+    // A dispatch's stores into a staged copy reach guest memory when the open encoder ends. A window view (a texture
+    // that samples guest memory in place) bound by the next dispatch of the same encoder asks the host whether a held
+    // write touches its bytes and has it land them first (MetalImageCache.OrderWindowViewAfterHeldWrites): the staged
+    // stores are such a write, so the encoder ends and they are written back before the bind. Before, only held copies
+    // and fills counted, and the view read the bytes from before the stores (review-cachefix3, D).
+    [Fact]
+    public void AWindowViewBindLandsTheStagedStoresOfTheOpenEncoderFirst()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        IMetalImageCacheOwner owner = host;
+        const ulong view = GuestBase + 0x10000;
+
+        _ = host.EnsureComputeEncoder();
+        Assert.False(owner.HeldWritesTouch(view, 0x100));
+        host.StageRecordedStoresForTest(view + 0x40, 0x40);
+        Assert.False(owner.HeldWritesTouch(view + 0x100, 0x100));
+        Assert.True(owner.HeldWritesTouch(view, 0x100));
+        owner.LandHeldCopies(view, 0x100);
+        Assert.False(host.ComputeEncoderOpen);
+        Assert.False(owner.HeldWritesTouch(view, 0x100));
+    }
+
     // Held copies a join asked to land, with no compute encoder open, land in the one the next dispatch opens, after its
     // fence wait.
     [Fact]

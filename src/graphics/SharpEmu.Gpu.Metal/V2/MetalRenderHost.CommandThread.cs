@@ -410,7 +410,10 @@ internal sealed partial class MetalRenderHost
     {
         var size = (ulong)destination.Length;
         _commandThread!.WaitForPendingRange(address, size);
-        if (IsOwnedConcurrent(ConcurrentQuery.Word, address, size) || _imageCache.HasStaleHtile(address, size))
+        // The items that wrote the range have run, so a command-processor store among them that lands at completion is
+        // owed by now: the worker's read waits for it (TryReadGuest).
+        var storeOwed = Volatile.Read(ref _imageCache.PendingCompletionStores) != 0 && CompletionStoresMayOverlap(address, size);
+        if (storeOwed || IsOwnedConcurrent(ConcurrentQuery.Word, address, size) || _imageCache.HasStaleHtile(address, size))
         {
             if (CommandThreadReadReasons)
             {

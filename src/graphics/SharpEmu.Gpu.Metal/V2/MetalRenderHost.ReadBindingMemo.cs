@@ -129,6 +129,8 @@ internal sealed partial class MetalRenderHost
     /// <summary>The window range a read-only binding of the range resolved to before, if it still stands.</summary>
     private bool TryReadBindingMemo(ulong address, ulong size, bool computeStage, out MetalGuestRange range)
     {
+        // A memo hit skips the chain below, which a completion-landed store into the bytes still has to land ahead of.
+        OrderAfterCompletionStores(address, size);
         range = default;
         if (!ReadBindingMemoEnabled)
         {

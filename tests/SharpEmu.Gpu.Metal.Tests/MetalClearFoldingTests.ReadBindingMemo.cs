@@ -343,30 +343,39 @@ public sealed unsafe partial class MetalClearFoldingTests
         host.FlushAndWaitForGpu();
     }
 
-    // P2: with copies held only to the end of the open encoder and no compute encoder open, a draw's binding needs
-    // nothing ordered (beginning a pass ends the compute encoder): even over the range it hits.
+    // P2: with copies held only to the end of the open encoder, a copy held for the open render pass lands before a draw
+    // of that pass that binds its bytes (OrderAfterDeferredCopies), so the memo must miss there as well: a hit skipped
+    // the landing and the draw read the bytes before the WRITE_DATA (with the verifier on, its fatal ended the process).
+    // A binding the held copy does not touch still hits and leaves it held.
     [Fact]
-    public void AReadOnlyBindingHitsOverALabelCopyHeldToARenderEncoderEnd()
+    public void AReadOnlyBindingMissesOverALabelCopyHeldToARenderEncoderEnd()
     {
         if (!RequireDevice()) return;
         using var rig = MemoRig();
         var host = rig.Host;
         host.LabelsAtCommit = false;
+        // The miss is asserted by the counters; the verifier would end the process on a wrong hit instead.
+        host.ReadBindingMemoVerify = false;
         using (host.BeginPreparation())
         {
             var target = rig.Target(TargetAddress);
             var attachment = ((IRenderHost)host).AcquireColorAttachment(in target);
             host.BeginRendering(Rig.PassOver(attachment.View));
             var before = BindTwiceAndHit(host);
+            var other = BindTwiceAndHit(host, MemoBuffer + 0x20000, 0x40);
 
             host.RecordCommandProcessorWrite(MemoBuffer + 0x10, BitConverter.GetBytes(0xC0FFEE33u), "WRITE_DATA");
             Assert.True(host.DeferredLabelCopyCount > 0, "the write was not held as a label copy");
-            AssertHits(host, () => BindRead(host), before);
-            Assert.True(host.DeferredLabelCopyCount > 0);
+            AssertHits(host, () => BindRead(host, MemoBuffer + 0x20000, 0x40), other);
+            Assert.True(host.DeferredLabelCopyCount > 0, "a binding away from the copy landed it");
+
+            AssertMissesBy(host, static memo => memo.RefusedLabel, () => BindRead(host));
+            Assert.Equal(0, host.DeferredLabelCopyCount);
             host.EndRendering();
         }
 
         host.FlushAndWaitForGpu();
+        Assert.Equal(0xC0FFEE33u, rig.ReadBacking32(MemoBuffer + 0x10));
     }
 
     // R1: the v1 memo (SHARPEMU_METAL_V2_READ_BINDING_MEMO_RANGES=0) stamps the submission: a new command buffer misses.

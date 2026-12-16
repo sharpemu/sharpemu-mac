@@ -37,7 +37,7 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
     // R128 T# has no array fields, so it names a 1D or 2D image only (ResourceMaterializer.ValidImageDescriptor); a
     // table of 16-byte T#s loaded with s_buffer_load_dwordx4 is not planned as a heap (TryPlanHeapRecord takes an image
     // handle of eight loaded words, as upstream's does).
-    private static readonly uint[] R128Program = Patch(Program, (29, 0xF0908F08));
+    internal static readonly uint[] R128Program = Patch(Program, (29, 0xF0908F08));
 
     // A depth-compare read: v4 = 0.35 (the reference), v5/v6 = 0.5, v7 = layer 1, v8 = lod 0 (the four v_movs replaced
     // by five, two words longer before the loop, so the loop's branch keeps its offset), then
@@ -51,7 +51,7 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
 
     // The waterfall in a pixel shader (wave64, assembled with llvm-mc for gfx1030): user data s[0:1] the block, every
     // pixel's key the dword at +0x14000 of the V# at block + 0x20, the texel exported to mrt0.
-    private static readonly uint[] PixelProgram =
+    internal static readonly uint[] PixelProgram =
     [
         0xF4080200, 0xFA000010, 0xF4080600, 0xFA000020, 0xF4080700, 0xFA000030, 0xBF8CC07F, 0x7E0202FF,
         0x00014000, 0xE0301000, 0x80060201, 0xBF8C3F70, 0x2C160484, 0x7E0802F0, 0x7E0A02F0, 0x7E0C02F2,
@@ -60,7 +60,7 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         0xBEFE0406, 0xBF8C3F70, 0xF800180F, 0x17161514, 0xBF810000,
     ];
 
-    private static uint[] Patch(uint[] words, params (int Index, uint Word)[] patches)
+    internal static uint[] Patch(uint[] words, params (int Index, uint Word)[] patches)
     {
         var patched = words.ToArray();
         foreach (var (index, word) in patches)

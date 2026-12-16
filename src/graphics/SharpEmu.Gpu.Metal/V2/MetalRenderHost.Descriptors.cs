@@ -698,9 +698,32 @@ internal sealed partial class MetalRenderHost
     // [METAL-V2][WARN] line of each one.
     internal long DirectTextureNullBindings;
 
-    // One warning per distinct shader, image slot and descriptor, with no total cap (upstream's ReportSkippedTexture).
+    // One warning per distinct shader, image slot and descriptor (upstream's ReportSkippedTexture), up to a total cap:
+    // garbage T#s that vary per frame would otherwise grow the set for the whole session. Past the cap the bindings are
+    // still counted (DirectTextureNullBindings) and one line says the warnings stopped.
+    internal const int SkippedTextureWarningCap = 4096;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Image, string Words), byte>
         _skippedTextureWarnings = new();
+
+    // Whether a key is new and under the cap (then it is kept). Static for tests, with their own set.
+    internal static bool TakeBoundedWarning<TKey>(
+        System.Collections.Concurrent.ConcurrentDictionary<TKey, byte> seen, TKey key, int cap) where TKey : notnull
+    {
+        if (seen.ContainsKey(key))
+        {
+            return false;
+        }
+
+        if (seen.Count >= cap)
+        {
+            MetalV2Diagnostics.WarnOnce(
+                $"bounded-warnings:{typeof(TKey).Name}:{cap}",
+                $"More than {cap} distinct null direct texture descriptors: further ones are counted, not printed.");
+            return false;
+        }
+
+        return seen.TryAdd(key, 0);
+    }
 
     // A direct binding is held to the rule the bindless heap applies (RejectInvalidDescriptors): the console reads a T#
     // only when an image instruction runs, and games leave words that describe no texture in slots their shaders skip.
@@ -726,7 +749,7 @@ internal sealed partial class MetalRenderHost
             }
 
             var text = string.Join(",", words.Select(static word => word.ToString("X8")));
-            if (_skippedTextureWarnings.TryAdd((hash, index, text), 0))
+            if (TakeBoundedWarning(_skippedTextureWarnings, (hash, index, text), SkippedTextureWarningCap))
             {
                 Console.Error.WriteLine(
                     $"[METAL-V2][WARN] Texture descriptor that describes no texture binds as null: hash=0x{hash:X16} " +
@@ -971,6 +994,130 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    bool IRenderHost.OwesStoresBeforePreparation => Volatile.Read(ref _imageCache.PendingCompletionStores) != 0;
+
+    /// <summary>
+    /// A draw or dispatch is about to be prepared while a completion-landed command-processor store is owed
+    /// (MetalCommandStream.LandCompletionStores): every store into a range it reads lands here, before
+    /// BeginPreparation, where committing the open command buffer is the between-draws commit the code makes
+    /// anyway. Inside the preparation the draw has taken ring space (a transient index upload, staged bytes) that
+    /// retires with the open buffer; a commit and wait there retire it while the draw, recorded into the next buffer,
+    /// still reads it, and the next ring wrap writes over it (CompletionLandedWriteSceneTests.APreparation...). The
+    /// readers inside the preparation keep their own wait, which then finds the store landed. The ranges are the
+    /// stage's buffers (V# footprint), its images (the texture request's data and stencil planes, as the bind
+    /// builds it), device-address ranges and bindless image tables (each descriptor as BindBindlessImages resolves it),
+    /// and the draw's vertex, index, indirect and target ranges. A stage that reads the bindless heap or call records
+    /// lands every owed store instead: the textures it reaches are known only inside the preparation (the heap views
+    /// are acquired by WriteHeapViews, their records read by ReadHeapRecord and resolved by ResolveMarkedRecords and
+    /// ResolveHeapEntry, all under PrepareHeapViews, MetalRenderHost.BindlessHeap.cs), and only while a store is owed.
+    /// A wait inside the preparation that still commits is an error line (MetalCommandStream.cs).
+    /// </summary>
+    void IRenderHost.LandOwedStoresBeforePreparation(
+        ReadOnlySpan<ShaderStageResources> stages, ReadOnlySpan<(ulong Address, ulong Size)> ranges)
+    {
+        if (_preparation is not null)
+        {
+            throw Fatal("Owed stores are landed before a preparation opens, not inside one.");
+        }
+
+        foreach (var stage in stages)
+        {
+            if (stage.Program is { } program &&
+                (program.Bindings?.UsesBindlessHeap == true || program.CallRecordCallees.Count != 0 ||
+                 stage.Resources is { Heaps.Length: > 0 }))
+            {
+                LandAllCompletionStores();
+                return;
+            }
+        }
+
+        IMetalImageCacheOwner owner = this;
+        foreach (var (address, size) in ranges)
+        {
+            LandBeforePreparation(owner, address, size);
+        }
+
+        foreach (var stage in stages)
+        {
+            if (stage.Program is not { Resources: { } resources })
+            {
+                continue;
+            }
+
+            var info = resources.Info;
+            var snapshot = stage.Resources;
+            for (var index = 0; index < info.Buffers.Count && index < snapshot.Buffers.Length; index++)
+            {
+                if (snapshot.Buffers[index] is { Length: >= 4 } words &&
+                    BufferDescriptorWords.From(words) is { Address: not 0 } descriptor &&
+                    descriptor.Footprint() is { } footprint)
+                {
+                    LandBeforePreparation(owner, descriptor.Address, footprint);
+                }
+            }
+
+            for (var index = 0; index < info.Images.Count && index < snapshot.Images.Length; index++)
+            {
+                var words = BoundImageWords(info.Images[index], snapshot.Images[index]);
+                if (words.Length < 8)
+                {
+                    continue;
+                }
+
+                TextureRequestResolution resolution;
+                try
+                {
+                    using (ImageRequestBuilders.RejectInvalidDescriptors())
+                    {
+                        resolution = ImageRequestBuilders.Texture(words, ShapeOf(info.Images[index]));
+                    }
+                }
+                catch (TextureDescriptorRejectedException)
+                {
+                    // Binds as null (ResolveDirectTexture): it reads nothing.
+                    continue;
+                }
+
+                ref readonly var description = ref resolution.Request.Description;
+                LandBeforePreparation(owner, description.Data.Address, description.Data.Size);
+                LandBeforePreparation(owner, description.Stencil.Address, description.Stencil.Size);
+            }
+
+            foreach (var range in snapshot.DeviceAddressRanges)
+            {
+                LandBeforePreparation(owner, range.Base, range.Size);
+            }
+
+            foreach (var table in snapshot.BindlessImages)
+            {
+                // Each descriptor through its variant's shape, as ResolveBindlessEntry resolves it (the same memo).
+                for (var index = 0; index < table.Descriptors.Length && index < table.DescriptorVariants.Length; index++)
+                {
+                    var variant = table.DescriptorVariants[index];
+                    if (variant >= table.VariantImages.Length || table.VariantImages[variant] >= (uint)info.Images.Count ||
+                        table.Descriptors[index] is not { Length: >= 8 } words)
+                    {
+                        // The bind refuses a malformed entry itself; a short one reads nothing.
+                        continue;
+                    }
+
+                    var resolution = ResolveBindlessTexture(words, ShapeOf(info.Images[(int)table.VariantImages[variant]]));
+                    ref readonly var description = ref resolution.Request.Description;
+                    LandBeforePreparation(owner, description.Data.Address, description.Data.Size);
+                    LandBeforePreparation(owner, description.Stencil.Address, description.Stencil.Size);
+                }
+            }
+        }
+    }
+
+    private static void LandBeforePreparation(IMetalImageCacheOwner owner, ulong address, ulong size)
+    {
+        if (address != 0 && size != 0 && size <= ulong.MaxValue - address)
+        {
+            owner.LandCompletionStores(address, size);
+        }
+    }
+
     private readonly List<ulong> _singleCopyTrapPages = new();
 
     // The trap hits submissions reported (resource_prelude.msl): their chunks back and pinned.
@@ -1207,6 +1354,8 @@ internal sealed partial class MetalRenderHost
 
         var size = mappedWhole ? requested : ClampMappedSize(descriptor.Address, requested);
         var memoStamp = !written && mappedWhole && ReadBindingMemoEnabled ? ReadBindingStamp() : default;
+        // A command-processor store the CPU lands at completion is in guest memory before the binding reads it.
+        OrderAfterCompletionStores(descriptor.Address, size);
         var flushFoundImage = _imageCache.FlushGpuWrites(descriptor.Address, size, MetalWritebackCause.StorageDescriptor, written);
         var range = ResolveStorageBuffer(descriptor.Address, size, written, computeStage, out var inPlaceAlias, out var inPlaceWindow);
         if (!written && mappedWhole && ReadBindingMemoEnabled)
@@ -1236,7 +1385,9 @@ internal sealed partial class MetalRenderHost
 
             using (var invalidateScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenInvalidate))
             {
-                _imageCache.InvalidateMemoryFromGpu(descriptor.Address, size);
+                // In place when one window covers the range; otherwise the bind is a staged copy, written back later.
+                _imageCache.InvalidateMemoryFromGpu(descriptor.Address, size,
+                    held: !_guestMemory.ResolveWritable(descriptor.Address, size).IsValid);
             }
 
             using (var noteScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenNote))
@@ -1383,6 +1534,7 @@ internal sealed partial class MetalRenderHost
             OrderDeviceRange(stage, range.Base, size);
             OrderAfterStagedStores(range.Base, size);
             var bigWritebacks = _imageCache.BigWritebacks;
+            OrderAfterCompletionStores(range.Base, size);
             FlushGpuWrites(range.Base, size, MetalWritebackCause.StorageDescriptor, range.Written);
             if (_imageCache.BigWritebacks != bigWritebacks && _tracedBigDeviceRanges.Count < 64 &&
                 _tracedBigDeviceRanges.Add((stage.Program.Hash, range.Handle | 0x8000_0000u)))
@@ -1396,7 +1548,7 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            _imageCache.InvalidateMemoryFromGpu(range.Base, size);
+            _imageCache.InvalidateMemoryFromGpu(range.Base, size, held: !_guestMemory.ResolveWritable(range.Base, size).IsValid);
             if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
             {
                 SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.SetWriter(stage.Program.Hash);

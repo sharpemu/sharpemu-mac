@@ -506,6 +506,56 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         Assert.True(completions.Zip(completions.Skip(1)).All(pair => pair.First.Timestamp <= pair.Second.Timestamp));
     }
 
+    // A frame is drawn into the display buffer, then WRITE_DATA rewrites every byte of it, then the buffer is flipped;
+    // a later submission flips it again with nothing new drawn. Both captures are the write (upstream stores it at the
+    // packet, before the flip reads the buffer). With GPU labels off the CPU lands the store when its submission
+    // completes: the flip's refresh of the display image read guest memory before that, presented the bytes from
+    // before the write and left the image clean over them, so the second flip showed them too. The refresh now waits
+    // for the store (MetalImageCache.RefreshImage -> LandCompletionStoresUnder).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFlipAfterACommandProcessorWriteIntoTheDisplayBufferShowsTheWrite(bool gpuLabels)
+    {
+        using var session = Open(asyncFlip: false);
+        if (session is null) return;
+        session.Rig.Host.GpuTimedLabels = gpuLabels;
+        const uint written = 0xFF00FF00; // green and opaque: the same bytes in RGBA and BGRA order
+        var state = new SceneState(Side, Side).ColorTarget(0, session.Display, Side, Side, format: 10, tileMode: 27);
+        using var gate = new CompletionLandedWriteSceneTests.StoreGate(session.Rig.Host);
+        var pm4 = new ScenePm4();
+        session.Rig.DrawMesh(pm4, state, SceneDraws.Quad(0.5f, 1, 0, 0));
+        const uint chunkWords = 4096;
+        for (uint offset = 0; offset < DisplayBytes; offset += chunkWords * 4)
+        {
+            var address = session.Display + offset;
+            pm4.Packet(ScenePm4.OpWriteData, [1u << 8, (uint)address, (uint)(address >> 32), .. Enumerable.Repeat(written, (int)chunkWords)]);
+        }
+
+        Flip(pm4, 0, 1);
+        session.Rig.Submit(pm4);
+        var again = new ScenePm4();
+        Flip(again, 0, 2);
+        session.Rig.Submit(again);
+
+        var published = session.Target.Frames;
+        Assert.Equal(2, published.Count);
+        for (var frame = 0; frame < published.Count; frame++)
+        {
+            var bytes = published[frame].Bytes;
+            for (var texel = 0; texel < bytes.Length; texel += 4)
+            {
+                var value = BitConverter.ToUInt32(bytes, texel);
+                Assert.True(value == written,
+                    $"gpuLabels={gpuLabels} flip {frame} texel {texel / 4}: 0x{value:X8}, expected 0x{written:X8} (the write)");
+            }
+        }
+
+        Assert.Equal(0, gate.LandedAtDeadline);
+        Assert.Equal(0L, session.Rig.Host.TakeCompletionStoreOrderFailures());
+        Assert.Equal(0L, session.Rig.Host.TakeCompletionStoreEarlyUploads());
+    }
+
     private static void Fill(ScenePm4 pm4, ulong address, uint bytes, uint value) =>
         pm4.Packet(0x50, 2u << 29, value, 0u, (uint)address, (uint)(address >> 32), bytes);
 

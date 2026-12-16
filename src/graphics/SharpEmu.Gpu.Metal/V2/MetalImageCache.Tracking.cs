@@ -38,6 +38,7 @@ internal sealed partial class MetalImageCache
         {
             _stencilOwners.Add(imageIdentifier);
             _stencilOwnersVersion++;
+            RebuildStencilPlaneSpansLocked();
         }
 
         image.Registered = true;
@@ -74,6 +75,7 @@ internal sealed partial class MetalImageCache
         if (_stencilOwners.Remove(imageIdentifier))
         {
             _stencilOwnersVersion++;
+            RebuildStencilPlaneSpansLocked();
         }
 
         _totalUsedMemory -= Math.Min(image.CountedBytes, _totalUsedMemory);
@@ -380,7 +382,9 @@ internal sealed partial class MetalImageCache
         // A cached staged copy over the page is stale from here; the store may land once its watch is gone.
         var stagedHit = StagedRanges?.OnCpuWrite(address, size) ?? false;
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
-        if (!mayOwn && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
+        // A depth image's stencil plane is not in the page index (MetalImageCache.StencilPlaneWrites.cs).
+        var planes = MayHaveStencilPlane(address, size);
+        if (!mayOwn && !planes && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
         {
             return stagedHit | fenced;
         }
@@ -390,11 +394,16 @@ internal sealed partial class MetalImageCache
         bool hit;
         using (_lock.Hold())
         {
-            if (mayOwn && publish)
+            if ((mayOwn || planes) && publish)
             {
                 // A GPU-written image's bytes reach guest memory before the store lands over them
                 // (MetalImageCache.CpuStores.cs).
                 fallback = PublishBeforeCpuStoreLocked(address, size, managedWrite: false, exact: false);
+            }
+
+            if (planes)
+            {
+                NoteStencilPlanesCpuWrittenLocked(address, size);
             }
 
             var metadataHit = OnMetadataCpuWriteLocked(address, size);
@@ -453,7 +462,8 @@ internal sealed partial class MetalImageCache
         }
 
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
-        if (!mayOwn && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
+        var planes = MayHaveStencilPlane(address, size);
+        if (!mayOwn && !planes && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
         {
             return stagedHit;
         }
@@ -464,11 +474,17 @@ internal sealed partial class MetalImageCache
         bool hit;
         using (_lock.Hold())
         {
-            if (mayOwn)
+            if (mayOwn || planes)
             {
                 // The write has not landed yet: the GPU's bytes go under it first, for the
-                // images it invalidates (every one on its pages, unless it is backed).
+                // images it invalidates (every one on its pages, unless it is backed), and for a
+                // stencil plane a depth image still owes.
                 fallback = PublishBeforeCpuStoreLocked(address, size, managedWrite: true, exact: backed);
+            }
+
+            if (planes)
+            {
+                NoteStencilPlanesCpuWrittenLocked(address, size);
             }
 
             var metadataHit = OnMetadataCpuWriteLocked(address, size);
@@ -516,9 +532,40 @@ internal sealed partial class MetalImageCache
 
         StagedRanges?.OnHostWrite(address, size);
         var backed = _guestMemory.IsBacked(address, size);
+        var planes = MayHaveStencilPlane(address, size);
         using var held = _lock.Hold();
         ForgetHtileWordsLocked(address, size);
         InvalidatePreciseWrite(address, size, backed);
+        if (planes)
+        {
+            NoteStencilPlanesCpuWrittenLocked(address, size);
+        }
+    }
+
+    /// <summary>
+    /// A command-processor store the CPU made when its submission completed, whose images were already told of it when
+    /// it was recorded (<see cref="InvalidateMemoryFromGpu"/>): staged copies and HTile words over the bytes are dropped
+    /// and stencil planes under them go stale, as for any host store, but no image is refreshed from guest memory again.
+    /// The record-time note left each image as a GPU-copied store does (the written bytes dirty, the texture's other
+    /// bytes kept), and a refresh now would drop what the GPU rendered into the rest of it and never published. No upload
+    /// read the bytes before the store landed: every reader is ordered after it (MetalRenderHost.NoteUploadOverCompletionStores
+    /// counts one that was not).
+    /// </summary>
+    public void NoteCompletionLandedStore(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size))
+        {
+            return;
+        }
+
+        StagedRanges?.OnHostWrite(address, size);
+        var planes = MayHaveStencilPlane(address, size);
+        using var held = _lock.Hold();
+        ForgetHtileWordsLocked(address, size);
+        if (planes)
+        {
+            NoteStencilPlanesCpuWrittenLocked(address, size);
+        }
     }
 
     // A write of known bytes through the backing never meets the page watch, so the
@@ -606,6 +653,11 @@ internal sealed partial class MetalImageCache
             _surfaceMetadata.Remove(metadataAddress);
         }
 
+        // Host key fills and masked HTILE clears over the range describe the old surfaces: a surface the guest places in the
+        // reused memory owes neither (upstream GuestImageCache.Tracking Unregister). A kept fill record would date that
+        // surface's first GPU-written keys as late and skip their clear.
+        _dccKeyFills.Forget(address, size);
+        ForgetMaskedHtileDepthClearsLocked(address, size);
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
             if (_slots.TryGet(imageIdentifier) is not { } image)
@@ -616,6 +668,12 @@ internal sealed partial class MetalImageCache
             // The pages are gone; there is nowhere to write the contents back to.
             image.ClearGpuModified();
             ReleaseImage(imageIdentifier, MetalImageReleaseCause.Unmapped);
+        }
+
+        // The page index holds depth planes only; a stencil plane in the range is dropped through its depth image.
+        if (MayHaveStencilPlane(address, size))
+        {
+            ForgetStencilPlanesLocked(address, size);
         }
     }
 
@@ -2170,10 +2228,11 @@ internal sealed partial class MetalImageCache
     /// the image's GPU write sequence as it stood before that scan. Caller holds the lock.
     /// </summary>
     private bool AdoptDccMetadataLocked(
-        ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out long imageWriteSequence, out long[]? layerWrites)
+        ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out long imageWriteSequence, ref Span<long> layerWrites)
     {
         imageWriteSequence = 0;
-        layerWrites = null;
+        var buffer = layerWrites;
+        layerWrites = default;
         if (request.Description.Metadata.Kind != MetadataKind.Dcc ||
             _slots.TryGet(imageIdentifier) is not { } found)
         {
@@ -2195,14 +2254,19 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        // The layers' GPU write order before the scan clears anything, for the late rule (DecideDccClear); only taken
-        // while a host fill's keys are outstanding.
-        if (_dccKeyFills.Count != 0 && request.View.LayerCount != 0)
+        // Each scanned slice's GPU write order (a view layer, or a depth slice of a volume viewed whole) before the scan
+        // clears anything, for the late rule (DecideDccClear; upstream MaterializeDccClear writtenBefore). Taken on every
+        // scan, as upstream: a fill noted between this hold and the scan still finds its slice's own order. Into the
+        // caller's stack buffer: no allocation on the lookup path unless a request scans more slices than it holds.
+        var volume = description.IsVolume && request.View.Type == GpuImageViewType.Type3D;
+        var firstSlice = volume ? 0u : request.View.BaseLayer;
+        var slices = volume ? description.Extent.Depth : request.View.LayerCount;
+        if (slices != 0)
         {
-            layerWrites = new long[request.View.LayerCount];
-            for (var index = 0u; index < request.View.LayerCount; index++)
+            layerWrites = slices <= buffer.Length ? buffer[..(int)slices] : new long[slices];
+            for (var index = 0u; index < slices; index++)
             {
-                layerWrites[index] = found.LayerWriteSequence(request.View.BaseLayer + index);
+                layerWrites[(int)index] = found.LayerWriteSequence(firstSlice + index);
             }
         }
 
@@ -2219,7 +2283,7 @@ internal sealed partial class MetalImageCache
     /// </summary>
     private void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, uint metadataBaseLayer, long imageWriteSequence,
-        long[]? layerWrites = null)
+        ReadOnlySpan<long> layerWrites = default)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DccClearScan);
         ref readonly var description = ref request.Description;
@@ -2451,7 +2515,7 @@ internal sealed partial class MetalImageCache
                 // what has been done; a rewrite of the metadata re-arms it, so a surface
                 // the game clears every frame keeps working.
                 var decision = DecideDccClear(imageIdentifier, address, sliceSize, code, imageWriteSequence,
-                    layerWrites is null || volume ? imageWriteSequence : layerWrites[(int)slice], request.Role);
+                    slice < layerWrites.Length ? layerWrites[(int)slice] : imageWriteSequence, request.Role);
                 if (DccTraceActive)
                 {
                     TraceDcc(imageIdentifier, in request, address, sliceSize, $"decision={decision} code=0x{code:X2} recorded={recorded}");
@@ -2654,8 +2718,13 @@ internal sealed partial class MetalImageCache
         NoteRefusedRewrite(image, fullImage);
         image.RefreshComplete();
         image.MarkGpuModified();
-        // A clear of some layers dates those alone (upstream TakeGpuOwnership(image, firstLayer, layerCount)).
-        if (!volume)
+        // A clear of some layers (a volume's depth planes) dates those alone (upstream TakeGpuOwnership(image, firstLayer,
+        // layerCount), CachedImage.NoteLayerWrite).
+        if (volume)
+        {
+            image.NoteDepthSliceWrite(range.BaseLayer, layerCount);
+        }
+        else
         {
             image.NoteLayerWrite(range.BaseLayer, layerCount);
         }

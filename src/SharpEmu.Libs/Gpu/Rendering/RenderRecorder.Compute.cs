@@ -154,6 +154,11 @@ internal sealed partial class RenderRecorder
 
         if (record.IndirectArgumentsAddress == 0 && !record.Retried)
         {
+            if (_host.OwesStoresBeforePreparation && !record.WritesFetchedArguments)
+            {
+                LandOwedStoresBeforeConsume(record);
+            }
+
             bool consumed;
             DispatchEffectKind effect;
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DispatchConsume))
@@ -215,6 +220,15 @@ internal sealed partial class RenderRecorder
         if (program.UsesDeviceAddresses)
         {
             _host.BeforeDeviceAddressPreparation([input.Stage]);
+        }
+
+        if (_host.OwesStoresBeforePreparation)
+        {
+            // The indirect arguments, 3 dwords as the host reads them, and the stage's resources.
+            ReadOnlySpan<(ulong, ulong)> arguments = record.IndirectArgumentsAddress != 0
+                ? [(record.IndirectArgumentsAddress, 3 * sizeof(uint))]
+                : [];
+            _host.LandOwedStoresBeforePreparation([input.Stage], arguments);
         }
 
         using (_host.BeginPreparation())
@@ -539,6 +553,47 @@ internal sealed partial class RenderRecorder
 
     // The host consumers, in the order the dispatch is offered to them. disposition names the one
     // that took it, for the frame trace.
+    // A host stand-in below reads or writes these ranges in the dispatch's place, before the dispatch's own pass over its
+    // resources (LandOwedStoresBeforePreparation further down), and the dispatch is then gone. So a store the host still
+    // owes into them lands first, as for any reader recorded after it: a copy's source (the host copies the texture, or
+    // compares or reads the words on the CPU), and every destination, whose host-made result the store would otherwise
+    // overwrite when it lands (the copy, fill or clear came after it). The ranges are the candidates' own, which a
+    // pointer-sourced copy can take from outside the stage's buffers.
+    private void LandOwedStoresBeforeConsume(ResolvedDispatch record)
+    {
+        var ranges = new List<(ulong Address, ulong Size)>(4);
+        foreach (ref readonly var probe in record.MetadataClear)
+        {
+            ranges.Add((probe.Address, probe.Bytes));
+        }
+
+        if (record.ConstantFill is { } fill)
+        {
+            ranges.Add((fill.Address, fill.Size));
+        }
+
+        if (record.BoundedFill is { } bounded)
+        {
+            ranges.Add((bounded.Address, bounded.Size));
+        }
+
+        if (record.BoundedCopy is { } copy && copy.Words <= ulong.MaxValue / sizeof(uint))
+        {
+            ranges.Add((copy.Destination, copy.Words * sizeof(uint)));
+            ranges.Add((copy.Source, Math.Min(copy.Modulus, copy.Words) * sizeof(uint)));
+        }
+
+        if (record.ImageClear is { } clear)
+        {
+            ranges.Add((clear.Descriptor.Address, clear.Size));
+        }
+
+        if (ranges.Count != 0)
+        {
+            _host.LandOwedStoresBeforePreparation([], System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges));
+        }
+    }
+
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program, out string? disposition, out DispatchEffectKind effect)
     {
         disposition = null;

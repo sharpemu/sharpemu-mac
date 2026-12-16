@@ -140,6 +140,14 @@ internal sealed partial class MetalRenderHost
         // Draws deferred before the dispatch record their writes first, so the source check sees them.
         DrainDraws();
 
+        // A command-processor store the host lands when its submission completes is in guest memory before the copy
+        // reads its source, and one into the destination lands before the copy writes it, not over the copy afterwards
+        // (upstream stores both at their packets). The GPU having finished the store's submission does not mean its
+        // completion work ran (NoGpuWorkCanTouch reads the event), so this lands them: on the worker, at the copy's
+        // place in the stream, outside any preparation and cache lock.
+        OrderAfterCompletionStores(source, sourceSize);
+        OrderAfterCompletionStores(destination, size);
+
         // Checked before the identical-copy evaluation and the source read: a busy copy runs as its dispatch, whose own
         // host check (TryCopyWordsOnHost) makes that evaluation.
         var hostStore = PostedWordCopyHostStore;
