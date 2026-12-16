@@ -520,6 +520,21 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
     }
 
     [Fact]
+    public void ChmodOfADanglingSymlinkIsEnoent()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        File.CreateSymbolicLink(Path.Combine(_hostRoot, "LINK.DAT"), Path.Combine(_hostRoot, "GONE.DAT"));
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+
+        Assert.Equal(OrbisErrno.ToSceKernelError(OrbisErrno.ENOENT), Chmod("LINK.DAT", 0x124));
+        Assert.False(File.Exists(Path.Combine(_hostRoot, "GONE.DAT")));
+    }
+
+    [Fact]
     public void ChmodOfAMissingPathIsEnoent()
     {
         KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);

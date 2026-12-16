@@ -49,7 +49,7 @@ public static partial class KernelPosixCompatExports
     /// <summary>
     /// fchmod and chmod on a host file or directory that exists and is not on a read-only mount: the guest's bits are
     /// kept for stat (<see cref="GuestFileModes"/>), and the host file gets them only as far as the emulator stays able to
-    /// use it. Returns 0 or the errno (EPERM, EIO).
+    /// use it. Returns 0 or the errno (EPERM, ENOENT, EIO).
     /// </summary>
     internal static int SetGuestMode(string hostPath, bool isDirectory, int mode)
     {
@@ -96,6 +96,11 @@ public static partial class KernelPosixCompatExports
         catch (UnauthorizedAccessException)
         {
             return Eperm;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // A dangling symlink passes File.Exists, but chmod follows it to nothing: ENOENT, as the host's chmod says.
+            return Enoent;
         }
         catch (IOException)
         {
