@@ -1234,8 +1234,8 @@ public sealed partial class RenderExecutor
     // Whether the pixel program this draw runs reads a flat, per-vertex or barycentric input
     // (PixelInputInfo.ReadsVertexOrder, Gen5PixelInputMapping.ReadsVertexOrder), from the programs earlier draws with the
     // same pixel program address and input registers resolved (LearnPixelVertexOrder): an indirect draw's routing is decided
-    // before its own programs are resolved. No pixel program: false. Not seen yet, or the program cache or the shader
-    // registrations changed since (the code at the address may differ): null, which routes the draw.
+    // before its own programs are resolved. No pixel program: false. Not seen yet, or shader headers were registered since
+    // (a registration can change the program at an address or its custom interpolation): null, which routes the draw.
     // The answer is a hint: code read raw at an address (no header) can change without a registration, so a false answer
     // can be stale. The draw's resolved answer decides in the end (ResolvedDrawRoutesForVertexOrderRewrite): a draw left on
     // the GPU whose program does read the order starts again on the CPU path, so the stale answer costs a second resolve,
@@ -1247,7 +1247,7 @@ public sealed partial class RenderExecutor
             return false;
         }
 
-        if (_pipelines.ProgramState != _pixelVertexOrderStamp)
+        if (_pipelines.ProgramState.Registrations != _pixelVertexOrderRegistrations)
         {
             return null;
         }
@@ -1257,7 +1257,8 @@ public sealed partial class RenderExecutor
 
     // Remembers whether this draw's pixel program reads the vertex order, for later draws with the same key. A key that
     // has been true once stays true (a draw that turns the same pixel program on, PixelStageWritesMemory, routes the rest
-    // instead of restarting).
+    // instead of restarting). Only header registrations clear what is remembered: the program cache's other stamps (content
+    // epoch, device data, vertex tables) do not change a pixel program's inputs, and a stale answer is caught at resolution.
     private void LearnPixelVertexOrder(RegisterBanks banks, in DrawState state)
     {
         if (!_host.RewritesVertexOrderOnCpu || !banks.Context.RasterMode.ProvokingVertexLast || banks.Shader.Pixel.Address == 0)
@@ -1265,11 +1266,11 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        var stamp = _pipelines.ProgramState;
-        if (stamp != _pixelVertexOrderStamp)
+        var registrations = _pipelines.ProgramState.Registrations;
+        if (registrations != _pixelVertexOrderRegistrations)
         {
             _pixelVertexOrder.Clear();
-            _pixelVertexOrderStamp = stamp;
+            _pixelVertexOrderRegistrations = registrations;
         }
 
         var reads = ResolvedPixelReadsVertexOrder(in state);
@@ -1287,7 +1288,7 @@ public sealed partial class RenderExecutor
 
     private const int MaxPixelVertexOrderEntries = 4096;
     private readonly Dictionary<PixelVertexOrderKey, bool> _pixelVertexOrder = new();
-    private ProgramStateStamp _pixelVertexOrderStamp;
+    private long _pixelVertexOrderRegistrations;
 
     // What the answer depends on besides the program cache's state: the pixel program's address, SPI_PS_IN_CONTROL (the
     // input count), which SPI_PS_INPUT_CNTL_n words are written and their values (FLAT_SHADE, the parameter each input
