@@ -58,7 +58,8 @@ internal sealed class SplitSystemUiWindow : ISystemUiWindowSink
 
         // A state A only needs the newest value of.
         public bool IsState => !IsPointer && Kind is GpuSplitNotice.FullscreenState
-            or GpuSplitNotice.PerformanceOverlayState or GpuSplitNotice.HostDisplayScale;
+            or GpuSplitNotice.PerformanceOverlayState or GpuSplitNotice.HostDisplayScale
+            or GpuSplitNotice.DisplayRefreshRate;
     }
 
     public SplitSystemUiWindow(SplitWriter writer, Action<string> report)
@@ -175,6 +176,30 @@ internal sealed class SplitSystemUiWindow : ISystemUiWindowSink
 
     private void SendNotice(GpuSplitNotice kind, string? text = null) =>
         Enqueue(new WindowRecord(kind, text ?? string.Empty, default, IsPointer: false));
+
+    /// <summary>The longest text one notice carries, in UTF-8 bytes.</summary>
+    internal const int MaxNoticeTextBytes = 4096;
+
+    /// <summary>
+    /// The window's other notices for A (typed text, the display's refresh rate): queued behind the records made before
+    /// them and written by the sender, like the menu's own. Typed text is never folded: every piece arrives, in order.
+    /// Text past <see cref="MaxNoticeTextBytes"/> is cut at a character boundary.
+    /// </summary>
+    internal void QueueNotice(GpuSplitNotice kind, string text)
+    {
+        while (System.Text.Encoding.UTF8.GetByteCount(text) > MaxNoticeTextBytes)
+        {
+            var cut = text.Length - 1;
+            if (cut > 0 && char.IsLowSurrogate(text[cut]) && char.IsHighSurrogate(text[cut - 1]))
+            {
+                cut--;
+            }
+
+            text = text[..cut];
+        }
+
+        SendNotice(kind, text);
+    }
 
     /// <summary>
     /// The window thread's side: the record is queued and the sender woken, nothing more. Every key press (menu,

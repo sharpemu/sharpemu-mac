@@ -139,6 +139,37 @@ public sealed class SplitSystemUiTests
         }, "the window toggling fullscreen");
     }
 
+    // Typed text and the display's refresh rate were still written to the ring by the window thread: a key typed into
+    // a system dialog while A was not reading froze the window like the menu's records did.
+    [MacOSFact]
+    public void TypedTextAndTheRefreshRateWaitForAFullRingOffTheWindowThread()
+    {
+        using var split = new InProcessSplit();
+        var sink = split.Host.SystemUiWindowSink;
+        lock (split.Host.Writer.Gate)
+        {
+            var window = new Thread(() =>
+            {
+                split.Host.SendTypedText("a");
+                split.Host.SendDisplayRefreshRate(60);
+                split.Host.SendTypedText("b");
+                split.Host.SendDisplayRefreshRate(120);
+                split.Host.SendTypedText(new string('é', 5000));
+            }) { IsBackground = true };
+            window.Start();
+            Wait.Until(() => !window.IsAlive, "the window thread back from typing while the ring is full");
+            Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == 1, "the first record taken, its write waiting");
+        }
+
+        // Every typed piece arrives, in order; only the newest refresh rate does; long text is cut at a character.
+        var cut = new string('é', SplitSystemUiWindow.MaxNoticeTextBytes / 2);
+        Wait.Until(() => split.GuestSide.Notices.Contains((GpuSplitNotice.TypedText, cut)), "the last typed text");
+        var typed = split.GuestSide.Notices.Where(notice => notice.Kind == GpuSplitNotice.TypedText).Select(notice => notice.Text).ToArray();
+        Assert.Equal(["a", "b", cut], typed);
+        var rates = split.GuestSide.Notices.Where(notice => notice.Kind == GpuSplitNotice.DisplayRefreshRate).Select(notice => notice.Text).ToArray();
+        Assert.Equal(["120"], rates);
+    }
+
     [MacOSFact]
     public void TheWindowThreadNeverWaitsOnAFullRingAndItsMenuRecordsArriveOnceInOrder()
     {

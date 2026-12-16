@@ -980,14 +980,18 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     /// <summary>The refresh rate of the window's screen, for the guest process's video-out exports.</summary>
     internal void SendDisplayRefreshRate(int refreshRate)
     {
+        // From the window thread when the screen changes: queued for the window's sender, never written here.
         if (refreshRate > 0)
         {
-            SendNotice(GpuSplitNotice.DisplayRefreshRate, refreshRate.ToString(CultureInfo.InvariantCulture));
+            SystemUiWindowSink.QueueNotice(GpuSplitNotice.DisplayRefreshRate, refreshRate.ToString(CultureInfo.InvariantCulture));
         }
     }
 
-    /// <summary>Text typed into the window, for the guest process's system dialog.</summary>
-    internal void SendTypedText(string text) => SendNotice(GpuSplitNotice.TypedText, text);
+    /// <summary>
+    /// Text typed into the window, for the guest process's system dialog. The window thread calls this for every key:
+    /// it is queued for the window's sender, so a full ring never holds the window's event handling.
+    /// </summary>
+    internal void SendTypedText(string text) => SystemUiWindowSink.QueueNotice(GpuSplitNotice.TypedText, text);
 
     private Action<bool>? _forwardGuestClock;
 
