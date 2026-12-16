@@ -56,6 +56,21 @@ switch (args[0])
         if (!restored.SequenceEqual(new[] { "VALUE=later", "OTHER=two words" })) throw new Exception("Environment retry/normalization failed.");
         break;
     }
+    case "catalog-cache":
+    {
+        // Upstream's GameEntry change (#1218/#1227): IsHomebrew is cached, NeedsInstall is gone, version 2.
+        var folder = Directory.CreateDirectory(Path.Combine(SharpEmuPaths.DataRoot, "games")).FullName;
+        var eboot = Path.Combine(folder, "eboot.bin");
+        File.WriteAllBytes(eboot, [0]);
+        GameCatalogCache.Save([folder], [new CatalogGame("Demo", "SEMU00001", "01.00", eboot, 1, null, null, IsHomebrew: true)]);
+        var cached = GameCatalogCache.Load([folder]);
+        if (cached.Count != 1 || !cached[0].IsHomebrew) throw new Exception("IsHomebrew did not survive the cache.");
+        var text = File.ReadAllText(GameCatalogCache.CachePath);
+        if (!text.Contains("\"Version\": 2") || text.Contains("NeedsInstall")) throw new Exception($"Unexpected cache schema: {text}");
+        File.WriteAllText(GameCatalogCache.CachePath, text.Replace("\"Version\": 2", "\"Version\": 1"));
+        if (GameCatalogCache.Load([folder]).Count != 0) throw new Exception("A version 1 cache was not discarded.");
+        break;
+    }
     default: throw new ArgumentException("Unknown persistence case.");
 }
 Console.WriteLine($"ACTUAL_PERSISTENCE_FAILURE_AND_RETRY:{args[0]}");

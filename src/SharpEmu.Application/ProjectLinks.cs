@@ -29,9 +29,12 @@ public static class ProjectLinks
     /// </summary>
     private const string FallbackRepositorySlug = "sharpemu/sharpemu-mac";
 
-    private const string NightlyRepositorySlug = "sharpemu/sharpemu-nightly";
+    /// <summary>Where CI publishes main-branch builds (shared with upstream's streams, told apart by the
+    /// <c>Source:</c> line and the stream prefix).</summary>
+    public const string NightlyRepositorySlug = "sharpemu/sharpemu-nightly";
 
-    private static readonly string RepositorySlug = ResolveRepositorySlug();
+    /// <summary>This build's repository: releases, commit and compare links all use it.</summary>
+    public static readonly string RepositorySlug = ResolveRepositorySlug();
 
     public static string RepositoryUrl => $"https://github.com/{RepositorySlug}";
 

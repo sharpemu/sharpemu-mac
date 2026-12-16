@@ -395,11 +395,16 @@ SPDX-License-Identifier: GPL-2.0-or-later
   </Target>
 
   <PropertyGroup>
+    <!-- Pinned: the release tag and the asset's SHA-256 (gh release view 9923af0 -R sharpemu/sharpemu-demo). A changed
+         or corrupted download fails the build instead of shipping without, or with another, demo. -->
     <SharpEmuDemoTag>9923af0</SharpEmuDemoTag>
+    <SharpEmuDemoSha256>55c4e2a3a44589169595aee85745ad2f27b2da190ac0e57d45a2fa5342931253</SharpEmuDemoSha256>
     <SharpEmuDemoFolderName>demo</SharpEmuDemoFolderName>
     <SharpEmuDemoPackageName>IV0000-SEMU00001_00-SHARPEMUDEMO0000.pkg</SharpEmuDemoPackageName>
     <SharpEmuDemoCacheDir>$(BaseIntermediateOutputPath)sharpemu-demo/$(SharpEmuDemoTag)</SharpEmuDemoCacheDir>
     <SharpEmuDemoPackage>$(SharpEmuDemoCacheDir)/$(SharpEmuDemoPackageName)</SharpEmuDemoPackage>
+    <!-- A shipped build (CI, or any publish) must contain the demo; an offline local build may go without it, with a warning. -->
+    <SharpEmuDemoRequired Condition="'$(SharpEmuDemoRequired)' == '' And ('$(GITHUB_ACTIONS)' == 'true' Or '$(_IsPublishing)' == 'true')">true</SharpEmuDemoRequired>
   </PropertyGroup>
 
   <Target Name="FetchSharpEmuDemo" BeforeTargets="Publish;Build">
@@ -410,6 +415,26 @@ SPDX-License-Identifier: GPL-2.0-or-later
       RetryDelayMilliseconds="3000"
       Condition="'$(SharpEmuDemoTag)' != '' And !Exists('$(SharpEmuDemoPackage)')"
       ContinueOnError="WarnAndContinue" />
+    <Error
+      Condition="'$(SharpEmuDemoTag)' != '' And '$(SharpEmuDemoRequired)' == 'true' And !Exists('$(SharpEmuDemoPackage)')"
+      Text="The bundled demo $(SharpEmuDemoPackageName) ($(SharpEmuDemoTag)) could not be downloaded; a published build must contain it." />
+    <VerifyFileHash
+      File="$(SharpEmuDemoPackage)"
+      Hash="$(SharpEmuDemoSha256)"
+      Algorithm="SHA256"
+      Condition="'$(SharpEmuDemoTag)' != '' And Exists('$(SharpEmuDemoPackage)')"
+      ContinueOnError="true" />
+    <PropertyGroup>
+      <_SharpEmuDemoHashOk Condition="'$(SharpEmuDemoTag)' != '' And Exists('$(SharpEmuDemoPackage)')">$(MSBuildLastTaskResult)</_SharpEmuDemoHashOk>
+    </PropertyGroup>
+    <!-- Delete a mismatching download so the next build fetches it again, then fail. -->
+    <Delete Files="$(SharpEmuDemoPackage)" Condition="'$(_SharpEmuDemoHashOk)' == 'false'" />
+    <Error
+      Condition="'$(_SharpEmuDemoHashOk)' == 'false'"
+      Text="The bundled demo $(SharpEmuDemoPackageName) does not match its pinned SHA-256 $(SharpEmuDemoSha256); it was deleted." />
+    <Warning
+      Condition="'$(SharpEmuDemoTag)' != '' And '$(SharpEmuDemoRequired)' != 'true' And !Exists('$(SharpEmuDemoPackage)')"
+      Text="Building without the bundled demo: $(SharpEmuDemoPackageName) could not be downloaded (offline?). Published builds fail here instead." />
     <PropertyGroup>
       <SharpEmuDemoComplete Condition="'$(SharpEmuDemoTag)' != '' And Exists('$(SharpEmuDemoPackage)')">true</SharpEmuDemoComplete>
     </PropertyGroup>

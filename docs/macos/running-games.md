@@ -175,8 +175,8 @@ that compile has finished and then lets it run.
 
 - Rosetta 2 on Apple Silicon (`softwareupdate --install-rosetta`); see
   [Building](building.md#why-the-host-process-is-x86-64).
-- A bundle cannot update itself in place. The GUI reports new releases and opens
-  the releases page.
+- Official release and nightly builds update themselves from the update dialog;
+  see [Updating](#updating). Local builds are "unofficial" and do not.
 - The macOS build has no Vulkan, MoltenVK or SDL. Settings and diagnostics that
   name Vulkan or RenderDoc, and Windows-only diagnostics such as crash dumps,
   do not apply.
@@ -186,3 +186,42 @@ that compile has finished and then lets it run.
 - A title can use a large amount of memory. The guest address space is backed by
   purgeable host memory objects, and the image cache shrinks under memory
   pressure, but a Mac with little free memory can still page heavily.
+
+## Updating
+
+The update dialog lists the fork's releases (`sharpemu/sharpemu-mac`) and its
+nightly builds (`osx-x64-app-<sha>` and `osx-x64-<sha>` in
+`sharpemu/sharpemu-nightly`, only those whose notes say
+`Source: sharpemu/sharpemu-mac`). SharpEmu.app installs the `.app` zip; a loose
+copy started from the release tarball installs the tarball.
+
+For SharpEmu.app, "Download and restart":
+
+1. Downloads the zip over HTTPS from github.com (redirects only to GitHub's
+   release CDN) into a hidden `.SharpEmu.app.update-<id>` folder next to the
+   app, and checks its size and the SHA-256 that the GitHub release API lists.
+   A build without a listed digest is not installed.
+2. Refuses archives whose entries or symlinks leave the bundle, unpacks with
+   `ditto`, checks the tree again, and runs `codesign --verify --deep --strict`.
+   The new app must carry the installed app's signing identity: the same Team
+   ID for a Developer ID build, or "ad-hoc with the same identifier" for an
+   ad-hoc build (what CI produces today). Quarantine is removed from the new
+   app only after these checks pass.
+3. Starts a helper from a copy-on-write clone of the running app and quits.
+   The helper waits until no process runs from the app (GUI, emulator, GPU
+   host), swaps the two bundles in one atomic rename, and opens the new app.
+   It deletes the old app once the new one has stayed up for five seconds;
+   otherwise it swaps the old app back and opens it, and the dialog shows why
+   the next time it opens.
+
+The dialog offers only "Open download page", with the reason, when the app runs
+from a disk image or a read-only volume, under App Translocation (quarantined
+and opened in place from Downloads: move it to Applications first), or from a
+folder your account cannot write to.
+
+What the checks do not cover: with ad-hoc signatures the code signature proves
+that the bundle is complete and unmodified, not who built it. The SHA-256 from
+the GitHub API over HTTPS is what ties the download to this repository's
+release, so anyone who can publish releases in `sharpemu/sharpemu-mac` or
+`sharpemu/sharpemu-nightly`, or who controls GitHub's API responses, can ship
+an update. Developer ID signing would pin updates to the fork's team.

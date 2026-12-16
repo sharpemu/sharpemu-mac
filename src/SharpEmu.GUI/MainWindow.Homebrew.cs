@@ -30,7 +30,10 @@ public partial class MainWindow
         UpdateHomebrewModuleStatus();
     }
 
+    // HomebrewSupport.IsBundledDemo compares with this process's own folder, which on macOS is the arm64 GUI host's
+    // (Contents/MacOS/arm64), not the emulator's where the demo ships.
     private bool IsGameEnabled(GameEntry game) =>
+        BundledDemo.IsBundledDemo(game.Path, AppContext.BaseDirectory) ||
         HomebrewSupport.IsExecutionAllowed(game.IsHomebrew, _settings.HomebrewEnabled, game.Path);
 
     private IEnumerable<GameEntry> EnabledGames() => _allGames.Where(IsGameEnabled);

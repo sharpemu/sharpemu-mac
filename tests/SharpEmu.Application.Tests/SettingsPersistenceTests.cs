@@ -11,6 +11,7 @@ public sealed class SettingsPersistenceTests(Xunit.Abstractions.ITestOutputHelpe
     [InlineData("global")]
     [InlineData("game")]
     [InlineData("environment")]
+    [InlineData("catalog-cache")]
     public async Task ExplicitSaveReportsActualFilesystemFailureAndRetryPreservesSchema(string kind)
     {
         var directory = Path.Combine(Path.GetTempPath(), $"sharpemu-persistence-{Guid.NewGuid():N}");
@@ -28,9 +29,12 @@ public sealed class SettingsPersistenceTests(Xunit.Abstractions.ITestOutputHelpe
             var stdout = await output; var stderr = await error;
             testOutput.WriteLine(stdout);
             Assert.True(process.ExitCode == 0, $"Worker exit {process.ExitCode}: {stderr}");
-            Assert.Contains("EXPECTED_FILESYSTEM_FAILURE:", stdout);
-            Assert.Contains("PRIOR_VALID_FILE_PRESERVED", stdout);
-            if (!OperatingSystem.IsWindows()) Assert.Contains("REPLACEMENT_AND_CLEANUP_FAILURE_PRESERVED:", stdout);
+            if (kind != "catalog-cache") // the library cache case checks its schema, not save failures
+            {
+                Assert.Contains("EXPECTED_FILESYSTEM_FAILURE:", stdout);
+                Assert.Contains("PRIOR_VALID_FILE_PRESERVED", stdout);
+                if (!OperatingSystem.IsWindows()) Assert.Contains("REPLACEMENT_AND_CLEANUP_FAILURE_PRESERVED:", stdout);
+            }
             if (!OperatingSystem.IsWindows() && kind == "game") Assert.Contains("EMPTY_OVERRIDE_REMOVAL_DENIAL_PRESERVED", stdout);
             Assert.Contains($"ACTUAL_PERSISTENCE_FAILURE_AND_RETRY:{kind}", stdout);
             Assert.Equal(string.Empty, stderr);

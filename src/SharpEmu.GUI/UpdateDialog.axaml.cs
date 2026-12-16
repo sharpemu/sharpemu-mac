@@ -27,6 +27,7 @@ public partial class UpdateDialog : SheetView
     private int _selectionVersion;
     private bool _loaded;
     private bool _installing;
+    private UpdateRefusedException? _refusal;
 
     public UpdateDialog()
     {
@@ -50,13 +51,6 @@ public partial class UpdateDialog : SheetView
         };
         ReleasesTab.Click += (_, _) => SelectTab(BuildChannel.Release);
         NightlyTab.Click += (_, _) => SelectTab(BuildChannel.Nightly);
-        if (!Updater.SupportsInPlaceUpdate)
-        {
-            // A signed .app bundle cannot replace itself (Updater.SupportsInPlaceUpdate): the button opens the
-            // selected build's download page instead of claiming to install it.
-            InstallButton.Content = Localization.Instance.Get("Updater.OpenDownloadPage");
-        }
-
         InstallButton.Click += async (_, _) => await InstallAsync();
         CloseButton.Click += (_, _) => RequestCancel();
         Opened += async (_, _) => await LoadAsync();
@@ -91,6 +85,10 @@ public partial class UpdateDialog : SheetView
         ShowStatus(Localization.Instance.Get("Updater.Status.Checking"));
         try
         {
+            var lastFailure = TakeLastUpdateFailure();
+            // Read-only volume, disk image, App Translocation, unwritable folder: the button becomes "Open download
+            // page" and the reason stays visible (hdiutil runs here, so off the UI thread).
+            SetRefusal(await Task.Run(Updater.CheckInstallable, _cancellation.Token));
             var releases = Updater.GetReleasesAsync(_cancellation.Token);
             var nightlies = Updater.GetNightliesAsync(_cancellation.Token);
             var currentDate = Updater.GetCommitDateAsync(_currentSha, _cancellation.Token);
@@ -99,7 +97,9 @@ public partial class UpdateDialog : SheetView
             _nightlies = nightlies.Result;
             _currentDate = currentDate.Result;
             _loaded = true;
-            ShowStatus(null);
+            ShowStatus(lastFailure is not null
+                ? Localization.Instance.Format("Updater.Status.LastUpdateFailed", lastFailure)
+                : _refusal is not null ? RefusalText(_refusal) : null);
             SelectTab(_tab);
         }
         catch (Exception ex) when (!_cancellation.IsCancellationRequested)
@@ -313,9 +313,9 @@ public partial class UpdateDialog : SheetView
             return;
         }
 
-        if (!Updater.SupportsInPlaceUpdate)
+        if (_refusal is not null)
         {
-            ShowStatus(Localization.Instance.Get("Updater.Status.ManualDownload"));
+            ShowStatus(RefusalText(_refusal) + " " + Localization.Instance.Get("Updater.Status.ManualDownload"));
             OpenUrl(Updater.DownloadPageUrl(entry));
             return;
         }
@@ -339,7 +339,9 @@ public partial class UpdateDialog : SheetView
         });
         try
         {
-            await Updater.DownloadAndRestartAsync(entry.Asset, progress, _cancellation.Token);
+            // Off the UI thread: hdiutil, ditto, codesign and the clone take seconds. Progress posts back to the UI.
+            var token = _cancellation.Token;
+            await Task.Run(() => Updater.DownloadAndRestartAsync(entry.Asset, progress, token), token);
             ShowStatus(Localization.Instance.Get("Updater.Status.Installing"));
             Close(true);
             return;
@@ -349,13 +351,32 @@ public partial class UpdateDialog : SheetView
             Close(false);
             return;
         }
-        catch (InvalidDataException)
+        catch (UpdateRefusedException refusal)
         {
+            // Nothing was replaced. Say why and offer the manual download from now on.
+            Console.Error.WriteLine($"[UPDATER][WARN] {refusal.Message}");
+            if (refusal.Reason is not (UpdateRefusal.MissingDigest or UpdateRefusal.UntrustedUrl or
+                UpdateRefusal.HostileArchive or UpdateRefusal.SignatureMismatch or UpdateRefusal.HelperFailed))
+            {
+                // A property of this installation, not of the chosen build: every build goes to the download page.
+                SetRefusal(refusal);
+            }
+
+            ShowStatus(RefusalText(refusal));
+        }
+        catch (InvalidDataException exception)
+        {
+            Console.Error.WriteLine($"[UPDATER][WARN] {exception.Message}");
             ShowStatus(Localization.Instance.Get("Updater.Status.ChecksumFailed"));
+        }
+        catch (Exception ex) when (ex is Updater.RateLimitedException or OperationCanceledException)
+        {
+            ShowStatus(Localization.Instance.Get(ErrorKey(ex)));
         }
         catch (Exception ex)
         {
-            ShowStatus(Localization.Instance.Get(ErrorKey(ex)));
+            Console.Error.WriteLine($"[UPDATER][WARN] Update failed: {ex}");
+            ShowStatus(Localization.Instance.Format("Updater.Status.InstallFailed", ex.Message));
         }
 
         _installing = false;
@@ -364,6 +385,37 @@ public partial class UpdateDialog : SheetView
         NightlyTab.IsEnabled = true;
         EntryList.IsEnabled = true;
         InstallButton.IsEnabled = !Updater.IsInstalled(entry, _currentSha);
+    }
+
+    private void SetRefusal(UpdateRefusedException? refusal)
+    {
+        _refusal = refusal;
+        InstallButton.Content = Localization.Instance.Get(refusal is null ? "Updater.DownloadRestart" : "Updater.OpenDownloadPage");
+    }
+
+    private static string RefusalText(UpdateRefusedException refusal) =>
+        Localization.Instance.Format("Updater.Refused", Localization.Instance.Get(refusal.Key), refusal.Message);
+
+    // The update helper writes this when it rolled back or gave up; show it once, then forget it.
+    private static string? TakeLastUpdateFailure()
+    {
+        var path = SharpEmuPaths.UserPath("update-error.log");
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var text = File.ReadAllText(path).Trim();
+            File.Delete(path);
+            return text.Length == 0 ? null : text;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"[UPDATER][WARN] Could not read {path}: {exception.Message}");
+            return null;
+        }
     }
 
     private void ShowStatus(string? text)
@@ -402,7 +454,8 @@ public partial class UpdateDialog : SheetView
 
     private static void OpenUrl(string url)
     {
-        if (string.IsNullOrEmpty(url))
+        // Links come from GitHub API responses; open only GitHub pages.
+        if (string.IsNullOrEmpty(url) || !url.StartsWith("https://github.com/", StringComparison.Ordinal))
         {
             return;
         }

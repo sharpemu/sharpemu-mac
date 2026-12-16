@@ -43,4 +43,34 @@ public sealed class BuildInfoChannelTests
     {
         Assert.Equal(expected, BuildInfo.IsOfficial("Release", "sharpemu/sharpemu", CanonicalRepository, eventName, gitRef, "d191aad"));
     }
+
+    // The fork's CI (.github/workflows/workflow.yml) passes GITHUB_REPOSITORY=sharpemu/sharpemu-mac, GITHUB_EVENT_NAME and
+    // GITHUB_REF into every assembly (Directory.Build.props); the canonical slug is SharpEmuRepositorySlug, the fork's.
+    private const string ForkRepository = "sharpemu/sharpemu-mac";
+
+    [Theory]
+    [InlineData("sharpemu/sharpemu-mac", "push", "refs/tags/v0.0.8-release.2", "5af2e46", BuildChannel.Release)]   // release job
+    [InlineData("sharpemu/sharpemu-mac", "push", "refs/heads/main", "5af2e46", BuildChannel.Nightly)]              // nightly publish
+    [InlineData("sharpemu/sharpemu-mac", "pull_request", "refs/pull/80/merge", "5af2e46", BuildChannel.Unofficial)]
+    [InlineData("sharpemu/sharpemu-mac", "workflow_dispatch", "refs/heads/main", "5af2e46", BuildChannel.Unofficial)]
+    [InlineData("sharpemu/sharpemu", "push", "refs/heads/main", "ae26198", BuildChannel.Unofficial)]               // upstream's CI
+    [InlineData("someone/sharpemu-mac", "push", "refs/tags/v0.0.8", "5af2e46", BuildChannel.Unofficial)]          // a fork of the fork
+    [InlineData(null, null, null, "5af2e46", BuildChannel.Unofficial)]                                            // local build: sha from git only
+    public void ResolveChannel_ForTheForksCi(string? repository, string? eventName, string? gitRef, string? sha, BuildChannel expected)
+    {
+        Assert.Equal(expected, BuildInfo.ResolveChannel("Release", repository, ForkRepository, eventName, gitRef, sha));
+    }
+
+    [Fact]
+    public void ThisTestBuildIsUnofficialAndTheUpdaterStaysOff()
+    {
+        // A local or PR build has no GITHUB_* push metadata for main or a tag, so the dialog reports "unofficial".
+        if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+        {
+            return;
+        }
+
+        Assert.Equal(BuildChannel.Unofficial, BuildInfo.Channel);
+        Assert.False(SharpEmu.Application.Updater.IsSupported);
+    }
 }

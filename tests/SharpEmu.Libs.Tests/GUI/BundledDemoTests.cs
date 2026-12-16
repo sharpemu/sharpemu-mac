@@ -30,6 +30,36 @@ public sealed class BundledDemoTests
         }
     }
 
+    // SharpEmu.app: the GUI host runs from Contents/MacOS/arm64, the demo ships in Contents/MacOS/demo next to the
+    // x64 emulator; a build tree has osx-arm64 next to osx-x64.
+    [Theory]
+    [InlineData("SharpEmu.app/Contents/MacOS/arm64", "SharpEmu.app/Contents/MacOS")]
+    [InlineData("bin/osx-arm64", "bin/osx-x64")]
+    public void FindPackageLooksInTheEmulatorFolderOfTheMacGuiHost(string guiHost, string emulator)
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var directory = Directory.CreateTempSubdirectory("bundled-demo-test-");
+        try
+        {
+            var guiDirectory = Directory.CreateDirectory(Path.Combine(directory.FullName, guiHost)).FullName;
+            var demo = Directory.CreateDirectory(Path.Combine(directory.FullName, emulator, BundledDemo.FolderName)).FullName;
+            var package = Path.Combine(demo, BundledDemo.PackageName);
+            File.WriteAllBytes(package, [0x7F, 0x46, 0x49, 0x48]);
+
+            Assert.Equal(package, BundledDemo.FindPackage(guiDirectory));
+            Assert.True(BundledDemo.IsBundledDemo(package, guiDirectory));
+            Assert.False(BundledDemo.IsBundledDemo(Path.Combine(directory.FullName, "other.pkg"), guiDirectory));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void RemoveLegacyPackageDeletesOnlyTheOldDemoPackage()
     {
