@@ -104,13 +104,9 @@ public sealed unsafe class PackedColorTargetTests(HeadlessVulkanFixture fixture)
             foreach (var pack in new[] { false, true })
             {
                 File.WriteAllBytes(file, PackedColorShaders.Create(PackedColorTarget.TryEncoding(format)!.Value.Layout, dimension, samples, pack));
-                var info = new ProcessStartInfo(validator) { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true };
-                info.ArgumentList.Add("--target-env");
-                info.ArgumentList.Add("vulkan1.3");
-                info.ArgumentList.Add(file);
-                using var process = Process.Start(info)!;
-                var error = process.StandardError.ReadToEnd();
-                Assert.True(process.WaitForExit(15000) && process.ExitCode == 0, error);
+                // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta.
+                var result = Cpu.SpawnedProcess.Run(validator, ["--target-env", "vulkan1.3", file], TimeSpan.FromSeconds(15));
+                Assert.True(result.Completed && result.ExitCode == 0, result.Output);
             }
         }
         finally { File.Delete(file); }
