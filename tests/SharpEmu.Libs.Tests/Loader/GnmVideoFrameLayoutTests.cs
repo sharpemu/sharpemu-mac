@@ -94,17 +94,24 @@ public sealed class GnmVideoFrameLayoutTests
         Assert.Equal((ulong)size, bytes);
         var actual = new byte[size];
         Assert.True(memory.TryRead(pixels, actual));
+        // Every byte of both planes, compared at once. An Assert per byte (3 M of them for 1080p)
+        // took 0.6 s alone on arm64 and 0.9 s under Rosetta, and 27-115 s inside a busy full run.
+        var expected = new byte[size];
         for (var row = 0u; row < codedHeight; row++)
             for (var x = 0u; x < pitch; x++)
-                Assert.Equal(nv12[Math.Min(row, height - 1) * sourcePitch + Math.Min(x, width - 1)], actual[row * pitch + x]);
+                expected[row * pitch + x] = nv12[Math.Min(row, height - 1) * sourcePitch + Math.Min(x, width - 1)];
         for (var row = 0u; row < codedHeight / 2; row++)
             for (var x = 0u; x < pitch; x += 2)
             {
                 var from = sourcePitch * height + Math.Min(row, (height + 1) / 2 - 1) * sourcePitch + Math.Min(x, width - 2);
                 var to = pitch * codedHeight + row * pitch + x;
-                Assert.Equal(nv12[from], actual[to]);
-                Assert.Equal(nv12[from + 1], actual[to + 1]);
+                expected[to] = nv12[from];
+                expected[to + 1] = nv12[from + 1];
             }
+        var mismatch = expected.AsSpan().CommonPrefixLength(actual);
+        Assert.True(mismatch == size, mismatch == size ? null :
+            $"byte {mismatch} (plane {(mismatch < pitch * codedHeight ? "Y" : "UV")}, row {(mismatch % (pitch * codedHeight)) / pitch}, " +
+            $"x {mismatch % pitch}): expected {expected[mismatch]}, actual {actual[mismatch]}");
         context[CpuRegister.Rdi] = output;
         context[CpuRegister.Rsi] = picture;
         Assert.Equal(0, GnmVideodec2Exports.GetPictureInfo(context));
