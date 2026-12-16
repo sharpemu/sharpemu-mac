@@ -381,6 +381,13 @@ internal sealed class EmulatorProcess : IDisposable
 
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
+
+        // A child that exited before _running was set had its Exited event ignored (OnExited returns early when not
+        // running), which would leak the input channel file and the rest; finish the exit here. OnExited runs once.
+        if (process.HasExited)
+        {
+            OnExited(process.ExitCode);
+        }
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]

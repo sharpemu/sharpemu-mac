@@ -141,10 +141,13 @@ internal static unsafe class InputSettingsSlot
 /// <summary>
 /// The live input-settings channel off Windows. Launcher to game: a small file the launcher maps read-write and the game
 /// maps read-only (the Seatbelt plan grants the game read access to that one file, <c>SandboxPlan</c>), holding one
-/// <see cref="InputSettingsSlot"/> behind a magic and layout version, so updates are atomic (no torn reads) and cost the
-/// game one shared-memory load per poll. Game to launcher: one checksummed line on the game's standard output, which the
-/// launcher already reads, so the sandbox needs no write grant; a line that fails its length or checksum is dropped,
-/// logged and counted, never parsed into settings. The file lives under <c>user/input-channel/</c>, named after the
+/// <see cref="InputSettingsSlot"/> behind a magic, a layout version and a per-launch random key, so updates are atomic
+/// (no torn reads) and cost the game one shared-memory load per poll. Game to launcher: one line on the game's standard
+/// output, which the launcher already reads, so the sandbox needs no write grant. The line is authenticated with an
+/// HMAC under the launch key (guest <c>printf</c> output shares that stream and cannot forge it without reading the key
+/// out of the process) and names the launcher update it was based on: a line based on an update the launcher has since
+/// replaced is dropped (the launcher's newer settings win and reach the game next), as is one that fails its length or
+/// authentication; each is logged and counted, never parsed into settings. The file lives under <c>user/input-channel/</c>, named after the
 /// launcher's process id; the launcher deletes it when the game exits, and files of launchers no longer running are
 /// removed when the next one is created.
 /// </summary>
@@ -155,16 +158,22 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
     public const int SlotCapacity = 64 * 1024;
 
     /// <summary>Prefix of the game-to-launcher line: record separator, tag, version.</summary>
-    public const string LinePrefix = "\u001e[SHARPEMU-INPUT-SETTINGS v1] ";
+    public const string LineTag = "[SHARPEMU-INPUT-SETTINGS v2] ";
+
+    public const string LinePrefix = "\u001e" + LineTag;
 
     private const uint Magic = 0x43495046; // "FPIC"
     private const int LayoutVersion = 1;
     private const int FileHeaderSize = 64;
+    private const int KeyOffset = 16;
+    private const int KeySize = 32;
+    private const int MacSize = 16;
     private const int FileSize = FileHeaderSize + InputSettingsSlot.HeaderSize + SlotCapacity;
 
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");
     private static long _rejectedLines;
     private static long _unreadableChannels;
+    private static long _staleLines;
 
     private readonly object _gate = new();
     private readonly Queue<InputSettings> _fromGame = new();
@@ -174,6 +183,7 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
     private MemoryMappedViewAccessor? _view;
     private byte* _pointer;
     private int _sequenceSeen;
+    private byte[] _key = [];
 
     private InputSettingsFileChannel(string path, MemoryMappedFile file, MemoryMappedViewAccessor view, bool launcherSide, Action<string>? writeLine)
     {
@@ -189,6 +199,9 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
 
     /// <summary>Lines from a game that failed their length or checksum, process-wide.</summary>
     public static long RejectedLines => Interlocked.Read(ref _rejectedLines);
+
+    /// <summary>Lines from a game based on a launcher update since replaced, dropped, process-wide.</summary>
+    public static long StaleLines => Interlocked.Read(ref _staleLines);
 
     /// <summary>Channel files a game could not open or that held another layout, process-wide.</summary>
     public static long UnreadableChannels => Interlocked.Read(ref _unreadableChannels);
@@ -217,6 +230,8 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
             file = MemoryMappedFile.CreateFromFile(stream, null, FileSize, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: false);
             var view = file.CreateViewAccessor(0, FileSize, MemoryMappedFileAccess.ReadWrite);
             var channel = new InputSettingsFileChannel(path, file, view, launcherSide: true, writeLine: null);
+            channel._key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(KeySize);
+            channel._key.CopyTo(new Span<byte>(channel._pointer + KeyOffset, KeySize));
             Unsafe.WriteUnaligned(channel._pointer + 4, LayoutVersion);
             Volatile.Write(ref *(uint*)channel._pointer, Magic);
             return channel;
@@ -233,30 +248,39 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
     /// <summary>Opens the game's end read-only; null (logged, counted) when the file cannot be read or holds another layout.</summary>
     public static InputSettingsFileChannel? Open(string path, Action<string>? writeLine = null)
     {
+        FileStream? stream = null;
         MemoryMappedFile? file = null;
+        MemoryMappedViewAccessor? view = null;
         try
         {
-            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            if (stream.Length < FileSize)
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var length = stream.Length;
+            if (length < FileSize)
             {
                 stream.Dispose();
-                return Unreadable(path, $"it is {stream.Length} bytes, not {FileSize}");
+                return Unreadable(path, $"it is {length} bytes, not {FileSize}");
             }
 
             file = MemoryMappedFile.CreateFromFile(stream, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
-            var view = file.CreateViewAccessor(0, FileSize, MemoryMappedFileAccess.Read);
+            stream = null; // the mapping owns it now
+            view = file.CreateViewAccessor(0, FileSize, MemoryMappedFileAccess.Read);
             var channel = new InputSettingsFileChannel(path, file, view, launcherSide: false, writeLine);
+            view = null;
+            file = null;
             if (Volatile.Read(ref *(uint*)channel._pointer) != Magic || Unsafe.ReadUnaligned<int>(channel._pointer + 4) != LayoutVersion)
             {
                 channel.Dispose();
                 return Unreadable(path, "it holds another channel layout");
             }
 
+            channel._key = new ReadOnlySpan<byte>(channel._pointer + KeyOffset, KeySize).ToArray();
             return channel;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
+            view?.Dispose();
             file?.Dispose();
+            stream?.Dispose();
             return Unreadable(path, exception.Message);
         }
     }
@@ -284,7 +308,16 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
         }
     }
 
-    public void SendToLauncher(InputSettings settings) => _writeLine(EncodeLine(settings));
+    public void SendToLauncher(InputSettings settings)
+    {
+        int basedOn;
+        lock (_gate)
+        {
+            basedOn = _sequenceSeen;
+        }
+
+        _writeLine(EncodeLine(settings, basedOn, _key));
+    }
 
     public bool TryReceiveFromGame(out InputSettings? settings)
     {
@@ -298,47 +331,75 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
     {
         if (!line.StartsWith(LinePrefix, StringComparison.Ordinal))
         {
-            return false;
+            // Another writer interleaved with the line: still the channel's, still not to be shown, and lost.
+            if (!line.Contains(LineTag, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            Reject("arrived mixed with other output");
+            return true;
         }
 
-        if (TryDecodeLine(line, out var settings))
+        if (!TryDecodeLine(line, _key, out var basedOn, out var settings))
         {
-            lock (_gate)
-            {
-                _fromGame.Enqueue(settings!);
-            }
+            Reject("failed their length or authentication");
+            return true;
         }
-        else
+
+        lock (_gate)
         {
-            Interlocked.Increment(ref _rejectedLines);
-            Log.Warn("The game sent input settings that failed their length or checksum; they were ignored.");
+            var current = _pointer is null ? basedOn : Volatile.Read(ref *(int*)(_pointer + FileHeaderSize));
+            if (basedOn != current)
+            {
+                Interlocked.Increment(ref _staleLines);
+                Log.Info("The game sent input settings based on settings the launcher has replaced since; the launcher's newer settings stay and reach the game.");
+                return true;
+            }
+
+            _fromGame.Enqueue(settings!);
         }
 
         return true;
     }
 
-    /// <summary>The game-to-launcher line: prefix, byte length, FNV-1a 64 checksum (hex), base64 of the JSON.</summary>
-    public static string EncodeLine(InputSettings settings)
+    /// <summary>The game-to-launcher line: prefix, the launcher update it is based on, byte length, HMAC-SHA256 (first
+    /// 16 bytes, hex) of both and the JSON under the launch key, base64 of the JSON.</summary>
+    public static string EncodeLine(InputSettings settings, int basedOn, ReadOnlySpan<byte> key)
     {
         var json = Encoding.UTF8.GetBytes(settings.Serialize());
-        return string.Create(CultureInfo.InvariantCulture, $"{LinePrefix}{json.Length} {Checksum(json):x16} {Convert.ToBase64String(json)}");
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{LinePrefix}{basedOn} {json.Length} {Convert.ToHexStringLower(Mac(key, basedOn, json))} {Convert.ToBase64String(json)}");
     }
 
-    public static bool TryDecodeLine(string line, out InputSettings? settings)
+    public static bool TryDecodeLine(string line, ReadOnlySpan<byte> key, out int basedOn, out InputSettings? settings)
     {
         settings = null;
+        basedOn = 0;
         var parts = line[LinePrefix.Length..].Split(' ');
-        if (parts.Length != 3 ||
-            !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var length) ||
-            length is < 0 or > SlotCapacity ||
-            !ulong.TryParse(parts[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var checksum) ||
-            Base64.GetMaxDecodedFromUtf8Length(parts[2].Length) < length)
+        if (key.Length == 0 || parts.Length != 4 ||
+            !int.TryParse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out basedOn) ||
+            !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var length) ||
+            length is < 0 or > SlotCapacity || parts[2].Length != MacSize * 2 ||
+            Base64.GetMaxDecodedFromUtf8Length(parts[3].Length) < length)
         {
             return false;
         }
 
-        var json = new byte[Base64.GetMaxDecodedFromUtf8Length(parts[2].Length)];
-        if (!Convert.TryFromBase64String(parts[2], json, out var written) || written != length || Checksum(json.AsSpan(0, length)) != checksum)
+        byte[] expected;
+        try
+        {
+            expected = Convert.FromHexString(parts[2]);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        var json = new byte[Base64.GetMaxDecodedFromUtf8Length(parts[3].Length)];
+        if (!Convert.TryFromBase64String(parts[3], json, out var written) || written != length ||
+            !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(Mac(key, basedOn, json.AsSpan(0, length)), expected))
         {
             return false;
         }
@@ -346,6 +407,9 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
         settings = InputSettings.Parse(Encoding.UTF8.GetString(json, 0, length));
         return true;
     }
+
+    /// <summary>The launch key, for tests.</summary>
+    internal ReadOnlySpan<byte> Key => _key;
 
     public void Dispose()
     {
@@ -369,15 +433,18 @@ public sealed unsafe class InputSettingsFileChannel : ILauncherInputSettingsChan
         }
     }
 
-    private static ulong Checksum(ReadOnlySpan<byte> bytes)
+    private static byte[] Mac(ReadOnlySpan<byte> key, int basedOn, ReadOnlySpan<byte> json)
     {
-        var hash = 14695981039346656037UL;
-        foreach (var value in bytes)
-        {
-            hash = (hash ^ value) * 1099511628211UL;
-        }
+        var message = new byte[4 + json.Length];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(message, basedOn);
+        json.CopyTo(message.AsSpan(4));
+        return System.Security.Cryptography.HMACSHA256.HashData(key, message).AsSpan(0, MacSize).ToArray();
+    }
 
-        return hash;
+    private static void Reject(string reason)
+    {
+        Interlocked.Increment(ref _rejectedLines);
+        Log.Warn($"The game sent input settings that {reason}; they were ignored.");
     }
 
     private static InputSettingsFileChannel? Unreadable(string path, string reason)

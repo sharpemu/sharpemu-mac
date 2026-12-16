@@ -45,12 +45,21 @@ public sealed class MacLauncherGamepadProvider : ILauncherGamepadProvider
     {
         lock (_gate)
         {
-            if (_source is null)
-            {
-                _source = _createSource();
-                _reader = new MacControllerReader(_source);
-            }
+            StartLocked();
         }
+    }
+
+    // The page may list controllers before navigation started the provider; GameController needs no device opening,
+    // so starting is just creating the source. Under _gate.
+    private MacControllerReader StartLocked()
+    {
+        if (_reader is null)
+        {
+            _source = _createSource();
+            _reader = new MacControllerReader(_source);
+        }
+
+        return _reader;
     }
 
     public bool TryGetState(out HostGamepadState state)
@@ -92,12 +101,7 @@ public sealed class MacLauncherGamepadProvider : ILauncherGamepadProvider
         destination.Clear();
         lock (_gate)
         {
-            if (_reader is not { } reader)
-            {
-                // Not started: the launcher starts the provider before it polls, so this is a call before startup.
-                return false;
-            }
-
+            var reader = StartLocked();
             reader.Refresh();
             foreach (var device in reader.Devices)
             {
@@ -113,10 +117,7 @@ public sealed class MacLauncherGamepadProvider : ILauncherGamepadProvider
         state = default;
         lock (_gate)
         {
-            if (_reader is not { } reader)
-            {
-                return false;
-            }
+            var reader = StartLocked();
 
             // The list refreshes twice a second; a controller unplugged since then must read as gone now.
             reader.Refresh();
@@ -177,12 +178,7 @@ public sealed class MacLauncherGamepadProvider : ILauncherGamepadProvider
     // connected since). Under _gate.
     private bool TryFind(uint controllerId, out GameControllerDevice device)
     {
-        device = default;
-        if (_reader is not { } reader)
-        {
-            return false;
-        }
-
+        var reader = StartLocked();
         if (reader.TryFind(controllerId, out device))
         {
             return true;

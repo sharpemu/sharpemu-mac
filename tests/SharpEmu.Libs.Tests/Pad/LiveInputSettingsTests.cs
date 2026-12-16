@@ -176,21 +176,34 @@ public sealed class LiveInputSettingsTests : IDisposable
 
     [Theory]
     [InlineData("truncated")]
-    [InlineData("checksum")]
+    [InlineData("mac")]
     [InlineData("length")]
     [InlineData("garbage")]
-    public void ADamagedLineFromTheGameIsDroppedCountedAndNotShown(string damage)
+    [InlineData("forged")]
+    [InlineData("mixed")]
+    public void ADamagedOrForgedLineFromTheGameIsDroppedCountedAndNotShown(string damage)
     {
-        var line = InputSettingsFileChannel.EncodeLine(new InputSettings { MouseSensitivity = 222 });
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var launcher = InputSettingsFileChannel.Create(_dataRoot);
+        var output = new List<string>();
+        using var game = InputSettingsFileChannel.Open(launcher.Path, output.Add)!;
+        game.SendToLauncher(new InputSettings { MouseSensitivity = 222 });
+        var line = Assert.Single(output);
         var parts = line[InputSettingsFileChannel.LinePrefix.Length..].Split(' ');
         var damaged = damage switch
         {
             "truncated" => line[..^8],
-            "checksum" => $"{InputSettingsFileChannel.LinePrefix}{parts[0]} {"0000000000000000"} {parts[2]}",
-            "length" => $"{InputSettingsFileChannel.LinePrefix}{int.Parse(parts[0]) + 1} {parts[1]} {parts[2]}",
-            _ => InputSettingsFileChannel.LinePrefix + "not a message",
+            "mac" => $"{InputSettingsFileChannel.LinePrefix}{parts[0]} {parts[1]} {new string('0', 32)} {parts[3]}",
+            "length" => $"{InputSettingsFileChannel.LinePrefix}{parts[0]} {int.Parse(parts[1]) + 1} {parts[2]} {parts[3]}",
+            "garbage" => InputSettingsFileChannel.LinePrefix + "not a message",
+            // Guest printf output shares the stream: without the launch key a well-formed line does not pass.
+            "forged" => InputSettingsFileChannel.EncodeLine(new InputSettings { MouseSensitivity = 10 }, 0, new byte[32]),
+            _ => "[GUEST] " + line,
         };
-        using var launcher = InputSettingsFileChannel.Create(_dataRoot);
         var before = InputSettingsFileChannel.RejectedLines;
 
         Assert.True(launcher.OfferOutputLine(damaged));
@@ -201,5 +214,70 @@ public sealed class LiveInputSettingsTests : IDisposable
         Assert.True(launcher.OfferOutputLine(line));
         Assert.True(launcher.TryReceiveFromGame(out var settings));
         Assert.Equal(222, settings!.MouseSensitivity);
+    }
+
+    [Fact]
+    public void AGameChangeBasedOnReplacedLauncherSettingsIsDropped()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var launcher = InputSettingsFileChannel.Create(_dataRoot);
+        var output = new List<string>();
+        using var game = InputSettingsFileChannel.Open(launcher.Path, output.Add)!;
+        launcher.SendToGame(new InputSettings { MouseSensitivity = 120 });
+        Assert.True(game.TryReceiveFromLauncher(out _));
+
+        // The game answers from the update it read, while the user changes something else in the launcher.
+        game.SendToLauncher(new InputSettings { MouseSensitivity = 120, InvertMouseY = true });
+        launcher.SendToGame(new InputSettings { MouseSensitivity = 300 });
+        var stale = InputSettingsFileChannel.StaleLines;
+
+        Assert.True(launcher.OfferOutputLine(Assert.Single(output)));
+        Assert.False(launcher.TryReceiveFromGame(out _));
+        Assert.Equal(stale + 1, InputSettingsFileChannel.StaleLines);
+
+        // Once the game has read the newer update, its answers are taken again.
+        Assert.True(game.TryReceiveFromLauncher(out var newer));
+        Assert.Equal(300, newer!.MouseSensitivity);
+        output.Clear();
+        game.SendToLauncher(newer);
+        Assert.True(launcher.OfferOutputLine(Assert.Single(output)));
+        Assert.True(launcher.TryReceiveFromGame(out var taken));
+        Assert.Equal(300, taken!.MouseSensitivity);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(100)]
+    [InlineData(65607)]
+    public void ATruncatedChannelFileIsRefusedAndCounted(int length)
+    {
+        var directory = InputSettingsFileChannel.DirectoryFor(_dataRoot);
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, "1-short.bin");
+        File.WriteAllBytes(path, new byte[length]);
+        var before = InputSettingsFileChannel.UnreadableChannels;
+
+        Assert.Null(InputSettingsFileChannel.Open(path));
+        Assert.Equal(before + 1, InputSettingsFileChannel.UnreadableChannels);
+    }
+
+    [Fact]
+    public void EachLaunchHasItsOwnKey()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var first = InputSettingsFileChannel.Create(_dataRoot);
+        using var second = InputSettingsFileChannel.Create(_dataRoot);
+        using var game = InputSettingsFileChannel.Open(first.Path)!;
+        Assert.Equal(32, first.Key.Length);
+        Assert.False(first.Key.SequenceEqual(second.Key));
+        Assert.True(first.Key.SequenceEqual(game.Key));
     }
 }

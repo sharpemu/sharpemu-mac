@@ -606,10 +606,6 @@ public sealed record SandboxPlan(
         System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(path));
 
     /// <summary>
-    /// The full path with every link resolved, as the kernel sees it when Seatbelt checks an access. A path that does
-    /// not exist yet is resolved up to its deepest existing folder and the rest appended.
-    /// </summary>
-    /// <summary>
     /// Grants the live input-settings channel (<see cref="InputChannelVariable"/>): read-only, never mapped executable,
     /// that one file, and only a file directly in the data root's <c>user/input-channel</c> folder, so the variable
     /// cannot open anything else. The game and, under the GPU split, the GPU host (which reads the pad) both poll it.
@@ -641,6 +637,10 @@ public sealed record SandboxPlan(
         builder.Add(path, SandboxAccess.ReadExecute, "live input settings", isFile: true, isData: true);
     }
 
+    /// <summary>
+    /// The full path with every link resolved, as the kernel sees it when Seatbelt checks an access. A path that does
+    /// not exist yet is resolved up to its deepest existing folder and the rest appended.
+    /// </summary>
     public static string NormalizeRealPath(string path)
     {
         var full = Normalize(path);
