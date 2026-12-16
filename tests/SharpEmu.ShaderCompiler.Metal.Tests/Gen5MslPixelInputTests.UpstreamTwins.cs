@@ -41,6 +41,35 @@ public sealed partial class Gen5MslPixelInputTests
         Assert.Contains("last provoking vertex mode", failure.Message, StringComparison.Ordinal);
     }
 
+    // Upstream's liveFirst refusal (Gen5SpirvTranslator.Interpolation.cs:76-82): a custom-interpolated FLAT_SHADE slot whose
+    // V_INTERP_P1 is observed on its own (here exported, no P2 completes it) reads the slot's vertices, whose order is
+    // not defined in last-vertex mode. A P1 that a P2 completes, a first-vertex draw, or a non-custom slot compiles.
+    [Theory]
+    [InlineData(true, false, true, 2u, true)]
+    [InlineData(false, false, true, 2u, true)]
+    [InlineData(true, true, true, 2u, false)]
+    [InlineData(true, false, false, 2u, false)]
+    [InlineData(true, false, true, 0u, false)]
+    public void LastProvokingVertex_ALiveFirstPhaseOfACustomFlatSlotIsRefused(
+        bool supportsPerVertex, bool completed, bool provokingVertexLast, uint customMask, bool refused)
+    {
+        uint[] words = completed
+            ? [Interp(4, 0, 1, 0, 0), Interp(4, 1, 1, 0, 1), .. ExportAndEnd(4, 4, 4, 4)]
+            : [Interp(4, 0, 1, 0, 0), .. ExportAndEnd(4, 4, 4, 4)];
+        Gen5MslShader Run() => Compile(words, PerspCenter, cntl: [0, 0x401], customMask: customMask,
+            supportsPerVertex: supportsPerVertex, provokingVertexLast: provokingVertexLast);
+        if (refused)
+        {
+            var failure = Assert.ThrowsAny<Xunit.Sdk.XunitException>(Run);
+            Assert.Contains("VInterpP1F32 requires unsupported explicit per-vertex reads of flat attribute 1",
+                failure.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            AssertCompiles(Run());
+        }
+    }
+
     // The rule is only for flat slots in last-vertex mode: a smooth slot's P10 stays a vertex difference, and with the
     // first vertex provoking a flat slot's P10 keeps its per-vertex read.
     [Theory]

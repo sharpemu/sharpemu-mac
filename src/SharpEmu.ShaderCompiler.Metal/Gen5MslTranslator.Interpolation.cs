@@ -78,14 +78,20 @@ public static partial class Gen5MslTranslator
             }
 
             var perVertexHost = _request.SupportsPerVertexPixelInputs || PerVertexInputsFromPrimitive;
-            foreach (var instruction in _request.Program.Instructions)
+            var instructions = _request.Program.Instructions;
+            for (var index = 0; index < instructions.Count; index++)
             {
+                var instruction = instructions[index];
                 if (instruction.Control is not Gen5InterpolationControl control || !IsFlatShadedSlot(control.Attribute))
                 {
                     continue;
                 }
 
+                // Upstream's liveFirst (Interpolation.cs:76-82): a custom-interpolated flat slot's V_INTERP_P1 whose
+                // result is observed before a V_INTERP_P2 completes it reads the slot's vertices.
                 if ((instruction.Opcode == "VInterpMovF32" && !IsLastVertexFlatMove(instruction, control)) ||
+                    (instruction.Opcode == "VInterpP1F32" && IsCustomInterpolated(control.Attribute) &&
+                        FirstPhaseNeedsVertices(index, control)) ||
                     IsPackedPixelAttribute(control.Attribute) ||
                     (IsHalfInterpolation(instruction.Opcode) && perVertexHost))
                 {
@@ -103,6 +109,41 @@ public static partial class Gen5MslTranslator
             }
 
             return null;
+        }
+
+        // Upstream FirstPhaseNeedsVertices: whether the V_INTERP_P1 at index is observed on its own, i.e. its result is
+        // read (or the program cannot be followed) before a V_INTERP_P2 of the same slot overwrites it as the pair's end.
+        private bool FirstPhaseNeedsVertices(int index, Gen5InterpolationControl control)
+        {
+            var instructions = _request.Program.Instructions;
+            if (instructions[index].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } first, ..])
+            {
+                return true;
+            }
+
+            var register = first.Value;
+            for (var next = index + 1; next < instructions.Count; next++)
+            {
+                var instruction = instructions[next];
+                if (instruction.Opcode == "SEndpgm")
+                {
+                    return false;
+                }
+
+                if (instruction.Opcode == "VInterpP2F32" && instruction.Control == control &&
+                    instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister } destination, ..] &&
+                    destination.Value == register && instruction.Sources[0] != Gen5Operand.Vector(register))
+                {
+                    return false;
+                }
+
+                if (!Ir.Gen5VectorObservationAnalysis.PreservesUnreadVector(instruction, register))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private bool IsManuallyInterpolated(uint attribute) =>
