@@ -560,6 +560,19 @@ public static partial class AgcExports
             return false;
         }
 
+        // The stubs do not reach this table; their record (AgcExports.NativeWriters.cs) stands in for it.
+        if (isMarker)
+        {
+            if (IsNativelyWrittenByAnotherThread(commandBufferAddress))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            ForgetNativeWriter(commandBufferAddress);
+        }
+
         if (!known || !writer.Matches(ctx) || writer.ThreadHandle != GuestThreadExecution.CurrentGuestThreadHandle)
         {
             writers[commandBufferAddress] = new(GuestThreadExecution.CurrentGuestThreadHandle, ctx);
@@ -735,7 +748,9 @@ public static partial class AgcExports
             }
 
             // The callback ran with the lock released: an ordinary export may have taken the buffer over meanwhile.
-            if (isMarker && writers.TryGetValue(commandBufferAddress, out var currentWriter) && !currentWriter.Matches(ctx))
+            if (isMarker &&
+                ((writers.TryGetValue(commandBufferAddress, out var currentWriter) && !currentWriter.Matches(ctx)) ||
+                 IsNativelyWrittenByAnotherThread(commandBufferAddress)))
             {
                 return false;
             }

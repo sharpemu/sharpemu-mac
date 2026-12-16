@@ -11,7 +11,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 internal static class BlockedGuestThread
 {
     internal static Func<int> AttachBlockedWaiter(this DirectExecutionBackend backend, ulong handle,
-        IGuestThreadBlockWaiter waiter, long deadline, string? wakeKey = null)
+        IGuestThreadBlockWaiter waiter, long deadline, string? wakeKey = null, bool deadlineTimers = false)
     {
         var backendType = typeof(DirectExecutionBackend);
         var threadType = backendType.GetNestedType("GuestThreadState", BindingFlags.NonPublic)!;
@@ -21,6 +21,12 @@ internal static class BlockedGuestThread
         var threads = (IDictionary)backendType.GetField("_guestThreads", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(backend)!;
         threadType.GetProperty("ThreadHandle")!.SetValue(thread, handle);
         threads.Add(handle, thread);
+        // The fork arms one GuestTimerService timer per deadline where upstream sweeps them from its scheduler.
+        // Attached threads get no timer: the returned sweep runs the same per-thread deadline check, so the tests
+        // decide when deadlines are serviced, as upstream's do (KernelBlockDeadlineTimerTests covers the timers).
+        // deadlineTimers keeps the production timers instead.
+        backendType.GetField("_sweepBlockDeadlinesManually", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(backend, !deadlineTimers);
         var continuation = new GuestCpuContinuation { Rip = 0x10000, Rsp = 0x20000 };
         backendType.GetMethod("RegisterBlockedGuestThreadContinuation", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(backend, [handle, continuation, wakeKey ?? string.Empty, waiter, deadline]);

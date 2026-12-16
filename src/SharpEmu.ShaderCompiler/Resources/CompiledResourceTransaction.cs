@@ -316,7 +316,7 @@ internal sealed class CompiledResourceTransaction
         uint word;
         // As in the evaluator: a null base, or an absolute address the shader carries that nothing maps, reads zero.
         using (ResourceMaterializationProfile.MeasureSampled(ResourceMaterializationProfile.Phase.CompiledWordRead))
-            if (reader is null || !reader(address, out word)) return (addressBase & ~3UL) == 0 || (absolute && reader is not null && !clean && !inputs.ReadsClean);
+            if (reader is null || !RuntimeValueEvaluator.ReadThroughBase(reader, address, addressBase, out word)) return (addressBase & ~3UL) == 0 || (absolute && reader is not null && !clean && !inputs.ReadsClean);
         value = word;
         ResourceMaterializationCache.RecordReadConsumer(plan, node, address);
         return true;

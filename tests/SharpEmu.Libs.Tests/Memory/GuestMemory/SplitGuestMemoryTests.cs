@@ -250,25 +250,42 @@ public sealed unsafe class SplitGuestMemoryTests : IDisposable
     }
 
     [Fact]
-    public void AnArenaThatCannotBeMappedAtFirstUseIsCountedAndPrivate()
+    public void AnArenaTakenBetweenSelectionAndFirstUseStaysBacked()
     {
         if (!_shareable) return;
         var host = HostViewMemory.Create();
         var layout = Layout(ProbeGuestAddress(host, ArenaBytes));
         using var memory = CreateMemory(host, layout);
         Assert.Same(layout, memory.SplitLayout);
-        // Taken after the layout was selected (and the GPU process told): the arena cannot move any more.
-        Assert.Equal(layout.ArenaAddress, host.ReserveHole(layout.ArenaAddress, ArenaBytes));
-        try
+        for (var load = 0; load < 2; load++)
         {
-            Assert.True(memory.TryAllocateGuestMemory(0x100, 0x40, out var allocation));
-            Assert.Equal(1, memory.SplitArenaMapFailures);
-            Assert.False(memory.AllocatesFromBacking);
-            Assert.False(memory.IsBackedRange(allocation, 0x100));
-        }
-        finally
-        {
-            Assert.True(host.FreeHole(layout.ArenaAddress, ArenaBytes));
+            if (load != 0)
+            {
+                // Clear (each load) releases every range; the arena's is held again at the same address.
+                memory.Clear();
+            }
+
+            // Something maps into the arena's range after the layout was selected (and the GPU process
+            // told) but before the first guest allocation, as the nano zone growing or a host library
+            // would: exact placement without overwriting, as mach_vm_allocate(VM_FLAGS_FIXED) does. The
+            // range is held from selection on, so it cannot land; before, it did and the arena went private.
+            var outsider = host.ReserveHole(layout.ArenaAddress, Page);
+            try
+            {
+                Assert.True(memory.TryAllocateGuestMemory(0x100, 0x40, out var allocation));
+                Assert.Equal(0, memory.SplitArenaMapFailures);
+                Assert.True(memory.AllocatesFromBacking);
+                Assert.InRange(allocation, layout.ArenaAddress, layout.ArenaAddress + ArenaBytes - 0x100);
+                Assert.True(memory.IsBackedRange(layout.ArenaAddress, ArenaBytes));
+                Assert.Equal(0UL, outsider);
+            }
+            finally
+            {
+                if (outsider != 0)
+                {
+                    host.FreeHole(outsider, Page);
+                }
+            }
         }
     }
 
