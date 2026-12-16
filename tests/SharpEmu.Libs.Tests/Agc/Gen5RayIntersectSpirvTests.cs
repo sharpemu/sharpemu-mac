@@ -445,16 +445,9 @@ public sealed class Gen5RayIntersectSpirvTests
         try
         {
             File.WriteAllBytes(path, spirv);
-            using var process = Process.Start(new ProcessStartInfo(validator)
-            {
-                ArgumentList = { "--target-env", "vulkan1.2", path },
-                RedirectStandardError = true,
-                RedirectStandardOutput = true,
-                CreateNoWindow = true,
-            })!;
-            var output = process.StandardError.ReadToEnd() + process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            Assert.True(process.ExitCode == 0, output);
+            // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta.
+            var result = Cpu.SpawnedProcess.Run(validator, ["--target-env", "vulkan1.2", path], TimeSpan.FromSeconds(60));
+            Assert.True(result.Completed && result.ExitCode == 0, result.Output);
         }
         finally
         {

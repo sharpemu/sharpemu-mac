@@ -4,6 +4,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using SharpEmu.GpuRemote;
 using SharpEmu.Logging;
 
 namespace SharpEmu.HLE.Host.Sandbox;
@@ -206,8 +207,9 @@ public static class SeatbeltSandbox
 
         try
         {
-            using var process = Process.Start(new ProcessStartInfo("/usr/bin/true") { UseShellExecute = false });
-            process?.WaitForExit();
+            // posix_spawn, as every start in the x86-64 emulator: a fork under Rosetta can deadlock against the GC.
+            using var process = HostChildProcess.Start(new HostChildProcessStartInfo("/usr/bin/true"));
+            process.WaitForExit();
             Console.Error.WriteLine("[SANDBOX][ERROR] self-test: /usr/bin/true started inside the sandbox");
         }
         catch (Win32Exception exception)

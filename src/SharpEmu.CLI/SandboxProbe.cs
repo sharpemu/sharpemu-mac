@@ -122,8 +122,9 @@ internal static unsafe class SandboxProbe
 
         Expect("exec", false, () =>
         {
-            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("/bin/ls") { UseShellExecute = false, RedirectStandardOutput = true });
-            process?.WaitForExit();
+            using var process = SharpEmu.GpuRemote.HostChildProcess.Start(
+                new SharpEmu.GpuRemote.HostChildProcessStartInfo("/bin/ls") { CaptureOutput = true });
+            process.WaitForExit();
             return null;
         });
         if (tcpPort is { } port)

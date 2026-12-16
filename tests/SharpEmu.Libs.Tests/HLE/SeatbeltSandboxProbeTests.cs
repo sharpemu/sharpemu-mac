@@ -182,9 +182,7 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
     {
         try
         {
-            using var vmStat = Process.Start(new ProcessStartInfo("/usr/bin/vm_stat") { UseShellExecute = false, RedirectStandardOutput = true })!;
-            var text = vmStat.StandardOutput.ReadToEnd();
-            vmStat.WaitForExit();
+            var text = Cpu.SpawnedProcess.Run("/usr/bin/vm_stat", [], TimeSpan.FromSeconds(30)).Output;
             var pageSize = long.Parse(System.Text.RegularExpressions.Regex.Match(text, @"page size of (\d+)").Groups[1].Value,
                 System.Globalization.CultureInfo.InvariantCulture);
             var wired = long.Parse(System.Text.RegularExpressions.Regex.Match(text, @"wired down:\s+(\d+)").Groups[1].Value,
@@ -210,25 +208,16 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
 
     private (int ExitCode, string Output, string Errors) RunProbe(string executable, string[] arguments)
     {
-        var start = new ProcessStartInfo(executable)
+        // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta. stdout and stderr come back
+        // together, so both parts of the tuple hold all of it.
+        var result = Cpu.SpawnedProcess.Run(executable, arguments, TimeSpan.FromSeconds(120), new Dictionary<string, string?>
         {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var argument in arguments)
-        {
-            start.ArgumentList.Add(argument);
-        }
-
-        start.Environment["SHARPEMU_DATA_ROOT"] = _data;
-        start.Environment[SandboxLaunchPolicy.Variable] = "1";
-        start.Environment.Remove("SHARPEMU_LOG_DIR");
-        using var process = Process.Start(start)!;
-        var errors = process.StandardError.ReadToEndAsync();
-        var output = process.StandardOutput.ReadToEnd();
-        Assert.True(process.WaitForExit(120_000), "the probe did not finish");
-        return (process.ExitCode, output, errors.GetAwaiter().GetResult());
+            ["SHARPEMU_DATA_ROOT"] = _data,
+            [SandboxLaunchPolicy.Variable] = "1",
+            ["SHARPEMU_LOG_DIR"] = null,
+        });
+        Assert.True(result.Completed, "the probe did not finish");
+        return (result.ExitCode, result.Output, result.Output);
     }
 
     private static Dictionary<string, string> Parse(string output) =>
