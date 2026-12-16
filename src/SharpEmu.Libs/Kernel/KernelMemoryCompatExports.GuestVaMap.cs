@@ -157,7 +157,7 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    private static int WriteVirtualQueryInfo(CpuContext ctx, ulong infoAddress, VirtualRange range)
+    private static int WriteVirtualQueryInfo(CpuContext ctx, ulong infoAddress, VirtualRange range, ulong queryAddress)
     {
         var region = range.Region;
         Span<byte> payload = stackalloc byte[OrbisVirtualQueryInfoSize];
@@ -173,7 +173,10 @@ public static partial class KernelMemoryCompatExports
             state |= VirtualQueryPooled;
         if (!region.IsReserved)
             state |= VirtualQueryCommitted;
-        if (!range.IsStack && KernelRuntimeCompatExports.OverlapsPrtAperture(range.Start, range.End - range.Start))
+        // GPU_PRT describes the queried byte, not the whole entry: an aperture can cover part of a reservation
+        // (upstream 3b5896ee4, Gen5 only). A find-next query that lands past a gap describes the entry's first byte.
+        if (ctx.TargetGeneration == Generation.Gen5 && !range.IsStack &&
+            KernelRuntimeCompatExports.ContainsConfiguredPrtRange(Math.Max(queryAddress, range.Start), 1))
             state |= VirtualQueryGpuPrt;
 
         var offset = region.IsDirect ? region.DirectStart
@@ -206,11 +209,13 @@ public static partial class KernelMemoryCompatExports
         var flags = ctx[CpuRegister.Rsi];
         var infoAddress = ctx[CpuRegister.Rdx];
         var infoSize = ctx[CpuRegister.Rcx];
-        if (infoAddress == 0 || infoSize < OrbisVirtualQueryInfoSize || (flags & ~1UL) != 0)
+        // Gen5 takes exactly the 72-byte info (upstream #1242); Gen4 accepts a larger buffer.
+        if (infoAddress == 0 || infoSize < OrbisVirtualQueryInfoSize || (flags & ~1UL) != 0 ||
+            (ctx.TargetGeneration == Generation.Gen5 && infoSize != OrbisVirtualQueryInfoSize))
             return MemoryInvalidArgument;
         if (!TryResolveVirtualRange(queryAddress, findNext: (flags & 1) != 0, out var range))
             return MemoryAccessDenied;
-        var result = WriteVirtualQueryInfo(ctx, infoAddress, range);
+        var result = WriteVirtualQueryInfo(ctx, infoAddress, range, queryAddress);
         if (result == 0)
             ctx[CpuRegister.Rax] = 0;
         return result;
