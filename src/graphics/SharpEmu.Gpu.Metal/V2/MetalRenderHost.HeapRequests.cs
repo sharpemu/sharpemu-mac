@@ -20,8 +20,10 @@ internal sealed partial class MetalRenderHost
 
     private int _heapRequestReports;
 
-    // Report counter (worker): views whose program asked for more records.
+    // Report counters (worker): views whose program asked for more records, and asks from a view no demand names (an
+    // immediate or placeholder view: BindlessHeapViewTable.Request keeps nothing for demand 0, so nothing grows).
     internal long HeapViewRequests;
+    internal long HeapViewRequestsUnattributed;
 
     private void ResolveRequestedRecords()
     {
@@ -51,6 +53,12 @@ internal sealed partial class MetalRenderHost
                 }
 
                 Volatile.Write(ref feedback[word], 0);
+                if (region.Demand == 0)
+                {
+                    HeapViewRequestsUnattributed++;
+                    continue;
+                }
+
                 views.Request(region.Demand, records);
                 HeapViewRequests++;
                 if (_heapRequestReports++ < 32)
@@ -70,7 +78,7 @@ internal sealed partial class MetalRenderHost
         Volatile.Write(ref FeedbackWords[(int)(baseWord + region.View.First)], 0);
     }
 
-    private readonly long[] _heapReported = new long[14];
+    private readonly long[] _heapReported = new long[15];
 
     // The heap counters since the last report (upstream's TakeHeapReport, [PERF][SLICES] heap=...). The worker counts;
     // the report reads totals and keeps the last ones it printed, so nothing is reset across threads.
@@ -83,6 +91,7 @@ internal sealed partial class MetalRenderHost
             Volatile.Read(ref HeapUnsupported), Volatile.Read(ref HeapWrittenEntries), Volatile.Read(ref HeapWrittenDeferred),
             Volatile.Read(ref HeapWrittenDropped), Volatile.Read(ref HeapRescans), Volatile.Read(ref HeapRescanChanged),
             Volatile.Read(ref HeapScanGpuDirty), Volatile.Read(ref HeapViewRequests),
+            Volatile.Read(ref HeapViewRequestsUnattributed),
         ];
         Span<long> delta = stackalloc long[totals.Length];
         for (var index = 0; index < totals.Length; index++)
@@ -95,6 +104,6 @@ internal sealed partial class MetalRenderHost
             $"heap=marked:{delta[0]},resolved:{delta[1]},unbacked:{delta[2]},rejected:{delta[3]},invalid:{delta[4]},view:{delta[5]},") +
             FormattableString.Invariant(
             $"unsupported:{delta[6]},written:{delta[7]},written_deferred:{delta[8]},written_dropped:{delta[9]},fresh:{delta[10]},") +
-            FormattableString.Invariant($"fresh_changed:{delta[11]},gpu_dirty:{delta[12]},grown:{delta[13]}");
+            FormattableString.Invariant($"fresh_changed:{delta[11]},gpu_dirty:{delta[12]},grown:{delta[13]},grown_unattributed:{delta[14]}");
     }
 }
