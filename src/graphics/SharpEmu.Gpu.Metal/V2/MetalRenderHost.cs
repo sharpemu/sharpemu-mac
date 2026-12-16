@@ -3386,18 +3386,21 @@ internal sealed partial class MetalRenderHost :
 
     public Exception Fatal(string message) => GpuFatal.Fatal(message);
 
+    private int _disposeStarted;
+
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         // The threads this host started end before anything they use is released. A host disposed without the
         // presenter's shutdown (the scene tests make and drop hundreds) left its command thread and the
         // translation's program resolvers parked for good: the stream stops as the presenter stops it, then the
         // resolvers, which the command thread's items wait on, then the frame pacer, which polls the shared event.
+        // The stream stops before the host counts as disposed: the items it already handed over still record
+        // (IsRecording is false once disposed, and a draw then has no command buffer).
         try
         {
             using var pool = MetalAutoreleasePool.Enter();
@@ -3408,6 +3411,7 @@ internal sealed partial class MetalRenderHost :
             Console.Error.WriteLine($"[METAL-V2][WARN] The command stream could not stop: {exception.Message}");
         }
 
+        _disposed = true;
         // A command thread that did not end (reported by its Stop) still produces into the translation: it keeps it.
         if (_commandThread is not { IsAlive: true })
         {

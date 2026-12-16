@@ -55,6 +55,66 @@ public sealed class HostThreadLifetimeSceneTests(ITestOutputHelper output) : Sce
         Assert.Equal(baseline.GetValueOrDefault(GuestFramePacer.ThreadName), after.GetValueOrDefault(GuestFramePacer.ThreadName));
     }
 
+    // A rig disposed with draws the command thread has handed over and the worker has not run (a scene that ends
+    // without draining): Dispose runs them as the presenter's shutdown does, while the host still records, and its
+    // threads still end. Run before the host counted as disposed, they failed ("An automatic draw has no recording
+    // command buffer"), and the stop gave up with the command thread and the resolvers still running.
+    [Fact]
+    public void AHostDisposedWithItsStreamMidwayStillEndsItsThreads()
+    {
+        if (!RunOneHost(out _))
+        {
+            return;
+        }
+
+        var baseline = SettledSnapshot(null);
+        for (var index = 0; index < Hosts; index++)
+        {
+            var rig = CreateRig()!;
+            var target = rig.ColorTarget(Size, Size);
+            var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
+            for (var draw = 0; draw < 4; draw++)
+            {
+                rig.Enqueue(rig.DrawMesh(new ScenePm4(), state, SceneDraws.Quad(0.5f, 0, 1, 0)).ToArray());
+            }
+
+            // The command thread starts and takes the stream; nothing waits for what it hands over.
+            rig.Step();
+            Assert.Empty(DisposeCapturingErrors(rig).Where(line => line.Contains("[WARN]", StringComparison.Ordinal)));
+        }
+
+        var after = SettledSnapshot(baseline);
+        Output.WriteLine(Describe("baseline", baseline));
+        Output.WriteLine(Describe("after", after));
+        Assert.Equal(baseline.GetValueOrDefault(DeferredCommandThread.ThreadName), after.GetValueOrDefault(DeferredCommandThread.ThreadName));
+        Assert.Equal(baseline.GetValueOrDefault(ParallelProgramPrefetch.ThreadName), after.GetValueOrDefault(ParallelProgramPrefetch.ThreadName));
+        Assert.Equal(baseline.GetValueOrDefault(GuestFramePacer.ThreadName), after.GetValueOrDefault(GuestFramePacer.ThreadName));
+    }
+
+    // Disposes the rig with the host's standard error captured (the scene tests run one at a time).
+    private static string[] DisposeCapturingErrors(SceneRig rig)
+    {
+        var saved = Console.Error;
+        using var captured = new StringWriter();
+        Console.SetError(captured);
+        try
+        {
+            rig.Dispose();
+        }
+        finally
+        {
+            Console.SetError(saved);
+        }
+
+        var lines = captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        foreach (var line in lines)
+        {
+            saved.WriteLine(line);
+        }
+
+        return lines;
+    }
+
     // One rig through one draw (the command thread, the frame pacer and the resolvers start), then disposed as the
     // scene tests dispose it.
     private bool RunOneHost(out IReadOnlyDictionary<string, int> whileRunning)

@@ -71,6 +71,35 @@ public sealed class DeferredCommandThreadTests
         Assert.True(started.Elapsed < TimeSpan.FromSeconds(1), $"Stop took {started.Elapsed.TotalMilliseconds:F0} ms.");
     }
 
+    // A render host releases what the producer uses once Stop returns: an item that fails while it stops the producer
+    // must not end the wait early. The failure is thrown once the producer has ended.
+    [Fact]
+    public void StopWaitsForTheProducerEvenWhenAnItemFails()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        using var entered = new ManualResetEventSlim();
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            entered.Set();
+            // The producer waits for the consumer to run this: it cannot end before it has.
+            producer.Run(() => { });
+        }, () => { }));
+        producer.Start();
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        var calls = 0;
+
+        var thrown = Assert.Throws<InvalidOperationException>(() => producer.Stop(() =>
+        {
+            if (calls++ == 0) throw new InvalidOperationException("the first batch failed");
+            producer.RunBatch(long.MaxValue, 64, () => { });
+        }));
+
+        Assert.Equal("the first batch failed", thrown.Message);
+        Assert.False(producer.IsAlive);
+    }
+
     // The guest frame pacer reads these (GuestFramePacer, Metal): interpreting and waiting on the consumer produce the
     // frame; a stream with nothing queued does not, nor a stopped one.
     [Fact]

@@ -1157,18 +1157,38 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             return;
         }
 
+        // An item that fails does not end the wait: the thread still has to end before its owner releases
+        // what it uses. The first failure is thrown once it has (or once it was reported).
+        Exception? failure = null;
         var deadline = Stopwatch.GetTimestamp() + 5 * Stopwatch.Frequency;
         while (IsAlive && Stopwatch.GetTimestamp() < deadline)
         {
-            runItems();
+            RunItems();
             if (_helperThread is { } helper) helper.Join(TimeSpan.FromMilliseconds(1));
             else _thread.Join(1);
         }
 
-        runItems();
+        RunItems();
         if (IsAlive && Interlocked.Exchange(ref _stopReported, 1) == 0)
         {
             Console.Error.WriteLine($"[GPU][WARN] The thread \"{ThreadName}\" did not end within 5000 ms of its owner's shutdown; it is left running.");
+        }
+
+        if (failure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        }
+
+        void RunItems()
+        {
+            try
+            {
+                runItems();
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
         }
     }
 
