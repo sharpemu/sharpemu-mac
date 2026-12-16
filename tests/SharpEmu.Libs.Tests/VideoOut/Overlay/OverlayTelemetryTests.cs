@@ -121,6 +121,42 @@ public sealed class OverlayTelemetryTests : IDisposable
         Assert.Equal(4f, OverlayTelemetry.DataSource.Capture().Frames[^1].GpuMs, 2);
     }
 
+    // A frame built by hand is made of the times the test gives it. The CPU time of whatever threads the test process
+    // happens to have (another test's shader compile workers, still busy) is no part of it: it was, and the shader
+    // time of the frame above came out as 10 ms for 2.
+    [Fact]
+    public void AFrameBuiltByHandCountsNoCpuTimeOfOtherThreads()
+    {
+        using var stop = new ManualResetEventSlim();
+        var busy = new Thread(() =>
+        {
+            while (!stop.IsSet)
+            {
+            }
+        }) { IsBackground = true, Name = "test shader compiler" };
+        busy.Start();
+        try
+        {
+            var start = Stopwatch.GetTimestamp();
+            OverlayTelemetry.EndRenderFrame(start, new long[(int)RenderPhaseProfile.Phase.Count], null);
+            OverlayTelemetry.BuildPendingForTests();
+            Thread.Sleep(40);
+
+            var phases = new long[(int)RenderPhaseProfile.Phase.Count];
+            phases[(int)RenderPhaseProfile.Phase.ProgramCompile] = 2 * Ms;
+            OverlayTelemetry.EndRenderFrame(start + 16 * Ms, phases, new RenderSegmentBuffer());
+            OverlayTelemetry.BuildPendingForTests();
+
+            var frame = OverlayTelemetry.DataSource.Capture().Frames[^1];
+            Assert.Equal(2f, frame.KindMs[(int)CostKind.Shader], 2);
+        }
+        finally
+        {
+            stop.Set();
+            busy.Join();
+        }
+    }
+
     // The overlay states its demand with every snapshot. That must not resume a capture the render thread paused
     // until its next sampled frame: it did, so every frame was timed and the sampling never applied.
     [Fact]
