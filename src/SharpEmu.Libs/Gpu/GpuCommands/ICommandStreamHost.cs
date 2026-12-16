@@ -130,6 +130,11 @@ public interface ICommandStreamHost
     IndirectArgumentWrites? IndirectArgumentWrites => null;
     // The record's bytes as the CPU holds them, without waiting for GPU work; false when the host cannot tell.
     bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
+    // A host that records whole draws and dispatches behind the interpreter (on another thread, or later on this one)
+    // runs all of that work before returning, and says whether there was any. The window asks before it answers a
+    // packet that fetches a record it already holds again: the work queued since may keep that record's operand or end
+    // it, as the same work recorded in stream order would have before the packet was reached.
+    bool SettleDeferredWork() => false;
 
     IRenderHost? RenderHost => this as IRenderHost;
 

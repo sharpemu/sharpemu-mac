@@ -39,6 +39,37 @@ internal sealed partial class MetalRenderHost
 
     bool ICommandStreamHost.TryReadIndirectBacking(ulong address, Span<byte> bytes) => _memory.TryRead(address, bytes);
 
+    private long _indirectSettleWaits;
+
+    // A packet fetches a record the window already holds again (IndirectArgumentWindow.Fetch): the whole draws and
+    // dispatches queued since its first fetch are recorded first, the only point where the command thread waits for them.
+    bool ICommandStreamHost.SettleDeferredWork()
+    {
+        if (OnCommandThread)
+        {
+            if (!_commandThread!.HasWork)
+            {
+                return false;
+            }
+
+            Interlocked.Increment(ref _indirectSettleWaits);
+            _commandThread.RunQueued();
+            return true;
+        }
+
+        if (_translation is { HasPendingDraws: true, IsDraining: false } translation)
+        {
+            Interlocked.Increment(ref _indirectSettleWaits);
+            translation.DrainPendingDraws();
+            return true;
+        }
+
+        return false;
+    }
+
+    // The PERF line's count of those waits since the last line.
+    private long TakeIndirectSettleWaits() => Interlocked.Exchange(ref _indirectSettleWaits, 0);
+
     // A record GPU work may still write is read when its packet executes: keeping its operand would mean waiting for that
     // work here. The same owners a command-thread read of command memory goes to the worker for (ReadOnCommandThread),
     // and the writes of records the executor made that have not been recorded yet.

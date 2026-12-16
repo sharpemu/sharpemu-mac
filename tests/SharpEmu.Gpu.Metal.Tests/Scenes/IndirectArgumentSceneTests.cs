@@ -200,6 +200,41 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     }
 
     /// <summary>
+    /// Another writer between the self-overwriting dispatch and the next indirect packet over its record, with no
+    /// synchronisation: upstream records that writer before it reaches the packet, its write ends the kept operand
+    /// (BeforeShaderWrite from a writer that is not the executing record), and the packet reads the record when it executes:
+    /// {2, 1, 1}, two groups. The writer is a direct dispatch's shader, or a draw's pixel shader storing 2 over the record's
+    /// first word; Metal holds either unrecorded when the packet is fetched (IndirectArgumentWindow.Fetch settles it first).
+    /// </summary>
+    [Theory]
+    [InlineData("direct-dispatch")]
+    [InlineData("draw")]
+    public void AnotherWriterAfterASelfOverwriteEndsTheKeptOperand(string writer)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var scene = Build(rig, [1u, 1u, 1u]);
+        var pm4 = new ScenePm4();
+        Producer(rig, pm4, scene.Arguments, 3, 1, 1).DispatchIndirect(scene.Arguments);
+        if (writer == "direct-dispatch")
+        {
+            Producer(rig, pm4, scene.Arguments, 2, 1, 1).DispatchDirect(1, 1, 1);
+        }
+        else
+        {
+            var target = rig.ColorTarget(8, 8);
+            rig.DrawMesh(pm4, new SceneState(8, 8).ColorTarget(0, target, 8, 8), SceneDraws.Quad(0.5f, 1, 0, 0),
+                ScenePrograms.StoreUserWordColor, [.. Vsharp(scene.Arguments, 4, 1), 2u]);
+        }
+
+        Consumer(rig, pm4, scene).DispatchIndirect(scene.Arguments);
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(new[] { 2u, 1u, 1u }, rig.Read<uint>(scene.Arguments, 3));
+        Assert.Equal(2u, GroupsRun(rig, scene));
+    }
+
+    /// <summary>
     /// The CPU rewrites a kept record between two submissions with no synchronisation packet: the kept operand ends (the
     /// record's backing no longer holds it, IndirectArgumentWindow.Fetch via TryReadIndirectBacking) and the next submission's
     /// indirect dispatch runs the CPU's counts.

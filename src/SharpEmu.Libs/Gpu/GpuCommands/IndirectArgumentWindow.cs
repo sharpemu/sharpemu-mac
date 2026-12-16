@@ -81,6 +81,14 @@ internal sealed class IndirectArgumentWindow(ICommandStreamHost host)
         }
     }
 
+    // Fetch's settling for a caller that asks HasSaved about a record before fetching it.
+    public void SettleIfHeld(ulong address, int size)
+    {
+        var items = Records(_published, out int count);
+        int index = count == 0 ? -1 : Find(items, count, address, size);
+        if (index >= 0 && !items[index].Invalidated) host.SettleDeferredWork();
+    }
+
     public bool HasSaved(ulong address, int size)
     {
         var items = Records(_published, out int count);
@@ -93,6 +101,14 @@ internal sealed class IndirectArgumentWindow(ICommandStreamHost host)
         var previous = _published;
         var items = Records(previous, out int count);
         int index = count == 0 ? -1 : Find(items, count, address, size);
+        // Work the host still holds unrecorded comes before this packet: run it first, so its writes keep this record's
+        // operand (its own dispatch or draw) or end it (any other writer) as they would have in stream order.
+        if (index >= 0 && !items[index].Invalidated && host.SettleDeferredWork())
+        {
+            previous = _published;
+            items = Records(previous, out count);
+            index = count == 0 ? -1 : Find(items, count, address, size);
+        }
         if (index >= 0 && items[index] is { Invalidated: false } read)
         {
             if (read.Backing is not { } earlier) return read.Bytes;

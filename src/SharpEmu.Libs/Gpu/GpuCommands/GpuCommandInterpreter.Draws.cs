@@ -73,6 +73,9 @@ public sealed partial class GpuCommandInterpreter
         var args = new DrawIndexedArguments(packet.PacketAddress, packet.Opcode, indexCount, IndexBaseAddress,
             IndexTypeAndSize, 1, 0, 0, DrawOffsetSource.IndirectArguments, first, IndexBufferSize == 0, instance, BaseVertexUserData: vertex);
         var windowReads = IndirectArguments;
+        if (windowReads is { HasReads: true })
+            for (var i = 0; i < count; i++)
+                windowReads.SettleIfHeld(first + offsets[i], (int)DrawIndexedIndirectArgumentsSize);
         if (windowReads is { MayHaveSavedReads: true })
             for (var i = 0; i < count; i++)
                 if (windowReads.HasSaved(first + offsets[i], (int)DrawIndexedIndirectArgumentsSize)) return 0;
