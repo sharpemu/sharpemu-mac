@@ -222,7 +222,11 @@ public sealed unsafe class SplitTransportTests
         Assert.Equal(48, sizeof(DisplayBufferResponse));
         Assert.Equal(64, sizeof(ReserveFlipResponse));
         Assert.Equal(32, sizeof(SpanRequest));
-        Assert.Equal(48, sizeof(OverlayLayerMessage));
+        // Protocol 20: the overlay layer's order and offset; the system UI's records.
+        Assert.Equal(56, sizeof(OverlayLayerMessage));
+        Assert.Equal(16, sizeof(SystemUiRequestMessage));
+        Assert.Equal(32, sizeof(FramePieceMessage));
+        Assert.Equal(24, sizeof(SystemMenuPointerMessage));
         Assert.Equal(8, sizeof(OverlaySurfaceMessage));
         // Protocol 16: the descriptor snapshots' fixed parts (their tables follow the record).
         Assert.Equal(48, sizeof(ShaderHeaderMessage));

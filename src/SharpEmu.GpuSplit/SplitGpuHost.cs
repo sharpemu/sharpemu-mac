@@ -22,6 +22,8 @@ using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 
+using SharpEmu.Libs.SystemUi;
+
 namespace SharpEmu.GpuSplit;
 
 /// <summary>What the GPU process's composition root gives <see cref="SplitGpuHost"/>.</summary>
@@ -152,7 +154,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         _writer = new SplitWriter(channel, channel.Outbound, outboundLock);
         _options = options;
         GuestOverlayLayers = new RemoteOverlayLayers(Report);
+        SystemUiWindowSink = new SplitSystemUiWindow(_writer, Report);
     }
+
+    /// <summary>The window's system UI sink here: its keys and state go to the guest process's menu (protocol 20).</summary>
+    internal SplitSystemUiWindow SystemUiWindowSink { get; }
 
     /// <summary>The overlay layers the guest process painted, for the presenter here.</summary>
     internal RemoteOverlayLayers GuestOverlayLayers { get; }
@@ -284,6 +290,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 GuestOverlayLayers.Take(payload);
                 break;
 
+            case GpuRemoteMessage.SystemUiRequest:
+                SystemUiWindowSink.TakeRequest(GpuSplitWire.Read<SystemUiRequestMessage>(payload));
+                break;
+
+            case GpuRemoteMessage.PausedFrame:
+                SystemUiWindowSink.TakePausedPiece(payload);
+                break;
+
             case GpuRemoteMessage.GamepadOutput:
                 ApplyGamepadOutput(GpuSplitWire.Read<GamepadOutputMessage>(payload));
                 break;
@@ -359,6 +373,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 OverlayLayerOutput.Source = GuestOverlayLayers;
                 OverlayLayerOutput.SurfaceChanged += SendOverlaySurface;
                 HostWindowInput.TextForwarder = SendTypedText;
+                // The window's menu and screenshot keys, pointer and state go to the guest process's system menu.
+                SystemUiWindow.Sink = SystemUiWindowSink;
                 // The console model the guest process runs, for what the backend decides by it (PSSR, its capture).
                 ConsoleHardware.Configure(pro);
                 // The window here reads the screen's refresh rate; the video-out exports there answer from it.
@@ -1198,6 +1214,12 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             HostWindowInput.TextForwarder = null;
             HostWindowInput.SetPeerWantsText(false);
+            SystemUiWindowSink.Close();
+            if (ReferenceEquals(SystemUiWindow.Sink, SystemUiWindowSink))
+            {
+                SystemUiWindow.Sink = null!;
+            }
+
             HostVideoHost.DisplayRefreshRateChanged -= SendDisplayRefreshRate;
             if (ReferenceEquals(HostCompileStall.Shared.Publisher, _state))
             {
