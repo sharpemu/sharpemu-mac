@@ -275,7 +275,18 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// Test seam: the highest event value the completion work treats as signalled (null: no cap), so a scene can stand
     /// for a submission whose serial the GPU never signals.
     /// </summary>
-    internal ulong? SignalCeilingForTest { get; set; }
+    internal ulong? SignalCeilingForTest
+    {
+        get
+        {
+            var ceiling = Volatile.Read(ref _signalCeilingForTest);
+            return ceiling == ulong.MaxValue ? null : ceiling;
+        }
+        set => Volatile.Write(ref _signalCeilingForTest, value ?? ulong.MaxValue);
+    }
+
+    // One word, so the completion thread never reads half of a value a test thread is setting.
+    private ulong _signalCeilingForTest = ulong.MaxValue;
 
     // What the completion work runs up to and what WaitFor waits for: the event, or a failed serial the host released.
     // Only this queue's own waits read it; SignaledValue and the completed hint stay the event's own value.
@@ -284,10 +295,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         get
         {
             var signaled = SignaledValue;
-            if (SignalCeilingForTest is { } ceiling && signaled > ceiling)
-            {
-                signaled = ceiling;
-            }
+            signaled = Math.Min(signaled, Volatile.Read(ref _signalCeilingForTest));
 
             return Math.Max(signaled, Volatile.Read(ref _failedThrough));
         }
