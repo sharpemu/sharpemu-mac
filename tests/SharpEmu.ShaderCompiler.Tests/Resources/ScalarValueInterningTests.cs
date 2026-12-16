@@ -69,21 +69,44 @@ public sealed class ScalarValueInterningTests
             _ = graph.Operation(ScalarOperation.And32, ScalarValueType.U32, sum, graph.Constant(0u));
         }
         for (var i = 0; i < 1000; i++) Lookup();
-        // Collection can charge unused thread allocation space to the byte counter.
-        Assert.True(GC.TryStartNoGCRegion(64 * 1024 * 1024), "The allocation measurement could not start.");
+        // Collection can charge unused thread allocation space to the byte counter. A collection during the region
+        // (another thread of the test process induced it or used up the budget) says nothing about the lookups: the
+        // measurement is taken again.
+        const int attempts = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            EndNoGcRegion();
+            Assert.True(GC.TryStartNoGCRegion(64 * 1024 * 1024), "The allocation measurement could not start.");
+            try
+            {
+                var bytes = GC.GetAllocatedBytesForCurrentThread();
+                for (var i = 0; i < 10000; i++) Lookup();
+                bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
+                if (GCSettings.LatencyMode == GCLatencyMode.NoGCRegion)
+                {
+                    Assert.Equal(0, bytes);
+                    return;
+                }
+
+                Assert.True(attempt < attempts,
+                    $"Collection invalidated the allocation measurement in each of {attempts} attempts.");
+            }
+            finally
+            {
+                EndNoGcRegion();
+            }
+        }
+    }
+
+    private static void EndNoGcRegion()
+    {
         try
         {
-            var bytes = GC.GetAllocatedBytesForCurrentThread();
-            for (var i = 0; i < 10000; i++) Lookup();
-            bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
-            Assert.True(GCSettings.LatencyMode == GCLatencyMode.NoGCRegion,
-                "Collection invalidated the allocation measurement.");
-            Assert.Equal(0, bytes);
+            GC.EndNoGCRegion();
         }
-        finally
+        catch (InvalidOperationException)
         {
-            if (GCSettings.LatencyMode == GCLatencyMode.NoGCRegion)
-                GC.EndNoGCRegion();
+            // No region is open, or a collection already ended it.
         }
     }
 }
