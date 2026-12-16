@@ -179,6 +179,58 @@ public sealed class HtileSceneTests(ITestOutputHelper output) : SceneTestBase(ou
     [Fact]
     public void RenderedDepthWithCompressedStencilPublishesTheStencilState() => Run(zFormat: 3, stencil: true);
 
+    // Metal backs a Z16 target with stencil as Depth32FloatStencil8; the guest's memory holds the 16-bit codes the
+    // writeback narrows the floats to. The HTile range must be the one of those codes (upstream keys the HTile by what
+    // the image holds). The depth sits 0.525 codes above 12000, so it narrows to 12001 = 3000.11/16383, while the float
+    // itself is 2999.99/16383: the unquantised float gives min/max 2999/3000, the codes 3000/3001.
+    [Fact]
+    public void A16BitDepthWithStencilKeysItsHtileByTheGuestCodes()
+    {
+        const float depth = 12000.525f / 65535f;
+        static uint Floor(float value) => (uint)MathF.Floor(value * 16383f);
+        Assert.NotEqual(Floor(depth), Floor(MathF.Round(depth * 65535f) / 65535f));
+
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var h = new HtileRig(rig, zFormat: 1, stencil: true);
+        SceneState State()
+        {
+            var state = h.State();
+            // TILE_STENCIL_DISABLE: the HTile words are the depth-only layout, which carries the Z range.
+            state.Context[Cx.DbStencilInfo] |= 1u << 29;
+            return state.DepthControl(true, true, CompareFunc.Always);
+        }
+
+        h.Depth.Draw(State(), h.Depth.Full(Clear, 0, 0, 0));
+        h.Depth.Draw(State(), h.Depth.Rect(depth, 1, 0, 0, 0, 0, 32, 32));
+        var readback = h.Depth.QueueDepthReadback();
+        rig.Submit(h.Depth.Pm4);
+        var words = h.Words(rig);
+        var depths = readback();
+        Assert.Empty(rig.Fatals);
+        uint Stored(uint x, uint y) => (uint)Math.Round(depths[(y * Size) + x] * 65535.0);
+        Assert.Equal(12001u, Stored(0, 0));
+
+        var errors = new List<string>();
+        for (uint tileY = 0; tileY < Size / 8; tileY++)
+        {
+            for (uint tileX = 0; tileX < Size / 8; tileX++)
+            {
+                var expected = ReferenceWord(Stored, null, unorm16: true, tileX, tileY, Clear, StencilClear);
+                var got = words[HtileAddressing.TileOffset(tileX, tileY, 0, Size, Size) / 4];
+                if (got != expected && errors.Count < 16)
+                {
+                    errors.Add($"tile ({tileX},{tileY}): got 0x{got:X8} want 0x{expected:X8}");
+                }
+            }
+        }
+
+        Assert.True(errors.Count == 0, string.Join('\n', errors));
+        // Inside the block the range is the codes' 3000..3001; outside it the tiles read as cleared.
+        Assert.Equal((3001u << 18) | (3000u << 4) | 0xFu, words[HtileAddressing.TileOffset(0, 0, 0, Size, Size) / 4]);
+        Assert.Equal(0u, words[HtileAddressing.TileOffset(7, 7, 0, Size, Size) / 4] & 0xFu);
+    }
+
     [Fact]
     public void ADepthBindThatWritesNothingLeavesTheGuestWords()
     {

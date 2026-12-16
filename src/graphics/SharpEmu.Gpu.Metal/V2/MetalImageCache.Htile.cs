@@ -182,10 +182,20 @@ internal sealed partial class MetalImageCache
         }
     }
 
-    internal static bool TryHtileDepthEncoding(ulong pixelFormat, out MetalHtileDepthEncoding encoding, out uint depthBytes)
+    // The texture format picks how the depth is read; the guest format what it means. Metal backs a 16-bit guest depth
+    // with stencil (D16UnormS8Uint) as Depth32FloatStencil8, while the guest's memory holds the 16-bit codes the writeback
+    // narrows it to, so its keys are those codes (upstream keys each encoding by what the image holds, TilerShaders.cs
+    // CreateHtileGeneration; its D16S8 fallback backing is D24 and keys 24-bit codes).
+    internal static bool TryHtileDepthEncoding(ulong pixelFormat, GpuFormat guestFormat, out MetalHtileDepthEncoding encoding,
+        out uint depthBytes)
     {
         switch (pixelFormat)
         {
+            case (ulong)MtlPixelFormat.Depth32Float or (ulong)MtlPixelFormat.Depth32FloatStencil8
+                when guestFormat is GpuFormat.D16Unorm or GpuFormat.D16UnormS8Uint:
+                encoding = MetalHtileDepthEncoding.Float32AsUnorm16;
+                depthBytes = 4;
+                return true;
             case (ulong)MtlPixelFormat.Depth16Unorm:
                 encoding = MetalHtileDepthEncoding.Unorm16;
                 depthBytes = 2;
@@ -205,7 +215,8 @@ internal sealed partial class MetalImageCache
     // The clear depth as the texture stores it, so quantisation of a 16-bit texture does not read as a written pixel.
     internal static uint StoredClearDepth(MetalHtileDepthEncoding encoding, float clear) => encoding switch
     {
-        MetalHtileDepthEncoding.Unorm16 => (uint)Math.Round(Math.Clamp((double)clear, 0.0, 1.0) * 65535.0),
+        MetalHtileDepthEncoding.Unorm16 or MetalHtileDepthEncoding.Float32AsUnorm16 =>
+            (uint)Math.Round(Math.Clamp((double)clear, 0.0, 1.0) * 65535.0),
         _ => BitConverter.SingleToUInt32Bits(clear),
     };
 
@@ -225,7 +236,7 @@ internal sealed partial class MetalImageCache
             // as the guest left them (upstream does the same).
             if (_slots.TryGet(entry.Image) is not { } image || image.Texture == 0 || !image.Description.IsDepth ||
                 image.Shape.SampleCount != 1 || image.FirstLevel != 0 || slice >= image.Description.TransferLayers ||
-                !TryHtileDepthEncoding(image.Shape.PixelFormat, out var encoding, out var depthBytes))
+                !TryHtileDepthEncoding(image.Shape.PixelFormat, image.Description.PixelFormat, out var encoding, out var depthBytes))
             {
                 Interlocked.Increment(ref _htileSlicesRefused);
                 return;
@@ -370,6 +381,8 @@ internal enum MetalHtileDepthEncoding : uint
 {
     Unorm16 = 0,
     Float32 = 2,
+    /// <summary>A float texture holding a 16-bit guest depth: keyed and normalised by the 16-bit code.</summary>
+    Float32AsUnorm16 = 3,
 }
 
 /// <summary>What one HTile slice is generated from (upstream HtileGenerationLayout plus the texture's format).</summary>

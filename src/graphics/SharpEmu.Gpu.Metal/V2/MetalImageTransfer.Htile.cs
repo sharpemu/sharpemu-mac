@@ -16,10 +16,13 @@ internal sealed partial class MetalImageTransfer
 {
     private const string HtileKernel = "sharpemu_htile_generate";
 
-    private const string HtileSource = """
+    // The 16-bit guest depth a float texture holds (MetalHtileDepthEncoding.Float32AsUnorm16) is what the narrowing
+    // writeback stores (MetalTilerShaders.CreateConversionLibrary narrow: sharpemu_norm_encode(raw, 16, false)).
+    private static readonly string HtileSource = """
         #include <metal_stdlib>
         using namespace metal;
 
+        """ + SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.NormalizedConversionPrelude + "\n" + """
         struct sharpemu_htile_args
         {
             uint width;
@@ -35,7 +38,7 @@ internal sealed partial class MetalImageTransfer
 
         static inline float sharpemu_htile_normalize(uint key, uint encoding)
         {
-            return encoding == 0u ? precise::divide(float(key), 65535.0f) : as_type<float>(key);
+            return encoding == 2u ? as_type<float>(key) : precise::divide(float(key), 65535.0f);
         }
 
         kernel void sharpemu_htile_generate(
@@ -70,6 +73,12 @@ internal sealed partial class MetalImageTransfer
                     const uint address = texel * 2u;
                     const uint word = source[address >> 2];
                     key = (word >> ((address & 2u) * 8u)) & 0xFFFFu;
+                    stored = key;
+                }
+                else if (args.encoding == 3u)
+                {
+                    // A float texture holding a 16-bit guest depth: the key is the code the guest's memory holds.
+                    key = sharpemu_norm_encode(source[texel], 16u, false);
                     stored = key;
                 }
                 else
