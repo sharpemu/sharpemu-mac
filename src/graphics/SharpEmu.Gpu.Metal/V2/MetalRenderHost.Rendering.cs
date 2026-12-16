@@ -1720,6 +1720,11 @@ internal sealed partial class MetalRenderHost
             _boundRenderState = renderState;
         }
 
+        if (entry.PointForm)
+        {
+            BindPointState(in _dynamicState);
+        }
+
         // Encoder state survives between draws, so only what changed is sent. A draw
         // costs twenty-odd message sends otherwise, and consecutive draws in one pass
         // share almost all of their state.

@@ -118,7 +118,13 @@ public readonly record struct DynamicDrawState(
     StencilOperations BackStencilOperations = default,
     // The guest's depth clamp range (Vulkan: VK_EXT_depth_clamp_control); the defaults leave [0, 1].
     float DepthClampMin = 0f,
-    float DepthClampMax = 1f);
+    float DepthClampMax = 1f,
+    // PA_SU_POINT_SIZE and PA_SU_POINT_MINMAX in pixels (full sizes: the registers hold half sizes in 12.4 fixed point).
+    // A point whose vertex program exports no size takes Width x Height; an exported size is clamped to [Min, Max].
+    float PointWidth = 1f,
+    float PointHeight = 1f,
+    float PointSizeMin = 0f,
+    float PointSizeMax = 8191.875f);
 
 // The host-side descriptors of one shader stage, prepared before the draw or dispatch records.
 public interface IPreparedBindings

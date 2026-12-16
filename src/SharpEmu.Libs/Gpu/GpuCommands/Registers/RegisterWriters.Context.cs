@@ -21,7 +21,7 @@ internal static partial class RegisterWriters
         foreach (var offset in new[]
                  {
                      DbRenderOverride2, DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl,
-                     TaBcBaseAddr, TaBcBaseAddrHi, CbDccControl, PaSuPointSize, PaSuPointMinMax, VgtDrawPayloadCntl,
+                     TaBcBaseAddr, TaBcBaseAddrHi, CbDccControl, VgtDrawPayloadCntl,
                      VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaSuVtxCntl, PaScFovWindowLr, PaScFovWindowTb, PaScModeCntl1,
                      PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PsShaderSampleExclusionMask, PaScBinnerCntl0, PaScBinnerCntl1,
                      PaScConservativeRasterizationCntl,
@@ -63,6 +63,8 @@ internal static partial class RegisterWriters
 
         direct[PaClVteCntl] = ViewportTransformControlPacket;
         direct[PaSuLineCntl] = LineControlPacket;
+        direct[PaSuPointSize] = PointSizePacket;
+        direct[PaSuPointMinMax] = PointSizePacket;
         direct[PaScModeCntl0] = ScanModeControlPacket;
         direct[PaScAaConfig] = AntialiasingConfigPacket;
         for (var offset = PaScAaSampleLocations0; offset < PaScAaSampleLocations0 + SampleLocationRegisters.LocationCount; offset++)
@@ -177,7 +179,7 @@ internal static partial class RegisterWriters
         foreach (var offset in new[]
                  {
                      CbDccControl, DbSResultsCompareState0, DbSResultsCompareState1, DbRenderOverride2,
-                     DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl, TaBcBaseAddr, TaBcBaseAddrHi, PaSuPointSize, PaSuPointMinMax,
+                     DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl, TaBcBaseAddr, TaBcBaseAddrHi,
                      VgtDrawPayloadCntl, VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaScFovWindowLr, PaScFovWindowTb, PaScFsrEnable,
                      FsrRecursions0, FsrRecursions1, PaScModeCntl1, PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PaSuVtxCntl, PsShaderSampleExclusionMask,
                      PaScBinnerCntl0, PaScBinnerCntl1, PaScConservativeRasterizationCntl,
@@ -291,6 +293,8 @@ internal static partial class RegisterWriters
         indirect[DbStencilRefMaskBack] = StencilMaskBackEntry;
         indirect[PaClClipCntl] = static (banks, _, value) => banks.Context.Clip = ClipControlRegisters.Decode(value);
         indirect[PaSuLineCntl] = LineControlEntry;
+        indirect[PaSuPointSize] = PointSizeEntry;
+        indirect[PaSuPointMinMax] = PointSizeEntry;
         indirect[PaClVteCntl] = static (banks, _, value) => banks.ScreenViewportForWrite.TransformControl = value;
         indirect[PaScModeCntl0] = static (banks, _, value) => banks.Context.ScanMode = ScanModeRegisters.Decode(value);
         indirect[PaScAaConfig] = static (banks, _, value) => banks.Context.AntialiasingConfig = AntialiasingConfigRegisters.Decode(value);
@@ -702,6 +706,31 @@ internal static partial class RegisterWriters
     {
         var width = RegisterField.Get(value, 0, 0xFFFF);
         banks.Context.LineWidth = width == 8 ? 1f : width / 8f;
+    }
+
+    // PA_SU_POINT_SIZE and PA_SU_POINT_MINMAX, kept raw: the draw's dynamic state turns them into pixel sizes.
+    private static void PointSizeEntry(RegisterBanks banks, uint offset, uint value)
+    {
+        if (offset == PaSuPointSize)
+        {
+            banks.Context.PointSize = value;
+        }
+        else
+        {
+            banks.Context.PointMinMax = value;
+        }
+    }
+
+    // One register per call, as the ignored entry these replace consumed (an empty packet consumes nothing).
+    private static uint PointSizePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values)
+    {
+        if (values.IsEmpty)
+        {
+            return 0;
+        }
+
+        PointSizeEntry(banks, offset, values[0]);
+        return 1;
     }
 
     private static void CentroidPriorityEntry(RegisterBanks banks, uint offset, uint value)

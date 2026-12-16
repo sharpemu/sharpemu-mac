@@ -313,12 +313,20 @@ internal sealed partial class MetalRenderHost
                 ReleaseLibrary(module.RectangleLibrary);
             }
 
+            if (module.PointFunction != 0)
+            {
+                MetalNative.SendVoid(module.PointFunction, SelRelease);
+                ReleaseLibrary(module.PointLibrary);
+            }
+
             ReleaseRemappedFunctions(module);
 
             Volatile.Write(ref module.Function, 0);
             module.Library = 0;
             module.RectangleFunction = 0;
             module.RectangleLibrary = 0;
+            module.PointFunction = 0;
+            module.PointLibrary = 0;
         }
 
         Interlocked.Decrement(ref _residentModules);

@@ -384,6 +384,10 @@ public sealed class ContextRegisters
     public const int UserClipPlaneCount = 6;
 
     public float LineWidth = 1f;
+    // PA_SU_POINT_SIZE (HEIGHT 15:0, WIDTH 31:16) and PA_SU_POINT_MINMAX (MIN_SIZE 15:0, MAX_SIZE 31:16), raw: half sizes
+    // in 12.4 fixed point, so a field of 8 is a 1-pixel point. The defaults are AGC's (AgcPrimaryRegisterDefaults).
+    public uint PointSize = 0x0008_0008u;
+    public uint PointMinMax = 0xFFFF_0000u;
     public uint PrimitiveResetIndex = 0xFFFF_FFFFu;
     // AGC's initial/clear context enables Z-pass counter zero on both slices.
     public uint DepthCountControl = 0x1100_0100u;
