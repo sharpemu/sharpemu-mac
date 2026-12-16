@@ -54,4 +54,28 @@ public sealed class AllocationMeasurementTests
             AllocationMeasurementCollection.Measure(() => throw failure)));
         Assert.Equal(previousMode, GCSettings.LatencyMode);
     }
+
+    // A collection another thread induced during one attempt must not fail the test that was being measured.
+    [Fact]
+    public void ACollectionInOneAttemptIsMeasuredAgain()
+    {
+        var runs = 0;
+        var allocated = AllocationMeasurementCollection.Measure(() =>
+        {
+            if (runs++ == 0) GC.Collect();
+        });
+        Assert.Equal(2, runs);
+        Assert.Equal(0, allocated);
+    }
+
+    // A region an earlier measurement left open made every later one throw "already in progress".
+    [Fact]
+    public void ARegionLeftOpenDoesNotBreakTheNextMeasurement()
+    {
+        var previousMode = GCSettings.LatencyMode;
+        Assert.True(GC.TryStartNoGCRegion(1024 * 1024));
+        var allocated = AllocationMeasurementCollection.Measure(() => GC.KeepAlive(new byte[32]));
+        Assert.True(allocated >= 32);
+        Assert.Equal(previousMode, GCSettings.LatencyMode);
+    }
 }
