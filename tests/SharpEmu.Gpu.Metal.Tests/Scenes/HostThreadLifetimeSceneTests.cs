@@ -177,6 +177,34 @@ public sealed class HostThreadLifetimeSceneTests(ITestOutputHelper output) : Sce
         Assert.NotNull(readAfterDispose);
     }
 
+    // A host whose command thread was stopped before it ever started (the presenter's shutdown, or Dispose) starts none
+    // afterwards: the worker step refuses. It started a command thread (and a frame pacer) that nobody would stop.
+    [Fact]
+    public void AHostStoppedBeforeItsCommandThreadStartedStartsNoneAfter()
+    {
+        if (!RunOneHost(out _))
+        {
+            return;
+        }
+
+        var baseline = SettledSnapshot(null).GetValueOrDefault(DeferredCommandThread.ThreadName);
+        var rig = CreateRig()!;
+        try
+        {
+            Assert.True(rig.Host.StopCommandThread());
+            var target = rig.ColorTarget(Size, Size);
+            var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
+            rig.Enqueue(rig.DrawMesh(new ScenePm4(), state, SceneDraws.Quad(0.5f, 0, 1, 0)).ToArray());
+
+            Assert.Throws<ObjectDisposedException>(rig.Step);
+            Assert.Equal(baseline, HostThreadLifetime.Live(DeferredCommandThread.ThreadName));
+        }
+        finally
+        {
+            rig.Dispose();
+        }
+    }
+
     // Disposes the rig with the host's standard error captured (the scene tests run one at a time).
     private static string[] DisposeCapturingErrors(SceneRig rig)
     {

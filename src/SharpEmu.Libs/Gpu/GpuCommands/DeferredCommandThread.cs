@@ -1146,7 +1146,10 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     // meanwhile, since the slice may wait for one. A thread still running after the bound is
     // reported and left (it stops at its next slice): a shutdown never waits for it forever.
     // Returns whether the thread has ended (true when it never started): only then may its owner
-    // release what it uses.
+    // release what it uses. Called on the command thread itself, it neither waits for itself nor
+    // runs the items (they are the consumer's): the thread is told to stop, leaves at its next look
+    // at the flag once this call has returned, and Stop answers false, so the owner keeps what the
+    // thread still uses on its way out.
     public bool Stop(Action runItems)
     {
         _stopping = true;
@@ -1157,6 +1160,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             runItems();
             return true;
+        }
+
+        if (IsProducerThread)
+        {
+            return false;
         }
 
         // An item that fails does not end the wait: the thread still has to end before its owner releases

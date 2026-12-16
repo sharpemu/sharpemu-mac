@@ -57,6 +57,14 @@ internal sealed partial class MetalRenderHost
         {
             lock (_commandThreadStart)
             {
+                // A host whose stream was shut down (Dispose, or the presenter's shutdown) starts no command thread: one
+                // started now would have nobody to stop it, and would run against a host releasing what it uses.
+                if (Volatile.Read(ref _commandThreadStopped) != 0)
+                {
+                    throw new ObjectDisposedException(nameof(MetalRenderHost),
+                        "The render host's command stream was shut down: no command thread starts after it.");
+                }
+
                 _commandThread = new DeferredCommandThread(CommandStream, _memory, RunDeferredWork, _translation!.Prefetch, WakeWorker,
                     useHostQos: CommandThreadQosEnabled)
                 {

@@ -100,6 +100,35 @@ public sealed class DeferredCommandThreadTests
         Assert.False(producer.IsAlive);
     }
 
+    // Stop called on the command thread itself (from an item it interprets) neither waits for itself (the whole 5 s
+    // bound) nor runs the consumer's items: it answers false at once, since the thread has not ended, and the thread
+    // leaves at its next look at the stop flag once the call has returned.
+    [Fact]
+    public void StopOnTheCommandThreadItselfReturnsAtOnceAndTheThreadThenEnds()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        using var done = new ManualResetEventSlim();
+        bool? ended = null;
+        var itemRuns = 0;
+        var took = TimeSpan.MaxValue;
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            ended = producer.Stop(() => itemRuns++);
+            took = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            done.Set();
+        }, () => { }));
+        producer.Start();
+
+        Assert.True(done.Wait(TimeSpan.FromSeconds(20)), "Stop on the command thread never returned");
+        Assert.False(ended);
+        Assert.Equal(0, itemRuns);
+        Assert.True(took < TimeSpan.FromSeconds(1), $"Stop on the command thread took {took.TotalMilliseconds:F0} ms");
+        Assert.True(SpinWait.SpinUntil(() => !producer.IsAlive, TimeSpan.FromSeconds(10)), "The command thread did not end");
+    }
+
     // The guest frame pacer reads these (GuestFramePacer, Metal): interpreting and waiting on the consumer produce the
     // frame; a stream with nothing queued does not, nor a stopped one.
     [Fact]
