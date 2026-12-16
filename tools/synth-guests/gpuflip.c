@@ -54,6 +54,9 @@
 #ifndef SLOTS
 #define SLOTS 4 /* AGC: data and label slots in rotation, so a stale value from an earlier frame cannot pass */
 #endif
+#ifndef POLL_US
+#define POLL_US 50 /* AGC: sleep between polls of the end-of-pipe label; 0 spins, so a value that lands late is caught at once */
+#endif
 #ifndef SWIZZLE
 #define SWIZZLE 1 /* 1: write pixels in the display tiling's layout (the window shows the bars). 0: linear (scrambled) */
 #endif
@@ -179,15 +182,23 @@ static void agc_frame(u8 *agc, u32 f)
     u64 w0 = now_us();
     while (*label != want_label) {
         if (now_us() - w0 > WAIT_US) { fail("eop_label_timeout", (i64)*label, (i64)want_label); return; }
-        sceKernelUsleep(50);
+        if (POLL_US) sceKernelUsleep(POLL_US);
     }
     u64 w = now_us() - w0;
     if (w > g_agc_max_wait_us) g_agc_max_wait_us = w;
     g_agc_labels_ok++;
     int ok = 1;
+    u32 got[4];
+    for (int i = 0; i < 4; i++) got[i] = data[i];
     for (int i = 0; i < 4; i++) {
         u32 want = words[i] + (VERIFY_CORRUPT && i == 0 ? 1u : 0u);
-        if (data[i] != want) { fail("write_data_value", (i64)data[i], (i64)want); ok = 0; }
+        if (got[i] != want) { fail("write_data_value", (i64)got[i], (i64)want); ok = 0; }
+    }
+    if (!ok) {
+        /* Tells a store that landed after its label (right 2 ms later) from one lost under another store (still wrong). */
+        sceKernelUsleep(2000);
+        EMIT("gpuflip.late frame=%u slot=%u first=%x,%x,%x,%x after_2ms=%x,%x,%x,%x", f, slot, got[0], got[1],
+             got[2], got[3], data[0], data[1], data[2], data[3]);
     }
     if (ok) g_agc_writes_ok++;
 }
@@ -256,7 +267,7 @@ int _start(void *args, void *exit_fn)
 {
     (void)args; (void)exit_fn;
     synth_init("gpuflip");
-    EMIT("gpuflip.cfg frames=%d width=%d height=%d buffers=%d wait_us=%d hold_ms=%d agc=%d slots=%d", FRAMES, WIDTH, HEIGHT, BUFFERS, WAIT_US, HOLD_MS, AGC, SLOTS);
+    EMIT("gpuflip.cfg frames=%d width=%d height=%d buffers=%d wait_us=%d hold_ms=%d agc=%d slots=%d poll_us=%d", FRAMES, WIDTH, HEIGHT, BUFFERS, WAIT_US, HOLD_MS, AGC, SLOTS, POLL_US);
 
     /* Room for the tiled footprint (pitch and height padded), each buffer 2 MiB aligned (the surface needs 64 KiB). */
     const u64 buf_bytes = ((u64)((WIDTH + 255) & ~255) * ((HEIGHT + 255) & ~255) * 4 + 0x1FFFFF) & ~0x1FFFFFull;
