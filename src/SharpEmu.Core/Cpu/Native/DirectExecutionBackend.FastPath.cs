@@ -507,6 +507,44 @@ public sealed unsafe partial class DirectExecutionBackend
 			Emit(0x48, 0x29, 0xC8);                                          // sub rax, rcx
 		}
 
+		// The guest clock hold (GuestClockHold.NativeState, upstream #1210's seqlock): a monotonic read stands still while
+		// the clock is held, as the managed clocks do. A held clock, or a pause or resume racing the read, goes to the
+		// managed export; otherwise the time held so far is taken off the elapsed nanoseconds (Stopwatch ticks, which
+		// the counter matches). The sequence is kept on the stack across the call; pad says whether 8 more bytes keep
+		// the stack 16-aligned at the call.
+		var state = (long)GuestClockHold.NativeState;
+		void EmitHoldCheckStart(List<int> declineFixups, bool pad)
+		{
+			Emit(0x49, 0xBA); EmitImm64(state);                              // mov r10, imm64
+			Emit(0x49, 0x8B, 0x42, (byte)GuestClockHold.NativeSequenceOffset); // mov rax, [r10+sequence]
+			Emit(0xA8, 0x01);                                                // test al, 1
+			EmitBranch(0x75, declineFixups);                                 // jnz decline (a transition is being written)
+			Emit(0x49, 0x83, 0x7A, (byte)GuestClockHold.NativePausedOffset, 0x00); // cmp qword [r10+paused], 0
+			EmitBranch(0x75, declineFixups);                                 // jne decline (held: the managed export answers)
+			Emit(0x50);                                                      // push rax (the sequence)
+			if (pad)
+			{
+				Emit(0x48, 0x83, 0xEC, 0x08);                                // sub rsp, 8
+			}
+		}
+
+		// RAX holds the elapsed nanoseconds on entry and the guest clock's on exit.
+		void EmitHoldCheckEnd(List<int> declineFixups, bool pad)
+		{
+			if (pad)
+			{
+				Emit(0x48, 0x83, 0xC4, 0x08);                                // add rsp, 8
+			}
+
+			Emit(0x59);                                                      // pop rcx (the sequence)
+			Emit(0x49, 0xBA); EmitImm64(state);                              // mov r10, imm64
+			Emit(0x49, 0x2B, 0x42, (byte)GuestClockHold.NativeHeldStopwatchOffset); // sub rax, [r10+held]
+			Emit(0x49, 0x3B, 0x4A, (byte)GuestClockHold.NativeSequenceOffset); // cmp rcx, [r10+sequence]
+			EmitBranch(0x75, declineFixups);                                 // jne decline (the clock moved meanwhile)
+			Emit(0x48, 0x85, 0xC0);                                          // test rax, rax
+			EmitBranch(0x78, declineFixups);                                 // js decline
+		}
+
 		// call clock_gettime(CLOCK_REALTIME, rsp) into a 16-byte scratch the caller already reserved.
 		void EmitRealtimeIntoStack()
 		{
@@ -531,7 +569,10 @@ public sealed unsafe partial class DirectExecutionBackend
 				Emit(0x0F, 0xA3, 0xF8);                                      // bt eax, edi
 				EmitBranch(0x73, realtimeFixups);                            // jnc not-monotonic
 				Emit(0x56);                                                  // push rsi (keeps the stack 16-aligned for the call)
+				var declineWithRsi = new List<int>();
+				EmitHoldCheckStart(declineWithRsi, pad: true);
 				EmitElapsedNanoseconds();
+				EmitHoldCheckEnd(declineWithRsi, pad: true);
 				Emit(0x31, 0xD2);                                            // xor edx, edx
 				Emit(0xB9, 0x00, 0xCA, 0x9A, 0x3B);                          // mov ecx, 1000000000
 				Emit(0x48, 0xF7, 0xF1);                                      // div rcx -> rax = seconds, rdx = nanoseconds
@@ -555,6 +596,9 @@ public sealed unsafe partial class DirectExecutionBackend
 				Emit(0x48, 0x89, 0x56, 0x08);                                // mov [rsi+8], rdx
 				Emit(0x31, 0xC0);                                            // xor eax, eax
 				Emit(0xC3);                                                  // ret
+				// A monotonic read the hold declined: restore rsi and fall into the managed export (emitted next).
+				Patch(declineWithRsi);
+				Emit(0x5E);                                                  // pop rsi
 				break;
 			}
 
@@ -585,14 +629,14 @@ public sealed unsafe partial class DirectExecutionBackend
 
 			case GuestFastPathStub.ProcessTimeMicroseconds:
 			{
-				Emit(0x48, 0x83, 0xEC, 0x08);                                // sub rsp, 8 (16-align for the call)
+				// The pushed sequence 16-aligns the call. A held clock is the managed export's (the fallback).
+				EmitHoldCheckStart(slowPathFixups, pad: false);
 				EmitElapsedNanoseconds();
+				EmitHoldCheckEnd(slowPathFixups, pad: false);
 				Emit(0x31, 0xD2);                                            // xor edx, edx
 				Emit(0xB9, 0xE8, 0x03, 0x00, 0x00);                          // mov ecx, 1000
 				Emit(0x48, 0xF7, 0xF1);                                      // div rcx
-				Emit(0x48, 0x83, 0xC4, 0x08);                                // add rsp, 8
 				Emit(0xC3);                                                  // ret
-				// Nothing to decline: the stub answers every call, but the fallback keeps the layout uniform.
 				break;
 			}
 
