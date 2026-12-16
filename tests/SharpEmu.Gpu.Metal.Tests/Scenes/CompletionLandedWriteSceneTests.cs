@@ -65,7 +65,7 @@ public sealed partial class CompletionLandedWriteSceneTests(ITestOutputHelper ou
     /// Holds every completion-landed store until a reader waits for one, or a submission after the store's has finished
     /// on the GPU. Dispose takes the hooks away; <see cref="LandedAtDeadline"/> counts stores the gate let go after 10 s.
     /// </summary>
-    private sealed class StoreGate : IDisposable
+    internal sealed class StoreGate : IDisposable
     {
         private readonly MetalRenderHost _host;
         private readonly ManualResetEventSlim _readerWaits = new();
