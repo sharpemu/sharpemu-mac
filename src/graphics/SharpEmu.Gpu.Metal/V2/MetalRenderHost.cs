@@ -1779,6 +1779,9 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // A command-processor store the CPU lands at completion, owed over these bytes, lands before the fill writes them.
+        OrderAfterCompletionStores(address, size);
+
         if (allowHost && TryFillGuestMemoryOnHost(address, size, value))
         {
             return;
@@ -1936,8 +1939,10 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
-        // A command-processor store the CPU lands at completion is in the source before any path below reads it.
+        // A command-processor store the CPU lands at completion is in the source before any path below reads it, and one
+        // owed over the destination lands before the copy writes it, not over the copy afterwards.
         OrderAfterCompletionStores(source, size);
+        OrderAfterCompletionStores(destination, size);
 
         if (SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapProbe.Enabled && _overlapProbe!.Owes(source, size))
         {

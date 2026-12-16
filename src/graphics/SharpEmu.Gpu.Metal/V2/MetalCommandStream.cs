@@ -2227,6 +2227,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         DrainDraws();
         _ = kind;
+        // A completion-landed store owed over these bytes is older: it lands first, not over this write later.
+        OrderAfterCompletionStores(address, (ulong)source.Length);
+
         SupersedeKernelCopyChecks(address, (ulong)source.Length);
         _cpOverlay.Forget(address, (ulong)source.Length);
         _labelOverlay.Forget(address, (ulong)source.Length);
