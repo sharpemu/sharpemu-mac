@@ -21,12 +21,12 @@ public sealed class Gen5MslSampleHalfPrecisionTests(ITestOutputHelper output)
     private static uint Pair(float low, float high) =>
         BitConverter.HalfToUInt16Bits((Half)low) | ((uint)BitConverter.HalfToUInt16Bits((Half)high) << 16);
 
-    // guest image type, Metal texture type (2 = 2D, 3 = 3D), height, depth, a16, g16, bias, expected texel.
+    // guest image type, Metal texture type (2 = 2D, 7 = 3D), height, depth, a16, g16, bias, expected texel.
     [Theory]
     [InlineData(Gen5ImageFixtures.ImageType1D, 2u, 1u, 1u, true, true, false, 1003f)]
-    [InlineData(Gen5ImageFixtures.ImageType3D, 3u, 8u, 8u, true, true, false, 1113f)]
-    [InlineData(Gen5ImageFixtures.ImageType3D, 3u, 8u, 8u, false, true, false, 1113f)]
-    [InlineData(Gen5ImageFixtures.ImageType3D, 3u, 8u, 8u, true, false, false, 1113f)]
+    [InlineData(Gen5ImageFixtures.ImageType3D, 7u, 8u, 8u, true, true, false, 1113f)]
+    [InlineData(Gen5ImageFixtures.ImageType3D, 7u, 8u, 8u, false, true, false, 1113f)]
+    [InlineData(Gen5ImageFixtures.ImageType3D, 7u, 8u, 8u, true, false, false, 1113f)]
     [InlineData(Gen5ImageFixtures.ImageType2D, 2u, 8u, 1u, true, false, true, 26f)]
     public void A16SampleKeepsBiasAndEachGradientVectorInItsOwnRegisters(
         uint guestType, uint metalType, uint height, uint depth, bool a16, bool g16, bool bias, float expected)
