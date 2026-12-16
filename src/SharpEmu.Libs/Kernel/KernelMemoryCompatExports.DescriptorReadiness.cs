@@ -26,10 +26,11 @@ public static partial class KernelMemoryCompatExports
 
             if (stream is GuestPipeEndStream { ReadPipe: { } pipe })
             {
-                // filt_piperead: the bytes buffered; EOF once every writer is gone.
+                // filt_piperead: the bytes buffered; EOF (and ready, whatever the low-water mark) once every writer
+                // is gone, with any bytes still buffered.
                 var buffered = pipe.Available;
                 availableBytes = unchecked((ulong)buffered);
-                if (buffered == 0 && pipe.WriterClosed)
+                if (pipe.WriterClosed)
                 {
                     ready = true;
                     eventFlags = KernelEventQueueCompatExports.KernelEventFlagEof;
