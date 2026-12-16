@@ -2404,7 +2404,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     }
 
     /// <summary>A GPU shader or transfer wrote these guest bytes: the images reload.</summary>
-    public void InvalidateMemoryFromGpu(ulong address, ulong size)
+    /// <param name="held">
+    /// False for a store the GPU makes into guest memory in place, in stream order with the work recorded after it (a
+    /// written storage binding or device-address range a window covers): a window view over the bytes then only moves its
+    /// own binding version, and memos keyed on the global binding epoch keep holding. True (every other caller) for a
+    /// store that is not in guest memory when later work runs - one the CPU lands at completion, a copy or fill held to an
+    /// encoder boundary or the commit, a staged copy written back later - which moves the global epoch too.
+    /// </param>
+    public void InvalidateMemoryFromGpu(ulong address, ulong size, bool held = true)
     {
         if (!IsValidRange(address, size))
         {
@@ -2446,14 +2453,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return;
         }
 
-        using var held = _lock.Hold();
-        InvalidateImagesUnderGpuWriteLocked(address, size);
+        using var hold = _lock.Hold();
+        InvalidateImagesUnderGpuWriteLocked(address, size, held);
     }
 
     // The images over a GPU or command-processor write: a window view's memos stop holding; an owned image keeps the
     // texture's other bytes where it can and goes stale over the written ones, or gives the texture up to guest memory
     // and goes stale over them. Caller holds the lock.
-    private void InvalidateImagesUnderGpuWriteLocked(ulong address, ulong size)
+    private void InvalidateImagesUnderGpuWriteLocked(ulong address, ulong size, bool held)
     {
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true))
         {
@@ -2464,7 +2471,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
             if (image.IsWindowLinearView)
             {
-                image.NoteWindowWrittenByGpu();
+                image.NoteWindowWrittenByGpu(held);
             }
 
             if (TryKeepGpuOwnershipOverGpuWriteLocked(image, address, size))

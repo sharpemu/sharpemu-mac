@@ -858,12 +858,17 @@ internal sealed class MetalCachedImage : IDisposable
     /// completion, a copy or fill held to an encoder boundary or the commit. Only the full acquire orders a bind after
     /// those (MetalImageCache.LandCompletionStoresUnder, OrderWindowViewAfterHeldWrites), so every memo of a bind of the
     /// view - its stamp, a bindless table or heap pass, a replayed draw - must stop holding, as a write that dirties an
-    /// owned image makes it. Caller holds the cache lock.
+    /// owned image makes it. A store the GPU makes in place (<paramref name="held"/> false) is ordered before later work
+    /// by the GPU itself: only the view's own version moves (its stamps miss once), and the memos keyed on the global
+    /// epoch, which may hold other images only, keep holding. Caller holds the cache lock.
     /// </summary>
-    public void NoteWindowWrittenByGpu()
+    public void NoteWindowWrittenByGpu(bool held = true)
     {
         BindingVersion++;
-        Epochs?.NoteBindingChanged();
+        if (held)
+        {
+            Epochs?.NoteBindingChanged();
+        }
     }
 
     /// <summary>Guest memory is newer than the texture over <c>[start, end)</c> of the image.</summary>

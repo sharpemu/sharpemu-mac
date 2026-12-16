@@ -1385,7 +1385,9 @@ internal sealed partial class MetalRenderHost
 
             using (var invalidateScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenInvalidate))
             {
-                _imageCache.InvalidateMemoryFromGpu(descriptor.Address, size);
+                // In place when one window covers the range; otherwise the bind is a staged copy, written back later.
+                _imageCache.InvalidateMemoryFromGpu(descriptor.Address, size,
+                    held: !_guestMemory.ResolveWritable(descriptor.Address, size).IsValid);
             }
 
             using (var noteScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenNote))
@@ -1546,7 +1548,7 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            _imageCache.InvalidateMemoryFromGpu(range.Base, size);
+            _imageCache.InvalidateMemoryFromGpu(range.Base, size, held: !_guestMemory.ResolveWritable(range.Base, size).IsValid);
             if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
             {
                 SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.SetWriter(stage.Program.Hash);
