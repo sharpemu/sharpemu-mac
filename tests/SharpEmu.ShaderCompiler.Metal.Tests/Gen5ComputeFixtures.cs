@@ -889,7 +889,7 @@ internal static class Gen5ComputeFixtures
         Gen5TessellationLaunch? tessellation = null, bool pixelEarlyDepth = false, bool supportsDrawParameters = false,
         int baseVertexUserData = -1, int startInstanceUserData = -1, bool? graphicsPartialSubgroupLanes = null,
         bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null,
-        uint localSizeY = 1)
+        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, userDataBase, UserDataCount,
             excludedUserDataRegisters: excludedUserDataRegisters);
@@ -918,6 +918,7 @@ internal static class Gen5ComputeFixtures
             PixelGuestWave32 = pixelGuestWave32,
             LocalSizeX = stage == ShaderStage.Compute ? localSizeX : 1,
             LocalSizeY = stage == ShaderStage.Compute ? localSizeY : 1,
+            ThreadCountX = threadCountX,
             PixelOutputs = pixelOutputs ?? (stage == ShaderStage.Pixel ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)] : []),
             RequiredVertexOutputCount = requiredVertexOutputCount,
             PrimitiveShader = primitiveShader,
@@ -961,7 +962,7 @@ internal static class Gen5ComputeFixtures
 
     public static ShaderCompileRequest CreateComputeRequest(Gen5ComputeFixture fixture, uint waveLaneCount = 32, uint localSizeX = 32,
         uint localDataShareDwords = 0, uint pushDataStartDword = 0, uint floatMode = ShaderCompileRequest.DefaultFloatMode,
-        uint localSizeY = 1)
+        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount)
     {
         var program = DecodeOrThrow(fixture);
         var hasBufferDescriptor = program.Instructions.Any(instruction => instruction.Control is Gen5BufferMemoryControl);
@@ -977,7 +978,8 @@ internal static class Gen5ComputeFixtures
             localDataShareDwords: localDataShareDwords,
             pushDataStartDword: pushDataStartDword,
             floatMode: floatMode,
-            localSizeY: localSizeY);
+            localSizeY: localSizeY,
+            threadCountX: threadCountX);
     }
 
     public static Gen5MslShader CompileStageRequestOrThrow(uint[] words, ShaderStage stage, int requiredVertexOutputCount = 0,

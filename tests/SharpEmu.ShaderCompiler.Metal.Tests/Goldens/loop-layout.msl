@@ -681,7 +681,7 @@ static inline void sharpemu_note_step_cap(device atomic_uint* report)
         && (sharpemu_group_id.z * 1u + sharpemu_local_id.z) < 0xFFFFFFFFu;
     s106 = 0u;
     s107 = 0u;
-    s126 = sharpemu_ballot(true);
+    s126 = sharpemu_ballot(active);
     s127 = 0u;
 
     if (!active)

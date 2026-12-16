@@ -464,6 +464,18 @@ public static partial class Gen5MslTranslator
         private bool LaunchesWithExecMask =>
             CanExpandLaunchMask && _request.Tessellation is null && (PadsPartialWave || ComputeThreads == 64);
 
+        /// <summary>The one wave64 of the group starts with EXEC = the lanes the dispatch launched (computed for all
+        /// 64 lanes by every thread): a group that can widen its launch mask (<see cref="LaunchesWithExecMask"/>), or a
+        /// 64-thread group a dispatch by thread count can end inside. The hardware launches only the threads inside
+        /// the dispatch, so their EXEC has no bit for the others (upstream EmulatedWave64Lowering.StartWithRunningLanes
+        /// stores the running lanes' ballot as s[126:127]). In the second case the lanes outside still leave at entry
+        /// and every running lane keeps its EXEC bit, so the elisions that take EXEC as full for running lanes stay
+        /// on.</summary>
+        private bool EntryExecIsLaunchMask =>
+            LaunchesWithExecMask ||
+            (_stage == Gen5MslStage.Compute && _waveLaneCount == 64 && _request.Tessellation is null &&
+                ComputeThreads == 64 && ComputeGroupCanBePartial);
+
         /// <summary>A wave64 compute workgroup of several whole waves, each bridged across its
         /// two simdgroups. Run as 32-wide simdgroup waves, a program that needs its whole wave
         /// computes something else: GTA V's BVH-build radix sort scans its 256-thread digit
@@ -1759,11 +1771,10 @@ public static partial class Gen5MslTranslator
                 source.AppendLine("    v[1] = sharpemu_local_id.y;");
                 source.AppendLine("    v[2] = sharpemu_local_id.z;");
 
-                if (LaunchesWithExecMask)
+                if (EntryExecIsLaunchMask)
                 {
                     // The launch EXEC of the one wave: the group's lanes inside the dispatch. Every thread works it
-                    // out for all 64 lanes, so the scalar mask is uniform without an exchange. The wave runs when a
-                    // lane launched; the lanes that did not run with EXEC clear and can be turned on later.
+                    // out for all 64 lanes, so the scalar mask is uniform without an exchange.
                     source.AppendLine("    uint sharpemu_launch_lo = 0u;");
                     source.AppendLine("    uint sharpemu_launch_hi = 0u;");
                     source.AppendLine($"    for (uint lane = 0u; lane < {ComputeThreads}u; lane++)");
@@ -1779,6 +1790,12 @@ public static partial class Gen5MslTranslator
                     source.AppendLine("            if (lane < 32u) sharpemu_launch_lo |= 1u << lane; else sharpemu_launch_hi |= 1u << (lane - 32u);");
                     source.AppendLine("        }");
                     source.AppendLine("    }");
+                }
+
+                if (LaunchesWithExecMask)
+                {
+                    // The wave runs when a lane launched; the lanes that did not run with EXEC clear and can be
+                    // turned on later.
                     source.AppendLine("    active = (sharpemu_launch_lo | sharpemu_launch_hi) != 0u;");
                     source.AppendLine(
                         $"    const uint sharpemu_wave_lane = sharpemu_local_id.x + sharpemu_local_id.y * {_localSizeX}u + " +
@@ -1845,16 +1862,16 @@ public static partial class Gen5MslTranslator
             // first instruction.
             source.AppendLine($"    s[{VccLoRegister}] = 0u;");
             source.AppendLine($"    s[{VccHiRegister}] = 0u;");
-            if (LaunchesWithExecMask)
+            if (EntryExecIsLaunchMask)
             {
                 source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_launch_lo;");
                 source.AppendLine($"    s[{ExecHiRegister}] = sharpemu_launch_hi;");
             }
             else if (IsWave64)
             {
-                // A bridged wave is one 64-thread threadgroup, or a whole wave of a
-                // group that cannot be partial, and dispatchThreadgroups always
-                // launches every thread of it, so at
+                // A bridged wave is one 64-thread threadgroup the dispatch cannot end
+                // inside, or a whole wave of a group that cannot be partial, and
+                // dispatchThreadgroups always launches every thread of it, so at
                 // entry (before the dispatcher masks any off) all 64 lanes are
                 // active: the mask is a constant and needs no ballot, no bridge and
                 // none of its two threadgroup barriers.
