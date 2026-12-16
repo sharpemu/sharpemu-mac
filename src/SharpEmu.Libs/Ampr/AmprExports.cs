@@ -1766,6 +1766,9 @@ public static partial class AmprExports
 
         if (buffer != 0 && buffer != commandBuffer)
         {
+            // The records go where a header was: a header object there that was never destroyed is gone, and its
+            // leftover state must not stand for the buffer when the title submits it by this address.
+            RemoveCommandBufferState(buffer);
             _commandBufferAliases[buffer] = commandBuffer;
         }
     }
