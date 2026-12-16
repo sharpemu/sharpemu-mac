@@ -151,6 +151,36 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         Assert.Equal(Texels - 16, values.Count(value => value == Passed));
     }
 
+    // The pending stencil cannot be published before the write (its writeback records nothing): it is dropped, counted,
+    // and no writeback puts it over the write later.
+    [Fact]
+    public void AWriteIntoAPlaneWhosePublishRecordsNothingDropsThePendingStencil()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var cache = rig.Host.ImageCache;
+        var d = NewRig(rig);
+        FillStencil(d, d.Pm4, Passed);
+        rig.Submit(d.Pm4);
+        _ = cache.TakeStencilPlaneWritePublishesFailed();
+        _ = cache.TakeStencilPlaneWritePublishes();
+
+        cache.RefuseWritebackForTest = image => image.Description.Data.Address == d.Depth;
+        var pm4 = new ScenePm4();
+        WriteIntoPlane(rig, pm4, d.Stencil, compute: false);
+        rig.Submit(pm4);
+        cache.RefuseWritebackForTest = null;
+
+        // The depth image is still GPU-written (its writeback went out only now): the depth plane, not the dropped stencil.
+        _ = rig.Read<float>(d.Depth, Texels);
+        var bytes = rig.Read(d.Stencil, PlaneBytes);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(16, bytes.AsSpan(0, 16).Count(Written));
+        Assert.Equal(0, bytes.AsSpan(16).Count(Passed));
+        Assert.Equal(1L, cache.TakeStencilPlaneWritePublishesFailed());
+        Assert.Equal(0L, cache.TakeStencilPlaneWritePublishes());
+    }
+
     // (c) Nothing owed: the pass's stencil already went out at a sync point. The write is not published over, no
     // writeback is counted for it, and a depth-only bind after it does not put the older stencil back.
     [Fact]

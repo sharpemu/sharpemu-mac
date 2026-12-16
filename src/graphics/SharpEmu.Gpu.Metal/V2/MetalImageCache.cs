@@ -2016,6 +2016,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         image.GpuWriteSerial = _owner.CurrentSerial;
     }
 
+    /// <summary>
+    /// Tests: a writeback of an image this answers true for records nothing (<see cref="MetalWritebackOutcome.Failed"/>), as
+    /// one whose guest memory has no window does. Null in the emulator.
+    /// </summary>
+    internal Func<MetalCachedImage, bool>? RefuseWritebackForTest { get; set; }
+
     private long _readOnlyDepthClearLoads;
     private long _movedStencilPlanes;
     private long _stencilPlaneMovesRefused;
@@ -3803,6 +3809,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         if (TrySkipWholeStaleWriteback(image))
         {
             return MetalWritebackOutcome.Complete;
+        }
+
+        if (RefuseWritebackForTest?.Invoke(image) == true)
+        {
+            // A writeback that records nothing, as one without a guest window does below.
+            Interlocked.Increment(ref _unrecordedWritebacks);
+            return MetalWritebackOutcome.Failed;
         }
 
         RefreshBeforeWriteback(image);
