@@ -106,7 +106,10 @@ public sealed partial class CompletionLandedWriteSceneTests
             }
 
             var final = Words32(rig.Memory.ReadRaw(destination, 1024 * 4));
-            Assert.True(posted, "the posted copy was refused");
+            // Without the landing before the source check, the copy is refused rather than reading stale words: the
+            // owed store's held overlay entry over the source refuses it (IsCopySourceFinal) for as long as the store is
+            // owed, so no scene can make it read the source before the store; the refusal is what this row sees then.
+            Assert.True(posted, "the posted copy was refused: the store owed over its source did not land before the source check");
             for (var word = 0; word < 1024; word++)
             {
                 Assert.True(written[word % 4] == final[word],
@@ -343,7 +346,9 @@ public sealed partial class CompletionLandedWriteSceneTests
     }
 
     // A reader that waits for a store whose submission failed: nothing signals that serial again until the worker - the
-    // waiter - submits, so the wait lasted until shutdown. The worker now writes the store itself.
+    // waiter - submits, so the wait lasted until shutdown. The worker now releases the failed submission's completion
+    // work to the completion queue, which lands the store. The queue's signal ceiling stands for the serial the GPU never
+    // signals.
     [Fact]
     public void AReaderOfAStoreWhoseSubmissionFailedDoesNotWaitForever()
     {
@@ -358,27 +363,26 @@ public sealed partial class CompletionLandedWriteSceneTests
         var errors = new StringWriter();
         var savedErrors = host.ErrorLines;
         host.ErrorLines = errors;
-        // The landing never comes from the completion (a failed submission's serial is never signalled; here the
-        // completion is held instead) until the end of the scene.
-        using var never = new ManualResetEventSlim();
-        host.CompletionStoreLandingForTest = () => never.Wait(10_000);
         long elapsed;
         try
         {
             OpenBuffer(rig);
             var failing = host.SubmissionSerial;
+            host.Completions.SignalCeilingForTest = failing - 1;
             host.SubmissionFailedForTest = serial => serial == failing;
             host.RecordCommandProcessorWrite(label, BitConverter.GetBytes(0xFA11ED01u), "WRITE_DATA");
             var started = Environment.TickCount64;
-            host.CopyGuestMemory(destination, label, 4);
+            var reader = Task.Run(() => host.CopyGuestMemory(destination, label, 4));
+            reader.Wait(10_000);
             elapsed = Environment.TickCount64 - started;
+            host.Completions.SignalCeilingForTest = null;
+            Assert.True(reader.Wait(10_000), "the reader did not return once the serial was signalled");
         }
         finally
         {
-            never.Set();
+            host.Completions.SignalCeilingForTest = null;
             host.SubmissionFailedForTest = null;
             rig.Drain();
-            host.CompletionStoreLandingForTest = null;
             host.ErrorLines = savedErrors;
         }
 
