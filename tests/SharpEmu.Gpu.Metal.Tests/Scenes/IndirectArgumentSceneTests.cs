@@ -235,6 +235,27 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     }
 
     /// <summary>
+    /// (b') in thread units (DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS, which Metal converts to groups on the GPU when it reads
+    /// the record there): the record the CPU wrote says 64 threads (one group), the first dispatch's shader overwrites it with
+    /// 192, and a second thread-unit indirect dispatch over it, with no synchronisation, runs the kept 64 threads: one group.
+    /// </summary>
+    [Fact]
+    public void AThreadUnitIndirectDispatchAfterOneThatOverwroteItsOwnRecordRunsTheThreadsTheFirstFetched()
+    {
+        const uint threadDimensions = 1u | (1u << 5);
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var scene = Build(rig, [Threads, 1u, 1u]);
+        var pm4 = new ScenePm4();
+        Producer(rig, pm4, scene.Arguments, 3 * Threads, 1, 1).DispatchIndirect(scene.Arguments, threadDimensions);
+        Consumer(rig, pm4, scene).DispatchIndirect(scene.Arguments, threadDimensions);
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(new[] { 3 * Threads, 1u, 1u }, rig.Read<uint>(scene.Arguments, 3));
+        Assert.Equal(1u, GroupsRun(rig, scene));
+    }
+
+    /// <summary>
     /// (b') for draws: an indirect draw (the CPU wrote six vertices) whose own pixel shader overwrites its record's vertex count
     /// with zero, then, with no synchronisation, a second indirect draw over the same record into another target. Upstream
     /// keeps the operand the first packet fetched (BeforeShaderWrite on the executing record) and the second packet draws from
