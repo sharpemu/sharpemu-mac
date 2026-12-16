@@ -144,7 +144,7 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     /// An indirect dispatch (record the CPU wrote: one group) whose own shader overwrites its record with {3, 1, 1}, then, with no
     /// synchronisation, a second indirect dispatch over the same record. Upstream keeps the operand the first packet fetched
     /// (IndirectArgumentWindow.BeforeShaderWrite on the executing record) and the second packet reads that: ONE group, the counts
-    /// the CP saw before the first dispatch's shader ran. Metal reads the second record at execution: three groups.
+    /// the CP saw before the first dispatch's shader ran. Metal the same (SHARPEMU_METAL_V2_INDIRECT_FETCH=0: three groups).
     /// </summary>
     [Fact]
     public void AnIndirectDispatchAfterOneThatOverwroteItsOwnRecordReadsTheOperandTheFirstFetched()
@@ -297,12 +297,14 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     }
 
     /// <summary>
-    /// The CPU rewrites a kept record between two submissions with no synchronisation packet: the kept operand ends (the
-    /// record's backing no longer holds it, IndirectArgumentWindow.Fetch via TryReadIndirectBacking) and the next submission's
-    /// indirect dispatch runs the CPU's counts.
+    /// A kept operand does not outlive its submission: the first submission's indirect dispatch overwrites its own record
+    /// with {3, 1, 1} (kept: one group), and the next submission's indirect dispatch over the record, with no packet between,
+    /// reads the record as the GPU left it: three groups. The window is cleared when a submission ends and when one starts
+    /// (GpuCommandInterpreter); nothing else ends the kept record here, since Metal's window does not compare the record's
+    /// bytes (MetalRenderHost.IndirectArgumentFetch.cs).
     /// </summary>
     [Fact]
-    public void ACpuRewriteOfAKeptRecordBeforeTheNextSubmissionEndsIt()
+    public void AKeptOperandEndsWithItsSubmission()
     {
         using var rig = CreateRig();
         if (rig is null) return;
@@ -311,12 +313,11 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
         Producer(rig, first, scene.Arguments, 3, 1, 1).DispatchIndirect(scene.Arguments);
         rig.Submit(first);
         Assert.Equal(new[] { 3u, 1u, 1u }, rig.Read<uint>(scene.Arguments, 3));
-        rig.Memory.Write<uint>(scene.Arguments, [2u, 1u, 1u]);
         var second = new ScenePm4();
         Consumer(rig, second, scene).DispatchIndirect(scene.Arguments);
         rig.Submit(second);
         Assert.Empty(rig.Fatals);
-        Assert.Equal(2u, GroupsRun(rig, scene));
+        Assert.Equal(3u, GroupsRun(rig, scene));
     }
 
     /// <summary>
