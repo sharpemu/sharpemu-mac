@@ -1,0 +1,455 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.Libs.Gpu.Rendering;
+using Xunit;
+
+namespace SharpEmu.Gpu.Metal.Tests.Scenes;
+
+// Readers and writers of a command-processor store the host lands when its submission completes, which no record-time
+// wait covers: the posted word copy (source and destination), a look-ahead resolution on another thread, a wait packet's
+// poll, and a reader waiting on a store whose submission failed. Each scene opens a command buffer first, so the store
+// rides a real submission, and holds the store's landing (the completion thread lagging) until a reader waits for it.
+public sealed partial class CompletionLandedWriteSceneTests
+{
+    private static uint[] Words32(byte[] bytes) =>
+        Enumerable.Range(0, bytes.Length / 4).Select(word => BitConverter.ToUInt32(bytes, word * 4)).ToArray();
+
+    // A GPU-copied write opens a command buffer; the host-path store recorded next commits it at its packet.
+    private static void OpenBuffer(SceneRig rig)
+    {
+        rig.Host.GpuTimedLabels = true;
+        rig.Host.RecordCommandProcessorWrite(rig.Memory.Allocate(64), BitConverter.GetBytes(0x5EED5EEDu), "open");
+        rig.Host.GpuTimedLabels = false;
+    }
+
+    // Holds the store's landing until a reader waits for it (or 10 s pass, counted).
+    private sealed class LandingHold : IDisposable
+    {
+        private readonly MetalRenderHost _host;
+        private readonly ManualResetEventSlim _release = new();
+        private int _timedOut;
+
+        public LandingHold(MetalRenderHost host)
+        {
+            _host = host;
+            host.CompletionStoreWaitForTest = _release.Set;
+            host.CompletionStoreLandingForTest = () =>
+            {
+                if (!_release.Wait(10_000))
+                {
+                    Interlocked.Increment(ref _timedOut);
+                }
+            };
+        }
+
+        public int TimedOut => Volatile.Read(ref _timedOut);
+
+        public void Release() => _release.Set();
+
+        public void Dispose()
+        {
+            _release.Set();
+            _host.CompletionStoreLandingForTest = null;
+            _host.CompletionStoreWaitForTest = null;
+        }
+    }
+
+    private static bool PostWordCopy(MetalRenderHost host, ulong destination, ulong source, ulong sourceWords, ulong words)
+    {
+        var deadline = Environment.TickCount64 + 3000;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (((IRenderHost)host).TryPostWordCopy(destination, source, sourceWords, words))
+            {
+                return true;
+            }
+
+            Thread.Sleep(2);
+        }
+
+        return false;
+    }
+
+    // The default (host-store) posted word copy read its source with _memory.TryRead once the GPU had finished the store's
+    // submission, before the completion thread landed the store: the destination kept the old words for good.
+    [Fact]
+    public void APostedWordCopyReadsTheStoreOwedOverItsSource()
+    {
+        var saved = MetalRenderHost.PostedWordCopyHostStore;
+        MetalRenderHost.PostedWordCopyHostStore = true;
+        try
+        {
+            using var rig = CreateRig(gpuLabels: false);
+            if (rig is null) return;
+            var host = rig.Host;
+            var source = rig.Memory.Allocate(16);
+            var destination = rig.Memory.Allocate(1024 * 4);
+            uint[] old = [0xAAAA0001, 0xAAAA0002, 0xAAAA0003, 0xAAAA0004];
+            uint[] written = [0x11111111, 0x22222222, 0x33333333, 0x44444444];
+            rig.Memory.Write<uint>(source, old);
+            rig.Memory.Write(destination, new byte[1024 * 4]);
+            rig.Drain();
+            bool posted;
+            using (var hold = new LandingHold(host))
+            {
+                OpenBuffer(rig);
+                host.RecordCommandProcessorWrite(source, MemoryMarshal.AsBytes(written.AsSpan()), "WRITE_DATA");
+                posted = PostWordCopy(host, destination, source, 4, 1024);
+                var now = Words32(rig.Memory.ReadRaw(destination, 16));
+                Output.WriteLine($"posted={posted} hostStores={host.PostedWordCopyHostStores} destination[0]=0x{now[0]:X8}");
+                hold.Release();
+                rig.Drain();
+                Assert.Equal(0, hold.TimedOut);
+            }
+
+            var final = Words32(rig.Memory.ReadRaw(destination, 1024 * 4));
+            Assert.True(posted, "the posted copy was refused");
+            for (var word = 0; word < 1024; word++)
+            {
+                Assert.True(written[word % 4] == final[word],
+                    $"the posted copy read its source before the owed store: destination[{word}]=0x{final[word]:X8}");
+            }
+
+            Assert.Empty(rig.Fatals);
+        }
+        finally
+        {
+            MetalRenderHost.PostedWordCopyHostStore = saved;
+        }
+    }
+
+    // An owed store into the destination landed after the host-stored copy and overwrote the copy, which the guest made
+    // later.
+    [Fact]
+    public void APostedWordCopyLandsAfterTheStoreOwedOverItsDestination()
+    {
+        var saved = MetalRenderHost.PostedWordCopyHostStore;
+        MetalRenderHost.PostedWordCopyHostStore = true;
+        try
+        {
+            using var rig = CreateRig(gpuLabels: false);
+            if (rig is null) return;
+            var host = rig.Host;
+            var source = rig.Memory.Allocate(16);
+            var destination = rig.Memory.Allocate(64);
+            uint[] copied = [0x11111111, 0x22222222, 0x33333333, 0x44444444];
+            rig.Memory.Write<uint>(source, copied);
+            rig.Memory.Write(destination, new byte[64]);
+            rig.Drain();
+            bool posted;
+            using (var hold = new LandingHold(host))
+            {
+                OpenBuffer(rig);
+                host.RecordCommandProcessorWrite(destination, BitConverter.GetBytes(0xDEAD0001u), "WRITE_DATA");
+                posted = PostWordCopy(host, destination, source, 4, 4);
+                hold.Release();
+                rig.Drain();
+                Assert.Equal(0, hold.TimedOut);
+            }
+
+            var final = Words32(rig.Memory.ReadRaw(destination, 16));
+            Output.WriteLine($"posted={posted} destination[0]=0x{final[0]:X8}");
+            Assert.True(posted, "the posted copy was refused");
+            Assert.True(final.SequenceEqual(copied),
+                $"the owed store into the destination landed over the later copy: destination[0]=0x{final[0]:X8}");
+            Assert.Empty(rig.Fatals);
+        }
+        finally
+        {
+            MetalRenderHost.PostedWordCopyHostStore = saved;
+        }
+    }
+
+    // A look-ahead resolution (ParallelProgramPrefetch's thread) while the store is owed read the old bytes, and its take
+    // accepted them. It now reads the bytes as written or is abandoned (the worker redoes it).
+    [Fact]
+    public void AResolvingThreadSeesTheOwedStore()
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var table = rig.Memory.Allocate(64);
+        rig.Memory.Write<uint>(table, [0x0BAD0BAD, 0x0BAD0BAD]);
+        rig.Drain();
+        object? assumptions = null;
+        uint word = 0, bytesWord = 0;
+        Exception? thrown = null;
+        bool current, after;
+        var concurrent = (IConcurrentResolveHost)host;
+        using (var hold = new LandingHold(host))
+        {
+            OpenBuffer(rig);
+            host.RecordCommandProcessorWrite(table, BitConverter.GetBytes(0xC0FFEE11u), "WRITE_DATA");
+            var thread = new Thread(() =>
+            {
+                concurrent.BeginConcurrentResolve();
+                try
+                {
+                    var bytes = new byte[4];
+                    host.TryReadGuest(table, bytes);
+                    bytesWord = BitConverter.ToUInt32(bytes);
+                    host.TryReadGuestWord(table, out word);
+                }
+                catch (Exception exception)
+                {
+                    thrown = exception;
+                }
+                finally
+                {
+                    assumptions = concurrent.EndConcurrentResolve();
+                }
+            });
+            thread.Start();
+            thread.Join();
+            current = concurrent.IsStillCurrent(assumptions!);
+            Output.WriteLine($"resolver bytes=0x{bytesWord:X8} word=0x{word:X8} thrown={thrown?.GetType().Name} stillCurrent={current}");
+            hold.Release();
+            rig.Drain();
+            after = concurrent.IsStillCurrent(assumptions!);
+        }
+
+        concurrent.ReleaseAssumptions(assumptions!);
+        Assert.True(bytesWord == 0xC0FFEE11u, $"a resolving thread's byte read missed the owed store: 0x{bytesWord:X8}");
+        Assert.True(thrown is SharpEmu.Libs.Gpu.Scheduling.GpuFatal.AbandonedWorkException || word == 0xC0FFEE11u,
+            $"a resolution read the word from before an owed store and stands: word=0x{word:X8} thrown={thrown}");
+        Assert.True(thrown is not null || (current && after), "a resolution that read the store's bytes was refused");
+        Assert.Empty(rig.Fatals);
+    }
+
+    // A look-ahead resolution that read the bytes before the store's packet was recorded is refused at its take, before
+    // and after the store lands (upstream writes the bytes at the packet, ahead of the draw the resolution is for).
+    [Fact]
+    public void AResolutionThatReadTheBytesBeforeTheOwedStoreIsRefused()
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var table = rig.Memory.Allocate(64);
+        rig.Memory.Write<uint>(table, [0x0BAD0BAD, 0x0BAD0BAD]);
+        rig.Drain();
+        var concurrent = (IConcurrentResolveHost)host;
+        object? assumptions = null;
+        uint word = 0;
+        using var hold = new LandingHold(host);
+        // The buffer opens before the resolution begins, so only the store itself can refuse it.
+        OpenBuffer(rig);
+        var thread = new Thread(() =>
+        {
+            concurrent.BeginConcurrentResolve();
+            try
+            {
+                host.TryReadGuestWord(table, out word);
+            }
+            finally
+            {
+                assumptions = concurrent.EndConcurrentResolve();
+            }
+        });
+        thread.Start();
+        thread.Join();
+        host.RecordCommandProcessorWrite(table, BitConverter.GetBytes(0xC0FFEE11u), "WRITE_DATA");
+        var owed = concurrent.IsStillCurrent(assumptions!);
+        hold.Release();
+        rig.Drain();
+        var landed = concurrent.IsStillCurrent(assumptions!);
+
+        concurrent.ReleaseAssumptions(assumptions!);
+        Output.WriteLine($"word=0x{word:X8} currentWhileOwed={owed} currentAfterLanding={landed}");
+        Assert.Equal(0x0BAD0BADu, word);
+        Assert.False(owed, "a resolution that read the bytes before the store stands while it is owed");
+        Assert.False(landed, "a resolution that read the bytes before the store stands after it landed");
+        Assert.Empty(rig.Fatals);
+    }
+
+    // A WAIT_REG_MEM poll after WRITE_DATA 0 read the 1 from before the store, so a wait for 1 passed.
+    [Fact]
+    public void APollSeesTheOwedStore()
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var label = rig.Memory.Allocate(64);
+        rig.Memory.Write<uint>(label, [1u]);
+        rig.Drain();
+        uint polled, read;
+        bool finished;
+        using (var hold = new LandingHold(host))
+        {
+            OpenBuffer(rig);
+            host.RecordCommandProcessorWrite(label, BitConverter.GetBytes(0u), "WRITE_DATA");
+            var bytes = new byte[4];
+            host.TryReadGuestWaitOperand(label, bytes, commitPendingWrite: true);
+            polled = BitConverter.ToUInt32(bytes);
+            var plain = new byte[4];
+            var readTask = Task.Run(() => host.TryReadGuest(label, plain));
+            finished = readTask.Wait(5000);
+            read = finished ? BitConverter.ToUInt32(plain) : 0xFFFFFFFF;
+            Output.WriteLine($"poll=0x{polled:X8} plainReadOtherThread=0x{read:X8} finished={finished}");
+            hold.Release();
+            rig.Drain();
+        }
+
+        Assert.True(polled == 0u, $"a poll after WRITE_DATA 0 read 0x{polled:X8}");
+        Assert.True(finished && read == 0u, $"a read from another thread after WRITE_DATA 0 read 0x{read:X8}");
+        Assert.Equal(0u, Words32(rig.Memory.ReadRaw(label, 4))[0]);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // A parse-time host write, a DMA copy and a fill after an owed store into their destination: the store landed after
+    // them and overwrote the newer bytes.
+    [Theory]
+    [InlineData("host write")]
+    [InlineData("dma copy")]
+    [InlineData("fill")]
+    public void AWriteAfterTheOwedStoreOverItsBytesWins(string writer)
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var destination = rig.Memory.Allocate(256, 0x100);
+        var source = rig.Memory.Allocate(256, 0x100);
+        rig.Memory.Write(destination, new byte[256]);
+        rig.Memory.Write<uint>(source, Enumerable.Repeat(0x77777777u, 64).ToArray());
+        rig.Drain();
+        using (var hold = new LandingHold(host))
+        {
+            OpenBuffer(rig);
+            host.RecordCommandProcessorWrite(destination, BitConverter.GetBytes(0xDEAD0001u), "WRITE_DATA");
+            switch (writer)
+            {
+                case "host write":
+                    Assert.True(host.TryWriteGuest(destination, BitConverter.GetBytes(0x77777777u)));
+                    break;
+                case "dma copy":
+                    host.CopyGuestMemory(destination, source, 4);
+                    break;
+                default:
+                    host.FillGuestMemory(destination, 4, 0x77777777u);
+                    break;
+            }
+
+            hold.Release();
+            rig.Drain();
+            Assert.Equal(0, hold.TimedOut);
+        }
+
+        var final = Words32(rig.Memory.ReadRaw(destination, 4))[0];
+        Output.WriteLine($"{writer}: destination[0]=0x{final:X8}");
+        Assert.True(final == 0x77777777u, $"the owed store landed over the later {writer}: 0x{final:X8}");
+        Assert.Empty(rig.Fatals);
+    }
+
+    // A reader that waits for a store whose submission failed: nothing signals that serial again until the worker - the
+    // waiter - submits, so the wait lasted until shutdown. The worker now writes the store itself.
+    [Fact]
+    public void AReaderOfAStoreWhoseSubmissionFailedDoesNotWaitForever()
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var label = rig.Memory.Allocate(64);
+        var destination = rig.Memory.Allocate(64);
+        rig.Memory.Write(label, new byte[64]);
+        rig.Memory.Write(destination, new byte[64]);
+        rig.Drain();
+        var errors = new StringWriter();
+        var savedErrors = host.ErrorLines;
+        host.ErrorLines = errors;
+        // The landing never comes from the completion (a failed submission's serial is never signalled; here the
+        // completion is held instead) until the end of the scene.
+        using var never = new ManualResetEventSlim();
+        host.CompletionStoreLandingForTest = () => never.Wait(10_000);
+        long elapsed;
+        try
+        {
+            OpenBuffer(rig);
+            var failing = host.SubmissionSerial;
+            host.SubmissionFailedForTest = serial => serial == failing;
+            host.RecordCommandProcessorWrite(label, BitConverter.GetBytes(0xFA11ED01u), "WRITE_DATA");
+            var started = Environment.TickCount64;
+            host.CopyGuestMemory(destination, label, 4);
+            elapsed = Environment.TickCount64 - started;
+        }
+        finally
+        {
+            never.Set();
+            host.SubmissionFailedForTest = null;
+            rig.Drain();
+            host.CompletionStoreLandingForTest = null;
+            host.ErrorLines = savedErrors;
+        }
+
+        var copied = Words32(rig.Memory.ReadRaw(destination, 4))[0];
+        var stores = host.TakeFailedSubmissionStores();
+        Output.WriteLine($"elapsed={elapsed}ms copied=0x{copied:X8} stores={stores} errors={errors}");
+        Assert.True(elapsed < 5000, $"the reader waited {elapsed} ms for a store whose submission failed");
+        Assert.Equal(0xFA11ED01u, copied);
+        Assert.Equal(1L, stores);
+        Assert.Contains("A submission that carries command-processor stores failed", errors.ToString());
+        Assert.Equal(0xFA11ED01u, Words32(rig.Memory.ReadRaw(label, 4))[0]);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // The hull of the owed stores shrank only when the worker pruned the list, so while a far-apart store stayed owed every
+    // read between them went to the worker for nothing. It is measured again when a store lands.
+    [Fact]
+    public void TheOwedStoreHullShrinksWhenAStoreLands()
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var first = rig.Memory.Allocate(64);
+        var second = rig.Memory.Allocate(0x10000, 0x10000);
+        rig.Memory.Write(first, new byte[64]);
+        rig.Memory.Write(second, new byte[64]);
+        rig.Drain();
+        using var releaseFirst = new ManualResetEventSlim();
+        using var releaseRest = new ManualResetEventSlim();
+        var landings = 0;
+        host.CompletionStoreLandingForTest = () =>
+        {
+            if (Interlocked.Increment(ref landings) == 1)
+            {
+                releaseFirst.Wait(10_000);
+            }
+            else
+            {
+                releaseRest.Wait(10_000);
+            }
+        };
+        (ulong Low, ulong High) owed, afterFirst;
+        try
+        {
+            OpenBuffer(rig);
+            host.RecordCommandProcessorWrite(first, BitConverter.GetBytes(0x0000F157u), "WRITE_DATA");
+            host.RecordCommandProcessorWrite(second, BitConverter.GetBytes(0x5EC0u), "WRITE_DATA");
+            owed = host.CompletionStoreHullForTest;
+            releaseFirst.Set();
+            var deadline = Environment.TickCount64 + 2000;
+            do
+            {
+                Thread.Sleep(2);
+                afterFirst = host.CompletionStoreHullForTest;
+            }
+            while (afterFirst.Low <= first && Environment.TickCount64 < deadline);
+        }
+        finally
+        {
+            releaseFirst.Set();
+            releaseRest.Set();
+            rig.Drain();
+            host.CompletionStoreLandingForTest = null;
+        }
+
+        Output.WriteLine($"first=0x{first:X} second=0x{second:X} owed=[0x{owed.Low:X},0x{owed.High:X}) " +
+            $"afterFirst=[0x{afterFirst.Low:X},0x{afterFirst.High:X})");
+        Assert.Equal(first, owed.Low);
+        Assert.True(afterFirst.Low > first, "the hull still starts at a store that landed");
+        Assert.Equal(0x0000F157u, Words32(rig.Memory.ReadRaw(first, 4))[0]);
+        Assert.Equal(0x5EC0u, Words32(rig.Memory.ReadRaw(second, 4))[0]);
+        Assert.Empty(rig.Fatals);
+    }
+}
