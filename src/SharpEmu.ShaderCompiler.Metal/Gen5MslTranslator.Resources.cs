@@ -877,6 +877,50 @@ public static partial class Gen5MslTranslator
         //      swizzled, index < that and o + payload <= stride, else o + payload <= that.
         // A V# whose FORMAT is 0 (invalid) is out of range in every mode. Mode 3's SOFFSET
         // reduction follows the ISA's raw-buffer rule; Mesa and LLVM do not describe it.
+        // A split (GCN, GcnStorageImageLowering) V# keeps DATA_FORMAT << 3 | NUM_FORMAT in word 3's format field
+        // (bits 15-18 and 12-14), which the device reads unconverted (upstream SplitDescriptorFormat, 3b5896ee4).
+        // A formatted access rewrites the field into the unified format GCN descriptor normalization maps the pair
+        // to (GcnBufferDescriptor), zero for a pair without one or with DATA_FORMAT INVALID: such a V# loads zeros
+        // and stores nothing. A typed access converts with its own format and only asks whether the V# is bound,
+        // which on GCN is DATA_FORMAT != INVALID whatever NUM_FORMAT says: the field keeps DATA_FORMAT alone.
+        private string SplitDescriptorWord3(string descriptorWord3, bool typed)
+        {
+            if (typed)
+            {
+                return $"({descriptorWord3} & ~0x7000u)";
+            }
+
+            _usesGcnSplitFormats = true;
+            return $"(({descriptorWord3} & ~0x7F000u) | (sharpemu_gcn_split_formats[({descriptorWord3} >> 12u) & 0x7Fu] << 12u))";
+        }
+
+        // The unified format of each split field value (upstream BuildSplitDescriptorFormats).
+        internal static uint[] GcnSplitDescriptorFormats()
+        {
+            var formats = new uint[0x80];
+            for (var unified = 1u; unified <= 77; unified++)
+            {
+                if (Gfx10UnifiedFormat.TryDecodeBuffer(unified, out var dataFormat, out var numberFormat))
+                {
+                    formats[(dataFormat << 3) | numberFormat] = unified;
+                }
+            }
+
+            return formats;
+        }
+
+        private void AppendGcnSplitFormats(StringBuilder source)
+        {
+            if (!_usesGcnSplitFormats)
+            {
+                return;
+            }
+
+            source.Append("static constant uint sharpemu_gcn_split_formats[128] = {");
+            source.Append(string.Join(", ", GcnSplitDescriptorFormats().Select(static format => $"{format}u")));
+            source.AppendLine("};");
+        }
+
         private Func<string, string, string> DeviceBufferOutOfRangeCheck(
             Dictionary<string, string> unswizzledOffsets,
             string descriptorWord3,
@@ -1089,6 +1133,10 @@ public static partial class Gen5MslTranslator
             var records = Temp("uint", ScalarExpression(resource + 2));
             var soffset = Temp("uint", scalarOffset);
             var recordIndex = Temp("uint", BufferIndex(control, $"((({descriptorWord3} >> 23u) & 1u) != 0u)"));
+            if (control.SplitDescriptorFormat && (isFormatLoad || isFormatStore))
+            {
+                descriptorWord3 = Temp("uint", SplitDescriptorWord3(descriptorWord3, control.Typed));
+            }
             var placedAddress = PlacedBufferAddress(
                 soffset,
                 recordIndex,
@@ -1149,7 +1197,9 @@ public static partial class Gen5MslTranslator
                 // Word 3 carries the unified format and dst_sel, the same layout the bound
                 // path's specialized word takes; it is read before any destination is written.
                 var memory = DeviceFormatMemory(descriptor, control.Glc);
-                var word3 = Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
+                var word3 = control.SplitDescriptorFormat
+                    ? descriptorWord3
+                    : Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
                 if (!control.Typed)
                 {
                     EmitDecodedBufferFormatLoad(memory, byteOffset, word3, control.VectorData, components, d16);
@@ -1181,7 +1231,9 @@ public static partial class Gen5MslTranslator
                  (Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out var typedDataFormat, out _) &&
                   Gfx10UnifiedFormat.ComponentCount(typedDataFormat) != 0)))
             {
-                var word3 = Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
+                var word3 = control.SplitDescriptorFormat
+                    ? descriptorWord3
+                    : Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
                 EmitDeviceFormatStore(
                     descriptor,
                     byteOffset,

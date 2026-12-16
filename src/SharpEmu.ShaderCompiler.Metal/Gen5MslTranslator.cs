@@ -409,6 +409,8 @@ public static partial class Gen5MslTranslator
         private int _formatBufferLoads;
         private bool _usesDecodedFormatLoads;
         private bool _usesFormatFetch;
+        // A formatted access through a split (GCN) runtime V#: the program carries sharpemu_gcn_split_formats.
+        private bool _usesGcnSplitFormats;
         private bool _usesBufferOffset;
         // A GLC load or store: the program carries coherent_load_prelude.
         private bool _usesCoherentLoads;
@@ -944,6 +946,7 @@ public static partial class Gen5MslTranslator
             }
 
             AppendBufferWordConstants(source);
+            AppendGcnSplitFormats(source);
 
             source.AppendLine();
 
