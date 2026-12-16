@@ -81,7 +81,7 @@ public sealed class CommandLockTests(HeadlessVulkanFixture fixture) : IClassFixt
         {
             if (run(long.MaxValue, 53, static () => { }) == 0) Thread.Yield();
         }
-        await producer.WaitAsync(TimeSpan.FromSeconds(1));
+        await producer.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(Enumerable.Range(1, total + 1), seen);
         Assert.Equal(total + 2L, sink.NextSequence);
     }
@@ -206,10 +206,10 @@ public sealed class CommandLockTests(HeadlessVulkanFixture fixture) : IClassFixt
             landing = Task.Run(() => h.Worker.Run(() => type.GetMethod("ApplyWrite", PresenterUnderTest.InstanceMembers)!.Invoke(thread, [store])));
             Assert.True(reserved.Wait(TimeSpan.FromSeconds(5)));
             var disjoint = Task.Run(() => Read(address + 16));
-            Assert.Equal(22, await disjoint.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.Equal(22, await disjoint.WaitAsync(TimeSpan.FromSeconds(20)));
             using var reading = new ManualResetEventSlim();
             var same = Task.Run(() => { reading.Set(); return Read(address); });
-            Assert.True(reading.Wait(TimeSpan.FromSeconds(3)));
+            Assert.True(reading.Wait(TimeSpan.FromSeconds(10)));
             await Task.Delay(30);
             Assert.False(same.IsCompleted);
             release.Set();

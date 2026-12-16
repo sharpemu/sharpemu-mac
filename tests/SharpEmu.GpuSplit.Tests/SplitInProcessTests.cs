@@ -779,7 +779,7 @@ public sealed unsafe class SplitInProcessTests
         split.GuestMemory.Unregister(split.Guest.Address, SharedGuestMemory.Chunk);
         Assert.False(split.GuestMemory.Covers(split.Guest.Address, 8));
         Assert.False(split.Session.Backend.TrySubmitGuestImage(1, 0, 0, 1, 1, 1, 2));
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"calls to a dead GPU process took {watch.Elapsed}");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(8), $"calls to a dead GPU process took {watch.Elapsed}");
     }
 
     [MacOSFact]

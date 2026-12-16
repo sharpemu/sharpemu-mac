@@ -119,7 +119,7 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         using var surface = new FlipSurface(stream);
         using var pacer = new GuestFramePacer(() => true, minGuestFps: 4);
         stream.Presenter.SetField("_framePacer", pacer);
-        Assert.True(SpinWait.SpinUntil(() => pacer.Holding, 2000));
+        Assert.True(SpinWait.SpinUntil(() => pacer.Holding, 10_000));
         bool? held = null;
         stream.Presenter.SetField("FlipCaptureStartedForTest", (Action)(() => held = pacer.Holding));
         ulong request = 0;

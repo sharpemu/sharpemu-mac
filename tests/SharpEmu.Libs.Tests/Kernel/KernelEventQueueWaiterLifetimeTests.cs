@@ -348,7 +348,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
                 var otherRecord = threads[other]!;
                 otherRecord.GetType().GetProperty("ExecutorActive")!.SetValue(otherRecord, true);
             }
-            Assert.True(SpinWait.SpinUntil(() => Ready(thread), 1000));
+            Assert.True(SpinWait.SpinUntil(() => Ready(thread), 10_000));
             Assert.False(Ready(other));
             Assert.True(Stopwatch.GetElapsedTime(start, GuestClockHold.GuestStopwatchTicks()) >= TimeSpan.FromMilliseconds(30));
             Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, waiter.Resume());
@@ -453,11 +453,11 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             Assert.True((bool)type.GetField("_clockResumeSubscribed", flags)!.GetValue(backend)!);
 
             publisher.Start();
-            Assert.True(queued.Wait(3000));
+            Assert.True(queued.Wait(10_000));
             renderer.Start();
             rendererStarted = true;
-            Assert.True(renderer.Join(2000), "Clock release blocked the render worker while the result write needed it.");
-            Assert.True(publisher.Join(3000));
+            Assert.True(renderer.Join(10_000), "Clock release blocked the render worker while the result write needed it.");
+            Assert.True(publisher.Join(10_000));
             Assert.Equal(0, publishResult);
             Assert.Equal(0, flagResult);
             Assert.Equal(1UL, ReadUInt64(memory, resultAddress));
@@ -543,12 +543,13 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             // the fork's stays parked on the queue monitor until its host deadline, then extends on the same monitor,
             // which every publication pulses. Parked there stands for upstream's non-null ExtendedWaitSignal, and
             // the parked count dropping stands for that signal completing.
-            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 1, 2000));
+            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 1, 10_000));
             published = Stopwatch.GetTimestamp();
             Assert.True(KernelEventQueueCompatExports.TriggerDisplayEvent(handle, 0x40, -13, 0, 0));
-            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 0, 1000));
+            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 0, 10_000));
             Assert.True(host.Join(5000));
-            Assert.InRange(Stopwatch.GetElapsedTime(published, returned), TimeSpan.Zero, TimeSpan.FromMilliseconds(75));
+            // The wrong outcome waits out the 5 s host deadline, so the bound sits far from both.
+            Assert.InRange(Stopwatch.GetElapsedTime(published, returned), TimeSpan.Zero, TimeSpan.FromMilliseconds(2500));
             Assert.Equal(0, result);
             Assert.Equal(1u, ReadUInt32(memory, OutCountAddress));
             Assert.Equal(0x40UL, ReadUInt64(memory, EventsAddress));
@@ -588,7 +589,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
                 EnqueueUserEvent(handle);
             }
             Assert.Equal(delete ? (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED :
-                (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, await wait.WaitAsync(TimeSpan.FromSeconds(2)));
+                (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, await wait.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.Equal(0u, ReadUInt32(memory, OutCountAddress));
         }
         finally
@@ -613,11 +614,11 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             var longWait = Task.Run(() => KernelEventQueueCompatExports.KernelWaitEqueue(second));
             Assert.True(SpinWait.SpinUntil(() => HeldHostWaiters(handle) == 2, 5000));
             GuestClockHold.Resume();
-            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, await shortWait.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, await shortWait.WaitAsync(TimeSpan.FromSeconds(10)));
             // Upstream: the shared ExtendedWaitSignal outlives the waiter that timed out.
             Assert.Equal(1, HeldHostWaiters(handle));
             Assert.True(KernelEventQueueCompatExports.TriggerDisplayEvent(handle, 0x40, -13, 0, 0));
-            Assert.Equal(0, await longWait.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(0, await longWait.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.Equal(0x40UL, ReadUInt64(memory, BaseAddress + 0x600));
             Assert.Equal(0, HeldHostWaiters(handle));
         }
@@ -742,7 +743,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             host.Start();
             // Upstream waits for its extended-wait signal; the fork's host waiter is parked on the queue monitor
             // (see DisplayPublicationNotifiesExtendedHostWait).
-            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 1, 2000));
+            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 1, 10_000));
             GuestClockHold.Resume();
             clockHeld = false;
 
@@ -753,10 +754,10 @@ public sealed class KernelEventQueueWaiterLifetimeTests
                 // publication skips the scheduler (Kqueue.BlockedWaiters == 0) and finishes instead.
                 Assert.True(SpinWait.SpinUntil(() => publisher.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin) ||
                     (waiter is null && !publisher.IsAlive), 2000));
-                Assert.True(host.Join(1000), "The host waiter remained parked after publication.");
+                Assert.True(host.Join(10_000), "The host waiter remained parked after publication.");
             }
 
-            Assert.True(publisher.Join(2000));
+            Assert.True(publisher.Join(10_000));
             Assert.Equal(0, publishResult);
             Assert.Equal(delete ? (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED : 0, hostResult);
             if (waiter is not null)

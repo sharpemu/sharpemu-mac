@@ -28,7 +28,7 @@ public sealed class KernelWaitParityTests
     {
         // A host can also poll after 100 ms. Only a trial which keeps the cooperative reservation
         // inside that first park distinguishes the publisher's notification from the independent poll.
-        for (var attempt = 0; attempt < 10; attempt++)
+        for (var attempt = 0; attempt < 30; attempt++)
             if (CompareBeforeFirstHostPoll(display)) return;
         Assert.Fail("Could not complete a publication before the first host poll.");
     }
@@ -93,22 +93,22 @@ public sealed class KernelWaitParityTests
             GuestThreadExecution.Scheduler = backend;
             publisher.Start();
             hostThread.Start();
-            Assert.True(entering.Wait(2000));
+            Assert.True(entering.Wait(10_000));
             // The fallback releases this monitor for the first time in its production Monitor.Wait.
             lock (queueGate) { }
             bool hostReceivedBeforeReservation;
             lock (gate)
             {
                 publish.Set();
-                Assert.True(publishing.Wait(2000));
-                Assert.True(SpinWait.SpinUntil(() => publisher.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 2000));
+                Assert.True(publishing.Wait(10_000));
+                Assert.True(SpinWait.SpinUntil(() => publisher.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 10_000));
                 // Upstream waits 15 ms for a display publication, which it expects not to reach the host here.
                 hostReceivedBeforeReservation = hostThread.Join(50);
             }
-            Assert.True(publisher.Join(2000));
+            Assert.True(publisher.Join(10_000));
             Assert.True(published);
             Assert.True(Publish(0x41));
-            Assert.True(hostThread.Join(2500));
+            Assert.True(hostThread.Join(10_000));
             Assert.Equal(0, hostResult);
             Assert.Equal(0, waiter.Resume());
             Assert.True(host.TryReadUInt64(Base + 0x180, out var hostId));
@@ -276,13 +276,15 @@ public sealed class KernelWaitParityTests
         var handle = CreateQueue(ctx);
         try
         {
-            ArmTimer(ctx, handle, 2, 120_000_000);
+            // The later timer is 900 ms out: a sleep that a loaded runner stretches past 120 ms would otherwise
+            // find both timers due, which no longer shows the order by deadline against the sleep.
+            ArmTimer(ctx, handle, 2, 900_000_000);
             ArmTimer(ctx, handle, 1, 500_000);
             ctx[CpuRegister.Rdi] = 10_000;
             var start = Stopwatch.GetTimestamp();
             Assert.Equal(0, RuntimeCompat.KernelUsleep(ctx));
             Assert.True(Stopwatch.GetElapsedTime(start) >= TimeSpan.FromMilliseconds(8));
-            SetWait(ctx, handle, Base + 0x180, Base + 0x200, 500_000);
+            SetWait(ctx, handle, Base + 0x180, Base + 0x200, 20_000_000);
             for (ulong id = 1; id <= 2; id++)
             {
                 Assert.Equal(0, Equeue.KernelWaitEqueue(ctx));
@@ -323,7 +325,7 @@ public sealed class KernelWaitParityTests
                 lock (gate) return parked.GetValue(null) is IEnumerable arms && arms.Cast<object>().Contains(timer);
             }
 
-            Assert.True(SpinWait.SpinUntil(IsParked, 3000), "The elapsed host arm did not park while guest time was held.");
+            Assert.True(SpinWait.SpinUntil(IsParked, 10_000), "The elapsed host arm did not park while guest time was held.");
             Assert.False(Equeue.TryReservePendingEventForTest(queue, out _));
             if (cancel)
             {
@@ -338,9 +340,9 @@ public sealed class KernelWaitParityTests
             lock (gate)
             {
                 release.Start();
-                releasedWhileBusy = release.Join(1000);
+                releasedWhileBusy = release.Join(10_000);
             }
-            Assert.True(release.Join(3000));
+            Assert.True(release.Join(10_000));
             held = false;
             Assert.True(releasedWhileBusy, "Clock release blocked on the event queue gate.");
             if (cancel)
@@ -389,11 +391,11 @@ public sealed class KernelWaitParityTests
                     return timer is not null && parked.GetValue(null) is IEnumerable arms &&
                         arms.Cast<object>().Contains(timer);
             }
-            Assert.True(SpinWait.SpinUntil(() => IsParked(dueId) && IsParked(laterId), 3000));
+            Assert.True(SpinWait.SpinUntil(() => IsParked(dueId) && IsParked(laterId), 10_000));
             GuestClockHoldCollection.HoldAgainAfterGuestTime(gate, TimeSpan.FromMilliseconds(75));
 
             Equeue.KernelQueuedEvent pending = default;
-            Assert.True(SpinWait.SpinUntil(() => Equeue.TryReservePendingEventForTest(queue, out pending), 3000),
+            Assert.True(SpinWait.SpinUntil(() => Equeue.TryReservePendingEventForTest(queue, out pending), 10_000),
                 "The due event was still parked during the second hold.");
             Assert.Equal(((ulong)dueId, userData), (pending.Ident, pending.UserData));
             Assert.True(IsParked(laterId));

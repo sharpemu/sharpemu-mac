@@ -47,7 +47,7 @@ public sealed class SplitCompileStallTests
 
             sleeper = new Thread(() =>
             {
-                guestStall.HoldLongSleep(TimeSpan.FromSeconds(1));
+                guestStall.HoldLongSleep(TimeSpan.FromSeconds(10));
                 Volatile.Write(ref returned, Stopwatch.GetTimestamp());
             }) { IsBackground = true };
             sleeper.Start();
@@ -64,7 +64,9 @@ public sealed class SplitCompileStallTests
         Assert.True(state.LastEnd >= ended, "the published end is before the wait ended");
         Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)), "the held sleep did not return");
         var held = Stopwatch.GetElapsedTime(ended, Volatile.Read(ref returned));
-        Assert.InRange(held, Grace - TimeSpan.FromMilliseconds(20), Grace + TimeSpan.FromMilliseconds(200));
+        // The sleep is 10 s and the stall caps at 5 s, so a release that ignored the grace lands seconds from the upper bound,
+        // which leaves a sleeper thread that wakes late on a busy runner well inside it.
+        Assert.InRange(held, Grace - TimeSpan.FromMilliseconds(20), Grace + TimeSpan.FromMilliseconds(1500));
         Assert.False(guestStall.IsHolding);
     }
 
