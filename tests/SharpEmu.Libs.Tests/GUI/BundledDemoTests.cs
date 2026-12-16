@@ -1,7 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Core.Runtime;
 using SharpEmu.GUI;
+using SharpEmu.HLE.FileSystem;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.GUI;
@@ -30,6 +32,33 @@ public sealed class BundledDemoTests
         }
     }
 
+    // Two spellings of one path are one path where the volume folds case (APFS and NTFS by default) and two where it
+    // does not; the volume decides, not the OS.
+    [Fact]
+    public void PathsCompareByTheVolumesCaseRule()
+    {
+        var directory = Directory.CreateTempSubdirectory("bundled-demo-case-");
+        try
+        {
+            var demo = Directory.CreateDirectory(Path.Combine(directory.FullName, BundledDemo.FolderName)).FullName;
+            var package = Path.Combine(demo, BundledDemo.PackageName);
+            File.WriteAllBytes(package, [0x7F, 0x46, 0x49, 0x48]);
+            var respelled = Path.Combine(directory.FullName.ToUpperInvariant(), BundledDemo.FolderName.ToUpperInvariant(), BundledDemo.PackageName);
+
+            var folds = HostVolumeCase.FoldsAt(package);
+            Assert.Equal(folds, File.Exists(respelled));
+            Assert.Equal(folds, HomebrewSupport.IsBundledDemo(respelled, directory.FullName));
+            Assert.True(HomebrewSupport.IsBundledDemo(package, directory.FullName));
+            Assert.Equal(
+                folds ? Path.Combine(directory.FullName, "user", "modules") : Path.Combine(directory.FullName, "modules"),
+                HomebrewSupport.ModulesDirectoryFor(directory.FullName, directory.FullName.ToUpperInvariant()));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     // SharpEmu.app: the GUI host runs from Contents/MacOS/arm64, the demo ships in Contents/MacOS/demo next to the
     // x64 emulator; a build tree has osx-arm64 next to osx-x64.
     [Theory]
@@ -37,11 +66,6 @@ public sealed class BundledDemoTests
     [InlineData("bin/osx-arm64", "bin/osx-x64")]
     public void FindPackageLooksInTheEmulatorFolderOfTheMacGuiHost(string guiHost, string emulator)
     {
-        if (!OperatingSystem.IsMacOS())
-        {
-            return;
-        }
-
         var directory = Directory.CreateTempSubdirectory("bundled-demo-test-");
         try
         {
@@ -50,9 +74,22 @@ public sealed class BundledDemoTests
             var package = Path.Combine(demo, BundledDemo.PackageName);
             File.WriteAllBytes(package, [0x7F, 0x46, 0x49, 0x48]);
 
+            File.WriteAllBytes(Path.Combine(directory.FullName, emulator, EmulatorLocator.ExecutableName), [0]);
+
+            // One code path: the GUI host's folder resolves to the emulator's, and Core's checks use that folder.
+            var emulatorDirectory = EmulatorLocator.DirectoryFor(guiDirectory);
+            Assert.Equal(Path.GetFullPath(Path.Combine(directory.FullName, emulator)), emulatorDirectory);
             Assert.Equal(package, BundledDemo.FindPackage(guiDirectory));
-            Assert.True(BundledDemo.IsBundledDemo(package, guiDirectory));
-            Assert.False(BundledDemo.IsBundledDemo(Path.Combine(directory.FullName, "other.pkg"), guiDirectory));
+            Assert.True(HomebrewSupport.IsBundledDemo(package, emulatorDirectory));
+            Assert.False(HomebrewSupport.IsBundledDemo(package, guiDirectory));
+            Assert.False(HomebrewSupport.IsBundledDemo(Path.Combine(directory.FullName, "other.pkg"), emulatorDirectory));
+            Assert.False(HomebrewSupport.RequiresSharedLibc(true, package, emulatorDirectory));
+            Assert.True(HomebrewSupport.RequiresSharedLibc(true, package, guiDirectory));
+            // The data root of a portable install is the emulator's folder, so the module folder is the same one the
+            // x64 process reads, whichever process asks.
+            Assert.Equal(
+                Path.Combine(emulatorDirectory, "user", "modules"),
+                HomebrewSupport.ModulesDirectoryFor(emulatorDirectory, emulatorDirectory));
         }
         finally
         {
