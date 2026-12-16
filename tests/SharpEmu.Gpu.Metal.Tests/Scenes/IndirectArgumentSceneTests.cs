@@ -15,7 +15,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// the record's <c>FetchedArguments</c>, IRenderHost.PrepareFetchedDispatchArguments); a later indirect packet over the same
 /// record, with no synchronisation between, then reads that kept operand. A record any other shader wrote is read when the
 /// dispatch executes (Fetch returns null: ShaderWritesOverlap, HasGpuWrittenCommandData), as is a record the CPU wrote and
-/// nothing overwrote. Metal reads every record when its dispatch executes.
+/// nothing overwrote. Metal takes part in the window since the fetch-time port (MetalRenderHost.IndirectArgumentFetch.cs).
 /// </para>
 /// </summary>
 public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : SceneTestBase(output)
@@ -160,6 +160,86 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
         Assert.Empty(rig.Fatals);
         Assert.Equal(new[] { 3u, 1u, 1u }, rig.Read<uint>(scene.Arguments, 3));
         Assert.Equal(1u, GroupsRun(rig, scene));
+    }
+
+    /// <summary>
+    /// After the self-overwriting dispatch: what lies between it and the later indirect dispatch. Nothing but another indirect
+    /// packet over the record, or a command-processor write elsewhere: the kept operand still serves (one group). A
+    /// command-processor write over the record ends it (IndirectArgumentWrites.Invalidate): the packet reads the record when it
+    /// executes, the CP's {2, 1, 1}.
+    /// </summary>
+    [Theory]
+    [InlineData("second-indirect-packet", 1u)]
+    [InlineData("write-data-elsewhere", 1u)]
+    [InlineData("write-data-over-the-record", 2u)]
+    public void AKeptOperandServesLaterPacketsUntilSomethingEndsIt(string between, uint expectedGroups)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var scene = Build(rig, [1u, 1u, 1u]);
+        var scratch = rig.Memory.Upload<uint>([0u, 0u, 0u, 0u], 256);
+        var pm4 = new ScenePm4();
+        Producer(rig, pm4, scene.Arguments, 3, 1, 1).DispatchIndirect(scene.Arguments);
+        switch (between)
+        {
+            case "second-indirect-packet":
+                Consumer(rig, pm4, scene).DispatchIndirect(scene.Arguments);
+                break;
+            case "write-data-elsewhere":
+                pm4.Packet(ScenePm4.OpWriteData, 1u << 8, (uint)scratch, (uint)(scratch >> 32), 2u, 1u, 1u);
+                break;
+            case "write-data-over-the-record":
+                pm4.Packet(ScenePm4.OpWriteData, 1u << 8, (uint)scene.Arguments, (uint)(scene.Arguments >> 32), 2u, 1u, 1u);
+                break;
+        }
+
+        Consumer(rig, pm4, scene).DispatchIndirect(scene.Arguments);
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(expectedGroups, GroupsRun(rig, scene));
+    }
+
+    /// <summary>
+    /// The CPU rewrites a kept record between two submissions with no synchronisation packet: the kept operand ends (the
+    /// record's backing no longer holds it, IndirectArgumentWindow.Fetch via TryReadIndirectBacking) and the next submission's
+    /// indirect dispatch runs the CPU's counts.
+    /// </summary>
+    [Fact]
+    public void ACpuRewriteOfAKeptRecordBeforeTheNextSubmissionEndsIt()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var scene = Build(rig, [1u, 1u, 1u]);
+        var first = new ScenePm4();
+        Producer(rig, first, scene.Arguments, 3, 1, 1).DispatchIndirect(scene.Arguments);
+        rig.Submit(first);
+        Assert.Equal(new[] { 3u, 1u, 1u }, rig.Read<uint>(scene.Arguments, 3));
+        rig.Memory.Write<uint>(scene.Arguments, [2u, 1u, 1u]);
+        var second = new ScenePm4();
+        Consumer(rig, second, scene).DispatchIndirect(scene.Arguments);
+        rig.Submit(second);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(2u, GroupsRun(rig, scene));
+    }
+
+    /// <summary>
+    /// (b) for draws: an earlier direct dispatch overwrites an indirect draw's record (the CPU wrote zero vertices) with six
+    /// vertices, no synchronisation between. Not the draw's own write, so the draw reads its record when it executes: drawn.
+    /// </summary>
+    [Fact]
+    public void AnIndirectDrawReadsTheRecordAnEarlierDispatchOverwroteInTheSameSubmission()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var arguments = rig.Memory.Upload<uint>([0u, 1u, 0u, 0u], 256);
+        var target = rig.ColorTarget(8, 8);
+        var state = new SceneState(8, 8).ColorTarget(0, target, 8, 8);
+        var pm4 = Producer(rig, new ScenePm4(), arguments, 6, 1, 0).DispatchDirect(1, 1, 1);
+        rig.DrawMeshIndirect(pm4, state, SceneDraws.Quad(0.5f, 1, 0, 0), arguments);
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(new[] { 6u, 1u, 0u, 0u }, rig.Read<uint>(arguments, 4));
+        Assert.All(rig.ReadImage<uint>(target, 8, 8), pixel => Assert.Equal(0xFF0000FFu, pixel));
     }
 
     /// <summary>The same two dispatches with a synchronisation between them: the second reads the new record, in both.</summary>
