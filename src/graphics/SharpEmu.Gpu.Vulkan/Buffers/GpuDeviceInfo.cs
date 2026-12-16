@@ -14,6 +14,9 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
     public bool StorageImageMultisampleSupported { get; init; }
     public bool SupportsColorAttachment(Format format) =>
         (GetFormatProperties(format).OptimalTilingFeatures & FormatFeatureFlags.ColorAttachmentBit) != 0;
+    // The neutral query the shared image code asks (PackedColorTarget picks a packed proxy for a format the device cannot
+    // render to): answered from the same optimal-tiling features as upstream's Vulkan code.
+    bool IImageFormatSupport.SupportsColorAttachment(GpuFormat format) => SupportsColorAttachment(format.ToVk());
 
     private PhysicalDeviceMemoryProperties _memoryProperties;
     // Queried for every draw target from the render thread and from other threads; a hit takes no lock.
