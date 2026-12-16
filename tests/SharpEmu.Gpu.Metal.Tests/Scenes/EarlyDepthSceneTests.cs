@@ -11,8 +11,8 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// depth test rejects. A fully occluded quad draws with a pixel program that adds one to a
 /// buffer counter per invocation; the counter shows how many invocations ran. The rule: the
 /// shader is skipped (Metal [[early_fragment_tests]]) when the guest tests depth first without
-/// EXEC_ON_HIER_FAIL / EXEC_ON_NOOP, or with DEPTH_BEFORE_SHADER; it runs for every fragment when
-/// the order is LATE_Z, when either EXEC_ON_* bit is set, or when it can kill.
+/// EXEC_ON_HIER_FAIL / EXEC_ON_NOOP, or with DEPTH_BEFORE_SHADER whatever else is set; otherwise it runs for every
+/// fragment when the order is LATE_Z, when either EXEC_ON_* bit is set, or when it can kill.
 /// </summary>
 public sealed class EarlyDepthSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
@@ -21,7 +21,10 @@ public sealed class EarlyDepthSceneTests(ITestOutputHelper output) : SceneTestBa
     private const uint ZOrderEarly = 1u << 4;
     private const uint ZOrderRe = 2u << 4;
     private const uint ZOrderEarlyThenRe = 3u << 4;
+    private const uint ZExportEnable = 1u << 0;
+    private const uint StencilExportEnable = 1u << 1;
     private const uint KillEnable = 1u << 6;
+    private const uint MaskExportEnable = 1u << 8;
     private const uint ExecOnHierFail = 1u << 9;
     private const uint ExecOnNoop = 1u << 10;
     private const uint DepthBeforeShader = 1u << 12;
@@ -62,6 +65,13 @@ public sealed class EarlyDepthSceneTests(ITestOutputHelper output) : SceneTestBa
         { DepthBeforeShader, false },                           // forced, whatever Z_ORDER says
         { ZOrderEarly | ExecOnHierFail | ExecOnNoop | DepthBeforeShader, false },
         { ZOrderEarly | KillEnable, true },                     // a kill is decided after the shader
+        // DEPTH_BEFORE_SHADER wins over a kill and over depth, stencil and mask exports (upstream DepthBeforeShaderTests rows
+        // 0x1050, 0x1850, 0x1C50, 0x1041, 0x1110): the test and its writes come first, the shader only for survivors.
+        { DepthBeforeShader | ZOrderEarly | KillEnable, false },
+        { DepthBeforeShader | ZOrderEarly | KillEnable | ExecOnNoop, false },
+        { DepthBeforeShader | ZOrderEarly | KillEnable | ZExportEnable, false },
+        { DepthBeforeShader | StencilExportEnable, false },
+        { DepthBeforeShader | MaskExportEnable, false },
     };
 
     [Theory]
