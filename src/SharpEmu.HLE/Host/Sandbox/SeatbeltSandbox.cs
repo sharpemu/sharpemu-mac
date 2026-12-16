@@ -205,16 +205,30 @@ public static class SeatbeltSandbox
             return;
         }
 
+        HostChildProcess process;
         try
         {
-            // posix_spawn, as every start in the x86-64 emulator: a fork under Rosetta can deadlock against the GC.
-            using var process = HostChildProcess.Start(new HostChildProcessStartInfo("/usr/bin/true"));
-            process.WaitForExit();
-            Console.Error.WriteLine("[SANDBOX][ERROR] self-test: /usr/bin/true started inside the sandbox");
+            // posix_spawn, as every start in the x86-64 emulator: a fork under Rosetta makes a GC stall likelier.
+            process = HostChildProcess.Start(new HostChildProcessStartInfo("/usr/bin/true"));
         }
         catch (Win32Exception exception)
         {
+            // Only a refused start means the sandbox works.
             Console.Error.WriteLine($"[SANDBOX][WARN] blocked process start: /usr/bin/true ({exception.Message})");
+            return;
+        }
+
+        using (process)
+        {
+            Console.Error.WriteLine("[SANDBOX][ERROR] self-test: /usr/bin/true started inside the sandbox");
+            try
+            {
+                process.WaitForExit();
+            }
+            catch (Win32Exception exception)
+            {
+                Console.Error.WriteLine($"[SANDBOX][ERROR] self-test: waiting for /usr/bin/true failed ({exception.Message})");
+            }
         }
     }
 

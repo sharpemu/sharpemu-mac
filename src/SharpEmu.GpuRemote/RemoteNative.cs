@@ -40,6 +40,10 @@ internal static unsafe class RemoteNative
     public const int SIGTERM = 15;
     public const int SIGSTOP = 17;
     public const int WNOHANG = 1;
+    public const int NSIG = 32;
+    public const int SIG_BLOCK = 1;
+    public const nint SIG_DFL = 0;
+    public const nint SIG_IGN = 1;
 
     public const short POSIX_SPAWN_SETPGROUP = 0x0002;
     public const short POSIX_SPAWN_SETSIGDEF = 0x0004;
@@ -298,4 +302,23 @@ internal static unsafe class RemoteNative
 
     [DllImport("libc")]
     public static extern int posix_spawn_file_actions_adddup2(nint* actions, int descriptor, int newDescriptor);
+
+    [DllImport("libc")]
+    public static extern int posix_spawn_file_actions_addchdir_np(nint* actions, byte* path);
+
+    /// <summary>macOS <c>struct sigaction</c> as sigaction(2) reports it: handler, mask, flags.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SigAction
+    {
+        public nint Handler;
+        public uint Mask;
+        public int Flags;
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    public static extern int sigaction(int signal, SigAction* action, SigAction* previous);
+
+    // Returns the error number instead of setting errno.
+    [DllImport("libc")]
+    public static extern int pthread_sigmask(int how, uint* set, uint* previous);
 }

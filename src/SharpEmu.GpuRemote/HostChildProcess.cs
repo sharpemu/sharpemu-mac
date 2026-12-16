@@ -32,6 +32,15 @@ public sealed class HostChildProcessStartInfo
     public bool CaptureOutput { get; init; }
 
     /// <summary>
+    /// With <see cref="CaptureOutput"/>: stderr is captured on its own and comes back from
+    /// <see cref="HostChildProcess.ReadError"/>, and <see cref="HostChildProcess.ReadOutput"/> returns stdout alone.
+    /// </summary>
+    public bool SeparateStandardError { get; init; }
+
+    /// <summary>The child's working directory; null keeps this process's.</summary>
+    public string? WorkingDirectory { get; init; }
+
+    /// <summary>
     /// The child leads a process group of its own, so <see cref="HostChildProcess.Kill"/> also takes down the
     /// processes it started. Off: it stays in this process's group (a terminal's Ctrl+C reaches it too) and
     /// <see cref="HostChildProcess.Kill"/> kills the child alone.
@@ -49,14 +58,15 @@ public sealed record HostChildProcessResult(bool Completed, int ExitCode, string
 /// Starts child processes without <c>fork</c> on macOS, where SharpEmu runs as an x86-64 process under Rosetta.
 /// </summary>
 /// <remarks>
-/// <para>.NET 10's <see cref="Process"/> starts children with <c>fork</c> + <c>execve</c> on macOS. Under Rosetta a
-/// <c>fork</c> can deadlock for good against the GC's process-wide barrier (FlushProcessWriteBuffers calls
-/// <c>thread_get_state</c> on every thread; dotnet/runtime#89272, #133797): the forking thread never returns,
-/// the GC never finishes suspending, and every managed thread waits for it. An x64 test host froze that way with
-/// no CPU for over ten minutes. <c>posix_spawn</c> does not fork. Other systems keep <see cref="Process"/>.</para>
+/// <para>.NET 10's <see cref="Process"/> starts children with <c>fork</c> + <c>execve</c> on macOS. Under Rosetta the
+/// GC's process-wide barrier (FlushProcessWriteBuffers, <c>thread_get_state</c> on every thread) can stall for
+/// good and freeze the process; <see cref="RosettaSafeFlush"/> is the fix for that. A <c>fork</c> in a busy
+/// process makes the stall more likely (dotnet/runtime#89272, #133797), so the x86-64 emulator does not fork:
+/// <c>posix_spawn</c> does not. Other systems keep <see cref="Process"/>.</para>
 ///
-/// <para>On macOS the child starts with every signal at its default disposition and none blocked, and with no
-/// descriptor of this process but stdin, stdout and stderr (<c>POSIX_SPAWN_CLOEXEC_DEFAULT</c>). Captured output
+/// <para>On macOS the child starts as Process.Start starts it: a signal this process handles is at its default, an
+/// ignored one stays ignored, and the calling thread's signal mask is kept. It gets no descriptor of this process
+/// but stdin, stdout and stderr (<c>POSIX_SPAWN_CLOEXEC_DEFAULT</c>). Captured output
 /// goes to a file, so no descendant left holding it can keep a caller waiting. The runtime only reaps children it
 /// started itself: a child started here is reaped by <see cref="WaitForExit(TimeSpan?)"/> or
 /// <see cref="HasExited"/>, so wait for every child that is started.</para>
@@ -68,24 +78,29 @@ public sealed class HostChildProcess : IDisposable
 
     private readonly Process? _process;
     private readonly string? _outputPath;
+    private readonly string? _errorPath;
     private readonly bool _ownProcessGroup;
+    private readonly bool _separateError;
     private readonly Task<string>? _stdout;
     private readonly Task<string>? _stderr;
     private readonly object _reapLock = new();
     private int _exitCode;
     private volatile bool _reaped;
 
-    private HostChildProcess(int id, string? outputPath, bool ownProcessGroup)
+    private HostChildProcess(int id, string? outputPath, string? errorPath, bool ownProcessGroup)
     {
         Id = id;
         _outputPath = outputPath;
+        _errorPath = errorPath;
+        _separateError = errorPath is not null;
         _ownProcessGroup = ownProcessGroup;
     }
 
-    private HostChildProcess(Process process, bool captured)
+    private HostChildProcess(Process process, bool captured, bool separateError)
     {
         _process = process;
         Id = process.Id;
+        _separateError = captured && separateError;
         if (captured)
         {
             _stdout = process.StandardOutput.ReadToEndAsync();
@@ -103,15 +118,19 @@ public sealed class HostChildProcess : IDisposable
             return StartWithProcess(startInfo);
         }
 
-        var outputPath = startInfo.CaptureOutput ? Path.GetTempFileName() : null;
+        string? outputPath = null;
+        string? errorPath = null;
         try
         {
-            var pid = Spawn(startInfo, EnvironmentBlock(startInfo.EnvironmentChanges), outputPath);
-            return new HostChildProcess(pid, outputPath, startInfo.OwnProcessGroup);
+            outputPath = startInfo.CaptureOutput ? Path.GetTempFileName() : null;
+            errorPath = startInfo.CaptureOutput && startInfo.SeparateStandardError ? Path.GetTempFileName() : null;
+            var pid = Spawn(startInfo, EnvironmentBlock(startInfo.EnvironmentChanges), outputPath, errorPath);
+            return new HostChildProcess(pid, outputPath, errorPath, startInfo.OwnProcessGroup);
         }
         catch
         {
             if (outputPath is not null) File.Delete(outputPath);
+            if (errorPath is not null) File.Delete(errorPath);
             throw;
         }
     }
@@ -142,8 +161,17 @@ public sealed class HostChildProcess : IDisposable
             return new HostChildProcessResult(true, child.ExitCode, child.ReadOutput());
         }
 
-        var description = describeBeforeKill is null ? "" : await describeBeforeKill(child.Id).ConfigureAwait(false);
-        child.Kill();
+        var description = "";
+        try
+        {
+            description = describeBeforeKill is null ? "" : await describeBeforeKill(child.Id).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Also when the description fails: a child past its deadline is never left running.
+            child.Kill();
+        }
+
         return new HostChildProcessResult(false, -1, child.ReadOutput() + description);
     }
 
@@ -152,11 +180,14 @@ public sealed class HostChildProcess : IDisposable
     /// <see cref="GpuProcessLauncher"/> starts the GPU host with.
     /// </summary>
     internal static int SpawnUnmanaged(HostChildProcessStartInfo startInfo, IReadOnlyList<string> environment) =>
-        Spawn(startInfo, environment, outputPath: null);
+        Spawn(startInfo, environment, outputPath: null, errorPath: null);
 
     public bool HasExited => _process?.HasExited ?? TryReap();
 
-    /// <summary>The exit status, or 128 + the signal number for a child a signal ended.</summary>
+    /// <summary>
+    /// The exit status, or 128 + the signal number for a child a signal ended. -1 when the child has exited but
+    /// its status went to another reaper (<c>waitpid</c> reported ECHILD, as with an inherited SIGCHLD=SIG_IGN).
+    /// </summary>
     public int ExitCode
     {
         get
@@ -229,21 +260,26 @@ public sealed class HostChildProcess : IDisposable
             return;
         }
 
-        if (HasExited) return;
-        // Signalled before it is reaped, so neither its pid nor its group id can have been reused yet. The
-        // tree kill (no fork in it) also takes children that left the group, or a child that shares ours.
-        if (_ownProcessGroup) _ = RemoteNative.kill(-Id, RemoteNative.SIGKILL);
-        try
+        // Under the reap lock: no other thread can reap the child between the check and the signals, so neither
+        // its pid nor its group id can have been reused by then. The tree kill (no fork in it) also takes
+        // children that left the group, or a child that shares ours.
+        lock (_reapLock)
         {
-            using var running = Process.GetProcessById(Id);
-            running.Kill(entireProcessTree: true);
-        }
-        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or Win32Exception)
-        {
-            // Already gone.
+            if (HasExited) return;
+            if (_ownProcessGroup) _ = RemoteNative.kill(-Id, RemoteNative.SIGKILL);
+            try
+            {
+                using var running = Process.GetProcessById(Id);
+                running.Kill(entireProcessTree: true);
+            }
+            catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or Win32Exception)
+            {
+                // Already gone.
+            }
+
+            _ = RemoteNative.kill(Id, RemoteNative.SIGKILL);
         }
 
-        _ = RemoteNative.kill(Id, RemoteNative.SIGKILL);
         var clock = Stopwatch.StartNew();
         while (!HasExited && clock.Elapsed < ReapAfterKill)
         {
@@ -251,27 +287,46 @@ public sealed class HostChildProcess : IDisposable
         }
     }
 
-    /// <summary>The captured stdout and stderr so far (the whole of them once the child has exited).</summary>
+    /// <summary>
+    /// The captured stdout and stderr so far (the whole of them once the child has exited); stdout alone with
+    /// <see cref="HostChildProcessStartInfo.SeparateStandardError"/>.
+    /// </summary>
     public string ReadOutput()
     {
         if (_process is not null)
         {
-            if (_stdout is null || _stderr is null) return "";
-            try
-            {
-                return _stdout.WaitAsync(ReapAfterKill).GetAwaiter().GetResult() +
-                    _stderr.WaitAsync(ReapAfterKill).GetAwaiter().GetResult();
-            }
-            catch (TimeoutException)
-            {
-                return "(the output was still held open by a descendant after the child exited)";
-            }
+            return _separateError ? ReadStream(_stdout) : ReadStream(_stdout) + ReadStream(_stderr);
         }
 
-        if (_outputPath is null) return "";
+        return ReadFile(_outputPath);
+    }
+
+    /// <summary>The captured stderr with <see cref="HostChildProcessStartInfo.SeparateStandardError"/>; otherwise "".</summary>
+    public string ReadError()
+    {
+        if (!_separateError) return "";
+        return _process is not null ? ReadStream(_stderr) : ReadFile(_errorPath);
+    }
+
+    private static string ReadStream(Task<string>? stream)
+    {
+        if (stream is null) return "";
         try
         {
-            using var stream = new FileStream(_outputPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return stream.WaitAsync(ReapAfterKill).GetAwaiter().GetResult();
+        }
+        catch (TimeoutException)
+        {
+            return "(the output was still held open by a descendant after the child exited)";
+        }
+    }
+
+    private static string ReadFile(string? path)
+    {
+        if (path is null) return "";
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(stream);
             return reader.ReadToEnd();
         }
@@ -285,11 +340,12 @@ public sealed class HostChildProcess : IDisposable
     public void Dispose()
     {
         _process?.Dispose();
-        if (_outputPath is not null)
+        foreach (var path in new[] { _outputPath, _errorPath })
         {
+            if (path is null) continue;
             try
             {
-                File.Delete(_outputPath);
+                File.Delete(path);
             }
             catch (IOException)
             {
@@ -320,7 +376,17 @@ public sealed class HostChildProcess : IDisposable
 
             if (result < 0)
             {
-                throw new Win32Exception(Marshal.GetLastPInvokeError(), $"waitpid({Id})");
+                var error = Marshal.GetLastPInvokeError();
+                if (error == RemoteNative.ECHILD)
+                {
+                    // Someone else took the status (an inherited SIGCHLD=SIG_IGN reaps automatically): the child
+                    // is gone, its exit code is not known.
+                    _exitCode = -1;
+                    _reaped = true;
+                    return true;
+                }
+
+                throw new Win32Exception(error, $"waitpid({Id})");
             }
 
             return false;
@@ -343,6 +409,7 @@ public sealed class HostChildProcess : IDisposable
             RedirectStandardOutput = startInfo.CaptureOutput,
             RedirectStandardError = startInfo.CaptureOutput,
         };
+        if (startInfo.WorkingDirectory is not null) start.WorkingDirectory = startInfo.WorkingDirectory;
         foreach (var argument in startInfo.Arguments) start.ArgumentList.Add(argument);
         foreach (var (name, value) in startInfo.EnvironmentChanges ?? new Dictionary<string, string?>())
         {
@@ -351,7 +418,7 @@ public sealed class HostChildProcess : IDisposable
 
         var process = Process.Start(start) ?? throw new Win32Exception($"{startInfo.FileName} did not start.");
         if (startInfo.CaptureOutput) process.StandardInput.Close();
-        return new HostChildProcess(process, startInfo.CaptureOutput);
+        return new HostChildProcess(process, startInfo.CaptureOutput, startInfo.SeparateStandardError);
     }
 
     private static List<string> EnvironmentBlock(IReadOnlyDictionary<string, string?>? changes)
@@ -371,7 +438,8 @@ public sealed class HostChildProcess : IDisposable
         return variables.Select(pair => pair.Key + "=" + pair.Value).ToList();
     }
 
-    private static unsafe int Spawn(HostChildProcessStartInfo startInfo, IReadOnlyList<string> environment, string? outputPath)
+    private static unsafe int Spawn(HostChildProcessStartInfo startInfo, IReadOnlyList<string> environment, string? outputPath,
+        string? errorPath)
     {
         var allocations = new List<nint>();
         nint attributes = 0;
@@ -389,6 +457,8 @@ public sealed class HostChildProcess : IDisposable
             Check(RemoteNative.posix_spawn_file_actions_init(&actions), "posix_spawn_file_actions_init");
             actionsReady = true;
 
+            // As Process.Start: a signal this process handles starts at its default in the child (exec would reset
+            // it anyway), an ignored one stays ignored (nohup's SIGHUP), and the child gets the calling thread's mask.
             var flags = (short)(RemoteNative.POSIX_SPAWN_SETSIGDEF | RemoteNative.POSIX_SPAWN_SETSIGMASK |
                 RemoteNative.POSIX_SPAWN_CLOEXEC_DEFAULT);
             if (startInfo.OwnProcessGroup)
@@ -398,9 +468,10 @@ public sealed class HostChildProcess : IDisposable
             }
 
             Check(RemoteNative.posix_spawnattr_setflags(&attributes, flags), "posix_spawnattr_setflags");
-            var defaults = ~((1u << (RemoteNative.SIGKILL - 1)) | (1u << (RemoteNative.SIGSTOP - 1)));
+            var defaults = HandledSignals();
             Check(RemoteNative.posix_spawnattr_setsigdefault(&attributes, &defaults), "posix_spawnattr_setsigdefault");
             var mask = 0u;
+            Check(RemoteNative.pthread_sigmask(RemoteNative.SIG_BLOCK, null, &mask), "pthread_sigmask");
             Check(RemoteNative.posix_spawnattr_setsigmask(&attributes, &mask), "posix_spawnattr_setsigmask");
 
             if (startInfo.PreferArm64)
@@ -410,6 +481,13 @@ public sealed class HostChildProcess : IDisposable
                 nuint copied = 0;
                 Check(RemoteNative.posix_spawnattr_setarchpref_np(&attributes, 1, &cpuType, &cpuSubtype, &copied),
                     "posix_spawnattr_setarchpref_np");
+            }
+
+            if (startInfo.WorkingDirectory is not null)
+            {
+                var directory = NativeString(startInfo.WorkingDirectory, allocations);
+                Check(RemoteNative.posix_spawn_file_actions_addchdir_np(&actions, (byte*)directory),
+                    "posix_spawn_file_actions_addchdir_np");
             }
 
             if (outputPath is null)
@@ -428,14 +506,26 @@ public sealed class HostChildProcess : IDisposable
                     "posix_spawn_file_actions_addopen");
                 Check(RemoteNative.posix_spawn_file_actions_addopen(&actions, 1, (byte*)output,
                     RemoteNative.O_WRONLY | RemoteNative.O_TRUNC, 0), "posix_spawn_file_actions_addopen");
-                Check(RemoteNative.posix_spawn_file_actions_adddup2(&actions, 1, 2), "posix_spawn_file_actions_adddup2");
+                if (errorPath is null)
+                {
+                    Check(RemoteNative.posix_spawn_file_actions_adddup2(&actions, 1, 2), "posix_spawn_file_actions_adddup2");
+                }
+                else
+                {
+                    var error = NativeString(errorPath, allocations);
+                    Check(RemoteNative.posix_spawn_file_actions_addopen(&actions, 2, (byte*)error,
+                        RemoteNative.O_WRONLY | RemoteNative.O_TRUNC, 0), "posix_spawn_file_actions_addopen");
+                }
             }
 
             int pid;
-            var error = RemoteNative.posix_spawnp(&pid, (byte*)file, &actions, &attributes, (byte**)argv, (byte**)envp);
-            if (error != 0)
+            // A path is used as given; only a bare name is looked up on PATH (as execvp, with libc's PATH).
+            var spawnError = startInfo.FileName.Contains('/')
+                ? RemoteNative.posix_spawn(&pid, (byte*)file, &actions, &attributes, (byte**)argv, (byte**)envp)
+                : RemoteNative.posix_spawnp(&pid, (byte*)file, &actions, &attributes, (byte**)argv, (byte**)envp);
+            if (spawnError != 0)
             {
-                throw new Win32Exception(error, $"posix_spawn {startInfo.FileName} failed: errno {error}");
+                throw new Win32Exception(spawnError, $"posix_spawn {startInfo.FileName} failed: errno {spawnError}");
             }
 
             return pid;
@@ -449,6 +539,27 @@ public sealed class HostChildProcess : IDisposable
                 NativeMemory.Free((void*)allocation);
             }
         }
+    }
+
+    /// <summary>
+    /// The signals this process has a handler for: what Process.Start resets in its child. SIG_IGN and SIG_DFL are
+    /// kept as they are; SIGKILL and SIGSTOP cannot be changed.
+    /// </summary>
+    internal static unsafe uint HandledSignals()
+    {
+        var handled = 0u;
+        for (var signal = 1; signal < RemoteNative.NSIG; signal++)
+        {
+            if (signal is RemoteNative.SIGKILL or RemoteNative.SIGSTOP) continue;
+            RemoteNative.SigAction current;
+            if (RemoteNative.sigaction(signal, null, &current) == 0 &&
+                current.Handler != RemoteNative.SIG_DFL && current.Handler != RemoteNative.SIG_IGN)
+            {
+                handled |= 1u << (signal - 1);
+            }
+        }
+
+        return handled;
     }
 
     private static void Check(int error, string call)
