@@ -99,9 +99,35 @@ Window shortcuts:
 | Key | Action |
 | --- | --- |
 | F1 | Show or hide the [performance display](../performance-overlay.md) |
-| F2 | Move the performance display to the next screen corner |
+| F2 | Cycle the performance display's preset |
+| F3 | Edit the performance display's layout |
+| F4 | Pause the performance display's graphs |
+| F5 | Take a screenshot |
+| F6 | Open or close the pause menu |
 | F11 | Toggle native full screen |
+| F12 | Record a Metal GPU trace of the next frames (needs `MTL_CAPTURE_ENABLED=1`) |
 | Command+Q | Close the window |
+
+Upstream opens the pause menu with F3; on macOS F1-F4 belong to the performance
+display, so the menu is on F6 (the on-screen hint names the key that works). On a
+controller, hold L1+R1+R3 for the menu and hold Share for a screenshot.
+
+## Pause menu and screenshots
+
+The pause menu stops the game at its next system call and stands the guest clock
+still until it closes; the window shows the last frame dimmed, with the menu over
+it (Resume, Screenshot, Full screen, Performance, Controls, Quit). The mouse,
+the keyboard (arrows, Enter/Space/Z, Escape/Backspace/X) and the controller
+drive it. The performance display stays on top of the paused frame and keeps its
+own keys.
+
+Screenshots are PNG files under `user/screenshots/<title ID>/` in the data root,
+named `<title ID>_<yyyy-MM-dd_HH-mm-ss>.png` (`_2`, `_3`... when taken in the
+same second); a notice with a thumbnail confirms each one. A screenshot holds
+the game's frame only, as upstream's: no notices, no menu and no performance
+display. An HDR frame is tone-mapped to SDR. With the two-process split the
+window and the frame live in the GPU process and the file is written by the
+guest process, inside the game sandbox, which grants that folder.
 
 The `borderless` and `exclusive` window modes both use native macOS full screen.
 
