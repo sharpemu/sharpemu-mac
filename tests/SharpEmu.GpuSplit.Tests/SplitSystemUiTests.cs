@@ -263,10 +263,30 @@ public sealed class SplitSystemUiTests
         split.Session.UseSystemUiTarget(new RecordingTarget());
         // 96 MiB: hundreds of pieces through the 1 MiB A -> B ring.
         var big = new PausedFrame(new byte[6144 * 4096 * 4], 6144, 4096, false);
+        // The sender is held after its second piece, so the request below is made with the frame half sent however slow
+        // this thread is; it must not wait for the rest of the frame.
+        using var secondPieceSent = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        split.Session.SystemUi.AfterPausedPieceForTests = pieces =>
+        {
+            if (pieces == 2)
+            {
+                secondPieceSent.Set();
+                release.Wait();
+            }
+        };
         var sender = Task.Run(() => split.Session.SystemUi.ShowPausedFrame(big));
-        Wait.Until(() => split.Session.SystemUi.RecordsSent >= 2, "the first pieces");
+        Assert.True(secondPieceSent.Wait(TimeSpan.FromSeconds(60)));
         split.Session.SystemUi.RequestFrameCapture(_ => { });
-        Wait.Until(() => presenter.Requests == 1, "the capture request");
+        try
+        {
+            Wait.Until(() => presenter.Requests == 1, "the capture request while the frame's sender is held");
+        }
+        finally
+        {
+            release.Set();
+        }
+
         // Before the fix the request waited behind the whole frame (the shared outbound lock was held for all of it).
         Assert.False(presenter.PausedWhenRequested);
         Assert.True(sender.Wait(TimeSpan.FromSeconds(60)));

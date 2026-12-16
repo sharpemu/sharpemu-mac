@@ -103,6 +103,9 @@ internal sealed class SplitSystemUi : IPresenterFrameCapture, ISystemMenuHost, I
     /// <summary>Records sent to B, pieces included (tests).</summary>
     internal long RecordsSent { get; private set; }
 
+    /// <summary>Tests: called on the sender after each paused-frame piece is written, with the pieces written so far.</summary>
+    internal Action<int>? AfterPausedPieceForTests { get; set; }
+
     internal bool Running => _thread is not null && !_stopping;
 
     /// <summary>Events from B dropped because the session had ended (they would reopen a menu nothing closes).</summary>
@@ -431,6 +434,7 @@ internal sealed class SplitSystemUi : IPresenterFrameCapture, ISystemMenuHost, I
                 }
 
                 RecordsSent++;
+                AfterPausedPieceForTests?.Invoke(offset / PausedPiece + 1);
             }
         }
     }
