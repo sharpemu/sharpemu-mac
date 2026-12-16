@@ -122,7 +122,8 @@ public sealed partial class CompletionLandedWriteSceneTests
 
     /// <summary>
     /// The order-failure error lines (a reader the completion queue stopping left unordered, a window view bound over a
-    /// held write, a reader that commits inside a draw's preparation) are printed once per host and counted every time:
+    /// held write, a reader that commits inside a draw's preparation, an image upload that read a store's bytes before it
+    /// landed) are printed once per host and counted every time:
     /// a queue stopping with stores pending reaches every reader, and a line per reader flooded the log.
     /// </summary>
     [Fact]
@@ -131,6 +132,7 @@ public sealed partial class CompletionLandedWriteSceneTests
         const string unlanded = "was recorded before the command-processor store";
         const string windowView = "was bound before a held GPU write";
         const string inPreparation = "inside a draw's preparation commits";
+        const string earlyUpload = "An image upload read guest bytes before";
         using var rig = CreateRig(gpuLabels: false);
         if (rig is null) return;
         using var other = CreateRig(gpuLabels: false)!;
@@ -141,21 +143,25 @@ public sealed partial class CompletionLandedWriteSceneTests
             _ = host.TakeCompletionStoreOrderFailures();
             _ = host.TakeWindowViewOrderFailures();
             _ = host.TakeCompletionStoreCommitsInPreparation();
+            _ = host.TakeCompletionStoreEarlyUploads();
             IMetalImageCacheOwner owner = host;
             for (var note = 0; note < notes; note++)
             {
                 host.NoteUnlandedAfterWait(0x10000, 4, 0x10000, 4, 7);
                 owner.NoteWindowViewOverHeldWrite(0x20000, 64);
                 host.NoteCommitInsidePreparation(0x30000, 16, 9);
+                host.NoteUploadBeforeCompletionStore(0x40000, 256, 0x40000, 4, 11);
             }
 
             var text = lines.ToString();
             Assert.Equal(1, Lines(text, unlanded));
             Assert.Equal(1, Lines(text, windowView));
             Assert.Equal(1, Lines(text, inPreparation));
+            Assert.Equal(1, Lines(text, earlyUpload));
             Assert.Equal(notes, host.TakeCompletionStoreOrderFailures());
             Assert.Equal(notes, host.TakeWindowViewOrderFailures());
             Assert.Equal(notes, host.TakeCompletionStoreCommitsInPreparation());
+            Assert.Equal(notes, host.TakeCompletionStoreEarlyUploads());
         }
     }
 }
