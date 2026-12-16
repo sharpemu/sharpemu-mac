@@ -57,7 +57,8 @@ internal static partial class MetalNative
         uint layers = 1,
         bool volume = false,
         MeshIndirectLaunch? indirect = null,
-        IDictionary<uint, byte[]>? readbackBuffers = null)
+        IDictionary<uint, byte[]>? readbackBuffers = null,
+        IReadOnlyList<MtlViewport>? viewports = null)
     {
         pixels = [];
         error = string.Empty;
@@ -148,6 +149,17 @@ internal static partial class MetalNative
         }
 
         SendVoid(encoder, Selector("setRenderPipelineState:"), pipeline);
+        if (viewports is { Count: > 0 })
+        {
+            var array = viewports.ToArray();
+            unsafe
+            {
+                fixed (MtlViewport* items = array)
+                {
+                    SendArray(encoder, Selector("setViewports:count:"), (nint)items, (nuint)array.Length);
+                }
+            }
+        }
         var residents = new List<nint>();
         var bound = new List<(nint Buffer, uint Index, int Length)>();
         foreach (var (bytes, index) in meshBuffers)

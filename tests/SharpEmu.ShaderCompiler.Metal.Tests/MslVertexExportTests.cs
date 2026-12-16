@@ -140,6 +140,84 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         AssertCompiles(shader);
     }
 
+    // Twin of upstream Gen5MeshShaderTests.MeshViewportIndexWritesThePackedFieldPerPrimitive on the device: the viewport
+    // index is bits 16..19 of the misc vector's layer word and selects the viewport of the whole primitive. The same
+    // triangle under index 0 (the full target) and index 1 (the top-left quadrant) must land in that viewport.
+    [Fact]
+    public void MeshViewportIndexSelectsThePrimitivesViewport()
+    {
+        if (!MetalNative.IsAvailable)
+        {
+            Assert.False(
+                Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1",
+                "The required gate cannot run the mesh viewport test without a Metal device.");
+            return;
+        }
+
+        MetalNative.MtlViewport[] viewports =
+        [
+            new() { OriginX = 0, OriginY = 0, Width = TargetSize, Height = TargetSize, ZNear = 0, ZFar = 1 },
+            new() { OriginX = 0, OriginY = 0, Width = TargetSize / 2, Height = TargetSize / 2, ZNear = 0, ZFar = 1 },
+        ];
+        var full = RenderViewportMesh(0u, viewports);
+        var quadrant = RenderViewportMesh(1u << 16, viewports);
+        var fullCovered = 0;
+        var quadrantCovered = 0;
+        for (uint y = 0; y < TargetSize; y++)
+        for (uint x = 0; x < TargetSize; x++)
+        {
+            var inFull = Green(full, 0, x, y) > 0.5f;
+            var inQuadrant = Green(quadrant, 0, x, y) > 0.5f;
+            fullCovered += inFull ? 1 : 0;
+            quadrantCovered += inQuadrant ? 1 : 0;
+            if (x >= TargetSize / 2 || y >= TargetSize / 2)
+            {
+                Assert.False(inQuadrant, $"pixel ({x}, {y}) outside viewport 1 was drawn");
+            }
+        }
+
+        Assert.True(quadrantCovered > 0, "the primitive under viewport index 1 drew nothing");
+        Assert.True(quadrantCovered < fullCovered, $"viewport 1 covered {quadrantCovered}, viewport 0 covered {fullCovered}");
+    }
+
+    private static float[] RenderViewportMesh(uint layerWord, IReadOnlyList<MetalNative.MtlViewport> viewports)
+    {
+        var shader = Gen5NggFixtures.CompileOrThrow(MeshWithPos1(layerWord), positionExportControl:
+            MiscVector | UseVertexViewport);
+        var mesh = shader.MeshInfo!;
+        Assert.True(
+            MetalNative.TryCompileLibrary(shader.Source + FragmentSource, out var library, out var compileError),
+            compileError);
+        var drawInfo = new uint[Gen5MslMeshInfo.DrawInfoDwordCount];
+        drawInfo[0] = mesh.MaxVertices;
+        drawInfo[1] = mesh.MaxPrimitives;
+        drawInfo[6] = 1;
+        drawInfo[8] = mesh.MaxVertices;
+        drawInfo[9] = mesh.MaxPrimitives;
+        var drawInfoBytes = new byte[drawInfo.Length * sizeof(uint)];
+        Buffer.BlockCopy(drawInfo, 0, drawInfoBytes, 0, drawInfoBytes.Length);
+        Assert.True(
+            MetalNative.TryRenderMesh(
+                library,
+                shader.EntryPoint,
+                "gen5_export_test_fs",
+                [
+                    (new byte[Math.Max(shader.ArgumentLayout?.ByteSize ?? 0, 8)], 0u),
+                    (new byte[64], 1u),
+                    (drawInfoBytes, mesh.DrawInfoBufferIndex),
+                    (new byte[16], mesh.IndexBufferIndex),
+                ],
+                threadgroups: 1,
+                mesh.ThreadsPerThreadgroup,
+                TargetSize,
+                TargetSize,
+                out var pixels,
+                out var renderError,
+                viewports: viewports),
+            renderError);
+        return pixels;
+    }
+
     // A mesh vertex whose lane skips the point-size export draws a 1.0 point, not a zero-size one (upstream
     // Gen5MeshShaderTests.MeshPointSizeStartsAtOne: the PointSize output starts at 1.0). Programs that write no point
     // size keep their source unchanged.
