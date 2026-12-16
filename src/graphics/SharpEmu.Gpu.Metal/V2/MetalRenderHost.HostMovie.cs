@@ -111,10 +111,10 @@ internal sealed partial class MetalRenderHost
 
     // A movie plane takes no cache image: the request is kept only for the sampler's
     // numeric class, and the texture is bound when the stage's resources are.
-    private static void PrepareHostMovieBinding(MetalStageBindings prepared, ImageResource image, uint[] words, int index)
+    private void PrepareHostMovieBinding(MetalStageBindings prepared, ImageResource image, uint[] words, int index)
     {
         prepared.Images[index] = ResourceSlotIdentifier.Invalid;
-        prepared.Requests[index] = ImageRequestBuilders.Texture(words, ShapeOf(image)).Request;
+        prepared.Requests[index] = ResolveDirectTexture(words, ShapeOf(image), prepared.Program.Hash, index).Request;
         prepared.IsStorage[index] = false;
         prepared.Textures[index] = 0;
     }

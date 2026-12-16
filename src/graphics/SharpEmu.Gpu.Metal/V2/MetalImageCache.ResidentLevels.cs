@@ -57,7 +57,51 @@ internal sealed partial class MetalImageCache
     /// page is mapped (upstream's GuestImageCache.IsBackedImageRange). A descriptor read from a table the guest no longer
     /// uses may name memory it has unmapped since.
     /// </summary>
-    public bool IsBackedImageRange(GuestSpan data) => ImageDescription.IsValidRange(data) && _backing.IsBackedRange(data.Address, 1);
+    public bool IsBackedImageRange(GuestSpan data) => GuestImageTexels.IsBackedImageRange(_backing, data);
+
+    /// <summary>Whether the texels an image of this description reads are mapped (the shared rule, GuestImageTexels).</summary>
+    public bool HoldsMappedTexels(in ImageDescription description) => GuestImageTexels.HoldsMappedTexels(_backing, description);
+
+    /// <summary>
+    /// Whether the cache can make an image of a T# without failing: its texels and the metadata it enables are mapped
+    /// (the shared rule, GuestImageTexels; upstream's GuestImageCache.CanMakeImageOf).
+    /// </summary>
+    public bool CanMakeImageOf(in ImageRequest request) => GuestImageTexels.CanMakeImageOf(_backing, request);
+
+    /// <summary>
+    /// Whether a lookup of the request would leave every image the GPU writes over its memory as it is: none of them holds
+    /// the memory, or one holds it with the same backing, which the lookup then returns. A lookup of another shape over a
+    /// target, a storage image or an image the GPU wrote would replace it, copy it across or put a new image beside it
+    /// (upstream's GuestImageCache.LookupLeavesGpuWrittenImages).
+    /// </summary>
+    public bool LookupLeavesGpuWrittenImages(in ImageRequest request, bool exactFormat)
+    {
+        var data = request.Description.Data;
+        if (!IsValidRange(data.Address, data.Size) || !_pageOwners.MayHaveOwners(data.Address, data.Size))
+        {
+            return true;
+        }
+
+        using var held = _lock.Hold();
+        var gpuWritten = false;
+        foreach (var candidate in FindImagesInRange(data.Address, data.Size, pageOverlap: false))
+        {
+            if (_slots.TryGet(candidate) is not { } image)
+            {
+                continue;
+            }
+
+            if (HasSameBacking(image.Description, request.Description, exactFormat))
+            {
+                return true;
+            }
+
+            gpuWritten |= image.IsGpuModified ||
+                (image.Shape.Usage & (Mtl.TextureUsageRenderTarget | Mtl.TextureUsageShaderWrite)) != 0;
+        }
+
+        return !gpuWritten;
+    }
 
     // A request described from its first resident level, as the whole guest chain it is part of: the same image as every
     // other request for those bytes, viewed from the same guest level (BaseLevel.cs holds the texture from there).

@@ -89,7 +89,7 @@ internal sealed partial class MetalRenderHost
         {
             _heapSpansDirty = false;
             _heapSpans.Clear();
-            foreach (var region in _heapRegionEntries.Keys)
+            foreach (var region in _heapRegionEntries.Keys.Concat(_heapRecordScans.Keys))
             {
                 var heap = region.Heap;
                 var bytes = HeapRecordSpanBytes(heap, region.View);
@@ -135,6 +135,8 @@ internal sealed partial class MetalRenderHost
         public bool Declared;
         // A DCC surface's lookup materializes a clear the GPU may have left since: looked up on every pass.
         public bool LookupEachPass;
+        // Made by the record scan (MetalRenderHost.HeapScan.cs) before any shader marked the record (IsScanOnly).
+        public bool Written;
     }
 
     // The entries of each view in record order, and when they were last compared with the guest's records and made
@@ -180,6 +182,11 @@ internal sealed partial class MetalRenderHost
 
     internal long HeapResolvedEntries, HeapReleasedRegions;
 
+    // Report counters (worker; upstream's TakeHeapReport, 3b5896ee4): records marked, resolved to a texture, and why the
+    // others read null (texels unmapped, T# rejected, no valid range, no view of the slot's class, a format the slot
+    // cannot hold). Unresolved records are looked at again on each revalidation. Read by the [PERF] line (TakeHeapReport).
+    internal long HeapMarked, HeapResolved, HeapUnbacked, HeapRejected, HeapInvalid, HeapViewMismatch, HeapUnsupported;
+
     private bool HeapCreated => _heapElements != 0;
 
     // The element table, its null elements and the feedback bitsets, made at the first draw that reads the heap.
@@ -209,6 +216,7 @@ internal sealed partial class MetalRenderHost
         new Span<byte>((void*)_heapElementsContents, checked((int)HeapElementTableBytes)).Clear();
         new Span<byte>((void*)_heapFeedbackContents, checked((int)HeapFeedbackBytes)).Clear();
         _heapMarked = new uint[BindlessHeap.MarkWords];
+        _heapShaderMarks = new uint[BindlessHeap.MarkWords];
         _heapClasses = new uint[BindlessHeap.ClassWords];
         _heapRegionReleased = ReleaseHeapRegion;
 
@@ -239,6 +247,7 @@ internal sealed partial class MetalRenderHost
         _callRecordImages.Clear();
         _callRecordTextures.Order.Clear();
         _heapRegionEntries.Clear();
+        _heapRecordScans.Clear();
         _heapImageViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
         _heapSamplerViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
         if (_heapElements != 0)
@@ -267,6 +276,7 @@ internal sealed partial class MetalRenderHost
         {
             _heapPolledSerial = completed;
             ResolveMarkedRecords();
+            ResolveRequestedRecords();
         }
 
         var serial = SubmissionSerial;
@@ -291,6 +301,11 @@ internal sealed partial class MetalRenderHost
             if (region is not null && grownFrom is not null)
             {
                 CopyHeapEntries(grownFrom, region);
+                // The records keep their words: the grown view compares them, and its new records count as written.
+                if (_heapRecordScans.Remove(grownFrom, out var grownScan))
+                {
+                    _heapRecordScans[region] = grownScan;
+                }
             }
 
             var view = region?.View ?? HeapView.None;
@@ -308,8 +323,19 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
+            var scanned = !heap.Sampler && HeapScanEnabled;
             if (!_heapRegionEntries.TryGetValue(region, out var entries))
             {
+                // A view no shader has marked yet: records the guest wrote since the scan's baseline resolve now.
+                if (scanned)
+                {
+                    ScanWrittenRecords(region, frame);
+                    if (_heapRegionEntries.TryGetValue(region, out entries))
+                    {
+                        MakeHeapRegionCurrent(entries, serial);
+                    }
+                }
+
                 continue;
             }
 
@@ -332,6 +358,11 @@ internal sealed partial class MetalRenderHost
                 }
 
                 RevalidateHeapRegion(entries, serial);
+            }
+
+            if (scanned)
+            {
+                ScanWrittenRecords(region, frame);
             }
 
             if (!heap.Sampler)
@@ -359,13 +390,14 @@ internal sealed partial class MetalRenderHost
             }
 
             _heapMarked[entry.Slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(index >> 5)] |= 1u << (int)(index & 31);
-            AddHeapEntry(entry.Slot, index, to);
+            AddHeapEntry(entry.Slot, index, to, entry.Written);
         }
     }
 
-    private void AddHeapEntry(int slot, uint index, BindlessHeapViewTable.Region region)
+    private HeapEntry AddHeapEntry(int slot, uint index, BindlessHeapViewTable.Region region, bool written = false)
     {
-        var entry = new HeapEntry { Slot = slot, Index = index, Region = region };
+        HeapMarked++;
+        var entry = new HeapEntry { Slot = slot, Index = index, Region = region, Written = written };
         _heapEntries[(slot, index)] = entry;
         if (!_heapRegionEntries.TryGetValue(region, out var entries))
         {
@@ -385,6 +417,7 @@ internal sealed partial class MetalRenderHost
         Span<uint> words = stackalloc uint[8];
         entry.Words = words[..ReadHeapRecord(entry, words)].ToArray();
         ResolveHeapEntry(entry);
+        return entry;
     }
 
     // A view gives its elements up: they read null again, and a later view that takes them starts unmarked.
@@ -392,6 +425,11 @@ internal sealed partial class MetalRenderHost
     {
         HeapReleasedRegions++;
         var sampler = region.Heap.Sampler;
+        if (_heapRecordScans.Remove(region))
+        {
+            _heapSpansDirty = true;
+        }
+
         if (_heapRegionEntries.Remove(region, out var entries))
         {
             _heapSpansDirty = true;
@@ -423,8 +461,11 @@ internal sealed partial class MetalRenderHost
             for (var word = start + firstWord; word < start + endWord; word++)
             {
                 Volatile.Write(ref feedback[word], 0);
+                _heapShaderMarks[word] = 0;
             }
         }
+
+        ClearHeapRequest(region);
     }
 
     // The marks of the submissions completed since the last look: each fresh mark of an element a view holds becomes an
@@ -434,7 +475,9 @@ internal sealed partial class MetalRenderHost
         var marked = FeedbackWords[..(int)BindlessHeap.MarkWords];
         for (var word = 0; word < marked.Length; word++)
         {
-            var fresh = Volatile.Read(ref marked[word]) & ~_heapMarked[word];
+            var live = Volatile.Read(ref marked[word]);
+            _heapShaderMarks[word] |= live;
+            var fresh = live & ~_heapMarked[word];
             if (fresh == 0)
             {
                 continue;
@@ -625,8 +668,23 @@ internal sealed partial class MetalRenderHost
         }
 
         var numericClass = HeapRecordClass(entry, entry.Words);
-        var resourceId = numericClass != ImageNumericClass.Unsupported ? AcquireHeapImage(entry, numericClass) : 0;
+        ulong resourceId = 0;
+        if (numericClass == ImageNumericClass.Unsupported)
+        {
+            HeapUnsupported++;
+        }
+        else if ((resourceId = AcquireHeapImage(entry, numericClass)) != 0)
+        {
+            HeapResolved++;
+        }
+
         WriteHeapImage(entry.Slot, entry.Index, resourceId);
+        // An element only the record scan made that resolves to no image is dropped: no shader asked for it, and a shader
+        // that reads the record marks it again.
+        if (!entry.Resolved && IsScanOnly(entry))
+        {
+            RemoveWrittenEntry(entry);
+        }
     }
 
     // The numeric class of the texture an array of this slot holds for the record, or Unsupported when it holds none:
@@ -667,6 +725,8 @@ internal sealed partial class MetalRenderHost
     // gpuResourceID, or 0 when the record names no texture this array can hold.
     private ulong AcquireHeapImage(HeapEntry entry, ImageNumericClass numericClass)
     {
+        // Set again below: on success, or while the texels are unmapped (a call record looks again once they are).
+        entry.Request = default;
         TextureRequestResolution resolution;
         try
         {
@@ -678,16 +738,46 @@ internal sealed partial class MetalRenderHost
         }
         catch (TextureDescriptorRejectedException)
         {
+            HeapRejected++;
             return 0;
         }
 
         var request = resolution.Request;
         // The record of a table may hold no T# the guest uses (a record it has not filled, one whose memory it uses for
-        // other data by now, or the T# of a texture it has unloaded): words that name no mapped guest memory are no image
-        // for now.
-        var data = request.Description.Data;
-        if (ImageDescription.IsEmptyRange(data) || MappedDeviceAddressBytes(data.Address, data.Size) < data.Size)
+        // other data by now, or the T# of a texture it has unloaded): words whose texels are not all mapped are no image for
+        // now (the shared rule, GuestImageTexels.HoldsMappedTexels: a streamed texture, FirstLevel above 0, needs only the
+        // mapped prefix its resident levels lie in; upstream d06586e7f). The GPU reads a T# only when a shader samples it,
+        // and a game samples no texture it has unloaded.
+        if (!_imageCache.HoldsMappedTexels(request.Description))
         {
+            // A call record can name the texture before the guest maps its backing (CallRecordElement looks again).
+            entry.Request = request;
+            if (ImageDescription.IsValidRange(request.Description.Data))
+            {
+                HeapUnbacked++;
+            }
+            else
+            {
+                HeapInvalid++;
+            }
+
+            return 0;
+        }
+
+        // A record the scan resolved can change to words that are no T# a sample could read; until a shader marks it, the
+        // element drops them as the scan does. A marked record's T# is looked up as is.
+        if (IsScanOnly(entry) && !_imageCache.CanMakeImageOf(request))
+        {
+            HeapInvalid++;
+            return 0;
+        }
+
+        // An element only the record scan made takes an image only when its lookup leaves the images the GPU writes over
+        // the record's memory as they are: a lookup of another shape there would replace or copy such an image for a record
+        // no shader reads. That record waits for a shader's mark; a texture streamed over another texture still resolves.
+        if (IsScanOnly(entry) && !_imageCache.LookupLeavesGpuWrittenImages(request, resolution.ExactFormat))
+        {
+            HeapWrittenDeferred++;
             return 0;
         }
 
@@ -703,6 +793,7 @@ internal sealed partial class MetalRenderHost
             ViewFormatRules.IsIntegerFormat(view.Format) != (numericClass != ImageNumericClass.Float) ||
             (BindlessHeap.ImageClasses[entry.Slot].Compare && !IsDepthViewFormat(view.Format)))
         {
+            HeapViewMismatch++;
             return 0;
         }
 
@@ -782,7 +873,8 @@ internal sealed partial class MetalRenderHost
         }
 
         _heapClasses[word] = classes;
-        Volatile.Write(ref FeedbackWords[(int)BindlessHeap.MarkWords + word], classes);
+        // After the request flag (BindlessHeap.ClassWordBase), where the shaders read them (Gen5MslTranslator.HeapElementClass).
+        Volatile.Write(ref FeedbackWords[(int)BindlessHeap.ClassWordBase + word], classes);
     }
 
     private void WriteHeapSampler(HeapEntry entry)

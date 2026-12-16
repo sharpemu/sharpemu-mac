@@ -694,6 +694,49 @@ internal sealed partial class MetalRenderHost
         return Fatal($"The shader data could not be written: hash=0x{program.Hash:X16}.");
     }
 
+    // Direct T#s that described no texture and were bound as null (ResolveDirectTexture): read by tests and the
+    // [METAL-V2][WARN] line of each one.
+    internal long DirectTextureNullBindings;
+
+    // One warning per distinct shader, image slot and descriptor, with no total cap (upstream's ReportSkippedTexture).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Image, string Words), byte>
+        _skippedTextureWarnings = new();
+
+    // A direct binding is held to the rule the bindless heap applies (RejectInvalidDescriptors): the console reads a T#
+    // only when an image instruction runs, and games leave words that describe no texture in slots their shaders skip.
+    // Such a descriptor binds as null, counted and warned once per shader, slot and words; a shader that did sample it
+    // would fault on the console too. The port of upstream's VulkanVideoPresenter.ResolveDirectTexture (ad3cecef7).
+    private TextureRequestResolution ResolveDirectTexture(uint[] words, in ShaderImageShape shape, ulong hash, int index)
+    {
+        try
+        {
+            using (ImageRequestBuilders.RejectInvalidDescriptors())
+            {
+                var resolution = ImageRequestBuilders.Texture(words, shape);
+                resolution.Request.Description.Validate();
+                return resolution;
+            }
+        }
+        catch (TextureDescriptorRejectedException rejection)
+        {
+            Interlocked.Increment(ref DirectTextureNullBindings);
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+            {
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullDirectTextureSkips);
+            }
+
+            var text = string.Join(",", words.Select(static word => word.ToString("X8")));
+            if (_skippedTextureWarnings.TryAdd((hash, index, text), 0))
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][WARN] Texture descriptor that describes no texture binds as null: hash=0x{hash:X16} " +
+                    $"image={index} words={text} reason={rejection.Message}");
+            }
+
+            return ImageRequestBuilders.Texture(new uint[8], shape);
+        }
+    }
+
     // Finds the cache image of one shader image descriptor; the view follows in BindResources.
     private void ResolveImageBinding(MetalStageBindings prepared, ImageResource image, uint[] words, int index, MetalBindingPacket? packet = null)
     {
@@ -707,7 +750,7 @@ internal sealed partial class MetalRenderHost
         var storage = image.ResourceClass == MslImageResourceClass.Storage;
         var resolution = packet is not null && packet.HasResolution(index)
             ? packet.Resolutions![index]
-            : ImageRequestBuilders.Texture(words, ShapeOf(image));
+            : ResolveDirectTexture(words, ShapeOf(image), prepared.Program.Hash, index);
         var request = resolution.Request;
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
         {

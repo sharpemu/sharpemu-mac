@@ -532,7 +532,7 @@ public sealed class MslLinkedCallTests(ITestOutputHelper output)
         BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)samplerUse.Slot * BindlessHeap.Capacity + samplerElement) * 8)),
             MetalNative.ResourceId(MetalNative.CreatePointSampler()));
         var feedbackWords = new uint[BindlessHeap.FeedbackWords];
-        feedbackWords[BindlessHeap.MarkWords + (element >> (int)BindlessHeap.ClassWordShift)] |=
+        feedbackWords[BindlessHeap.ClassWordBase + (element >> (int)BindlessHeap.ClassWordShift)] |=
             BindlessHeap.ClassCode(ImageNumericClass.Float) << (int)((element & (BindlessHeap.ClassesPerWord - 1)) * BindlessHeap.ClassBits);
         // One row: the key (argument 0x40, callee slot 0), its first field at word 5, the fields' elements.
         var recordWords = new uint[] { 1, 0x40, 0, 0, 5, 0, 0, 0 };
@@ -587,7 +587,7 @@ public sealed class MslLinkedCallTests(ITestOutputHelper output)
         BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)use.Slot * BindlessHeap.Capacity + element) * 8)),
             MetalNative.ResourceId(texture));
         var feedbackWords = new uint[BindlessHeap.FeedbackWords];
-        feedbackWords[BindlessHeap.MarkWords + (element >> (int)BindlessHeap.ClassWordShift)] |=
+        feedbackWords[BindlessHeap.ClassWordBase + (element >> (int)BindlessHeap.ClassWordShift)] |=
             BindlessHeap.ClassCode(numericClass) << (int)((element & (BindlessHeap.ClassesPerWord - 1)) * BindlessHeap.ClassBits);
         var recordWords = new uint[] { 1, 0x40, 0, 0, 5, 0, 0, 0 };
         recordWords[5 + use.Field] = element;
