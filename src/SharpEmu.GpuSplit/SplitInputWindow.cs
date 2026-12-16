@@ -107,6 +107,7 @@ internal sealed class SplitInputWindow : IInputWindowSink
     private volatile bool _gameWants;
     private bool _controllerSent;
     private LiveInputSettings.ActiveController? _sentController;
+    private string _sentText = string.Empty;
 
     public SplitInputWindow(SplitWriter writer, Action<string> report)
     {
@@ -164,9 +165,17 @@ internal sealed class SplitInputWindow : IInputWindowSink
             return;
         }
 
+        // A change is a change of what A would read: a name that differs only in what the notice cleans away (control
+        // characters, the cut at 256 bytes) is the controller already announced.
+        var text = FormatController(controller);
+        var announced = _controllerSent && string.Equals(text, _sentText, StringComparison.Ordinal);
         _controllerSent = true;
         _sentController = controller;
-        SendNotice(GpuSplitNotice.ActiveController, FormatController(controller));
+        _sentText = text;
+        if (!announced)
+        {
+            SendNotice(GpuSplitNotice.ActiveController, text);
+        }
     }
 
     /// <summary><c>guid\tname</c>, empty for none; tabs and line breaks in the name become spaces, the name is cut to 256 bytes.</summary>
