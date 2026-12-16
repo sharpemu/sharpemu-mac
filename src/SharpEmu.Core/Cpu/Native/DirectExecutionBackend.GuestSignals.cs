@@ -48,20 +48,17 @@ public sealed unsafe partial class DirectExecutionBackend
 	private const int GuestXsaveHeaderOffset = 512;
 	private const int GuestXsaveUpperYmmOffset = 576;
 	private const ulong GuestXsaveLegacyFeatures = 0x3;
+	private const ulong GuestXsaveAvxFeature = 1UL << 2;
 	private const long GuestFpformatXmm = 0x10002;
 	private const long GuestFpownedFpu = 0x20001;
 	private const ulong GuestUserCodeSelector = 0x43;
 	private const ulong GuestUserDataSelector = 0x3B;
 
-	private const int ContextFlagsOffset = 0x30;
 	private const int ContextMxcsrOffset = 0x34;
 	private const int ContextEflagsOffset = 0x44;
 	private const int ContextFltSaveOffset = 0x100;
 	private const int FxsaveSize = 512;
 	private const int FxsaveMxcsrOffset = 24;
-	private const uint ContextXstateFlag = 0x40;
-	private const uint XstateAvx = 2;
-	private const ulong XstateMaskAvx = 1UL << 2;
 	private const int UpperYmmBytes = 256;
 	private const uint GuestUserFlagsMask = 0xCD5;
 	private const uint TrapAndDirectionFlags = 0x500;
@@ -102,6 +99,14 @@ public sealed unsafe partial class DirectExecutionBackend
 		public ulong Ucontext { get; } = ucontext;
 	}
 
+	private static bool PlatformHas(DirectExecutionCapabilities capability) =>
+		DirectExecutionPlatform.IsRegistered && (DirectExecutionPlatform.Current.Capabilities & capability) != 0;
+
+	// The return stub traps with HLT where faults arrive through the Win64 vectored dispatch
+	// (STATUS_PRIVILEGED_INSTRUCTION). A POSIX signal bridge sees HLT as a SIGSEGV with no fault
+	// address, which the GPU and lazy-commit paths would look at first, so it gets UD2 (SIGILL).
+	private static bool ReturnStubIsHlt => PlatformHas(DirectExecutionCapabilities.VectoredFaultDispatch);
+
 	private static ulong GuestSignalThreadKey()
 	{
 		var handle = GuestThreadExecution.CurrentGuestThreadHandle;
@@ -137,7 +142,14 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		if (!OperatingSystem.IsWindows() && !DirectExecutionFaultContext.FloatingPointStateBridged)
+		if (!PlatformHas(DirectExecutionCapabilities.GuestSignalDelivery))
+		{
+			RefuseGuestSignal("this platform does not deliver guest signals", rip);
+			return false;
+		}
+
+		if (!PlatformHas(DirectExecutionCapabilities.FaultContextCarriesVectorRegisters) &&
+			!DirectExecutionFaultContext.FloatingPointStateBridged)
 		{
 			RefuseGuestSignal("the fault frame does not carry the FXSAVE image the guest ucontext needs", rip);
 			return false;
@@ -198,7 +210,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		*(long*)(mcontext + GuestMcontextOwnedfpOffset) = GuestFpownedFpu;
 		var fpstate = mcontext + GuestMcontextFpstateOffset;
 		new ReadOnlySpan<byte>((byte*)contextRecord + ContextFltSaveOffset, FxsaveSize).CopyTo(new Span<byte>(fpstate, FxsaveSize));
-		*(ulong*)(fpstate + GuestXsaveHeaderOffset) = GuestXsaveLegacyFeatures | (CaptureUpperYmm(contextRecord, fpstate + GuestXsaveUpperYmmOffset) ? XstateMaskAvx : 0);
+		*(ulong*)(fpstate + GuestXsaveHeaderOffset) = GuestXsaveLegacyFeatures | (CaptureUpperYmm(contextRecord, fpstate + GuestXsaveUpperYmmOffset) ? GuestXsaveAvxFeature : 0);
 		*(ulong*)(mcontext + GuestMcontextFsbaseOffset) = ActiveCpuContext?.FsBase ?? 0;
 		*(ulong*)(ucontext + GuestUcontextStackOffset) = thread.StackBase;
 		*(ulong*)(ucontext + GuestUcontextStackOffset + 8) = GuestThreadStackSize;
@@ -248,7 +260,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		// SIGILL.
 		var stub = _guestSignalReturnStub;
 		if (stub == 0 || rip != (ulong)stub ||
-			exceptionRecord->ExceptionCode != (OperatingSystem.IsWindows() ? StatusPrivilegedInstruction : StatusIllegalInstructionCode))
+			exceptionRecord->ExceptionCode != (ReturnStubIsHlt ? StatusPrivilegedInstruction : StatusIllegalInstructionCode))
 		{
 			return false;
 		}
@@ -281,7 +293,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		var fpstate = mcontext + GuestMcontextFpstateOffset;
 		new ReadOnlySpan<byte>(fpstate, FxsaveSize).CopyTo(new Span<byte>((byte*)contextRecord + ContextFltSaveOffset, FxsaveSize));
 		*(uint*)((byte*)contextRecord + ContextMxcsrOffset) = *(uint*)(fpstate + FxsaveMxcsrOffset);
-		RestoreUpperYmm(contextRecord, fpstate + GuestXsaveUpperYmmOffset, (*(ulong*)(fpstate + GuestXsaveHeaderOffset) & XstateMaskAvx) != 0);
+		RestoreUpperYmm(contextRecord, fpstate + GuestXsaveUpperYmmOffset, (*(ulong*)(fpstate + GuestXsaveHeaderOffset) & GuestXsaveAvxFeature) != 0);
 		Interlocked.Increment(ref _guestSignalReturns);
 		return true;
 	}
@@ -294,26 +306,23 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		if (!OperatingSystem.IsWindows())
-		{
-			// No swappable stack bounds here (EmitHostStackBounds emits nothing): a saved host RSP
-			// says this thread entered guest code, and the platform reports the host thread's stack.
-			if (*(ulong*)state == 0 || !ExecutionPlatform.TryGetCurrentThreadHostStack(out var bottom, out var top))
-			{
-				return false;
-			}
-
-			return rsp < bottom || rsp >= top;
-		}
-
-		var hostTop = *(ulong*)(state + 8);
-		if (hostTop == 0)
+		// Where the platform keeps swappable bounds (the entry stub records the host top while guest
+		// code runs) the host top comes from that record; elsewhere a saved host RSP says this thread
+		// entered guest code, and the platform reports the host thread's whole stack.
+		var swappable = PlatformHas(DirectExecutionCapabilities.SwappableThreadStackBounds);
+		var hostTop = swappable ? *(ulong*)(state + 8) : 0;
+		if ((swappable ? hostTop : *(ulong*)state) == 0 ||
+			!ExecutionPlatform.TryGetCurrentThreadHostStack(out var bottom, out var top))
 		{
 			return false;
 		}
 
-		GetCurrentThreadStackLimits(out var hostReservationBottom, out _);
-		return rsp < hostReservationBottom || rsp >= hostTop;
+		if (swappable)
+		{
+			top = hostTop;
+		}
+
+		return rsp < bottom || rsp >= top;
 	}
 
 	private bool TryMapGuestSignalStack(out ulong stackBase)
@@ -345,7 +354,7 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		if (OperatingSystem.IsWindows())
+		if (ReturnStubIsHlt)
 		{
 			memory[0] = 0xF4; // hlt
 		}
@@ -372,93 +381,32 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private static bool CaptureUpperYmm(void* contextRecord, byte* destination)
 	{
-		if (!OperatingSystem.IsWindows())
-		{
-			var live = (byte*)DirectExecutionFaultContext.UpperYmmRegisters;
-			if (live == null)
-			{
-				return false;
-			}
-
-			new ReadOnlySpan<byte>(live, UpperYmmBytes).CopyTo(new Span<byte>(destination, UpperYmmBytes));
-			return true;
-		}
-
-		if ((*(uint*)((byte*)contextRecord + ContextFlagsOffset) & ContextXstateFlag) == 0 ||
-			GetXStateFeaturesMask(contextRecord, out var mask) == 0 || (mask & XstateMaskAvx) == 0)
+		var live = ExecutionPlatform.LocateFaultUpperYmm(contextRecord, forWrite: false);
+		if (live == null)
 		{
 			return false;
 		}
 
-		var upper = LocateXStateFeature(contextRecord, XstateAvx, out var length);
-		if (upper == null || length < UpperYmmBytes)
-		{
-			return false;
-		}
-
-		new ReadOnlySpan<byte>(upper, UpperYmmBytes).CopyTo(new Span<byte>(destination, UpperYmmBytes));
+		new ReadOnlySpan<byte>(live, UpperYmmBytes).CopyTo(new Span<byte>(destination, UpperYmmBytes));
 		return true;
 	}
 
 	private static void RestoreUpperYmm(void* contextRecord, byte* source, bool present)
 	{
-		if (!OperatingSystem.IsWindows())
-		{
-			var live = (byte*)DirectExecutionFaultContext.UpperYmmRegisters;
-			if (live == null)
-			{
-				return;
-			}
-
-			var halves = new Span<byte>(live, UpperYmmBytes);
-			if (present)
-			{
-				new ReadOnlySpan<byte>(source, UpperYmmBytes).CopyTo(halves);
-			}
-			else
-			{
-				halves.Clear();
-			}
-
-			return;
-		}
-
-		if ((*(uint*)((byte*)contextRecord + ContextFlagsOffset) & ContextXstateFlag) == 0 ||
-			GetXStateFeaturesMask(contextRecord, out var mask) == 0)
+		var live = ExecutionPlatform.LocateFaultUpperYmm(contextRecord, forWrite: true);
+		if (live == null)
 		{
 			return;
 		}
 
-		var upper = LocateXStateFeature(contextRecord, XstateAvx, out var length);
-		if (upper == null || length < UpperYmmBytes)
-		{
-			return;
-		}
-
-		var target = new Span<byte>(upper, UpperYmmBytes);
+		var halves = new Span<byte>(live, UpperYmmBytes);
 		if (present)
 		{
-			new ReadOnlySpan<byte>(source, UpperYmmBytes).CopyTo(target);
+			new ReadOnlySpan<byte>(source, UpperYmmBytes).CopyTo(halves);
 		}
 		else
 		{
-			target.Clear();
+			halves.Clear();
 		}
-
-		_ = SetXStateFeaturesMask(contextRecord, mask | XstateMaskAvx);
 	}
-
-	// Upstream declares this next to its stack-bounds code, which the fork moved into the Windows
-	// execution platform (WindowsStackBounds). Only the Windows branch of IsGuestStackFault calls it.
-	[DllImport("kernel32.dll", ExactSpelling = true)]
-	private static extern void GetCurrentThreadStackLimits(out ulong lowLimit, out ulong highLimit);
-
-	[DllImport("kernel32.dll", ExactSpelling = true)]
-	private static extern void* LocateXStateFeature(void* context, uint featureId, out uint length);
-
-	[DllImport("kernel32.dll", ExactSpelling = true)]
-	private static extern int GetXStateFeaturesMask(void* context, out ulong featureMask);
-
-	[DllImport("kernel32.dll", ExactSpelling = true)]
-	private static extern int SetXStateFeaturesMask(void* context, ulong featureMask);
 }

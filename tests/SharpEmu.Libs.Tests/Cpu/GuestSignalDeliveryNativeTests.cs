@@ -49,6 +49,18 @@ public sealed class GuestSignalDeliveryNativeTests
     private static bool IsWorker => string.Equals(
         Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable), "1", StringComparison.Ordinal);
 
+    // Delivery is a platform capability, not an OS check in shared direct execution: the macOS package declares it
+    // (its fault bridge carries the FXSAVE image and upper YMM halves), and the shared engine refuses without it.
+    [Fact]
+    public void TheMacOSPlatformDeclaresGuestSignalDelivery()
+    {
+        if (!IsSupportedHost) return;
+        Assert.NotEqual(
+            SharpEmu.Core.Cpu.Native.Platform.DirectExecutionCapabilities.None,
+            SharpEmu.Core.Cpu.Native.Platform.DirectExecutionPlatform.Current.Capabilities &
+            SharpEmu.Core.Cpu.Native.Platform.DirectExecutionCapabilities.GuestSignalDelivery);
+    }
+
     [Fact]
     public async Task HandlerFixesTheContextAndTheGuestResumes()
     {

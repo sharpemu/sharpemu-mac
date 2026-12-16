@@ -205,6 +205,18 @@ public unsafe interface IDirectExecutionPlatform
     }
 
     /// <summary>
+    /// The 256 bytes of upper YMM halves (YMM0-15 bits 128-255) of the faulting thread, for a guest
+    /// signal frame, or null where the fault carries none (or, when reading, AVX state is unused).
+    /// With <paramref name="forWrite"/> the platform marks the halves live, so edits written there
+    /// are applied when the fault returns. The default reads what the POSIX fault bridge exposes
+    /// for this fault (<see cref="DirectExecutionFaultContext.UpperYmmRegisters"/>); a platform whose
+    /// fault context carries the extended state itself locates it there. Called inside a fault
+    /// handler: no allocation, no locks.
+    /// </summary>
+    byte* LocateFaultUpperYmm(void* contextRecord, bool forWrite) =>
+        (byte*)DirectExecutionFaultContext.UpperYmmRegisters;
+
+    /// <summary>
     /// Emits the thread-block stack-bounds save (<paramref name="save"/>) or
     /// restore into the stub at <paramref name="code"/>, advancing
     /// <paramref name="offset"/>. Emits nothing where the platform has no

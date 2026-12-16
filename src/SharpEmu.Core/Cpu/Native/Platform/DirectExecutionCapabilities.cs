@@ -119,4 +119,16 @@ public enum DirectExecutionCapabilities
     /// spinning).
     /// </summary>
     EmittedYieldStub = 1 << 13,
+
+    /// <summary>
+    /// Guest SIGSEGV handlers can be delivered: the fault path hands the recovery chain the whole
+    /// floating-point state a guest ucontext carries (the FXSAVE image and the upper YMM halves, in
+    /// the fault context itself under <see cref="FaultContextCarriesVectorRegisters"/>, otherwise
+    /// bridged per fault through <see cref="DirectExecutionFaultContext"/>), the edits the handler
+    /// makes are applied when the fault returns, and the engine can tell a guest stack from the host
+    /// thread's own (<see cref="SwappableThreadStackBounds"/> or
+    /// <see cref="IDirectExecutionPlatform.TryGetCurrentThreadHostStack"/>). Platforms without it
+    /// refuse every guest signal, logged and counted.
+    /// </summary>
+    GuestSignalDelivery = 1 << 14,
 }

@@ -31,7 +31,11 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
     /// exception record, has no suspended thread-context capture, and the
     /// emitted native guest worker loop is not implemented here.
     /// </remarks>
-    public DirectExecutionCapabilities Capabilities => DirectExecutionCapabilities.EmittedTlsFastPath;
+    // Guest signals: PosixFaultBridge copies the FXSAVE image and the upper YMM halves of the Darwin
+    // mcontext (Rosetta 2 honours edits on sigreturn) and TryGetCurrentThreadHostStack tells the stacks apart.
+    public DirectExecutionCapabilities Capabilities =>
+        DirectExecutionCapabilities.EmittedTlsFastPath |
+        DirectExecutionCapabilities.GuestSignalDelivery;
 
     /// <remarks>
     /// The 0x7FFx window Windows leaves free is occupied on macOS by the dyld
