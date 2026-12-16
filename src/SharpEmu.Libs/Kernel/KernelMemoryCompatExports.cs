@@ -9540,7 +9540,8 @@ public static partial class KernelMemoryCompatExports
         }
 
         var hostPath = ResolveGuestPath(guestPath, out var readOnly);
-        if (readOnly && hostPath.Length != 0)
+        // The read-only rule of the other path mutators (unlink, rmdir, mkdir, rename).
+        if ((readOnly && hostPath.Length != 0) || IsReadOnlyGuestMutationPath(guestPath))
         {
             if (_logOpen)
             {

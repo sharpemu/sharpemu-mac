@@ -461,6 +461,65 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
     }
 
     [Fact]
+    public void ChmodUnderApp0IsErofsEvenWhenItsRootIsAWritableMount()
+    {
+        if (KernelMemoryCompatExports.IsApp0Writable)
+        {
+            return;
+        }
+
+        // The same read-only rule unlink, rmdir and mkdir use: /app0 is read-only whatever its host root says.
+        var hostPath = CreateFile("EBOOT.BIN");
+        var before = OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(hostPath);
+        KernelMemoryCompatExports.RegisterGuestPathMount("/app0", _hostRoot);
+        try
+        {
+            _memory.WriteCString(PathAddress, "/app0/EBOOT.BIN");
+            _context[CpuRegister.Rdi] = PathAddress;
+            _context[CpuRegister.Rsi] = 0;
+            Assert.Equal(OrbisErrno.ToSceKernelError(Erofs), KernelMemoryCompatExports.KernelChmod(_context));
+        }
+        finally
+        {
+            _ = KernelMemoryCompatExports.UnregisterGuestPathMount("/app0");
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(before, File.GetUnixFileMode(hostPath));
+        }
+    }
+
+    [Fact]
+    public void ChmodInAWritableMountInsideAReadOnlyMountsGuestPathIsErofsAsUnlinkIs()
+    {
+        // A writable mount at a guest path under a read-only mount: the path resolves through the writable one, but the
+        // guest path is under the read-only mount, which the other path mutators refuse with EROFS.
+        var innerMount = _mountPoint + "/inner";
+        var innerRoot = _hostRoot + "-inner";
+        Directory.CreateDirectory(innerRoot);
+        var hostPath = Path.Combine(innerRoot, "SAVE.DAT");
+        File.WriteAllBytes(hostPath, [1]);
+        var before = OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(hostPath);
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, readOnly: true);
+        KernelMemoryCompatExports.RegisterGuestPathMount(innerMount, innerRoot);
+        try
+        {
+            Assert.True(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath($"{innerMount}/SAVE.DAT"));
+            Assert.Equal(OrbisErrno.ToSceKernelError(Erofs), Chmod("inner/SAVE.DAT", 0));
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(before, File.GetUnixFileMode(hostPath));
+            }
+        }
+        finally
+        {
+            _ = KernelMemoryCompatExports.UnregisterGuestPathMount(innerMount);
+            Directory.Delete(innerRoot, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ChmodOfAMissingPathIsEnoent()
     {
         KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
