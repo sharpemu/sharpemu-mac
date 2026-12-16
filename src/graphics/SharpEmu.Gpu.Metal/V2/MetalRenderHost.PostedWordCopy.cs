@@ -90,6 +90,12 @@ internal sealed partial class MetalRenderHost
     /// <summary>Posted word copies (index 0) and refusals by reason, since the host started.</summary>
     internal long PostedWordCopies(PostedWordCopyRefusal outcome) => Interlocked.Read(ref _postedWordCopies[(int)outcome]);
 
+    // A bounded copy or fill the host did not take runs as its dispatch: the image cache hears what it writes
+    // (MetalImageCache.WholeWrites.cs).
+    public void NoteGpuWordCopy(ulong destination, ulong size) => _imageCache.NoteGpuWordCopy(destination, size);
+
+    public void NoteWholeWrite(ulong address, ulong size) => _imageCache.TakeImagesInsideWholeWrite(address, size);
+
     public bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words)
     {
         var outcome = PostWordCopy(destination, source, sourceWords, words);
