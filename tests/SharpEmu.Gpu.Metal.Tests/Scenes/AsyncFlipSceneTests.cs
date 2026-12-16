@@ -178,6 +178,50 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         Assert.Empty(session.VideoOut.Completions);
     }
 
+    // A flip to buffer -2 blanks the display (upstream's PresentSpecialFlip): a black frame the size of the last flipped
+    // frame follows the frames before it while the blank flip's presentation is pending; -1, or a blank flip already
+    // presented, shows nothing new.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ABlankFlipShowsBlackWhileItsPresentationIsPending(bool asyncFlip)
+    {
+        using var session = Open(asyncFlip);
+        if (session is null) return;
+        session.VideoOut.PresentationPending = true;
+        var pm4 = new ScenePm4();
+        Fill(pm4, session.Display, DisplayBytes, Color(1));
+        var shown = session.VideoOut.ReserveRecorded(Handle, 0, mode: 1, argument: 1);
+        RecordedFlip(pm4, shown, RecordedVideoOut.LabelBase);
+        var blank = session.VideoOut.ReserveRecorded(Handle, -2, mode: 1, argument: 2);
+        RecordedFlip(pm4, blank, label: 0); // a flip naming no buffer has no buffer label
+        var keep = session.VideoOut.ReserveRecorded(Handle, -1, mode: 1, argument: 3);
+        RecordedFlip(pm4, keep, label: 0); // a flip naming no buffer has no buffer label
+        session.Rig.Submit(pm4);
+
+        var frames = session.Target.Frames;
+        Assert.Equal([shown, 0UL], frames.Select(frame => frame.RequestId));
+        var black = frames[1].Bytes;
+        Assert.Equal((int)DisplayBytes, black.Length);
+        for (var pixel = 0; pixel < black.Length; pixel += 4)
+        {
+            Assert.True(black[pixel] == 0 && black[pixel + 1] == 0 && black[pixel + 2] == 0 && black[pixel + 3] == 0xFF,
+                $"pixel {pixel / 4} is not opaque black");
+        }
+
+        Assert.Equal(1, session.Rig.Host.BlankFlipsPresented);
+        Assert.Equal([shown, blank, keep], session.VideoOut.Released.Select(release => release.Id));
+
+        // Presented already: the blank flip leaves the screen as it is.
+        session.VideoOut.PresentationPending = false;
+        var again = new ScenePm4();
+        var late = session.VideoOut.ReserveRecorded(Handle, -2, mode: 1, argument: 4);
+        RecordedFlip(again, late, label: 0); // a flip naming no buffer has no buffer label
+        session.Rig.Submit(again);
+        Assert.Equal(2, session.Target.Frames.Count);
+        Assert.Equal(1, session.Rig.Host.BlankFlipsPresented);
+    }
+
     [Fact]
     public void ABurstOfPostedFlipsCompletesEveryFlipOnceInOrder()
     {
@@ -663,7 +707,10 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
             }
         }
 
-        public bool IsFlipPresentationPending(ulong requestId) => false;
+        // Whether a flip's presentation is still pending (a blank flip shows black only then).
+        public bool PresentationPending { get; set; }
+
+        public bool IsFlipPresentationPending(ulong requestId) => PresentationPending;
 
         public void MarkFlipPresented(ulong requestId)
         {

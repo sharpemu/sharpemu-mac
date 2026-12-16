@@ -3344,6 +3344,7 @@ internal sealed partial class MetalRenderHost :
             DisposeStepReport();
             DisposeShaderCalls();
             DisposeSuperResolution();
+            ReleaseBlankFlipTexture();
         }
         catch (Exception exception)
         {

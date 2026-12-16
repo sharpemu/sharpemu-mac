@@ -3209,6 +3209,86 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     internal static long FlipsDiscarded;
     internal static long FlipsPublished;
 
+    // A flip to buffer -2 blanks the display (upstream's PresentSpecialFlip): while its presentation is still pending the
+    // presenter shows a black frame, in stream order after the frames before it; -1 leaves the last frame on screen. The
+    // black texture has the size of the last flipped frame (1280x720 before any), is made once per size and is only read,
+    // so the presenter's retain is all a frame on screen needs.
+    private nint _blankFlipTexture;
+    private uint _blankFlipWidth;
+    private uint _blankFlipHeight;
+    private uint _lastFlipWidth = 1280;
+    private uint _lastFlipHeight = 720;
+    internal long BlankFlipsPresented;
+
+    private void PresentBlankFlip(ulong requestId)
+    {
+        if (_flipTarget is null || !VideoOutBackendServices.IsFlipPresentationPending(requestId))
+        {
+            return;
+        }
+
+        var width = _lastFlipWidth;
+        var height = _lastFlipHeight;
+        if (_blankFlipTexture == 0 || _blankFlipWidth != width || _blankFlipHeight != height)
+        {
+            ReleaseBlankFlipTexture();
+            _blankFlipTexture = CreateBlackTexture(width, height);
+            _blankFlipWidth = width;
+            _blankFlipHeight = height;
+        }
+
+        var serial = SubmissionSerial;
+        FlushCommandBuffer(PassEndCause.Present);
+        Interlocked.Increment(ref BlankFlipsPresented);
+        _flipTarget.PublishGuestFrame(_blankFlipTexture, width, height, requestId: 0, serial, isHdr: false);
+    }
+
+    private unsafe nint CreateBlackTexture(uint width, uint height)
+    {
+        var descriptor = MetalNative.SendTextureDescriptor(
+            MetalNative.Class("MTLTextureDescriptor"), SelTexture2DDescriptor, (nuint)MtlFormat.Bgra8Unorm, width, height,
+            mipmapped: false);
+        if (descriptor == 0)
+        {
+            throw Fatal($"The blank flip's texture descriptor could not be created: {width}x{height}.");
+        }
+
+        MetalV2Native.SendVoidValue(
+            descriptor, SelMovieSetUsage, (nuint)(Mtl.TextureUsageShaderRead | Mtl.TextureUsagePixelFormatView));
+        var texture = MetalNative.Send(_device, SelMovieNewTexture, descriptor);
+        if (texture == 0)
+        {
+            throw Fatal($"The blank flip's texture could not be created: {width}x{height}.");
+        }
+
+        // Opaque black, one row at a time (a 4K frame's rows are 15 KiB).
+        var row = new byte[checked((int)width * 4)];
+        for (var pixel = 3; pixel < row.Length; pixel += 4)
+        {
+            row[pixel] = 0xFF;
+        }
+
+        fixed (byte* source = row)
+        {
+            for (uint y = 0; y < height; y++)
+            {
+                MetalNative.SendReplaceRegion(texture, SelReplaceRegion,
+                    new MtlRegion { Y = y, Width = width, Height = 1, Depth = 1 }, 0, (nint)source, width * 4);
+            }
+        }
+
+        return texture;
+    }
+
+    private void ReleaseBlankFlipTexture()
+    {
+        if (_blankFlipTexture != 0)
+        {
+            MetalNative.SendVoid(_blankFlipTexture, SelRelease);
+            _blankFlipTexture = 0;
+        }
+    }
+
     private void CaptureFlip(int handle, int index, ulong requestId, int flipMode, long flipArg, bool gpuQueued)
     {
         Interlocked.Increment(ref _flipAttempts);
@@ -3220,6 +3300,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // The one point in the frame that is outside a flush, so the safe place to read
         // back everything the passes since the last flip wrote.
         DrainPendingDumps();
+        if (index == -2)
+        {
+            PresentBlankFlip(requestId);
+        }
+
         if (VideoOutBackendServices.ReleaseNoBufferFlip(index, requestId))
         {
             // The guest flipped without naming a new buffer. Legitimate on its own, but a
@@ -3309,6 +3394,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         Interlocked.Increment(ref _flipsPublished);
         Interlocked.Increment(ref FlipsPublished);
+        _lastFlipWidth = Math.Max(displayBuffer.Width, 1);
+        _lastFlipHeight = Math.Max(displayBuffer.Height, 1);
         ReportFlipSurface(in displayBuffer, in request, imageIdentifier, image, texture);
         _flipTarget.PublishGuestFrame(
             presented,
