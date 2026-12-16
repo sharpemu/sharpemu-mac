@@ -893,7 +893,9 @@ public static partial class AgcExports
                     producing ? Sink!.Gate : 0, indexed,
                     indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData));
             pending.IndirectOffsets = offsets;
-            pending.Arguments = CaptureArgumentWindow(0, mayKeep: false);
+            // An indirect draw's packet fetched its record for itself (IndirectArgumentWindow.Executing): the draw's own
+            // writes over it keep the operand that packet fetched, as an indirect dispatch's do.
+            pending.Arguments = CaptureArgumentWindow(0, mayKeep: offsets is null);
             if (producing)
             {
                 Sink!.EnqueueDeferred(pending, isDraw: true);

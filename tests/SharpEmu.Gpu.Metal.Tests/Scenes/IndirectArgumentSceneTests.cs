@@ -235,6 +235,30 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     }
 
     /// <summary>
+    /// (b') for draws: an indirect draw (the CPU wrote six vertices) whose own pixel shader overwrites its record's vertex count
+    /// with zero, then, with no synchronisation, a second indirect draw over the same record into another target. Upstream
+    /// keeps the operand the first packet fetched (BeforeShaderWrite on the executing record) and the second packet draws from
+    /// it: six vertices, both targets covered.
+    /// </summary>
+    [Fact]
+    public void AnIndirectDrawAfterOneThatOverwroteItsOwnRecordDrawsTheOperandTheFirstFetched()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var arguments = rig.Memory.Upload<uint>([6u, 1u, 0u, 0u], 256);
+        var first = rig.ColorTarget(8, 8);
+        var second = rig.ColorTarget(8, 8);
+        var pm4 = rig.DrawMeshIndirect(new ScenePm4(), new SceneState(8, 8).ColorTarget(0, first, 8, 8), SceneDraws.Quad(0.5f, 1, 0, 0),
+            arguments, ScenePrograms.StoreUserWordColor, [.. Vsharp(arguments, 4, 1), 0u]);
+        rig.DrawMeshIndirect(pm4, new SceneState(8, 8).ColorTarget(0, second, 8, 8), SceneDraws.Quad(0.5f, 1, 0, 0), arguments);
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(new[] { 0u, 1u, 0u, 0u }, rig.Read<uint>(arguments, 4));
+        Assert.All(rig.ReadImage<uint>(first, 8, 8), pixel => Assert.Equal(0xFF0000FFu, pixel));
+        Assert.All(rig.ReadImage<uint>(second, 8, 8), pixel => Assert.Equal(0xFF0000FFu, pixel));
+    }
+
+    /// <summary>
     /// Under the two-process split the interpreter takes a register or ticket table captured at submit unless the host says
     /// GPU work may have written it (HasGpuWrittenCommandData). Metal cannot tell for tables (work its worker holds
     /// unrecorded, GPU stores that already landed), so it keeps answering true there, as before the window, while it answers
