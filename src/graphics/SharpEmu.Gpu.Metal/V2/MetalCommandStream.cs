@@ -1616,36 +1616,26 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var size = (ulong)source.Length;
         _imageCache.PublishStencilPlanesUnderGpuWrite(address, size);
         _imageCache.InvalidateMemoryFromGpu(address, size);
-        var store = new CompletionStore(address, size);
         var bytes = owned is not null && owned.Length == source.Length ? owned : source.ToArray();
-        var landedKind = CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null;
+        var store = new CompletionStore(address, size, bytes, CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null);
+        // Readers of guest bytes on the CPU (a parse-time read, a wait packet's poll, a look-ahead resolution on another
+        // thread) see the bytes as written from this packet on, as a GPU-copied store's readers do, without waiting for
+        // the store to land: the entry holds until the landing has written memory (MetalPendingWriteOverlay.AddHeld).
+        // The write log entry refuses a look-ahead resolution that read the bytes before this packet at its take.
+        // Readers that do not read through the overlay (the GPU, an image upload, the posted word copy's source) still
+        // wait for the landing (OrderAfterCompletionStores).
+        store.Overlay = _cpOverlay.AddHeld(address, bytes);
+        _gpuWrites.Note(address, size, serial: 0, MetalGpuWriteOrigin.Copy);
+
         var lazy = RidesNextCommit(clock: false);
         Interlocked.Increment(ref _owedHostLabels);
         Interlocked.Increment(ref _imageCache.PendingCompletionStores);
         var storeSerial = QueueCompletion(() =>
         {
-            try
-            {
-                CompletionStoreLandingForTest?.Invoke();
-                if (!_memory.TryWrite(address, bytes))
-                {
-                    throw Fatal(
-                        $"A command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
-                }
-
-                _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length);
-                if (landedKind is not null && CommandProcessorWriteHistory.Enabled)
-                {
-                    CommandProcessorWriteHistory.Record(-1, address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
-                }
-            }
-            finally
-            {
-                store.Landed = true;
-                Interlocked.Decrement(ref _imageCache.PendingCompletionStores);
-                Interlocked.Decrement(ref _owedHostLabels);
-            }
-        }, lazy ? (address, bytes.Length) : null, probeRange: (address, bytes.Length));
+            CompletionStoreLandingForTest?.Invoke();
+            LandCompletionStore(store);
+        }, lazy ? (address, bytes.Length) : null,
+            probeRange: (address, bytes.Length));
         if (!store.Landed)
         {
             store.Serial = storeSerial;
@@ -1658,13 +1648,58 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
     }
 
+    // Writes a completion-landed store into guest memory, once: from its submission's completion, or from the worker when
+    // that submission failed (LandStoresOfFailedSubmission), whichever claims it first.
+    private void LandCompletionStore(CompletionStore store)
+    {
+        if (Interlocked.Exchange(ref store.Claimed, 1) != 0)
+        {
+            return;
+        }
+
+        var address = store.Address;
+        var bytes = store.Bytes;
+        try
+        {
+            if (!_memory.TryWrite(address, bytes))
+            {
+                throw Fatal(
+                    $"A command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
+            }
+
+            _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length);
+            if (store.LandedKind is { } landedKind && CommandProcessorWriteHistory.Enabled)
+            {
+                CommandProcessorWriteHistory.Record(-1, address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
+            }
+        }
+        finally
+        {
+            // After the bytes are in memory: a reader between the two sees the same bytes either way.
+            if (store.Overlay is { } overlay)
+            {
+                _cpOverlay.Release(overlay);
+            }
+
+            store.Landed = true;
+            Interlocked.Decrement(ref _imageCache.PendingCompletionStores);
+            Interlocked.Decrement(ref _owedHostLabels);
+            RemeasureCompletionStoreHull();
+        }
+    }
+
     // A command-processor store that a completion lands on the CPU. Serial is the submission whose completion lands it;
-    // Landed is set by that completion.
-    private sealed class CompletionStore(ulong address, ulong size)
+    // Landed is set by the landing, Claimed by whichever path lands it (LandCompletionStore). Overlay is its
+    // MetalPendingWriteOverlay.AddHeld entry.
+    private sealed class CompletionStore(ulong address, ulong size, byte[] bytes, string? landedKind)
     {
         public readonly ulong Address = address;
         public readonly ulong Size = size;
+        public readonly byte[] Bytes = bytes;
+        public readonly string? LandedKind = landedKind;
         public ulong Serial;
+        public object? Overlay;
+        public int Claimed;
         public volatile bool Landed;
     }
 
@@ -1678,7 +1713,27 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     private ulong _completionStoreHigh;
 
     private bool CompletionStoresMayOverlap(ulong address, ulong size) =>
-        address < Volatile.Read(ref _completionStoreHigh) && address + size > Volatile.Read(ref _completionStoreLow);
+        HullOverlaps(address, size, Volatile.Read(ref _completionStoreLow), Volatile.Read(ref _completionStoreHigh));
+
+    // Whether [address, address + size) meets the hull [low, high); a range running past the top of the address space
+    // is cut there rather than wrapped.
+    internal static bool HullOverlaps(ulong address, ulong size, ulong low, ulong high) =>
+        size != 0 && address < high &&
+        (size > ulong.MaxValue - address ? ulong.MaxValue : address + size) > low;
+
+    /// <summary>Test probe: the hull of the completion-landed stores still listed.</summary>
+    internal (ulong Low, ulong High) CompletionStoreHullForTest =>
+        (Volatile.Read(ref _completionStoreLow), Volatile.Read(ref _completionStoreHigh));
+
+    // After a store landed: the hull shrinks to the stores still owed, so a reader between far-apart stores stops
+    // being sent to the worker for nothing once one of them is in.
+    private void RemeasureCompletionStoreHull()
+    {
+        lock (_completionStores)
+        {
+            PruneCompletionStoresLocked();
+        }
+    }
 
     // Caller holds the _completionStores lock: drops the landed stores and measures the hull of the rest.
     private void PruneCompletionStoresLocked()
@@ -1808,6 +1863,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             FlushCommandBuffer(MetalFlushCause.Completion);
         }
 
+        if (LandStoresOfFailedSubmission(serial))
+        {
+            return;
+        }
+
         WaitForCommittedSerial(serial, MetalWaitReason.ImageCache);
         // WaitFor returns once the serial's completions ran, or at once when the queue is stopping.
         if (UnlandedCompletionStore(address, size, serial) is { } unlanded)
@@ -1815,6 +1875,61 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             NoteUnlandedAfterWait(address, size, unlanded.Address, unlanded.Size, unlanded.Serial);
         }
     }
+
+    // A submission that fails never signals its serial (MetalRenderHost.SampleSubmission), so its completion work, the
+    // store's landing among it, runs only once a later submission signals - and the worker waiting here is the one
+    // thread that submits. So before that wait the worker asks the submission itself: once it has finished, a failed one
+    // has its owed stores landed here, in serial order with every store owed before it (the queued landings then find
+    // them claimed), with an error line, as SettleLabelReplays writes the labels a failed submission carried.
+    private bool LandStoresOfFailedSubmission(ulong serial)
+    {
+        var buffer = InFlightBufferFor(serial, out _);
+        if (buffer == 0)
+        {
+            // Sampled and released: the event passed it, so its completions run without anyone submitting.
+            return false;
+        }
+
+        MetalNative.SendVoid(buffer, SelWaitUntilCompleted);
+        var failed = SubmissionFailedForTest?.Invoke(serial) ??
+            MetalV2Native.SendValue(buffer, MetalNative.Selector("status")) == CommandBufferStatusError;
+        if (!failed)
+        {
+            return false;
+        }
+
+        List<CompletionStore> owed;
+        lock (_completionStores)
+        {
+            owed = _completionStores.Where(store => !store.Landed && store.Serial <= serial).ToList();
+        }
+
+        owed.Sort(static (left, right) => left.Serial.CompareTo(right.Serial));
+        foreach (var store in owed)
+        {
+            LandCompletionStore(store);
+        }
+
+        Interlocked.Add(ref _failedSubmissionStores, owed.Count);
+        if (Interlocked.Exchange(ref _failedSubmissionStoreLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A submission that carries command-processor stores failed: serial={serial} " +
+                $"stores={owed.Count}; the host writes them now instead of waiting for a serial the GPU never signals. " +
+                $"Later ones are counted only (TakeFailedSubmissionStores).");
+        }
+
+        return true;
+    }
+
+    private long _failedSubmissionStores;
+    private int _failedSubmissionStoreLogged;
+
+    /// <summary>Completion-landed stores the worker wrote because their submission failed.</summary>
+    public long TakeFailedSubmissionStores() => Interlocked.Exchange(ref _failedSubmissionStores, 0);
+
+    /// <summary>Test seam: whether the finished submission of a serial failed, in place of its status.</summary>
+    internal Func<ulong, bool>? SubmissionFailedForTest { get; set; }
 
     // Every completion-landed store still owed lands: for a reader whose ranges are only known inside the preparation
     // (a bindless heap's records and their textures, MetalRenderHost.LandOwedStoresBeforePreparation). The hull of the
