@@ -8,6 +8,14 @@ namespace SharpEmu.ShaderCompiler.Metal;
 
 public static partial class Gen5MslTranslator
 {
+    private static long _unreducedSamplerAccesses;
+
+    /// <summary>
+    /// Translated sample accesses through a min/max filter-mode sampler that blend instead of reducing: cube and 3D
+    /// images, compare samples and MIRROR_ONCE_BORDER past the mirror (counted once per translation).
+    /// </summary>
+    public static long UnreducedSamplerAccesses => Interlocked.Read(ref _unreducedSamplerAccesses);
+
     private sealed partial class CompilationContext
     {
         // Where a sample's, gather's or LOD query's address operands sit, laid out by the
@@ -485,10 +493,12 @@ public static partial class Gen5MslTranslator
                 if (hasCompare || imageClass.DepthCompare || imageClass.Cube || imageClass.Dimension == ImageDimension.Dim3D ||
                     pastMirror is not null)
                 {
+                    Interlocked.Increment(ref _unreducedSamplerAccesses);
                     ShaderCompilerWarnings.WarnOnce(
                         $"sampler-reduction:{opcode}:{imageClass.Dimension}:{imageClass.Cube}",
                         $"{opcode} through a min/max filter-mode sampler of a {(imageClass.Cube ? "cube" : imageClass.Dimension)} image " +
-                        $"{(hasCompare ? "with a compare " : string.Empty)}is filtered as a blend.");
+                        $"{(hasCompare ? "with a compare " : string.Empty)}is filtered as a blend " +
+                        "(counted in unported.sampler_minmax_unreduced_accesses).");
                 }
                 else
                 {

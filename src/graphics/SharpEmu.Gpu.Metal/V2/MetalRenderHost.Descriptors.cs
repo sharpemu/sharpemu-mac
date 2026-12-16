@@ -785,6 +785,8 @@ internal sealed partial class MetalRenderHost
                 $"A sampler descriptor is too short: sampler={index} words={words.Length} hash=0x{prepared.Program.Hash:X16}.");
         }
 
+        // The program reduces a min/max S# only when it was specialized for it (SamplerSpecialization.Reduction).
+        NoteSamplerReduction(new SamplerDescriptorWords(words), integerViews, sampler.Reduction);
         if (packet is not null && packet.HasSampler(index))
         {
             return GetSampler(in packet.Samplers![index], integerViews, out resourceId);
@@ -2809,8 +2811,6 @@ internal sealed partial class MetalRenderHost
                     descriptor, MetalNative.Selector("setLodMaxClamp:"), words.MaxLod / 256.0f);
             }
 
-            NoteSamplerReduction(in words, integerView,
-                IsLinearFilter(minify) || IsLinearFilter(magnify) || mipFilter == 2);
             if (words.DepthCompareFunction != 0)
             {
                 MetalV2Native.SendVoidValue(
