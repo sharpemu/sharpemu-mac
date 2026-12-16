@@ -45,6 +45,117 @@ public sealed class RenderExecutorPrefetchTests : IDisposable
         prefetch.Dispose();
     }
 
+    // A resolver that blocks in its resolution until the test lets it go (the host's BeginConcurrentResolve runs
+    // first in every resolution); the caller's own resolutions do not block.
+    private sealed class BlockingConcurrentHost : IConcurrentResolveHost, IDisposable
+    {
+        public readonly ManualResetEventSlim Entered = new();
+        public readonly ManualResetEventSlim Release = new();
+
+        public void BeginConcurrentResolve()
+        {
+            if (Thread.CurrentThread.Name?.StartsWith(ParallelProgramPrefetch.ThreadName, StringComparison.Ordinal) == true)
+            {
+                Entered.Set();
+                Release.Wait();
+            }
+        }
+
+        public object EndConcurrentResolve() => this;
+        public bool IsStillCurrent(object assumptions) => true;
+
+        public void Dispose()
+        {
+            Release.Set();
+            Entered.Dispose();
+        }
+    }
+
+    private static int GraphicsResolutions(FakePipelineProvider pipelines) =>
+        pipelines.Calls.Count(call => call.StartsWith("get_graphics_programs", StringComparison.Ordinal));
+
+    // Waits on another thread, so a wait that never returns fails the test instead of hanging it.
+    private static void AssertReturns(Action wait, string what) =>
+        Assert.True(Task.Run(wait).Wait(TimeSpan.FromSeconds(10)), $"{what} did not return once the prefetch stopped");
+
+    // A job submitted to a stopped prefetch is not queued (no resolver is left to take it): it comes back finished and
+    // abandoned, nothing waits for it, and its draw resolves its programs itself. Queued, its waiters waited forever.
+    [Fact]
+    public void AJobSubmittedAfterStopComesBackAbandonedAndItsDrawResolvesItsOwnPrograms()
+    {
+        var prefetch = new ParallelProgramPrefetch(_executor, _host, new ConcurrentHost(true));
+        Assert.True(prefetch.Stop());
+        _executor.Prefetch = prefetch;
+        var banks = Banks();
+
+        var job = prefetch.Submit(banks, indexed: false);
+
+        AssertReturns(prefetch.WaitIdle, "WaitIdle");
+        AssertReturns(() => prefetch.WaitFinished(prefetch.Submitted), "WaitFinished");
+        Assert.Equal(0, GraphicsResolutions(_pipelines));
+        prefetch.Current = job;
+        AssertReturns(() => _executor.DrawAuto(1, banks, Auto(3)), "The draw's take");
+        Assert.Equal(1, GraphicsResolutions(_pipelines));
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw ", StringComparison.Ordinal));
+    }
+
+    // Jobs still queued when the prefetch stops (here held by a gate no item will open) are released abandoned: every
+    // wait returns, and each draw resolves its own programs. The resolvers left them queued and their waiters hung.
+    [Fact]
+    public void JobsQueuedWhenThePrefetchStopsAreReleasedToTheirDraws()
+    {
+        var prefetch = new ParallelProgramPrefetch(_executor, _host, new ConcurrentHost(true));
+        _executor.Prefetch = prefetch;
+        var first = Banks();
+        var second = Banks();
+        var firstJob = prefetch.Submit(first, gate: 5, indexed: false);
+        var secondJob = prefetch.Submit(second, gate: 5, indexed: false);
+
+        Assert.True(prefetch.Stop());
+
+        AssertReturns(prefetch.WaitIdle, "WaitIdle");
+        AssertReturns(() => prefetch.WaitFinished(2), "WaitFinished");
+        AssertReturns(prefetch.Pause, "Pause");
+        prefetch.Resume();
+        Assert.Equal(0, GraphicsResolutions(_pipelines));
+        prefetch.Current = firstJob;
+        AssertReturns(() => _executor.DrawAuto(1, first, Auto(3)), "The first draw's take");
+        prefetch.Current = secondJob;
+        AssertReturns(() => _executor.DrawAuto(1, second, Auto(3)), "The second draw's take");
+        Assert.Equal(2, GraphicsResolutions(_pipelines));
+        Assert.Equal(2, _host.Calls.Count(call => call.StartsWith("draw ", StringComparison.Ordinal)));
+    }
+
+    // A resolver still in its resolution when Stop gives up on it is reported and left; Stop says so, and every wait,
+    // the take's wait for that very job included, returns instead of waiting for it. The draw resolves its own programs.
+    [Fact]
+    public void WaitsReturnOnceStopHasLeftAResolverRunning()
+    {
+        using var concurrent = new BlockingConcurrentHost();
+        var prefetch = new ParallelProgramPrefetch(_executor, _host, concurrent, allowCallerResolution: false)
+        {
+            StopTimeout = TimeSpan.FromMilliseconds(100),
+        };
+        _executor.Prefetch = prefetch;
+        var banks = Banks();
+        var job = prefetch.Submit(banks, indexed: false);
+        Assert.True(concurrent.Entered.Wait(TimeSpan.FromSeconds(10)), "The resolver never took the job");
+
+        Assert.False(prefetch.Stop());
+        Assert.False(prefetch.Stop());
+
+        AssertReturns(prefetch.WaitIdle, "WaitIdle");
+        AssertReturns(() => prefetch.WaitFinished(1), "WaitFinished");
+        AssertReturns(prefetch.Pause, "Pause");
+        prefetch.Resume();
+        prefetch.Current = job;
+        AssertReturns(() => _executor.DrawAuto(1, banks, Auto(3)), "The draw's take");
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw ", StringComparison.Ordinal));
+
+        concurrent.Release.Set();
+        Assert.True(SpinWait.SpinUntil(() => prefetch.ResolversEnded, TimeSpan.FromSeconds(10)));
+    }
+
     [Theory]
     [InlineData(false, false, true, true)]
     [InlineData(true, true, true, true)]
