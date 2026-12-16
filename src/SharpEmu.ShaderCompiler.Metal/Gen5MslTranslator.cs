@@ -1649,6 +1649,7 @@ public static partial class Gen5MslTranslator
 
             source.AppendLine(MslTemplates.Render(
                 "format_prelude",
+                ("norm_prelude", MslTemplates.Render("norm_prelude")),
                 ("format_table", table.ToString()),
                 ("layout_table", layoutTable.ToString())));
         }

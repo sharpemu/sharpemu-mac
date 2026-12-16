@@ -1,0 +1,45 @@
+// code / (2^width - 1) correctly rounded to binary32 (upstream SpirvNormalized.DecodeMagnitude): the code's
+// binary digits repeat with period width, so they are copied down the word and rounded once on the bit
+// below the mantissa (a repeating fraction is never exactly half). Metal's division is 1 ulp off for some
+// codes (0x3 / 255, 0x101 / 65535).
+static inline uint sharpemu_norm_decode_magnitude(uint code, uint width)
+{
+    if (code == 0u) return 0u;
+    uint msb = 31u - clz(code);
+    uint stream = code << (31u - msb);
+    for (uint distance = width; distance < 25u; distance += distance)
+    {
+        stream |= stream >> distance;
+    }
+    uint exponent = (127u + msb - width) << 23;
+    return (exponent | ((stream >> 8) & 0x7FFFFFu)) + ((stream >> 7) & 1u);
+}
+
+// clamp(x) * scale rounded once to the nearest integer, ties to even, on the exact product (upstream
+// SpirvNormalized.Encode), in integers so no f32 rounding of the product moves a value across a midpoint;
+// scale is 2^width - 1 (UNORM) or 2^(width-1) - 1 (SNORM). NaN encodes 0; a negative UNORM value 0.
+static inline uint sharpemu_norm_encode(uint bits, uint width, bool signedFormat)
+{
+    uint magnitude = bits & 0x7FFFFFFFu;
+    if (magnitude > 0x7F800000u) return 0u;
+    uint scale = signedFormat ? ((1u << (width - 1u)) - 1u) : ((1u << width) - 1u);
+    uint code = scale;
+    if (magnitude < 0x3F800000u)
+    {
+        uint exponent = magnitude >> 23;
+        code = 0u;
+        // Below 2^-40 the product is under 2^-8 for any width below 32 bits (a denormal input is far
+        // below): it rounds to 0.
+        if (exponent >= 87u)
+        {
+            ulong product = (ulong)((magnitude & 0x7FFFFFu) | 0x800000u) * (ulong)scale;
+            uint shift = 150u - exponent;
+            ulong integer = product >> shift;
+            ulong remainder = product & ((1ul << shift) - 1ul);
+            ulong midpoint = 1ul << (shift - 1u);
+            code = (uint)integer + ((remainder > midpoint || (remainder == midpoint && (integer & 1ul) != 0ul)) ? 1u : 0u);
+        }
+    }
+    if (bits <= 0x7FFFFFFFu) return code;
+    return signedFormat ? ((0u - code) & ((1u << width) - 1u)) : 0u;
+}
