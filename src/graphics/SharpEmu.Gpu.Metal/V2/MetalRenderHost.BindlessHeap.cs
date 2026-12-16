@@ -34,7 +34,11 @@ internal sealed partial class MetalRenderHost
     internal static readonly bool BindlessHeapEnabled =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_BINDLESS_HEAP") != "0";
 
-    public bool SupportsBindlessHeap => BindlessHeapEnabled;
+    public bool SupportsBindlessHeap => BindlessHeapEnabled && !BindlessHeapOffForTest;
+
+    // Tests: programs this host plans read through bindless image tables instead of heap records, as with
+    // SHARPEMU_METAL_BINDLESS_HEAP=0. Set before the first program is planned.
+    internal bool BindlessHeapOffForTest { get; set; }
 
     // Records are read again after this many submissions, so a rewritten record gets its new texture.
     private const ulong HeapRevalidationSerials = 16;

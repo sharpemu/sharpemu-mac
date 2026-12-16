@@ -1798,8 +1798,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             if (_preparation is not null)
             {
-                // A draw's readers are ordered before its preparation opens (IRenderHost.LandOwedStoresBeforePreparation);
-                // one that still finds the store in the open buffer is a reader that pass does not walk. The commit
+                // A draw's readers are ordered before its preparation opens (IRenderHost.LandOwedStoresBeforePreparation):
+                // its vertex, index (the mesh path's CPU index read included) and indirect-argument ranges, colour and
+                // depth/stencil/HTile targets, each stage's V#s, T#s, device-address ranges and bindless image tables,
+                // and for a stage that reads the bindless heap or call records every owed store. So this is a guard:
+                // a reader that still finds the store in the open buffer is one that pass does not know. The commit
                 // keeps the order the guest wrote, but the ring space and staged bytes the draw took so far retire with
                 // this buffer while the draw runs in the next (CompletionLandedWriteSceneTests.APreparation...).
                 NoteCommitInsidePreparation(address, size, serial);
@@ -1813,6 +1816,30 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         if (UnlandedCompletionStore(address, size, serial) is { } unlanded)
         {
             NoteUnlandedAfterWait(address, size, unlanded.Address, unlanded.Size, unlanded.Serial);
+        }
+    }
+
+    // Every completion-landed store still owed lands: for a reader whose ranges are only known inside the preparation
+    // (a bindless heap's records and their textures, MetalRenderHost.LandOwedStoresBeforePreparation). The hull of the
+    // unlanded stores covers each of them, so this is LandCompletionStores over it.
+    internal void LandAllCompletionStores()
+    {
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) == 0)
+        {
+            return;
+        }
+
+        if (OnCommandThread)
+        {
+            RunTagged(LandAllCompletionStores);
+            return;
+        }
+
+        var low = Volatile.Read(ref _completionStoreLow);
+        var high = Volatile.Read(ref _completionStoreHigh);
+        if (high > low)
+        {
+            ((IMetalImageCacheOwner)this).LandCompletionStores(low, high - low);
         }
     }
 

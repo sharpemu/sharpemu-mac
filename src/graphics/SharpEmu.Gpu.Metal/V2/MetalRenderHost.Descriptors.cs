@@ -1005,8 +1005,12 @@ internal sealed partial class MetalRenderHost
     /// still reads it, and the next ring wrap writes over it (CompletionLandedWriteSceneTests.APreparation...). The
     /// readers inside the preparation keep their own wait, which then finds the store landed. The ranges are the
     /// stage's buffers (V# footprint), its images (the texture request's data and stencil planes, as the bind
-    /// builds it) and device-address ranges, and the draw's vertex, index, indirect and target ranges; bindless
-    /// heaps and tables are not walked (a wait they still owe is an error line, MetalCommandStream.cs).
+    /// builds it), device-address ranges and bindless image tables (each descriptor as BindBindlessImages resolves it),
+    /// and the draw's vertex, index, indirect and target ranges. A stage that reads the bindless heap or call records
+    /// lands every owed store instead: the textures it reaches are known only inside the preparation (the heap views
+    /// are acquired by WriteHeapViews, their records read by ReadHeapRecord and resolved by ResolveMarkedRecords and
+    /// ResolveHeapEntry, all under PrepareHeapViews, MetalRenderHost.BindlessHeap.cs), and only while a store is owed.
+    /// A wait inside the preparation that still commits is an error line (MetalCommandStream.cs).
     /// </summary>
     void IRenderHost.LandOwedStoresBeforePreparation(
         ReadOnlySpan<ShaderStageResources> stages, ReadOnlySpan<(ulong Address, ulong Size)> ranges)
@@ -1014,6 +1018,17 @@ internal sealed partial class MetalRenderHost
         if (_preparation is not null)
         {
             throw Fatal("Owed stores are landed before a preparation opens, not inside one.");
+        }
+
+        foreach (var stage in stages)
+        {
+            if (stage.Program is { } program &&
+                (program.Bindings?.UsesBindlessHeap == true || program.CallRecordCallees.Count != 0 ||
+                 stage.Resources is { Heaps.Length: > 0 }))
+            {
+                LandAllCompletionStores();
+                return;
+            }
         }
 
         IMetalImageCacheOwner owner = this;
@@ -1071,6 +1086,26 @@ internal sealed partial class MetalRenderHost
             foreach (var range in snapshot.DeviceAddressRanges)
             {
                 LandBeforePreparation(owner, range.Base, range.Size);
+            }
+
+            foreach (var table in snapshot.BindlessImages)
+            {
+                // Each descriptor through its variant's shape, as ResolveBindlessEntry resolves it (the same memo).
+                for (var index = 0; index < table.Descriptors.Length && index < table.DescriptorVariants.Length; index++)
+                {
+                    var variant = table.DescriptorVariants[index];
+                    if (variant >= table.VariantImages.Length || table.VariantImages[variant] >= (uint)info.Images.Count ||
+                        table.Descriptors[index] is not { Length: >= 8 } words)
+                    {
+                        // The bind refuses a malformed entry itself; a short one reads nothing.
+                        continue;
+                    }
+
+                    var resolution = ResolveBindlessTexture(words, ShapeOf(info.Images[(int)table.VariantImages[variant]]));
+                    ref readonly var description = ref resolution.Request.Description;
+                    LandBeforePreparation(owner, description.Data.Address, description.Data.Size);
+                    LandBeforePreparation(owner, description.Stencil.Address, description.Stencil.Size);
+                }
             }
         }
     }
