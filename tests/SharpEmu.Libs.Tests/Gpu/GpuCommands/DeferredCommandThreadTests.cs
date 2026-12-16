@@ -52,6 +52,25 @@ public sealed class DeferredCommandThreadTests
         Assert.False(producer.IsAlive);
     }
 
+    // A render host stops its command thread when it is disposed, whether or not its worker ever started it: Stop on a
+    // producer never started runs the consumer's items once and returns at once, and Stop twice is harmless.
+    [Fact]
+    public void StopOnAProducerNeverStartedRunsTheItemsOnceAndReturns()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        var runs = 0;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        producer.Stop(() => runs++);
+        producer.Stop(() => runs++);
+
+        Assert.Equal(2, runs);
+        Assert.False(producer.IsAlive);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(1), $"Stop took {started.Elapsed.TotalMilliseconds:F0} ms.");
+    }
+
     // The guest frame pacer reads these (GuestFramePacer, Metal): interpreting and waiting on the consumer produce the
     // frame; a stream with nothing queued does not, nor a stopped one.
     [Fact]

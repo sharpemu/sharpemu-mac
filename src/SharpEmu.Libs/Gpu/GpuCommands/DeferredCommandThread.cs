@@ -92,6 +92,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     private readonly Thread _thread;
     private readonly bool _useHostQos;
     private SharpEmu.HLE.Host.HostHelperThread? _helperThread;
+    /// <summary>The producer thread's name (and its HostThreadLifetime kind).</summary>
+    public const string ThreadName = "SharpEmu command stream";
+
     private int _producerThreadId;
     private int _started;
     private readonly object _lock = new();
@@ -144,7 +147,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         _useHostQos = useHostQos;
         if (recycleAsyncItems ?? RecycleAsyncItemsEnabled)
             _recycledItems = new Item?[MaxOutstanding];
-        _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu command stream" };
+        _thread = new Thread(SharpEmu.HLE.Host.HostThreadLifetime.Tracked(ThreadName, Run).Invoke) { IsBackground = true, Name = ThreadName };
     }
 
     public void Start()
@@ -152,7 +155,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         if (Interlocked.Exchange(ref _started, 1) != 0)
             throw new ThreadStateException("The command thread has already started.");
         if (_useHostQos)
-            _helperThread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu command stream", 16 * 1024 * 1024, Run);
+            _helperThread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 16 * 1024 * 1024, Run);
         else
             _thread.Start();
     }
@@ -1140,11 +1143,20 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     }
 
     // Ends the thread after its current slice; the render thread keeps running its items
-    // meanwhile, since the slice may wait for one.
+    // meanwhile, since the slice may wait for one. A thread still running after the bound is
+    // reported and left (it stops at its next slice): a shutdown never waits for it forever.
     public void Stop(Action runItems)
     {
         _stopping = true;
         _queue.Wake();
+        // The producer may be parked for room or for a synchronous item: the items it waits on run below.
+        lock (_lock) Monitor.PulseAll(_lock);
+        if (Volatile.Read(ref _started) == 0)
+        {
+            runItems();
+            return;
+        }
+
         var deadline = Stopwatch.GetTimestamp() + 5 * Stopwatch.Frequency;
         while (IsAlive && Stopwatch.GetTimestamp() < deadline)
         {
@@ -1154,7 +1166,13 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         }
 
         runItems();
+        if (IsAlive && Interlocked.Exchange(ref _stopReported, 1) == 0)
+        {
+            Console.Error.WriteLine($"[GPU][WARN] The thread \"{ThreadName}\" did not end within 5000 ms of its owner's shutdown; it is left running.");
+        }
     }
+
+    private int _stopReported;
 
     private void Run()
     {

@@ -318,12 +318,15 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         // worker's stack, since they resolve what the worker would resolve itself.
         foreach (var shard in _shards)
         {
-            shard.Thread = SharpEmu.HLE.Host.HostHelperThread.Start(count == 1 ? "SharpEmu program resolve" : $"SharpEmu program resolve {shard.Index}",
+            shard.Thread = SharpEmu.HLE.Host.HostHelperThread.Start(count == 1 ? ThreadName : $"{ThreadName} {shard.Index}",
                 16 * 1024 * 1024, () => Run(shard));
         }
     }
 
     internal int ShardCount => _shards.Length;
+
+    // For tests: whether every resolver thread has returned.
+    internal bool ResolversEnded => _shards.All(shard => shard.Thread?.Join(TimeSpan.Zero) ?? true);
 
     // For tests: whether a shard's thread holds its head's claim (under _lock).
     internal bool IsWorkerClaimed(int shard)
@@ -1822,12 +1825,36 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
     }
 
+    /// <summary>The resolver threads' name (and their HostThreadLifetime kind); several shards add an index.</summary>
+    public const string ThreadName = "SharpEmu program resolve";
+
+    // How long Dispose waits for each resolver to leave its resolution before reporting it.
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Ends the resolver threads: they leave at their next look at the queue, a resolution in progress first
+    /// finishing. Waits for each a bounded time (one still resolving then is reported and left), so the host
+    /// may release what they read once this returns.
+    /// </summary>
     public void Dispose()
     {
         lock (_lock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _stopping = true;
+            _disposed = true;
             Monitor.PulseAll(_lock);
         }
+
+        foreach (var shard in _shards)
+        {
+            shard.Thread?.JoinOrReport(StopTimeout);
+        }
     }
+
+    private bool _disposed;
 }
