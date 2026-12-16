@@ -113,6 +113,66 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
         Assert.Empty(rig.Fatals);
     }
 
+    // The presenter stopping the worker cancels its waits. A read waiting on a write fence whose wait was cancelled used to
+    // count as answered by the fence, the bytes taken as landed though the GPU, held here before the writer, had not run.
+    // It is no fence answer now: the read goes on to the serial wait, which owns what a cancelled wait means.
+    [Fact]
+    public void AWriteFenceWaitTheStopCancelledIsNotTakenAsLanded()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var host = rig.Host;
+        Assert.True(host.WriteFences, "write fences are on by default");
+        var word = rig.Memory.Allocate(Words * 4, 256);
+        var later = rig.Memory.Allocate(Words * 4 * LaterGroups, 0x10000);
+        var writer = rig.Dispatch(new ScenePm4(), ScenePrograms.StoreGlobalId, Descriptors.Buffer(word, 4, Words, format: 20), 1).ToArray();
+        var consumer = rig.Dispatch(new ScenePm4(), ScenePrograms.StoreGlobalId,
+            Descriptors.Buffer(later, 4, Words * LaterGroups, format: 20), LaterGroups).ToArray();
+        rig.Submit(writer);
+        rig.Submit(consumer);
+        rig.Memory.Write(word, new byte[Words * 4]);
+        var plantedBefore = host.WriteFenceCounters.Planted;
+
+        var gate = MetalNative.Send(DeviceOf(host), SelNewSharedEvent);
+        Assert.NotEqual(0, gate);
+        var released = 0;
+        using var watchdog = Watchdog(gate, () => Interlocked.Exchange(ref released, 1));
+        (long Planted, long Waits, long Reads, long RenderSkips) before, after;
+        try
+        {
+            // The whole buffer waits on the gate: the writer, and the fence after it, cannot run.
+            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            RunBoth(rig, writer, consumer);
+            Assert.True(host.WriteFenceCounters.Planted > plantedBefore, "no write fence was planted over the word");
+            before = host.WriteFenceCounters;
+            host.Completions.CancelWaits();
+            try
+            {
+                _ = ReadWord(host, word + 4);
+            }
+            finally
+            {
+                host.Completions.ResumeWaits();
+            }
+
+            after = host.WriteFenceCounters;
+            Assert.Equal(0, Volatile.Read(ref released));
+        }
+        finally
+        {
+            MetalNative.SendVoid(gate, SelSetSignaledValue, (nint)1);
+        }
+
+        Output.WriteLine($"fence counters before={before} after={after}");
+        Assert.True(after.Waits == before.Waits && after.Reads == before.Reads,
+            $"a cancelled fence wait was counted as the fence answering the read: before={before} after={after}");
+        rig.Drain();
+        Assert.Equal(1u ^ 0x5A5A, ReadWord(host, word + 4));
+        watchdog.Dispose();
+        MetalNative.SendVoid(gate, SelRelease);
+        Assert.Empty(rig.Fatals);
+    }
+
     [Fact]
     public void WithWriteFencesOffNoFenceIsPlantedAndTheWordStillReadsWritten()
     {
