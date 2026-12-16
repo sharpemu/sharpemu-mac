@@ -248,6 +248,40 @@ public sealed class KernelMemoryValidationTests
         }
     }
 
+    // The 1 GiB below the PS5 user area is guarded on macOS 27 too ([0xF_C000_0000, 0x10_0000_0000), measured
+    // with mach_vm_region): a fixed map there moves by the same shift as the rest of the window.
+    [Fact]
+    public void AFixedMapInTheGuardBelowTheUserAreaIsRelocated()
+    {
+        const ulong guarded = 0xF_C000_0000 + 0x1000_0000;
+        Assert.Equal(0xF_C000_0000UL, GuestVaHole.Start);
+        Assert.Equal(0x70_0000_0000UL, GuestVaHole.Shift);
+        using var test = new BackedKernelMemory();
+        GuestVaHole.BlocksFixedOverride = true;
+        GuestVaHole.RelocatesOverride = true;
+        try
+        {
+            test.Allocate(0, 0x4000);
+            Assert.Equal(0, MapDirect(test, 0, 0x4000, guarded, 0x10));
+            Assert.True(test.Context.TryReadUInt64(test.Output, out var address));
+            Assert.Equal(guarded + 0x70_0000_0000, address);
+            Assert.True(test.Memory.IsBackedRange(guarded + 0x70_0000_0000, 0x4000));
+            Assert.Equal((guarded + 0x70_0000_0000, guarded + 0x70_0000_0000 + 0x4000), test.Query(guarded));
+            Assert.Equal(0, test.Unmap(guarded, 0x4000));
+            Assert.False(test.Memory.IsBackedRange(guarded + 0x70_0000_0000, 0x4000));
+
+            // Just below the guard the address is the host's and stays where it is asked for.
+            Assert.Equal(0xF_BFFF_C000UL, GuestVaHole.TranslateRange(0xF_BFFF_C000, 0x4000));
+            Assert.False(GuestVaHole.Overlaps(0xF_BFFF_C000, 0x4000));
+            Assert.True(GuestVaHole.Overlaps(0xF_BFFF_C000, 0x8000));
+        }
+        finally
+        {
+            GuestVaHole.BlocksFixedOverride = null;
+            GuestVaHole.RelocatesOverride = null;
+        }
+    }
+
     [Fact]
     public void UnmapProtectAndQueryAtTheWindowAddressActOnTheRelocatedMapping()
     {
@@ -308,8 +342,9 @@ public sealed class KernelMemoryValidationTests
         GuestVaHole.RelocatesOverride = true;
         try
         {
-            // A hint ending inside the shadow [0x80_0000_0000, 0xE0_0000_0000) moves above it.
-            Assert.True(test.Context.TryWriteUInt64(test.Output, 0x7F_FFFF_C000));
+            // A hint ending inside the shadow [0x7F_C000_0000, 0xE0_0000_0000) moves above it (one that starts
+            // inside it is honoured: the title reserved there).
+            Assert.True(test.Context.TryWriteUInt64(test.Output, 0x7F_BFFF_C000));
             test.Context[CpuRegister.Rdi] = test.Output;
             test.Context[CpuRegister.Rsi] = 0x8000;
             test.Context[CpuRegister.Rdx] = 0;
@@ -318,9 +353,9 @@ public sealed class KernelMemoryValidationTests
             Assert.True(test.Context.TryReadUInt64(test.Output, out var address));
             Assert.False(GuestVaHole.OverlapsShadow(address, 0x8000));
             Assert.Equal(0xE0_0000_0000UL, address);
-            Assert.Equal(0xE0_0000_0000UL, GuestVaHole.SkipForSearch(0x7F_FFFF_C000, 0x8000));
+            Assert.Equal(0xE0_0000_0000UL, GuestVaHole.SkipForSearch(0x7F_BFFF_C000, 0x8000));
             // With no other room the search may use the shadow after all.
-            Assert.Equal(0x7F_FFFF_C000UL, GuestVaHole.SkipForSearch(0x7F_FFFF_C000, 0x8000, avoidShadow: false));
+            Assert.Equal(0x7F_BFFF_C000UL, GuestVaHole.SkipForSearch(0x7F_BFFF_C000, 0x8000, avoidShadow: false));
         }
         finally
         {
@@ -350,12 +385,14 @@ public sealed class KernelMemoryValidationTests
     }
 
     [Theory]
-    [InlineData(0x0F_FFFF_C000UL, 0x4000UL, false)]
-    [InlineData(0x0F_FFFF_C000UL, 0x8000UL, true)]
+    [InlineData(0x0F_BFFF_C000UL, 0x4000UL, false)]
+    [InlineData(0x0F_BFFF_C000UL, 0x8000UL, true)]
+    [InlineData(0x0F_C000_0000UL, 0x4000UL, true)]
+    [InlineData(0x0F_FFFF_C000UL, 0x4000UL, true)]
     [InlineData(0x10_0000_0000UL, 0x4000UL, true)]
     [InlineData(0x6F_FFFF_C000UL, 0x4000UL, true)]
     [InlineData(0x70_0000_0000UL, 0x4000UL, false)]
-    public void TheBlockedWindowCoversTheFirstPartOfTheAppArea(ulong address, ulong length, bool overlaps)
+    public void TheBlockedWindowCoversTheGuardBelowAndTheFirstPartOfTheAppArea(ulong address, ulong length, bool overlaps)
     {
         Assert.Equal(overlaps, GuestVaHole.Overlaps(address, length));
         Assert.Equal(overlaps ? GuestVaHole.End : address,
