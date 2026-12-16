@@ -153,14 +153,15 @@ internal static class IndexExpansion
     /// The triangle list the primitive assembler makes of these vertices, in its vertex order: fan
     /// triangle i is (v[i+1], v[i+2], v[0]), the order DI_PT_TRIFAN assembles (the first-vertex
     /// provoking vertex is v[i+1], as radv's VK fans report it), and a restart index ends the fan, the
-    /// next index starting a new one. A polygon is one fan. Each quad of a quad list is (q0, q1, q2)
-    /// and (q0, q2, q3), both taking q0 as their provoking vertex. Returns the index count written;
+    /// next index starting a new one. A polygon is one fan. Each quad of a quad list is a fan of its own
+    /// four vertices, as upstream draws it (a four-vertex VK triangle fan per quad): (q1, q2, q0) and
+    /// (q2, q3, q0), whose first-mode provoking vertices are q1 and q2. Returns the index count written;
     /// the destination holds <see cref="MaxTriangleListCount"/> indices, and a quad count that is not
     /// a whole number of quads is the caller's to refuse.
     /// With <paramref name="lastProvoking"/> (PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST) a fan triangle is listed as
     /// (v[0], v[i+1], v[i+2]): the same winding, with the vertex the last mode names for a fan (v[i+2], as
     /// VK_EXT_provoking_vertex's last mode and upstream's native fans have it) last, where a host's last-vertex rule for
-    /// a list takes it. Quads keep their order (each triangle's last vertex, q2 and q3).
+    /// a list takes it: (q0, q1, q2) and (q0, q2, q3) for a quad, whose last-mode vertices are q2 and q3.
     /// </summary>
     public static int TriangulateFans(GuestPrimitiveType type, ReadOnlySpan<uint> vertices, uint? restartIndex, Span<uint> output,
         bool lastProvoking = false)
@@ -168,14 +169,10 @@ internal static class IndexExpansion
         if (type == GuestPrimitiveType.QuadListLegacy)
         {
             var written = 0;
-            for (var quad = 0; quad + 3 < vertices.Length; quad += 4, written += 6)
+            for (var quad = 0; quad + 3 < vertices.Length; quad += 4)
             {
-                output[written] = vertices[quad];
-                output[written + 1] = vertices[quad + 1];
-                output[written + 2] = vertices[quad + 2];
-                output[written + 3] = vertices[quad];
-                output[written + 4] = vertices[quad + 2];
-                output[written + 5] = vertices[quad + 3];
+                written += TriangulateFans(GuestPrimitiveType.TriangleFan, vertices.Slice(quad, 4), restartIndex: null,
+                    output[written..], lastProvoking);
             }
 
             return written;

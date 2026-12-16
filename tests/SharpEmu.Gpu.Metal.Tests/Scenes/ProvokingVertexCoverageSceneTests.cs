@@ -164,6 +164,41 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
         Assert.Equal(last ? Green : Blue, right);
     }
 
+    // A legacy quad list (DI_PT_QUADLIST, 19): q0 q1 q2 q3 counter-clockwise. Upstream draws each quad as a four-vertex
+    // VK triangle fan, triangles (q1 q2 q0) on the right of the q0-q2 diagonal and (q2 q3 q0) on the left, so the first
+    // mode takes q1 and q2 (Green right, Blue left) and the last q2 and q3 (Blue right, White left). The fork listed
+    // (q0 q1 q2) (q0 q2 q3) in both modes, so its first mode took q0 (Red) for both.
+    private const uint QuadList = 19;
+
+    private static readonly SceneVertex[] Quad =
+    [
+        V(-0.8f, -0.8f, Red), V(0.8f, -0.8f, Green), V(0.8f, 0.8f, Blue), V(-0.8f, 0.8f, White),
+    ];
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void AFlatQuadTakesTheVerticesOfAFourVertexFan(bool last, bool indexed)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var (left, right) = Draw(rig, Quad, QuadList, last, (r, pm4) =>
+        {
+            if (indexed)
+            {
+                pm4.IndexType(0).DrawIndexed(r.Memory.Upload<ushort>(new ushort[] { 0, 1, 2, 3 }, 16), 4, 4);
+            }
+            else
+            {
+                pm4.DrawAuto(4);
+            }
+        });
+        Assert.Equal(last ? White : Blue, left);
+        Assert.Equal(last ? Blue : Green, right);
+    }
+
     // Lines at the centre of row 15 or 16 (whichever way y maps), left and right of the centre: a list (v0 v1) (v2 v3)
     // and a strip v0 v1 v2. A line takes its first or last vertex.
     private const float LineY = 1f / 32f;
