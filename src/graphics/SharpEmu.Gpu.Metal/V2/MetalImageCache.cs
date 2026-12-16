@@ -2433,9 +2433,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// Whether a live image covers these pages. Lock-free and never wrong in the
     /// direction that matters: a false answer means no image can own the bytes,
     /// which is what lets the command stream read a packet without the full test.
+    /// A depth image's stencil plane is not in the page index (MetalImageCache.StencilPlaneWrites.cs), so its span
+    /// counts too: otherwise a synchronized read of a plane the depth image still owes took guest memory's older
+    /// bytes without publishing the stencil (upstream keeps the plane as a record in its page index).
     /// </summary>
     public bool MayOwn(ulong address, ulong size) =>
-        IsValidRange(address, size) && _pageOwners.MayHaveOwners(address, size);
+        IsValidRange(address, size) && (_pageOwners.MayHaveOwners(address, size) || MayHaveStencilPlane(address, size));
 
     // A depth image that owes guest memory the stencil a pass wrote owns its plane's bytes too (the page index holds the
     // depth plane only): a host store or fill there must not land before that stencil is published.

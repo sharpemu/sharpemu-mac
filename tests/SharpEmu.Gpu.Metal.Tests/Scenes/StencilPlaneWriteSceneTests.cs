@@ -417,4 +417,35 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
             MetalRenderHost.PostedWordCopyHostStore = saved;
         }
     }
+
+    // A synchronized read of a plane the depth image still owes, with nothing read from the depth plane first: the read
+    // publishes the pass's stencil (upstream's plane record is in the page index, GuestImageCache.Overlap.cs
+    // AssociateStencilRange, so PublishImagesUnderRead finds it). MetalImageCache.MayOwn named the page index only, and the
+    // read took guest memory's older bytes. The stencil stays owed after the read: a later stencil test still reads it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReadOfAPlaneTheDepthImageOwesPublishesThePassesStencil(bool laterSubmission)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var d = NewRig(rig);
+        var pass = new ScenePm4();
+        FillStencil(d, pass, Passed);
+        rig.Submit(pass);
+        if (laterSubmission)
+        {
+            rig.Drain();
+        }
+
+        Assert.True(rig.Host.ImageCache.MayOwn(d.Stencil, 16));
+        var bytes = rig.Read(d.Stencil, PlaneBytes);
+        var stencil = d.QueueStencilReadback();
+        rig.Submit(d.Pm4);
+        var values = stencil();
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(Texels, bytes.AsSpan(0, Texels).Count(Passed));
+        var histogram = string.Join(' ', values.GroupBy(value => value).Select(group => $"{group.Key:X2}x{group.Count()}"));
+        Assert.True(values.Count(value => value == Passed) == Texels, histogram);
+    }
 }
