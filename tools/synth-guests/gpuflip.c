@@ -15,11 +15,11 @@
  *     sceVideoOutGetFlipStatus: count must be f + 1, flipArg f, currentBuffer f % BUFFERS.
  *   Then hold the last frame HOLD_MS, sceVideoOutClose, return 0 (the loader's normal exit: Result=ORBIS_GEN2_OK).
  *
- * Pattern (A8R8G8B8, stored as 0xAARRGGBB words, written as if linear): eight vertical colour bars (white yellow cyan green
- * magenta red blue black) and, over the top band, the frame index in BITS blocks of BLOCK x BLOCK pixels, most significant
- * first (white = 1, dark grey = 0), with a red marker block after them. Only the band is rewritten per frame. The buffers are
- * registered with the display tiling (see TILING_DISPLAY), so the screen shows these bytes swizzled: the frame changes
- * every flip (the GPU side re-uploads the CPU-written surface), but the picture is not the bars.
+ * Pattern (A8R8G8B8, stored as 0xAARRGGBB words): eight vertical colour bars (white yellow cyan green magenta red blue
+ * black) and, over the top band, the frame index in BITS blocks of BLOCK x BLOCK pixels, most significant first (white = 1,
+ * dark grey = 0), with a red marker block after them. Only the band is rewritten per frame. The pixels are written in the
+ * display tiling's layout (SWIZZLE=1, see pixel()), so the window shows the bars; SWIZZLE=0 writes them linear and the
+ * window shows them scrambled (a control for any picture check).
  *
  * Output: "@@ gpuflip.cfg ...", "@@ gpuflip.total frames=.. flips_ok=.. events=.. verify_bad=.. ..." and "@@ DONE".
  * Any failed check prints "@@ ERROR gpuflip_verify ..." and faults (deliberate null write), so the run cannot end
@@ -53,6 +53,9 @@
 #endif
 #ifndef SLOTS
 #define SLOTS 4 /* AGC: data and label slots in rotation, so a stale value from an earlier frame cannot pass */
+#endif
+#ifndef SWIZZLE
+#define SWIZZLE 1 /* 1: write pixels in the display tiling's layout (the window shows the bars). 0: linear (scrambled) */
 #endif
 #ifndef VERIFY_CORRUPT
 #define VERIFY_CORRUPT 0 /* test hook: 1 makes the flip-status check expect a wrong count */
@@ -99,7 +102,7 @@ extern int sceAgcDriverSubmitDcb(const void *packet) __asm__("UglJIZjGssM");
 #define EVFILT_VIDEO_OUT (-13)
 #define PIXEL_B8G8R8A8_SRGB 0x8000000000000000ull /* the 64-bit Gen5 format (DisplayFormatRule.Table); 0xAARRGGBB words */
 /* Tiling 0, the display tiling titles register. The Metal presenter takes only that one (ImageRequestBuilders.DisplaySurface:
- * tiling 1, linear, is a GPU fatal), and the guest does not swizzle: the bytes are frame-dependent, their picture is not. */
+ * tiling 1, linear, is a GPU fatal); the guest writes its pixels in that layout (pixel()). */
 #define TILING_DISPLAY 0
 
 typedef struct { /* SceVideoOutBufferAttribute2, the offsets VideoOutExports.TryReadBufferAttribute reads */
@@ -201,26 +204,50 @@ static NOINLINE void die(void)
     *(volatile int *)0 = 0;
 }
 
+/* Tiling 0 of a 4-byte display surface is the emulator's GuestTileMode.RenderTarget, TileBlockKind.RenderTarget64KBGen5
+ * (TileGeometry.cs): 64 KiB blocks of 128 x 128 elements, row-major with the pitch padded to 128, and inside a block
+ * TileGeometry.Blocks.cs Gen5RenderTargetOffset(x, y, 4). Its per-block XOR term (the same function at the block origin)
+ * is 0 for 4-byte elements: no bit of x or y above 6 reaches the offset. Ported here; nothing of the emulator is linked. */
+#define TILE 128u
+#define PITCH ((WIDTH + TILE - 1) & ~(TILE - 1))
+static inline u64 gen5_rt_offset_4(u32 x, u32 y)
+{
+    u32 o = 0;
+    o ^= (y << 4) & 0x0070;
+    o ^= (y << 5) & 0x0f00;
+    o ^= (y << 9) & 0x1000;
+    o ^= (y << 8) & 0x4000;
+    o ^= (x << 2) & 0x000c;
+    o ^= (x << 5) & 0x0380;
+    o ^= (x << 4) & 0x0400;
+    o ^= (x << 6) & 0x0800;
+    o ^= (x << 9) & 0xa000;
+    return o;
+}
+static inline u32 *pixel(u32 *px, u32 x, u32 y)
+{
+    if (!SWIZZLE) return px + (u64)y * WIDTH + x;
+    u64 block = (u64)(y / TILE) * (PITCH / TILE) + x / TILE;
+    return (u32 *)((u8 *)px + block * 0x10000 + gen5_rt_offset_4(x % TILE, y % TILE));
+}
+
 static void fill_bars(u32 *px)
 {
-    for (u32 y = 0; y < HEIGHT; y++) {
-        u32 *row = px + (u64)y * WIDTH;
-        for (u32 x = 0; x < WIDTH; x++) row[x] = k_bars[(x * 8) / WIDTH];
-    }
+    for (u32 y = 0; y < HEIGHT; y++)
+        for (u32 x = 0; x < WIDTH; x++) *pixel(px, x, y) = k_bars[(x * 8) / WIDTH];
 }
 
 /* The top band: frame index bits, then the marker. Rows below BAND_H keep the bars. */
 static void draw_band(u32 *px, u32 frame)
 {
     for (u32 y = 0; y < BAND_H; y++) {
-        u32 *row = px + (u64)y * WIDTH;
         for (u32 x = 0; x < WIDTH; x++) {
             u32 block = x / BLOCK, c;
             if (y >= BLOCK) c = k_bars[(x * 8) / WIDTH];
             else if (block < BITS) c = ((frame >> (BITS - 1 - block)) & 1) ? BIT_ONE : BIT_ZERO;
             else if (block == BITS) c = MARKER;
             else c = 0xFF000000u;
-            row[x] = c;
+            *pixel(px, x, y) = c;
         }
     }
 }

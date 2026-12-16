@@ -60,11 +60,12 @@ The GPU staging-copy guest (e) is out of scope: Linux runs Vulkan, the Mac runs 
 The other guests never start B's GPU worker or presenter. gpuflip does: `AGC=0` (step 1) only flips CPU-written buffers, which
 starts the presenter and the flip path; `AGC=1` (default, step 2) also runs the command processor, the command thread, the
 worker, the completion queue and the store ordering across the two processes (a label seen means the data written before it
-landed). The pattern is written as if linear while the buffers use the display tiling (the Metal presenter takes no other:
-tiling 1 is a GPU fatal), so the window shows the bytes swizzled; the frame still changes every flip. A draw (a clear and a
+landed). The pixels are written in the display tiling's layout (`SWIZZLE=1`, a port of the emulator's
+`Gen5RenderTargetOffset` for 4-byte elements), so the window shows eight colour bars under the frame-index band; `SWIZZLE=0`
+writes them linear and the window shows them scrambled (the control for a picture check, which is not automated yet). A draw (a clear and a
 triangle) is not part of it yet: `sceAgcCreateShader` would take a hand-assembled program with the header the scene tests
 write, but the context state for a draw into a display surface is not written. Knobs: `FRAMES=120` `WIDTH` `HEIGHT`
-`BUFFERS=3` `AGC=1` `SLOTS=4` `WAIT_US=2000000` (a flip event or label later than this is an error) `HOLD_MS=300`
+`BUFFERS=3` `AGC=1` `SLOTS=4` `SWIZZLE=1` `WAIT_US=2000000` (a flip event or label later than this is an error) `HOLD_MS=300`
 `VERIFY_CORRUPT=1` (test hook: expects wrong values, so the run must fail).
 
 On macOS, `macrun.py` is the pass/fail runner (the CPU harness below is Linux-only):
