@@ -14,6 +14,10 @@ public sealed class Gen5ImageLoadPackedTests
     private const ulong ShaderAddress = 0x1_0000_C000;
     private const uint ImageType2D = 9;
     private const uint Format8888Unorm = 56;
+    // T# DST_SEL (X, Y, Z, W). The fork's materializer refuses a _PCK load through a view whose DST_SEL permutes the
+    // format's components (ResourceMaterializer.PackedComponentsUnswizzled; MetalImagePackedExecutionTests covers the
+    // refusal), so these raw-load descriptors carry the identity select.
+    private const uint IdentityDstSelect = 0xFAC;
     private const uint Format8888Snorm = 57;
     private const uint Format1616Float = 29;
     private const uint Format32Float = 22;
@@ -65,7 +69,7 @@ public sealed class Gen5ImageLoadPackedTests
         var userData = new uint[20];
         userData[8] = 0x20;
         userData[9] = format << 20;
-        userData[11] = ImageType2D << 28;
+        userData[11] = (ImageType2D << 28) | IdentityDstSelect;
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, ResourceTestProgram.Inputs(userData), ref snapshot, ref specialization));
@@ -104,7 +108,7 @@ public sealed class Gen5ImageLoadPackedTests
         var userData = new uint[20];
         userData[8] = 0x20;
         userData[9] = Format8888Unorm << 20;
-        userData[11] = ImageType2D << 28;
+        userData[11] = (ImageType2D << 28) | IdentityDstSelect;
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, ResourceTestProgram.Inputs(userData), ref snapshot, ref specialization));
