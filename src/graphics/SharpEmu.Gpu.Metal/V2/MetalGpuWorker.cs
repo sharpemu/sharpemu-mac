@@ -509,6 +509,11 @@ internal sealed class MetalCompletionQueue : IDisposable
                 target = MinimumPendingSerial();
                 if (target == ulong.MaxValue || target > _publishedSerial)
                 {
+                    if (GiveUpAfterStopLocked())
+                    {
+                        return;
+                    }
+
                     continue;
                 }
             }
@@ -531,7 +536,64 @@ internal sealed class MetalCompletionQueue : IDisposable
 
             Interlocked.Exchange(ref _lastSignalObserved, System.Diagnostics.Stopwatch.GetTimestamp());
             Drain(ReachedValue);
+            if (_stopping && ReachedValue < target)
+            {
+                lock (_gate)
+                {
+                    if (GiveUpAfterStopLocked())
+                    {
+                        return;
+                    }
+                }
+            }
         }
+    }
+
+    /// <summary>How long a stopped queue still waits for the GPU to reach the work it holds. Less than Dispose's join.</summary>
+    internal const int StopGraceMilliseconds = 1000;
+
+    private long _stopGraceDeadline;
+    private int _droppedAtStop;
+
+    internal bool ThreadIsAliveForTest => !_thread.Join(TimeSpan.Zero);
+
+    /// <summary>The completion work a stopped queue gave up on: its serial was never published or never reached.</summary>
+    internal int DroppedAtStop => Volatile.Read(ref _droppedAtStop);
+
+    // After Dispose the thread still runs the work the GPU reaches, but the waits above return at once when the queue
+    // is stopping, so work nothing will reach (a serial never published, a discarded command buffer) made this loop
+    // spin on a core for the rest of the process. It waits without spinning for a bounded time, then drops that work
+    // and ends. Called with _gate held; true when the thread must end.
+    private bool GiveUpAfterStopLocked()
+    {
+        if (!_stopping)
+        {
+            return false;
+        }
+
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_stopGraceDeadline == 0)
+        {
+            _stopGraceDeadline = now + (System.Diagnostics.Stopwatch.Frequency * StopGraceMilliseconds / 1000);
+        }
+
+        if (now < _stopGraceDeadline)
+        {
+            Monitor.Wait(_gate, 1);
+            return false;
+        }
+
+        var dropped = _pending.Count;
+        _pending.Clear();
+        Volatile.Write(ref _droppedAtStop, dropped);
+        Monitor.PulseAll(_gate);
+        if (dropped != 0)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN] The completion queue stopped with {dropped} completion(s) the GPU never reached; they are dropped.");
+        }
+
+        return true;
     }
 
     // The event carries a flip and the interrupts the guest is waiting on, so the

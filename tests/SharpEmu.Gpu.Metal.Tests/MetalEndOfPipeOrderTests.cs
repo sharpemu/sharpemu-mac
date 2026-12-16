@@ -661,6 +661,44 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
     }
 
     /// <summary>
+    /// A queue disposed while it holds work the GPU will never reach ends its thread after a bounded wait and drops
+    /// that work. Before, the thread spun on a core until the process ended.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStoppedQueueDropsWorkTheGpuNeverReachesAndItsThreadEnds(bool published)
+    {
+        if (!RequireDevice()) return;
+        var sharedEvent = MetalNative.Send(Device.Value, MetalNative.Selector("newSharedEvent"));
+        Assert.NotEqual(0, sharedEvent);
+        try
+        {
+            var completions = new MetalCompletionQueue(sharedEvent);
+            var ran = 0;
+            const ulong serial = 7;
+            completions.Enqueue(serial, () => Volatile.Write(ref ran, 1));
+            if (published)
+            {
+                completions.Publish(serial);
+            }
+
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            completions.Dispose();
+            started.Stop();
+
+            Assert.False(completions.ThreadIsAliveForTest, "the completion thread outlived Dispose");
+            Assert.Equal(1, completions.DroppedAtStop);
+            Assert.Equal(0, Volatile.Read(ref ran));
+            Assert.InRange(started.ElapsedMilliseconds, 0, MetalCompletionQueue.StopGraceMilliseconds + 900);
+        }
+        finally
+        {
+            MetalNative.SendVoid(sharedEvent, MetalNative.Selector("release"));
+        }
+    }
+
+    /// <summary>
     /// A clock that rides the next commit is still committed by a wait packet polling it, so
     /// a queue waiting on the stamp never waits for the worker to park.
     /// </summary>
