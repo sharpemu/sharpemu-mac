@@ -467,6 +467,18 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public void NoteIndirectArgumentsReadOnCpu(ulong address, ulong size) => Calls.Add($"indirect_cpu {address:X} {size}");
 
+    // A host that rewrites the vertex order of last-provoking draws on the CPU (Metal), and what NoteVertexOrderRead answers
+    // (whether GPU work may still write the range).
+    public bool RewritesVertexOrderOnCpu { get; set; }
+
+    public bool VertexOrderReadPending { get; set; }
+
+    public bool NoteVertexOrderRead(ulong address, ulong size, bool indirect)
+    {
+        Calls.Add($"vertex_order_read {address:X} {size} indirect={indirect}");
+        return VertexOrderReadPending;
+    }
+
     public void DrawMeshTasks(uint groupCountX, uint groupCountY, uint groupCountZ) =>
         Calls.Add($"draw_mesh {groupCountX} {groupCountY} {groupCountZ}");
 

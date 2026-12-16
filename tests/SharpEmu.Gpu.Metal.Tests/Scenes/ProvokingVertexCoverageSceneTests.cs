@@ -205,6 +205,67 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
         Assert.Equal(0, rig.Host.UnrewrittenDraws);
     }
 
+    // InterpolatedColor with each channel moved from the parameter's P0 value (v_interp_mov_f32 vN, p0, attr0.c) instead
+    // of interpolated: a per-vertex read, so the host rewrites a last-provoking pipeline of it.
+    private static readonly uint[] MovedColor =
+    [
+        0xBEFC0300,                // s_mov_b32 m0, s0
+        0xC80A0002,                // v_interp_mov_f32 v2, p0, attr0.x
+        0xC80A0002,
+        0xC80E0102,                // v_interp_mov_f32 v3, p0, attr0.y
+        0xC80E0102,
+        0xC8120202,                // v_interp_mov_f32 v4, p0, attr0.z
+        0xC8120202,
+        0xC8160302,                // v_interp_mov_f32 v5, p0, attr0.w
+        0xC8160302,
+        0xF800180F, 0x05040302,    // exp mrt0 v2, v3, v4, v5 done vm
+        0xBF810000,                // s_endpgm
+    ];
+
+    // B1: a pixel program read as raw code (no shader header) is overwritten in place by one that reads the vertex order,
+    // which moves no registration. The executor's remembered answer for that address still says "no" and leaves the next
+    // indirect draw's record on the GPU; once the draw's own program is resolved it starts again on the CPU path, so it is
+    // rewritten (not counted in unrewritten_draws) and draws what the same program draws at an address of its own.
+    [Fact]
+    public void AProgramWrittenOverRawCodeIsRewrittenFromItsFirstDraw()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var target = rig.ColorTarget(Size, Size);
+        var record = rig.Memory.Upload<uint>(new uint[] { 6, 1, 0, 0 }, 16);
+        var raw = rig.Memory.Upload<uint>(ScenePrograms.InterpolatedColor, 256);
+        (uint Left, uint Right) Submit(ulong pixelProgram)
+        {
+            var pm4 = new ScenePm4();
+            var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
+            state.Context[Cx.PaSuScModeCntl] = ProvokingVertexLast;
+            state.Uconfig[Uc.VgtPrimitiveType] = Prim.TriangleList;
+            state.VertexShader(rig.Program(ScenePrograms.FetchVertex), rig.UploadMesh(List));
+            state.PixelShader(pixelProgram);
+            state.Emit(pm4);
+            pm4.NumInstances(1);
+            pm4.DrawIndirect(record);
+            rig.Submit(pm4);
+            var pixels = rig.ReadImage<uint>(target, Size, Size);
+            return (At(pixels, 8, 16), At(pixels, 24, 16));
+        }
+
+        var expected = Submit(rig.Program(MovedColor));
+        var smooth = Submit(raw);
+        Submit(raw);
+        Assert.NotEqual(expected, smooth);
+        Assert.Equal(0, rig.Host.UnrewrittenDraws);
+
+        rig.Memory.Write<uint>(raw, MovedColor);
+        var rewritten = rig.Host.RewrittenDraws;
+        var reads = rig.Host.RewriteCpuReads;
+        var moved = Submit(raw);
+        Assert.Equal(0, rig.Host.UnrewrittenDraws);
+        Assert.Equal(rewritten + 1, rig.Host.RewrittenDraws);
+        Assert.Equal(reads + 1, rig.Host.RewriteCpuReads);
+        Assert.Equal(expected, moved);
+    }
+
     // A direct last-provoking indexed draw with a flat input: indices the CPU uploaded are left in guest memory for the host
     // to read once (no executor copy); indices a dispatch of the same submission writes are copied in stream order, which
     // waits for the dispatch. Both draw the last vertex.
