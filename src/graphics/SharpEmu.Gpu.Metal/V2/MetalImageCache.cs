@@ -2018,6 +2018,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     private long _readOnlyDepthClearLoads;
     private long _movedStencilPlanes;
+    private long _stencilPlaneMovesRefused;
+
+    /// <summary>Stencil plane moves put off because the old plane's writeback recorded nothing (AcquireDepthTargetView).</summary>
+    public long TakeStencilPlaneMovesRefused() => Interlocked.Exchange(ref _stencilPlaneMovesRefused, 0);
 
     /// <summary>Depth binds that moved the image's stencil plane (AcquireDepthTargetView).</summary>
     public long TakeMovedStencilPlanes() => Interlocked.Exchange(ref _movedStencilPlanes, 0);
@@ -2074,9 +2078,19 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         if (stencilMoved)
         {
             Interlocked.Increment(ref _movedStencilPlanes);
-            if (image.IsGpuModified)
+            if (image.IsGpuModified && WriteBackToGuest(image, MetalWritebackCause.ImageOverlap) == MetalWritebackOutcome.Failed)
             {
-                WriteBackToGuest(image, MetalWritebackCause.ImageOverlap);
+                // Nothing went out: the texture alone holds the GPU's depth and the old plane's stencil, and the reload
+                // below would destroy them. The image keeps its plane for this bind (counted, warned once); a later bind
+                // moves it once the writeback can be recorded.
+                Interlocked.Increment(ref _stencilPlaneMovesRefused);
+                MetalV2Diagnostics.WarnOnce(
+                    "stencil-plane-move-refused",
+                    $"A depth surface bound with its stencil plane moved could not publish its old plane first; it keeps " +
+                    $"the old plane for now: address=0x{image.Description.Data.Address:X16} " +
+                    $"old=0x{image.Description.Stencil.Address:X16} new=0x{stencil.Address:X16}.");
+                stencil = image.Description.Stencil;
+                stencilMoved = false;
             }
         }
 
