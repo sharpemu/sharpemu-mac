@@ -101,8 +101,11 @@ public sealed class LiveInputSettingsTests : IDisposable
         Assert.False(game.TryReceiveFromLauncher(out _));
 
         // A writer hammering the slot: every read is one of the written values, never a mix or a parse failure.
+        // The writer has a thread of its own: a pool task can wait longer than the whole test for a thread when the
+        // pool is busy with other tests, and then nothing is written at all. The reader goes on for half a second and
+        // until it has read some updates, with a ceiling that only a channel delivering nothing reaches.
         using var stop = new CancellationTokenSource();
-        var writer = Task.Run(() =>
+        var writer = new Thread(() =>
         {
             var value = InputSettings.MinimumMouseSensitivity;
             while (!stop.IsCancellationRequested)
@@ -111,10 +114,11 @@ public sealed class LiveInputSettingsTests : IDisposable
                 launcher.SendToGame(settings);
                 value = value >= InputSettings.MaximumMouseSensitivity ? InputSettings.MinimumMouseSensitivity : value + 1;
             }
-        });
+        }) { IsBackground = true };
+        writer.Start();
         var reads = 0;
         var deadline = Stopwatch.StartNew();
-        while (deadline.ElapsedMilliseconds < 500)
+        while (deadline.ElapsedMilliseconds < 500 || (reads < 16 && deadline.ElapsedMilliseconds < 20_000))
         {
             if (game.TryReceiveFromLauncher(out var settings))
             {
@@ -125,8 +129,8 @@ public sealed class LiveInputSettingsTests : IDisposable
         }
 
         stop.Cancel();
-        writer.Wait();
-        Assert.True(reads > 0);
+        writer.Join();
+        Assert.True(reads >= 16, $"{reads} updates were read in {deadline.ElapsedMilliseconds} ms");
     }
 
     [Fact]
