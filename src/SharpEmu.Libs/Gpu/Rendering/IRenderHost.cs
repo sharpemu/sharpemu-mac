@@ -299,6 +299,19 @@ public interface IRenderHost
     {
     }
 
+    // Whether the host still owes a store into guest memory that a reader recorded now must wait for (a
+    // command-processor write the host lands when its submission completes). With none owed this is one field
+    // read, and a draw or dispatch skips LandOwedStoresBeforePreparation and the walk of its ranges.
+    bool OwesStoresBeforePreparation => false;
+
+    // A draw or dispatch is about to be prepared while OwesStoresBeforePreparation: called before BeginPreparation
+    // with its stages and the other guest ranges it reads (vertex, index and indirect-argument buffers, colour and
+    // depth targets), so the host lands the stores into them where ending the command buffer is safe. Inside the
+    // preparation the draw has taken ring space and bound resources that belong to the open command buffer.
+    void LandOwedStoresBeforePreparation(ReadOnlySpan<ShaderStageResources> stages, ReadOnlySpan<(ulong Address, ulong Size)> ranges)
+    {
+    }
+
     // A draw or dispatch that waits for its pipeline rather than being left out or suspended is
     // about to be prepared: called before BeginPreparation (and BeforeDeviceAddressPreparation),
     // so a backend can wait for the compiles of its programs where it may still serve work that

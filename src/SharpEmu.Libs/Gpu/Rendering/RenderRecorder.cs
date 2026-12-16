@@ -835,6 +835,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _host.BeforeDeviceAddressPreparation([vertexInput.Stage]);
         }
 
+        if (_host.OwesStoresBeforePreparation)
+        {
+            LandOwedStoresBeforeDraw(record, ref state, vertexInput, pixelInput.Stage, in indexSource, in emission);
+        }
+
         using var preparation = _host.BeginPreparation();
         using var indirectMesh = meshInput is not null && emission.IndirectArgumentsAddress != 0
             ? _host.PrepareIndirectMeshDraw(emission.Indexed
@@ -1640,6 +1645,58 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             MeshDrawTrace.Write("command-recorded", $"groups={groupCount}/{draw.InstanceCount}/1 threads={mesh.Geometry.ThreadsPerGroup} wave={mesh.Geometry.WaveSize} lds={mesh.Geometry.LocalDataShareDwords} firstVertex={emission.FirstVertex} firstInstance={emission.FirstInstance}");
             MeshDrawTrace.Recorded();
         }
+    }
+
+    // The guest ranges a draw reads besides its stages' resources, for IRenderHost.LandOwedStoresBeforePreparation:
+    // its vertex buffers (as AcquireVertexBuffers sizes them), index and indirect-argument buffers, and colour and
+    // depth targets. Only while the host owes a store, so a draw pays nothing for the walk otherwise.
+    private void LandOwedStoresBeforeDraw(ResolvedDraw record, ref DrawState state, VertexInputInfo vertexInput,
+        ShaderStageResources pixelStage, in IndexSource indexSource, in DrawEmission emission)
+    {
+        var ranges = new List<(ulong Address, ulong Size)>(VertexInputInfo.MaxBuffers + 8);
+        var buffers = vertexInput.Buffers;
+        for (var slot = 0; slot < buffers.Length; slot++)
+        {
+            var size = buffers[slot].Size;
+            foreach (var attribute in vertexInput.Attributes)
+            {
+                if (attribute.BufferIndex == slot && buffers[slot].Stride == 0 && attribute.Descriptor.RecordCount != 0 &&
+                    attribute.Descriptor.OutOfBounds == 2)
+                {
+                    size = Math.Max(size, (ulong)attribute.OffsetBytes + ConstantAttributeByteSize(attribute.Descriptor));
+                }
+            }
+
+            ranges.Add((buffers[slot].Address, size));
+        }
+
+        if (indexSource.Enabled && indexSource.HostData is null)
+        {
+            ranges.Add((indexSource.Address, indexSource.Size));
+        }
+
+        if (emission.IndirectArgumentsAddress != 0)
+        {
+            ranges.Add((emission.IndirectArgumentsAddress, record.IndirectOffsets is not null ? record.IndirectBytes :
+                emission.Indexed ? RenderExecutor.IndexedIndirectArgumentsSize : RenderExecutor.AutoIndirectArgumentsSize));
+        }
+
+        for (var index = 0; index < state.ColorCount; index++)
+        {
+            var data = state.Colors[index].Resolution.Request.Description.Data;
+            ranges.Add((data.Address, data.Size));
+        }
+
+        if (state.Depth.HasTarget)
+        {
+            var depth = state.Depth.Target.Target;
+            ranges.Add((depth.DepthAddress, depth.DepthSize));
+            ranges.Add((depth.StencilAddress, depth.StencilSize));
+            ranges.Add((depth.HtileAddress, depth.HtileSize));
+        }
+
+        ReadOnlySpan<ShaderStageResources> stages = state.PixelActive ? [vertexInput.Stage, pixelStage] : [vertexInput.Stage];
+        _host.LandOwedStoresBeforePreparation(stages, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges));
     }
 
     private ReadOnlySpan<BufferBinding> AcquireVertexBuffers(VertexInputInfo vertexInput)

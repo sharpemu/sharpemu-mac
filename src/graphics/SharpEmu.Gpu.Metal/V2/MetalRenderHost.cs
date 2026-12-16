@@ -484,13 +484,16 @@ internal sealed partial class MetalRenderHost :
         Interlocked.Increment(ref _windowViewOrderFailures);
         if (Interlocked.Exchange(ref _windowViewOrderFailureLogged, 1) == 0)
         {
-            Console.Error.WriteLine(
+            ErrorLines.WriteLine(
                 $"[METAL-V2][ERROR] A texture that reads guest memory in place was bound before a held GPU write into its " +
                 $"bytes landed, so it reads the bytes from before the write: range=0x{address:X16}+0x{size:X} " +
                 $"held_copies={_deferredLabelCopies.Count} held_fills={_deferredFills.Count} serial={_submissionSerial}. " +
                 $"Later ones are counted only (TakeWindowViewOrderFailures).");
         }
     }
+
+    /// <summary>Test seam: every transient ring as if full, so the next reservation wraps (MetalGuestMemory.FillRingsForTest).</summary>
+    internal void FillTransientRingsForTest() => _guestMemory.FillRingsForTest();
 
     // Everything the cache and the transfers encode needs the encoders closed first.
     void IMetalImageCacheOwner.LandHeldCopies(ulong address, ulong size)

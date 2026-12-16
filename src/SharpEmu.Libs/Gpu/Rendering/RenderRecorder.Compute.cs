@@ -217,6 +217,15 @@ internal sealed partial class RenderRecorder
             _host.BeforeDeviceAddressPreparation([input.Stage]);
         }
 
+        if (_host.OwesStoresBeforePreparation)
+        {
+            // The indirect arguments, 3 dwords as the host reads them, and the stage's resources.
+            ReadOnlySpan<(ulong, ulong)> arguments = record.IndirectArgumentsAddress != 0
+                ? [(record.IndirectArgumentsAddress, 3 * sizeof(uint))]
+                : [];
+            _host.LandOwedStoresBeforePreparation([input.Stage], arguments);
+        }
+
         using (_host.BeginPreparation())
         {
             // The host may compile this program off the command-stream thread and report that

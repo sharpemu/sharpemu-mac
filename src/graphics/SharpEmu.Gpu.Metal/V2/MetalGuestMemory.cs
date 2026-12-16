@@ -1660,6 +1660,18 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         return new MetalGuestRange(ring.Buffer, offset, size, ring.GpuAddress + offset);
     }
 
+    /// <summary>
+    /// Test seam: every ring as if its cursor had reached the end, so the next reservation recycles a ring the GPU is
+    /// done with (the wrap a busy frame reaches). On the recording thread.
+    /// </summary>
+    internal void FillRingsForTest()
+    {
+        foreach (var ring in _rings)
+        {
+            ring.Cursor = ring.Size;
+        }
+    }
+
     private RingBuffer Reserve(ulong size, ulong alignment, out ulong offset)
     {
         // A range past the ring's cap (one staged whole) gets a ring of just its size: the

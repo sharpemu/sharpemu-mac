@@ -994,6 +994,95 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    bool IRenderHost.OwesStoresBeforePreparation => Volatile.Read(ref _imageCache.PendingCompletionStores) != 0;
+
+    /// <summary>
+    /// A draw or dispatch is about to be prepared while a completion-landed command-processor store is owed
+    /// (MetalCommandStream.LandCompletionStores): every store into a range it reads lands here, before
+    /// BeginPreparation, where committing the open command buffer is the between-draws commit the code makes
+    /// anyway. Inside the preparation the draw has taken ring space (a transient index upload, staged bytes) that
+    /// retires with the open buffer; a commit and wait there retire it while the draw, recorded into the next buffer,
+    /// still reads it, and the next ring wrap writes over it (CompletionLandedWriteSceneTests.APreparation...). The
+    /// readers inside the preparation keep their own wait, which then finds the store landed. The ranges are the
+    /// stage's buffers (V# footprint), its images (the texture request's data and stencil planes, as the bind
+    /// builds it) and device-address ranges, and the draw's vertex, index, indirect and target ranges; bindless
+    /// heaps and tables are not walked (a wait they still owe is an error line, MetalCommandStream.cs).
+    /// </summary>
+    void IRenderHost.LandOwedStoresBeforePreparation(
+        ReadOnlySpan<ShaderStageResources> stages, ReadOnlySpan<(ulong Address, ulong Size)> ranges)
+    {
+        if (_preparation is not null)
+        {
+            throw Fatal("Owed stores are landed before a preparation opens, not inside one.");
+        }
+
+        IMetalImageCacheOwner owner = this;
+        foreach (var (address, size) in ranges)
+        {
+            LandBeforePreparation(owner, address, size);
+        }
+
+        foreach (var stage in stages)
+        {
+            if (stage.Program is not { Resources: { } resources })
+            {
+                continue;
+            }
+
+            var info = resources.Info;
+            var snapshot = stage.Resources;
+            for (var index = 0; index < info.Buffers.Count && index < snapshot.Buffers.Length; index++)
+            {
+                if (snapshot.Buffers[index] is { Length: >= 4 } words &&
+                    BufferDescriptorWords.From(words) is { Address: not 0 } descriptor &&
+                    descriptor.Footprint() is { } footprint)
+                {
+                    LandBeforePreparation(owner, descriptor.Address, footprint);
+                }
+            }
+
+            for (var index = 0; index < info.Images.Count && index < snapshot.Images.Length; index++)
+            {
+                var words = BoundImageWords(info.Images[index], snapshot.Images[index]);
+                if (words.Length < 8)
+                {
+                    continue;
+                }
+
+                TextureRequestResolution resolution;
+                try
+                {
+                    using (ImageRequestBuilders.RejectInvalidDescriptors())
+                    {
+                        resolution = ImageRequestBuilders.Texture(words, ShapeOf(info.Images[index]));
+                    }
+                }
+                catch (TextureDescriptorRejectedException)
+                {
+                    // Binds as null (ResolveDirectTexture): it reads nothing.
+                    continue;
+                }
+
+                ref readonly var description = ref resolution.Request.Description;
+                LandBeforePreparation(owner, description.Data.Address, description.Data.Size);
+                LandBeforePreparation(owner, description.Stencil.Address, description.Stencil.Size);
+            }
+
+            foreach (var range in snapshot.DeviceAddressRanges)
+            {
+                LandBeforePreparation(owner, range.Base, range.Size);
+            }
+        }
+    }
+
+    private static void LandBeforePreparation(IMetalImageCacheOwner owner, ulong address, ulong size)
+    {
+        if (address != 0 && size != 0 && size <= ulong.MaxValue - address)
+        {
+            owner.LandCompletionStores(address, size);
+        }
+    }
+
     private readonly List<ulong> _singleCopyTrapPages = new();
 
     // The trap hits submissions reported (resource_prelude.msl): their chunks back and pinned.

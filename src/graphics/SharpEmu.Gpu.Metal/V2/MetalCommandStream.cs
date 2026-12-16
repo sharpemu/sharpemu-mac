@@ -1711,6 +1711,29 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// </summary>
     public long TakeCompletionStoreOrderFailures() => Interlocked.Exchange(ref _completionStoreOrderFailures, 0);
 
+    private long _completionStoreCommitsInPreparation;
+    private int _completionStoreCommitInPreparationLogged;
+
+    /// <summary>
+    /// Readers inside a draw's preparation that had to commit the open command buffer to wait for a completion-landed
+    /// store: ones the pass before the preparation (IRenderHost.LandOwedStoresBeforePreparation) did not cover. The first
+    /// per host is also an error line.
+    /// </summary>
+    public long TakeCompletionStoreCommitsInPreparation() => Interlocked.Exchange(ref _completionStoreCommitsInPreparation, 0);
+
+    internal void NoteCommitInsidePreparation(ulong address, ulong size, ulong serial)
+    {
+        Interlocked.Increment(ref _completionStoreCommitsInPreparation);
+        if (Interlocked.Exchange(ref _completionStoreCommitInPreparationLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A reader inside a draw's preparation commits the open command buffer to wait for the " +
+                $"command-processor store into its bytes: read=0x{address:X16}+0x{size:X} serial={serial}; the pass before " +
+                $"the preparation does not cover this reader, and the ring space the draw took so far retires with that " +
+                $"buffer. Later ones are counted only (TakeCompletionStoreCommitsInPreparation).");
+        }
+    }
+
     /// <summary>Test seam: runs on the completion thread before a completion-landed command-processor store lands.</summary>
     internal Action? CompletionStoreLandingForTest { get; set; }
 
@@ -1773,6 +1796,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         CompletionStoreWaitForTest?.Invoke();
         if (serial > _previousSerial)
         {
+            if (_preparation is not null)
+            {
+                // A draw's readers are ordered before its preparation opens (IRenderHost.LandOwedStoresBeforePreparation);
+                // one that still finds the store in the open buffer is a reader that pass does not walk. The commit
+                // keeps the order the guest wrote, but the ring space and staged bytes the draw took so far retire with
+                // this buffer while the draw runs in the next (CompletionLandedWriteSceneTests.APreparation...).
+                NoteCommitInsidePreparation(address, size, serial);
+            }
+
             FlushCommandBuffer(MetalFlushCause.Completion);
         }
 
@@ -1780,18 +1812,26 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // WaitFor returns once the serial's completions ran, or at once when the queue is stopping.
         if (UnlandedCompletionStore(address, size, serial) is { } unlanded)
         {
-            Interlocked.Increment(ref _completionStoreOrderFailures);
-            // One line per host (a queue stopping with stores pending reaches every reader); the rest are counted.
-            if (Interlocked.Exchange(ref _completionStoreOrderFailureLogged, 1) == 0)
-            {
-                Console.Error.WriteLine(
-                    $"[METAL-V2][ERROR] A reader of guest bytes was recorded before the command-processor store into them " +
-                    $"landed (the completion queue is stopping): read=0x{address:X16}+0x{size:X} " +
-                    $"store=0x{unlanded.Address:X16}+0x{unlanded.Size:X} serial={unlanded.Serial} completed={CompletedSerial}. " +
-                    $"Later ones are counted only (TakeCompletionStoreOrderFailures).");
-            }
+            NoteUnlandedAfterWait(address, size, unlanded.Address, unlanded.Size, unlanded.Serial);
         }
     }
+
+    // One line per host (a queue stopping with stores pending reaches every reader); the rest are counted.
+    internal void NoteUnlandedAfterWait(ulong address, ulong size, ulong storeAddress, ulong storeSize, ulong storeSerial)
+    {
+        Interlocked.Increment(ref _completionStoreOrderFailures);
+        if (Interlocked.Exchange(ref _completionStoreOrderFailureLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A reader of guest bytes was recorded before the command-processor store into them " +
+                $"landed (the completion queue is stopping): read=0x{address:X16}+0x{size:X} " +
+                $"store=0x{storeAddress:X16}+0x{storeSize:X} serial={storeSerial} completed={CompletedSerial}. " +
+                $"Later ones are counted only (TakeCompletionStoreOrderFailures).");
+        }
+    }
+
+    /// <summary>Where the once-per-host error lines go: standard error; tests read them.</summary>
+    internal TextWriter ErrorLines { get; set; } = Console.Error;
 
     // An image upload under the cache lock reads these bytes: it cannot wait there (the completion takes the lock). The
     // binds, transfers, flips and resolves wait before the lock (MetalImageCache.LandCompletionStoresUnder), so this is
