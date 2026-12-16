@@ -141,19 +141,20 @@ public sealed class KernelClockOverlapTests
         const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
         var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
         var handle = KernelWaitParityTests.CreateQueue(ctx);
-        var gate = typeof(Equeue).GetField("_eventQueueGate", flags)!.GetValue(null)!;
-        var timers = (IDictionary)typeof(Equeue).GetField("_hrTimers", flags)!.GetValue(null)!;
+        // The fork keeps an HR timer as a knote of its queue: the queue's own gate keeps the timer service's
+        // callback out while the test runs it, and the knote's current arm (with its scheduler handle) is the timer.
+        var gate = Equeue.EventQueueGateForTest(handle)!;
         GuestClockHold.Pause();
         try
         {
             lock (gate)
             {
                 KernelWaitParityTests.ArmTimer(ctx, handle, 7, 500_000);
-                var timer = timers[(handle, 7)]!;
+                var timer = Equeue.HrTimerArmForTest(handle, 7)!;
                 // Run the initial callback while the guest clock is frozen. Its continuation
                 // must retain precision independently of the host's scheduling quantum.
-                typeof(Equeue).GetMethod("FireHrTimer", flags)!.Invoke(null, [timer]);
-                Assert.NotNull(timer.GetType().GetProperty("Timer")!.GetValue(timer));
+                typeof(Equeue).GetMethod("FireTimer", flags)!.Invoke(null, [timer]);
+                Assert.NotNull(timer.GetType().GetField("Handle")!.GetValue(timer));
                 ctx[CpuRegister.Rdi] = handle;
                 ctx[CpuRegister.Rsi] = 7;
                 Assert.Equal(0, Equeue.KernelDeleteHrTimerEvent(ctx));
