@@ -1079,10 +1079,14 @@ public sealed partial class RenderExecutor
                 $"vertex=0x{vertexInput.Stage.Program?.Hash ?? 0:X16}.");
         }
 
-        // WritesMemory counts stores only (DrawWritesMemory): a tile-based host ends its pass for them. WritesGuestMemory is
-        // upstream's: any store outside the attachments, including call-record callees. The buffer descriptors of both
-        // active stages were validated above for WriteStages.
-        record.WritesMemory = DrawWritesMemory(vertexInput.Stage) || (state.PixelActive && DrawWritesMemory(pixelInput.Stage));
+        // WritesMemory is upstream's: a buffer store, or any use of memory outside the bound buffers (a device-address read
+        // or write, a storage image), which keeps the draw out of resolve-ahead runs, offset runs and replays and lets the
+        // deferral count device-address readers apart (ResolvePool.LearnDrawWrites). WritesGuestMemory: any store outside
+        // the attachments, including call-record callees. The fork's stores-only test (DrawWritesMemory, a tile-based host
+        // ends its pass for a store, not for a read) stays where the pass decisions are made (RenderExecutor.Adaptations,
+        // RenderExecutor.Targets). The buffer descriptors of both active stages were validated above for WriteStages.
+        record.WritesMemory = writeStages != GpuPipelineStage.None ||
+            UsesNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && UsesNonBufferMemory(pixelProgram));
         record.WritesGuestMemory = writeStages != GpuPipelineStage.None ||
             StoresToNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && StoresToNonBufferMemory(pixelProgram));
         record.WriteStages = writeStages;
