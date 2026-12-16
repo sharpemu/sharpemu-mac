@@ -195,7 +195,21 @@ public sealed class SemaphoreAndEventFlagWaitTests
 
         Assert.NotNull(parked);
         Assert.False(parked!.TryWake());
-        Assert.Equal(Ok, KernelSemaphoreCompatExports.KernelSignalSema(NewContext(0), handle, 1));
+        // The signal asks the scheduler to ready the parked thread. GuestThreadExecution.Scheduler is process-wide and
+        // tests in other collections install their own backend and hold its gate for seconds, which stalled this wake
+        // past the 1 s the remaining-time check allows; answer it on this thread instead.
+        var (scheduler, recorder) = RecordingWakeScheduler.Create();
+        var previousScheduler = GuestThreadExecution.OverrideSchedulerForCurrentThread(scheduler);
+        try
+        {
+            Assert.Equal(Ok, KernelSemaphoreCompatExports.KernelSignalSema(NewContext(0), handle, 1));
+        }
+        finally
+        {
+            GuestThreadExecution.OverrideSchedulerForCurrentThread(previousScheduler);
+        }
+
+        Assert.Equal((0x4401UL, parked), Assert.Single(recorder.Wakes));
         Assert.True(parked.TryWake());
         Assert.Equal(Ok, parked.Resume());
         Assert.True(_probe.TryReadUInt32(Scratch(1, 0), out var remaining));
@@ -404,5 +418,29 @@ public sealed class SemaphoreAndEventFlagWaitTests
         var ctx = NewContext(0);
         ctx[CpuRegister.Rdi] = handle;
         Assert.Equal(Ok, KernelEventFlagCompatExports.KernelDeleteEventFlag(ctx));
+    }
+
+    // Answers every scheduler call with its default and records WakeBlockedWaiter requests.
+    public class RecordingWakeScheduler : System.Reflection.DispatchProxy
+    {
+        public List<(ulong Thread, IGuestThreadBlockWaiter Waiter)> Wakes { get; } = [];
+
+        public static (IGuestThreadScheduler Scheduler, RecordingWakeScheduler Recorder) Create()
+        {
+            var scheduler = Create<IGuestThreadScheduler, RecordingWakeScheduler>();
+            return (scheduler, (RecordingWakeScheduler)(object)scheduler);
+        }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.Name == nameof(IGuestThreadScheduler.WakeBlockedWaiter))
+            {
+                lock (Wakes) Wakes.Add(((ulong)args![0]!, (IGuestThreadBlockWaiter)args[1]!));
+            }
+
+            return targetMethod.ReturnType.IsValueType && targetMethod.ReturnType != typeof(void)
+                ? Activator.CreateInstance(targetMethod.ReturnType)
+                : null;
+        }
     }
 }
