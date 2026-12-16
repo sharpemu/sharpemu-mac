@@ -111,4 +111,12 @@ public enum DirectExecutionCapabilities
     /// gets the mutex stubs through that read; one with neither keeps them off.
     /// </summary>
     EmittedThreadBlockTlsSlots = 1 << 12,
+
+    /// <summary>
+    /// <c>sched_yield</c> and <c>pthread_yield</c> can be answered by emitted code that calls the platform's
+    /// <see cref="HostRuntimeFunction.SwitchToThread"/> and <see cref="HostRuntimeFunction.Sleep"/> routines with the
+    /// Win64 ABI. Platforms without it keep the HLE yield export (which on macOS naps the guest thread instead of
+    /// spinning).
+    /// </summary>
+    EmittedYieldStub = 1 << 13,
 }

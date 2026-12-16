@@ -3841,7 +3841,8 @@ public sealed unsafe partial class DirectExecutionBackend :
         var fieldLoadLength = EncodeTlsFieldLoad(fieldLoad, destinationRegister, displacement);
         // The first 64 Win64 TLS slots live directly in the TEB. Preserve the MOV, its
         // destination, flags and stack, including the 128 bytes below a guest leaf's RSP.
-        if (OperatingSystem.IsWindows() && _guestTlsBaseTlsIndex < 64)
+        if ((ExecutionPlatform.Capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) != 0 &&
+            _guestTlsBaseTlsIndex < 64)
         {
             Span<byte> load = stackalloc byte[instructionLength];
             new ReadOnlySpan<byte>((void*)address, instructionLength).CopyTo(load);
