@@ -1968,9 +1968,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// <summary>
     /// A depth bind acquired as read-only (<see cref="AcquireDepthTargetView"/> with writes false) that loads the clear
     /// its HTile state holds, which the acquisition itself registered: the load writes the surface, so the image takes
-    /// ownership of its bytes and is GPU-modified as after a writing bind (upstream GuestImageCache.MarkDepthTargetCleared).
+    /// ownership of its bytes and is GPU-modified as after a writing bind (upstream GuestImageCache.MarkDepthTargetCleared:
+    /// MarkImageGpuWrite of the whole image). A bind that neither tests, writes nor clears stencil
+    /// (<paramref name="usesStencil"/> false) leaves the stencil plane to the guest here too (upstream DepthTargetUse).
     /// </summary>
-    public void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    public void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, bool usesStencil = true)
     {
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { } image)
@@ -1980,11 +1982,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         Interlocked.Increment(ref _readOnlyDepthClearLoads);
         WatchImage(imageIdentifier);
-        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "depth-clear-load");
+        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "depth-clear-load",
+            claimsStencil: usesStencil || !StencilUseClaims);
         RefreshFromGuest(image);
         MapSparseLayers(image, request.View.BaseLayer, request.View.LayerCount);
         image.MarkGpuModified();
-        image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
     }

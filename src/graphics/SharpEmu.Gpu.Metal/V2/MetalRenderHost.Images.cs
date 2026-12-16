@@ -231,7 +231,7 @@ internal sealed partial class MetalRenderHost
         {
             // The clear was found by this acquisition (a masked HTILE clear applied when it registered the HTile): the
             // bind acquired as read-only loads it, so it writes the surface (upstream MarkDepthTargetCleared).
-            _imageCache.MarkDepthTargetCleared(imageIdentifier, in request);
+            _imageCache.MarkDepthTargetCleared(imageIdentifier, in request, usesStencil);
         }
 
         if (metadataClear)
