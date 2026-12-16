@@ -263,6 +263,14 @@ internal sealed class MetalCachedImage : IDisposable
     public bool StencilPlaneStale { get; set; }
 
     /// <summary>
+    /// Set when a depth bind that neither tests, writes nor clears stencil left the plane to the guest while this image
+    /// owed guest memory nothing (MetalImageCache.LeaveStencilPlaneToGuest, upstream DepthTargetUse: no record claims or
+    /// owns the plane). The texture's stencil then holds nothing newer than guest memory, so no writeback or hand-over
+    /// carries it over bytes the guest wrote there since. The next bind or write that claims the plane clears it.
+    /// </summary>
+    public bool StencilPlaneUnclaimed { get; set; }
+
+    /// <summary>
     /// The stencil-owner set version (MetalImageCache._stencilOwnersVersion) at which no other image's
     /// stencil plane lay over this image's bytes; -1 when not known. Which planes overlap follows from
     /// the images' ranges alone, so while the set holds the walk over it finds nothing again.

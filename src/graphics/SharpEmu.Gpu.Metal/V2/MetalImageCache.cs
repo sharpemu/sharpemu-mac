@@ -1046,7 +1046,9 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
                 var (start, end) = image.OverlapWithin(depth.Description.Stencil.Address, depth.Description.Stencil.Size);
                 var copiedOnDevice = false;
-                if (depth.IsGpuModified && !depth.StencilPlaneStale)
+                // A plane the depth image left to the guest (StencilPlaneUnclaimed) holds nothing newer in its texture.
+                var depthOwesStencil = !depth.StencilPlaneStale && !depth.StencilPlaneUnclaimed;
+                if (depth.IsGpuModified && depthOwesStencil)
                 {
                     // Only the depth image's texture holds the stencil: copied straight into this
                     // texture when the device can, and otherwise both planes go out together.
@@ -1069,7 +1071,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     // scene depth as garbage or zeros, every pass that tests or samples it with it.
                     // A depth image that handed its stencil over on the device, or had already
                     // given it up, still owes guest memory its depth plane and keeps it.
-                    if (!copiedOnDevice && !depth.StencilPlaneStale)
+                    if (!copiedOnDevice && depthOwesStencil)
                     {
                         depth.ClearGpuModified();
                     }
@@ -1080,6 +1082,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     }
                     else
                     {
+                        // An unclaimed plane was not published above: the depth plane goes out (without the stencil)
+                        // before both reload.
+                        if (depth.IsGpuModified)
+                        {
+                            WriteBackToGuest(depth, MetalWritebackCause.ImageOverlap);
+                        }
+
                         depth.MarkCpuDirty(MetalImageDirtyCause.AliasWrite);
                     }
                 }
@@ -1101,6 +1110,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             LeaveStencilPlaneToGuest(imageIdentifier, image);
             return;
         }
+
+        image.StencilPlaneUnclaimed = false;
 
         // A depth image binds: an image that wrote its stencil bytes since hands them over,
         // on the device when it can (the depth plane stays as the texture holds it), and
@@ -1187,6 +1198,16 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // takes the bytes over as above). Caller holds the lock.
     private void LeaveStencilPlaneToGuest(ResourceSlotIdentifier imageIdentifier, MetalCachedImage image)
     {
+        // The image owes guest memory nothing: its texture's stencil is what guest memory held at the last upload or
+        // publish, so from now on the plane is the guest's and neither the writeback nor a hand-over carries it (upstream:
+        // no record claims, uploads or owns the plane). A GPU-modified image that claimed the plane before still owes the
+        // stencil that bind wrote, and keeps it until published.
+        if (!image.IsGpuModified && !image.StencilPlaneUnclaimed)
+        {
+            image.StencilPlaneUnclaimed = true;
+            _stencilPlanesUnclaimed++;
+        }
+
         var stencil = image.Description.Stencil;
         foreach (var otherIdentifier in FindImagesInRange(stencil.Address, stencil.Size, pageOverlap: false))
         {
@@ -1205,6 +1226,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     }
 
     private long _stencilPlanesLeft;
+    private long _stencilPlanesUnclaimed;
+
+    /// <summary>Depth binds that left a plane their image held nothing newer of to the guest (StencilPlaneUnclaimed).</summary>
+    public long TakeStencilPlanesUnclaimed() => Interlocked.Exchange(ref _stencilPlanesUnclaimed, 0);
 
     /// <summary>
     /// SHARPEMU_METAL_V2_STENCIL_USE=0 makes every depth bind of a surface with stencil claim its plane again, as before
@@ -3756,8 +3781,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ulong written;
         if (destination.IsValid && destination.Size >= description.Data.Size)
         {
-            // A stencil plane another image took over is that image's to publish.
-            var stencil = description.HasStencil && !image.StencilPlaneStale
+            // A stencil plane another image took over is that image's to publish; one left to the guest is the guest's.
+            var stencil = description.HasStencil && !image.StencilPlaneStale && !image.StencilPlaneUnclaimed
                 ? _guestMemory.ResolveWritable(description.Stencil.Address, description.Stencil.Size)
                 : default;
             var range = new SubresourceRange(0, description.Resources.Levels, 0, description.TransferLayers);
@@ -3834,7 +3859,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         var batch = (uint)Math.Clamp(TransferPieceBytes / layerBytes, 1, layers);
-        var stencilLayerBytes = description.HasStencil && !image.StencilPlaneStale && layers != 0 ? description.Stencil.Size / layers : 0;
+        var stencilLayerBytes = description.HasStencil && !image.StencilPlaneStale && !image.StencilPlaneUnclaimed && layers != 0 ? description.Stencil.Size / layers : 0;
         var written = 0UL;
         for (uint first = 0; first < layers; first += batch)
         {
@@ -3886,7 +3911,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         // run's stencil bytes are its layers' stencil bytes.
         var layers = description.TransferLayers;
         var layerBytes = layers != 0 ? description.Data.Size / layers : 0;
-        var stencilLayerBytes = description.HasStencil && !image.StencilPlaneStale && layers != 0 ? description.Stencil.Size / layers : 0;
+        var stencilLayerBytes = description.HasStencil && !image.StencilPlaneStale && !image.StencilPlaneUnclaimed && layers != 0 ? description.Stencil.Size / layers : 0;
         var written = 0UL;
         StringBuilder? trace = null;
         foreach (var run in runs)

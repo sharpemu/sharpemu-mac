@@ -15,6 +15,45 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 public sealed class CacheFixStencilPlaneUseSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     private const uint Size = 64;
+    private const uint Written = 0xA5A5_A5A5;
+
+    private static void WriteData(ScenePm4 stream, ulong address, params uint[] words) =>
+        stream.Packet(ScenePm4.OpWriteData, [1u << 8, (uint)address, (uint)(address >> 32), .. words]);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACommandProcessorWriteIntoTheStencilPlaneAfterADepthOnlyBindSurvivesTheDepthWriteback(bool laterSubmission)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var depth = new DepthRig(rig, Size, Size, zFormat: 3, stencil: true);
+        var plane = depth.Stencil;
+        var guest = new byte[0x10000];
+        Array.Fill(guest, (byte)0x5A);
+        rig.Memory.Write(plane, guest);
+
+        depth.Draw(depth.State().DepthControl(true, true, CompareFunc.Always), depth.Full(0.5f, 0, 0, 1));
+        var pm4 = depth.Pm4;
+        if (laterSubmission)
+        {
+            rig.Submit(pm4);
+            pm4 = new ScenePm4();
+        }
+
+        WriteData(pm4, plane, Written, Written, Written, Written);
+        rig.DrawMesh(pm4, depth.State().DepthControl(true, true, CompareFunc.Always), depth.Full(0.25f, 0, 0, 1));
+        rig.Submit(pm4);
+
+        // The depth plane goes out (its writeback is what could carry the stencil loaded at the first bind).
+        var depthBytes = rig.Read<float>(depth.Depth, (int)(Size * Size));
+        var bytes = rig.Read(plane, 0x10000);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(0.25f, depthBytes[0]);
+        Assert.Equal(16, bytes.AsSpan(0, 16).Count((byte)0xA5));
+        Assert.Equal(0x10000 - 16, bytes.AsSpan(16).Count((byte)0x5A));
+    }
+
     // A read-only depth bind without stencil that loads a masked HTILE depth clear (MarkDepthTargetCleared) writes the depth
     // plane only: a colour target the GPU drew into the stencil plane's memory stays the guest's, with no hand-over or
     // publish of it into the depth image (upstream MarkDepthTargetCleared claims no stencil).
