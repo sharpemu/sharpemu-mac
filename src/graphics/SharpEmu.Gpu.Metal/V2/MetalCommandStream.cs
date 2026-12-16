@@ -1633,7 +1633,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
                         $"A command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
                 }
 
-                _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length, store.ReadEarly);
+                _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length);
                 if (landedKind is not null && CommandProcessorWriteHistory.Enabled)
                 {
                     CommandProcessorWriteHistory.Record(-1, address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
@@ -1666,9 +1666,6 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         public readonly ulong Size = size;
         public ulong Serial;
         public volatile bool Landed;
-        // Set (non-zero) under the cache lock by an image upload that read the bytes before the store landed; the
-        // completion then makes the images over them stale again (MetalImageCache.NoteCompletionLandedStore).
-        public readonly System.Runtime.CompilerServices.StrongBox<int> ReadEarly = new();
     }
 
     private readonly List<CompletionStore> _completionStores = [];
@@ -1860,13 +1857,14 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <summary>Where the once-per-host error lines go: standard error; tests read them.</summary>
     internal TextWriter ErrorLines { get; set; } = Console.Error;
 
-    // An image upload under the cache lock reads these bytes: it cannot wait there (the completion takes the lock). The
-    // binds, transfers, flips and resolves wait before the lock (MetalImageCache.LandCompletionStoresUnder), so this is
-    // reached by an upload none of them covered: an alias refreshed for another image's acquire, a kernel copy's source,
-    // an HTile slice. The upload takes the bytes from before the store, so each store still owed over them is marked,
-    // and its completion makes the images over its bytes stale again (MetalImageCache.NoteCompletionLandedStore): the
-    // next use reloads the store. The mark is set under the cache lock, which the completion reads it under after the
-    // store is in guest memory, so a store the completion has already passed was landed before this upload read.
+    // An image upload under the cache lock reads these bytes from guest memory, and it cannot wait there (the completion
+    // takes the lock). Every upload is ordered before the lock instead: the binds, transfers, flips and resolves land the
+    // stores under their image (MetalImageCache.LandCompletionStoresUnder), an alias refreshed for another image's
+    // acquire stays inside the acquired range (TryHandOverAliasRun), and a host kernel copy or fill lands the stores over
+    // its ranges before it takes the dispatch (RenderRecorder.LandOwedStoresBeforeConsume). A writeback's refresh of its
+    // stale runs (MetalImageCache.RefreshBeforeWriteback) is not an upload here: it marks them stale again. So a store
+    // still owed over an upload's bytes is an order failure: the image takes the bytes from before the store and is
+    // clean over them. Nothing repairs it; it is counted, and the first per host is an error line.
     private void NoteUploadOverCompletionStores(ulong address, ulong size)
     {
         if (Volatile.Read(ref _imageCache.PendingCompletionStores) == 0 || !CompletionStoresMayOverlap(address, size))
@@ -1881,30 +1879,36 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             {
                 if (!store.Landed && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
                 {
-                    Interlocked.Exchange(ref store.ReadEarly.Value, 1);
-                    first ??= store;
+                    first = store;
+                    break;
                 }
             }
         }
 
-        if (first is null)
+        if (first is not null)
         {
-            return;
+            NoteUploadBeforeCompletionStore(address, size, first.Address, first.Size, first.Serial);
         }
-
-        Interlocked.Increment(ref _completionStoreEarlyReads);
-        MetalV2Diagnostics.WarnOnce(
-            "completion-store-early-read",
-            $"An image upload read guest bytes before the command-processor store into them landed; the images over " +
-            $"the store are made stale again when it lands (TakeCompletionStoreEarlyReads counts these): " +
-            $"read=0x{address:X16}+0x{size:X} store=0x{first.Address:X16}+0x{first.Size:X} serial={first.Serial} " +
-            $"completed={CompletedSerial}.");
     }
 
-    private long _completionStoreEarlyReads;
+    internal void NoteUploadBeforeCompletionStore(ulong address, ulong size, ulong storeAddress, ulong storeSize, ulong storeSerial)
+    {
+        Interlocked.Increment(ref _completionStoreEarlyUploads);
+        if (Interlocked.Exchange(ref _completionStoreEarlyUploadLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] An image upload read guest bytes before the command-processor store into them " +
+                $"landed, so the image holds the bytes from before the store: read=0x{address:X16}+0x{size:X} " +
+                $"store=0x{storeAddress:X16}+0x{storeSize:X} serial={storeSerial} completed={CompletedSerial}. " +
+                $"Later ones are counted only (TakeCompletionStoreEarlyUploads).");
+        }
+    }
 
-    /// <summary>Image uploads that read the bytes of a completion-landed store before it landed (repaired at landing).</summary>
-    public long TakeCompletionStoreEarlyReads() => Interlocked.Exchange(ref _completionStoreEarlyReads, 0);
+    private long _completionStoreEarlyUploads;
+    private int _completionStoreEarlyUploadLogged;
+
+    /// <summary>Image uploads that read the bytes of a completion-landed store before it landed (an order failure).</summary>
+    public long TakeCompletionStoreEarlyUploads() => Interlocked.Exchange(ref _completionStoreEarlyUploads, 0);
 
     private CompletionStore? UnlandedCompletionStore(ulong address, ulong size, ulong serial)
     {

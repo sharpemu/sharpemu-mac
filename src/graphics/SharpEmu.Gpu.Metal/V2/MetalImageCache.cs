@@ -34,6 +34,12 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // An upload is about to read these guest bytes into a texture that is then clean over them: a command-processor
+    // store into them still owed is an order failure, counted (MetalRenderHost.NoteUploadOverCompletionStores).
+    void NoteUploadFromGuest(ulong address, ulong size)
+    {
+    }
+
     // Waits until the command-processor stores into these guest bytes that a completion lands on the CPU (no GPU copy:
     // GPU labels off, or held behind an owed host label) have landed, so a reload reading the bytes next sees them
     // (MetalRenderHost.LandCompletionStores). On the worker, without the cache lock: the completion takes it.
@@ -3376,10 +3382,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         if (!hoisted)
         {
             PrepareSparseUpload(image, residentStart, residentEnd);
+            NoteUploadFromGuest(description.Data.Address + residentStart, residentEnd - residentStart);
             _owner.LandHeldCopies(description.Data.Address + residentStart, residentEnd - residentStart);
             if (description.HasStencil)
             {
                 // The upload reads the stencil plane too: a command-processor store held for the commit over it lands first.
+                NoteUploadFromGuest(description.Stencil.Address, description.Stencil.Size);
                 _owner.LandHeldCopies(description.Stencil.Address, description.Stencil.Size);
             }
 
@@ -3550,6 +3558,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 }
 
                 PrepareSparseUpload(image, start, end);
+                NoteUploadFromGuest(description.Data.Address + start, end - start);
                 _owner.LandHeldCopies(description.Data.Address + start, end - start);
                 context = _owner.BeginTransfer(MetalTransferCause.Upload, image.Texture);
                 moved = EncodeUpload(
@@ -3834,6 +3843,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // since. The run is reloaded from guest memory first, so the writeback puts back
     // what guest memory already holds. It stays stale afterwards: the alias may not have
     // published yet, and when it does this image has to reload the run again.
+    // Set (under the lock) while RefreshBeforeWriteback reloads: its runs go stale again, so the reload is no early read.
+    private int _refreshingBeforeWriteback;
+
+    private void NoteUploadFromGuest(ulong address, ulong size)
+    {
+        if (_refreshingBeforeWriteback == 0)
+        {
+            _owner.NoteUploadFromGuest(address, size);
+        }
+    }
+
     private void RefreshBeforeWriteback(MetalCachedImage image)
     {
         if (!image.IsCpuDirty)
@@ -3845,7 +3865,16 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[MetalCachedImage.MaxRuns];
         var count = image.StaleRuns.Length;
         image.StaleRuns.CopyTo(runs);
-        RefreshFromGuest(image);
+        _refreshingBeforeWriteback++;
+        try
+        {
+            RefreshFromGuest(image);
+        }
+        finally
+        {
+            _refreshingBeforeWriteback--;
+        }
+
         foreach (var (start, end) in runs[..count])
         {
             image.MarkCpuDirty(cause, start, end);

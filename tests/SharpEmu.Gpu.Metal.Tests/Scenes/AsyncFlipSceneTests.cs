@@ -553,7 +553,7 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
 
         Assert.Equal(0, gate.LandedAtDeadline);
         Assert.Equal(0L, session.Rig.Host.TakeCompletionStoreOrderFailures());
-        Assert.Equal(0L, session.Rig.Host.TakeCompletionStoreEarlyReads());
+        Assert.Equal(0L, session.Rig.Host.TakeCompletionStoreEarlyUploads());
     }
 
     private static void Fill(ScenePm4 pm4, ulong address, uint bytes, uint value) =>
