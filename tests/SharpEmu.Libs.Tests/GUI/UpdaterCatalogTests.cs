@@ -14,6 +14,9 @@ public sealed class UpdaterCatalogTests
     private const string WinDigest = "cf60349df6df11497f533ed53fdc40580af93a8b4ff6ffa073f6940797e02923";
     private const string ReleaseSha = "d191aad7a3b2263869b6344c7ec67f20fb68d9d8";
     private const string NightlySha = "2f889a0849a02666502813627fe4cc5d094119e1";
+    private const string Upstream = "sharpemu/sharpemu";
+    private const string Fork = "sharpemu/sharpemu-mac";
+    private const string Nightly = "sharpemu/sharpemu-nightly";
     private static readonly DateTimeOffset Now = new(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);
 
     [Fact]
@@ -31,20 +34,20 @@ public sealed class UpdaterCatalogTests
                     "name": "sharpemu-0.0.9-violet-linux-x64.tar.gz",
                     "size": 89283300,
                     "digest": "sha256:b2dfa425e4f3b6c84655ec85dd4363127eb27881f3650442df82d33e7f870195",
-                    "browser_download_url": "https://example.invalid/linux.tar.gz"
+                    "browser_download_url": "https://github.com/sharpemu/sharpemu/releases/download/v0.0.9-violet/sharpemu-0.0.9-violet-linux-x64.tar.gz"
                   },
                   {
                     "name": "sharpemu-0.0.9-violet-win-x64.zip",
                     "size": 86590283,
                     "digest": "sha256:{{WinDigest}}",
-                    "browser_download_url": "https://example.invalid/win.zip"
+                    "browser_download_url": "https://github.com/sharpemu/sharpemu/releases/download/v0.0.9-violet/sharpemu-0.0.9-violet-win-x64.zip"
                   }
                 ]
               }
             ]
             """;
 
-        var entries = Updater.ParseReleaseEntries(json, "win-x64", ".zip");
+        var entries = Updater.ParseReleaseEntries(json, "win-x64", ".zip", Upstream);
 
         var entry = Assert.Single(entries);
         Assert.Equal(BuildChannel.Release, entry.Channel);
@@ -54,54 +57,142 @@ public sealed class UpdaterCatalogTests
         Assert.Equal("sharpemu-0.0.9-violet-win-x64.zip", entry.Asset.Name);
         Assert.Equal(WinDigest, entry.Asset.Sha256);
         Assert.Equal(86590283, entry.Asset.Size);
-        Assert.Equal("https://example.invalid/win.zip", entry.Asset.DownloadUrl);
+        Assert.Equal("https://github.com/sharpemu/sharpemu/releases/download/v0.0.9-violet/sharpemu-0.0.9-violet-win-x64.zip", entry.Asset.DownloadUrl);
     }
 
     [Fact]
-    public void ParseReleaseEntries_SkipsReleasesWithoutPlatformAssetOrDigest()
+    public void ParseReleaseEntries_SkipsDraftsForeignAssetsAndUnlinkedCommitsButKeepsDigestlessForARefusal()
     {
-        var json = $$"""
-            [
+        static string Release(string tag, bool draft, string body, string asset, string? digest, string? url = null) => $$"""
               {
-                "tag_name": "v0.1.0",
-                "draft": true,
-                "published_at": null,
-                "body": "commit https://github.com/sharpemu/sharpemu/commit/{{ReleaseSha}}",
+                "tag_name": "{{tag}}",
+                "draft": {{(draft ? "true" : "false")}},
+                "published_at": {{(draft ? "null" : "\"2026-11-01T00:00:00Z\"")}},
+                "body": "{{body}}",
                 "assets": [
-                  { "name": "sharpemu-0.1.0-win-x64.zip", "size": 1, "digest": "sha256:{{WinDigest}}", "browser_download_url": "https://example.invalid/a" }
-                ]
-              },
-              {
-                "tag_name": "v0.0.9",
-                "draft": false,
-                "published_at": "2026-12-01T00:00:00Z",
-                "body": "commit https://github.com/sharpemu/sharpemu/commit/{{ReleaseSha}}",
-                "assets": [
-                  { "name": "sharpemu-0.0.9-linux-x64.tar.gz", "size": 1, "digest": "sha256:{{WinDigest}}", "browser_download_url": "https://example.invalid/b" }
-                ]
-              },
-              {
-                "tag_name": "v0.0.8",
-                "draft": false,
-                "published_at": "2026-11-01T00:00:00Z",
-                "body": "commit https://github.com/sharpemu/sharpemu/commit/{{ReleaseSha}}",
-                "assets": [
-                  { "name": "sharpemu-0.0.8-win-x64.zip", "size": 1, "digest": null, "browser_download_url": "https://example.invalid/c" }
-                ]
-              },
-              {
-                "tag_name": "v0.0.7",
-                "draft": false,
-                "published_at": "2026-10-01T00:00:00Z",
-                "body": "No commit link here.",
-                "assets": [
-                  { "name": "sharpemu-0.0.7-win-x64.zip", "size": 1, "digest": "sha256:{{WinDigest}}", "browser_download_url": "https://example.invalid/d" }
+                  { "name": "{{asset}}", "size": 1, "digest": {{(digest is null ? "null" : $"\"sha256:{digest}\"")}},
+                    "browser_download_url": "{{url ?? $"https://github.com/sharpemu/sharpemu/releases/download/{tag}/{asset}"}}" }
                 ]
               }
-            ]
             """;
+        var link = $"Automated SharpEmu build from commit d191aad (https://github.com/sharpemu/sharpemu/commit/{ReleaseSha}).";
+        var json = "[" + string.Join(",",
+            Release("v0.1.0", true, link, "sharpemu-0.1.0-win-x64.zip", WinDigest),
+            Release("v0.0.9", false, link, "sharpemu-0.0.9-linux-x64.tar.gz", WinDigest),
+            Release("v0.0.8", false, link, "sharpemu-0.0.8-win-x64.zip", null),
+            Release("v0.0.7", false, "No commit link here.", "sharpemu-0.0.7-win-x64.zip", WinDigest),
+            Release("v0.0.6", false, $"Fixed in https://github.com/sharpemu/sharpemu/commit/{ReleaseSha}", "sharpemu-0.0.6-win-x64.zip", WinDigest),
+            Release("v0.0.5", false, link, "sharpemu-0.0.5-win-x64.zip", WinDigest, "https://example.invalid/sharpemu-0.0.5-win-x64.zip"),
+            Release("v0.0.4", false, $"Automated build from commit x (https://github.com/someone/fork/commit/{ReleaseSha}).", "sharpemu-0.0.4-win-x64.zip", WinDigest)) + "]";
 
-        Assert.Empty(Updater.ParseReleaseEntries(json, "win-x64", ".zip"));
+        var entry = Assert.Single(Updater.ParseReleaseEntries(json, "win-x64", ".zip", Upstream));
+
+        Assert.Equal("v0.0.8", entry.Title);
+        Assert.Null(entry.Asset.Sha256); // listed, but DownloadVerifiedAsync refuses it (UpdateRefusal.MissingDigest)
+    }
+
+    // Real JSON of sharpemu/sharpemu-mac v0.0.7-pulse (gh api repos/sharpemu/sharpemu-mac/releases, 2026-12-16), body
+    // shortened, plus the commit line the release workflow now appends ("Built from commit …").
+    private const string MacReleaseJson = """
+        [
+          {
+            "tag_name": "v0.0.7-pulse",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-11-01T11:06:07Z",
+            "body": "# SharpEmu for macOS v0.0.7-pulse\n\nFixed by [`0123abc`](https://github.com/sharpemu/sharpemu-mac/commit/0123abc0123abc0123abc0123abc0123abc0123a)\n\n---\n\nBuilt from commit 791a053 (https://github.com/sharpemu/sharpemu-mac/commit/791a053549b1364994377992a555092a3e76a283).\n",
+            "assets": [
+              {
+                "browser_download_url": "https://github.com/sharpemu/sharpemu-mac/releases/download/v0.0.7-pulse/sharpemu-0.0.7-pulse-osx-x64-app.zip",
+                "digest": "sha256:a52091eb9edd9a78413270d4f4920676bc8ab2b20e45b3a0dfa8ebb4b5282bf6",
+                "name": "sharpemu-0.0.7-pulse-osx-x64-app.zip",
+                "size": 148937984
+              },
+              {
+                "browser_download_url": "https://github.com/sharpemu/sharpemu-mac/releases/download/v0.0.7-pulse/sharpemu-0.0.7-pulse-osx-x64.tar.gz",
+                "digest": "sha256:63295f5bb16b620ce4d807107ae6b3fda6a7a744db24aa48292312d3c96e86e5",
+                "name": "sharpemu-0.0.7-pulse-osx-x64.tar.gz",
+                "size": 68697248
+              }
+            ]
+          }
+        ]
+        """;
+
+    [Theory]
+    [InlineData("osx-x64-app", ".zip", "sharpemu-0.0.7-pulse-osx-x64-app.zip", "a52091eb9edd9a78413270d4f4920676bc8ab2b20e45b3a0dfa8ebb4b5282bf6", 148937984L)]
+    [InlineData("osx-x64", ".tar.gz", "sharpemu-0.0.7-pulse-osx-x64.tar.gz", "63295f5bb16b620ce4d807107ae6b3fda6a7a744db24aa48292312d3c96e86e5", 68697248L)]
+    public void ParseReleaseEntries_PicksTheMacStreamAndTheBuildCommitLine(string rid, string extension, string asset, string digest, long size)
+    {
+        var entry = Assert.Single(Updater.ParseReleaseEntries(MacReleaseJson, rid, extension, Fork));
+
+        Assert.Equal("791a053549b1364994377992a555092a3e76a283", entry.Sha); // not the commit linked earlier in the notes
+        Assert.Equal(asset, entry.Asset.Name);
+        Assert.Equal(digest, entry.Asset.Sha256);
+        Assert.Equal(size, entry.Asset.Size);
+        Assert.Equal("https://github.com/sharpemu/sharpemu-mac/releases/tag/v0.0.7-pulse", Updater.DownloadPageUrl(entry));
+    }
+
+    [Fact]
+    public void ParseReleaseEntries_IgnoresAnotherRepositorysAssetsAndCommitLinks()
+    {
+        Assert.Empty(Updater.ParseReleaseEntries(MacReleaseJson, "osx-x64-app", ".zip", Upstream));
+    }
+
+    // Real JSON of sharpemu/sharpemu-nightly (gh api repos/sharpemu/sharpemu-nightly/releases, 2026-12-16): the
+    // fork's app and tarball nightlies of 5af2e46 and upstream's win-x64 nightly of ae26198, bodies shortened.
+    private const string NightlyFeedJson = """
+        [
+          {
+            "tag_name": "osx-x64-app-5af2e46", "draft": false, "prerelease": true, "published_at": "2026-12-06T02:35:39Z",
+            "body": "Source: sharpemu/sharpemu-mac\nCommit: 5af2e468943b98d38019c552a5be6e6d9945d82a\nCommitted: 2026-12-06T02:12:42Z\nExpires: 2027-03-06T02:21:08Z\nVersion: 0.0.8-release.2\nRun: https://github.com/sharpemu/sharpemu-mac/actions/runs/47597772020\n\n## Changes\n",
+            "assets": [ { "browser_download_url": "https://github.com/sharpemu/sharpemu-nightly/releases/download/osx-x64-app-5af2e46/sharpemu-osx-x64-app-5af2e46.zip",
+                         "digest": "sha256:94633c608a0903f38eb9d31f1efaa1394c68f68532c22c4d2865a539b7bf738c", "name": "sharpemu-osx-x64-app-5af2e46.zip", "size": 158020726 } ]
+          },
+          {
+            "tag_name": "osx-x64-5af2e46", "draft": false, "prerelease": true, "published_at": "2026-12-06T02:35:32Z",
+            "body": "Source: sharpemu/sharpemu-mac\nCommit: 5af2e468943b98d38019c552a5be6e6d9945d82a\nCommitted: 2026-12-06T02:12:42Z\nExpires: 2027-03-06T02:21:08Z\nVersion: 0.0.8-release.2\n",
+            "assets": [ { "browser_download_url": "https://github.com/sharpemu/sharpemu-nightly/releases/download/osx-x64-5af2e46/sharpemu-osx-x64-5af2e46.tar.gz",
+                         "digest": "sha256:4d78a83f3fcc2d8c67a4e5851d0931b3bfcfd5a6598fff8027c475e21fc02c4f", "name": "sharpemu-osx-x64-5af2e46.tar.gz", "size": 87488192 } ]
+          },
+          {
+            "tag_name": "win-x64-ae26198", "draft": false, "prerelease": true, "published_at": "2026-12-14T18:30:00Z",
+            "body": "Source: sharpemu/sharpemu\nCommit: ae261989d3d8a1ac4439623dc5f2bf2087ad3b63\nCommitted: 2026-12-14T18:18:03Z\nExpires: 2027-03-14T18:18:08Z\nVersion: 0.0.9-violet\n",
+            "assets": [ { "browser_download_url": "https://github.com/sharpemu/sharpemu-nightly/releases/download/win-x64-ae26198/sharpemu-win-x64-ae26198.zip",
+                         "digest": "sha256:edc42b9086d552886db0e5dd553aeeb53079d0cb48bf2b3d8b53251857167971", "name": "sharpemu-win-x64-ae26198.zip", "size": 1 } ]
+          }
+        ]
+        """;
+
+    [Theory]
+    [InlineData("osx-x64-app", ".zip", "sharpemu-osx-x64-app-5af2e46.zip", "94633c608a0903f38eb9d31f1efaa1394c68f68532c22c4d2865a539b7bf738c")]
+    [InlineData("osx-x64", ".tar.gz", "sharpemu-osx-x64-5af2e46.tar.gz", "4d78a83f3fcc2d8c67a4e5851d0931b3bfcfd5a6598fff8027c475e21fc02c4f")]
+    public void ParseNightlyEntries_ReadsTheForksMacStreams(string stream, string extension, string asset, string digest)
+    {
+        var entry = Assert.Single(Updater.ParseNightlyEntries(NightlyFeedJson, stream, extension, Now, Fork, Nightly));
+
+        Assert.Equal("5af2e46", entry.Title);
+        Assert.Equal("5af2e468943b98d38019c552a5be6e6d9945d82a", entry.Sha);
+        Assert.Equal(asset, entry.Asset.Name);
+        Assert.Equal(digest, entry.Asset.Sha256);
+        Assert.Equal($"https://github.com/sharpemu/sharpemu-nightly/releases/tag/{entry.Asset.TagName}", Updater.DownloadPageUrl(entry));
+    }
+
+    [Fact]
+    public void ParseNightlyEntries_KeepsOnlyBuildsOfTheGivenSourceRepository()
+    {
+        Assert.Empty(Updater.ParseNightlyEntries(NightlyFeedJson, "win-x64", ".zip", Now, Fork, Nightly));
+        Assert.Single(Updater.ParseNightlyEntries(NightlyFeedJson, "win-x64", ".zip", Now, Upstream, Nightly));
+        Assert.Empty(Updater.ParseNightlyEntries(NightlyFeedJson, "osx-x64-app", ".zip", Now, Upstream, Nightly));
+    }
+
+    [Fact]
+    public void ForkLinksUseTheForkSlug()
+    {
+        Assert.Equal(Fork, ProjectLinks.RepositorySlug);
+        Assert.Equal($"https://api.github.com/repos/{Fork}/compare/aaa...bbb", ProjectLinks.CompareApiUrl("aaa", "bbb"));
+        Assert.Equal($"https://github.com/{Fork}/commit/abc", ProjectLinks.CommitUrl("abc"));
+        Assert.StartsWith($"https://api.github.com/repos/{Fork}/releases", ProjectLinks.ReleasesApiUrl, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -109,7 +200,7 @@ public sealed class UpdaterCatalogTests
     {
         var json = NightlyJson("win-x64-2f889a0", "sharpemu-win-x64-2f889a0.zip", NightlyBody("2027-03-05T23:49:58Z"));
 
-        var entries = Updater.ParseNightlyEntries(json, "win-x64", ".zip", Now);
+        var entries = Updater.ParseNightlyEntries(json, "win-x64", ".zip", Now, Upstream, Nightly);
 
         var entry = Assert.Single(entries);
         Assert.Equal(BuildChannel.Nightly, entry.Channel);
@@ -125,7 +216,7 @@ public sealed class UpdaterCatalogTests
     {
         var json = NightlyJson("osx-x64-app-2f889a0", "sharpemu-osx-x64-app-2f889a0.zip", NightlyBody("2027-03-05T23:49:58Z"));
 
-        Assert.Empty(Updater.ParseNightlyEntries(json, "osx-x64", ".tar.gz", Now));
+        Assert.Empty(Updater.ParseNightlyEntries(json, "osx-x64", ".tar.gz", Now, Upstream, Nightly));
     }
 
     [Fact]
@@ -133,7 +224,7 @@ public sealed class UpdaterCatalogTests
     {
         var json = NightlyJson("win-x64-2f889a0", "sharpemu-win-x64-2f889a0.zip", NightlyBody("2026-12-06T11:59:59Z"));
 
-        Assert.Empty(Updater.ParseNightlyEntries(json, "win-x64", ".zip", Now));
+        Assert.Empty(Updater.ParseNightlyEntries(json, "win-x64", ".zip", Now, Upstream, Nightly));
     }
 
     [Fact]
@@ -144,7 +235,7 @@ public sealed class UpdaterCatalogTests
             "sharpemu-win-x64-2f889a0.zip",
             "Source: sharpemu/sharpemu\nCommitted: 2026-12-05T23:40:00Z\nExpires: 2027-03-05T23:49:58Z");
 
-        Assert.Empty(Updater.ParseNightlyEntries(json, "win-x64", ".zip", Now));
+        Assert.Empty(Updater.ParseNightlyEntries(json, "win-x64", ".zip", Now, Upstream, Nightly));
     }
 
     [Fact]
@@ -275,7 +366,7 @@ public sealed class UpdaterCatalogTests
                 "name": "{{assetName}}",
                 "size": 86590283,
                 "digest": "sha256:{{WinDigest}}",
-                "browser_download_url": "https://example.invalid/{{assetName}}"
+                "browser_download_url": "https://github.com/sharpemu/sharpemu-nightly/releases/download/{{tag}}/{{assetName}}"
               }
             ]
           }
