@@ -222,6 +222,13 @@ internal sealed partial class MetalRenderHost
         }
 
         var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
+        if (metadataClear && !writes)
+        {
+            // The clear was found by this acquisition (a masked HTILE clear applied when it registered the HTile): the
+            // bind acquired as read-only loads it, so it writes the surface (upstream MarkDepthTargetCleared).
+            _imageCache.MarkDepthTargetCleared(imageIdentifier, in request);
+        }
+
         if (metadataClear)
         {
             _ = _imageCache.SetMetadataSlice(resolution.HtileAddress, layer, false);

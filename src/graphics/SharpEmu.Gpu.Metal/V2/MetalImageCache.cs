@@ -1919,6 +1919,39 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         return image.GetOrCreateView(request.View);
     }
 
+    /// <summary>
+    /// A depth bind acquired as read-only (<see cref="AcquireDepthTargetView"/> with writes false) that loads the clear
+    /// its HTile state holds, which the acquisition itself registered: the load writes the surface, so the image takes
+    /// ownership of its bytes and is GPU-modified as after a writing bind (upstream GuestImageCache.MarkDepthTargetCleared).
+    /// </summary>
+    public void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    {
+        using var held = _lock.Hold();
+        if (_slots.TryGet(imageIdentifier) is not { } image)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _readOnlyDepthClearLoads);
+        WatchImage(imageIdentifier);
+        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "depth-clear-load");
+        RefreshFromGuest(image);
+        MapSparseLayers(image, request.View.BaseLayer, request.View.LayerCount);
+        image.MarkGpuModified();
+        image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
+        NoteLinearGpuWrite(image);
+        image.GpuWriteSerial = _owner.CurrentSerial;
+    }
+
+    private long _readOnlyDepthClearLoads;
+    private long _movedStencilPlanes;
+
+    /// <summary>Depth binds that moved the image's stencil plane (AcquireDepthTargetView).</summary>
+    public long TakeMovedStencilPlanes() => Interlocked.Exchange(ref _movedStencilPlanes, 0);
+
+    /// <summary>Read-only depth binds that loaded an HTile clear their acquisition registered (MarkDepthTargetCleared).</summary>
+    public long TakeReadOnlyDepthClearLoads() => Interlocked.Exchange(ref _readOnlyDepthClearLoads, 0);
+
     /// <param name="writes">
     /// False when the pass only tests against the target: no depth or stencil write and
     /// no load clear. Such a pass reads the image like a sampled texture, so it neither
@@ -1955,6 +1988,20 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var stencil = request.Description.HasStencil
             ? ImageStencilPlane(in image.Description, in request.Description)
             : default;
+        // The surface bound again with its stencil plane somewhere else (upstream 8b5ac76eb, DetachMovedStencilPlane): the
+        // stencil the GPU wrote belongs to the former plane, so it goes there before the image takes the other plane, and
+        // the image then loads the new plane's bytes (below) instead of writing its old stencil over them.
+        var stencilMoved = request.Description.HasStencil && image.Description.HasStencil &&
+            ImageDescription.IsValidRange(image.Description.Stencil) && stencil != image.Description.Stencil;
+        if (stencilMoved)
+        {
+            Interlocked.Increment(ref _movedStencilPlanes);
+            if (image.IsGpuModified)
+            {
+                WriteBackToGuest(image, MetalWritebackCause.ImageOverlap);
+            }
+        }
+
         SynchronizeAliases(
             imageIdentifier, takesGpuOwnership: writes, keepsDepthPlane: stencilOnly, role: writes ? "depth" : "depth-read");
         // Only a target the pass writes can be one it clears. The refresh reads the
@@ -1993,6 +2040,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         if (request.Description.HasStencil)
         {
             image.Description.Stencil = stencil;
+            if (stencilMoved)
+            {
+                image.BindingVersion++;
+                // Another plane's memory is this image's now: the foreign-plane memos (NoForeignStencilVersion) of
+                // images over either plane are stale.
+                _stencilOwnersVersion++;
+                image.MarkCpuDirty(MetalImageDirtyCause.Invalidated);
+                RefreshFromGuest(image);
+            }
         }
 
         if (defer)
