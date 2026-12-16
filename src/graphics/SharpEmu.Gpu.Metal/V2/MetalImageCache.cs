@@ -582,7 +582,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     internal long TakeAliasWritesDiscarded() => Interlocked.Exchange(ref _aliasWritesDiscarded, 0);
 
     internal static bool SameTexelLayout(in ImageDescription a, in ImageDescription b) =>
-        a.TileMode == b.TileMode && a.BytesPerBlock == b.BytesPerBlock &&
+        a.SameTiling(in b) && a.BytesPerBlock == b.BytesPerBlock &&
         ((ulong)a.BlockExtent.Width * a.BytesPerBlock == (ulong)b.BlockExtent.Width * b.BytesPerBlock ||
          IsOneLevelOf(in a, in b) || IsOneLevelOf(in b, in a));
 
@@ -2536,7 +2536,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     {
         if (cached.Data.Address != requested.Data.Address || cached.Data.Size != requested.Data.Size ||
             !SameExtent(cached.Extent, requested.Extent) || cached.Samples != requested.Samples ||
-            cached.BytesPerBlock != requested.BytesPerBlock || cached.TileMode != requested.TileMode ||
+            cached.BytesPerBlock != requested.BytesPerBlock || !cached.SameTiling(in requested) ||
             cached.Resources != requested.Resources ||
             !ViewFormatRules.AreCompatible(cached.PixelFormat, requested.PixelFormat))
         {
@@ -2593,7 +2593,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         // the left half of its tiles was ever written.
         if (sameSurface && !exactFormat && requested.Data.Size == cachedInfo.Data.Size &&
             SameExtent(requested.Extent, cachedInfo.Extent) &&
-            requested.Resources == cachedInfo.Resources && requested.TileMode == cachedInfo.TileMode &&
+            requested.Resources == cachedInfo.Resources && requested.SameTiling(in cachedInfo) &&
             requested.Type == cachedInfo.Type && requested.IsBlock == cachedInfo.IsBlock &&
             ViewFormatRules.AreCompatible(cachedInfo.PixelFormat, requested.PixelFormat))
         {

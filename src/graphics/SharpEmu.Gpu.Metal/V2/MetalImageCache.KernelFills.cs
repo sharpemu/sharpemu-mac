@@ -258,7 +258,7 @@ internal sealed partial class MetalImageCache
             !IsPlainKernelTarget(in from, in fromShape) || !IsPlainKernelTarget(in to, in toShape) ||
             from.PixelFormat != to.PixelFormat || from.GuestFormat != to.GuestFormat || from.Type != to.Type ||
             from.Extent != to.Extent || from.Resources != to.Resources || from.Pitch != to.Pitch ||
-            from.BytesPerBlock != to.BytesPerBlock || from.TileMode != to.TileMode || from.Data.Size != to.Data.Size ||
+            from.BytesPerBlock != to.BytesPerBlock || !from.SameTiling(in to) || from.Data.Size != to.Data.Size ||
             fromShape.PixelFormat != toShape.PixelFormat || fromShape.TextureType != toShape.TextureType ||
             fromShape.Width != toShape.Width || fromShape.Height != toShape.Height || fromShape.Depth != toShape.Depth ||
             fromShape.MipLevels != toShape.MipLevels || fromShape.ArrayLength != toShape.ArrayLength)
