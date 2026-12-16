@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Pad;
+using SharpEmu.Libs.SystemUi;
+using SharpEmu.Logging;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Pad;
@@ -108,5 +110,51 @@ public sealed class MouseCaptureControllerTests
         capture.Release();
         Assert.Empty(window.Calls);
         Assert.Empty(window.Keys);
+    }
+}
+
+/// <summary>The announcement names this platform's menu key (F6 on macOS, where F3 edits the performance overlay).</summary>
+public sealed class MouseLookAnnouncementTests
+{
+    private sealed class Capture : ISharpEmuLogSink
+    {
+        public readonly List<string> Lines = [];
+
+        public void Write(in LogEntry entry)
+        {
+            lock (Lines)
+            {
+                Lines.Add(entry.Message);
+            }
+        }
+    }
+
+    [Fact]
+    public void TheImmersiveMouseAnnouncementNamesThisPlatformsMenuKey()
+    {
+        var sink = SharpEmuLog.Sink;
+        var level = SharpEmuLog.MinimumLevel;
+        var capture = new Capture();
+        try
+        {
+            SharpEmuLog.Configure(LogLevel.Info, capture);
+            MouseLook.Announce(new InputSettings { ImmersiveMouse = true });
+        }
+        finally
+        {
+            SharpEmuLog.Configure(level, sink);
+        }
+
+        string line;
+        lock (capture.Lines)
+        {
+            line = Assert.Single(capture.Lines, l => l.StartsWith("Immersive keyboard and mouse", StringComparison.Ordinal));
+        }
+
+        Assert.Contains($"system menu ({SystemUiKeys.MenuKeyName})", line);
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.Contains("(F6)", line);
+        }
     }
 }

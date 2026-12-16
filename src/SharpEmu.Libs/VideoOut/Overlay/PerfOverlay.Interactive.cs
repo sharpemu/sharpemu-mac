@@ -115,4 +115,7 @@ public static partial class PerfOverlay
 
     /// <summary>True in edit mode or while the pointer is over a widget: show a cursor and keep clicks away from the guest.</summary>
     public static bool WantsPointer => DisplayState.DrawOnScreen && _host is { WantsPointer: true };
+
+    /// <summary>The overlay is drawn and in edit mode (F3): its widgets need a free cursor.</summary>
+    public static bool Editing => DisplayState.DrawOnScreen && _host is { Controller.Edit: true };
 }
