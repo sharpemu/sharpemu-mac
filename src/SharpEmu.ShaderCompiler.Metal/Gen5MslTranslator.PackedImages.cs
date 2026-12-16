@@ -168,7 +168,7 @@ public static partial class Gen5MslTranslator
         // layer refuses the binding), but an R16Uint view of them is valid and holds the same bits. The texel is
         // converted here, with the layout and rounding of Gen5SpirvTranslator.TryGetPackedImageConversion (upstream
         // 40d6eee47e, low field first since 3b5896ee4): each component a field of the 16-bit word, the first component
-        // in the low bits, read as bits * (1 / max) and written as round(clamp(x, 0, 1) * max).
+        // in the low bits, written as clamp(x, 0, 1) * max rounded once on the exact product, ties to even.
         private static bool TryGetPacked16Layout(uint format, out uint[] bits, out uint[] offsets)
         {
             (bits, offsets) = format switch
@@ -200,8 +200,8 @@ public static partial class Gen5MslTranslator
             var parts = new string[bits.Length];
             for (var component = 0; component < bits.Length; component++)
             {
-                var maximum = (1u << (int)bits[component]) - 1u;
-                var quantized = $"(uint)round(clamp({channels[component]}, 0.0f, 1.0f) * {maximum}.0f)";
+                // The exact product rounded once, ties to even, NaN and negatives 0 (upstream SpirvNormalized.Encode).
+                var quantized = $"sharpemu_norm_encode(as_type<uint>({channels[component]}), {bits[component]}u, false)";
                 parts[component] = offsets[component] == 0 ? $"({quantized})" : $"(({quantized}) << {offsets[component]}u)";
             }
 

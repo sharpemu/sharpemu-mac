@@ -1224,8 +1224,13 @@ public static partial class Gen5MslTranslator
                 (_, Gen5PixelOutputKind.Uint) => $"uint({unsigned})",
                 (Gen5ColorExportFormat.Uint16Abgr, Gen5PixelOutputKind.Sint) => $"int({unsigned})",
                 (_, Gen5PixelOutputKind.Sint) => $"int({signed})",
-                (Gen5ColorExportFormat.Unorm16Abgr, _) => $"(float({unsigned}) * (1.0f / 65535.0f))",
-                (Gen5ColorExportFormat.Snorm16Abgr, _) => $"max(float({signed}) * (1.0f / 32767.0f), -1.0f)",
+                // Guest precision (upstream 3b5896ee4 LoadPackedNormExportComponent): code / 65535, or the magnitude
+                // min(|code|, 32767) / 32767 with the code's sign (-32768 is -1), rounded once (norm_prelude.msl).
+                (Gen5ColorExportFormat.Unorm16Abgr, _) =>
+                    $"as_type<float>(sharpemu_norm_decode_magnitude(uint({unsigned}), 16u))",
+                (Gen5ColorExportFormat.Snorm16Abgr, _) =>
+                    $"as_type<float>(sharpemu_norm_decode_magnitude(min(uint(abs(int({signed}))), 32767u), 15u) | " +
+                    $"(int({signed}) < 0 ? 0x80000000u : 0u))",
                 (Gen5ColorExportFormat.Uint16Abgr, _) => $"float({unsigned})",
                 _ => $"(float)as_type<half2>({packed})[{half}]",
             };
