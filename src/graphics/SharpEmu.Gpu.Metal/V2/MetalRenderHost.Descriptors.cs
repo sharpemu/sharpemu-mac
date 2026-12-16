@@ -1392,9 +1392,10 @@ internal sealed partial class MetalRenderHost
 
             using (var invalidateScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenInvalidate))
             {
-                // In place when one window covers the range; otherwise the bind is a staged copy, written back later.
-                _imageCache.InvalidateMemoryFromGpu(descriptor.Address, size,
-                    held: !_guestMemory.ResolveWritable(descriptor.Address, size).IsValid);
+                // Held unless the range this bind resolved (ResolveStorageBuffer) is a window's own bytes: a shared or a
+                // fresh staged copy (SHARPEMU_METAL_V2_STAGE_ALL stages every one), a guest view or a GPU-staged range
+                // reaches the window view's bytes only when it is written back.
+                _imageCache.InvalidateMemoryFromGpu(descriptor.Address, size, held: !_guestMemory.IsInPlace(range));
             }
 
             using (var noteScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenNote))
@@ -1581,7 +1582,9 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            _imageCache.InvalidateMemoryFromGpu(range.Base, size, held: !_guestMemory.ResolveWritable(range.Base, size).IsValid);
+            // Never held: the page table the shader stores through addresses the windows themselves (MetalDeviceAddressTable
+            // entries are window GPU addresses, staged or not), so the store is in guest memory in stream order.
+            _imageCache.InvalidateMemoryFromGpu(range.Base, size, held: false);
             if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
             {
                 SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.SetWriter(stage.Program.Hash);

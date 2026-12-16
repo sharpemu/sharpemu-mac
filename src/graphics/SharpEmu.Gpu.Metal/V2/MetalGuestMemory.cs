@@ -155,7 +155,8 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
 
     private const string DemonsSoulsTitleId = "PPSA01342";
 
-    private static readonly bool StageEverything = string.Equals(
+    // Settable for tests (a written binding's held/in-place choice under it); otherwise only the environment sets it.
+    internal static bool StageEverything { get; set; } = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_STAGE_ALL"), "1", StringComparison.Ordinal);
 
     private static readonly nuint HazardTrackingMode =

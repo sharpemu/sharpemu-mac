@@ -964,6 +964,22 @@ internal sealed partial class MetalImageCache
         Volatile.Write(ref _standingDccClaimCount, 0);
     }
 
+    /// <summary>Test probe: the images whose bytes overlap the range.</summary>
+    internal MetalCachedImage[] ImagesOverForTest(ulong address, ulong size)
+    {
+        using var hold = _lock.Hold();
+        var images = new List<MetalCachedImage>();
+        foreach (var identifier in FindImagesInRange(address, size, pageOverlap: false))
+        {
+            if (_slots.TryGet(identifier) is { } image && image.Overlaps(address, size))
+            {
+                images.Add(image);
+            }
+        }
+
+        return [.. images];
+    }
+
     /// <summary>Runs <paramref name="body"/> under the cache lock, as a writeback encoded inside a lookup does.</summary>
     internal void RunLockedForTest(Action body)
     {
