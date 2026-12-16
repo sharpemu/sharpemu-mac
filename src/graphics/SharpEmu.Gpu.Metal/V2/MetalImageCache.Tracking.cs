@@ -542,6 +542,30 @@ internal sealed partial class MetalImageCache
         }
     }
 
+    /// <summary>
+    /// A command-processor store the CPU made when its submission completed, whose images were already told of it when
+    /// it was recorded (<see cref="InvalidateMemoryFromGpu"/>): staged copies and HTile words over the bytes are dropped
+    /// and stencil planes under them go stale, as for any host store, but no image is refreshed from guest memory again.
+    /// The record-time note left each image as a GPU-copied store does (the written bytes dirty, the texture's other
+    /// bytes kept), and a refresh now would drop what the GPU rendered into the rest of it and never published.
+    /// </summary>
+    public void NoteCompletionLandedStore(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size))
+        {
+            return;
+        }
+
+        StagedRanges?.OnHostWrite(address, size);
+        var planes = MayHaveStencilPlane(address, size);
+        using var held = _lock.Hold();
+        ForgetHtileWordsLocked(address, size);
+        if (planes)
+        {
+            NoteStencilPlanesCpuWrittenLocked(address, size);
+        }
+    }
+
     // A write of known bytes through the backing never meets the page watch, so the
     // watch can stay and keeps catching the guest's own stores to the rest of the image:
     // a watched image that holds nothing the GPU wrote is stale over the written bytes

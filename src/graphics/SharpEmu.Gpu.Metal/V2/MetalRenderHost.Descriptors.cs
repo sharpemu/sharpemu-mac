@@ -1230,6 +1230,8 @@ internal sealed partial class MetalRenderHost
 
         var size = mappedWhole ? requested : ClampMappedSize(descriptor.Address, requested);
         var memoStamp = !written && mappedWhole && ReadBindingMemoEnabled ? ReadBindingStamp() : default;
+        // A command-processor store the CPU lands at completion is in guest memory before the binding reads it.
+        OrderAfterCompletionStores(descriptor.Address, size);
         var flushFoundImage = _imageCache.FlushGpuWrites(descriptor.Address, size, MetalWritebackCause.StorageDescriptor, written);
         var range = ResolveStorageBuffer(descriptor.Address, size, written, computeStage, out var inPlaceAlias, out var inPlaceWindow);
         if (!written && mappedWhole && ReadBindingMemoEnabled)
@@ -1406,6 +1408,7 @@ internal sealed partial class MetalRenderHost
             OrderDeviceRange(stage, range.Base, size);
             OrderAfterStagedStores(range.Base, size);
             var bigWritebacks = _imageCache.BigWritebacks;
+            OrderAfterCompletionStores(range.Base, size);
             FlushGpuWrites(range.Base, size, MetalWritebackCause.StorageDescriptor, range.Written);
             if (_imageCache.BigWritebacks != bigWritebacks && _tracedBigDeviceRanges.Count < 64 &&
                 _tracedBigDeviceRanges.Add((stage.Program.Hash, range.Handle | 0x8000_0000u)))

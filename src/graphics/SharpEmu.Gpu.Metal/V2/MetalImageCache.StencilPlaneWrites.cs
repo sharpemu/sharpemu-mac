@@ -85,15 +85,25 @@ internal sealed partial class MetalImageCache
     public bool MayHaveStencilPlaneUnder(ulong address, ulong size) =>
         IsValidRange(address, size) && MayHaveStencilPlane(address, size);
 
-    // Before a bind of an image with a stencil plane takes the lock. A command-processor store into a plane that the CPU
-    // makes when its submission completes (RecordCommandProcessorWrite's completion path) marked the plane stale when it
-    // was recorded (PublishStencilPlanesUnderGpuWrite), so this bind may reload the plane from guest memory, and on the PS5
-    // the store lands before any later packet of its stream reads the bytes. The reload has to read the store, so it waits
-    // for that completion here, outside the lock the completion's InvalidateMemory takes. Upstream makes the store on the
-    // CPU at the packet, before the bind (GpuCommandInterpreter.WriteBytes); a GPU-copied store is ordered by
-    // LandHeldCopies instead.
-    private void LandCompletionStoresIntoPlane(in ImageDescription description)
+    // Before a bind takes the lock. A command-processor store that the CPU makes when its submission completes
+    // (RecordCommandProcessorWrite's completion path) made the images and stencil planes under it stale when it was
+    // recorded (InvalidateMemoryFromGpu, PublishStencilPlanesUnderGpuWrite), so this bind may reload the image from guest
+    // memory, and on the PS5 the store lands before any later packet of its stream reads the bytes. The reload has to read
+    // the store, so it waits for that completion here, outside the lock the completion's InvalidateMemory takes. Upstream
+    // makes the store on the CPU at the packet, before the bind (GpuCommandInterpreter.WriteBytes); a GPU-copied store is
+    // ordered by the stream and LandHeldCopies instead.
+    private void LandCompletionStoresUnder(in ImageDescription description)
     {
+        if (!_owner.HasPendingCompletionStores)
+        {
+            return;
+        }
+
+        if (IsValidRange(description.Data.Address, description.Data.Size))
+        {
+            _owner.LandCompletionStores(description.Data.Address, description.Data.Size);
+        }
+
         if (description.HasStencil && IsValidRange(description.Stencil.Address, description.Stencil.Size))
         {
             _owner.LandCompletionStores(description.Stencil.Address, description.Stencil.Size);

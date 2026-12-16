@@ -41,6 +41,9 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // Whether any such store is still to land: the one read a bind pays while none is.
+    bool HasPendingCompletionStores => false;
+
     // The same, for a transfer that reads or writes only these textures (zero for an
     // unused one). A clear still waiting for its pass has to land before the transfer
     // only when the transfer touches the cleared texture; every other one keeps waiting.
@@ -1498,7 +1501,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// <summary>The texture a shader binds for one image request, with its cached gpuResourceID.</summary>
     public nint AcquireTextureView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ulong resourceId)
     {
-        LandCompletionStoresIntoPlane(in request.Description);
+        LandCompletionStoresUnder(in request.Description);
         using var held = _lock.Hold();
         return AcquireTextureViewLocked(imageIdentifier, in request, out resourceId);
     }
@@ -1514,7 +1517,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore,
         out ulong resourceId, out TextureMemoStamp? stamp)
     {
-        LandCompletionStoresIntoPlane(in request.Description);
+        LandCompletionStoresUnder(in request.Description);
         using var held = _lock.Hold();
         var view = AcquireTextureViewLocked(imageIdentifier, in request, out resourceId);
         stamp = TryStampTextureLocked(imageIdentifier, in request, requestPagesBefore);
@@ -1937,6 +1940,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public nint AcquireColorTargetView(
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, bool deferRefresh = false)
     {
+        LandCompletionStoresUnder(in request.Description);
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
         DrainOverlappingDeferredRefreshesLocked(image);
@@ -2069,7 +2073,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         bool deferRefresh = false,
         bool usesStencil = true)
     {
-        LandCompletionStoresIntoPlane(in request.Description);
+        LandCompletionStoresUnder(in request.Description);
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
         DrainOverlappingDeferredRefreshesLocked(image);

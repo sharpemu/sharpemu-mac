@@ -2426,6 +2426,7 @@ internal sealed partial class MetalRenderHost
     public bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical)
     {
         using var overlapOp = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Op(dispatch: true);
+        OrderAfterCompletionStores(argumentsAddress, 3 * sizeof(uint));
         var range = _guestMemory.Resolve(argumentsAddress, 3 * sizeof(uint));
         if (!range.IsValid)
         {

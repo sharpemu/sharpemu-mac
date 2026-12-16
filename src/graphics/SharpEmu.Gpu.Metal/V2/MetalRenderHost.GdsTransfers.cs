@@ -104,6 +104,7 @@ internal sealed partial class MetalRenderHost
                 return false;
             }
 
+            OrderAfterCompletionStores(source, size);
             FlushGpuWrites(source, size, MetalWritebackCause.GuestCopy);
             OrderAfterDeferredCopies(source, size, LabelLandCause.Transfer);
             (sourceBuffer, sourceOffset, destinationBuffer, destinationOffset) = (origin.Buffer, origin.Offset, gds, destination);

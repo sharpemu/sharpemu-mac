@@ -467,8 +467,11 @@ internal sealed partial class MetalRenderHost :
     }
 
     // Everything the cache and the transfers encode needs the encoders closed first.
-    void IMetalImageCacheOwner.LandHeldCopies(ulong address, ulong size) =>
+    void IMetalImageCacheOwner.LandHeldCopies(ulong address, ulong size)
+    {
+        NoteUploadOverCompletionStores(address, size);
         OrderAfterDeferredCopies(address, size, LabelLandCause.Image);
+    }
 
     IMetalSubmissionContext IMetalImageCacheOwner.BeginTransfer(MetalTransferCause cause) =>
         BeginTransferTouching(cause, 0, 0);
@@ -1902,6 +1905,9 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // A command-processor store the CPU lands at completion is in the source before any path below reads it.
+        OrderAfterCompletionStores(source, size);
+
         if (SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapProbe.Enabled && _overlapProbe!.Owes(source, size))
         {
             // SHARPEMU_FRAME_OVERLAP_PROBE=1: the source is a publication still queued, so the copy is one
@@ -2816,6 +2822,7 @@ internal sealed partial class MetalRenderHost :
         var memoStamp = !isWritten && ReadBindingMemoEnabled ? ReadBindingStamp() : default;
         // A buffer binding sees guest memory, so any image that owns these bytes
         // publishes them first; a written binding also invalidates those images.
+        OrderAfterCompletionStores(address, size);
         var flushFoundImage = _imageCache.FlushGpuWrites(address, size, MetalWritebackCause.BufferBinding, isWritten);
         // A read takes the storage path: its window, a guest view, or a staged copy that
         // holds the GPU's writes still in flight in this command buffer - whole, however

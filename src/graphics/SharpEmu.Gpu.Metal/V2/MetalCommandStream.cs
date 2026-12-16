@@ -1602,35 +1602,34 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         Interlocked.Increment(ref _hostCommandProcessorWrites);
-        // A stencil plane a pass still owes guest memory goes out now: its writeback is recorded ahead of this completion,
-        // which runs once the GPU is past it, so the store lands over the published stencil; the store then marks the
-        // plane stale (InvalidateMemory, MetalImageCache.StencilPlaneWrites.cs).
-        // The publish also marks the plane stale now, so the next bind that claims it reloads it from guest memory, which
-        // may be recorded before this store lands: the store is kept for such a bind to wait on (LandCompletionStores).
-        var planeStore = _imageCache.MayHaveStencilPlaneUnder(address, (ulong)source.Length)
-            ? new CompletionStore(address, (ulong)source.Length)
-            : null;
-        _imageCache.PublishStencilPlanesUnderGpuWrite(address, (ulong)source.Length);
+        // The store lands on the CPU when this submission completes, but the PS5 makes it before any later packet of the
+        // stream reads its bytes (upstream stores it at the packet, GpuCommandInterpreter.WriteBytes). So it is recorded
+        // for the cache as a GPU-copied store is (EncodeOrderedCopies): an image or stencil plane over the bytes publishes
+        // what it still owes now, its writeback recorded ahead of the completion that lands the store over it, and goes
+        // stale; and every later reader of the bytes - an image reload, a buffer binding, a copy source, indirect
+        // arguments - waits for the store to land first (OrderAfterCompletionStores), outside the cache lock the
+        // completion's InvalidateMemory takes.
+        var size = (ulong)source.Length;
+        _imageCache.PublishStencilPlanesUnderGpuWrite(address, size);
+        _imageCache.InvalidateMemoryFromGpu(address, size);
+        var store = new CompletionStore(address, size);
         var bytes = owned is not null && owned.Length == source.Length ? owned : source.ToArray();
         var landedKind = CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null;
         var lazy = RidesNextCommit(clock: false);
         Interlocked.Increment(ref _owedHostLabels);
+        Interlocked.Increment(ref _pendingCompletionStores);
         var storeSerial = QueueCompletion(() =>
         {
             try
             {
-                if (planeStore is not null)
-                {
-                    CompletionStoreLandingForTest?.Invoke();
-                }
-
+                CompletionStoreLandingForTest?.Invoke();
                 if (!_memory.TryWrite(address, bytes))
                 {
                     throw Fatal(
                         $"A command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
                 }
 
-                _imageCache.InvalidateMemory(address, (ulong)bytes.Length);
+                _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length);
                 if (landedKind is not null && CommandProcessorWriteHistory.Enabled)
                 {
                     CommandProcessorWriteHistory.Record(-1, address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
@@ -1638,28 +1637,25 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
             finally
             {
-                if (planeStore is not null)
-                {
-                    planeStore.Landed = true;
-                }
-
+                store.Landed = true;
+                Interlocked.Decrement(ref _pendingCompletionStores);
                 Interlocked.Decrement(ref _owedHostLabels);
             }
         }, lazy ? (address, bytes.Length) : null, probeRange: (address, bytes.Length));
-        if (planeStore is not null && !planeStore.Landed)
+        if (!store.Landed)
         {
-            planeStore.Serial = storeSerial;
+            store.Serial = storeSerial;
             lock (_completionStores)
             {
-                // Landed ones go here too, so stores no bind waits for do not pile up.
+                // Landed ones go here too, so stores no reader waits for do not pile up.
                 _completionStores.RemoveAll(static store => store.Landed);
-                _completionStores.Add(planeStore);
+                _completionStores.Add(store);
             }
         }
     }
 
-    // A command-processor store into a stencil plane that a completion lands on the CPU. Serial is the submission whose
-    // completion lands it; Landed is set by that completion.
+    // A command-processor store that a completion lands on the CPU. Serial is the submission whose completion lands it;
+    // Landed is set by that completion.
     private sealed class CompletionStore(ulong address, ulong size)
     {
         public readonly ulong Address = address;
@@ -1669,26 +1665,47 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     private readonly List<CompletionStore> _completionStores = [];
+    // Stores queued and not landed yet: the one read a reader pays while none is pending.
+    private int _pendingCompletionStores;
     private long _completionStoreWaits;
+    private long _completionStoreOrderFailures;
 
-    /// <summary>Binds that waited for a completion-landed command-processor store into their stencil plane.</summary>
+    /// <summary>Readers that waited for a completion-landed command-processor store into their bytes.</summary>
     public long TakeCompletionStoreWaits() => Interlocked.Exchange(ref _completionStoreWaits, 0);
 
-    /// <summary>Test seam: runs on the completion thread before a completion-landed store into a stencil plane lands.</summary>
+    /// <summary>
+    /// Readers whose wait ended without the store landed (the completion queue stopping): they read the bytes as they
+    /// were, so the order the guest wrote was not kept. Each is also an error line.
+    /// </summary>
+    public long TakeCompletionStoreOrderFailures() => Interlocked.Exchange(ref _completionStoreOrderFailures, 0);
+
+    /// <summary>Test seam: runs on the completion thread before a completion-landed command-processor store lands.</summary>
     internal Action? CompletionStoreLandingForTest { get; set; }
 
-    /// <summary>Test seam: runs on the worker before a bind waits for a completion-landed store into its stencil plane.</summary>
+    /// <summary>Test seam: runs on the worker before a reader waits for a completion-landed command-processor store.</summary>
     internal Action? CompletionStoreWaitForTest { get; set; }
 
+    bool IMetalImageCacheOwner.HasPendingCompletionStores => Volatile.Read(ref _pendingCompletionStores) != 0;
+
+    // Before a record-time reader of guest bytes: an image reload, a buffer binding, a copy source, indirect arguments.
+    // With no completion-landed store pending this is the one read.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private void OrderAfterCompletionStores(ulong address, ulong size)
+    {
+        if (Volatile.Read(ref _pendingCompletionStores) != 0)
+        {
+            ((IMetalImageCacheOwner)this).LandCompletionStores(address, size);
+        }
+    }
+
     // A WRITE_DATA lands before any later packet of its stream reads its bytes (upstream stores it on the CPU at the
-    // packet, GpuCommandInterpreter.WriteBytes; a GPU-copied store here is ordered by LandHeldCopies). One the CPU lands at
-    // completion is not ordered against the worker going on to record, so a bind that would reload a stencil plane the
-    // store made stale (MetalImageCache.LandCompletionStoresIntoPlane) waits here for that completion: its submission is
-    // committed (a lazy completion rides the open buffer) and its completion work has run when this returns.
+    // packet, GpuCommandInterpreter.WriteBytes; a GPU-copied store here is ordered by the stream and LandHeldCopies). One
+    // the CPU lands at completion is not ordered against the worker going on to record, so a reader of its bytes waits
+    // here for that completion: its submission is committed (a lazy completion rides the open buffer) and its completion
+    // work has run when this returns. The reader then records into a later submission, which the GPU runs after the store.
     void IMetalImageCacheOwner.LandCompletionStores(ulong address, ulong size)
     {
-        // The worker adds the stores and records the binds, so an empty list here is not a race.
-        if (_completionStores.Count == 0)
+        if (Volatile.Read(ref _pendingCompletionStores) == 0)
         {
             return;
         }
@@ -1725,6 +1742,49 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         WaitForCommittedSerial(serial, MetalWaitReason.ImageCache);
+        // WaitFor returns once the serial's completions ran, or at once when the queue is stopping.
+        if (UnlandedCompletionStore(address, size, serial) is { } unlanded)
+        {
+            Interlocked.Increment(ref _completionStoreOrderFailures);
+            Console.Error.WriteLine(
+                $"[METAL-V2][ERROR] A reader of guest bytes was recorded before the command-processor store into them " +
+                $"landed (the completion queue is stopping): read=0x{address:X16}+0x{size:X} " +
+                $"store=0x{unlanded.Address:X16}+0x{unlanded.Size:X} serial={unlanded.Serial} completed={CompletedSerial}.");
+        }
+    }
+
+    // An image upload under the cache lock reads these bytes: it cannot wait there (the completion takes the lock), so a
+    // completion-landed store still owed over them is an order that was not kept. The binds wait before the lock
+    // (MetalImageCache.LandCompletionStoresUnder), so this is reached only by an upload no bind led to.
+    private void NoteUploadOverCompletionStores(ulong address, ulong size)
+    {
+        if (Volatile.Read(ref _pendingCompletionStores) == 0 ||
+            UnlandedCompletionStore(address, size, ulong.MaxValue) is not { } unlanded)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _completionStoreOrderFailures);
+        Console.Error.WriteLine(
+            $"[METAL-V2][ERROR] An image upload read guest bytes before the command-processor store into them landed: " +
+            $"read=0x{address:X16}+0x{size:X} store=0x{unlanded.Address:X16}+0x{unlanded.Size:X} serial={unlanded.Serial} " +
+            $"completed={CompletedSerial}.");
+    }
+
+    private CompletionStore? UnlandedCompletionStore(ulong address, ulong size, ulong serial)
+    {
+        lock (_completionStores)
+        {
+            foreach (var store in _completionStores)
+            {
+                if (!store.Landed && store.Serial <= serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                {
+                    return store;
+                }
+            }
+        }
+
+        return null;
     }
 
     // SHARPEMU_METAL_V2_EARLY_LABEL_PROBE (MetalV2Diagnostics.EarlyLabelProbe): the serial whose completion
