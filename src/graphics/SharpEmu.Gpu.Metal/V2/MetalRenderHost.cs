@@ -2180,6 +2180,14 @@ internal sealed partial class MetalRenderHost :
         }
 
         // A read of bytes an image the GPU drew into owns comes after the draws deferred before it.
+        // A parse-time read (a packet operand, the words a recognised fill or copy kernel is decoded from) comes after a
+        // command-processor store into its bytes that the host lands at completion (CompletionLandedWriteSceneTests.AWordCopy...).
+        // The wait commits and waits on the worker only; another thread's read (a flip, a test) reads memory as it is.
+        if (_relay.IsGpuQueueThread)
+        {
+            OrderAfterCompletionStores(address, (ulong)destination.Length);
+        }
+
         // Command memory is read packet by packet, so the rest is not drained for: a deferred draw
         // records no write anywhere else that the read would wait for (an operand read drains).
         if (_translation is { HasPendingDraws: true } && _imageCache.MayOwn(address, (ulong)destination.Length) &&
