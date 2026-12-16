@@ -119,6 +119,7 @@ public static class RegisterStamps
         Range(PaClViewportXScale, PaClViewportZOffset15, RegisterStamp.ContextDynamic);
         Range(CbBlendRed, CbBlendAlpha, RegisterStamp.ContextDynamic);
         Range(PaSuLineCntl, PaSuLineCntl, RegisterStamp.ContextDynamic);
+        Range(PaSuPointSize, PaSuPointMinMax, RegisterStamp.ContextDynamic);
         Range(PaSuPolyOffsetDbFmtCntl, PaSuPolyOffsetBackOffset, RegisterStamp.ContextDynamic);
         return stamps;
     }

@@ -16,23 +16,31 @@ internal sealed partial class MetalRenderHost
 
     internal static string FormatUnportedCounters() =>
         $"unported=[sampler_minmax={UnhonouredSamplerReductions} " +
+        $"sampler_minmax_unreduced_accesses={SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.UnreducedSamplerAccesses} " +
         $"stencil_ref_exports={SharpEmu.Libs.Gpu.Rendering.DepthTargetResolver.UnhonouredStencilExports}]";
 
     // FILTER_MODE (S# word 0 bits 30:29) Minimum or Maximum: the filter takes the smallest or largest of the texels it
-    // weighs (a depth pyramid's downsample). A Metal sampler has no reduction mode, so it averages them instead. Only a
-    // filter that weighs more than one texel differs: a point-sampled or integer view reads one texel either way.
-    // Port: B4 metal-render-state (emulate in MSL from the 2x2 footprint, upstream SamplerStore.ReductionMode).
-    private static void NoteSamplerReduction(in SamplerDescriptorWords words, bool integerView, bool weighsSeveralTexels)
+    // weighs (a depth pyramid's downsample). A Metal sampler has no reduction mode; the translator reduces the footprint
+    // in MSL for a sampler the program was specialized with (SamplerSpecialization.Reduction: a direct S# whose XY filter
+    // is bilinear, on a 2D or 2D-array image). What is left averages and is counted here, at each binding: a bound S#
+    // asking for a reduction its program was not specialized for (a heap S#, or a point XY filter with a linear mip
+    // filter, whose two-level reduction is not emulated). Cube, 3D and compare accesses of a specialized sampler are
+    // counted by the translator (Gen5MslTranslator.UnreducedSamplerAccesses). A point-sampled or integer view reads one
+    // texel either way.
+    internal static bool NoteSamplerReduction(in SamplerDescriptorWords words, bool integerView, uint shaderReduction)
     {
-        if (integerView || !weighsSeveralTexels || words.FilterMode is not (1 or 2))
+        var weighsSeveralTexels = (words[2] >> 20 & 1) != 0 || (words[2] >> 22 & 1) != 0 || (words[2] >> 26 & 3) == 2;
+        if (integerView || !weighsSeveralTexels || words.FilterMode is not (1 or 2) || shaderReduction == words.FilterMode)
         {
-            return;
+            return false;
         }
 
         Interlocked.Increment(ref _unhonouredSamplerReductions);
         MetalV2Diagnostics.WarnOnce(
-            $"sampler-reduction:{words.FilterMode}",
-            $"A sampler asks for the {(words.FilterMode == 1 ? "minimum" : "maximum")} of the texels it filters; Metal " +
-            $"samplers average them: words={words[0]:X8},{words[1]:X8},{words[2]:X8},{words[3]:X8} (counted in unported.sampler_minmax).");
+            $"sampler-reduction:{words.FilterMode}:{shaderReduction}",
+            $"A sampler asks for the {(words.FilterMode == 1 ? "minimum" : "maximum")} of the texels it filters and its " +
+            $"program was not specialized to reduce them, so they are averaged: words={words[0]:X8},{words[1]:X8}," +
+            $"{words[2]:X8},{words[3]:X8} (counted in unported.sampler_minmax).");
+        return true;
     }
 }

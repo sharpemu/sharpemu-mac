@@ -285,6 +285,86 @@ public sealed class TextureSceneTests(ITestOutputHelper output) : SceneTestBase(
         check.Done();
     }
 
+    // The reduced footprint addresses its texels as the S# does. Each pixel samples a quarter texel up and left of a texel
+    // centre, so its footprint straddles a texel boundary: texels x - 1 and x by y - 1 and y, every one weighing. At the
+    // first row and column the footprint leaves the image: WRAP (0) reads the last texel, CLAMP_LAST_TEXEL (2) the first.
+    // RGBA8 2D, RGBA8 2D array (slice 1, implicit LOD) and a 32_FLOAT image (a depth pyramid's view), each checked
+    // against the CPU reduction of its footprint.
+    [Theory]
+    [InlineData(1u, 0u, "2d")]
+    [InlineData(2u, 0u, "2d")]
+    [InlineData(1u, 2u, "2d")]
+    [InlineData(2u, 2u, "2d")]
+    [InlineData(1u, 0u, "array")]
+    [InlineData(2u, 2u, "array")]
+    [InlineData(1u, 0u, "float32")]
+    [InlineData(2u, 0u, "float32")]
+    [InlineData(1u, 2u, "float32")]
+    [InlineData(2u, 2u, "float32")]
+    public void AReductionSamplerAddressesItsFootprintAcrossTheEdge(uint filterMode, uint clamp, string kind)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const uint Float32 = 22;
+        var float32 = kind == "float32";
+        var array = kind == "array";
+        var slice = array ? 1 : 0;
+        float[] Texel(int x, int y) => float32
+            ? [((y * 4) + x + 1) * (x % 2 == 0 ? 0.11f : 0.05f), 0f, 0f, 1f]
+            : Unpack(SliceTexel(slice, x, y));
+        ulong address;
+        if (float32)
+        {
+            var bytes = new byte[4 * 256];
+            for (var y = 0; y < 4; y++)
+            {
+                for (var x = 0; x < 4; x++)
+                {
+                    BitConverter.TryWriteBytes(bytes.AsSpan((y * 256) + (x * 4)), Texel(x, y)[0]);
+                }
+            }
+
+            address = rig.Memory.Allocate((ulong)bytes.Length, 0x10000);
+            rig.Memory.Write(address, bytes);
+        }
+        else
+        {
+            address = SliceStack(rig, 2);
+        }
+
+        uint[] texture = array
+            ? Descriptors.Texture(address, Rgba8, 4, 4, type: 13, depthOrLastLayer: 1)
+            : Descriptors.Texture(address, float32 ? Float32 : Rgba8, 4, 4);
+        var sampler = Descriptors.Sampler(clampX: clamp, clampY: clamp, magFilter: 1, minFilter: 1, filterMode: filterMode);
+        // The quad's u runs from Start at the left edge, so pixel x samples u = Start + (x + 0.5) / 4 = (x + 0.25) / 4:
+        // u * 4 - 0.5 = x - 0.25.
+        const float Start = -0.25f / 4;
+        var pm4 = new ScenePm4();
+        var reduced = Draw(rig, pm4, 4, 4, array ? SampleArray : SampleL, texture, sampler,
+            UvQuad(4, 4, 0, 0, 4, 4, Start, Start, 1 + Start, 1 + Start, array ? slice : 0f));
+        rig.Submit(pm4);
+        var pixels = Read(rig, reduced);
+        int Address(int i) => clamp == 0 ? (i + 4) % 4 : Math.Clamp(i, 0, 3);
+        var check = new Check();
+        for (var y = 0; y < 4; y++)
+        {
+            for (var x = 0; x < 4; x++)
+            {
+                float[][] footprint =
+                [
+                    Texel(Address(x - 1), Address(y - 1)), Texel(Address(x), Address(y - 1)),
+                    Texel(Address(x - 1), Address(y)), Texel(Address(x), Address(y)),
+                ];
+                var expected = Enumerable.Range(0, 4)
+                    .Select(component => filterMode == 1 ? footprint.Min(texel => texel[component]) : footprint.Max(texel => texel[component]))
+                    .ToArray();
+                check.Colour($"{kind} mode={filterMode} clamp={clamp} px({x},{y})", Pixel(pixels, 4, x, y), expected, 0.003f);
+            }
+        }
+
+        check.Done();
+    }
+
     // With a linear mip filter the reduction spans both levels: halfway between the red and the green level the minimum
     // is black and the maximum yellow, where a blend gives half of each.
     [Theory]

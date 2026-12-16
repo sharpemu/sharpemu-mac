@@ -34,6 +34,8 @@ internal sealed partial class MetalRenderHost
 
         // The draw's vertex order rewrite (MetalPrimitiveRewrite) and the guest topology it rewrites.
         public byte Rewrite;
+        // The vertex function is the point form (Gen5MslPointSize): each draw binds the point-size block.
+        public bool PointForm;
         public GpuPrimitiveTopology Topology;
         public MtlSize ThreadsPerThreadgroup;
         public bool CullsEverything;
@@ -127,6 +129,13 @@ internal sealed partial class MetalRenderHost
         // first time one uses this vertex program.
         public nint RectangleLibrary;
         public nint RectangleFunction;
+
+        // The point form a point pipeline draws through (Gen5MslPointSize), built the first time one uses this
+        // vertex program, with its archive and source keys.
+        public nint PointLibrary;
+        public nint PointFunction;
+        public UInt128 PointArchiveKey;
+        public UInt128 PointSourceKey;
 
         // The pixel function with its colour outputs moved (ColorRemap -> library and function),
         // built the first time a subset join needs that remap of this program.
@@ -403,6 +412,48 @@ internal sealed partial class MetalRenderHost
             return function;
         }
     }
+
+    // The point form of a vertex program (Gen5MslPointSize), as RequireRectangleFunction makes the rectangle-list form.
+    private nint RequirePointFunction(MetalShaderModule module)
+    {
+        lock (module)
+        {
+            if (module.PointFunction != 0)
+            {
+                return module.PointFunction;
+            }
+
+            var shader = module.Compiled.AcquireShader();
+            var library = CompileLibrary(
+                Gen5MslPointSize.BuildSource(shader), module.Hash, usesPerVertexInputs: false, prewarmable: true,
+                out module.PointArchiveKey, out module.PointSourceKey, out _);
+            var function = NewTranslatedFunction(
+                library, Gen5MslPointSize.EntryPoint, null, BufferWordConstantsOf(shader), [], out var error);
+            if (function == 0)
+            {
+                ReleaseLibrary(library);
+                throw Fatal(
+                    $"The point-form MSL library has no entry point: entry={Gen5MslPointSize.EntryPoint} hash=0x{module.Hash:X16}" +
+                    (error != 0 ? $" {MetalNative.DescribeError(error)}." : "."));
+            }
+
+            module.PointLibrary = library;
+            module.PointFunction = function;
+            return function;
+        }
+    }
+
+    // Whether a pipeline rasterizes points: a point list, or triangles drawn as their vertices (point polygon mode, which
+    // MetalPrimitiveRewrite.TriangleVertexPoints draws). Such a pipeline's vertex function must write [[point_size]].
+    internal static bool DrawsPoints(PipelineStaticParameters parameters) =>
+        parameters.Topology == GpuPrimitiveTopology.PointList ||
+        (parameters.PolygonMode == GpuPolygonMode.Point &&
+         MetalPrimitiveRewrite.Applies(MetalPrimitiveRewrite.TriangleVertexPoints, parameters.Topology));
+
+    // The point form, for a point pipeline drawn by an ordinary vertex function (not a mesh, rectangle or domain one).
+    private static bool UsesPointForm(GraphicsPipelineDescription description, MetalShaderModule vertexModule,
+        Gen5MslMeshInfo? mesh, bool rectangleList) =>
+        mesh is null && !rectangleList && vertexModule.Shader.Tessellation is null && DrawsPoints(description.StaticParameters);
 
     // Libraries by the key of their source text. Permutations of one program (a different
     // resource specialization, a different vertex stride) often translate to the same MSL; the
@@ -923,7 +974,17 @@ internal sealed partial class MetalRenderHost
     // Refused on the worker, before any compile starts.
     private void RequireDrawableDescription(GraphicsPipelineDescription description)
     {
-        var rectangleList = IsRectangleList(description, MeshOf(LookupModule(description.VertexProgram)));
+        var vertexModule = LookupModule(description.VertexProgram);
+        var mesh = MeshOf(vertexModule);
+        var rectangleList = IsRectangleList(description, mesh);
+        if (UsesPointForm(description, vertexModule, mesh, rectangleList) &&
+            description.VertexInput.BindingCount > Gen5MslPointSize.PointStateBufferIndex - VertexBufferSlotBase)
+        {
+            throw Fatal(
+                $"A point pipeline binds vertex buffers into the slot of its point-size block: " +
+                $"buffers={description.VertexInput.BindingCount} vertex=0x{description.VertexStage.Hash:X16}.");
+        }
+
         if (rectangleList && description.VertexInput.BindingCount > RectangleRebaseFirstSlot - VertexBufferSlotBase)
         {
             throw Fatal(
@@ -950,11 +1011,12 @@ internal sealed partial class MetalRenderHost
     }
 
     // PA_SU_SC_MODE_CNTL's polygon mode (the shared key's PolygonMode, upstream 458c18e18): line mode draws triangle
-    // edges, as Metal's line fill mode does. Metal has no point fill mode, so a point-mode draw is refused, as every
-    // non-fill mode was before the shared validation accepted them (port: B4 metal-render-state).
+    // edges, as Metal's line fill mode does. Metal has no point fill mode: a point-mode pipeline's draws are rewritten into
+    // the triangles' vertices drawn as points (MetalPrimitiveRewrite.TriangleVertexPoints, PrimitiveRewriteOf), which the
+    // fill mode does not touch.
     internal static nint FillModeOf(GpuPolygonMode mode) => mode switch
     {
-        GpuPolygonMode.Fill => Mtl.TriangleFillModeFill,
+        GpuPolygonMode.Fill or GpuPolygonMode.Point => Mtl.TriangleFillModeFill,
         GpuPolygonMode.Line => Mtl.TriangleFillModeLines,
         _ => throw GpuFatal.Fatal($"Metal cannot draw polygon mode {mode}: it fills triangles or draws their edges only."),
     };
@@ -981,6 +1043,17 @@ internal sealed partial class MetalRenderHost
                 $"max_v={mesh.MaxVertices} max_p={mesh.MaxPrimitives} threads={mesh.ThreadsPerThreadgroup}");
         }
 
+        if (DrawsPoints(parameters) && !UsesPointForm(description, vertexModule, mesh, rectangleList) &&
+            !vertexModule.Shader.Source.Contains("[[point_size]]", StringComparison.Ordinal))
+        {
+            // A mesh or domain program drawing points: the point form wraps ordinary vertex functions only.
+            Interlocked.Increment(ref _pointPipelinesWithoutSize);
+            MetalV2Diagnostics.WarnOnce(
+                "point-pipeline-without-size",
+                $"A point pipeline draws through a {(mesh is not null ? "mesh" : "domain")} program that writes no point size " +
+                $"(vs=0x{vertexModule.Hash:X16}): Apple GPUs draw no pixels for it (counted in point_pipelines_without_size).");
+        }
+
         Interlocked.Increment(ref _pipelineCreations);
         var entry = new MetalPipelineEntry
         {
@@ -996,6 +1069,7 @@ internal sealed partial class MetalRenderHost
             DepthClipMode = parameters.DepthClipEnable ? Mtl.DepthClipModeClip : Mtl.DepthClipModeClamp,
             FillMode = FillModeOf(parameters.PolygonMode),
             Rewrite = PrimitiveRewriteOf(parameters, mesh is not null || compiled.RectangleStates is not null),
+            PointForm = UsesPointForm(description, vertexModule, mesh, rectangleList),
             Topology = parameters.Topology,
             StaticParameters = parameters,
             HasDepth = depthFormatOf(description) != MtlFormat.Invalid,
@@ -1071,6 +1145,7 @@ internal sealed partial class MetalRenderHost
 
         nint state;
         vertexLayout = null;
+        var pointForm = UsesPointForm(description, vertexModule, mesh, rectangleList);
         try
         {
             if (mesh is null)
@@ -1079,6 +1154,7 @@ internal sealed partial class MetalRenderHost
                     descriptor,
                     MetalNative.Selector("setVertexFunction:"),
                     rectangleList ? RequireRectangleFunction(vertexModule)
+                    : pointForm ? RequirePointFunction(vertexModule)
                     : bufferWords is { VertexFunction: not 0 } ? bufferWords.VertexFunction
                     : vertexModule.Function);
                 MetalV2Native.SendVoidValue(
@@ -1121,7 +1197,7 @@ internal sealed partial class MetalRenderHost
                 MetalV2Native.SendVoidValue(
                     descriptor,
                     MetalNative.Selector("setInputPrimitiveTopology:"),
-                    MetalV2Formats.TopologyClass(parameters.Topology));
+                    DrawsPoints(parameters) ? 1u : MetalV2Formats.TopologyClass(parameters.Topology));
             }
 
             // The library the fragment function comes from: a remapped pixel function is another
@@ -1232,7 +1308,7 @@ internal sealed partial class MetalRenderHost
             {
                 shareKey = PipelineStateKeyOf(
                     description,
-                    rectangleList ? vertexModule.RectangleSourceKey : vertexModule.SourceKey,
+                    rectangleList ? vertexModule.RectangleSourceKey : pointForm ? vertexModule.PointSourceKey : vertexModule.SourceKey,
                     pixelModule?.SourceKey,
                     vertexModule.Shader.WritesLayer || vertexModule.Shader.WritesViewportIndex,
                     rectangleList,
@@ -1252,7 +1328,9 @@ internal sealed partial class MetalRenderHost
             using var runtime = bufferWords is null ? MetalCompileScheduler.Shared.Runtime() : default;
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var archive = MetalBinaryArchive.For(_device);
-            var vertexArchiveKey = rectangleList ? vertexModule.RectangleArchiveKey : vertexModule.ArchiveKey;
+            var vertexArchiveKey = rectangleList ? vertexModule.RectangleArchiveKey
+                : pointForm ? vertexModule.PointArchiveKey
+                : vertexModule.ArchiveKey;
             // The same library makes two pipelines, with the counters and without, so the pair
             // the archive lists them under tells them apart.
             var pixelArchiveKey = pixelModule is null
@@ -1412,7 +1490,7 @@ internal sealed partial class MetalRenderHost
             .Add(rectangleList)
             .Add(rectangleList ? controlPointIndexType : 0)
             .Add(Math.Max(parameters.Samples, 1))
-            .Add(layered ? MetalV2Formats.TopologyClass(parameters.Topology) : ulong.MaxValue)
+            .Add(layered ? (DrawsPoints(parameters) ? 1u : MetalV2Formats.TopologyClass(parameters.Topology)) : ulong.MaxValue)
             .Add(parameters.AlphaToCoverageEnable)
             .Add(description.Rendering.ColorCount);
         for (var index = 0; index < description.Rendering.ColorCount; index++)
@@ -2556,6 +2634,12 @@ internal sealed partial class MetalRenderHost
             {
                 MetalNative.SendVoid(module.RectangleFunction, SelRelease);
                 ReleaseLibrary(module.RectangleLibrary);
+            }
+
+            if (module.PointFunction != 0)
+            {
+                MetalNative.SendVoid(module.PointFunction, SelRelease);
+                ReleaseLibrary(module.PointLibrary);
             }
 
             ReleaseRemappedFunctions(module);

@@ -796,6 +796,8 @@ internal sealed partial class MetalRenderHost
                 native[0] &= ~(0x7u << 12);
             }
 
+            // A heap S# is chosen at run time, so no program is specialized to reduce it.
+            NoteSamplerReduction(new SamplerDescriptorWords(native), integerView: false, shaderReduction: 0);
             if (GetSampler(new SamplerDescriptorWords(native), integerView: false, out var found) != 0 && found != 0)
             {
                 resourceId = found;

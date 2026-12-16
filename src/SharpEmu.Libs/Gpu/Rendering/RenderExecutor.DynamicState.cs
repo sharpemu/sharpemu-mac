@@ -197,13 +197,20 @@ public sealed partial class RenderExecutor
             depthState.FrontOperations,
             depthState.BackOperations,
             depthClampMin,
-            depthClampMax);
+            depthClampMax,
+            PointPixels(context.PointSize >> 16),
+            PointPixels(context.PointSize & 0xFFFFu),
+            PointPixels(context.PointMinMax & 0xFFFFu),
+            PointPixels(context.PointMinMax >> 16));
         if (ScissorTrace.Instance is { Active: true } trace)
             trace.Draw(banks, submitId, packetAddress, framebufferWidth, framebufferHeight,
                 state.ColorCount > 0 ? state.Colors[0].Resolution.BaseAddress : 0,
                 state.Depth.HasTarget ? state.Depth.Target.Target.DepthAddress : 0, in dynamicState);
         return dynamicState;
     }
+
+    // A PA_SU_POINT_SIZE / PA_SU_POINT_MINMAX field (a half size in 12.4 fixed point) as a full size in pixels: 8 is 1 pixel.
+    internal static float PointPixels(uint halfSize12p4) => (halfSize12p4 & 0xFFFFu) / 8f;
 
     private static void CollectBlendConstantSources(ContextRegisters context, in ColorTargetState target,
         uint guestMask, uint exportMasks, Span<byte> sources)

@@ -140,6 +140,57 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         AssertCompiles(shader);
     }
 
+    // ---- point form (Gen5MslPointSize) ----
+
+    [Fact]
+    public void ThePointFormOfAProgramWithoutASizeWritesTheRegisterSize()
+    {
+        var shader = CompileVertex(0);
+        var before = shader.Source;
+        Assert.False(Gen5MslPointSize.ExportsPointSize(shader));
+        var source = Gen5MslPointSize.BuildSource(shader);
+
+        // The program's own MSL, which every other pipeline compiles, is untouched.
+        Assert.Equal(before, shader.Source);
+        Assert.DoesNotContain("[[point_size]]", before);
+        Assert.Contains("float sharpemu_point_size [[point_size]];", source);
+        Assert.Contains("static inline Gen5VsOut gen5_vs_point_guest(", source);
+        Assert.DoesNotContain($"vertex Gen5VsOut {shader.EntryPoint}(", source);
+        Assert.Contains($"vertex Gen5VsOut {Gen5MslPointSize.EntryPoint}(", source);
+        Assert.Contains($"constant float4& sharpemu_point_state [[buffer({Gen5MslPointSize.PointStateBufferIndex})]])", source);
+        Assert.Contains("sharpemu_point_out.sharpemu_point_size = sharpemu_point_state.x;", source);
+        AssertCompiles(shader with { Source = source, EntryPoint = Gen5MslPointSize.EntryPoint });
+    }
+
+    [Fact]
+    public void ThePointFormOfAProgramWithASizeClampsItToTheRegisterRange()
+    {
+        var shader = CompileVertex(MiscVector | UseVertexPointSize, (Pos1, 0x1, [Vector(30), Vector(30), Vector(30), Vector(30)]));
+        Assert.True(Gen5MslPointSize.ExportsPointSize(shader));
+        var source = Gen5MslPointSize.BuildSource(shader);
+
+        // One point-size field: the program's own.
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(source, @"\[\[point_size\]\]"));
+        Assert.Contains(
+            "sharpemu_point_out.sharpemu_point_size = clamp(sharpemu_point_out.sharpemu_point_size, sharpemu_point_state.y, sharpemu_point_state.z);",
+            source);
+        AssertCompiles(shader with { Source = source, EntryPoint = Gen5MslPointSize.EntryPoint });
+    }
+
+    // The point form is a separate library: the translation every non-point pipeline compiles (and the shader caches
+    // hold) is byte-identical to the one before point pipelines existed. Golden digest of a fixture program's MSL,
+    // taken from the translator at the base of the port (13a3d9369).
+    [Fact]
+    public void TheTranslatedVertexProgramIsByteIdenticalForNonPointPipelines()
+    {
+        var shader = CompileVertex(ClipDistance0, (Pos1, 0x1, [Vector(30), Vector(30), Vector(30), Vector(30)]));
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(shader.Source)));
+        output.WriteLine(digest);
+        Assert.Equal(PinnedVertexDigest, digest);
+    }
+
+    private const string PinnedVertexDigest = "975BF335FFC3766D3C7D8B768493BCE28C000F35B1BA293102542C4A2F961232";
+
     // ---- device ----
 
     [Fact]
