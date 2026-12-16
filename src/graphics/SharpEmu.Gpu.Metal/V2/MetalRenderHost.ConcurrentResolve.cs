@@ -1378,7 +1378,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         if (ConcurrentWordLines && (address & 3) == 0 &&
             (assumptions.IsCleanPage(ConcurrentQuery.Word, address & ~(ConcurrentPageBytes - 1)) ||
              (ConcurrentOwnedLines && assumptions.LineOwned(ConcurrentQuery.Word, line) == false)) &&
-            _backing.TryReadBacking(line, assumptions.WordLineBytes))
+            TryReadBackingLine(line, assumptions.WordLineBytes))
         {
             assumptions.WordLine = line;
             word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
@@ -1394,6 +1394,13 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
         word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
         return true;
+    }
+
+    // A word line read around a word asked for: a miss is the word's to report, with the line (GuestReadContext.LineFill).
+    private bool TryReadBackingLine(ulong line, Span<byte> bytes)
+    {
+        using var fill = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterLineFill();
+        return _backing.TryReadBacking(line, bytes);
     }
 
     // The worker's pending query retires completed records, which only the worker may do: off it, a

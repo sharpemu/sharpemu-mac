@@ -74,7 +74,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		if (IsAgcStubImport(nid))
 		{
 			return !AgcExports.PacketStubsBlockedByTracing && IsAgcStubAllowed(nid, AgcPacketStubsEnabled, AgcPatchStubsEnabled, _moduleManager)
-				? EmitGuestAgcStub(nid, fallbackTrampoline)
+				? EmitGuestAgcStub(nid, fallbackTrampoline, _agcNativeWriterRecord)
 				: null;
 		}
 

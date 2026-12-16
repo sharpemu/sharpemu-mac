@@ -211,7 +211,9 @@ public sealed class ReadProofTests
             var snapshot = Materialize(plan, inputs);
             var proof = ResourceMaterializer.ReadProofOf(snapshot);
             Assert.NotNull(proof);
-            Assert.Equal([0ul, 4ul, 8ul, 12ul], proof!.Unreadable);
+            // Each recorded as read through a null base (MaterializationProgram.ReadProof.NullBaseUnreadable).
+            const ulong Null = MaterializationProgram.ReadProof.NullBaseUnreadable;
+            Assert.Equal([Null | 0ul, Null | 4ul, Null | 8ul, Null | 12ul], proof!.Unreadable);
             Assert.Empty(proof.Addresses);
             Assert.True(ResourceMaterializer.RevalidateFast(snapshot));
             Assert.Equal(ResourceMaterializer.FastRevalidation.Current, ResourceMaterializer.RevalidateOrRebuildFast(snapshot, out _));
@@ -221,6 +223,53 @@ public sealed class ReadProofTests
             _ = ResourceMaterializer.TakeReadProofReport();
             Assert.False(ResourceMaterializer.RevalidateFast(snapshot));
             Assert.Equal(1, Counter(ResourceMaterializer.TakeReadProofReport(), "changed"));
+            return 0;
+        });
+    }
+
+    // The tester's split-mode log (Astro Bot): a draw's proof read the words of a null table pointer again at every
+    // revalidation, each a failed-read warning. Through a null base those reads are marked as such (GuestReadContext.
+    // NullBase), at the evaluation and again at the proof's recheck, which also names its reader and shader; a read
+    // through a real base is not marked.
+    [Fact]
+    public void ReadsThroughANullBaseAreMarkedAtTheEvaluationAndAtTheProofsRecheck()
+    {
+        WithMode(ResourceMaterializer.ReadProofMode.On, () =>
+        {
+            SharpEmu.HLE.GuestMemory.GuestReadContext.Reset();
+            var (plan, memory, comparer, _) = Setup();
+            var reads = new List<(ulong Address, bool NullBase, string? Reader, ulong Shader)>();
+            GuestWordReader read = (ulong address, out uint word) =>
+            {
+                reads.Add((address, SharpEmu.HLE.GuestMemory.GuestReadContext.NullBase, SharpEmu.HLE.GuestMemory.GuestReadContext.Reader,
+                    SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderHash));
+                word = 0;
+                return address >= memory.Base && memory.Read(address, out word);
+            };
+            var inputs = new ResourceRuntimeInputs { ReadMemory = read, CompareGuestWords = comparer.Compare, UserData = new uint[] { 0, 0, 0, 0 } };
+            var snapshot = Materialize(plan, inputs);
+            Assert.Equal([0ul, 4ul, 8ul, 12ul], reads.Select(entry => entry.Address));
+            Assert.All(reads, entry => Assert.True(entry.NullBase));
+            Assert.False(SharpEmu.HLE.GuestMemory.GuestReadContext.NullBase);
+
+            reads.Clear();
+            Assert.True(ResourceMaterializer.RevalidateFast(snapshot));
+            Assert.Equal([0ul, 4ul, 8ul, 12ul], reads.Select(entry => entry.Address));
+            Assert.All(reads, entry =>
+            {
+                Assert.True(entry.NullBase);
+                Assert.Equal("read-proof-unreadable", entry.Reader);
+                Assert.Equal(Hash, entry.Shader);
+            });
+            Assert.Null(SharpEmu.HLE.GuestMemory.GuestReadContext.Reader);
+            Assert.False(SharpEmu.HLE.GuestMemory.GuestReadContext.NullBase);
+
+            // A real table pointer: its V# words are read unmarked.
+            reads.Clear();
+            var real = new ResourceRuntimeInputs { ReadMemory = read, CompareGuestWords = comparer.Compare, UserData = new uint[] { 0x1000, 0, 0, 0 } };
+            Materialize(plan, real);
+            Assert.Contains(reads, entry => entry.Address == 0x1000);
+            Assert.All(reads, entry => Assert.False(entry.NullBase));
             return 0;
         });
     }

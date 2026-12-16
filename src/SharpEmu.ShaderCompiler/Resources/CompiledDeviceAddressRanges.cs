@@ -555,7 +555,7 @@ internal sealed class CompiledDeviceAddressRanges
         }
 
         var reader = state.Reader;
-        if (reader is null || !reader(address, out var word))
+        if (reader is null || !RuntimeValueEvaluator.ReadThroughBase(reader, address, baseAddress, out var word))
         {
             // As in the evaluator: a null base, or an absolute address the shader carries that nothing maps, reads zero.
             return (baseAddress & ~3ul) == 0 || (absolute && reader is not null && !state.ReadsClean);

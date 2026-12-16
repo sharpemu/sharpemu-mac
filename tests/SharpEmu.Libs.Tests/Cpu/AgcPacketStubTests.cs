@@ -972,6 +972,200 @@ public sealed unsafe class AgcPacketStubTests
         }
     }
 
+    // The record a cursor-advancing stub makes when the backend arms it: exactly the instructions of
+    // AgcExports.NoteNativeWriter, inserted before the fast path's ret. Decoded, so it runs on any host.
+    [Fact]
+    public void TheWriterRecordIsTheTableStoreOfTheCallingThreadsTlsBaseBeforeTheFastPathReturns()
+    {
+        var record = new AgcNativeWriterRecord(unchecked((nint)0x0000_1234_5678_9000L), 0x10F, DirectExecutionBackend.GuestTlsBlockLoad.GsIndexedKeys);
+        var assembler = new Iced.Intel.Assembler(64);
+        DirectExecutionBackend.EmitAgcNativeWriterRecord(assembler, record);
+        var snippet = DirectExecutionBackend.AssembleGuestStub(assembler);
+        var decoder = Iced.Intel.Decoder.Create(64, snippet.ToArray());
+        var formatter = new Iced.Intel.IntelFormatter();
+        formatter.Options.HexPrefix = "0x";
+        formatter.Options.HexSuffix = null;
+        formatter.Options.UppercaseHex = false;
+        var lines = new List<string>();
+        while (decoder.IP < (ulong)snippet.Count)
+        {
+            var output = new Iced.Intel.StringOutput();
+            formatter.Format(decoder.Decode(), output);
+            lines.Add(output.ToStringAndReset());
+        }
+
+        Assert.Equal(
+            new[]
+            {
+                "mov r11,0x9e3779b97f4a7c15", "imul r11,rdi", "shr r11,0x38", "shl r11,6", "mov r10,0x123456789000", "add r11,r10",
+                "mov r10,gs:[0x878]", "mov [r11],rdi", "mov [r11+8],r10",
+            },
+            lines);
+        Assert.Equal(AgcExports.NativeWriterHashMultiplier, 0x9E3779B97F4A7C15UL);
+        Assert.Equal(56, AgcExports.NativeWriterHashShift);
+        Assert.Equal(6, AgcExports.NativeWriterSlotShift);
+
+        foreach (var (with, without) in new[]
+        {
+            (DirectExecutionBackend.EmitGuestAgcPacketStub(PacketSpec("pFLArOT53+w"), 0x1000, record), DirectExecutionBackend.EmitGuestAgcPacketStub(PacketSpec("pFLArOT53+w"), 0x1000)),
+            (DirectExecutionBackend.EmitGuestAgcPacketStub(PacketSpec("q88lQ+GP5Yk"), 0x1000, record), DirectExecutionBackend.EmitGuestAgcPacketStub(PacketSpec("q88lQ+GP5Yk"), 0x1000)),
+            (DirectExecutionBackend.EmitGuestAgcShRegisterRangeStub(0x1000, record),
+                DirectExecutionBackend.EmitGuestAgcShRegisterRangeStub(0x1000)),
+            // Through the import dispatcher: sceAgcCbSetShRegisterRangeDirect and sceAgcCbSetShRegistersDirect get the record.
+            (DirectExecutionBackend.EmitGuestAgcStub("n2fD4A+pb+g", 0x1000, record), DirectExecutionBackend.EmitGuestAgcStub("n2fD4A+pb+g", 0x1000)),
+            (DirectExecutionBackend.EmitGuestAgcStub("UZbQjYAwwXM", 0x1000, record), DirectExecutionBackend.EmitGuestAgcStub("UZbQjYAwwXM", 0x1000)),
+            (DirectExecutionBackend.EmitGuestAgcShRegistersStub(0x1000, record), DirectExecutionBackend.EmitGuestAgcShRegistersStub(0x1000)),
+        })
+        {
+            // Every ret of the stub is preceded by the record, with no store into memory between them: the record
+            // comes after the stub's last store, the cursor's included. The assembler may widen a short branch over
+            // it, so the stub grows by at least the records.
+            Assert.Equal(CountRets(without), CountRets(with));
+            Assert.True(with.Count - without.Count >= CountRets(without) * snippet.Count);
+            Assert.True(CountRecordsBeforeRet(with, snippet) == CountRets(without), "a fast path returns without the record");
+        }
+    }
+
+    // On an x64 Mac the stubs run: each cursor-advancing stub leaves (buffer, this thread's TLS slot value) in the
+    // buffer's table slot, the slot AgcExports reads for a marker.
+    [Fact]
+    public void ACursorAdvancingStubRecordsItsBufferAndTheCallingThreadInTheWriterTable()
+    {
+        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        var platform = DirectExecutionPlatform.Current;
+        var key = platform.AllocateTlsSlot();
+        Assert.NotEqual(uint.MaxValue, key);
+        try
+        {
+            const long tlsBase = 0x0000_7ABC_DEF0_1000;
+            Assert.True(platform.SetTlsValue(key, (nint)tlsBase));
+            var record = new AgcNativeWriterRecord(AgcExports.NativeWriterTable, key, DirectExecutionBackend.GuestTlsBlockLoad.GsIndexedKeys);
+            // A register value of TableArgument stands for the table at +0xC00 in the case's own block.
+            const ulong TableArgument = ulong.MaxValue;
+            var cases = new (Func<nint, List<byte>> Emit, ulong Rsi, ulong Rdx, ulong Rcx, uint SecondOffset, uint FirstPayloadDword)[]
+            {
+                (fallback => DirectExecutionBackend.EmitGuestAgcPacketStub(PacketSpec("pFLArOT53+w"), fallback, record), 0x0000_0001_0000_0010, 0, 0, 0x11, 0),
+                // A null source: the payload is reserved, nothing copied.
+                (fallback => DirectExecutionBackend.EmitGuestAgcShRegisterRangeStub(fallback, record), 0x10, 0, 4, 0x11, 0),
+                // A source: the record comes after the copy loop, whose last store is the payload's.
+                (fallback => DirectExecutionBackend.EmitGuestAgcShRegisterRangeStub(fallback, record), 0x10, TableArgument, 4, 0x11, 0x10),
+                // One run, and two runs (two SET_SH_REG packets).
+                (fallback => DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback, record), TableArgument, 2, 0, 0x11, 0),
+                (fallback => DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback, record), TableArgument, 2, 0, 0x30, 0),
+            };
+            foreach (var (emit, rsi, rdx, rcx, secondOffset, firstPayloadDword) in cases)
+            {
+                using var harness = new StubHarness(emit, echoArguments: false);
+                var memory = (byte*)NativeMemory.AlignedAlloc(BlockBytes, 64);
+                try
+                {
+                    NativeMemory.Clear(memory, BlockBytes);
+                    var buffer = (ulong)memory;
+                    *(ulong*)(memory + 0x10) = buffer + PacketOffset;
+                    *(ulong*)(memory + 0x18) = buffer + 0x800;
+                    // The table at +0xC00: ShRegisters pairs (offset 0x10, then secondOffset), or the range's
+                    // source values (0x10, 0, secondOffset, 0).
+                    *(uint*)(memory + 0xC00) = 0x10;
+                    *(uint*)(memory + 0xC08) = secondOffset;
+                    var table = buffer + 0xC00;
+                    var slot = AgcExports.NativeWriterTable + (AgcExports.NativeWriterSlotIndex(buffer) << AgcExports.NativeWriterSlotShift);
+                    Marshal.WriteInt64(slot, 0);
+                    Assert.NotEqual(Sentinel, harness.Call(buffer, rsi == TableArgument ? table : rsi, rdx == TableArgument ? table : rdx, rcx, 0));
+                    Assert.NotEqual(buffer + PacketOffset, *(ulong*)(memory + 0x10));
+                    if (firstPayloadDword != 0)
+                    {
+                        // The range packet's payload follows the marker (2 dwords), the header and the offset.
+                        Assert.Equal(firstPayloadDword, *(uint*)(memory + PacketOffset + 16));
+                    }
+
+                    Assert.Equal(buffer, (ulong)Marshal.ReadInt64(slot));
+                    Assert.Equal((ulong)tlsBase, (ulong)Marshal.ReadInt64(slot, 8));
+                    Marshal.WriteInt64(slot, 0);
+                }
+                finally
+                {
+                    NativeMemory.AlignedFree(memory);
+                }
+            }
+        }
+        finally
+        {
+            platform.FreeTlsSlot(key);
+        }
+    }
+
+    private static AgcPacketStubSpec PacketSpec(string nid)
+    {
+        Assert.True(AgcExports.TryGetPacketStubSpec(nid, out var spec));
+        return spec;
+    }
+
+    private static int CountRets(List<byte> code)
+    {
+        var decoder = Iced.Intel.Decoder.Create(64, code.ToArray());
+        var count = 0;
+        while (decoder.IP < (ulong)code.Count)
+        {
+            var instruction = decoder.Decode();
+            if (instruction.Mnemonic == Iced.Intel.Mnemonic.Ret)
+            {
+                count++;
+            }
+            else if (instruction.Mnemonic == Iced.Intel.Mnemonic.Jmp && instruction.Op0Kind == Iced.Intel.OpKind.Memory)
+            {
+                break; // the fallback jmp [rip+0] and its 8-byte target end the code
+            }
+        }
+
+        return count;
+    }
+
+    private static int CountRecordsBeforeRet(List<byte> code, List<byte> snippet)
+    {
+        var decoder = Iced.Intel.Decoder.Create(64, code.ToArray());
+        var count = 0;
+        while (decoder.IP < (ulong)code.Count)
+        {
+            var start = (int)decoder.IP;
+            var instruction = decoder.Decode();
+            if (instruction.Mnemonic == Iced.Intel.Mnemonic.Jmp && instruction.Op0Kind == Iced.Intel.OpKind.Memory)
+            {
+                break;
+            }
+
+            if (instruction.Mnemonic != Iced.Intel.Mnemonic.Ret)
+            {
+                continue;
+            }
+
+            // The ShRegisters stub drops its table snapshot (mov rsp, rdx) between the record and the ret; nothing in
+            // that gap may store into memory, or the record would precede a store a marker must not overtake.
+            for (var back = 0; back <= 8 && start - back - snippet.Count >= 0; back++)
+            {
+                if (code.Skip(start - back - snippet.Count).Take(snippet.Count).SequenceEqual(snippet))
+                {
+                    var gap = Iced.Intel.Decoder.Create(64, code.Skip(start - back).Take(back).ToArray());
+                    var storesInGap = false;
+                    while (gap.IP < (ulong)back)
+                    {
+                        var between = gap.Decode();
+                        storesInGap |= between.Op0Kind == Iced.Intel.OpKind.Memory || between.Mnemonic == Iced.Intel.Mnemonic.Push;
+                    }
+
+                    Assert.False(storesInGap, "a store sits between the writer record and the ret");
+                    count++;
+                    break;
+                }
+            }
+        }
+
+        return count;
+    }
+
     private sealed class StubHarness : IDisposable
     {
         private const int FallbackOffset = 0x100;
