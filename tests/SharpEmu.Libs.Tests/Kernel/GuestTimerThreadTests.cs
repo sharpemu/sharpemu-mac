@@ -66,22 +66,35 @@ public sealed class GuestTimerThreadTests
     [Fact]
     public void ChangeLaterSkipsTheOldDeadline()
     {
+        // The timer thread is held in a callback while the timer is armed and moved later, so a test thread that stalls
+        // past the old deadline between the two calls cannot let it fire first: when the thread is released, the old
+        // deadline is due and must be skipped. Timers on one thread fire in deadline order, so the marker, due after the
+        // new deadline, shows that no second firing is still to come.
         var thread = new GuestTimerThread("test timers");
-        var start = System.Diagnostics.Stopwatch.GetTimestamp();
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        thread.Schedule(0, () =>
+        {
+            held.Set();
+            release.Wait();
+        });
+        Assert.True(held.Wait(Wait));
         long firedAt = 0;
         var fired = 0;
-        using var signal = new ManualResetEventSlim();
         var timer = thread.Schedule(5_000_000, () =>
         {
-            firedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            Volatile.Write(ref firedAt, System.Diagnostics.Stopwatch.GetTimestamp());
             Interlocked.Increment(ref fired);
-            signal.Set();
         });
-        timer.Change(80_000_000);
-        Assert.True(signal.Wait(Wait));
-        Thread.Sleep(30);
+        var before = System.Diagnostics.Stopwatch.GetTimestamp();
+        Assert.True(timer.Change(80_000_000));
+        using var marker = new ManualResetEventSlim();
+        thread.Schedule(120_000_000, marker.Set);
+        release.Set();
+
+        Assert.True(marker.Wait(Wait));
         Assert.Equal(1, Volatile.Read(ref fired));
-        Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(start, firedAt) >= TimeSpan.FromMilliseconds(70));
+        Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(before, Volatile.Read(ref firedAt)) >= TimeSpan.FromMilliseconds(80));
     }
 
     [Fact]

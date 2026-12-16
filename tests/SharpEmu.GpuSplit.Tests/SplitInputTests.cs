@@ -84,6 +84,7 @@ public sealed class SplitInputTests
 
         sink.AddMotion(3, -1, eventTime - 10);
         Wait.Until(() => split.Session.Input.MotionTaken == 1, "the first record");
+        Wait.Until(() => Interlocked.Read(ref sink.MotionRecordsSent) == 1, "the first record counted as sent");
         // Within the rate limit: summed, held back.
         sink.AddMotion(2, 4, eventTime - 5);
         sink.AddMotion(1.5f, 0.5f, eventTime);
@@ -97,6 +98,140 @@ public sealed class SplitInputTests
     }
 
     [MacOSFact]
+    public void AWishWaitingOnAFullRingHoldsNoOtherCallerReachesBAndTheNewestWishArrivesLast()
+    {
+        using var split = new InProcessSplit();
+        var input = split.Session.Input;
+        var sink = split.Host.InputWindowSink;
+        try
+        {
+            LiveInputSettings.Apply(Settings(immersiveMouse: false), sendToLauncher: false);
+            HostWindowInput.SetFocused(true);
+            input.Start();
+            // Start sends the first wish (released); count from after it.
+            Fence(split);
+            var wanted = Interlocked.Read(ref sink.CaptureWantedTaken);
+            var released = Interlocked.Read(ref sink.CaptureReleasedTaken);
+
+            Thread first;
+            // Holding the ring writer's gate is what a full ring looks like to a writer: its write waits.
+            lock (split.Session.Writer.Gate)
+            {
+                LiveInputSettings.Apply(Settings(immersiveMouse: true), sendToLauncher: false);
+                first = StartThread(input.Poll);
+                Wait.Until(() => IsWaiting(first), "the wish's write waiting on the ring");
+
+                // The menu thread's next polls, the capture state and Stop's lock are not held up by that write. The
+                // wishes made meanwhile (off, on, off) are superseded by the newest, which the writer sends next.
+                var second = StartThread(() =>
+                {
+                    foreach (var immersive in new[] { false, true, false })
+                    {
+                        LiveInputSettings.Apply(Settings(immersiveMouse: immersive), sendToLauncher: false);
+                        input.Poll();
+                        _ = input.Captured;
+                    }
+                });
+                Wait.Until(() => !second.IsAlive, "more polls while the first write waits");
+            }
+
+            first.Join();
+            Fence(split);
+            // The wish taken for the waiting write reached B (one "wanted"), then the newest (one "released"); the
+            // wishes made while it waited were not written one by one.
+            Assert.Equal(wanted + 1, Interlocked.Read(ref sink.CaptureWantedTaken));
+            Assert.Equal(released + 1, Interlocked.Read(ref sink.CaptureReleasedTaken));
+            Assert.False(sink.GameWantsCapture);
+        }
+        finally
+        {
+            input.Stop();
+            LiveInputSettings.Apply(new InputSettings(), sendToLauncher: false);
+        }
+    }
+
+    [MacOSFact]
+    public void TheWindowThreadNeverWaitsOnAFullRingAndTheMotionMeanwhileArrivesSummedOnce()
+    {
+        using var split = new InProcessSplit();
+        var sink = split.Host.InputWindowSink;
+        long now = 1_000_000;
+        sink.Clock = () => Interlocked.Read(ref now);
+        var eventTime = Stopwatch.GetTimestamp();
+
+        // Holding the ring writer's gate is what a full ring (or another writer waiting on one) looks like.
+        lock (split.Host.Writer.Gate)
+        {
+            // The first motion with no write in progress: the window thread hands it over and returns.
+            var window = StartThread(() => sink.AddMotion(3, -1, eventTime - 10));
+            Wait.Until(() => !window.IsAlive, "the window thread back from the first motion while the ring is full");
+            Wait.Until(() => sink.LastMotion.EventCount == 1, "the first record taken for the ring");
+
+            // More events past the rate limit, and a window pass with a controller to announce, while that record waits.
+            Interlocked.Add(ref now, SplitInputWindow.MotionIntervalTicks);
+            window = StartThread(() =>
+            {
+                sink.AddMotion(2, 4, eventTime - 5);
+                sink.AddMotion(1, 2, eventTime);
+                sink.Poll(0);
+            });
+            Wait.Until(() => !window.IsAlive, "the window thread back from more motion while the ring is full");
+            Assert.Equal(0, Interlocked.Read(ref sink.MotionRecordsSent));
+        }
+
+        Wait.Until(() => Interlocked.Read(ref sink.MotionRecordsSent) == 2, "both motion records once the ring has room");
+        Wait.Until(() => split.Session.Input.MotionTaken == 2, "both motion records in the guest process");
+        var summed = sink.LastMotion;
+        Assert.Equal((3f, 6f, 2u), (summed.CountsX, summed.CountsY, summed.EventCount));
+        Assert.Equal(0, split.Session.Input.MotionRejected);
+    }
+
+    [MacOSFact]
+    public void RecordsArrivingAfterStopReachNeitherMouseLookNorTheControllerSettings()
+    {
+        using var split = new InProcessSplit();
+        var sink = split.Host.InputWindowSink;
+        var input = split.Session.Input;
+        try
+        {
+            input.Start();
+            input.Stop();
+
+            sink.AddMotion(3, -1, Stopwatch.GetTimestamp());
+            Wait.Until(() => input.MotionTaken + Interlocked.Read(ref input.LateRecords) == 1, "the motion record");
+            Assert.Equal(0, input.MotionTaken);
+
+            LiveInputSettings.SetActiveController("4743000000000000000000000000ab01", "DualSense");
+            sink.Poll(0);
+            Wait.Until(() => input.ControllerTaken + Interlocked.Read(ref input.LateRecords) == 2, "the controller notice");
+            Assert.Equal(0, input.ControllerTaken);
+        }
+        finally
+        {
+            LiveInputSettings.SetActiveController(null, null);
+            LiveInputSettings.Apply(new InputSettings(), sendToLauncher: false);
+        }
+    }
+
+    // B reads its ring in order: once a settings record written after them is applied, every record before it was too.
+    private static void Fence(InProcessSplit split)
+    {
+        var sink = split.Host.InputWindowSink;
+        var applied = Interlocked.Read(ref sink.SettingsApplied);
+        split.Session.Input.SendSettings(LiveInputSettings.Current);
+        Wait.Until(() => Interlocked.Read(ref sink.SettingsApplied) == applied + 1, "a record after the earlier ones");
+    }
+
+    private static Thread StartThread(Action action)
+    {
+        var thread = new Thread(() => action()) { IsBackground = true };
+        thread.Start();
+        return thread;
+    }
+
+    private static bool IsWaiting(Thread thread) => (thread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0;
+
+    [MacOSFact]
     public void TheControllerBReadsIsAnnouncedOnceAndOnEveryChange()
     {
         using var split = new InProcessSplit();
@@ -107,13 +242,13 @@ public sealed class SplitInputTests
             sink.Poll(0);
             sink.Poll(0);
             Wait.Until(() => split.Session.Input.ControllerTaken == 1, "the controller in the guest process");
-            Assert.Equal(1, Interlocked.Read(ref sink.NoticesSent));
+            Assert.Equal(1, Interlocked.Read(ref sink.NoticesQueued));
 
             // Both sides share one LiveInputSettings here, so the guest side's take has replaced the controller with
             // the cleaned name it was sent. That is the controller already announced, not a change.
             Assert.Equal("DualSense Wireless", LiveInputSettings.Controller!.Name);
             sink.Poll(0);
-            Assert.Equal(1, Interlocked.Read(ref sink.NoticesSent));
+            Assert.Equal(1, Interlocked.Read(ref sink.NoticesQueued));
             Assert.Equal(1, split.Session.Input.ControllerTaken);
 
             LiveInputSettings.SetActiveController(null, null);

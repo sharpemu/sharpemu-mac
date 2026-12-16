@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE;
+using SharpEmu.HLE.FileSystem;
 using SharpEmu.Libs.Kernel;
 using Xunit;
 
@@ -20,6 +21,7 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
     private const ulong FsBase = MemoryBase + 0x2000;
     private const int Erofs = 30;
     private const int StatModeOffset = 8;
+    private const int DefaultRegularMode = 0x1A4;
     private const ulong StatfsFlagsOffset = 8;
 
     private readonly string _identity = Guid.NewGuid().ToString("N");
@@ -82,6 +84,7 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         }
 
         var hostPath = CreateFile("SAVE.DAT");
+        File.SetUnixFileMode(hostPath, (UnixFileMode)0x1A4);
         KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
         var fd = Open("SAVE.DAT", 0x2);
 
@@ -89,6 +92,8 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
 
         var host = File.GetUnixFileMode(hostPath);
         Assert.False(host.HasFlag(UnixFileMode.SetUser) || host.HasFlag(UnixFileMode.SetGroup) || host.HasFlag(UnixFileMode.StickyBit));
+        // Group and other keep the host's r--; the guest's write and execute bits never reach them.
+        Assert.Equal(0x1E4, (int)host);
         Assert.Equal(0xFFF, StatMode(fd) & 0xFFF);
         Assert.Equal(0, Close(fd));
     }
@@ -197,6 +202,368 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
 
         Assert.True(KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(file));
         Assert.Equal(File.Exists(respelled), KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(respelled));
+    }
+
+    [Fact]
+    public void AGuestModeBelongsToItsFileThroughRenamesAndANewFileAtTheOldNameStartsWithTheDefault()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(Path.Combine(_hostRoot, "DIR"));
+        CreateFile(Path.Combine("DIR", "SAVE.DAT"));
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var fd = Open("DIR/SAVE.DAT", 0x2);
+        Assert.Equal(0, Fchmod(fd, 0x124));
+        Assert.Equal(0, Close(fd));
+
+        // The mode moves with the file, and a new file under the old name is a different file.
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "DIR", "SAVE.DAT"), Path.Combine(_hostRoot, "DIR", "MOVED.DAT")));
+        CreateFile(Path.Combine("DIR", "SAVE.DAT"));
+        Assert.Equal(0x124, StatModeOf("DIR/MOVED.DAT"));
+        Assert.Equal(DefaultRegularMode, StatModeOf("DIR/SAVE.DAT"));
+
+        // Renaming a folder on the way keeps it too, and so does moving it back.
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "DIR"), Path.Combine(_hostRoot, "DIR2")));
+        Assert.Equal(0x124, StatModeOf("DIR2/MOVED.DAT"));
+        File.Delete(Path.Combine(_hostRoot, "DIR2", "SAVE.DAT"));
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "DIR2", "MOVED.DAT"), Path.Combine(_hostRoot, "DIR2", "SAVE.DAT")));
+        Assert.Equal(0x124, StatModeOf("DIR2/SAVE.DAT"));
+    }
+
+    [Fact]
+    public void AGuestModeIsFoundThroughAnotherSpellingOfTheNameWhereTheVolumeFoldsCase()
+    {
+        if (OperatingSystem.IsWindows() || !HostVolumeCase.FoldsAt(_hostRoot))
+        {
+            return;
+        }
+
+        CreateFile("save.dat");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var fd = Open("save.dat", 0x2);
+        Assert.Equal(0, Fchmod(fd, 0x100));
+        Assert.Equal(0, Close(fd));
+
+        Assert.Equal(0x100, StatModeOf("SAVE.DAT"));
+
+        // Renaming it to another case of its own name replaces nothing: the mode stays.
+        var count = GuestFileModes.Count;
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "save.dat"), Path.Combine(_hostRoot, "SAVE.DAT")));
+        Assert.Equal(count, GuestFileModes.Count);
+        Assert.Equal(0x100, StatModeOf("save.dat"));
+    }
+
+    [Fact]
+    public void AGuestModeIsForgottenWhenItsFileIsUnlinkedOrReplacedByARename()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CreateFile("GONE.DAT");
+        CreateFile("TARGET.DAT");
+        CreateFile("SOURCE.DAT");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var before = GuestFileModes.Count;
+        foreach (var name in new[] { "GONE.DAT", "TARGET.DAT" })
+        {
+            var fd = Open(name, 0x2);
+            Assert.Equal(0, Fchmod(fd, 0x100));
+            Assert.Equal(0, Close(fd));
+        }
+
+        Assert.Equal(before + 2, GuestFileModes.Count);
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/GONE.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelUnlink(_context));
+        Assert.Equal(before + 1, GuestFileModes.Count);
+
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "SOURCE.DAT"), Path.Combine(_hostRoot, "TARGET.DAT")));
+        Assert.Equal(before, GuestFileModes.Count);
+        Assert.Equal(DefaultRegularMode, StatModeOf("TARGET.DAT"));
+
+        Directory.CreateDirectory(Path.Combine(_hostRoot, "EMPTY"));
+        var directory = Open("EMPTY", 0x0);
+        Assert.Equal(0, Fchmod(directory, 0x1C0));
+        Assert.Equal(0, Close(directory));
+        Assert.Equal(before + 1, GuestFileModes.Count);
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/EMPTY");
+        _context[CpuRegister.Rdi] = PathAddress;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelRmdir(_context));
+        Assert.Equal(before, GuestFileModes.Count);
+    }
+
+    [Fact]
+    public void UnlinkingASymbolicLinkLeavesTheModeOfTheFileItNames()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var target = CreateFile("REAL.DAT");
+        File.CreateSymbolicLink(Path.Combine(_hostRoot, "LINK.DAT"), target);
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var fd = Open("REAL.DAT", 0x2);
+        Assert.Equal(0, Fchmod(fd, 0x100));
+        Assert.Equal(0, Close(fd));
+        var count = GuestFileModes.Count;
+
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/LINK.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelUnlink(_context));
+
+        Assert.Equal(count, GuestFileModes.Count);
+        Assert.Equal(0x100, StatModeOf("REAL.DAT"));
+    }
+
+    [Fact]
+    public void WithoutAHostFileIdentityAGuestModeIsKeptByPathAsBefore()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CreateFile("SAVE.DAT");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        // A host whose C library exports no stat call this code knows: no identity can be read.
+        var reader = GuestFileModes.ReadIdentity;
+        GuestFileModes.ReadIdentity = (string _, out HostFileIdentity identity) =>
+        {
+            identity = default;
+            return false;
+        };
+        try
+        {
+            var before = GuestFileModes.Count;
+            var fd = Open("SAVE.DAT", 0x2);
+            Assert.Equal(0, Fchmod(fd, 0x124));
+            Assert.Equal(0x124, StatMode(fd) & 0xFFF);
+            Assert.Equal(0, Close(fd));
+            Assert.Equal(before + 1, GuestFileModes.Count);
+            Assert.Equal(0x124, StatModeOf("SAVE.DAT"));
+
+            // The path key's limit: the guest's unlink drops it, and a new file at the name starts with the default.
+            _memory.WriteCString(PathAddress, $"{_mountPoint}/SAVE.DAT");
+            _context[CpuRegister.Rdi] = PathAddress;
+            Assert.Equal(0, KernelMemoryCompatExports.KernelUnlink(_context));
+            Assert.Equal(before, GuestFileModes.Count);
+            CreateFile("SAVE.DAT");
+            Assert.Equal(DefaultRegularMode, StatModeOf("SAVE.DAT"));
+        }
+        finally
+        {
+            GuestFileModes.ReadIdentity = reader;
+        }
+    }
+
+    [Fact]
+    public void ChmodByPathIsWhatStatReportsAndTheHostKeepsWhatTheEmulatorNeeds()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var hostPath = CreateFile("SAVE.DAT");
+        File.SetUnixFileMode(hostPath, (UnixFileMode)0x1A4);
+        Directory.CreateDirectory(Path.Combine(_hostRoot, "DIR"));
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+
+        Assert.Equal(0, Chmod("SAVE.DAT", 0x124));
+        Assert.Equal(0x124, StatModeOf("SAVE.DAT"));
+        Assert.Equal(0x180, (int)File.GetUnixFileMode(hostPath) & 0x180);
+
+        // The POSIX export, with the bits the host never takes.
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/SAVE.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        _context[CpuRegister.Rsi] = 0xFFF;
+        Assert.Equal(0, KernelMemoryCompatExports.PosixChmod(_context));
+        Assert.Equal(0UL, _context[CpuRegister.Rax]);
+        var host = File.GetUnixFileMode(hostPath);
+        Assert.False(host.HasFlag(UnixFileMode.SetUser) || host.HasFlag(UnixFileMode.SetGroup) || host.HasFlag(UnixFileMode.StickyBit));
+        Assert.Equal(0x24, (int)host & 0x3F);
+        Assert.Equal(0xFFF, StatModeOf("SAVE.DAT"));
+
+        // A directory keeps the owner's search bit on the host.
+        Assert.Equal(0, Chmod("DIR", 0));
+        Assert.Equal(0x1C0, (int)File.GetUnixFileMode(Path.Combine(_hostRoot, "DIR")) & 0x1C0);
+        Assert.Equal(0, StatModeOf("DIR"));
+    }
+
+    [Fact]
+    public void AGuestChmodOnlyNarrowsTheHostFilesGroupAndOtherBits()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var hostPath = CreateFile("SAVE.DAT");
+        File.SetUnixFileMode(hostPath, (UnixFileMode)0x1A4);
+        var directory = Path.Combine(_hostRoot, "DIR");
+        Directory.CreateDirectory(directory);
+        File.SetUnixFileMode(directory, (UnixFileMode)0x1ED);
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+
+        // 0777 on a 0644 file: group and other stay r--, nothing becomes writable by others.
+        Assert.Equal(0, Chmod("SAVE.DAT", 0x1FF));
+        Assert.Equal(0x1E4, (int)File.GetUnixFileMode(hostPath));
+        Assert.Equal(0x1FF, StatModeOf("SAVE.DAT"));
+
+        // 0600 narrows group and other to nothing.
+        Assert.Equal(0, Chmod("SAVE.DAT", 0x180));
+        Assert.Equal(0x180, (int)File.GetUnixFileMode(hostPath));
+        Assert.Equal(0x180, StatModeOf("SAVE.DAT"));
+
+        // A later 0644 does not widen them back: the ceiling is what the host file grants now.
+        Assert.Equal(0, Chmod("SAVE.DAT", 0x1A4));
+        Assert.Equal(0x180, (int)File.GetUnixFileMode(hostPath));
+        Assert.Equal(0x1A4, StatModeOf("SAVE.DAT"));
+
+        // fchmod goes through the same rule.
+        var fd = Open("SAVE.DAT", 0x2);
+        Assert.Equal(0, Fchmod(fd, 0x1FF));
+        Assert.Equal(0x1C0, (int)File.GetUnixFileMode(hostPath));
+        Assert.Equal(0, Close(fd));
+
+        // A 0755 directory given 0777 keeps r-x for group and other.
+        Assert.Equal(0, Chmod("DIR", 0x1FF));
+        Assert.Equal(0x1ED, (int)File.GetUnixFileMode(directory));
+    }
+
+    [Fact]
+    public void ChmodOnAReadOnlyMountIsErofsAndLeavesTheFileAlone()
+    {
+        var hostPath = CreateFile("DATA.BIN");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, readOnly: true);
+        var before = OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(hostPath);
+        var count = GuestFileModes.Count;
+
+        Assert.Equal(OrbisErrno.ToSceKernelError(Erofs), Chmod("DATA.BIN", 0));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(before, File.GetUnixFileMode(hostPath));
+        }
+
+        Assert.Equal(count, GuestFileModes.Count);
+        Assert.Equal(DefaultRegularMode, StatModeOf("DATA.BIN"));
+    }
+
+    [Fact]
+    public void ChmodUnderApp0IsErofsEvenWhenItsRootIsAWritableMount()
+    {
+        if (KernelMemoryCompatExports.IsApp0Writable)
+        {
+            return;
+        }
+
+        // The same read-only rule unlink, rmdir and mkdir use: /app0 is read-only whatever its host root says.
+        var hostPath = CreateFile("EBOOT.BIN");
+        var before = OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(hostPath);
+        KernelMemoryCompatExports.RegisterGuestPathMount("/app0", _hostRoot);
+        try
+        {
+            _memory.WriteCString(PathAddress, "/app0/EBOOT.BIN");
+            _context[CpuRegister.Rdi] = PathAddress;
+            _context[CpuRegister.Rsi] = 0;
+            Assert.Equal(OrbisErrno.ToSceKernelError(Erofs), KernelMemoryCompatExports.KernelChmod(_context));
+        }
+        finally
+        {
+            _ = KernelMemoryCompatExports.UnregisterGuestPathMount("/app0");
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(before, File.GetUnixFileMode(hostPath));
+        }
+    }
+
+    [Fact]
+    public void ChmodInAWritableMountInsideAReadOnlyMountsGuestPathIsErofsAsUnlinkIs()
+    {
+        // A writable mount at a guest path under a read-only mount: the path resolves through the writable one, but the
+        // guest path is under the read-only mount, which the other path mutators refuse with EROFS.
+        var innerMount = _mountPoint + "/inner";
+        var innerRoot = _hostRoot + "-inner";
+        Directory.CreateDirectory(innerRoot);
+        var hostPath = Path.Combine(innerRoot, "SAVE.DAT");
+        File.WriteAllBytes(hostPath, [1]);
+        var before = OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(hostPath);
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, readOnly: true);
+        KernelMemoryCompatExports.RegisterGuestPathMount(innerMount, innerRoot);
+        try
+        {
+            Assert.True(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath($"{innerMount}/SAVE.DAT"));
+            Assert.Equal(OrbisErrno.ToSceKernelError(Erofs), Chmod("inner/SAVE.DAT", 0));
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(before, File.GetUnixFileMode(hostPath));
+            }
+        }
+        finally
+        {
+            _ = KernelMemoryCompatExports.UnregisterGuestPathMount(innerMount);
+            Directory.Delete(innerRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ChmodOfADanglingSymlinkIsEnoent()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        File.CreateSymbolicLink(Path.Combine(_hostRoot, "LINK.DAT"), Path.Combine(_hostRoot, "GONE.DAT"));
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+
+        Assert.Equal(OrbisErrno.ToSceKernelError(OrbisErrno.ENOENT), Chmod("LINK.DAT", 0x124));
+        Assert.False(File.Exists(Path.Combine(_hostRoot, "GONE.DAT")));
+    }
+
+    [Fact]
+    public void ChmodOfAMissingPathIsEnoent()
+    {
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+
+        Assert.Equal(OrbisErrno.ToSceKernelError(OrbisErrno.ENOENT), Chmod("MISSING.DAT", 0x124));
+
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/MISSING.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        _context[CpuRegister.Rsi] = 0x124;
+        _ = KernelMemoryCompatExports.PosixChmod(_context);
+        Assert.Equal(ulong.MaxValue, _context[CpuRegister.Rax]);
+        Assert.True(KernelRuntimeCompatExports.TryGetErrno(_context, out var errno));
+        Assert.Equal(OrbisErrno.ENOENT, errno);
+    }
+
+    private int Chmod(string name, int mode)
+    {
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/{name}");
+        _context[CpuRegister.Rdi] = PathAddress;
+        _context[CpuRegister.Rsi] = unchecked((uint)mode);
+        return KernelMemoryCompatExports.KernelChmod(_context);
+    }
+
+    private int StatModeOf(string name)
+    {
+        var fd = Open(name, 0x0);
+        var mode = StatMode(fd) & 0xFFF;
+        Assert.Equal(0, Close(fd));
+        return mode;
     }
 
     private string CreateFile(string name)

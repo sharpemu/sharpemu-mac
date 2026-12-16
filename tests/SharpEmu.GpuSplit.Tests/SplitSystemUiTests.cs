@@ -121,9 +121,10 @@ public sealed class SplitSystemUiTests
         Assert.Equal(PerfOverlay.Enabled, split.Session.SystemUi.PerformanceOverlayEnabled);
 
         // A state that did not change is not sent again; a change is.
-        var sent = sink.RecordsSent;
+        Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == Interlocked.Read(ref sink.WindowRecordsQueued), "the window's records written");
+        var queued = Interlocked.Read(ref sink.WindowRecordsQueued);
         sink.Poll(0);
-        Assert.Equal(sent, sink.RecordsSent);
+        Assert.Equal(queued, Interlocked.Read(ref sink.WindowRecordsQueued));
         fullscreen = false;
         sink.Poll(0);
         Wait.Until(() => !split.Session.SystemUi.IsFullscreen, "the windowed state");
@@ -136,6 +137,102 @@ public sealed class SplitSystemUiTests
             sink.Poll(0);
             return toggles == 1;
         }, "the window toggling fullscreen");
+    }
+
+    // Typed text and the display's refresh rate were still written to the ring by the window thread: a key typed into
+    // a system dialog while A was not reading froze the window like the menu's records did.
+    [MacOSFact]
+    public void TypedTextAndTheRefreshRateWaitForAFullRingOffTheWindowThread()
+    {
+        using var split = new InProcessSplit();
+        var sink = split.Host.SystemUiWindowSink;
+        lock (split.Host.Writer.Gate)
+        {
+            var window = new Thread(() =>
+            {
+                split.Host.SendTypedText("a");
+                split.Host.SendDisplayRefreshRate(60);
+                split.Host.SendTypedText("b");
+                split.Host.SendDisplayRefreshRate(120);
+                split.Host.SendTypedText(new string('é', 5000));
+            }) { IsBackground = true };
+            window.Start();
+            Wait.Until(() => !window.IsAlive, "the window thread back from typing while the ring is full");
+            Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == 1, "the first record taken, its write waiting");
+        }
+
+        // Every typed piece arrives, in order; only the newest refresh rate does; long text is cut at a character.
+        var cut = new string('é', SplitSystemUiWindow.MaxNoticeTextBytes / 2);
+        Wait.Until(() => split.GuestSide.Notices.Contains((GpuSplitNotice.TypedText, cut)), "the last typed text");
+        var typed = split.GuestSide.Notices.Where(notice => notice.Kind == GpuSplitNotice.TypedText).Select(notice => notice.Text).ToArray();
+        Assert.Equal(["a", "b", cut], typed);
+        var rates = split.GuestSide.Notices.Where(notice => notice.Kind == GpuSplitNotice.DisplayRefreshRate).Select(notice => notice.Text).ToArray();
+        Assert.Equal(["120"], rates);
+    }
+
+    [MacOSFact]
+    public void TheWindowThreadNeverWaitsOnAFullRingAndItsMenuRecordsArriveOnceInOrder()
+    {
+        using var split = new InProcessSplit();
+        var target = new RecordingTarget();
+        split.Session.UseSystemUiTarget(target);
+        var sink = split.Host.SystemUiWindowSink;
+
+        // Holding the ring writer's gate is what a full ring (A not reading while its menu is open) looks like.
+        lock (split.Host.Writer.Gate)
+        {
+            var window = new Thread(() =>
+            {
+                sink.ToggleMenu();
+                sink.Pointer(SystemMenuPointer.Move, 1, 1, 10, 10);
+                sink.Pointer(SystemMenuPointer.Move, 2, 2, 10, 10);
+                sink.Pointer(SystemMenuPointer.Click, 2, 2, 10, 10);
+                sink.Pointer(SystemMenuPointer.Move, 3, 3, 10, 10);
+                sink.Pointer(SystemMenuPointer.Move, 4, 4, 10, 10);
+                sink.TakeScreenshot(ScreenshotTrigger.Keyboard);
+                sink.SetHostDisplayScale(3f);
+                sink.SetHostDisplayScale(2f);
+                sink.ToggleMenu();
+            }) { IsBackground = true };
+            window.Start();
+            // Before the fix the window thread wrote the toggle itself and waited here for the ring.
+            Wait.Until(() => !window.IsAlive, "the window thread back from its events while the ring is full");
+            Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == 1, "the first record taken, its write waiting");
+            Assert.Empty(target.Events);
+        }
+
+        // Every key press, click and the last move before and after it arrive once, in order; the scale is the newest.
+        Wait.Until(() => target.Events.Count == 7, "the window's records once the ring has room");
+        Assert.Equal(
+            ["toggle", "Move 2 2 10 10", "Click 2 2 10 10", "Move 4 4 10 10", "screenshot", "scale 2", "toggle"],
+            target.Events);
+        Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == 7, "the sender idle");
+        Assert.Equal(7, Interlocked.Read(ref sink.WindowRecordsQueued));
+        Assert.Equal(7, target.Events.Count);
+    }
+
+    [MacOSFact]
+    public void TheWindowsRecordsNotWrittenWhenTheGuestProcessIsLostAreDroppedAndNoMoreAreQueued()
+    {
+        using var split = new InProcessSplit();
+        var target = new RecordingTarget();
+        split.Session.UseSystemUiTarget(target);
+        var sink = split.Host.SystemUiWindowSink;
+
+        lock (split.Host.Writer.Gate)
+        {
+            sink.ToggleMenu();
+            sink.TakeScreenshot(ScreenshotTrigger.Keyboard);
+            Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == 1, "the toggle taken, its write waiting");
+            sink.PeerLost();
+        }
+
+        // The write in progress finishes; the screenshot behind it is dropped, and nothing made later is queued.
+        Wait.Until(() => target.Events.Count == 1, "the toggle in the guest process");
+        sink.ToggleMenu();
+        Assert.Equal(2, Interlocked.Read(ref sink.WindowRecordsQueued));
+        Assert.Equal(1, Interlocked.Read(ref sink.WindowRecordsTaken));
+        Assert.Equal(["toggle"], target.Events);
     }
 
     [MacOSFact]
@@ -197,10 +294,30 @@ public sealed class SplitSystemUiTests
         split.Session.UseSystemUiTarget(new RecordingTarget());
         // 96 MiB: hundreds of pieces through the 1 MiB A -> B ring.
         var big = new PausedFrame(new byte[6144 * 4096 * 4], 6144, 4096, false);
+        // The sender is held after its second piece, so the request below is made with the frame half sent however slow
+        // this thread is; it must not wait for the rest of the frame.
+        using var secondPieceSent = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        split.Session.SystemUi.AfterPausedPieceForTests = pieces =>
+        {
+            if (pieces == 2)
+            {
+                secondPieceSent.Set();
+                release.Wait();
+            }
+        };
         var sender = Task.Run(() => split.Session.SystemUi.ShowPausedFrame(big));
-        Wait.Until(() => split.Session.SystemUi.RecordsSent >= 2, "the first pieces");
+        Assert.True(secondPieceSent.Wait(TimeSpan.FromSeconds(60)));
         split.Session.SystemUi.RequestFrameCapture(_ => { });
-        Wait.Until(() => presenter.Requests == 1, "the capture request");
+        try
+        {
+            Wait.Until(() => presenter.Requests == 1, "the capture request while the frame's sender is held");
+        }
+        finally
+        {
+            release.Set();
+        }
+
         // Before the fix the request waited behind the whole frame (the shared outbound lock was held for all of it).
         Assert.False(presenter.PausedWhenRequested);
         Assert.True(sender.Wait(TimeSpan.FromSeconds(60)));

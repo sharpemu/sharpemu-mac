@@ -2663,7 +2663,9 @@ public static partial class KernelMemoryCompatExports
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }
 
+            var dying = GuestFileModes.Dying(hostPath);
             File.Delete(hostPath);
+            GuestFileModes.Forget(dying);
             InvalidateNegativeStatCacheForPathAndAncestors(guestPath);
             InvalidateAprFileSizeCache(hostPath);
             AddNegativeStatCacheForGuestPath(guestPath);
@@ -2850,7 +2852,9 @@ public static partial class KernelMemoryCompatExports
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_ENOTEMPTY;
             }
 
+            var dying = GuestFileModes.Dying(hostPath);
             Directory.Delete(hostPath, recursive: false);
+            GuestFileModes.Forget(dying);
             InvalidateNegativeStatCacheForPathAndAncestors(guestPath);
             AddNegativeStatCacheForGuestPath(guestPath);
             if (_logOpen)
@@ -9536,7 +9540,8 @@ public static partial class KernelMemoryCompatExports
         }
 
         var hostPath = ResolveGuestPath(guestPath, out var readOnly);
-        if (readOnly && hostPath.Length != 0)
+        // The read-only rule of the other path mutators (unlink, rmdir, mkdir, rename).
+        if ((readOnly && hostPath.Length != 0) || IsReadOnlyGuestMutationPath(guestPath))
         {
             if (_logOpen)
             {
@@ -9551,12 +9556,18 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
 
-        // POSIX permission bits have no host equivalent on Windows; accept the call
-        // so guests that chmod their freshly created files/directories can proceed.
         if (_logOpen)
         {
             LogOpenTrace($"chmod path='{guestPath}' host='{hostPath}' mode=0x{mode:X}");
         }
+
+        // The same as fchmod: the guest's bits are what stat reports, the host file keeps what the emulator needs.
+        var error = KernelPosixCompatExports.SetGuestMode(hostPath, Directory.Exists(hostPath), (int)mode);
+        if (error != 0)
+        {
+            return OrbisErrno.ToSceKernelError(error);
+        }
+
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }

@@ -583,7 +583,7 @@ public sealed class MacHostWindow : IMetalHostWindow
         {
             _focused = focused;
             UpdateCursorVisibility();
-            HostWindowInput.SetFocused(focused);
+            MacFocusInput.Changed(focused, focused ? MacModifierKeys.CurrentFlags() : 0);
         }
 
         var nativeFullscreen = (MacObjC.SendUInt(_window, MacObjC.Selector("styleMask")) & StyleFullScreen) != 0;
@@ -925,10 +925,8 @@ public sealed class MacHostWindow : IMetalHostWindow
             return;
         }
 
-        if (MacInputEvents.TryReadModifier(nsEvent, out _, out var virtualKey, out var down))
-        {
-            HostWindowInput.SetKey(virtualKey, down);
-        }
+        MacInputEvents.ReadModifier(nsEvent, out _, out var modifierFlags);
+        MacFocusInput.ModifierChanged(keyCode, modifierFlags);
     }
 
     private void ReleaseCapsLockWhenDue()

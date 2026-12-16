@@ -12,9 +12,11 @@ namespace SharpEmu.Platform.MacOS.Windowing;
 /// Command or Caps Lock, only the new modifier flags and the key code of the key that changed. The side is read from the
 /// device-dependent bits (IOKit's <c>NX_DEVICE*KEYMASK</c>), so both sides held together and released one at a time each
 /// get their own press and release. Events without device bits (synthesised by some tools) fall back to the
-/// device-independent flag of the family.
+/// device-independent flag of the family; such a flag stays set while either side is held, so the release of the first of
+/// two keys of a family reads as held, and both sides are released when the family's flag clears
+/// (<see cref="MacFocusInput.ModifierChanged"/>).
 /// </summary>
-internal static class MacModifierKeys
+internal static partial class MacModifierKeys
 {
     // NSEventModifierFlags (device independent).
     internal const ulong FlagCapsLock = 1 << 16;
@@ -66,6 +68,160 @@ internal static class MacModifierKeys
     }
 
     internal static bool IsCapsLock(ushort keyCode) => keyCode == MacVirtualKeyCode.CapsLock;
+
+    /// <summary>Every held modifier key, left before right (Caps Lock is a lock, see <see cref="MacCapsLockPulse"/>).</summary>
+    internal static ReadOnlySpan<ushort> HeldModifierKeyCodes =>
+    [
+        MacVirtualKeyCode.Shift, MacVirtualKeyCode.RightShift,
+        MacVirtualKeyCode.Control, MacVirtualKeyCode.RightControl,
+        MacVirtualKeyCode.Option, MacVirtualKeyCode.RightOption,
+        MacVirtualKeyCode.Command, MacVirtualKeyCode.RightCommand,
+    ];
+
+    /// <summary>
+    /// Whether <paramref name="modifierFlags"/> (a state, not an event) hold the modifier <paramref name="keyCode"/>:
+    /// its device bit, or with no device bits for its family the family flag, which then counts as the left key only.
+    /// </summary>
+    internal static bool IsHeld(ushort keyCode, ulong modifierFlags)
+    {
+        if (Masks(keyCode) is not { } masks)
+        {
+            return false;
+        }
+
+        return (modifierFlags & masks.FamilyDevices) != 0
+            ? (modifierFlags & masks.Device) != 0
+            : (modifierFlags & masks.Family) != 0 && (masks.Device & LeftDevices) != 0;
+    }
+
+    private const ulong LeftDevices = DeviceLeftShift | DeviceLeftControl | DeviceLeftOption | DeviceLeftCommand;
+
+    /// <summary>
+    /// The family of the modifier <paramref name="keyCode"/>: its device-independent flag, both sides' device bits, the
+    /// left key with its device bit, and the right key.
+    /// </summary>
+    internal static bool TryGetFamily(
+        ushort keyCode, out ulong family, out ulong familyDevices, out ushort leftKeyCode, out ulong leftDevice,
+        out ushort rightKeyCode)
+    {
+        family = familyDevices = leftDevice = 0;
+        leftKeyCode = rightKeyCode = 0;
+        if (Masks(keyCode) is not { } masks)
+        {
+            return false;
+        }
+
+        family = masks.Family;
+        familyDevices = masks.FamilyDevices;
+        leftDevice = masks.FamilyDevices & LeftDevices;
+        (leftKeyCode, rightKeyCode) = family switch
+        {
+            FlagShift => (MacVirtualKeyCode.Shift, MacVirtualKeyCode.RightShift),
+            FlagControl => (MacVirtualKeyCode.Control, MacVirtualKeyCode.RightControl),
+            FlagOption => (MacVirtualKeyCode.Option, MacVirtualKeyCode.RightOption),
+            _ => (MacVirtualKeyCode.Command, MacVirtualKeyCode.RightCommand),
+        };
+        return true;
+    }
+
+    // kCGEventSourceStateCombinedSessionState: every source of the login session, what AppKit's events report.
+    private const int CombinedSessionState = 0;
+
+    [LibraryImport(MacObjC.CoreGraphicsFramework)]
+    private static partial ulong CGEventSourceFlagsState(int stateId);
+
+    /// <summary>The modifier flags held now, device bits included, read from the window server (nothing is grabbed).</summary>
+    internal static ulong CurrentFlags() => CGEventSourceFlagsState(CombinedSessionState);
+}
+
+/// <summary>
+/// The window's focus as the guest's keyboard sees it, and the held modifiers' flags-changed events. Losing focus
+/// releases every key (keys let go in another window send this one no key-up). AppKit sends no flags-changed event for a
+/// modifier that is already down when focus returns, so gaining it presses the modifiers the window server reports held
+/// at that moment; their release then arrives as the usual flags-changed event.
+/// </summary>
+/// <remarks>
+/// Flags without device bits for a family say only that some key of it is held, so the left key is pressed. When the
+/// user was holding the right one, its release arrives as the right key's: the left key pressed for it is released by
+/// the next flags-changed event of that family that is a release, clears the family's flag, or carries device bits
+/// (which say whether the left key really is held). All of it runs on the window thread.
+/// </remarks>
+internal static class MacFocusInput
+{
+    // Families (device-independent flags) whose left key was pressed at focus gain from flags without device bits.
+    private static ulong _sidelessFamilies;
+
+    /// <summary>The window became or stopped being the key window; <paramref name="modifierFlags"/> are held now.</summary>
+    internal static void Changed(bool focused, ulong modifierFlags)
+    {
+        _sidelessFamilies = 0;
+        HostWindowInput.SetFocused(focused);
+        if (!focused)
+        {
+            return;
+        }
+
+        foreach (var keyCode in MacModifierKeys.HeldModifierKeyCodes)
+        {
+            if (!MacModifierKeys.IsHeld(keyCode, modifierFlags) ||
+                !MacKeyMap.TryMapVirtualKey(keyCode, out var virtualKey))
+            {
+                continue;
+            }
+
+            HostWindowInput.SetKey(virtualKey, true);
+            if (MacModifierKeys.TryGetFamily(keyCode, out var family, out var familyDevices, out _, out _, out _) &&
+                (modifierFlags & familyDevices) == 0)
+            {
+                _sidelessFamilies |= family;
+            }
+        }
+    }
+
+    /// <summary>A flags-changed event of a held modifier (Caps Lock excluded): its key's new state to the guest.</summary>
+    internal static void ModifierChanged(ushort keyCode, ulong modifierFlags)
+    {
+        if (!MacModifierKeys.TryRoute(keyCode, modifierFlags, out var virtualKey, out var down))
+        {
+            return;
+        }
+
+        HostWindowInput.SetKey(virtualKey, down);
+        if (!MacModifierKeys.TryGetFamily(
+                keyCode, out var family, out var familyDevices, out var leftKeyCode, out var leftDevice, out var rightKeyCode))
+        {
+            return;
+        }
+
+        if ((modifierFlags & family) == 0)
+        {
+            // No key of the family is held. Without device bits the release of the first of two held keys read as held
+            // (the family's flag was still set), so both sides are let go here; nothing of the family is left to settle.
+            _sidelessFamilies &= ~family;
+            foreach (var sideKeyCode in (ReadOnlySpan<ushort>)[leftKeyCode, rightKeyCode])
+            {
+                if (MacKeyMap.TryMapVirtualKey(sideKeyCode, out var sideKey))
+                {
+                    HostWindowInput.SetKey(sideKey, false);
+                }
+            }
+
+            return;
+        }
+
+        if ((_sidelessFamilies & family) == 0 ||
+            (down && (modifierFlags & family) != 0 && (modifierFlags & familyDevices) == 0))
+        {
+            return;
+        }
+
+        // The left key pressed without knowing the side: this event settles it.
+        _sidelessFamilies &= ~family;
+        if ((modifierFlags & leftDevice) == 0 && MacKeyMap.TryMapVirtualKey(leftKeyCode, out var leftKey))
+        {
+            HostWindowInput.SetKey(leftKey, false);
+        }
+    }
 }
 
 /// <summary>
@@ -109,9 +265,15 @@ internal static class MacInputEvents
     /// <summary>A flags-changed event of a held modifier: its guest key and new state (Caps Lock excluded).</summary>
     internal static bool TryReadModifier(nint nsEvent, out ushort keyCode, out int virtualKey, out bool down)
     {
-        keyCode = MacObjC.SendUShort(nsEvent, MacObjC.Selector("keyCode"));
-        var flags = (ulong)MacObjC.SendUInt(nsEvent, MacObjC.Selector("modifierFlags"));
+        ReadModifier(nsEvent, out keyCode, out var flags);
         return MacModifierKeys.TryRoute(keyCode, flags, out virtualKey, out down);
+    }
+
+    /// <summary>A flags-changed event's key code and modifier flags.</summary>
+    internal static void ReadModifier(nint nsEvent, out ushort keyCode, out ulong modifierFlags)
+    {
+        keyCode = MacObjC.SendUShort(nsEvent, MacObjC.Selector("keyCode"));
+        modifierFlags = (ulong)MacObjC.SendUInt(nsEvent, MacObjC.Selector("modifierFlags"));
     }
 
     /// <summary>A mouse motion event's hardware deltas (points, y down as SDL's <c>yrel</c>) and its uptime in seconds.</summary>

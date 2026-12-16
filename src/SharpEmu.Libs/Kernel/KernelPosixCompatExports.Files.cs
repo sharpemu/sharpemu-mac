@@ -15,7 +15,8 @@ public static partial class KernelPosixCompatExports
     private const ulong MountReadOnly = 0x1;
     private const uint FileReadOnlyVolume = 0x80000;
     private const int OwnerWriteBit = 0x80;
-    private const int HostPermissionMask = 0x1FF;
+    private const int HostOwnerMask = 0x1C0;
+    private const int HostGroupOtherMask = 0x3F;
     private const int HostOwnerReadWrite = 0x180;
     private const int HostOwnerSearch = 0x40;
     private static int _directoryModeReported;
@@ -41,51 +42,70 @@ public static partial class KernelPosixCompatExports
             return PosixFailure(ctx, Erofs);
         }
 
+        var error = SetGuestMode(path!, kind == KernelMemoryCompatExports.GuestDescriptorKind.Directory, mode);
+        return error == 0 ? ReturnPosix(ctx, 0) : PosixFailure(ctx, error);
+    }
+
+    /// <summary>
+    /// fchmod and chmod on a host file or directory that exists and is not on a read-only mount: the guest's bits are
+    /// kept for stat (<see cref="GuestFileModes"/>), and the host file gets them only as far as the emulator stays able to
+    /// use it. Returns 0 or the errno (EPERM, ENOENT, EIO).
+    /// </summary>
+    internal static int SetGuestMode(string hostPath, bool isDirectory, int mode)
+    {
+        mode &= 0xFFF;
         try
         {
             if (!OperatingSystem.IsWindows())
             {
-                // The guest's bits are kept for stat (GuestFileModes). The host file keeps the owner's read and
-                // write access (and search on a directory) so the emulator can still open it, and never takes
-                // setuid, setgid or the sticky bit from a guest.
-                var hostMode = (mode & HostPermissionMask) | HostOwnerReadWrite |
-                    (kind == KernelMemoryCompatExports.GuestDescriptorKind.Directory ? HostOwnerSearch : 0);
-                File.SetUnixFileMode(path!, (UnixFileMode)hostMode);
+                // The host file keeps the owner's read and write access (and search on a directory) so the emulator
+                // can still open it, and never takes setuid, setgid or the sticky bit from a guest. The guest's group
+                // and other bits only narrow what the host file already grants: a guest 0777 must not make a host
+                // file world-writable, and stat reports the guest's bits from GuestFileModes anyway. The ceiling is
+                // the host file's bits now, not the ones it had before the guest's first chmod, so a guest 0600 then
+                // 0644 stays at owner-only on the host; that keeps no state and gives the same answer after a restart.
+                var hostGroupOther = (int)File.GetUnixFileMode(hostPath) & HostGroupOtherMask;
+                var hostMode = (mode & HostOwnerMask) | HostOwnerReadWrite | (isDirectory ? HostOwnerSearch : 0)
+                    | (mode & hostGroupOther);
+                File.SetUnixFileMode(hostPath, (UnixFileMode)hostMode);
                 if (hostMode != mode)
                 {
                     Interlocked.Increment(ref _hostModeAdjustments);
                 }
             }
-            else if (kind == KernelMemoryCompatExports.GuestDescriptorKind.File)
+            else if (!isDirectory)
             {
-                var attributes = File.GetAttributes(path!);
+                var attributes = File.GetAttributes(hostPath);
                 var updated = (mode & OwnerWriteBit) == 0
                     ? attributes | FileAttributes.ReadOnly
                     : attributes & ~FileAttributes.ReadOnly;
                 if (updated != attributes)
                 {
-                    File.SetAttributes(path!, updated);
+                    File.SetAttributes(hostPath, updated);
                 }
             }
             else if (Interlocked.Exchange(ref _directoryModeReported, 1) == 0)
             {
-                Console.Error.WriteLine($"[LOADER][INFO] fchmod: Windows directories have no permission bits; mode 0{Convert.ToString(mode, 8)} on '{path}' is not stored.");
+                Console.Error.WriteLine($"[LOADER][INFO] chmod: Windows directories have no permission bits; mode 0{Convert.ToString(mode, 8)} on '{hostPath}' is not stored.");
             }
+
+            var created = isDirectory ? Directory.GetCreationTimeUtc(hostPath) : File.GetCreationTimeUtc(hostPath);
+            GuestFileModes.Record(hostPath, mode, created);
+            return 0;
         }
         catch (UnauthorizedAccessException)
         {
-            return PosixFailure(ctx, Eperm);
+            return Eperm;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // A dangling symlink passes File.Exists, but chmod follows it to nothing: ENOENT, as the host's chmod says.
+            return Enoent;
         }
         catch (IOException)
         {
-            return PosixFailure(ctx, Eio);
+            return Eio;
         }
-
-        var created = kind == KernelMemoryCompatExports.GuestDescriptorKind.Directory
-            ? Directory.GetCreationTimeUtc(path!)
-            : File.GetCreationTimeUtc(path!);
-        GuestFileModes.Record(path!, mode, created);
-        return ReturnPosix(ctx, 0);
     }
 
     private static long _hostModeAdjustments;
