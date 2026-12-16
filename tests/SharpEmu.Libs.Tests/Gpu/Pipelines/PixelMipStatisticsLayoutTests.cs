@@ -33,20 +33,27 @@ public sealed class PixelMipStatisticsLayoutTests
             uint[] words = [0x20, 71u << 20, 3u | (3u << 14), 0x90000FAC, 0,
                 startsEnabled ? ResourceSnapshot.MipStatisticsEnableWordMask : 0, 4, 0, 0, 0, 0, 0];
 
-            uint BindingCount(ShaderProgramCache cache)
+            // The fork reads MIP_STATS_ENABLE at run time (ResourceMaterializer.RecordsMipStatistics is eligibility only;
+            // Gen5MslTranslator.RecordsMipStatistics reads the image's field), so the eligible image keeps its counter
+            // binding either way and the bit reaches the draw in its resources (ResourceSnapshot.MipStatistics, or the image
+            // words). Upstream specialized the layout on the bit; what this test checks for both designs is that a flip of
+            // the bit reaches a cached program's draw exactly as a cold resolution sees it.
+            (uint Count, bool Enabled) Binding(ShaderProgramCache cache)
             {
                 uint cursor = 0;
                 cache.GetOrCompile(source, options, ref cursor, out var stage);
-                return stage.Program!.Bindings!.MipStatisticsCount;
+                var images = stage.Resources.Images;
+                var statistics = stage.Resources.MipStatistics?[0] ?? ResourceSnapshot.MipStatisticsOf(images[0][5], images[0][6]);
+                return (stage.Program!.Bindings!.MipStatisticsCount, (statistics & ResourceSnapshot.MipStatisticsEnabled) != 0);
             }
 
             guest.WriteWords(data, words);
-            Assert.Equal(startsEnabled ? 1u : 0u, BindingCount(guest.Programs));
+            Assert.Equal((1u, startsEnabled), Binding(guest.Programs));
             words[5] ^= ResourceSnapshot.MipStatisticsEnableWordMask;
             guest.WriteWords(data, words);
-            var cached = BindingCount(guest.Programs);
-            var fresh = BindingCount(new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host));
-            Assert.Equal(startsEnabled ? 0u : 1u, fresh);
+            var cached = Binding(guest.Programs);
+            var fresh = Binding(new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host));
+            Assert.Equal((1u, !startsEnabled), fresh);
             Assert.Equal(fresh, cached);
         }
         finally
