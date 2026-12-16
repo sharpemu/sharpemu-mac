@@ -220,9 +220,12 @@ internal sealed class MetalCompletionQueue : IDisposable
     private long _handlerWakeups;
     private volatile bool _stopping;
 
-    // Set while the presenter stops the worker: a wait the worker is in returns, so the join
-    // does not sit out a GPU that is seconds behind (or a serial nothing will signal).
-    private volatile bool _waitsCancelled;
+    // Above zero while the presenter stops the worker: a wait the worker is in returns, so the
+    // join does not sit out a GPU that is seconds behind (or a serial nothing will signal). A
+    // count, not a flag: the stop is asked for from two threads (the window closing and the
+    // guest's last submit), and the one that finds no worker left returns first. Its resume
+    // must not make the worker's waits block again under the other one's join.
+    private int _waitCancellations;
 
     // Submissions committed with the handler, in serial order, each with its outcome, until the
     // worker has settled the labels they carried: a submission's status is known only once its
@@ -495,7 +498,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// <summary>Makes every wait return at once, for the worker's shutdown; <see cref="ResumeWaits"/> undoes it.</summary>
     public void CancelWaits()
     {
-        _waitsCancelled = true;
+        Interlocked.Increment(ref _waitCancellations);
         WakeWaiters();
         lock (_gate)
         {
@@ -503,8 +506,15 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
     }
 
-    /// <summary>Waits block again once the worker has stopped.</summary>
-    public void ResumeWaits() => _waitsCancelled = false;
+    /// <summary>Ends one <see cref="CancelWaits"/>: waits block again once every caller that cancelled them has resumed.</summary>
+    public void ResumeWaits()
+    {
+        if (Interlocked.Decrement(ref _waitCancellations) < 0)
+        {
+            Interlocked.Increment(ref _waitCancellations);
+            throw new InvalidOperationException("ResumeWaits without a CancelWaits.");
+        }
+    }
 
     // Zero outside a teardown; otherwise the timestamp past which every wait returns.
     private long _teardownDeadline;
@@ -520,7 +530,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         get
         {
             var deadline = Volatile.Read(ref _teardownDeadline);
-            return deadline != 0 ? System.Diagnostics.Stopwatch.GetTimestamp() >= deadline : _waitsCancelled;
+            return deadline != 0 ? System.Diagnostics.Stopwatch.GetTimestamp() >= deadline : Volatile.Read(ref _waitCancellations) > 0;
         }
     }
 

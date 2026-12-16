@@ -1343,14 +1343,11 @@ internal sealed partial class MetalRenderHost :
         using var teardown = _completions.BeginTeardown(timeoutMilliseconds);
         FlushAndWaitForGpu();
         var committed = _previousSerial;
-        if (CompletedSerial >= committed)
+        // The image cache's write-backs wait too and commit work of their own. A deadline they
+        // ran into leaves the images alive like the rest, and is told below.
+        if (CompletedSerial >= committed && ImageCache.Shutdown(() => CompletedSerial >= _previousSerial))
         {
-            ImageCache.Shutdown();
-            // The image cache's write-backs wait too; a deadline they ran into is told below.
-            if (CompletedSerial >= _previousSerial)
-            {
-                return true;
-            }
+            return true;
         }
 
         Console.Error.WriteLine(

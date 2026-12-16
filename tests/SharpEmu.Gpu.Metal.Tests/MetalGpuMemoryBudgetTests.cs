@@ -281,6 +281,44 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         Assert.False(completions.WaitForSignalled(target, 50));
     }
 
+    // The stop is asked for from two threads: the window closing and the guest's last submit. The
+    // one that found no worker left cancelled and resumed at once, and its resume made the
+    // worker's waits block again under the other one's join. Each cancel now needs its own resume.
+    [Fact]
+    public void WaitsStayCancelledUntilEveryCancelHasResumed()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var completions = rig.Host.Completions;
+        var target = completions.SignaledValue + 1000;
+        completions.CancelWaits();
+        completions.CancelWaits();
+        completions.ResumeWaits();
+        Assert.True(completions.WaitsCancelled);
+        var wait = Task.Run(() => completions.WaitFor(target));
+        Assert.True(wait.Wait(1000), "A wait blocked while one of two cancellations was still in force.");
+        completions.ResumeWaits();
+        Assert.False(completions.WaitsCancelled);
+        Assert.False(completions.WaitForSignalled(target, 50));
+        Assert.Throws<InvalidOperationException>(completions.ResumeWaits);
+        Assert.False(completions.WaitsCancelled);
+    }
+
+    // The image cache's shutdown flushes write-backs that wait for the GPU inside the teardown's
+    // deadline. When the deadline ran out in them the cache released its images all the same, and
+    // the line saying nothing was freed came after. It asks the host first now.
+    [Fact]
+    public void TheImageCacheKeepsItsImagesWhenTheGpuDidNotFinishItsWriteBacks()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var cache = rig.Host.ImageCache;
+        Assert.False(cache.Shutdown(static () => false));
+        Assert.False(cache.IsDisposed);
+        Assert.True(cache.Shutdown(static () => true));
+        Assert.True(cache.IsDisposed);
+    }
+
     // The presenter cancels the worker's waits while it joins it, and the worker's teardown runs
     // inside that join. The teardown used to find its wait cancelled too: it returned at once,
     // released every retired window, view and idle-looking ring up to the newest serial and shut
@@ -382,6 +420,7 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
             Assert.True(timer.ElapsedMilliseconds is >= 250 and < 3000, $"teardown took {timer.ElapsedMilliseconds} ms");
             Assert.Equal(releasedBefore, memory.WindowCounts.Released);
             Assert.Equal(heldBefore, host.DeferredReleaseBytes.Bytes);
+            Assert.False(host.ImageCache.IsDisposed);
         }
         finally
         {

@@ -25,6 +25,8 @@ internal sealed partial class MetalImageCache
     private ulong _memoryBudgetBytes;
     private MetalHostMemorySample _hostSample;
     private long _nextBudgetEvaluation;
+    // Set by ReevaluateBudgetNow from any thread, taken by the next evaluation check under the lock.
+    private int _budgetReevaluationRequested;
     private long _seenPressureEvents;
     private long _nextHousekeeping;
     private long _budgetEvaluations;
@@ -77,11 +79,11 @@ internal sealed partial class MetalImageCache
     }
 
     /// <summary>Re-reads the budget from the host at the next use of the cache (after a GPU out-of-memory failure).</summary>
-    internal void ReevaluateBudgetNow()
-    {
-        using var held = _lock.Hold();
-        _nextBudgetEvaluation = 0;
-    }
+    /// <remarks>
+    /// Takes no lock: the caller is the commit path's out-of-memory recovery, and a commit made
+    /// while this thread holds the cache lock would take it a second time, which is fatal.
+    /// </remarks>
+    internal void ReevaluateBudgetNow() => Volatile.Write(ref _budgetReevaluationRequested, 1);
 
     private void EvaluateBudgetLocked(long now)
     {
@@ -124,7 +126,9 @@ internal sealed partial class MetalImageCache
     // level changed. Caller holds the lock.
     private void MaybeEvaluateBudgetLocked(long now)
     {
-        if (now >= _nextBudgetEvaluation || _pressureEvents() != _seenPressureEvents)
+        var requested = Volatile.Read(ref _budgetReevaluationRequested) != 0 &&
+            Interlocked.Exchange(ref _budgetReevaluationRequested, 0) != 0;
+        if (requested || now >= _nextBudgetEvaluation || _pressureEvents() != _seenPressureEvents)
         {
             EvaluateBudgetLocked(now);
         }

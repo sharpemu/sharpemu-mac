@@ -4620,8 +4620,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         _slots.ForEach(static (_, image) => image.Dispose());
     }
 
-    /// <summary>Flushes GPU-owned contents and drops every image.</summary>
-    public void Shutdown()
+    /// <summary>True once the cache has released its images.</summary>
+    internal bool IsDisposed => _disposed;
+
+    /// <summary>
+    /// Flushes GPU-owned contents and drops every image. The flush's write-backs wait for the
+    /// GPU; <paramref name="gpuFinished"/> is asked after them, and when it says the GPU has not
+    /// finished the images are left alive (the GPU may still use them) and this returns false.
+    /// </summary>
+    public bool Shutdown(Func<bool>? gpuFinished = null)
     {
         try
         {
@@ -4648,6 +4655,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
+        if (gpuFinished is not null && !gpuFinished())
+        {
+            return false;
+        }
+
         Dispose();
+        return true;
     }
 }
