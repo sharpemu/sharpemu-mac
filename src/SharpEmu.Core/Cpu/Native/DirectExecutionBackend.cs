@@ -4838,7 +4838,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 	private void ArmBlockDeadlineTimerLocked(GuestThreadState thread)
 	{
 		CancelBlockDeadlineTimerLocked(thread);
-		if (thread.BlockDeadlineTimestamp == 0)
+		if (thread.BlockDeadlineTimestamp == 0 || _sweepBlockDeadlinesManually)
 		{
 			return;
 		}
@@ -4867,49 +4867,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 		bool handoff;
 		using (LockGate("WakeExpiredBlockedGuestThread"))
 		{
-			var now = Stopwatch.GetTimestamp();
-			if (thread.State != GuestThreadRunState.Blocked ||
-				!thread.HasBlockedContinuation ||
-				thread.BlockDeadlineTimestamp == 0 ||
-				thread.BlockDeadlineTimestamp > now)
+			if (!TryExpireBlockedDeadlineLocked(thread, Stopwatch.GetTimestamp(), out handoff))
 			{
 				return;
 			}
-
-			// This timer has fired; a re-arm below replaces it.
-			thread.BlockDeadlineTimer = null;
-			if (thread.DeadlineClockGeneration != IGuestThreadBlockWaiter.NoGuestClockDeadline)
-			{
-				// A deadline on the guest clock (GuestClockHold): a hold since the wait began adds the guest time
-				// it stood still, and a hold still in progress keeps the thread parked until the clock resumes.
-				var generation = GuestClockHold.Generation;
-				if (thread.DeadlineClockGeneration == generation)
-				{
-					if ((generation & 1) != 0)
-					{
-						// The ready dispatcher re-reads the deadline once the clock resumes
-						// (CheckReleasedDeadlinesLocked). Recheck after subscribing so a resume racing it is not lost.
-						SetClockResumeSubscriptionLocked(true);
-						if (GuestClockHold.Generation != generation)
-						{
-							_checkReleasedDeadlines = true;
-							Monitor.PulseAll(_guestThreadGate);
-						}
-
-						return;
-					}
-				}
-				else if (ExtendGuestDeadlineLocked(thread, now, generation))
-				{
-					ArmBlockDeadlineTimerLocked(thread);
-					return;
-				}
-			}
-
-			thread.State = GuestThreadRunState.Ready;
-			thread.BlockReason = null;
-			thread.BlockDeadlineTimestamp = 0;
-			handoff = TryReadyBlockedThreadLocked(thread, "timeout");
 		}
 
 		if (handoff)
@@ -4921,6 +4882,98 @@ public sealed unsafe partial class DirectExecutionBackend :
 		{
 			Console.Error.WriteLine($"[LOADER][INFO] guest_threads.timeout_wake handle=0x{thread.ThreadHandle:X16}");
 		}
+	}
+
+	// One deadline check of a blocked thread, as its deadline timer runs it: true when the deadline readied the
+	// thread (handoff: the caller schedules it on its runner after leaving the gate). A deadline not reached yet, a
+	// guest-clock deadline a hold extended (re-armed) or a hold still in progress (parked until the clock resumes)
+	// leaves the thread blocked.
+	private bool TryExpireBlockedDeadlineLocked(GuestThreadState thread, long now, out bool handoff)
+	{
+		handoff = false;
+		if (thread.State != GuestThreadRunState.Blocked ||
+			!thread.HasBlockedContinuation ||
+			thread.BlockDeadlineTimestamp == 0 ||
+			thread.BlockDeadlineTimestamp > now)
+		{
+			return false;
+		}
+
+		// This timer has fired (or the deadline is being swept); a re-arm below replaces it.
+		CancelBlockDeadlineTimerLocked(thread);
+		if (thread.DeadlineClockGeneration != IGuestThreadBlockWaiter.NoGuestClockDeadline)
+		{
+			// A deadline on the guest clock (GuestClockHold): a hold since the wait began adds the guest time
+			// it stood still, and a hold still in progress keeps the thread parked until the clock resumes.
+			var generation = GuestClockHold.Generation;
+			if (thread.DeadlineClockGeneration == generation)
+			{
+				if ((generation & 1) != 0)
+				{
+					// The ready dispatcher re-reads the deadline once the clock resumes
+					// (CheckReleasedDeadlinesLocked). Recheck after subscribing so a resume racing it is not lost.
+					SetClockResumeSubscriptionLocked(true);
+					if (GuestClockHold.Generation != generation)
+					{
+						_checkReleasedDeadlines = true;
+						Monitor.PulseAll(_guestThreadGate);
+					}
+
+					return false;
+				}
+			}
+			else if (ExtendGuestDeadlineLocked(thread, now, generation))
+			{
+				ArmBlockDeadlineTimerLocked(thread);
+				return false;
+			}
+		}
+
+		thread.State = GuestThreadRunState.Ready;
+		thread.BlockReason = null;
+		thread.BlockDeadlineTimestamp = 0;
+		handoff = TryReadyBlockedThreadLocked(thread, "timeout");
+		return true;
+	}
+
+	// Tests only (BlockedGuestThread.AttachBlockedWaiter): deadlines are not armed on GuestTimerService; the test
+	// runs the same per-thread check (TryExpireBlockedDeadlineLocked) through WakeExpiredBlockedGuestThreads, at
+	// points it chooses. Upstream sweeps deadlines from its scheduler instead of timers; this keeps its tests'
+	// sweep-driven contract deterministic against the fork's per-thread timers.
+	private bool _sweepBlockDeadlinesManually;
+
+	// The sweep form of the per-thread deadline timers, with upstream's name and contract: runs the deadline check
+	// of every blocked thread whose host deadline has passed, in _guestThreads order, and returns how many it
+	// readied. Production never calls it (each deadline has its own timer); tests do, with
+	// _sweepBlockDeadlinesManually set.
+	private int WakeExpiredBlockedGuestThreads()
+	{
+		List<GuestThreadState>? handoffs = null;
+		var wakeCount = 0;
+		using (LockGate("WakeExpiredBlockedGuestThreads"))
+		{
+			var now = Stopwatch.GetTimestamp();
+			foreach (var thread in _guestThreads.Values)
+			{
+				if (TryExpireBlockedDeadlineLocked(thread, now, out var handoff))
+				{
+					wakeCount++;
+					if (handoff) (handoffs ??= []).Add(thread);
+				}
+			}
+		}
+
+		if (handoffs is not null)
+		{
+			foreach (var thread in handoffs) ScheduleGuestThreadExecution(thread, "timeout");
+		}
+
+		if (wakeCount != 0 && _logGuestThreads)
+		{
+			Console.Error.WriteLine($"[LOADER][INFO] guest_threads.timeout_wake count={wakeCount}");
+		}
+
+		return wakeCount;
 	}
 
 	private static bool ExtendGuestDeadlineLocked(GuestThreadState thread, long now, long generation)

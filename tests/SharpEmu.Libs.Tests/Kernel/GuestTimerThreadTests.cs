@@ -14,14 +14,26 @@ public sealed class GuestTimerThreadTests
     [Fact]
     public void TimersFireInDeadlineOrder()
     {
-        var thread = new GuestTimerThread("test timers");
-        var order = new ConcurrentQueue<int>();
-        using var done = new CountdownEvent(3);
-        thread.Schedule(30_000_000, () => { order.Enqueue(3); done.Signal(); });
-        thread.Schedule(10_000_000, () => { order.Enqueue(1); done.Signal(); });
-        thread.Schedule(20_000_000, () => { order.Enqueue(2); done.Signal(); });
-        Assert.True(done.Wait(Wait));
-        Assert.Equal([1, 2, 3], order.ToArray());
+        // The delays are relative to each Schedule call: the order is only defined when the three calls span less
+        // than the 10 ms between deadlines. A starved runner (load average ~200 on 10 cores) once spent over 20 ms
+        // between them and the 30 ms timer was really due first; such a trial is retried.
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var thread = new GuestTimerThread("test timers");
+            var order = new ConcurrentQueue<int>();
+            using var done = new CountdownEvent(3);
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            thread.Schedule(30_000_000, () => { order.Enqueue(3); done.Signal(); });
+            thread.Schedule(10_000_000, () => { order.Enqueue(1); done.Signal(); });
+            thread.Schedule(20_000_000, () => { order.Enqueue(2); done.Signal(); });
+            var span = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+            Assert.True(done.Wait(Wait));
+            if (span >= TimeSpan.FromMilliseconds(10)) continue;
+            Assert.Equal([1, 2, 3], order.ToArray());
+            return;
+        }
+
+        Assert.Fail("Could not schedule the three timers within 10 ms.");
     }
 
     [Fact]

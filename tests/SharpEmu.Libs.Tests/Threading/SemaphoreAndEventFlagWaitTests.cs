@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Threading;
@@ -178,11 +179,15 @@ public sealed class SemaphoreAndEventFlagWaitTests
         ctx[CpuRegister.Rsi] = 1;
         ctx[CpuRegister.Rdx] = Scratch(1, 0);
         IGuestThreadBlockWaiter? parked = null;
+        var (scheduler, recorder) = RecordingWakeScheduler.Create();
         var previousThread = GuestThreadExecution.EnterGuestThread(0x4401);
         var previousFrame = GuestThreadExecution.EnterImportCallFrame(0x1_0000, 0x2_0000, 0x3_0000);
+        long waitStart, waitEnd, signalStart, signalEnd;
         try
         {
+            waitStart = Stopwatch.GetTimestamp();
             KernelSemaphoreCompatExports.KernelWaitSema(ctx);
+            waitEnd = Stopwatch.GetTimestamp();
             Assert.True(GuestThreadExecution.TryConsumeCurrentThreadBlock(out var reason, out _, out _, out _, out parked, out var deadline));
             Assert.Equal("sceKernelWaitSema", reason);
             Assert.Equal(0, deadline);
@@ -195,11 +200,29 @@ public sealed class SemaphoreAndEventFlagWaitTests
 
         Assert.NotNull(parked);
         Assert.False(parked!.TryWake());
-        Assert.Equal(Ok, KernelSemaphoreCompatExports.KernelSignalSema(NewContext(0), handle, 1));
+        // The signal asks the scheduler to ready the parked thread. GuestThreadExecution.Scheduler is process-wide and
+        // tests in other collections install their own backend there (and hold its gate); answer it on this thread.
+        var previousScheduler = GuestThreadExecution.OverrideSchedulerForCurrentThread(scheduler);
+        try
+        {
+            signalStart = Stopwatch.GetTimestamp();
+            Assert.Equal(Ok, KernelSemaphoreCompatExports.KernelSignalSema(NewContext(0), handle, 1));
+            signalEnd = Stopwatch.GetTimestamp();
+        }
+        finally
+        {
+            GuestThreadExecution.OverrideSchedulerForCurrentThread(previousScheduler);
+        }
+
+        Assert.Equal((0x4401UL, parked), Assert.Single(recorder.Wakes));
         Assert.True(parked.TryWake());
         Assert.Equal(Ok, parked.Resume());
         Assert.True(_probe.TryReadUInt32(Scratch(1, 0), out var remaining));
-        Assert.InRange(remaining, 1_000_000u, 2_000_000u);
+        // The deadline is 2 s after a point inside the wait call and the wait completes inside the signal call. A fixed
+        // 1 s floor failed on a loaded x64 run (load average ~200) that spent 1.35 s between the two calls.
+        static long Microseconds(long from, long to) => (long)Stopwatch.GetElapsedTime(from, to).TotalMicroseconds;
+        Assert.InRange((long)remaining, 2_000_000 - Microseconds(waitStart, signalEnd) - 1,
+            2_000_000 - Microseconds(waitEnd, signalStart) + 1);
         Delete(handle);
     }
 
@@ -404,5 +427,29 @@ public sealed class SemaphoreAndEventFlagWaitTests
         var ctx = NewContext(0);
         ctx[CpuRegister.Rdi] = handle;
         Assert.Equal(Ok, KernelEventFlagCompatExports.KernelDeleteEventFlag(ctx));
+    }
+
+    // Answers every scheduler call with its default and records WakeBlockedWaiter requests.
+    public class RecordingWakeScheduler : System.Reflection.DispatchProxy
+    {
+        public List<(ulong Thread, IGuestThreadBlockWaiter Waiter)> Wakes { get; } = [];
+
+        public static (IGuestThreadScheduler Scheduler, RecordingWakeScheduler Recorder) Create()
+        {
+            var scheduler = Create<IGuestThreadScheduler, RecordingWakeScheduler>();
+            return (scheduler, (RecordingWakeScheduler)(object)scheduler);
+        }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.Name == nameof(IGuestThreadScheduler.WakeBlockedWaiter))
+            {
+                lock (Wakes) Wakes.Add(((ulong)args![0]!, (IGuestThreadBlockWaiter)args[1]!));
+            }
+
+            return targetMethod.ReturnType.IsValueType && targetMethod.ReturnType != typeof(void)
+                ? Activator.CreateInstance(targetMethod.ReturnType)
+                : null;
+        }
     }
 }
