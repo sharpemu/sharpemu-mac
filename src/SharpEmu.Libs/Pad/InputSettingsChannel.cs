@@ -10,21 +10,17 @@ using SharpEmu.Logging;
 namespace SharpEmu.Libs.Pad;
 
 [SupportedOSPlatform("windows")]
-public sealed unsafe class InputSettingsChannel : IDisposable
+public sealed unsafe class InputSettingsChannel : ILauncherInputSettingsChannel, IGameInputSettingsChannel
 {
     public const string EnvironmentVariable = "SHARPEMU_INPUT_CHANNEL";
     public const int SlotCapacity = 64 * 1024;
 
     private const uint Magic = 0x43495053;
     private const int HeaderSize = 64;
-    private const int SlotHeaderSize = 8;
-    private const int SlotSize = SlotHeaderSize + SlotCapacity;
+    private const int SlotSize = InputSettingsSlot.HeaderSize + SlotCapacity;
     private const int LauncherSlotOffset = HeaderSize;
     private const int GameSlotOffset = HeaderSize + SlotSize;
     private const int Size = HeaderSize + (2 * SlotSize);
-    private const int ReadAttempts = 64;
-
-    private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");
 
     private byte* _view;
     private nint _ownedHandle;
@@ -39,6 +35,8 @@ public sealed unsafe class InputSettingsChannel : IDisposable
     }
 
     public nint Handle { get; }
+
+    public bool OfferOutputLine(string line) => false;
 
     public KeyValuePair<string, string> ChildEnvironment =>
         new(EnvironmentVariable, ((long)Handle).ToString(CultureInfo.InvariantCulture));
@@ -93,58 +91,8 @@ public sealed unsafe class InputSettingsChannel : IDisposable
         _ownedHandle = 0;
     }
 
-    private void Write(int offset, InputSettings settings)
-    {
-        var json = Encoding.UTF8.GetBytes(settings.Serialize());
-        if (json.Length > SlotCapacity)
-        {
-            Log.Warn($"The input settings ({json.Length} bytes) do not fit the {SlotCapacity}-byte channel to the other process and were not sent.");
-            return;
-        }
+    private void Write(int offset, InputSettings settings) => InputSettingsSlot.Write(_view + offset, SlotCapacity, settings);
 
-        var slot = _view + offset;
-        Interlocked.Increment(ref *(int*)slot);
-        Unsafe.WriteUnaligned(slot + 4, json.Length);
-        json.CopyTo(new Span<byte>(slot + SlotHeaderSize, json.Length));
-        Interlocked.Increment(ref *(int*)slot);
-    }
-
-    private bool TryRead(int offset, ref int sequenceSeen, out InputSettings? settings)
-    {
-        settings = null;
-        var slot = _view + offset;
-        for (var attempt = 0; attempt < ReadAttempts; attempt++)
-        {
-            var before = Volatile.Read(ref *(int*)slot);
-            if (before == sequenceSeen)
-            {
-                return false;
-            }
-
-            if ((before & 1) != 0)
-            {
-                Thread.SpinWait(16);
-                continue;
-            }
-
-            var length = Unsafe.ReadUnaligned<int>(slot + 4);
-            if (length is < 0 or > SlotCapacity)
-            {
-                return false;
-            }
-
-            var json = new ReadOnlySpan<byte>(slot + SlotHeaderSize, length).ToArray();
-            Interlocked.MemoryBarrier();
-            if (Volatile.Read(ref *(int*)slot) != before)
-            {
-                continue;
-            }
-
-            sequenceSeen = before;
-            settings = InputSettings.Parse(Encoding.UTF8.GetString(json));
-            return true;
-        }
-
-        return false;
-    }
+    private bool TryRead(int offset, ref int sequenceSeen, out InputSettings? settings) =>
+        InputSettingsSlot.TryRead(_view + offset, SlotCapacity, ref sequenceSeen, out settings);
 }

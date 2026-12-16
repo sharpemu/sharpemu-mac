@@ -37,8 +37,9 @@ public enum SandboxConfinement
 }
 
 /// <summary>One path the sandboxed emulator may touch and how. A file entry covers that file alone.</summary>
+/// <param name="IsData">A data file read in place (never mapped executable), such as the live input-settings channel.</param>
 public sealed record SandboxFolder(
-    string Path, SandboxAccess Access, string Purpose, bool IsFile = false, bool IsGame = false)
+    string Path, SandboxAccess Access, string Purpose, bool IsFile = false, bool IsGame = false, bool IsData = false)
 {
     public string Describe() =>
         $"{Label(Access)} {Path} ({Purpose})";
@@ -111,6 +112,10 @@ public sealed record SandboxPlan(
     /// <summary>The folder named by <c>TMPDIR</c> (Seatbelt) or <c>TEMP</c>/<c>TMP</c> (AppContainer).</summary>
     public const string SeatbeltTempVariable = "TMPDIR";
 
+    /// <summary>The live input-settings channel file the launcher made for this game (InputSettingsFileChannel in
+    /// SharpEmu.Libs, which this assembly does not reference: the two names must stay equal).</summary>
+    public const string InputChannelVariable = "SHARPEMU_INPUT_CHANNEL_FILE";
+
     /// <summary>
     /// The launch error when the game the launcher was given does not exist, else null. Without it a missing .zar would
     /// be planned as a game folder and fail later on the volume check with a message about the drive.
@@ -171,6 +176,7 @@ public sealed record SandboxPlan(
         // saves of another one; without a title id the whole folder is granted, as before.
         var userWarnings = new List<string>();
         AddUserFolders(builder, inputs, userDirectory, game, userWarnings, normalize);
+        AddInputChannel(builder, inputs, userDirectory, normalize, userWarnings);
         if (!string.Equals(dataRoot, executableDirectory, StringComparison.OrdinalIgnoreCase) &&
             System.IO.Path.Combine(dataRoot, "gui-settings.json") is { } settingsFile && File.Exists(settingsFile))
         {
@@ -325,7 +331,9 @@ public sealed record SandboxPlan(
         {
             [SeatbeltTempVariable] = tempDirectory,
         };
-        return new SandboxPlan(builder.Folders, environment, tempDirectory, builder.Warnings, []);
+        var hostWarnings = new List<string>();
+        AddInputChannel(builder, inputs, userDirectory, NormalizeRealPath, hostWarnings);
+        return new SandboxPlan(builder.Folders, environment, tempDirectory, [.. builder.Warnings, .. hostWarnings], []);
     }
 
     public string Describe()
@@ -601,6 +609,38 @@ public sealed record SandboxPlan(
     /// The full path with every link resolved, as the kernel sees it when Seatbelt checks an access. A path that does
     /// not exist yet is resolved up to its deepest existing folder and the rest appended.
     /// </summary>
+    /// <summary>
+    /// Grants the live input-settings channel (<see cref="InputChannelVariable"/>): read-only, never mapped executable,
+    /// that one file, and only a file directly in the data root's <c>user/input-channel</c> folder, so the variable
+    /// cannot open anything else. The game and, under the GPU split, the GPU host (which reads the pad) both poll it.
+    /// </summary>
+    private static void AddInputChannel(
+        Builder builder, SandboxInputs inputs, string userDirectory, Func<string, string> normalize, List<string> warnings)
+    {
+        if (inputs.GetVariable(InputChannelVariable)?.Trim() is not { Length: > 0 } value)
+        {
+            return;
+        }
+
+        var path = normalize(value);
+        var directory = System.IO.Path.Combine(userDirectory, "input-channel");
+        if (!string.Equals(System.IO.Path.GetDirectoryName(path), directory, StringComparison.Ordinal) ||
+            !path.EndsWith(".bin", StringComparison.Ordinal) || !File.Exists(path))
+        {
+            warnings.Add($"{InputChannelVariable}={value} is not a channel file in {directory}: input settings changed while the game runs will not reach it");
+            return;
+        }
+
+        // A writable grant of user/ (a launch without a title id) already reaches it.
+        if (builder.Folders.Any(folder => !folder.IsFile && folder.Access == SandboxAccess.ReadWrite &&
+                path.StartsWith(folder.Path.TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        builder.Add(path, SandboxAccess.ReadExecute, "live input settings", isFile: true, isData: true);
+    }
+
     public static string NormalizeRealPath(string path)
     {
         var full = Normalize(path);
@@ -651,7 +691,7 @@ public sealed record SandboxPlan(
 
         public IReadOnlyList<string> Warnings => _warnings;
 
-        public void Add(string path, SandboxAccess access, string purpose, bool isFile = false, bool isGame = false)
+        public void Add(string path, SandboxAccess access, string purpose, bool isFile = false, bool isGame = false, bool isData = false)
         {
             foreach (var existing in _folders)
             {
@@ -703,7 +743,7 @@ public sealed record SandboxPlan(
                 }
             }
 
-            _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame));
+            _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame, isData));
         }
 
         // A hidden folder at or above path and below outer: outer's grant does not reach path.

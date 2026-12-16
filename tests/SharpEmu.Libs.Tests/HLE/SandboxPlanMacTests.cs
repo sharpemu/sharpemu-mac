@@ -325,4 +325,68 @@ public sealed class SandboxPlanMacTests : IDisposable
         Assert.DoesNotContain("network", profile.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("process-exec", profile.Source, StringComparison.Ordinal);
     }
+
+    private string ChannelFile(string data)
+    {
+        var path = Path.Combine(Folder("data", "user", "input-channel"), "4242-0123456789abcdef0123456789abcdef.bin");
+        File.WriteAllBytes(path, new byte[16]);
+        return path;
+    }
+
+    [Fact]
+    public void TheInputChannelFileIsReadableAndNothingElseOfItsFolder()
+    {
+        var data = Folder("data");
+        var game = GameWithTitle("PPSA00005-app", "PPSA00005");
+        var channel = ChannelFile(data);
+        var variables = new Dictionary<string, string> { [SandboxPlan.InputChannelVariable] = channel };
+        var plan = SandboxPlan.Build(Inputs(Folder("emulator"), data, Path.Combine(game, "eboot.bin"), variables));
+
+        var granted = Find(plan, channel);
+        Assert.True(granted.IsFile);
+        Assert.True(granted.IsData);
+        Assert.Equal(SandboxAccess.ReadExecute, granted.Access);
+        Assert.DoesNotContain(plan.Folders, folder => folder.Path == Path.GetDirectoryName(channel));
+
+        var text = SeatbeltProfile.Build(plan, SeatbeltRole.Guest).Describe();
+        Assert.Contains($"(allow file-read* (literal \"{channel}\"))", text, StringComparison.Ordinal);
+        Assert.DoesNotContain($"file-map-executable (literal \"{channel}\")", text, StringComparison.Ordinal);
+        Assert.DoesNotContain($"file-write* (literal \"{channel}\")", text, StringComparison.Ordinal);
+
+        // The GPU host reads the pad under the split, so it polls the same file, read-only too.
+        var host = SandboxPlan.BuildGpuHost(
+            new SandboxInputs(Folder("osx-arm64"), data, null, null, [], name => variables.GetValueOrDefault(name), SandboxConfinement.Seatbelt),
+            "PPSA00005", []);
+        var hostGrant = Find(host, channel);
+        Assert.True(hostGrant.IsData);
+        Assert.Equal(SandboxAccess.ReadExecute, hostGrant.Access);
+        Assert.DoesNotContain($"file-map-executable (literal \"{channel}\")", SeatbeltProfile.Build(host, SeatbeltRole.GpuHost).Describe(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("elsewhere")]
+    [InlineData("missing")]
+    [InlineData("not-bin")]
+    public void AnInputChannelVariableOutsideTheChannelFolderGrantsNothing(string kind)
+    {
+        var data = Folder("data");
+        var game = GameWithTitle("PPSA00006-app", "PPSA00006");
+        var path = kind switch
+        {
+            "elsewhere" => Path.Combine(Folder("secrets"), "4242-x.bin"),
+            "missing" => Path.Combine(Folder("data", "user", "input-channel"), "4242-gone.bin"),
+            _ => Path.Combine(Folder("data", "user", "input-channel"), "4242-x.json"),
+        };
+        if (kind != "missing")
+        {
+            File.WriteAllText(path, "x");
+        }
+
+        var plan = SandboxPlan.Build(Inputs(
+            Folder("emulator"), data, Path.Combine(game, "eboot.bin"),
+            new Dictionary<string, string> { [SandboxPlan.InputChannelVariable] = path }));
+
+        Assert.DoesNotContain(plan.Folders, folder => folder.Path == path);
+        Assert.Contains(plan.Warnings, warning => warning.Contains(SandboxPlan.InputChannelVariable, StringComparison.Ordinal));
+    }
 }

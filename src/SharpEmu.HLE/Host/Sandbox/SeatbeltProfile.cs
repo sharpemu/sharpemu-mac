@@ -142,8 +142,9 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
                     break;
                 case SandboxAccess.ReadExecute:
                     source.Append("(allow file-read* ").Append(target).AppendLine(")");
-                    // Native libraries of the emulator and the runtime are mapped executable; game files never are.
-                    if (!folder.IsGame)
+                    // Native libraries of the emulator and the runtime are mapped executable; game files and data
+                    // files (the input-settings channel) never are.
+                    if (!folder.IsGame && !folder.IsData)
                     {
                         source.Append("(allow file-map-executable ").Append(target).AppendLine(")");
                         if (role == SeatbeltRole.GpuHost)

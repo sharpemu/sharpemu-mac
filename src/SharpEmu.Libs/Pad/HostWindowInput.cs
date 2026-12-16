@@ -77,8 +77,12 @@ public static class HostWindowInput
     }
 
     /// <summary>Replaces the pressed keys with <paramref name="keys"/> (the guest process's side of <see cref="CopyState"/>).</summary>
+    /// <remarks>Under the GPU split the window, and with it the poll of <see cref="LiveInputSettings"/>, lives in the GPU
+    /// process; this per-input call is the guest process's tick, so the guest's keyboard layout and mouse settings follow
+    /// launcher changes too (the poll is rate-limited to one channel read per 50 ms).</remarks>
     public static void SetKeys(ReadOnlySpan<int> keys)
     {
+        LiveInputSettings.Poll(System.Diagnostics.Stopwatch.GetTimestamp());
         bool changed;
         List<int>? pressed = null;
         lock (Gate)
