@@ -8,8 +8,9 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 
 /// <summary>
 /// The bits a packed 16-bit colour target holds for one exported value: every field is the export rounded once to the
-/// nearest code, round(value * max), as the hardware's colour block quantises an export into its target format. The fork
-/// renders into the native packed Metal format (MetalRenderHost.FormatSupport.cs), so Metal's render quantises once.
+/// nearest code, round(value * max) with ties to even, after the half-precision step Apple's colour pipeline takes for
+/// these targets. The fork renders into the native packed Metal format (MetalRenderHost.FormatSupport.cs), so there is no
+/// intermediate code quantisation.
 /// Deliberate difference from upstream: upstream's Vulkan backend has no such render targets and draws a packed target
 /// through an RGBA8 proxy, then packs it (PackedColorShaders.Pack, PackedColorShaders.cs:34,122): the export is quantised to
 /// unorm8 first and every field is floor(code8 / 255 * max + 0.5), so it is rounded twice. The two disagree where the 8-bit
@@ -20,9 +21,6 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 public sealed class PackedFormatQuantizationSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     private const uint Width = 4;
-
-    // Within this of a half step the interpolated export may sit on either side of the tie, so either code is right.
-    private const double TieTolerance = 1e-4;
 
     // CB_COLOR_INFO FORMAT (ChannelLayout) and the field widths from the low bit: X, Y, Z, W.
     public static IEnumerable<object[]> Formats() =>
@@ -39,19 +37,13 @@ public sealed class PackedFormatQuantizationSceneTests(ITestOutputHelper output)
         0.75f, 0.8f, 0.9f, 0.95f, 0.98f, 0.99f, 0.999f, 1f,
     ];
 
-    // The codes one rounding to nearest gives a field: one, or both neighbours of a tie.
-    private static (uint Low, uint High) SingleRoundCodes(float value, int width)
+    // The code of a field: the export as the colour pipeline carries it into a packed target (half precision, measured
+    // on the device: 0.4999 lands on the 0.5 tie, 0.5001 on 0.5 too), then one rounding to the nearest code, ties to even
+    // (0.5 of a 1-bit field stores 0, 15.5 of a 5-bit field 16).
+    private static uint SingleRoundCode(float value, int width)
     {
-        var scaled = Math.Clamp((double)value, 0, 1) * ((1 << width) - 1);
-        var floor = Math.Floor(scaled);
-        var fraction = scaled - floor;
-        if (Math.Abs(fraction - 0.5) < TieTolerance)
-        {
-            return ((uint)floor, (uint)floor + 1);
-        }
-
-        var code = (uint)Math.Round(scaled, MidpointRounding.AwayFromZero);
-        return (code, code);
+        var carried = (double)(float)(Half)Math.Clamp(value, 0f, 1f);
+        return (uint)Math.Round(carried * ((1 << width) - 1), MidpointRounding.ToEven);
     }
 
     // Upstream's proxy chain in float32 (unorm8 code, round to nearest even, then the pack of the field), only to show the
@@ -66,13 +58,13 @@ public sealed class PackedFormatQuantizationSceneTests(ITestOutputHelper output)
     [MemberData(nameof(Formats))]
     public void ExportedValuesAreRoundedOnceToTheNearestCode(uint layout, int[] widths)
     {
-        // The list has a value whose single rounding differs from the proxy's double rounding in this layout. A field
-        // whose maximum divides 255 (4 bits: 17 codes of 8 bits per step, 1 bit) is the same both ways away from a tie,
-        // where Metal's choice is accepted either way; 4_4_4_4 is pinned to the nearest code only.
+        // The list has a value whose one rounding differs from the proxy's 8-bit double rounding in this layout. A field
+        // whose maximum divides 255 (4 bits: 17 codes of 8 bits per step, 1 bit) comes out the same both ways except at
+        // ties, so 4_4_4_4 is pinned to the model alone.
         if (widths.Any(width => width != 0 && 255 % ((1 << width) - 1) != 0))
         {
             Assert.Contains(Values, value => widths.Any(width =>
-                width != 0 && SingleRoundCodes(value, width) is var (low, high) && low == high && ProxyCode(value, width) != low));
+                width != 0 && ProxyCode(value, width) != SingleRoundCode(value, width)));
         }
 
         using var rig = CreateRig();
@@ -97,11 +89,11 @@ public sealed class PackedFormatQuantizationSceneTests(ITestOutputHelper output)
             {
                 if (width == 0) continue;
                 var field = ((uint)got >> offset) & ((1u << width) - 1);
-                var (low, high) = SingleRoundCodes(Values[index], width);
-                if (field != low && field != high)
+                var want = SingleRoundCode(Values[index], width);
+                if (field != want)
                 {
-                    errors.Add($"layout {layout} value {Values[index]:R} field at bit {offset}: got {field} want " +
-                        (low == high ? $"{low}" : $"{low} or {high}") + $" (word 0x{got:X4})");
+                    errors.Add($"layout {layout} value {Values[index]:R} field at bit {offset}: got {field} want {want} " +
+                        $"(word 0x{got:X4})");
                 }
 
                 offset += width;
