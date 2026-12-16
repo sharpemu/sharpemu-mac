@@ -364,6 +364,80 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         }
     }
 
+    [Fact]
+    public void ChmodByPathIsWhatStatReportsAndTheHostKeepsWhatTheEmulatorNeeds()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var hostPath = CreateFile("SAVE.DAT");
+        Directory.CreateDirectory(Path.Combine(_hostRoot, "DIR"));
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+
+        Assert.Equal(0, Chmod("SAVE.DAT", 0x124));
+        Assert.Equal(0x124, StatModeOf("SAVE.DAT"));
+        Assert.Equal(0x180, (int)File.GetUnixFileMode(hostPath) & 0x180);
+
+        // The POSIX export, with the bits the host never takes.
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/SAVE.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        _context[CpuRegister.Rsi] = 0xFFF;
+        Assert.Equal(0, KernelMemoryCompatExports.PosixChmod(_context));
+        Assert.Equal(0UL, _context[CpuRegister.Rax]);
+        var host = File.GetUnixFileMode(hostPath);
+        Assert.False(host.HasFlag(UnixFileMode.SetUser) || host.HasFlag(UnixFileMode.SetGroup) || host.HasFlag(UnixFileMode.StickyBit));
+        Assert.Equal(0xFFF, StatModeOf("SAVE.DAT"));
+
+        // A directory keeps the owner's search bit on the host.
+        Assert.Equal(0, Chmod("DIR", 0));
+        Assert.Equal(0x1C0, (int)File.GetUnixFileMode(Path.Combine(_hostRoot, "DIR")) & 0x1C0);
+        Assert.Equal(0, StatModeOf("DIR"));
+    }
+
+    [Fact]
+    public void ChmodOnAReadOnlyMountIsErofsAndLeavesTheFileAlone()
+    {
+        var hostPath = CreateFile("DATA.BIN");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, readOnly: true);
+        var before = OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(hostPath);
+        var count = GuestFileModes.Count;
+
+        Assert.Equal(OrbisErrno.ToSceKernelError(Erofs), Chmod("DATA.BIN", 0));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(before, File.GetUnixFileMode(hostPath));
+        }
+
+        Assert.Equal(count, GuestFileModes.Count);
+        Assert.Equal(DefaultRegularMode, StatModeOf("DATA.BIN"));
+    }
+
+    [Fact]
+    public void ChmodOfAMissingPathIsEnoent()
+    {
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+
+        Assert.Equal(OrbisErrno.ToSceKernelError(OrbisErrno.ENOENT), Chmod("MISSING.DAT", 0x124));
+
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/MISSING.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        _context[CpuRegister.Rsi] = 0x124;
+        _ = KernelMemoryCompatExports.PosixChmod(_context);
+        Assert.Equal(ulong.MaxValue, _context[CpuRegister.Rax]);
+        Assert.True(KernelRuntimeCompatExports.TryGetErrno(_context, out var errno));
+        Assert.Equal(OrbisErrno.ENOENT, errno);
+    }
+
+    private int Chmod(string name, int mode)
+    {
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/{name}");
+        _context[CpuRegister.Rdi] = PathAddress;
+        _context[CpuRegister.Rsi] = unchecked((uint)mode);
+        return KernelMemoryCompatExports.KernelChmod(_context);
+    }
+
     private int StatModeOf(string name)
     {
         var fd = Open(name, 0x0);
