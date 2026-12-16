@@ -15,11 +15,13 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// takes part by giving the window its tracker, answering which records GPU work may still write (those are read when
 /// they execute, as before) and dispatching a kept operand's counts as the counts actually used.
 /// <para>
-/// Metal's guest memory is the record's backing (no buffer copy), so <see cref="ICommandStreamHost.TryReadIndirectBacking"/>
-/// reads it in place: a CPU store to a kept record between the packets changes it and ends the kept operand, as a write
-/// fault does on upstream. The GPU's own stores land there too, so a kept operand whose overwrite has already run on the
-/// GPU when the later packet is fetched (no synchronisation between, yet a commit and the GPU's run between two packets)
-/// is dropped and that packet reads its record when it executes, the behaviour before this port.
+/// Metal's guest memory is the record's backing (no buffer copy): the GPU's own stores land there too, so comparing it
+/// (<see cref="ICommandStreamHost.TryReadIndirectBacking"/>) cannot tell a CPU store from the dispatch's own overwrite,
+/// and whether a kept operand survived would depend on whether a commit and the GPU's run happened between two packets.
+/// This host answers false: a kept operand lasts until a synchronisation point, a command-processor write or another
+/// shader's write ends it, every time. The window lives within one submission's interpretation (cleared at its start and
+/// end), so what that gives up is a guest CPU store racing the command processor inside a running submission, which has
+/// no defined order on the hardware either.
 /// </para>
 /// <para>SHARPEMU_METAL_V2_INDIRECT_FETCH=0 turns the window off (every record read when its packet executes).</para>
 /// </summary>
@@ -37,7 +39,8 @@ internal sealed partial class MetalRenderHost
 
     IndirectArgumentWrites? ICommandStreamHost.IndirectArgumentWrites => _indirectArgumentWrites;
 
-    bool ICommandStreamHost.TryReadIndirectBacking(ulong address, Span<byte> bytes) => _memory.TryRead(address, bytes);
+    // See the type's remarks: the backing holds the GPU's stores too, so it is no witness of a CPU store.
+    bool ICommandStreamHost.TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
 
     private long _indirectSettleWaits;
 
