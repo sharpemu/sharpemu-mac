@@ -121,6 +121,8 @@ public sealed class ShaderHeaderRegistry
     private readonly IShaderFrontend? _frontend;
     private readonly Dictionary<ulong, ShaderHeaderEntry> _entries = new();
     private ShaderHeaderEntry?[]? _recent;
+    private const int MaxRecords = 4096;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, (ShaderDescriptorSnapshot Snapshot, FusedProgramParts? Fused, RegisteredShader Shader)> _records = new();
     private static long _registrations;
 
     public bool HasFrontend => _frontend is not null;
@@ -307,6 +309,17 @@ public sealed class ShaderHeaderRegistry
             continuationScratchDwords = scratch;
         }
 
+        // Every draw resolves its shaders again, so an unchanged descriptor hands back the record made from it last time
+        // instead of a new one: the resolve memo revalidates a draw by record identity (ShaderPipelineCache.TryTakeResolveMemo),
+        // so a registration of another shader, which bumps the global count and rebuilds this address's entry, keeps the
+        // draw's memo (the fork's record reuse, kept over upstream's capture-at-create snapshots). A registration that
+        // captures different descriptor contents gets a new record. The map is concurrent, so the hit takes no lock.
+        var fused = continuationAddress == 0 ? (FusedProgramParts?)null : new FusedProgramParts(continuationAddress, continuationSize, continuationScratchDwords);
+        if (_records.TryGetValue(codeAddress, out var recent) && recent.Fused == fused && SameDescriptor(recent.Snapshot, snapshot))
+        {
+            return recent.Shader;
+        }
+
         var created = new RegisteredShader(
             codeAddress,
             snapshot.HeaderAddress,
@@ -324,9 +337,28 @@ public sealed class ShaderHeaderRegistry
             DirectResourceOffsets = snapshot.DirectResourceOffsets,
         };
 
+        // Bounded: dropping the records only costs rebuilding them.
+        if (_records.Count >= MaxRecords && !_records.ContainsKey(codeAddress))
+        {
+            _records.Clear();
+        }
+
+        _records[codeAddress] = (snapshot, fused, created);
+
         CheckSplitVisibility(created);
         return created;
     }
+
+    private static bool SameDescriptor(ShaderDescriptorSnapshot recent, ShaderDescriptorSnapshot snapshot) =>
+        ReferenceEquals(recent, snapshot) ||
+        (recent.HeaderAddress == snapshot.HeaderAddress && recent.CodeSizeBytes == snapshot.CodeSizeBytes &&
+         recent.ScratchDwords == snapshot.ScratchDwords && recent.InputSemanticsCount == snapshot.InputSemanticsCount &&
+         recent.HasUserData == snapshot.HasUserData && recent.UserDataReadable == snapshot.UserDataReadable &&
+         recent.DirectResourceCount == snapshot.DirectResourceCount &&
+         recent.InputSemantics.AsSpan().SequenceEqual(snapshot.InputSemantics) &&
+         (recent.DirectResourceOffsets is null) == (snapshot.DirectResourceOffsets is null) &&
+         recent.DirectResourceOffsets.AsSpan().SequenceEqual(snapshot.DirectResourceOffsets) &&
+         recent.HeaderBytes.AsSpan().SequenceEqual(snapshot.HeaderBytes));
 
     // The two-process split's GPU process reads shader code from the shared backing (module .rodata,
     // direct memory); a new record names any that is not there. The header is not read on the GPU path:
