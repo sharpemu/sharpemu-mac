@@ -249,6 +249,20 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         AssertCompiles(triangles);
     }
 
+    // Upstream's rectangle geometry shader treats the layer and viewport index (built-ins 9 and 10) as flat: every
+    // corner takes the guest rectangle's v0, whatever the pixel program reads.
+    [Fact]
+    public void TheRectangleFormGivesTheLayerAndViewportTheFirstVertexAtEveryCorner()
+    {
+        var shader = CompileVertex(
+            MiscVector | UseVertexLayer | UseVertexViewport,
+            (Pos1, 0x5, [Vector(30), Vector(30), Vector(31), Vector(30)]));
+        var source = Gen5MslRectangleList.BuildSource(shader);
+        Assert.Contains("corner.sharpemu_layer = guest[0].sharpemu_layer;", source);
+        Assert.Contains("corner.sharpemu_viewport = guest[0].sharpemu_viewport;", source);
+        AssertCompiles(shader with { Source = source, EntryPoint = Gen5MslRectangleList.EntryPoint });
+    }
+
     // ---- point form (Gen5MslPointSize) ----
 
     [Fact]

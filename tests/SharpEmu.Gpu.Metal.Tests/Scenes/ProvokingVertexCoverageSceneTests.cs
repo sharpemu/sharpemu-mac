@@ -217,31 +217,132 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
     // A rectangle list: v0 at the right angle, the fourth corner made by the host. Upstream draws it with a geometry
     // shader that gives every emitted corner the guest rectangle's v0 value for a flat output (RectangleGeometryShader:
     // LoadVertex(index, 0)), so the whole rectangle takes v0's value in either mode. Probed on both sides of the v1-v2
-    // diagonal, away from it whichever way y maps.
-    // Open: Metal's rectangle form (Gen5MslRectangleList) returns each corner's own value for every output, so a flat
-    // input takes the tessellated triangle's first corner (v2 here, in both modes); it needs the pixel program's flat
-    // slots to give flat outputs v0's value (port-twins.md, round 3).
-    [Theory(Skip = "Open: the rectangle form does not know which outputs are flat (port-twins.md round 3); fails on the device.")]
+    // diagonal, away from it whichever way y maps: (4, 10) is in v0's triangle, (27, 21) in the generated corner's.
+    // Metal's rectangle form returned each corner's own value, so the flat input was the tessellated triangle's first
+    // corner (v2) in both modes; it now takes the pixel program's flat locations (Gen5MslRectangleList.FlatLocations).
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void AFlatRectangleTakesItsFirstVertexInEitherMode(bool last)
     {
         using var rig = CreateRig();
         if (rig is null) return;
+        var (flat, _) = DrawRectangle(rig, rig.Program(ScenePrograms.FetchVertex), last, flat: true, twoOutputs: false);
+        Assert.Equal(Red, At(flat, 4, 10));
+        Assert.Equal(Red, At(flat, 27, 21));
+    }
+
+    // A flat and a smooth output of one rectangle: param 0 read flat into MRT0, param 1 (the same colours) read smooth
+    // into MRT1. The smooth one keeps the rectangle's affine extension: green is u along v0-v1 everywhere, also past
+    // the diagonal where the corner is generated (G + B - R there), while the flat one is v0 everywhere.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFlatAndASmoothOutputOfOneRectangleKeepTheirOwnRules(bool last)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var (flat, smooth) = DrawRectangle(rig, rig.Program(TwoParamVertex), last, flat: true, twoOutputs: true);
+        Assert.Equal(Red, At(flat, 4, 10));
+        Assert.Equal(Red, At(flat, 27, 21));
+        AssertSmoothRectangle(smooth!);
+    }
+
+    // The rectangle form is per vertex program and flat-location set: the same vertex program drawn with the same pixel
+    // code read flat and read smooth (two pixel programs that differ in SPI_PS_INPUT_CNTL.FLAT_SHADE only) must not share
+    // a library, in either order.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OneVertexProgramDrawnWithAFlatAndASmoothPixelProgramKeepsBothRules(bool flatFirst)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var vertexProgram = rig.Program(ScenePrograms.FetchVertex);
+        var (first, _) = DrawRectangle(rig, vertexProgram, last: false, flat: flatFirst, twoOutputs: false);
+        var (second, _) = DrawRectangle(rig, vertexProgram, last: false, flat: !flatFirst, twoOutputs: false);
+        var flat = flatFirst ? first : second;
+        var smooth = flatFirst ? second : first;
+        Assert.Equal(Red, At(flat, 4, 10));
+        Assert.Equal(Red, At(flat, 27, 21));
+        AssertSmoothRectangle(smooth);
+    }
+
+    // Green is u = (x_ndc + 0.8) / 1.6 at a pixel centre whichever way y maps, and in the generated corner's half too.
+    private static void AssertSmoothRectangle(uint[] pixels)
+    {
+        foreach (var (x, y) in new[] { (4, 10), (27, 21) })
+        {
+            var u = (((x + 0.5) / (Size / 2.0)) - 1.0 + 0.8) / 1.6;
+            var green = (At(pixels, x, y) >> 8) & 0xFF;
+            Assert.True(Math.Abs(green - (u * 255.0)) <= 4.0, $"smooth green at ({x}, {y}) is {green}, expected {u * 255.0:F1}");
+        }
+    }
+
+    private (uint[] Target0, uint[]? Target1) DrawRectangle(SceneRig rig, ulong vertexProgram, bool last, bool flat, bool twoOutputs)
+    {
         var target = rig.ColorTarget(Size, Size);
         var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
+        ulong second = 0;
+        if (twoOutputs)
+        {
+            second = rig.ColorTarget(Size, Size);
+            state.ColorTarget(1, second, Size, Size);
+            state.Context[Cx.CbTargetMask] = 0xFF;
+            state.Context[Cx.CbShaderMask] = 0xFF;
+            state.Context[Cx.SpiShaderColFormat] = 0x99;
+            state.Context[Cx.SpiVsOutConfig] = 1u << 1;
+            state.Context[Cx.SpiPsInControl] = 2;
+            state.Context[Cx.SpiPsInputCntl0 + 1] = 1;
+        }
+
         state.Context[Cx.PaSuScModeCntl] = last ? ProvokingVertexLast : 0;
-        state.Context[Cx.SpiPsInputCntl0] = FlatShade;
+        state.Context[Cx.SpiPsInputCntl0] = flat ? FlatShade : 0;
         state.Uconfig[Uc.VgtPrimitiveType] = Prim.RectangleList;
-        state.VertexShader(rig.Program(ScenePrograms.FetchVertex),
+        state.VertexShader(vertexProgram,
             rig.UploadMesh([V(-0.8f, -0.8f, Red), V(0.8f, -0.8f, Green), V(-0.8f, 0.8f, Blue)]));
-        state.PixelShader(rig.Program(ScenePrograms.InterpolatedColor));
+        state.PixelShader(rig.Program(twoOutputs ? TwoParamColor : ScenePrograms.InterpolatedColor));
         var pm4 = new ScenePm4();
         state.Emit(pm4);
         pm4.NumInstances(1).DrawAuto(3);
         rig.Submit(pm4);
-        var pixels = rig.ReadImage<uint>(target, Size, Size);
-        Assert.Equal(Red, At(pixels, 4, 10));
-        Assert.Equal(Red, At(pixels, 27, 21));
+        return (rig.ReadImage<uint>(target, Size, Size), twoOutputs ? rig.ReadImage<uint>(second, Size, Size) : null);
     }
+
+    // ScenePrograms.FetchVertex exporting the fetched colour as PARAM0 and PARAM1.
+    private static readonly uint[] TwoParamVertex =
+    [
+        0xE0382000, 0x80020005,    // buffer_load_dwordx4 v[0:3], v5, s[8:11], 0 idxen
+        0xE0382000, 0x80030A05,    // buffer_load_dwordx4 v[10:13], v5, s[12:15], 0 idxen
+        0xBF8C3F70,                // s_waitcnt vmcnt(0)
+        0xF80008CF, 0x03020100,    // exp pos0 v0, v1, v2, v3 done
+        0xF800020F, 0x0D0C0B0A,    // exp param0 v10, v11, v12, v13
+        0xF800021F, 0x0D0C0B0A,    // exp param1 v10, v11, v12, v13
+        0xBF810000,                // s_endpgm
+    ];
+
+    // MRT0 = interpolated PARAM0 (input 0), MRT1 = interpolated input 1 (no user SGPRs, so the primitive mask is s0).
+    private static readonly uint[] TwoParamColor =
+    [
+        0xBEFC0300,                // s_mov_b32 m0, s0
+        0xC8080000,                // v_interp_p1_f32_e32 v2, v0, attr0.x
+        0xC8090001,                // v_interp_p2_f32_e32 v2, v1, attr0.x
+        0xC80C0100,                // v_interp_p1_f32_e32 v3, v0, attr0.y
+        0xC80D0101,                // v_interp_p2_f32_e32 v3, v1, attr0.y
+        0xC8100200,                // v_interp_p1_f32_e32 v4, v0, attr0.z
+        0xC8110201,                // v_interp_p2_f32_e32 v4, v1, attr0.z
+        0xC8140300,                // v_interp_p1_f32_e32 v5, v0, attr0.w
+        0xC8150301,                // v_interp_p2_f32_e32 v5, v1, attr0.w
+        0xC8180400,                // v_interp_p1_f32_e32 v6, v0, attr1.x
+        0xC8190401,                // v_interp_p2_f32_e32 v6, v1, attr1.x
+        0xC81C0500,                // v_interp_p1_f32_e32 v7, v0, attr1.y
+        0xC81D0501,                // v_interp_p2_f32_e32 v7, v1, attr1.y
+        0xC8200600,                // v_interp_p1_f32_e32 v8, v0, attr1.z
+        0xC8210601,                // v_interp_p2_f32_e32 v8, v1, attr1.z
+        0xC8240700,                // v_interp_p1_f32_e32 v9, v0, attr1.w
+        0xC8250701,                // v_interp_p2_f32_e32 v9, v1, attr1.w
+        0xF800001F, 0x09080706,    // exp mrt1 v6, v7, v8, v9
+        0xF800180F, 0x05040302,    // exp mrt0 v2, v3, v4, v5 done vm
+        0xBF810000,                // s_endpgm
+    ];
 }

@@ -125,10 +125,15 @@ internal sealed partial class MetalRenderHost
         public long PrewarmWaitTicks;
         public bool Contended;
 
-        // The post-tessellation form a rectangle-list pipeline draws through, built the
-        // first time one uses this vertex program.
-        public nint RectangleLibrary;
-        public nint RectangleFunction;
+        // The post-tessellation forms rectangle-list pipelines draw through, one per set of
+        // user locations the pixel program reads flat (Gen5MslRectangleList.FlatLocations:
+        // those outputs take the guest rectangle's first vertex at every corner), each built
+        // the first time a pipeline with that pixel interface uses this vertex program.
+        public Dictionary<uint, RectangleForm>? RectangleForms;
+
+        // The user locations this pixel program reads flat, read from its source the first
+        // time a rectangle-list pipeline uses it.
+        public uint? RectangleFlatLocations;
 
         // The point form a point pipeline draws through (Gen5MslPointSize), built the first time one uses this
         // vertex program, with its archive and source keys.
@@ -165,13 +170,11 @@ internal sealed partial class MetalRenderHost
         // The binary archive keys of the library and of the rectangle-list library (zero
         // with no archive): the pipeline made from them stores them under these.
         public UInt128 ArchiveKey;
-        public UInt128 RectangleArchiveKey;
 
         // The key of the MSL text each library was compiled from (MetalBinaryArchive.LibraryKey;
         // zero with the dedupe off): modules of different permutations that translated to the
         // same text share a library, and a pipeline state is told apart by it, not by module.
         public UInt128 SourceKey;
-        public UInt128 RectangleSourceKey;
 
         // The stage it was built for, to build it again once the shader cache bound
         // released the library (Function zero) and a pipeline needs it.
@@ -382,19 +385,39 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private nint RequireRectangleFunction(MetalShaderModule module)
+    // One rectangle-list form of a vertex program: its library and entry, and the archive and
+    // MSL keys the pipeline made from it is stored and shared under.
+    private sealed record RectangleForm(nint Library, nint Function, UInt128 ArchiveKey, UInt128 SourceKey);
+
+    // The user locations a pixel program reads flat (none without a pixel program), which pick
+    // the rectangle-list form of the vertex program it is drawn with.
+    private static uint RectangleFlatLocationsOf(MetalShaderModule? pixelModule)
+    {
+        if (pixelModule is null)
+        {
+            return 0;
+        }
+
+        lock (pixelModule)
+        {
+            return pixelModule.RectangleFlatLocations ??=
+                Gen5MslRectangleList.FlatLocations(pixelModule.Compiled.AcquireShader());
+        }
+    }
+
+    private RectangleForm RequireRectangleForm(MetalShaderModule module, uint flatLocations)
     {
         lock (module)
         {
-            if (module.RectangleFunction != 0)
+            if (module.RectangleForms?.TryGetValue(flatLocations, out var existing) == true)
             {
-                return module.RectangleFunction;
+                return existing;
             }
 
             var shader = module.Compiled.AcquireShader();
             var library = CompileLibrary(
-                Gen5MslRectangleList.BuildSource(shader), module.Hash, usesPerVertexInputs: false, prewarmable: true,
-                out module.RectangleArchiveKey, out module.RectangleSourceKey, out _);
+                Gen5MslRectangleList.BuildSource(shader, flatLocations), module.Hash, usesPerVertexInputs: false, prewarmable: true,
+                out var archiveKey, out var sourceKey, out _);
             // The post-tessellation form carries the program's declarations: its buffer words
             // stay generic (MetalRenderHost.BufferWordVariants).
             var function = NewTranslatedFunction(
@@ -404,16 +427,32 @@ internal sealed partial class MetalRenderHost
                 ReleaseLibrary(library);
                 throw Fatal(
                     $"The rectangle-list MSL library has no entry point: entry={Gen5MslRectangleList.EntryPoint} hash=0x{module.Hash:X16}" +
-                    (error != 0 ? $" {MetalNative.DescribeError(error)}." : "."));
+                    $" flat=0x{flatLocations:X8}" + (error != 0 ? $" {MetalNative.DescribeError(error)}." : "."));
             }
 
-            module.RectangleLibrary = library;
-            module.RectangleFunction = function;
-            return function;
+            var form = new RectangleForm(library, function, archiveKey, sourceKey);
+            (module.RectangleForms ??= []).Add(flatLocations, form);
+            return form;
         }
     }
 
-    // The point form of a vertex program (Gen5MslPointSize), as RequireRectangleFunction makes the rectangle-list form.
+    private void ReleaseRectangleForms(MetalShaderModule module)
+    {
+        if (module.RectangleForms is not { } forms)
+        {
+            return;
+        }
+
+        foreach (var form in forms.Values)
+        {
+            MetalNative.SendVoid(form.Function, SelRelease);
+            ReleaseLibrary(form.Library);
+        }
+
+        module.RectangleForms = null;
+    }
+
+    // The point form of a vertex program (Gen5MslPointSize), as RequireRectangleForm makes the rectangle-list form.
     private nint RequirePointFunction(MetalShaderModule module)
     {
         lock (module)
@@ -1146,6 +1185,7 @@ internal sealed partial class MetalRenderHost
         nint state;
         vertexLayout = null;
         var pointForm = UsesPointForm(description, vertexModule, mesh, rectangleList);
+        var rectangleForm = rectangleList ? RequireRectangleForm(vertexModule, RectangleFlatLocationsOf(pixelModule)) : null;
         try
         {
             if (mesh is null)
@@ -1153,7 +1193,7 @@ internal sealed partial class MetalRenderHost
                 MetalNative.SendVoid(
                     descriptor,
                     MetalNative.Selector("setVertexFunction:"),
-                    rectangleList ? RequireRectangleFunction(vertexModule)
+                    rectangleForm is not null ? rectangleForm.Function
                     : pointForm ? RequirePointFunction(vertexModule)
                     : bufferWords is { VertexFunction: not 0 } ? bufferWords.VertexFunction
                     : vertexModule.Function);
@@ -1308,7 +1348,7 @@ internal sealed partial class MetalRenderHost
             {
                 shareKey = PipelineStateKeyOf(
                     description,
-                    rectangleList ? vertexModule.RectangleSourceKey : pointForm ? vertexModule.PointSourceKey : vertexModule.SourceKey,
+                    rectangleForm is not null ? rectangleForm.SourceKey : pointForm ? vertexModule.PointSourceKey : vertexModule.SourceKey,
                     pixelModule?.SourceKey,
                     vertexModule.Shader.WritesLayer || vertexModule.Shader.WritesViewportIndex,
                     rectangleList,
@@ -1328,7 +1368,7 @@ internal sealed partial class MetalRenderHost
             using var runtime = bufferWords is null ? MetalCompileScheduler.Shared.Runtime() : default;
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var archive = MetalBinaryArchive.For(_device);
-            var vertexArchiveKey = rectangleList ? vertexModule.RectangleArchiveKey
+            var vertexArchiveKey = rectangleForm is not null ? rectangleForm.ArchiveKey
                 : pointForm ? vertexModule.PointArchiveKey
                 : vertexModule.ArchiveKey;
             // The same library makes two pipelines, with the counters and without, so the pair
@@ -2630,11 +2670,7 @@ internal sealed partial class MetalRenderHost
                 ReleaseLibrary(module.Library);
             }
 
-            if (module.RectangleFunction != 0)
-            {
-                MetalNative.SendVoid(module.RectangleFunction, SelRelease);
-                ReleaseLibrary(module.RectangleLibrary);
-            }
+            ReleaseRectangleForms(module);
 
             if (module.PointFunction != 0)
             {
