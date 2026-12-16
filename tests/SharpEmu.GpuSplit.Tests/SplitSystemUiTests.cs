@@ -121,9 +121,10 @@ public sealed class SplitSystemUiTests
         Assert.Equal(PerfOverlay.Enabled, split.Session.SystemUi.PerformanceOverlayEnabled);
 
         // A state that did not change is not sent again; a change is.
-        var sent = sink.RecordsSent;
+        Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == Interlocked.Read(ref sink.WindowRecordsQueued), "the window's records written");
+        var queued = Interlocked.Read(ref sink.WindowRecordsQueued);
         sink.Poll(0);
-        Assert.Equal(sent, sink.RecordsSent);
+        Assert.Equal(queued, Interlocked.Read(ref sink.WindowRecordsQueued));
         fullscreen = false;
         sink.Poll(0);
         Wait.Until(() => !split.Session.SystemUi.IsFullscreen, "the windowed state");
@@ -136,6 +137,71 @@ public sealed class SplitSystemUiTests
             sink.Poll(0);
             return toggles == 1;
         }, "the window toggling fullscreen");
+    }
+
+    [MacOSFact]
+    public void TheWindowThreadNeverWaitsOnAFullRingAndItsMenuRecordsArriveOnceInOrder()
+    {
+        using var split = new InProcessSplit();
+        var target = new RecordingTarget();
+        split.Session.UseSystemUiTarget(target);
+        var sink = split.Host.SystemUiWindowSink;
+
+        // Holding the ring writer's gate is what a full ring (A not reading while its menu is open) looks like.
+        lock (split.Host.Writer.Gate)
+        {
+            var window = new Thread(() =>
+            {
+                sink.ToggleMenu();
+                sink.Pointer(SystemMenuPointer.Move, 1, 1, 10, 10);
+                sink.Pointer(SystemMenuPointer.Move, 2, 2, 10, 10);
+                sink.Pointer(SystemMenuPointer.Click, 2, 2, 10, 10);
+                sink.Pointer(SystemMenuPointer.Move, 3, 3, 10, 10);
+                sink.Pointer(SystemMenuPointer.Move, 4, 4, 10, 10);
+                sink.TakeScreenshot(ScreenshotTrigger.Keyboard);
+                sink.SetHostDisplayScale(3f);
+                sink.SetHostDisplayScale(2f);
+                sink.ToggleMenu();
+            }) { IsBackground = true };
+            window.Start();
+            // Before the fix the window thread wrote the toggle itself and waited here for the ring.
+            Wait.Until(() => !window.IsAlive, "the window thread back from its events while the ring is full");
+            Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == 1, "the first record taken, its write waiting");
+            Assert.Empty(target.Events);
+        }
+
+        // Every key press, click and the last move before and after it arrive once, in order; the scale is the newest.
+        Wait.Until(() => target.Events.Count == 7, "the window's records once the ring has room");
+        Assert.Equal(
+            ["toggle", "Move 2 2 10 10", "Click 2 2 10 10", "Move 4 4 10 10", "screenshot", "scale 2", "toggle"],
+            target.Events);
+        Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == 7, "the sender idle");
+        Assert.Equal(7, Interlocked.Read(ref sink.WindowRecordsQueued));
+        Assert.Equal(7, target.Events.Count);
+    }
+
+    [MacOSFact]
+    public void TheWindowsRecordsNotWrittenWhenTheGuestProcessIsLostAreDroppedAndNoMoreAreQueued()
+    {
+        using var split = new InProcessSplit();
+        var target = new RecordingTarget();
+        split.Session.UseSystemUiTarget(target);
+        var sink = split.Host.SystemUiWindowSink;
+
+        lock (split.Host.Writer.Gate)
+        {
+            sink.ToggleMenu();
+            sink.TakeScreenshot(ScreenshotTrigger.Keyboard);
+            Wait.Until(() => Interlocked.Read(ref sink.WindowRecordsTaken) == 1, "the toggle taken, its write waiting");
+            sink.PeerLost();
+        }
+
+        // The write in progress finishes; the screenshot behind it is dropped, and nothing made later is queued.
+        Wait.Until(() => target.Events.Count == 1, "the toggle in the guest process");
+        sink.ToggleMenu();
+        Assert.Equal(2, Interlocked.Read(ref sink.WindowRecordsQueued));
+        Assert.Equal(1, Interlocked.Read(ref sink.WindowRecordsTaken));
+        Assert.Equal(["toggle"], target.Events);
     }
 
     [MacOSFact]

@@ -16,6 +16,11 @@ namespace SharpEmu.GpuSplit;
 /// and screenshot keys, pointer events, fullscreen and performance overlay state and display scale to the guest process,
 /// where the menu runs; A's requests (capture, paused frame, fullscreen, performance overlay) reach the presenter and the
 /// window here. Fullscreen and the overlay are switched on the window thread (AppKit), at its next poll.
+/// <para>
+/// The window thread never writes to the ring: its records are queued and written, in the order they were made, by one
+/// sender thread (<see cref="SendWindowRecords"/>), so a full ring (A not reading while the menu is open) or another writer
+/// waiting on it never holds the window's event handling.
+/// </para>
 /// </summary>
 internal sealed class SplitSystemUiWindow : ISystemUiWindowSink
 {
@@ -41,6 +46,20 @@ internal sealed class SplitSystemUiWindow : ISystemUiWindowSink
     private FramePieceMessage _pending;
     private byte[]? _pixels;
     private uint _received;
+    private readonly object _outGate = new();
+    private readonly List<WindowRecord> _outbox = [];
+    private Thread? _sender;
+    private bool _closed;
+
+    // A record the window made, waiting for the sender: a menu pointer event or a notice.
+    private readonly record struct WindowRecord(GpuSplitNotice Kind, string Text, SystemMenuPointerMessage Pointer, bool IsPointer)
+    {
+        public bool IsPointerMove => IsPointer && Pointer.Action == (uint)SystemMenuPointer.Move;
+
+        // A state A only needs the newest value of.
+        public bool IsState => !IsPointer && Kind is GpuSplitNotice.FullscreenState
+            or GpuSplitNotice.PerformanceOverlayState or GpuSplitNotice.HostDisplayScale;
+    }
 
     public SplitSystemUiWindow(SplitWriter writer, Action<string> report)
     {
@@ -51,6 +70,12 @@ internal sealed class SplitSystemUiWindow : ISystemUiWindowSink
 
     /// <summary>Records sent to A, pieces included (tests).</summary>
     internal long RecordsSent;
+
+    /// <summary>Tests: the window's records queued for the sender (a record that replaced a queued one is not counted).</summary>
+    internal long WindowRecordsQueued;
+
+    /// <summary>Tests: the window's records the sender has taken from the queue to write.</summary>
+    internal long WindowRecordsTaken;
 
     /// <summary>
     /// Tests: the presenter A's requests reach, instead of <see cref="PresenterFrameCapture"/> (in one test process the
@@ -134,10 +159,7 @@ internal sealed class SplitSystemUiWindow : ISystemUiWindowSink
             WindowWidth = windowWidth,
             WindowHeight = windowHeight,
         };
-        if (_writer.Write(GpuRemoteMessage.SystemMenuPointer, in message))
-        {
-            Interlocked.Increment(ref RecordsSent);
-        }
+        Enqueue(new WindowRecord(default, string.Empty, message, IsPointer: true));
     }
 
     public void SetHostDisplayScale(float scale)
@@ -151,14 +173,114 @@ internal sealed class SplitSystemUiWindow : ISystemUiWindowSink
         }
     }
 
-    private void SendNotice(GpuSplitNotice kind, string? text = null)
+    private void SendNotice(GpuSplitNotice kind, string? text = null) =>
+        Enqueue(new WindowRecord(kind, text ?? string.Empty, default, IsPointer: false));
+
+    /// <summary>
+    /// The window thread's side: the record is queued and the sender woken, nothing more. Every key press (menu,
+    /// screenshot), click and wheel step is queued once and written once, in order, however long a write before it is
+    /// stuck. Only what A needs just the newest of is folded: a pointer move right after a queued move replaces it (a
+    /// click or wheel step between two moves keeps both), and a state notice (fullscreen, overlay, display scale) replaces
+    /// a queued one of its kind and goes to the end of the queue, after the records made before it.
+    /// </summary>
+    private void Enqueue(WindowRecord record)
     {
-        var notice = new VideoOutNoticeMessage { Kind = (uint)kind };
-        var bytes = System.Text.Encoding.UTF8.GetBytes(text ?? string.Empty);
-        notice.TextLength = (uint)bytes.Length;
-        if (_writer.Write(GpuRemoteMessage.VideoOutNotice, in notice, bytes))
+        lock (_outGate)
         {
-            Interlocked.Increment(ref RecordsSent);
+            if (_closed)
+            {
+                return;
+            }
+
+            if (record.IsPointerMove && _outbox.Count != 0 && _outbox[^1].IsPointerMove)
+            {
+                _outbox[^1] = record;
+                return;
+            }
+
+            if (record.IsState)
+            {
+                var queued = _outbox.FindIndex(other => other.IsState && other.Kind == record.Kind);
+                if (queued >= 0)
+                {
+                    _outbox.RemoveAt(queued);
+                    _outbox.Add(record);
+                    return;
+                }
+            }
+
+            _outbox.Add(record);
+            Interlocked.Increment(ref WindowRecordsQueued);
+            if (_sender is null)
+            {
+                // Started on first use, so a session without a window starts no thread.
+                _sender = new Thread(SendWindowRecords) { IsBackground = true, Name = "SharpEmu GPU split window system UI" };
+                _sender.Start();
+            }
+
+            Monitor.Pulse(_outGate);
+        }
+    }
+
+    /// <summary>
+    /// The one thread that writes the window's records: the oldest is taken under the lock and written outside it, so
+    /// the window thread can queue more while a write waits on the ring. One writer keeps them in the order they were
+    /// queued. It ends when the guest process is gone (<see cref="PeerLost"/>); a write in progress finishes first.
+    /// </summary>
+    private void SendWindowRecords()
+    {
+        while (true)
+        {
+            WindowRecord record;
+            lock (_outGate)
+            {
+                while (!_closed && _outbox.Count == 0)
+                {
+                    Monitor.Wait(_outGate);
+                }
+
+                if (_closed)
+                {
+                    return;
+                }
+
+                record = _outbox[0];
+                _outbox.RemoveAt(0);
+                Interlocked.Increment(ref WindowRecordsTaken);
+            }
+
+            bool written;
+            if (record.IsPointer)
+            {
+                var pointer = record.Pointer;
+                written = _writer.Write(GpuRemoteMessage.SystemMenuPointer, in pointer);
+            }
+            else
+            {
+                var notice = new VideoOutNoticeMessage { Kind = (uint)record.Kind };
+                var bytes = System.Text.Encoding.UTF8.GetBytes(record.Text);
+                notice.TextLength = (uint)bytes.Length;
+                written = _writer.Write(GpuRemoteMessage.VideoOutNotice, in notice, bytes);
+            }
+
+            if (written)
+            {
+                Interlocked.Increment(ref RecordsSent);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The guest process is gone: the window's records not written yet are dropped (nothing reads them any more) and the
+    /// sender ends. The ring's writer is closed after this.
+    /// </summary>
+    public void PeerLost()
+    {
+        lock (_outGate)
+        {
+            _closed = true;
+            _outbox.Clear();
+            Monitor.PulseAll(_outGate);
         }
     }
 

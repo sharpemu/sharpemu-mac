@@ -1209,6 +1209,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         _stopping = true;
         // Nothing holds the cursor for a guest process that is gone.
         InputWindowSink.PeerLost();
+        SystemUiWindowSink.PeerLost();
         _writer.Close();
         lock (_barrierGate)
         {
