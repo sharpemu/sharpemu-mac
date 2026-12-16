@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -49,6 +50,12 @@ internal static partial class MetalNative
 
     [LibraryImport(MetalFramework)]
     private static partial nint MTLCreateSystemDefaultDevice();
+
+    [LibraryImport(ObjCLibrary)]
+    private static partial nint objc_autoreleasePoolPush();
+
+    [LibraryImport(ObjCLibrary)]
+    private static partial void objc_autoreleasePoolPop(nint pool);
 
     [LibraryImport(ObjCLibrary, StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint objc_getClass(string name);
@@ -245,7 +252,55 @@ internal static partial class MetalNative
     {
         result = [];
         stepCapHits = 0;
-        var buffer = SharedBuffer(bufferContents);
+        // Every object made for this one execution is released when it returns, and the autoreleased
+        // ones (strings, the command buffer and encoder) are drained: a test runs this thousands of times.
+        var pool = objc_autoreleasePoolPush();
+        var made = new List<nint>(5);
+        try
+        {
+            return ExecuteWithArgumentBuffer(
+                library, entryPoint, bufferContents, pushData, layout, threadsPerThreadgroup, made,
+                out result, out stepCapHits, out error, texture, sampler, threadgroupCount, tables, bindlessTables,
+                textureOfClass, constants, heap, callFaults, nullBuffer, samplerOfElement, textureOfElement);
+        }
+        finally
+        {
+            foreach (var created in made)
+            {
+                SendVoid(created, Selector("release"));
+            }
+
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+
+    private static bool ExecuteWithArgumentBuffer(
+        nint library,
+        string entryPoint,
+        byte[] bufferContents,
+        byte[] pushData,
+        Gen5MslArgumentLayout layout,
+        uint threadsPerThreadgroup,
+        List<nint> made,
+        out byte[] result,
+        out uint stepCapHits,
+        out string error,
+        nint texture,
+        nint sampler,
+        uint threadgroupCount,
+        IReadOnlyList<DeviceTable>? tables,
+        IReadOnlyList<DeviceTable>? bindlessTables,
+        Func<DescriptorBindingKind, nint>? textureOfClass,
+        IReadOnlyList<(uint Index, uint Value)>? constants,
+        (DeviceTable Elements, DeviceTable Feedback)? heap,
+        DeviceTable? callFaults,
+        Func<int, bool>? nullBuffer,
+        Func<int, nint>? samplerOfElement,
+        Func<DescriptorBindingKind, int, nint>? textureOfElement)
+    {
+        result = [];
+        stepCapHits = 0;
+        var buffer = Made(made, SharedBuffer(bufferContents));
         if (buffer == 0)
         {
             error = "failed to create the data buffer";
@@ -253,7 +308,7 @@ internal static partial class MetalNative
         }
 
         var address = SendULong(buffer, Selector("gpuAddress"));
-        var stepReport = SharedBuffer(new byte[sizeof(uint)]);
+        var stepReport = Made(made, SharedBuffer(new byte[sizeof(uint)]));
         if (stepReport == 0)
         {
             error = "failed to create the step-report buffer";
@@ -262,7 +317,7 @@ internal static partial class MetalNative
 
         var stepReportAddress = SendULong(stepReport, Selector("gpuAddress"));
         // The zeroed pair-lock table the v2 host binds for every program.
-        var pairLocks = SharedBuffer(new byte[Gen5MslArgumentLayout.PairLockTableWords * sizeof(uint)]);
+        var pairLocks = Made(made, SharedBuffer(new byte[Gen5MslArgumentLayout.PairLockTableWords * sizeof(uint)]));
         if (pairLocks == 0)
         {
             error = "failed to create the pair-lock table";
@@ -335,8 +390,8 @@ internal static partial class MetalNative
             }
         }
 
-        var argumentBuffer = SharedBuffer(arguments);
-        var pushBuffer = SharedBuffer(pushData.Length == 0 ? new byte[4] : pushData);
+        var argumentBuffer = Made(made, SharedBuffer(arguments));
+        var pushBuffer = Made(made, SharedBuffer(pushData.Length == 0 ? new byte[4] : pushData));
         if (argumentBuffer == 0 || pushBuffer == 0)
         {
             error = "failed to create the argument or push buffer";
@@ -719,6 +774,60 @@ internal static partial class MetalNative
     private static ulong SharedTableAddress() =>
         SendULong(SharedTable.Value, Selector("gpuAddress"));
 
+    private static nint Made(List<nint> made, nint created)
+    {
+        if (created != 0)
+        {
+            made.Add(created);
+        }
+
+        return created;
+    }
+
+    // One compute pipeline per library, entry point and constants: a test runs the same kernel for
+    // thousands of cases, and making the function and pipeline each time was most of its run time.
+    // The library is retained while its pipeline is cached, so its address cannot name another one.
+    private static readonly ConcurrentDictionary<(nint Library, string EntryPoint, string Constants), nint> Pipelines = new();
+
+    private static nint Pipeline(nint library, string entryPoint, IReadOnlyList<(uint Index, uint Value)>? constants, out string error)
+    {
+        error = string.Empty;
+        var key = (library, entryPoint, constants is null ? "plain" : string.Join(',', constants.Select(static c => $"{c.Index}={c.Value}")));
+        if (Pipelines.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        var function = NewFunction(library, entryPoint, constants, out error);
+        if (function == 0)
+        {
+            return 0;
+        }
+
+        nint nsError = 0;
+        var pipeline = Send(
+            Device.Value,
+            Selector("newComputePipelineStateWithFunction:error:"),
+            function,
+            ref nsError);
+        SendVoid(function, Selector("release"));
+        if (pipeline == 0)
+        {
+            error = $"pipeline creation failed: {DescribeError(nsError)}";
+            return 0;
+        }
+
+        Send(library, Selector("retain"));
+        if (Pipelines.TryAdd(key, pipeline))
+        {
+            return pipeline;
+        }
+
+        SendVoid(pipeline, Selector("release"));
+        SendVoid(library, Selector("release"));
+        return Pipelines[key];
+    }
+
     // options 0 = MTLResourceStorageModeShared: CPU-visible for readback.
     private static nint SharedBuffer(byte[] contents)
     {
@@ -788,23 +897,35 @@ internal static partial class MetalNative
         IReadOnlyList<(uint Index, uint Value)>? constants = null)
     {
         result = [];
-        error = string.Empty;
-
-        var function = NewFunction(library, entryPoint, constants, out error);
-        if (function == 0)
+        var pool = objc_autoreleasePoolPush();
+        try
         {
-            return false;
+            return RunKernelInPool(library, entryPoint, bindings, residentBuffers, threadsPerThreadgroup,
+                resultBuffer, resultLength, out result, out error, threadgroupCount, constants);
         }
+        finally
+        {
+            objc_autoreleasePoolPop(pool);
+        }
+    }
 
-        nint nsError = 0;
-        var pipeline = Send(
-            Device.Value,
-            Selector("newComputePipelineStateWithFunction:error:"),
-            function,
-            ref nsError);
+    private static bool RunKernelInPool(
+        nint library,
+        string entryPoint,
+        IReadOnlyList<(nint Buffer, nuint Index)> bindings,
+        IReadOnlyList<nint> residentBuffers,
+        uint threadsPerThreadgroup,
+        nint resultBuffer,
+        int resultLength,
+        out byte[] result,
+        out string error,
+        uint threadgroupCount,
+        IReadOnlyList<(uint Index, uint Value)>? constants)
+    {
+        result = [];
+        var pipeline = Pipeline(library, entryPoint, constants, out error);
         if (pipeline == 0)
         {
-            error = $"pipeline creation failed: {DescribeError(nsError)}";
             return false;
         }
 
