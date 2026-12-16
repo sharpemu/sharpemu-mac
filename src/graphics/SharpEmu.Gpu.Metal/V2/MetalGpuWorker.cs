@@ -741,7 +741,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         var complainAfter = started + (System.Diagnostics.Stopwatch.Frequency * StallSeconds);
         while (SignaledValue < serial && !_stopping && !WaitsCancelled)
         {
-            WaitForSignal(serial);
+            WaitForSignal(serial, honourCancellation: true);
             if (System.Diagnostics.Stopwatch.GetTimestamp() < complainAfter)
             {
                 continue;
@@ -833,7 +833,9 @@ internal sealed class MetalCompletionQueue : IDisposable
             if (SignaledValue < target)
             {
                 var waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-                WaitForSignal(target);
+                // The completion thread is not the worker: CancelWaits is there to let the worker see a stop, and this
+                // thread honouring it only turned its park into a hot spin for as long as the waits stayed cancelled.
+                WaitForSignal(target, honourCancellation: false);
                 Interlocked.Add(ref _gpuWaitTicks, System.Diagnostics.Stopwatch.GetTimestamp() - waitStarted);
                 Interlocked.Increment(ref _gpuWaitSamples);
             }
@@ -871,7 +873,8 @@ internal sealed class MetalCompletionQueue : IDisposable
 
     // After Dispose the thread still runs the work the GPU reaches, but the waits above return at once when the queue
     // is stopping, so work nothing will reach (a serial never published, a discarded command buffer) made this loop
-    // spin on a core for the rest of the process. It waits without spinning for a bounded time, then drops that work
+    // spin on a core for the rest of the process. It waits without spinning for a bounded time (parked on _gate, which a
+    // failure the handler records still pulses: ReleaseFailedThrough lets that serial's work run), then drops that work
     // and ends. Called with _gate held; true when the thread must end.
     private bool GiveUpAfterStopLocked()
     {
@@ -893,13 +896,16 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
 
         var dropped = _pending.Count;
+        var lowest = MinimumPendingSerial();
         _pending.Clear();
         Volatile.Write(ref _droppedAtStop, dropped);
         Monitor.PulseAll(_gate);
         if (dropped != 0)
         {
             Console.Error.WriteLine(
-                $"[METAL-V2][WARN] The completion queue stopped with {dropped} completion(s) the GPU never reached; they are dropped.");
+                $"[METAL-V2][WARN] The completion queue stopped with {dropped} completion(s) the GPU never reached; they are dropped: " +
+                $"lowest_serial={lowest} event={MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue)} " +
+                $"published={_publishedSerial}.");
         }
 
         return true;
@@ -911,14 +917,15 @@ internal sealed class MetalCompletionQueue : IDisposable
     // though the value had arrived: it does not wake this process on a GPU signal.
     // A command-buffer completion handler does wake it, so the wait is a short spin
     // and then a park that the handler ends; the timeout is only a safety net.
-    private void WaitForSignal(ulong target)
+    // honourCancellation: false on the completion thread, which parks through a CancelWaits (only the worker has to see it).
+    private void WaitForSignal(ulong target, bool honourCancellation)
     {
         var frequency = System.Diagnostics.Stopwatch.Frequency;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var spinDeadline = started + (frequency / 20000);
         if (!_handlerBound)
         {
-            PollForSignal(target, started, started + (frequency / 2000), started + (frequency / 4));
+            PollForSignal(target, started + (frequency / 2000), started + (frequency / 4), honourCancellation);
             return;
         }
 
@@ -934,7 +941,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             {
                 // Inside the lock the handler cannot pulse between the test and the
                 // wait, so a completion is never missed.
-                if (SignaledValue >= target || _stopping || WaitsCancelled)
+                if (SignaledValue >= target || _stopping || (honourCancellation && WaitsCancelled))
                 {
                     return;
                 }
@@ -1031,10 +1038,9 @@ internal sealed class MetalCompletionQueue : IDisposable
     // The original path, kept for A/B measurement under
     // SHARPEMU_METAL_V2_POLL_COMPLETIONS=1 and as the fallback when the completion
     // block could not be built.
-    private void PollForSignal(ulong target, long started, long spinDeadline, long pollDeadline)
+    private void PollForSignal(ulong target, long spinDeadline, long pollDeadline, bool honourCancellation)
     {
-        _ = started;
-        while (SignaledValue < target && !WaitsCancelled)
+        while (SignaledValue < target && !_stopping && !(honourCancellation && WaitsCancelled))
         {
             var now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (now < spinDeadline)
