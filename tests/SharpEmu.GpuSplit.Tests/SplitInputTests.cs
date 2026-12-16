@@ -109,6 +109,13 @@ public sealed class SplitInputTests
             Wait.Until(() => split.Session.Input.ControllerTaken == 1, "the controller in the guest process");
             Assert.Equal(1, Interlocked.Read(ref sink.NoticesSent));
 
+            // Both sides share one LiveInputSettings here, so the guest side's take has replaced the controller with
+            // the cleaned name it was sent. That is the controller already announced, not a change.
+            Assert.Equal("DualSense Wireless", LiveInputSettings.Controller!.Name);
+            sink.Poll(0);
+            Assert.Equal(1, Interlocked.Read(ref sink.NoticesSent));
+            Assert.Equal(1, split.Session.Input.ControllerTaken);
+
             LiveInputSettings.SetActiveController(null, null);
             sink.Poll(0);
             Wait.Until(() => split.Session.Input.ControllerTaken == 2, "no controller in the guest process");

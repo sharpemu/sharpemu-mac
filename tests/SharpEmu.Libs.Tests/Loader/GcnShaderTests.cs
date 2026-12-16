@@ -765,6 +765,39 @@ public sealed class GcnShaderTests
         Assert.Throws<InvalidDataException>(() => GcnBufferDescriptor.Normalize([0, 0x80000000, 4, 0]));
     }
 
+    // Word 3 bits 27-29 of a GCN V# are MTYPE; bits 28-29 are where RDNA keeps OOB_SELECT. No MTYPE value may select an
+    // RDNA bounds mode: the normalized V# carries OOB_SELECT 0 and keeps every other field, and its range is the byte
+    // footprint upstream bounds a GCN buffer by (stride == 0 ? NUM_RECORDS : NUM_RECORDS * stride).
+    [Theory]
+    [InlineData(0u, 0u, false)]
+    [InlineData(1u, 0u, false)]
+    [InlineData(2u, 0u, false)]
+    [InlineData(3u, 0u, false)]
+    [InlineData(0u, 16u, false)]
+    [InlineData(1u, 16u, false)]
+    [InlineData(2u, 16u, false)]
+    [InlineData(3u, 16u, true)]
+    [InlineData(2u, 0u, true)]
+    public void MemoryTypeBitsDoNotBecomeAnOutOfBoundsSelect(uint memoryType, uint stride, bool lowMemoryTypeBit)
+    {
+        const uint records = 12;
+        var flags = Identity | (1u << 23) | (memoryType << 28) | (lowMemoryTypeBit ? 1u << 27 : 0);
+        uint[] words = [0x12345678, 0x00000001 | (stride << 16), records, flags | (4u << 15) | (4u << 12)];
+        var original = words.ToArray();
+        var normalized = BufferDescriptorWords.From(GcnBufferDescriptor.Normalize(words));
+
+        Assert.Equal(original, words);
+        Assert.Equal(0u, normalized.OutOfBounds);
+        Assert.Equal(0u, normalized.Word3 & (7u << 27));
+        Assert.Equal(Identity | (1u << 23), normalized.Word3 & ~(127u << 12));
+        Assert.Equal(20u, normalized.Format);
+        Assert.Equal(stride, normalized.Stride);
+        Assert.Equal(records, normalized.RecordCount);
+        Assert.Equal(stride == 0 ? records : records * stride, normalized.Footprint());
+    }
+
+    private const uint Identity = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+
     [Fact]
     public void FormattedBufferMaterializationAndCacheUseNormalizedFormatsButPreserveRawUserData()
     {
