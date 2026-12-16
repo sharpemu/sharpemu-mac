@@ -26,4 +26,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
   </ItemGroup>
+  <!-- Under Rosetta, keeps the GC's process-wide barrier off thread_get_state in this x86-64 test process. -->
+  <ItemGroup><Compile Include="../Shared/RosettaSafeFlushInitializer.cs" Link="Shared/RosettaSafeFlushInitializer.cs" /></ItemGroup>
 </Project>
