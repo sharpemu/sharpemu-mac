@@ -323,6 +323,47 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         Assert.Equal(0x100, StatModeOf("REAL.DAT"));
     }
 
+    [Fact]
+    public void WithoutAHostFileIdentityAGuestModeIsKeptByPathAsBefore()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CreateFile("SAVE.DAT");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        // A host whose C library exports no stat call this code knows: no identity can be read.
+        var reader = GuestFileModes.ReadIdentity;
+        GuestFileModes.ReadIdentity = (string _, out HostFileIdentity identity) =>
+        {
+            identity = default;
+            return false;
+        };
+        try
+        {
+            var before = GuestFileModes.Count;
+            var fd = Open("SAVE.DAT", 0x2);
+            Assert.Equal(0, Fchmod(fd, 0x124));
+            Assert.Equal(0x124, StatMode(fd) & 0xFFF);
+            Assert.Equal(0, Close(fd));
+            Assert.Equal(before + 1, GuestFileModes.Count);
+            Assert.Equal(0x124, StatModeOf("SAVE.DAT"));
+
+            // The path key's limit: the guest's unlink drops it, and a new file at the name starts with the default.
+            _memory.WriteCString(PathAddress, $"{_mountPoint}/SAVE.DAT");
+            _context[CpuRegister.Rdi] = PathAddress;
+            Assert.Equal(0, KernelMemoryCompatExports.KernelUnlink(_context));
+            Assert.Equal(before, GuestFileModes.Count);
+            CreateFile("SAVE.DAT");
+            Assert.Equal(DefaultRegularMode, StatModeOf("SAVE.DAT"));
+        }
+        finally
+        {
+            GuestFileModes.ReadIdentity = reader;
+        }
+    }
+
     private int StatModeOf(string name)
     {
         var fd = Open(name, 0x0);

@@ -18,43 +18,84 @@ namespace SharpEmu.Libs.Kernel;
 /// An entry dies with its file: the guest's unlink, rmdir and rename-over call <see cref="Dying"/> and
 /// <see cref="Forget"/> when the last name goes. The creation time is kept as well, so a file number the host reused
 /// for a file deleted behind the emulator's back does not inherit the old bits.
+/// <para>
+/// Where the host file's identity cannot be read (no stat call this platform's C library exports, or a stat error), the
+/// mode is kept by the file's full path instead, as before identities: stat after fchmod still shows it, but a rename
+/// loses it. That is said once in the log.
+/// </para>
 /// </remarks>
 internal static class GuestFileModes
 {
     private const int PermissionMask = 0xFFF;
     private const int TypeMask = 0xF000;
 
+    internal delegate bool IdentityReader(string hostPath, out HostFileIdentity identity);
+
     private static int _unidentifiedReported;
 
-    private static readonly ConcurrentDictionary<(ulong Device, ulong Inode), (ushort Permissions, long CreatedTicks)> _modes =
-        new();
+    private static readonly ConcurrentDictionary<Key, (ushort Permissions, long CreatedTicks)> _modes = new();
+
+    /// <summary>
+    /// A file's entry: its identity, or (<see cref="Path"/> set) its full path when the identity could not be read.
+    /// </summary>
+    internal readonly record struct Key(ulong Device, ulong Inode, string? Path)
+    {
+        public static Key Of(HostFileIdentity identity) => new(identity.Device, identity.Inode, null);
+
+        public static Key OfPath(string hostPath) => new(0, 0, System.IO.Path.GetFullPath(hostPath));
+    }
+
+    /// <summary>Tests: how a host path's identity is read.</summary>
+    internal static IdentityReader ReadIdentity { get; set; } = HostFileIdentity.TryGet;
 
     /// <summary>Files that carry a guest mode.</summary>
     internal static int Count => _modes.Count;
 
+    // Set once an entry is kept by path: until then no lookup by path is made.
+    private static volatile bool _anyByPath;
+
     internal static void Record(string hostPath, int permissions, DateTime createdUtc)
     {
-        if (HostFileIdentity.TryGet(hostPath, out var identity))
+        Key key;
+        if (ReadIdentity(hostPath, out var identity))
         {
-            _modes[(identity.Device, identity.Inode)] = ((ushort)(permissions & PermissionMask), createdUtc.Ticks);
+            key = Key.Of(identity);
         }
-        else if (Interlocked.Exchange(ref _unidentifiedReported, 1) == 0)
+        else
         {
-            Console.Error.WriteLine($"[LOADER][WARN] fchmod: cannot identify host file '{hostPath}'; stat keeps reporting its default mode.");
+            key = Key.OfPath(hostPath);
+            if (Interlocked.Exchange(ref _unidentifiedReported, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] chmod: cannot identify host file '{hostPath}'; guest modes of files that cannot be " +
+                    "identified are kept by path, so a rename loses them.");
+            }
         }
+
+        if (key.Path is not null)
+        {
+            _anyByPath = true;
+        }
+
+        _modes[key] = ((ushort)(permissions & PermissionMask), createdUtc.Ticks);
     }
 
     /// <summary>Replaces the permission bits of <paramref name="defaultMode"/> with the guest's, when it set any.</summary>
     internal static ushort Apply(string hostPath, ushort defaultMode, DateTime createdUtc)
     {
-        if (_modes.IsEmpty || !HostFileIdentity.TryGet(hostPath, out var identity))
+        // Nothing recorded (the common case): no identity read at all.
+        if (_modes.IsEmpty)
         {
             return defaultMode;
         }
 
-        return _modes.TryGetValue((identity.Device, identity.Inode), out var entry) && entry.CreatedTicks == createdUtc.Ticks
-            ? (ushort)((defaultMode & TypeMask) | entry.Permissions)
-            : defaultMode;
+        if ((!ReadIdentity(hostPath, out var identity) || !_modes.TryGetValue(Key.Of(identity), out var entry)) &&
+            (!_anyByPath || !_modes.TryGetValue(Key.OfPath(hostPath), out entry)))
+        {
+            return defaultMode;
+        }
+
+        return entry.CreatedTicks == createdUtc.Ticks ? (ushort)((defaultMode & TypeMask) | entry.Permissions) : defaultMode;
     }
 
     /// <summary>
@@ -62,18 +103,32 @@ internal static class GuestFileModes
     /// that name is the file's last and the file has a guest mode, returns the entry for <see cref="Forget"/> to drop
     /// once the removal succeeded; a file that keeps another hard link keeps its mode. <paramref name="survivor"/> is
     /// the source of a rename: when the target is another name of that same file (a case-only rename where names
-    /// fold) nothing dies.
+    /// fold) nothing dies. An entry kept by path dies with that path.
     /// </summary>
-    internal static (ulong Device, ulong Inode)? Dying(string hostPath, string? survivor = null)
+    internal static Key? Dying(string hostPath, string? survivor = null)
     {
         // A symbolic link's removal ends the link, not the file it names (whose identity stat would read).
-        if (_modes.IsEmpty || new FileInfo(hostPath).LinkTarget is not null ||
-            !HostFileIdentity.TryGet(hostPath, out var identity))
+        if (_modes.IsEmpty || new FileInfo(hostPath).LinkTarget is not null)
         {
             return null;
         }
 
-        if (survivor is not null && HostFileIdentity.TryGet(survivor, out var source) &&
+        if (_anyByPath)
+        {
+            var byPath = Key.OfPath(hostPath);
+            if (_modes.ContainsKey(byPath) &&
+                (survivor is null || !string.Equals(byPath.Path, Key.OfPath(survivor).Path, StringComparison.Ordinal)))
+            {
+                return byPath;
+            }
+        }
+
+        if (!ReadIdentity(hostPath, out var identity))
+        {
+            return null;
+        }
+
+        if (survivor is not null && ReadIdentity(survivor, out var source) &&
             source.Device == identity.Device && source.Inode == identity.Inode)
         {
             return null;
@@ -81,12 +136,12 @@ internal static class GuestFileModes
 
         // A directory has no hard links (its count is its own entries and its subfolders' ".."), so removing its one
         // name always ends it.
-        var key = (identity.Device, identity.Inode);
+        var key = Key.Of(identity);
         return (identity.Links <= 1 || Directory.Exists(hostPath)) && _modes.ContainsKey(key) ? key : null;
     }
 
     /// <summary>Drops the entry <see cref="Dying"/> returned, after the file's last name is gone.</summary>
-    internal static void Forget((ulong Device, ulong Inode)? key)
+    internal static void Forget(Key? key)
     {
         if (key is { } value)
         {
