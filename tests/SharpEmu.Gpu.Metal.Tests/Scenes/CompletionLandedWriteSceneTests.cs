@@ -40,12 +40,14 @@ public sealed class CompletionLandedWriteSceneTests(ITestOutputHelper output) : 
         0xBF810000,                // s_endpgm
     ];
 
-    private SceneRig? CreateRig(bool gpuLabels)
+    private SceneRig? CreateRig(bool gpuLabels, bool labelsAtCommit = true)
     {
         var rig = CreateRig();
         if (rig is not null)
         {
             rig.Host.GpuTimedLabels = gpuLabels;
+            // Off: a GPU-copied write is held to the end of the open encoder instead of the commit.
+            rig.Host.LabelsAtCommit = labelsAtCommit;
         }
 
         return rig;
@@ -118,6 +120,15 @@ public sealed class CompletionLandedWriteSceneTests(ITestOutputHelper output) : 
         return [V(-1, -1, 0, 1), V(1, -1, 1, 1), V(-1, 1, 0, 0), V(-1, 1, 0, 0), V(1, -1, 1, 1), V(1, 1, 1, 0)];
     }
 
+    // A quad from x0 to x1 (all rows) whose attribute 0 is the texture coordinate.
+    private static SceneVertex[] TexturedQuad(float x0, float x1)
+    {
+        static SceneVertex V(float x, float y, float u, float v) => SceneVertex.At(x, y, 0.5f, u, v, 0, 1);
+        var u0 = (x0 + 1) / 2;
+        var u1 = (x1 + 1) / 2;
+        return [V(x0, -1, u0, 1), V(x1, -1, u1, 1), V(x0, 1, u0, 0), V(x0, 1, u0, 0), V(x1, -1, u1, 1), V(x1, 1, u1, 0)];
+    }
+
     // A quad from x0 to x1 (all rows) in one colour.
     private static SceneVertex[] ColourQuad(float x0, float x1, float r, float g, float b)
     {
@@ -168,8 +179,7 @@ public sealed class CompletionLandedWriteSceneTests(ITestOutputHelper output) : 
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
-    [InlineData(true, false, Skip = "OPEN (port-cachefix.md round 4): with GPU labels on, a draw recorded in the same " +
-        "submission after the GPU-copied WRITE_DATA samples the old texels; fails before and after the round-4 fix.")]
+    [InlineData(true, false)]
     [InlineData(true, true)]
     public void ADrawSamplesTexelsACommandProcessorWriteLandedBeforeIt(bool gpuLabels, bool laterSubmission)
     {
@@ -196,6 +206,116 @@ public sealed class CompletionLandedWriteSceneTests(ITestOutputHelper output) : 
             AssertSolid(rig, second, Written, "draw after the write");
             AssertOrdered(rig, gate, gpuLabels);
         }
+    }
+
+    /// <summary>
+    /// The same in one render pass: a draw samples the texture into the left half of a target, WRITE_DATA rewrites the
+    /// texture, a draw into the same target samples it into the right half. The texture is linear, so the cache serves
+    /// it as a view of guest memory (a window view) with nothing to reload; with GPU labels on, the write is a copy held
+    /// to the commit (or, with labelsAtCommit off, to the end of the open encoder) and the second draw sampled the
+    /// window before it landed. The bind now lands it first (MetalImageCache.OrderWindowViewAfterHeldWrites).
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void ADrawInTheSamePassSamplesTexelsACommandProcessorWriteLandedBeforeIt(bool gpuLabels, bool labelsAtCommit)
+    {
+        using var rig = CreateRig(gpuLabels, labelsAtCommit);
+        if (rig is null) return;
+        var texture = rig.Memory.Allocate(64 * Side * 4, 0x10000);
+        rig.Memory.Write(texture, MemoryMarshal.AsBytes(TexelWords(Before).AsSpan()));
+        var target = rig.ColorTarget(Side, Side);
+        uint[] userData = [.. Descriptors.Texture(texture, Rgba8, Side, Side), .. Descriptors.Sampler(), SceneState.F(0), 0, 0, 0];
+        using var gate = new StoreGate(rig.Host);
+        var pm4 = new ScenePm4();
+        Busy(rig, pm4);
+        rig.DrawMesh(pm4, new SceneState(Side, Side).ColorTarget(0, target, Side, Side), TexturedQuad(-1, 0), SampleL, userData);
+        WriteData(pm4, texture, TexelWords(Written));
+        rig.DrawMesh(pm4, new SceneState(Side, Side).ColorTarget(0, target, Side, Side), TexturedQuad(0, 1), SampleL, userData);
+        rig.Submit(pm4);
+
+        var image = rig.ReadImage(target, Side, Side);
+        for (uint y = 0; y < Side; y++)
+        {
+            for (uint x = 0; x < Side; x++)
+            {
+                var expected = x < Side / 2 ? Before : Written;
+                var pixel = SceneDraws.Pixel(image, Side, x, y);
+                Assert.True(pixel == expected, $"({x}, {y}): {SceneDraws.Hex(pixel)}, expected {SceneDraws.Hex(expected)}");
+            }
+        }
+
+        AssertOrdered(rig, gate, gpuLabels);
+        Assert.Equal(0L, rig.Host.TakeWindowViewOrderFailures());
+    }
+
+    /// <summary>
+    /// WRITE_DATA rewrites an indirect dispatch's arguments (1 group to 3) in the submission that dispatches them: three
+    /// groups run, each thread storing a record of the output.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void AnIndirectDispatchRunsTheGroupsACommandProcessorWriteLandedBeforeIt(bool gpuLabels, bool labelsAtCommit)
+    {
+        const uint threads = 64;
+        using var rig = CreateRig(gpuLabels, labelsAtCommit);
+        if (rig is null) return;
+        var arguments = rig.Memory.Upload<uint>([1u, 1u, 1u, 0u], 256);
+        var output = rig.Memory.Allocate(threads * 8 * 8, 256);
+        rig.Memory.Write<uint>(output, Enumerable.Repeat(0xFFFFFFFFu, (int)(threads * 8 * 2)).ToArray());
+        using var gate = new StoreGate(rig.Host);
+        var pm4 = new ScenePm4();
+        Busy(rig, pm4);
+        WriteData(pm4, arguments, 3, 1, 1);
+        rig.ComputeSetup(pm4, ComputeScenePrograms.MultiDimX,
+            [.. Descriptors.Buffer(output, 8, threads * 8, 20), threads * 8, 1u, threads, 1u, 1u], threads);
+        pm4.DispatchIndirect(arguments);
+        rig.Submit(pm4);
+
+        var words = rig.Read<uint>(output, (int)(threads * 8 * 2));
+        var ran = Enumerable.Range(0, (int)(threads * 8)).Count(index => words[index * 2] != 0xFFFFFFFF);
+        Assert.Equal((int)(3 * threads), ran);
+        AssertOrdered(rig, gate, gpuLabels);
+    }
+
+    /// <summary>
+    /// WRITE_DATA rewrites an indirect draw's vertex count (0 to 6) after a draw into the same target, in one submission:
+    /// the indirect draw covers the target.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void AnIndirectDrawDrawsTheVerticesACommandProcessorWriteLandedBeforeIt(bool gpuLabels, bool labelsAtCommit)
+    {
+        using var rig = CreateRig(gpuLabels, labelsAtCommit);
+        if (rig is null) return;
+        var arguments = rig.Memory.Upload<uint>([0u, 1u, 0u, 0u], 256);
+        var target = rig.ColorTarget(Side, Side);
+        using var gate = new StoreGate(rig.Host);
+        var pm4 = new ScenePm4();
+        Busy(rig, pm4);
+        rig.DrawMesh(pm4, new SceneState(Side, Side).ColorTarget(0, target, Side, Side), ColourQuad(-1, 0, 0, 0, 1));
+        WriteData(pm4, arguments, 6);
+        rig.DrawMeshIndirect(pm4, new SceneState(Side, Side).ColorTarget(0, target, Side, Side), ColourQuad(0, 1, 1, 0, 0),
+            arguments);
+        rig.Submit(pm4);
+
+        var image = rig.ReadImage(target, Side, Side);
+        for (uint y = 0; y < Side; y++)
+        {
+            for (uint x = 0; x < Side; x++)
+            {
+                var expected = x < Side / 2 ? Drawn : Before;
+                var pixel = SceneDraws.Pixel(image, Side, x, y);
+                Assert.True(pixel == expected, $"({x}, {y}): {SceneDraws.Hex(pixel)}, expected {SceneDraws.Hex(expected)}");
+            }
+        }
+
+        AssertOrdered(rig, gate, gpuLabels);
     }
 
     /// <summary>
