@@ -55,17 +55,20 @@ internal sealed partial class MetalRenderHost
     {
         if (_commandThread is null)
         {
-            _commandThread = new DeferredCommandThread(CommandStream, _memory, RunDeferredWork, _translation!.Prefetch, WakeWorker,
-                useHostQos: CommandThreadQosEnabled)
+            lock (_commandThreadStart)
             {
-                ProducerIdle = RequestIdleCommit,
-            };
-            _betweenCommandItems = RunRelayBetweenCommandItems;
-            _translation.Sink = _commandThread;
-            _commandThread.Start();
-            if (CommandThreadQosEnabled)
-                Console.Error.WriteLine($"[METAL-V2][QOS] command_stream requested=UserInteractive applied={_commandThread.HasHostQos}.");
-            StartFramePacer(_commandThread);
+                _commandThread = new DeferredCommandThread(CommandStream, _memory, RunDeferredWork, _translation!.Prefetch, WakeWorker,
+                    useHostQos: CommandThreadQosEnabled)
+                {
+                    ProducerIdle = RequestIdleCommit,
+                };
+                _betweenCommandItems = RunRelayBetweenCommandItems;
+                _translation.Sink = _commandThread;
+                _commandThread.Start();
+                if (CommandThreadQosEnabled)
+                    Console.Error.WriteLine($"[METAL-V2][QOS] command_stream requested=UserInteractive applied={_commandThread.HasHostQos}.");
+                StartFramePacer(_commandThread);
+            }
         }
 
         var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 100;
@@ -184,7 +187,8 @@ internal sealed partial class MetalRenderHost
     /// no new submissions, the queued ones discarded, then the command thread ended with the items it already
     /// handed over run (StopCommandThread).
     /// </summary>
-    internal void ShutdownCommandStream()
+    /// <returns>Whether the command thread has ended (or never started).</returns>
+    internal bool ShutdownCommandStream()
     {
         if (_commandStream is { } stream)
         {
@@ -192,33 +196,60 @@ internal sealed partial class MetalRenderHost
             stream.DiscardAll();
         }
 
-        StopCommandThread();
+        return StopCommandThread();
     }
 
-    private bool _commandThreadStopped;
+    // Set (0 to 1) by the first StopCommandThread, under _commandThreadStart: no command thread starts after it. Read
+    // and written across threads (the worker's shutdown, a Dispose on another thread), so only through Interlocked.
+    private int _commandThreadStopped;
+    private readonly object _commandThreadStart = new();
 
-    /// <summary>Ends the command thread, running its items until it has.</summary>
-    internal void StopCommandThread()
+    // A frame pacer StopCommandThread stopped was left running (reported): it still polls the shared event.
+    private bool _framePacerLeft;
+
+    // Whether the command thread has ended, or never started.
+    private bool CommandThreadEnded => _commandThread is not { IsAlive: true };
+
+    /// <summary>
+    /// Ends the command thread, running its items until it has; returns whether it ended (or never started). Runs
+    /// once: a second call (the presenter's shutdown, then Dispose) answers from the thread's state. After the first,
+    /// no command thread starts.
+    /// </summary>
+    internal bool StopCommandThread()
     {
-        if (_commandThread is not { } thread || _commandThreadStopped)
+        DeferredCommandThread? thread;
+        lock (_commandThreadStart)
         {
-            return;
+            if (Interlocked.Exchange(ref _commandThreadStopped, 1) != 0)
+            {
+                return CommandThreadEnded;
+            }
+
+            thread = _commandThread;
         }
 
-        _commandThreadStopped = true;
+        if (thread is null)
+        {
+            return true;
+        }
 
+        bool ended;
         try
         {
-            thread.Stop(() => thread.RunBatch(long.MaxValue, int.MaxValue, _betweenCommandItems ?? (() => { })));
+            ended = thread.Stop(() => thread.RunBatch(long.MaxValue, int.MaxValue, _betweenCommandItems ?? (() => { })));
         }
         finally
         {
-            // The pacer's hold ends with the stream that produced the frame (GuestFramePacer.Dispose resumes the clock),
+            // The pacer's hold ends with the stream that produced the frame (GuestFramePacer.Stop resumes the clock),
             // even when the stream failed.
-            Interlocked.Exchange(ref _framePacer, null)?.Dispose();
+            if (Interlocked.Exchange(ref _framePacer, null) is { } pacer && !pacer.Stop())
+            {
+                _framePacerLeft = true;
+            }
         }
 
         CancelUncapturedFlips("the command thread stopped");
+        return ended;
     }
 
     // SHARPEMU_MIN_GUEST_FPS (upstream's GuestFramePacer, default 4): the guest clock holds while a frame overruns its budget

@@ -3401,24 +3401,39 @@ internal sealed partial class MetalRenderHost :
         // resolvers, which the command thread's items wait on, then the frame pacer, which polls the shared event.
         // The stream stops before the host counts as disposed: the items it already handed over still record
         // (IsRecording is false once disposed, and a draw then has no command buffer).
+        //
+        // A thread that does not end within its bound is reported and left running, and what it can still read is then
+        // kept (leaked) instead of released, with one warning naming both (KeptOnDispose):
+        //   command stream thread: the translation (and so its resolvers), the image cache, the guest memory mappings,
+        //     the pipelines and the shared event (its reads of command memory and waits: ReadOnCommandThread,
+        //     ReadWaitOperandOnCommandThread, SignaledSerial); the rest it reaches only through the worker's items.
+        //   program resolvers (and the translation's other pools): the pipelines, the image cache, the guest memory
+        //     mappings and the shared event (ConcurrentResolve).
+        //   frame pacer: the shared event (GpuWorkOutstanding).
+        //   completion queues: the shared event (not retained by the queue) and everything released after them, since
+        //     completion work is host work of any kind.
+        //   pipeline compiler and buffer-word variant builders: the pipelines (DisposePipelines).
+        //   schedule nudge: nothing (it retains the command buffers it waits on).
+        bool streamEnded;
         try
         {
             using var pool = MetalAutoreleasePool.Enter();
-            ShutdownCommandStream();
+            streamEnded = ShutdownCommandStream();
         }
         catch (Exception exception)
         {
             Console.Error.WriteLine($"[METAL-V2][WARN] The command stream could not stop: {exception.Message}");
+            streamEnded = CommandThreadEnded;
         }
 
         _disposed = true;
-        // A command thread that did not end (reported by its Stop) still produces into the translation: it keeps it.
-        if (_commandThread is not { IsAlive: true })
-        {
-            _translation?.Dispose();
-        }
-
-        Interlocked.Exchange(ref _framePacer, null)?.Dispose();
+        // A command thread that did not end still produces into the translation: it keeps it (and its resolvers).
+        var resolversEnded = streamEnded && (_translation?.Stop() ?? true);
+        var pacerEnded = (Interlocked.Exchange(ref _framePacer, null)?.Stop() ?? true) && !_framePacerLeft;
+        var left = new List<string>();
+        if (!streamEnded) left.Add(SharpEmu.Libs.Gpu.GpuCommands.DeferredCommandThread.ThreadName);
+        if (!resolversEnded) left.Add(SharpEmu.Libs.Gpu.Rendering.ParallelProgramPrefetch.ThreadName);
+        if (!pacerEnded) left.Add(SharpEmu.Libs.VideoOut.GuestFramePacer.ThreadName);
         try
         {
             EndEncoders(PassEndCause.Other);
@@ -3437,7 +3452,8 @@ internal sealed partial class MetalRenderHost :
                 _previousCommandBuffer = 0;
             }
 
-            _scheduleNudge?.Dispose();
+            // A nudge thread left running touches only the command buffers it retained: nothing is kept for it.
+            _ = _scheduleNudge?.Stop();
             // Committed ahead of the buffer just waited for, so finished with it.
             RetireUploadPreludes(CompletedSerial, all: true);
             ReleaseInFlightSubmissions();
@@ -3451,6 +3467,24 @@ internal sealed partial class MetalRenderHost :
         catch (Exception exception)
         {
             Console.Error.WriteLine($"[METAL-V2][WARN] The render host could not drain on shutdown: {exception.Message}");
+        }
+
+        // The completion queues stop before anything their work may touch is released.
+        var completionsEnded = _completions.Stop() & (_hoistCompletions?.Stop() ?? true);
+        if (!completionsEnded) left.Add(MetalCompletionQueue.ThreadName);
+        var keepAll = !completionsEnded;
+        var keepResolved = keepAll || !streamEnded || !resolversEnded;
+        var keepEvent = keepResolved || !pacerEnded;
+        var kept = new List<string>();
+        if (keepAll)
+        {
+            // The compile threads still end (bounded) before the host gives up on releasing.
+            _ = DisposePipelines(keep: true);
+            kept.Add("label barrier events, occlusion, label scatter, thread dispatch, fill words, write fences, host movie, " +
+                "bindless heap and images, pipelines, image cache, guest memory mappings, staged ranges, transfer, shared event");
+            KeptOnDispose = kept;
+            ReportKept(left, kept);
+            return;
         }
 
         foreach (var (retired, _) in _retiredLabelBarrierEvents)
@@ -3471,8 +3505,6 @@ internal sealed partial class MetalRenderHost :
             _deviceBarrierEvent = 0;
         }
 
-        _completions.Dispose();
-        _hoistCompletions?.Dispose();
         DisposeNativeOcclusion();
         DisposeLabelScatter();
         DisposeThreadDispatch();
@@ -3482,17 +3514,48 @@ internal sealed partial class MetalRenderHost :
         DisposeHostMovie();
         DisposeBindlessHeap();
         DisposeBindlessImages();
-        DisposePipelines();
-        (_transfer as IDisposable)?.Dispose();
-        // The guest has gone: released chunks are not restored on the way out.
-        _imageCache.SingleCopy = null;
-        _singleCopy?.Dispose();
-        _imageCache.Dispose();
-        _stagedRanges?.Dispose();
-        _guestMemory.Dispose();
-        if (_sharedEvent != 0)
+        if (!DisposePipelines(keep: keepResolved))
+        {
+            kept.Add("pipelines");
+        }
+
+        if (keepResolved)
+        {
+            kept.Add("image cache, guest memory mappings, staged ranges, transfer");
+        }
+        else
+        {
+            (_transfer as IDisposable)?.Dispose();
+            // The guest has gone: released chunks are not restored on the way out.
+            _imageCache.SingleCopy = null;
+            _singleCopy?.Dispose();
+            _imageCache.Dispose();
+            _stagedRanges?.Dispose();
+            _guestMemory.Dispose();
+        }
+
+        if (keepEvent)
+        {
+            kept.Add("shared event");
+        }
+        else if (_sharedEvent != 0)
         {
             MetalNative.SendVoid(_sharedEvent, SelRelease);
+        }
+
+        KeptOnDispose = kept;
+        ReportKept(left, kept);
+    }
+
+    /// <summary>What Dispose did not release because a thread left running may still read it (empty normally).</summary>
+    internal IReadOnlyList<string> KeptOnDispose { get; private set; } = [];
+
+    private static void ReportKept(List<string> left, List<string> kept)
+    {
+        if (kept.Count != 0)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN] The render host left threads running at shutdown ({string.Join(", ", left)}); what they may still read is not released: {string.Join("; ", kept)}.");
         }
     }
 

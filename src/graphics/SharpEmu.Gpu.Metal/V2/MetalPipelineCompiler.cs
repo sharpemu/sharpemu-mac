@@ -389,15 +389,23 @@ internal sealed class MetalPipelineCompiler : IDisposable
         }
     }
 
-    public void Dispose()
+    public void Dispose() => _ = Stop();
+
+    private bool _ended = true;
+
+    /// <summary>
+    /// Compiles already in the driver finish; queued ones are skipped; then every result nobody took is released,
+    /// before the device and the functions go. Returns whether every compile thread ended: one that did not still
+    /// reads the functions it compiles, so the owner keeps them (and this keeps the results). A second call
+    /// returns the first one's answer.
+    /// </summary>
+    public bool Stop()
     {
         if (_disposed)
         {
-            return;
+            return _ended;
         }
 
-        // Compiles already in the driver finish; queued ones are skipped; then every result
-        // nobody took is released, before the device and the functions go.
         _disposed = true;
         _queue.CompleteAdding();
         Gate?.Set();
@@ -408,9 +416,10 @@ internal sealed class MetalPipelineCompiler : IDisposable
             ended &= thread.JoinOrReport(TimeSpan.FromSeconds(30));
         }
 
+        _ended = ended;
         if (!ended)
         {
-            return;
+            return false;
         }
 
         foreach (var pending in _pending.Values)
@@ -423,5 +432,6 @@ internal sealed class MetalPipelineCompiler : IDisposable
 
         _pending.Clear();
         _queue.Dispose();
+        return true;
     }
 }

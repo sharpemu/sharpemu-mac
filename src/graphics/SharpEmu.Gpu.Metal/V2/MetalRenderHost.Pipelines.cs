@@ -2629,12 +2629,20 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private void DisposePipelines()
+    // Releases the pipelines, modules and samplers once the threads that read them (the pipeline compiler's, the
+    // buffer-word variant builders) have ended. With keep (another thread left running reads them), or with one of
+    // those left running, nothing is released. Returns whether they were released.
+    private bool DisposePipelines(bool keep)
     {
         // Let whatever is still compiling finish before the device goes away.
-        _compiler?.Dispose();
+        var compilerEnded = _compiler?.Stop() ?? true;
         _compiler = null;
-        StopBufferWordBuilders();
+        var buildersEnded = StopBufferWordBuilders();
+        if (keep || !compilerEnded || !buildersEnded)
+        {
+            return false;
+        }
+
         // What this run added to the title's archive is written before its functions go.
         MetalBinaryArchive.For(_device)?.Flush(wait: true, TimeSpan.FromSeconds(10));
         foreach (var entry in _pipelineEntries.Values)
@@ -2712,5 +2720,6 @@ internal sealed partial class MetalRenderHost
 
         _samplers.Clear();
         _samplerGeneration++;
+        return true;
     }
 }

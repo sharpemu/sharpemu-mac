@@ -72,9 +72,15 @@ internal sealed class MetalScheduleNudge : IDisposable
         }
     }
 
-    public void Dispose()
+    public void Dispose() => _ = Stop();
+
+    /// <summary>
+    /// Ends the thread (a bounded wait, then reported and left); whether it ended. One left running touches only
+    /// the command buffers it retained itself (Nudge), so its owner has nothing to keep for it.
+    /// </summary>
+    public bool Stop()
     {
         _buffers.CompleteAdding();
-        _ = SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(ThreadName, _thread.Join, TimeSpan.FromSeconds(1));
+        return SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(_thread, TimeSpan.FromSeconds(1));
     }
 }

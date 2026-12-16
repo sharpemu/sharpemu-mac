@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -91,6 +92,58 @@ public sealed class HostThreadLifetimeSceneTests(ITestOutputHelper output) : Sce
         Assert.Equal(baseline.GetValueOrDefault(GuestFramePacer.ThreadName), after.GetValueOrDefault(GuestFramePacer.ThreadName));
     }
 
+    // A thread still running when its owner's bounded join gives up (here the completion queue's, held in a piece of
+    // completion work the test blocks) is reported and left, and Dispose does not release what it may still read: the
+    // shared event (which the queue does not retain) and the host state completion work touches. Once let go, the
+    // work reads the host's completed serial through the shared event and the thread ends, with no crash. Dispose
+    // released the event and the rest under it before.
+    [Fact]
+    public void AThreadLeftRunningAtDisposeKeepsWhatItStillReads()
+    {
+        if (!RunOneHost(out _))
+        {
+            return;
+        }
+
+        var baseline = SettledSnapshot(null).GetValueOrDefault(MetalCompletionQueue.ThreadName);
+        var rig = CreateRig()!;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        // Never hang the run: the work is let go after a while whatever happens.
+        using var safety = new Timer(_ => release.Set(), null, TimeSpan.FromSeconds(60), Timeout.InfiniteTimeSpan);
+        var host = rig.Host;
+        ulong? readAfterDispose = null;
+        Exception? failure = null;
+        host.Completions.Enqueue(0, () =>
+        {
+            entered.Set();
+            release.Wait();
+            try
+            {
+                readAfterDispose = host.ReadCompletedSerial(useCompletedSnapshot: false);
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
+        });
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)), "The completion work never ran");
+
+        var errors = DisposeCapturingErrors(rig);
+
+        Assert.False(release.IsSet, "Dispose took as long as the safety timer");
+        Assert.Contains(errors, line => line.Contains($"\"{MetalCompletionQueue.ThreadName}\" did not end", StringComparison.Ordinal));
+        Assert.Single(errors, line => line.Contains("[METAL-V2][WARN] The render host left threads running", StringComparison.Ordinal));
+        Assert.Contains(host.KeptOnDispose, kept => kept.Contains("shared event", StringComparison.Ordinal));
+        Assert.Contains(host.KeptOnDispose, kept => kept.Contains("guest memory", StringComparison.Ordinal));
+
+        release.Set();
+        Assert.True(SpinWait.SpinUntil(() => HostThreadLifetime.Live(MetalCompletionQueue.ThreadName) <= baseline, TimeSpan.FromSeconds(10)),
+            "The completion thread did not end once its work was let go");
+        Assert.Null(failure);
+        Assert.NotNull(readAfterDispose);
+    }
+
     // Disposes the rig with the host's standard error captured (the scene tests run one at a time).
     private static string[] DisposeCapturingErrors(SceneRig rig)
     {
@@ -117,14 +170,33 @@ public sealed class HostThreadLifetimeSceneTests(ITestOutputHelper output) : Sce
 
     // One rig through one draw (the command thread, the frame pacer and the resolvers start), then disposed as the
     // scene tests dispose it.
-    private bool RunOneHost(out IReadOnlyDictionary<string, int> whileRunning)
+    // With prepare, it is given the host after the draw, before Dispose; afterDispose runs the moment Dispose returns.
+    private bool RunOneHost(out IReadOnlyDictionary<string, int> whileRunning, Action<MetalRenderHost>? prepare = null,
+        Action? afterDispose = null)
     {
         whileRunning = new Dictionary<string, int>();
-        using var rig = CreateRig();
+        var rig = CreateRig();
         if (rig is null)
         {
             return false;
         }
+
+        try
+        {
+            RunOneDraw(rig, out whileRunning);
+            prepare?.Invoke(rig.Host);
+        }
+        finally
+        {
+            rig.Dispose();
+            afterDispose?.Invoke();
+        }
+
+        return true;
+    }
+
+    private static void RunOneDraw(SceneRig rig, out IReadOnlyDictionary<string, int> whileRunning)
+    {
 
         var target = rig.ColorTarget(Size, Size);
         var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
@@ -139,7 +211,6 @@ public sealed class HostThreadLifetimeSceneTests(ITestOutputHelper output) : Sce
         counts.TryAdd(DeferredCommandThread.ThreadName, 0);
         counts.TryAdd(ParallelProgramPrefetch.ThreadName, 0);
         whileRunning = counts;
-        return true;
     }
 
     // The counts once no kind has fallen for a while: a thread may still be leaving when Dispose returns (one that

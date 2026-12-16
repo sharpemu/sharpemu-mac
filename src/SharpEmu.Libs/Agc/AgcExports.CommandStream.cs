@@ -617,15 +617,22 @@ public static partial class AgcExports
 
         /// <summary>
         /// Ends the threads this translation started: the pools the sink brought (resolve workers, deferred
-        /// dispatch runs, compute tickets) and the program prefetch's resolvers. The owner calls it once the
-        /// stream that fed them has stopped (no command thread produces into them), and before it releases
-        /// what they read.
+        /// dispatch runs, compute tickets) and the program prefetch's resolvers, each with a bounded wait (one still
+        /// running then is reported and left). The owner calls it once the stream that fed them has stopped (no
+        /// command thread produces into them). Returns whether every one of them ended: only then may the owner
+        /// release what they read.
         /// </summary>
-        public void Dispose()
+        public bool Stop()
         {
+            var ended = _resolvePool?.Stop() ?? true;
+            ended &= _dispatchRuns?.Stop() ?? true;
+            ended &= _computeTicketPool?.Stop() ?? true;
             Sink = null;
-            _parallel?.Dispose();
+            ended &= _parallel?.Stop() ?? true;
+            return ended;
         }
+
+        public void Dispose() => _ = Stop();
 
         // Host work ordered behind the deferred draws before it (a barrier) rather than draining them.
         private sealed record PendingAction(Action Run, ulong WriteAddress, ulong WriteSize) : DeferredWork;

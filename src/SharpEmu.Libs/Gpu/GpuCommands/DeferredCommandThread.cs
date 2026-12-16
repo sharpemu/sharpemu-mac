@@ -1145,7 +1145,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     // Ends the thread after its current slice; the render thread keeps running its items
     // meanwhile, since the slice may wait for one. A thread still running after the bound is
     // reported and left (it stops at its next slice): a shutdown never waits for it forever.
-    public void Stop(Action runItems)
+    // Returns whether the thread has ended (true when it never started): only then may its owner
+    // release what it uses.
+    public bool Stop(Action runItems)
     {
         _stopping = true;
         _queue.Wake();
@@ -1154,7 +1156,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         if (Volatile.Read(ref _started) == 0)
         {
             runItems();
-            return;
+            return true;
         }
 
         // An item that fails does not end the wait: the thread still has to end before its owner releases
@@ -1178,6 +1180,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
         }
+
+        return !IsAlive;
 
         void RunItems()
         {
