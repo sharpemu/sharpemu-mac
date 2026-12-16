@@ -2889,8 +2889,30 @@ public static partial class KernelMemoryCompatExports
         }
 
         time = DateTimeOffset.FromUnixTimeSeconds(seconds).AddTicks(microseconds * 10).UtcDateTime;
-        return time >= EarliestHostFileTime;
+        if (time < EarliestHostFileTime)
+        {
+            return false;
+        }
+
+        // A host file system that clamps a time outside its range would hand the guest back a different time than
+        // it set; such a time is refused instead (the callers answer EINVAL).
+        if (HostFileTimes.Current is { } range &&
+            !range.Contains(seconds * 1_000_000 + microseconds))
+        {
+            Interlocked.Increment(ref _fileTimesOutsideHostRange);
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] utimes: {seconds}.{microseconds:D6} s is outside the host file system's time range; returning EINVAL.");
+            time = default;
+            return false;
+        }
+
+        return true;
     }
+
+    private static long _fileTimesOutsideHostRange;
+
+    /// <summary>utimes and futimes requests refused because the host would have clamped the time.</summary>
+    internal static long FileTimesOutsideHostRange => Interlocked.Read(ref _fileTimesOutsideHostRange);
 
     private static int KernelCloseCore(CpuContext ctx, int fd)
     {
@@ -8484,14 +8506,15 @@ public static partial class KernelMemoryCompatExports
             }
 
             var size = isDirectory ? 65536L : ((FileInfo)info).Length;
+            var creationTime = info.CreationTimeUtc;
             return TryWriteKernelStat(
                 ctx,
                 statAddress,
-                isDirectory ? KernelStatModeDirectory : KernelStatModeRegular,
+                GuestFileModes.Apply(hostPath, isDirectory ? KernelStatModeDirectory : KernelStatModeRegular, creationTime),
                 size,
                 info.LastAccessTimeUtc,
                 info.LastWriteTimeUtc,
-                info.CreationTimeUtc,
+                creationTime,
                 hostPath);
         }
         catch (UnauthorizedAccessException)

@@ -96,6 +96,20 @@ public static partial class KernelPosixCompatExports
             return PosixFailure(ctx, Enomem);
         }
 
+        if (!HostPageLocking.Wires)
+        {
+            // The range is valid and the guest is told so; the host keeps its pages unwired.
+            Interlocked.Increment(ref _unwiredPageLockRequests);
+            if (Interlocked.Exchange(ref _unwiredPageLockReported, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] {operation}: this host does not wire guest pages; the range is validated and the call succeeds without pinning host memory (counted in UnwiredPageLockRequests).");
+            }
+
+            return ReturnPosix(ctx, 0);
+        }
+
+        Interlocked.Increment(ref _hostPageLockCalls);
         var error = lockPages ? LockHostPages(start, end - start) : UnlockHostPages(start, end - start);
         if (error != 0)
         {
@@ -105,6 +119,16 @@ public static partial class KernelPosixCompatExports
 
         return ReturnPosix(ctx, 0);
     }
+
+    private static long _unwiredPageLockRequests;
+    private static long _hostPageLockCalls;
+    private static int _unwiredPageLockReported;
+
+    /// <summary>Guest mlock/munlock calls that succeeded without wiring host pages.</summary>
+    internal static long UnwiredPageLockRequests => Interlocked.Read(ref _unwiredPageLockRequests);
+
+    /// <summary>Guest mlock/munlock calls that reached the host's lock entry points.</summary>
+    internal static long HostPageLockCalls => Interlocked.Read(ref _hostPageLockCalls);
 
     private static unsafe int LockHostPages(ulong start, ulong size)
     {
