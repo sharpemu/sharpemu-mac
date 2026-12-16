@@ -39,6 +39,18 @@ internal sealed class FakeCpuMemory : ICpuMemory, IGuestMemoryAllocator
         {
             SharpEmu.Platform.MacOS.MacPlatform.Register();
             SharpEmu.Gpu.Metal.MetalGpuBackend.Register();
+            // The shipped Metal backend sets process-wide shared-engine settings when it is created
+            // (MetalGpuBackend.ConfigureSharedGpuCode: native color-clear metadata off, partial mip
+            // chains, compiled transactions, specialization guards...). Created lazily, that happened
+            // the first time any test in any collection reached the backend's host, under tests in
+            // other collections that were reading those settings. Apply them once here, before any
+            // test runs, so every test sees the configuration macOS ships; a test that describes the
+            // engine in another mode pins that mode itself. The factory then creates the backend
+            // without reconfiguring, so the lazy creation cannot undo such a pin mid-test.
+            SharpEmu.Gpu.Metal.MetalGpuBackend.ConfigureSharedGpuCode();
+            SharpEmu.Libs.Gpu.GuestGpu.Register(
+                static () => new SharpEmu.Gpu.Metal.V2.MetalV2Backend(),
+                SharpEmu.Gpu.Metal.MetalGpuBackend.Name);
         }
         else
         {
