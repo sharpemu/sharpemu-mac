@@ -60,6 +60,11 @@ public static class EmulatorLocator
     /// </remarks>
     public static string DirectoryFor(string baseDirectory)
     {
+        if (string.IsNullOrEmpty(baseDirectory))
+        {
+            return FindExecutable(baseDirectory) is { } relative ? Path.GetDirectoryName(relative) ?? baseDirectory : baseDirectory;
+        }
+
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(baseDirectory));
         if (_found.TryGetValue(key, out var directory))
         {

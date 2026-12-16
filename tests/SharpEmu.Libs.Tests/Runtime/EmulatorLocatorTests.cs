@@ -34,6 +34,14 @@ public sealed class EmulatorLocatorTests : IDisposable
     }
 
     [Fact]
+    public void AnEmptyBaseDirectoryIsTheCurrentFolderAsBefore()
+    {
+        var expected = EmulatorLocator.FindExecutable(string.Empty) is { } found ? Path.GetDirectoryName(found) : string.Empty;
+
+        Assert.Equal(expected, EmulatorLocator.DirectoryFor(string.Empty));
+    }
+
+    [Fact]
     public void AFolderWithoutTheEmulatorIsAskedAgainUntilItAppears()
     {
         var guiDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin", "osx-arm64")).FullName;
