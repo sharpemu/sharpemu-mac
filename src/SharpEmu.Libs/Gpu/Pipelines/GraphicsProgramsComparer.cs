@@ -201,7 +201,8 @@ internal static class GraphicsProgramsComparer
             memo.PositionW != full.PositionW || memo.FrontFace != full.FrontFace || memo.FrontFaceAllBits != full.FrontFaceAllBits ||
             memo.NoPerspective != full.NoPerspective || memo.SampleShading != full.SampleShading) return "pixel.system_inputs";
         if (memo.KillEnable != full.KillEnable || memo.DepthExportEnable != full.DepthExportEnable ||
-            memo.StencilExportEnable != full.StencilExportEnable || memo.SampleMaskExportEnable != full.SampleMaskExportEnable ||
+            memo.StencilExportEnable != full.StencilExportEnable || memo.StencilRefExportEnable != full.StencilRefExportEnable ||
+            memo.SampleMaskExportEnable != full.SampleMaskExportEnable ||
             memo.DepthExportFormat != full.DepthExportFormat || memo.EarlyDepth != full.EarlyDepth || memo.ExecuteOnNoop != full.ExecuteOnNoop)
             return "pixel.depth_control";
         return StageDifference("pixel", memo.Stage, full.Stage);
