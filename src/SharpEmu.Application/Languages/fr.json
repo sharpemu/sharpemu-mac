@@ -427,7 +427,6 @@
   "Options.Controllers.Device.Desc": "La manette ou le clavier qui commande la manette PS5 dans les jeux. Les configurations sont enregistrées par modèle de manette.",
   "Options.Controllers.None": "Aucune manette n’est connectée. Branchez-en une pour configurer ses commandes.",
   "Options.Controllers.InUse": "Le jeu en cours utilise les manettes. Arrêtez-le pour modifier leur configuration. Les zones mortes des joysticks et les réglages de la souris restent modifiables depuis le menu en jeu (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Configuration",
   "Options.Controllers.Mapping.Default": "Configuration par défaut",
   "Options.Controllers.Mapping.Custom": "Configuration personnalisée",

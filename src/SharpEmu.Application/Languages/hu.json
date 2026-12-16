@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "A kontroller vagy billentyűzet, amely a játékokban a PS5-kontrollert vezérli. A kiosztások kontrollertípusonként mentődnek.",
   "Options.Controllers.None": "Nincs csatlakoztatott kontroller. Csatlakoztass egyet a gombjai kiosztásához.",
   "Options.Controllers.InUse": "A futó játék használja a kontrollereket. Állítsd le a kiosztásuk módosításához. A karok holtzónái és az egérbeállítások továbbra is módosíthatók a játékon belüli menüben (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Kiosztás",
   "Options.Controllers.Mapping.Default": "Alapértelmezett kiosztás",
   "Options.Controllers.Mapping.Custom": "Egyéni kiosztás",

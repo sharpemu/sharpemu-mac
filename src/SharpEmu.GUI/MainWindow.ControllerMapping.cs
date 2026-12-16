@@ -32,9 +32,6 @@ public partial class MainWindow
     private uint? _controllerCaptureId;
     private long _controllerListRefreshAt;
     private bool _controllerListAvailable = true;
-    // False when the input backend has no controller-mapping surface (ILauncherControllerMapper): the page then says
-    // controller mapping is not available on this input backend instead of listing no controllers.
-    private bool _controllerMappingSupported = LauncherGamepad.SupportsControllerMapping;
     private bool _controllerControlsUpdating;
     private bool _controllerInspecting;
     private HoldToStop? _inputTest;
@@ -191,6 +188,10 @@ public partial class MainWindow
         }
     }
 
+    // GameController's element names for the edited controller's raw sources (null from SDL: indices are shown).
+    private string? NameEditedSource(string source) =>
+        _editedController is { } controller ? LauncherGamepad.ControllerMapper?.NameSource(controller.Id, source) : null;
+
     private bool IsControllerPageVisible() =>
         _activePageIndex == 1 && OptionsControllersPanel.Classes.Contains("active");
 
@@ -264,23 +265,21 @@ public partial class MainWindow
         bool available;
         if (mapper is null)
         {
+            // No input backend composed in (a test host): the launcher reads no controllers, so none are listed.
             _controllerScan.Clear();
-            available = false;
+            available = true;
         }
         else
         {
             available = mapper.ListControllers(_controllerScan);
         }
 
-        var supported = mapper is not null;
-        if (available == _controllerListAvailable && supported == _controllerMappingSupported &&
-            _controllerScan.SequenceEqual(_connectedControllers))
+        if (available == _controllerListAvailable && _controllerScan.SequenceEqual(_connectedControllers))
         {
             return;
         }
 
         _controllerListAvailable = available;
-        _controllerMappingSupported = supported;
         _connectedControllers.Clear();
         _connectedControllers.AddRange(_controllerScan);
         RebuildInputDeviceChoices();
@@ -427,8 +426,7 @@ public partial class MainWindow
         ControllerBindingsHost.IsVisible = editing;
         ControllerEmptyText.IsVisible = !editing && !(absent && _controllerListAvailable);
         ControllerEmptyText.Text = localization.Get(
-            !_controllerMappingSupported ? "Options.Controllers.Unsupported"
-            : _controllerListAvailable ? "Options.Controllers.None"
+            _controllerListAvailable ? "Options.Controllers.None"
             : "Options.Controllers.InUse");
         ControllerMappingRow.IsVisible = editing || profile is not null;
         ControllerMappingRow.Description = localization.Get(
@@ -471,7 +469,7 @@ public partial class MainWindow
             row.Row.Label = row.Input.Label;
             row.Text.Text = keyboardRow
                 ? ControllerMapping.DescribeKeys(ControllerMapping.KeysOf(Input, row.Input.Element))
-                : ControllerMapping.DescribeController(profile, _controllerDefaultMapping?.Bindings, row.Input.Element);
+                : ControllerMapping.DescribeController(profile, _controllerDefaultMapping?.Bindings, row.Input.Element, NameEditedSource);
         }
     }
 
