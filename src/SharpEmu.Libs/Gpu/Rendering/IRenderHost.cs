@@ -199,7 +199,8 @@ public interface IRenderHost
     // A draw routed for that rewrite reads [address, address + size) on the CPU: an indirect record (indirect: true), read
     // whatever this returns, or an index range, which the executor copies in stream order only when this returns true.
     // True when recorded GPU work may still write the range, so the read waits for it (on Metal a queue drain). The host
-    // counts both (rewrite_cpu_reads, rewrite_cpu_waits on Metal's PERF line).
+    // counts both (rewrite_cpu_reads, rewrite_cpu_waits on Metal's PERF line). It is the only host question for such an
+    // indirect record: NoteIndirectArgumentsReadOnCpu is not also called for it (RenderExecutor.NoteCpuArgumentsRead).
     bool NoteVertexOrderRead(ulong address, ulong size, bool indirect) => true;
 
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).

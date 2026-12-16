@@ -1215,16 +1215,20 @@ public sealed partial class RenderExecutor
         return mode.ProvokingVertexLast && pixelReadsVertexOrder != false;
     }
 
-    // An indirect record read on the CPU: the host counts the read (and the drain, when GPU work still writes the record),
-    // also as a rewrite read when it is read for the vertex-order rewrite.
+    // An indirect record read on the CPU is reported to the host once, under the reason it was read for: for the
+    // vertex-order rewrite (IRenderHost.NoteVertexOrderRead, Metal's rewrite_cpu_reads/rewrite_cpu_waits), otherwise as an
+    // indirect draw the GPU cannot take (NoteIndirectArgumentsReadOnCpu, indirect_cpu/indirect_cpu_waits). Each asks the
+    // host whether GPU work still writes the record (on Metal a drain check and a range query).
     private void NoteCpuArgumentsRead(ulong address, ulong size, bool forVertexOrder)
     {
         if (forVertexOrder)
         {
             _host.NoteVertexOrderRead(address, size, indirect: true);
         }
-
-        _host.NoteIndirectArgumentsReadOnCpu(address, size);
+        else
+        {
+            _host.NoteIndirectArgumentsReadOnCpu(address, size);
+        }
     }
 
     // Whether the pixel program this draw runs reads a flat, per-vertex or barycentric input

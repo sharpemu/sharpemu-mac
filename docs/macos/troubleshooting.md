@@ -106,7 +106,9 @@ says `Mesh render pipelines are unavailable on this device`.
   PERF line counts the indirect records and index ranges read on the CPU for these
   draws. `rewrite_cpu_waits` counts the reads that waited for GPU work still
   writing those bytes. Each wait drains the queue and ends the render pass, so a
-  rising count costs frame time. `unrewritten_draws` counts draws that reached the
+  rising count costs frame time. An indirect record read for the reorder is
+  counted only here, not in `indirect_cpu` and `indirect_cpu_waits`, which count
+  the indirect records read on the CPU for any other reason. `unrewritten_draws` counts draws that reached the
   host without the reorder and drew with the wrong flat vertex. It should stay at 0.
 - `[METAL-V2][SLOW-WAIT]` lines name host waits longer than 20 ms. With
   `SHARPEMU_METAL_V2_WAIT_TRACE=1` they also name the shader being prepared.

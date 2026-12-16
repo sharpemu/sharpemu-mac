@@ -66,7 +66,8 @@ internal sealed partial class MetalRenderHost
     private long _rewriteCpuWaitsTotal;
 
     /// <summary>CPU reads of counts or indices the executor made for the rewrite (indirect records, GPU-written index
-    /// ranges), since the host was made.</summary>
+    /// ranges), since the host was made. An indirect record read for the rewrite is counted here only, not in
+    /// indirect_cpu/indirect_cpu_waits (RenderExecutor.NoteCpuArgumentsRead).</summary>
     internal long RewriteCpuReads => Interlocked.Read(ref _rewriteCpuReadsTotal);
 
     /// <summary>Of those, the reads of bytes recorded GPU work still wrote: each waited for it (a flush and a queue drain,
