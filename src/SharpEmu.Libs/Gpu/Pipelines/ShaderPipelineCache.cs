@@ -3288,9 +3288,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 input.WaveSize, input.ThreadIdCount, systemRegisters)
             : null;
 
+    // Every draw and dispatch stage resolves as an operation (upstream TryGetProgramForOperation): a program with shader calls
+    // links and translates on a worker (DeferLinking) in any stage, and the draw or dispatch that needs it waits for that work
+    // (HoldPendingPreparation) instead of skipping. A dispatch resolved ahead of the stream, or any speculative resolve, does
+    // not wait.
     private bool TryPrepareProgram(ShaderSource source, StageCompileOptions options, ref uint pushDataCursor,
-        out ShaderProgram program, out ShaderStageResources stage, bool holdPending = false)
+        out ShaderProgram program, out ShaderStageResources stage, bool holdPending = true)
     {
+        holdPending &= !ShaderProgramCache.SpeculativeResolve;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var cursor = pushDataCursor;
         var idleRetries = 0;
