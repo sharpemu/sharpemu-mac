@@ -401,6 +401,12 @@ internal sealed class MetalCompletionQueue : IDisposable
 
     private record struct TrackedSubmission(nint Buffer, ulong Serial, MetalSubmissionOutcome Outcome);
 
+    /// <summary>Runs on the thread that recorded a failure: the host wakes its worker to act on it.</summary>
+    public Action? FailureRecorded { get; set; }
+
+    /// <summary>Whether the handler recorded a failure the worker has not taken yet.</summary>
+    public bool HasFailuresToTake => !_failures.IsEmpty;
+
 
     /// <summary>
     /// A submission finished: errorCode zero when it completed, otherwise the NSError code
@@ -442,6 +448,12 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
 
         WakeWaiters();
+        if (errorCode != 0)
+        {
+            // An idle worker would otherwise not look again until the guest submits, and a guest
+            // waiting on this submission's label never does.
+            FailureRecorded?.Invoke();
+        }
     }
 
     /// <summary>Submissions the handler saw fail since startup.</summary>

@@ -178,6 +178,38 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         Assert.Equal(0, host.Completions.TrackedCount);
     }
 
+    // A failure whose handler runs after the worker went idle (the in-flight ring empty, every
+    // committed serial notified): the idle worker used to return before looking at failures, so a
+    // guest waiting on the failed submission's label, which then never submits again, hung.
+    [Fact]
+    public void AFailureArrivingWhileTheWorkerIsIdleIsActedOnAndWakesIt()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        var failed = InjectOneFailure(host);
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label, 0x1234));
+        host.FlushCommandBuffer();
+        host.FlushAndWaitForGpu();
+        for (var poll = 0; poll < 4; poll++) host.PollGpuCompletions();
+        Assert.Equal(0UL, rig.Backing.Read64(Label));
+
+        // The worker parks; the handler's failure wakes it.
+        var parked = Task.Run(() =>
+        {
+            var timer = Stopwatch.StartNew();
+            _ = host.CommandStream.WaitForWork(5000);
+            return timer.ElapsedMilliseconds;
+        });
+        Thread.Sleep(100);
+        Task.Run(() => host.Completions.RecordFinished(failed.Value, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory")).Wait();
+        Assert.True(parked.Wait(5000));
+        Assert.True(parked.Result < 2000, $"the parked worker woke after {parked.Result} ms");
+        host.PollGpuCompletions();
+        Assert.Equal(0x1234UL, rig.Backing.Read64(Label));
+        Assert.Equal(1L, host.OutOfMemoryFailures);
+    }
+
     // The first commit from now on is discarded; the test records its outcome itself.
     private static StrongBox<ulong> InjectOneFailure(MetalRenderHost host)
     {

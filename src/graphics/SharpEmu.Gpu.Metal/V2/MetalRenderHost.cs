@@ -208,7 +208,12 @@ internal sealed partial class MetalRenderHost :
                 new MetalStagedRangeBackend(_guestMemory, pages), MetalStagedRangeCache.ConfiguredBudgetBytes);
             _imageCache.StagedRanges = _stagedRanges;
         }
-        _completions = new MetalCompletionQueue(_sharedEvent);
+        _completions = new MetalCompletionQueue(_sharedEvent)
+        {
+            // A failure the handler records while the worker is parked: the worker acts on it now,
+            // since a guest waiting on the failed submission's label never submits again.
+            FailureRecorded = WakeForFailure,
+        };
         if (GateHoistProbe)
         {
             InitGateHoist(device);
@@ -1017,10 +1022,21 @@ internal sealed partial class MetalRenderHost :
         return seconds;
     }
 
+    // On the handler's thread: wakes the worker wherever it parks.
+    private void WakeForFailure()
+    {
+        CommandStream.Wake();
+        WakeWorker();
+    }
+
     /// <summary>Reads and releases every submission the GPU has finished.</summary>
     private void DrainFinishedSubmissions()
     {
-        if (_inFlightCount == 0 && _notifiedCompletedSerial >= _nextSerial)
+        // Idle: nothing in flight and everything committed notified. A failure the handler
+        // recorded after that, and the labels of a submission whose handler had not run yet,
+        // still have to be settled here: the guest may wait on them without submitting again.
+        if (_inFlightCount == 0 && _notifiedCompletedSerial >= _nextSerial &&
+            _labelReplays.Count == 0 && !_completions.HasFailuresToTake)
         {
             return;
         }
