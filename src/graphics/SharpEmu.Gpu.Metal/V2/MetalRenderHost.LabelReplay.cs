@@ -20,9 +20,14 @@ internal sealed partial class MetalRenderHost
     private readonly Queue<LabelReplay> _labelReplays = new();
 
     // The worker records and settles replays; the completion thread settles them too (SettleLabelReplaysOnCompletion).
-    // The queue and the newest map change under this lock; the writes run outside it (an older replay to an address a
-    // newer one is kept for is never written, so two writers cannot put one address's bytes out of order).
+    // The queue and the newest map change under this lock. The writes run outside it, but never two settles at once
+    // (_labelReplaySettleGate): a settle dequeues and writes before the other may dequeue, so the bytes of two replays
+    // to one address land in serial order.
     private readonly object _labelReplayGate = new();
+
+    // Held across a whole settle, dequeue and write. Outside every other lock it takes (_labelReplayGate, the
+    // completion queue's track lock, the image cache's).
+    private readonly object _labelReplaySettleGate = new();
 
     // The newest submission to carry a store to each address the queue holds one for.
     private readonly Dictionary<ulong, ulong> _labelReplayNewest = [];
@@ -83,6 +88,14 @@ internal sealed partial class MetalRenderHost
     // still waiting for its handler. Returns the serial through which every replay is settled.
     private ulong SettleKnownLabelReplaysThrough(ulong serial)
     {
+        lock (_labelReplaySettleGate)
+        {
+            return SettleKnownLabelReplaysThroughLocked(serial);
+        }
+    }
+
+    private ulong SettleKnownLabelReplaysThroughLocked(ulong serial)
+    {
         while (true)
         {
             LabelReplay replay;
@@ -116,11 +129,16 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // A replay is the host landing a GPU copy the submission recorded and the GPU discarded: when the copy was recorded the
+    // cache was told as for any GPU-copied store (InvalidateMemoryFromGpu: the bytes dirty in the images over them, the
+    // rest of a GPU-written texture kept; an end-of-pipe label lies in no image). So it notes the store as a
+    // completion-landed one does (NoteCompletionLandedStore); a full host write (InvalidateMemory) would refresh such an
+    // image from guest memory and drop what the GPU rendered into the rest of it and never published.
     private void WriteReplay(LabelReplay replay)
     {
         if (_memory.TryWrite(replay.GuestAddress, replay.Bytes))
         {
-            _imageCache.InvalidateMemory(replay.GuestAddress, (ulong)replay.Bytes.Length);
+            _imageCache.NoteCompletionLandedStore(replay.GuestAddress, (ulong)replay.Bytes.Length);
             Interlocked.Increment(ref _replayedLabels);
             if (Interlocked.Increment(ref _replayReports) <= 32)
             {
@@ -135,6 +153,14 @@ internal sealed partial class MetalRenderHost
     // submission is sampled, in serial order: a finished one drops what it carried, a failed
     // one writes it.
     private void SettleLabelReplays(ulong serial, bool failed)
+    {
+        lock (_labelReplaySettleGate)
+        {
+            SettleLabelReplaysLocked(serial, failed);
+        }
+    }
+
+    private void SettleLabelReplaysLocked(ulong serial, bool failed)
     {
         while (true)
         {
