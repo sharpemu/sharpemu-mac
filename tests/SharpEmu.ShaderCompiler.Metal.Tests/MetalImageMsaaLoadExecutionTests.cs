@@ -73,6 +73,30 @@ public sealed class MetalImageMsaaLoadExecutionTests(ITestOutputHelper output)
         }
     }
 
+    // The PCK loads are loads (upstream ad3cecef7 IsImageLoadOperation): one of a multisampled view reads the sample
+    // the address names, as the texel's bits. They were refused as non-load opcodes.
+    [Theory]
+    [InlineData("ImageLoadPck", 1u, 3u, 1u, 2u)]
+    [InlineData("ImageLoadPckSgn", 0u, 0u, 2u, 3u)]
+    public void APackedLoadOfAMultisampledViewReadsTheSampleBits(string opcode, uint layer, uint x, uint y, uint sample)
+    {
+        Assert.True(Gen5ImageFixtures.TryCompile(opcode, Gen5ImageFixtures.ImageType2DMsaaArray, out var shader,
+            out var error, addressValues: [x, y, layer, sample], storeResults: true), error);
+        if (!DeviceGate())
+        {
+            return;
+        }
+
+        // The fixture's format 71 is 16_16_16_16 FLOAT: the texel's bits are four halves in memory order, two dwords.
+        uint Half(uint component) => BitConverter.HalfToUInt16Bits((Half)(Value(layer, sample, x, y) + component));
+        uint[] expected = [Half(0) | Half(1) << 16, Half(2) | Half(3) << 16, 0, 0];
+        var result = Execute(shader!, 2, 4);
+        for (var dword = 0; dword < expected.Length; dword++)
+        {
+            Assert.Equal(expected[dword], BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(dword * 4)));
+        }
+    }
+
     [Fact]
     public void D16MsaaLoadPacksFourHalvesIntoTwoRegisters()
     {

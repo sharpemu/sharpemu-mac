@@ -256,7 +256,7 @@ public sealed class RuntimeValueEvaluator : IEvaluatedValues
                 return true;
         }
 
-        if (_inputs.ReadMemory is null || !_inputs.ReadMemory(address, out var word))
+        if (_inputs.ReadMemory is null || !ReadThroughBase(_inputs.ReadMemory, address, baseAddress, out var word))
         {
             // Every read is evaluated up front, including ones in branches the shader skips
             // when a pointer is null. A load through a null base cannot execute on hardware,
@@ -275,6 +275,22 @@ public sealed class RuntimeValueEvaluator : IEvaluatedValues
         result = word;
         ResourceMaterializationCache.RecordReadConsumer(_plan, node, address);
         return true;
+    }
+
+    /// <summary>
+    /// A raw read's word through its reader, a read through a null base marked as one (GuestReadContext.NullBase): its
+    /// value is zero whatever memory answers, so a miss there is not a failed read. The read itself is still made, since
+    /// a null base with an offset the shader computes may still name memory, and that word is used as before.
+    /// </summary>
+    internal static bool ReadThroughBase(GuestWordReader reader, ulong address, ulong baseAddress, out uint word)
+    {
+        if ((baseAddress & ~3ul) != 0)
+        {
+            return reader(address, out word);
+        }
+
+        using var nullBase = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterNullBase();
+        return reader(address, out word);
     }
 
     internal enum RawAddress : byte

@@ -53,7 +53,7 @@ public sealed unsafe class GuestStubTests
             return;
         }
 
-        using var harness = new GuestStubHarness(DirectExecutionBackend.EmitGuestAgcShRegistersStub);
+        using var harness = new GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback));
         var manager = CreateManager();
         var random = new System.Random(0x5A5A);
         var managedBlock = (byte*)NativeMemory.AlignedAlloc(RegisterBlockBytes, 0x1000);
@@ -219,7 +219,7 @@ public sealed unsafe class GuestStubTests
             return;
         }
 
-        using var harness = new GuestStubHarness(DirectExecutionBackend.EmitGuestAgcShRegistersStub);
+        using var harness = new GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback));
         var manager = CreateManager();
         uint[] offsets = [0x10, 0x11, 0x08, 0x08, 0x07, 0x3FF, 0x400, 0xFFFF_FFFF, 0x0, 0x1, 0x2_0005];
         uint[] values = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA];
@@ -259,7 +259,7 @@ public sealed unsafe class GuestStubTests
             return;
         }
 
-        using var harness = new GuestStubHarness(DirectExecutionBackend.EmitGuestAgcShRegistersStub);
+        using var harness = new GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback));
         var manager = CreateManager();
         const int Largest = AgcExports.ShRegistersStubMaxRegisters;
         var shapes = new (string Name, Func<int, uint> Offset)[]
@@ -300,7 +300,7 @@ public sealed unsafe class GuestStubTests
 
         const int TableAt = 0x800;
         var segment = HostViewTestSupport.Segment;
-        using var harness = new GuestStubHarness(DirectExecutionBackend.EmitGuestAgcShRegistersStub);
+        using var harness = new GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback));
         var views = HostViewMemory.Create();
         using var backing = HostViewTestSupport.CreateBacking(views);
         var hole = HostViewTestSupport.HoleSize(views);

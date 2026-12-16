@@ -1049,7 +1049,7 @@ internal sealed partial class ShaderProgramCache
 
         ResourceSnapshot snapshot = null!;
         ResourceSpecialization specialization = null!;
-        MaterializingShader.Hash = source.Hash;
+        MaterializingShader.Set(source.Hash, source.Stage);
         bool materialized;
         MaterializationTally.Outcome outcome;
         long started;
@@ -1445,7 +1445,7 @@ internal sealed partial class ShaderProgramCache
             Diagnostics.GpuReadTrace.CurrentStage = source.Label;
         }
 
-        MaterializingShader.Hash = source.Hash;
+        MaterializingShader.Set(source.Hash, source.Stage);
         if (preparation is null)
         {
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ResourceMaterialization))

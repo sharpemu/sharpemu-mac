@@ -132,15 +132,44 @@ public static class DeviceDataLoads
     }
 }
 
-/// <summary>The shader whose resources the current thread is materializing, for wait reports.</summary>
+/// <summary>
+/// The shader whose resources the current thread is materializing, for wait reports and failed-read reports (kept in
+/// GuestReadContext, which the split GPU process's address space reads).
+/// </summary>
 public static class MaterializingShader
 {
-    [ThreadStatic]
-    private static ulong _hash;
-
     public static ulong Hash
     {
-        get => _hash;
-        set => _hash = value;
+        get => SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderHash;
+        set
+        {
+            SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderHash = value;
+            if (value == 0)
+            {
+                SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderStage = null;
+            }
+        }
+    }
+
+    public static void Set(ulong hash, ShaderStage stage)
+    {
+        SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderHash = hash;
+        SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderStage = StageName(stage);
+    }
+
+    // Stage names made once: Enum.ToString allocates, and this runs for every cached draw.
+    private static readonly string[] StageNames = BuildStageNames();
+
+    internal static string StageName(ShaderStage stage) => StageNames[(byte)stage];
+
+    private static string[] BuildStageNames()
+    {
+        var names = new string[256];
+        for (var value = 0; value < names.Length; value++)
+        {
+            names[value] = ((ShaderStage)value).ToString();
+        }
+
+        return names;
     }
 }

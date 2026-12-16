@@ -122,6 +122,11 @@ public static partial class KernelEventQueueCompatExports
         // cannot lose a wake.
         public int BlockedWaiters;
 
+        // Host threads parked in HostWait on this queue, and those of them in a wait a GuestClockHold extended
+        // past its host deadline (KernelWaitEqueue). Diagnostics and tests only; no wake depends on them.
+        public int HostWaiters;
+        public int HeldHostWaiters;
+
         // Read/write-filter knotes in Knotes, mutated under Gate. A wait or poll only has descriptor
         // readiness to refresh when this is non-zero.
         public int DescriptorKnotes;
@@ -957,21 +962,32 @@ public static partial class KernelEventQueueCompatExports
         // A host wait a guest clock hold overlapped keeps waiting for the guest time it has left
         // (constant while the clock is held), in steps of at least a millisecond; an event still
         // wakes it at once.
-        while (outcome == HostWaitOutcome.TimedOut && guestDeadline.OverlappedHold)
+        if (outcome == HostWaitOutcome.TimedOut && guestDeadline.OverlappedHold)
         {
-            var remaining = guestDeadline.RemainingTicks;
-            if (remaining == 0)
+            Interlocked.Increment(ref state.HeldHostWaiters);
+            try
             {
-                break;
-            }
+                while (outcome == HostWaitOutcome.TimedOut && guestDeadline.OverlappedHold)
+                {
+                    var remaining = guestDeadline.RemainingTicks;
+                    if (remaining == 0)
+                    {
+                        break;
+                    }
 
-            outcome = HostWait(
-                state,
-                System.Diagnostics.Stopwatch.GetTimestamp() +
-                    Math.Max(remaining, Math.Max(1, System.Diagnostics.Stopwatch.Frequency / 1000)),
-                eventCapacity,
-                out events,
-                out count);
+                    outcome = HostWait(
+                        state,
+                        System.Diagnostics.Stopwatch.GetTimestamp() +
+                            Math.Max(remaining, Math.Max(1, System.Diagnostics.Stopwatch.Frequency / 1000)),
+                        eventCapacity,
+                        out events,
+                        out count);
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref state.HeldHostWaiters);
+            }
         }
 
         if (outcome == HostWaitOutcome.Deleted)
@@ -1005,43 +1021,63 @@ public static partial class KernelEventQueueCompatExports
         count = 0;
         lock (state.Gate)
         {
-            while (true)
+            state.HostWaiters++;
+            try
             {
-                if (state.Deleted)
-                {
-                    return HostWaitOutcome.Deleted;
-                }
-
-                if (state.Active.Count != 0)
-                {
-                    capacity = Math.Min(capacity, MaxEventsPerWait);
-                    events = ArrayPool<KernelQueuedEvent>.Shared.Rent(capacity);
-                    count = ReserveLocked(state, events, capacity);
-                    if (count != 0)
-                    {
-                        return HostWaitOutcome.Reserved;
-                    }
-
-                    ArrayPool<KernelQueuedEvent>.Shared.Return(events);
-                    events = null;
-                }
-
-                if (deadlineTimestamp == 0)
-                {
-                    Monitor.Wait(state.Gate);
-                    continue;
-                }
-
-                var remaining = deadlineTimestamp - System.Diagnostics.Stopwatch.GetTimestamp();
-                if (remaining <= 0)
-                {
-                    return HostWaitOutcome.TimedOut;
-                }
-
-                var milliseconds = Math.Max(1, (long)Math.Ceiling(
-                    remaining * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
-                Monitor.Wait(state.Gate, (int)Math.Min(milliseconds, int.MaxValue));
+                return HostWaitLocked(state, deadlineTimestamp, capacity, out events, out count);
             }
+            finally
+            {
+                state.HostWaiters--;
+            }
+        }
+    }
+
+    private static HostWaitOutcome HostWaitLocked(
+        Kqueue state,
+        long deadlineTimestamp,
+        int capacity,
+        out KernelQueuedEvent[]? events,
+        out int count)
+    {
+        events = null;
+        count = 0;
+        while (true)
+        {
+            if (state.Deleted)
+            {
+                return HostWaitOutcome.Deleted;
+            }
+
+            if (state.Active.Count != 0)
+            {
+                capacity = Math.Min(capacity, MaxEventsPerWait);
+                events = ArrayPool<KernelQueuedEvent>.Shared.Rent(capacity);
+                count = ReserveLocked(state, events, capacity);
+                if (count != 0)
+                {
+                    return HostWaitOutcome.Reserved;
+                }
+
+                ArrayPool<KernelQueuedEvent>.Shared.Return(events);
+                events = null;
+            }
+
+            if (deadlineTimestamp == 0)
+            {
+                Monitor.Wait(state.Gate);
+                continue;
+            }
+
+            var remaining = deadlineTimestamp - System.Diagnostics.Stopwatch.GetTimestamp();
+            if (remaining <= 0)
+            {
+                return HostWaitOutcome.TimedOut;
+            }
+
+            var milliseconds = Math.Max(1, (long)Math.Ceiling(
+                remaining * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
+            Monitor.Wait(state.Gate, (int)Math.Min(milliseconds, int.MaxValue));
         }
     }
 
@@ -1365,6 +1401,41 @@ public static partial class KernelEventQueueCompatExports
 
     internal static int BlockedWaiterCountForTest(ulong handle) =>
         TryGetLiveEventQueue(handle, out var state) ? Volatile.Read(ref state.BlockedWaiters) : -1;
+
+    // Host threads parked on the queue (HostWait), and those in a hold-extended wait; -1 for a dead queue.
+    internal static (int Parked, int Held) HostWaiterCountsForTest(ulong handle)
+    {
+        if (!TryGetLiveEventQueue(handle, out var state))
+        {
+            return (-1, -1);
+        }
+
+        lock (state.Gate)
+        {
+            return (state.HostWaiters, Volatile.Read(ref state.HeldHostWaiters));
+        }
+    }
+
+    // The lock a publication or a deletion becomes visible under before it wakes the scheduler (upstream:
+    // _eventQueueGate), and readers of that state (upstream: HasPendingEventsLocked, IsValidEqueue). Gate may be
+    // taken before _eventQueueGate, never inside it.
+    internal static (object Gate, Func<bool> HasPendingEvents, Func<bool> Deleted)? QueueProbeForTest(ulong handle)
+    {
+        if (!TryGetLiveEventQueue(handle, out var state))
+        {
+            return null;
+        }
+
+        return (state.Gate,
+            () =>
+            {
+                lock (state.Gate) return state.Active.Count != 0;
+            },
+            () =>
+            {
+                lock (state.Gate) return state.Deleted;
+            });
+    }
 
     // ---- Registration API used by the other libraries ----
 

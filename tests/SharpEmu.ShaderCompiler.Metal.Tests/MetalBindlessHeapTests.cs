@@ -358,6 +358,51 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         }
     }
 
+    // A heap record's format is only known when the shader runs (the materializer leaves the image's PackedFormat
+    // unset even when the table holds typed records), so a PCK load has no texel layout: it is refused, not read as the
+    // zero of a null T# as before; upstream refuses the float view of an unknown format (TryGetRawImageComponents).
+    // image_load_pck / image_load_mip_pck v[20:23], v[4:7], s[12:19] dmask:0xf dim:2D_ARRAY.
+    [Theory]
+    [InlineData(0xF0081F28u)]
+    [InlineData(0xF0101F28u)]
+    public void APackedLoadOfAnUnknownRecordFormatIsRefused(uint load)
+    {
+        var request = Request(Patch(Load(), (29, load)), bindlessHeap: true, out _);
+        Assert.True(request.UsesBindlessHeap);
+        Assert.Equal(DescriptorConstants.InvalidFormat, request.Resources.Info.Images[0].PackedFormat);
+        Assert.False(Gen5MslTranslator.TryCompileProgram(request, out _, out var error));
+        Assert.Contains("bindless heap record whose format", error);
+    }
+
+    // IMAGE_GET_RESINFO reports the T#'s own size whatever dimension it names; compilers commonly encode it 1D. A 1D heap
+    // query reads the record through the 2D-array class (upstream d06586e7f), whose element every one-row, 2D and
+    // 2D-array texture has; the 1D array stays empty here. image_get_resinfo v[20:23], v4, s[12:19] dmask:0xf dim:1D.
+    [Fact]
+    public void AOneDimensionalSizeQueryReadsTheRecordsLayeredElement()
+    {
+        if (!DeviceGate()) return;
+
+        var request = Request(Patch(SizeQuery(), (29, 0xF0381F00)), bindlessHeap: true, out var snapshot, imageType: 8);
+        var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
+        Assert.Equal(BindlessHeap.OneDimensionalSlot, slot);
+        var texture = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
+        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * 8];
+        for (var record = 0; record < Entries; record += 2)
+            SetElement(elements, BindlessHeap.VolumeLayerSlot, First + (uint)record, texture);
+
+        foreach (var (pass, (keys, result, feedback)) in Run(request, snapshot, elements, [texture], [], texture).Index().Take(2))
+        {
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                var key = keys[lane];
+                AssertLane(result, pass, lane, key, key < Entries && key % 2 == 0 ? [1u, 1u, 2u, 1u] : new uint[4]);
+            }
+
+            // The query marks the layered element it read, which is the one the host makes resident.
+            AssertMarks(feedback, BindlessHeap.VolumeLayerSlot, keys.Select(ElementOf), pass);
+        }
+    }
+
     // The size query of an element reports its texture's extent, layers and levels; a null element reports zero.
     [Fact]
     public void ANullElementReportsNoSize()

@@ -96,42 +96,84 @@ public sealed unsafe partial class PhysicalVirtualMemory
     // GuestMemoryLayout.AllocatorArenaAddress in every process started without MallocNanoZone=0
     // (apps from Finder or the Dock, and a shell's children unless it sets that), and a private
     // arena would hide VideoOut labels and HLE data from the GPU process. Nothing guest-visible
-    // depends on the address: the arena is handed out only as pointers.
+    // depends on the address: the arena is handed out only as pointers. The chosen range is held
+    // (a no-access reservation the arena's view later replaces) from here on, so nothing mapped
+    // before the first guest allocation (the nano zone growing, dyld, a host library) can land there.
     private SplitBackingLayout PlaceSplitArena(SplitBackingLayout requested)
     {
         var preferred = requested.ArenaAddress;
         var bytes = requested.ArenaBytes;
         var limit = SplitBackingLayout.ArenaAddressLimit;
-        // The lowest free range at or above the preferred address: the address itself when it is free.
-        var found = _backedSpace!.FindUnmappedHostRange(preferred, bytes, Math.Max(limit, preferred + bytes));
-        if (found == preferred || found == 0)
+        for (var attempt = 0; attempt < ArenaPlacementAttempts; attempt++)
         {
-            // Free, or the host cannot say: mapping it at first use answers (TryMapSplitArena, loud when it fails).
-            return requested;
+            // The lowest free range at or above the preferred address: the address itself when it is free.
+            var found = _backedSpace!.FindUnmappedHostRange(preferred, bytes, Math.Max(limit, preferred + bytes));
+            var hostCannotSay = found == 0;
+            var candidate = found == preferred || hostCannotSay ? preferred : FindRelocatedArena(preferred, bytes, limit);
+            if (candidate == 0)
+            {
+                Log.Error($"Split layout: 0x{preferred:X16}+0x{bytes:X} is taken and no other free range was found below " +
+                    $"0x{limit:X}; the guest allocator arena will be private, and the GPU process cannot see the VideoOut labels " +
+                    "or HLE data in it.");
+                return requested;
+            }
+
+            if (TryHoldRange(candidate, bytes))
+            {
+                if (candidate != preferred)
+                {
+                    Log.Warn($"Split layout: 0x{preferred:X16} is taken (under Rosetta the malloc nano zone sits there unless " +
+                        $"MallocNanoZone=0); the guest allocator arena is at 0x{candidate:X16} instead, and the GPU process replicates it there.");
+                }
+
+                return requested.WithArenaAddress(candidate);
+            }
+
+            // Taken since the probe; the next probe sees it. A host that cannot say where mappings are has nothing else to try.
+            if (hostCannotSay)
+            {
+                break;
+            }
         }
 
+        Log.Error($"Split layout: no range for the guest allocator arena (0x{bytes:X} bytes, preferred 0x{preferred:X16}) " +
+            "could be held; mapping it at first use will be tried and is likely to fail, leaving it private, and the GPU process " +
+            "cannot see the VideoOut labels or HLE data in it then.");
+        return requested;
+    }
+
+    // Probe-then-hold races with other mappings; each attempt probes again.
+    private const int ArenaPlacementAttempts = 4;
+
+    // Another free range for an arena whose preferred address is taken: well above it (clear of the
+    // nano zone's upward growth), else below it; 0 when none is.
+    private ulong FindRelocatedArena(ulong preferred, ulong bytes, ulong limit)
+    {
         var relocated = 0UL;
         if (preferred <= ulong.MaxValue - SplitBackingLayout.ArenaRelocationGap)
         {
             relocated = FindFreeArenaRange(preferred + SplitBackingLayout.ArenaRelocationGap, bytes, limit);
         }
 
-        if (relocated == 0)
+        return relocated != 0
+            ? relocated
+            : FindFreeArenaRange(SplitBackingLayout.ArenaAddressFloor, bytes, Math.Min(limit, preferred));
+    }
+
+    // Caller holds _gate for writing. Clear released every owned range, the arena's hold with them;
+    // the GPU process still expects the arena at the layout's address, so it is held again.
+    private void HoldSplitArenaAfterClear()
+    {
+        if (_splitLayout is not { } layout || !HasBackingOwner())
         {
-            relocated = FindFreeArenaRange(SplitBackingLayout.ArenaAddressFloor, bytes, Math.Min(limit, preferred));
+            return;
         }
 
-        if (relocated == 0)
+        if (!TryReserveBackingRange(layout.ArenaAddress, layout.ArenaBytes))
         {
-            Log.Error($"Split layout: 0x{preferred:X16}+0x{bytes:X} is taken and no other free range was found below " +
-                $"0x{limit:X}; the guest allocator arena will be private, and the GPU process cannot see the VideoOut labels " +
-                "or HLE data in it.");
-            return requested;
+            Log.Error($"Split layout: the guest allocator arena's range 0x{layout.ArenaAddress:X16}+0x{layout.ArenaBytes:X} " +
+                "could not be held again after the address space was cleared; mapping it at first use may fail, leaving it private.");
         }
-
-        Log.Warn($"Split layout: 0x{preferred:X16} is taken (under Rosetta the malloc nano zone sits there unless " +
-            $"MallocNanoZone=0); the guest allocator arena is at 0x{relocated:X16} instead, and the GPU process replicates it there.");
-        return requested.WithArenaAddress(relocated);
     }
 
     // A guest-page-aligned range of bytes with nothing mapped, in [start, limit); 0 when none is.
@@ -159,8 +201,9 @@ public sealed unsafe partial class PhysicalVirtualMemory
         return 0;
     }
 
-    // The split layout's arena: one view of the backing at the layout's address. Caller holds
-    // _guestAllocationGate. False (nothing mapped) leaves the arena to the private path.
+    // The split layout's arena: one view of the backing at the layout's address, over the range
+    // PlaceSplitArena (or Clear) held. Caller holds _guestAllocationGate. False (nothing mapped)
+    // leaves the arena to the private path, loudly: the GPU process was told this address.
     private bool TryMapSplitArena(out ulong arenaBase, ref ulong arenaSize)
     {
         arenaBase = 0;

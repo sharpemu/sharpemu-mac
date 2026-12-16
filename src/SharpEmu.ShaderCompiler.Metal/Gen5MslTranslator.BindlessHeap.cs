@@ -267,10 +267,12 @@ public static partial class Gen5MslTranslator
             return slot >= 0;
         }
 
-        // A heap record can hold an integer texture, which shaders read with loads and size queries: a load of a class
-        // with integer forms reads the record through the declaration of the element's numeric class.
+        // A heap record can hold an integer texture, which shaders read with loads (plain, mip and the PCK forms) and size
+        // queries: a load of a class with integer forms reads the record through the declaration of the element's numeric
+        // class (upstream ad3cecef7 IsImageLoadOperation).
         private static bool IsHeapLoad(Gen5ShaderInstruction instruction, int slot) =>
-            instruction.Opcode is "ImageLoad" or "ImageLoadMip" or "ImageGetResinfo" && BindlessHeap.HoldsIntegers(slot);
+            (Gen5ShaderTranslator.IsImageLoadOperation(instruction.Opcode) || instruction.Opcode == "ImageGetResinfo") &&
+            BindlessHeap.HoldsIntegers(slot);
 
         // A heap record a 3D read picks can hold a 2D texture, whose 3D element stays null; the hardware then takes the
         // third coordinate as the array layer. Reads that place their operands alike in both shapes (no gradients) try
@@ -278,7 +280,7 @@ public static partial class Gen5MslTranslator
         private static bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, int slot)
         {
             var opcode = instruction.Opcode;
-            var sameOperands = opcode is "ImageLoad" or "ImageLoadMip" || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
+            var sameOperands = Gen5ShaderTranslator.IsImageLoadOperation(opcode) || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
                 (opcode.StartsWith("ImageSample", StringComparison.Ordinal) && !opcode.Contains("SampleD", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCD", StringComparison.Ordinal) && !opcode.Contains("SampleCd", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCCd", StringComparison.Ordinal));

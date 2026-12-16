@@ -403,6 +403,15 @@ public static partial class Gen5MslTranslator
                 sampled = Temp($"vec<{kind}, 4>", $"{texture}.read({arguments})");
                 if (packed)
                 {
+                    // A heap record's T# is read when the shader runs: with no format known here there is no texel
+                    // layout to pack, and the record is not a null T# (TryPackImageTexel's zero). Refused, as upstream
+                    // refuses a raw load of a float view whose format is unknown (TryGetRawImageComponents).
+                    if (packedFormat == DescriptorConstants.InvalidFormat && _heapRecordIndex is not null)
+                    {
+                        error = $"{instruction.Opcode} reads a bindless heap record whose format translation does not know";
+                        return false;
+                    }
+
                     // DMASK selects texel dwords rather than components.
                     if (!TryPackImageTexel(sampled, kind, packedFormat, (flags & Gen5ImageOp.PackedSigned) != 0, out sampled, out error))
                     {

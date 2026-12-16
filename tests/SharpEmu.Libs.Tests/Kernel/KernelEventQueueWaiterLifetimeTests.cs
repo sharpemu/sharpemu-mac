@@ -116,7 +116,6 @@ public sealed class KernelEventQueueWaiterLifetimeTests
     public async Task HostTimedWaitUsesGuestElapsedTime(bool sendEvent)
     {
         var (memory, ctx, handle) = CreateEqueue();
-        var (state, signalField) = ExtendedWaitSignal(handle);
         Assert.True(ctx.TryWriteUInt32(TimeoutAddress, TimeoutUsec));
         Assert.True(ctx.TryWriteUInt32(OutCountAddress, uint.MaxValue));
         SetWaitArguments(ctx, handle, TimeoutAddress);
@@ -133,7 +132,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             // The export clears the count after its first empty dequeue.
             Assert.True(SpinWait.SpinUntil(() => ReadUInt32(memory, OutCountAddress) == 0, 5000));
             await Task.Delay(150);
-            Assert.True(SpinWait.SpinUntil(() => signalField.GetValue(state) is not null, 5000));
+            Assert.True(SpinWait.SpinUntil(() => HeldHostWaiters(handle) == 1, 5000));
             Assert.False(wait.IsCompleted);
             if (sendEvent)
             {
@@ -149,7 +148,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             try
             {
                 var (result, end) = await wait.WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.Null(signalField.GetValue(state));
+                Assert.Equal(0, HeldHostWaiters(handle));
                 if (!sendEvent)
                 {
                     Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, result);
@@ -388,6 +387,8 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         publisherContext[CpuRegister.Rdi] = flag;
         publisherContext[CpuRegister.Rsi] = 1;
         var publishResult = -1;
+        var flagResult = -1;
+        IGuestThreadBlockWaiter? flagWaiter = null;
         var relayDrained = 0;
         void DrainRelay()
         {
@@ -403,8 +404,17 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             GuestClockHold.Resume();
             DrainRelay();
         }) { IsBackground = true };
-        var publisher = new Thread(() => publishResult = KernelEventFlagCompatExports.KernelSetEventFlag(publisherContext))
-            { IsBackground = true };
+        // Upstream's flag waiter writes its result pattern in TryWake, which the publisher runs under the scheduler
+        // gate. The fork's writes it in Resume, on the waiting thread; the publisher runs that resume under the same
+        // gate, so the result write still needs the render worker while the scheduler gate is held.
+        var publisher = new Thread(() =>
+        {
+            lock (gate)
+            {
+                publishResult = KernelEventFlagCompatExports.KernelSetEventFlag(publisherContext);
+                flagResult = flagWaiter!.Resume();
+            }
+        }) { IsBackground = true };
         var previousScheduler = GuestThreadExecution.Scheduler;
         var rendererStarted = false;
         GuestClockHold.Pause();
@@ -427,7 +437,8 @@ public sealed class KernelEventQueueWaiterLifetimeTests
                 Assert.True(GuestThreadExecution.TryConsumeCurrentThreadBlock(out _, out _, out var captured,
                     out var key, out var waiter, out var deadline));
                 Assert.True(captured);
-                backend.AttachBlockedWaiter(flagThread, Assert.IsAssignableFrom<IGuestThreadBlockWaiter>(waiter), deadline, key);
+                flagWaiter = Assert.IsAssignableFrom<IGuestThreadBlockWaiter>(waiter);
+                backend.AttachBlockedWaiter(flagThread, flagWaiter, deadline, key);
             }
             finally
             {
@@ -448,6 +459,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             Assert.True(renderer.Join(2000), "Clock release blocked the render worker while the result write needed it.");
             Assert.True(publisher.Join(3000));
             Assert.Equal(0, publishResult);
+            Assert.Equal(0, flagResult);
             Assert.Equal(1UL, ReadUInt64(memory, resultAddress));
             Assert.True(SpinWait.SpinUntil(() =>
             {
@@ -514,7 +526,6 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         Assert.True(ctx.TryWriteUInt32(TimeoutAddress, 5_000_000));
         Assert.True(ctx.TryWriteUInt32(OutCountAddress, uint.MaxValue));
         SetWaitArguments(ctx, handle, TimeoutAddress);
-        var (state, signalField) = ExtendedWaitSignal(handle);
         int result = -1;
         long published = 0, returned = 0;
         var host = new Thread(() =>
@@ -528,11 +539,14 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             host.Start();
             Assert.True(SpinWait.SpinUntil(() => ReadUInt32(memory, OutCountAddress) == 0 &&
                 host.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 5000));
-            TaskCompletionSource? signal = null;
-            Assert.True(SpinWait.SpinUntil(() => (signal = (TaskCompletionSource?)signalField.GetValue(state)) is not null, 2000));
+            // Upstream's host wait leaves its first phase for the extended (signal) wait within 100 ms of a hold;
+            // the fork's stays parked on the queue monitor until its host deadline, then extends on the same monitor,
+            // which every publication pulses. Parked there stands for upstream's non-null ExtendedWaitSignal, and
+            // the parked count dropping stands for that signal completing.
+            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 1, 2000));
             published = Stopwatch.GetTimestamp();
             Assert.True(KernelEventQueueCompatExports.TriggerDisplayEvent(handle, 0x40, -13, 0, 0));
-            await signal!.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 0, 1000));
             Assert.True(host.Join(5000));
             Assert.InRange(Stopwatch.GetElapsedTime(published, returned), TimeSpan.Zero, TimeSpan.FromMilliseconds(75));
             Assert.Equal(0, result);
@@ -559,12 +573,11 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         Assert.True(ctx.TryWriteUInt32(TimeoutAddress, 1000));
         SetWaitArguments(ctx, handle, TimeoutAddress);
         ctx[CpuRegister.Rsi] = BaseAddress + 0x2000;
-        var (state, signalField) = ExtendedWaitSignal(handle);
         GuestClockHold.Pause();
         try
         {
             var wait = Task.Run(() => KernelEventQueueCompatExports.KernelWaitEqueue(ctx));
-            Assert.True(SpinWait.SpinUntil(() => signalField.GetValue(state) is not null, 5000));
+            Assert.True(SpinWait.SpinUntil(() => HeldHostWaiters(handle) == 1, 5000));
             if (delete)
             {
                 admin[CpuRegister.Rdi] = handle;
@@ -593,21 +606,20 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         var second = new CpuContext(memory, Generation.Gen5);
         KernelWaitParityTests.SetWait(first, handle, BaseAddress + 0x400, BaseAddress + 0x500, 10_000);
         KernelWaitParityTests.SetWait(second, handle, BaseAddress + 0x600, BaseAddress + 0x700, 300_000);
-        var (state, signal) = ExtendedWaitSignal(handle);
-        var count = state.GetType().GetField("ExtendedWaiters")!;
         GuestClockHold.Pause();
         try
         {
             var shortWait = Task.Run(() => KernelEventQueueCompatExports.KernelWaitEqueue(first));
             var longWait = Task.Run(() => KernelEventQueueCompatExports.KernelWaitEqueue(second));
-            Assert.True(SpinWait.SpinUntil(() => (int)count.GetValue(state)! == 2 && signal.GetValue(state) is not null, 5000));
+            Assert.True(SpinWait.SpinUntil(() => HeldHostWaiters(handle) == 2, 5000));
             GuestClockHold.Resume();
             Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, await shortWait.WaitAsync(TimeSpan.FromSeconds(2)));
-            Assert.NotNull(signal.GetValue(state));
+            // Upstream: the shared ExtendedWaitSignal outlives the waiter that timed out.
+            Assert.Equal(1, HeldHostWaiters(handle));
             Assert.True(KernelEventQueueCompatExports.TriggerDisplayEvent(handle, 0x40, -13, 0, 0));
             Assert.Equal(0, await longWait.WaitAsync(TimeSpan.FromSeconds(2)));
             Assert.Equal(0x40UL, ReadUInt64(memory, BaseAddress + 0x600));
-            Assert.Null(signal.GetValue(state));
+            Assert.Equal(0, HeldHostWaiters(handle));
         }
         finally
         {
@@ -630,10 +642,8 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         var (memory, ctx, handle) = CreateEqueue();
         using var backend = new DirectExecutionBackend(new ModuleManager());
         var schedulerGate = typeof(DirectExecutionBackend).GetField("_guestThreadGate", instance)!.GetValue(backend)!;
-        var queueGate = typeof(KernelEventQueueCompatExports).GetField("_eventQueueGate",
-            BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
-        var hasPending = typeof(KernelEventQueueCompatExports).GetMethod("HasPendingEventsLocked",
-            BindingFlags.Static | BindingFlags.NonPublic)!.CreateDelegate<Func<ulong, bool>>();
+        // The fork publishes (and deletes) under the queue's own gate, upstream under _eventQueueGate.
+        var (queueGate, hasPending, deleted) = KernelEventQueueCompatExports.QueueProbeForTest(handle)!.Value;
         var originalScheduler = GuestThreadExecution.Scheduler;
         GuestThreadExecution.Scheduler = backend;
         GuestClockHold.Pause();
@@ -658,7 +668,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
                 Assert.True(SpinWait.SpinUntil(() =>
                 {
                     lock (queueGate)
-                        return delete ? !KernelEventQueueCompatExports.IsValidEqueue(handle) : hasPending(handle);
+                        return delete ? deleted() : hasPending();
                 }, 5000));
                 GuestClockHold.Resume();
                 Assert.True(SpinWait.SpinUntil(() => waiter.RemainingTimeoutTicks(GuestClockHold.Generation) == 0, 5000));
@@ -701,9 +711,6 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         KernelWaitParityTests.SetWait(hostContext, handle, hostEvents, hostCount, 5_000_000);
         using var backend = new DirectExecutionBackend(new ModuleManager());
         var schedulerGate = typeof(DirectExecutionBackend).GetField("_guestThreadGate", instance)!.GetValue(backend)!;
-        var queueGate = typeof(KernelEventQueueCompatExports).GetField("_eventQueueGate",
-            BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
-        var (queue, signal) = ExtendedWaitSignal(handle);
         var hostResult = -1;
         var publishResult = -1;
         var host = new Thread(() => hostResult = generation == Generation.Gen4
@@ -733,17 +740,19 @@ public sealed class KernelEventQueueWaiterLifetimeTests
 
             GuestThreadExecution.Scheduler = backend;
             host.Start();
-            Assert.True(SpinWait.SpinUntil(() =>
-            {
-                lock (queueGate) return signal.GetValue(queue) is not null;
-            }, 2000));
+            // Upstream waits for its extended-wait signal; the fork's host waiter is parked on the queue monitor
+            // (see DisplayPublicationNotifiesExtendedHostWait).
+            Assert.True(SpinWait.SpinUntil(() => ParkedHostWaiters(handle) == 1, 2000));
             GuestClockHold.Resume();
             clockHeld = false;
 
             lock (schedulerGate)
             {
                 publisher.Start();
-                Assert.True(SpinWait.SpinUntil(() => publisher.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 2000));
+                // The publisher blocks in its scheduler wake. Without a cooperative waiter (delete) the fork's
+                // publication skips the scheduler (Kqueue.BlockedWaiters == 0) and finishes instead.
+                Assert.True(SpinWait.SpinUntil(() => publisher.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin) ||
+                    (waiter is null && !publisher.IsAlive), 2000));
                 Assert.True(host.Join(1000), "The host waiter remained parked after publication.");
             }
 
@@ -769,13 +778,11 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         }
     }
 
-    private static (object State, FieldInfo Signal) ExtendedWaitSignal(ulong handle)
-    {
-        var queues = (IDictionary)typeof(KernelEventQueueCompatExports).GetField("_eventQueues",
-            BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
-        var state = queues[handle]!;
-        return (state, state.GetType().GetField("ExtendedWaitSignal")!);
-    }
+    // Upstream reads EventQueueState.ExtendedWaitSignal (non-null while a host waiter is in its hold-extended wait)
+    // and ExtendedWaiters. The fork's host wait parks on the queue monitor and counts its waiters instead.
+    private static int HeldHostWaiters(ulong handle) => KernelEventQueueCompatExports.HostWaiterCountsForTest(handle).Held;
+
+    private static int ParkedHostWaiters(ulong handle) => KernelEventQueueCompatExports.HostWaiterCountsForTest(handle).Parked;
 
     private static void EnqueueUserEvent(ulong handle) =>
         Assert.True(KernelEventQueueCompatExports.EnqueueEvent(handle, new(23,

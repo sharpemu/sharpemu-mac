@@ -109,6 +109,75 @@ public sealed class AgcCommandBufferConcurrencyTests
         Assert.NotEqual(0ul, foreign[CpuRegister.Rax]);
     }
 
+    // The native packet stubs append in guest context and never reach the writer table: a buffer that thread A writes
+    // only through them has no writer there (or a stale one naming B), so a marker from thread B would reserve space at
+    // the cursor A is about to store past. The stub's writer record (AgcExports.NoteNativeWriter is what the emitted
+    // code does) makes the marker refuse, as it does for an export writer, and an ordinary export still takes over.
+    [Fact]
+    public void PushMarker_FromAnotherThread_IsSkippedOnABufferANativeStubWroteLast()
+    {
+        // A buffer address no other test uses: the stub record table is process-wide.
+        const ulong stubBuffer = BaseAddress + 0x340;
+        const ulong threadA = 0x7000_0000_A000;
+        const ulong threadB = 0x7000_0000_B000;
+        var memory = new FakeCpuMemory(BaseAddress, 0x10000);
+        WriteUInt64(memory, stubBuffer + 0x10, PacketAddress);
+        WriteUInt64(memory, stubBuffer + 0x18, PacketAddress + 0x400);
+        Assert.True(memory.TryWrite(MarkerStringAddress, Encoding.ASCII.GetBytes("marker\0")));
+        var current = threadB;
+        AgcExports.SetNativeWriterIdentity(() => current);
+        try
+        {
+            var a = new CpuContext(memory, Generation.Gen5);
+            var b = new CpuContext(memory, Generation.Gen5);
+
+            // No export has written the buffer: A's stub appended a packet (cursor moved, record made).
+            WriteUInt64(memory, stubBuffer + 0x10, PacketAddress + 0x10);
+            AgcExports.NoteNativeWriter(stubBuffer, threadA);
+            current = threadB;
+            Assert.Equal(0ul, PushMarker(b, stubBuffer));
+            Assert.Equal(PacketAddress + 0x10, ReadUInt64(memory, stubBuffer + 0x10));
+
+            // A's own marker is written.
+            current = threadA;
+            Assert.Equal(PacketAddress + 0x10, PushMarker(a, stubBuffer));
+            var cursor = ReadUInt64(memory, stubBuffer + 0x10);
+
+            // B takes the buffer over with an ordinary export (the record is dropped): B's markers are written.
+            current = threadB;
+            b[CpuRegister.Rdi] = stubBuffer;
+            b[CpuRegister.Rsi] = 0x17;
+            b[CpuRegister.Rdx] = 0;
+            AgcExports.DcbEventWrite(b);
+            Assert.Equal(cursor, b[CpuRegister.Rax]);
+            cursor += PacketBytes;
+            Assert.Equal(cursor, PushMarker(b, stubBuffer));
+            cursor = ReadUInt64(memory, stubBuffer + 0x10);
+
+            // The writer table still names B, but A took the buffer back through its stub: B's marker is skipped.
+            WriteUInt64(memory, stubBuffer + 0x10, cursor + 0x14);
+            AgcExports.NoteNativeWriter(stubBuffer, threadA);
+            current = threadB;
+            Assert.Equal(0ul, PushMarker(b, stubBuffer));
+            b[CpuRegister.Rdi] = stubBuffer;
+            AgcExports.DcbPopMarker(b);
+            Assert.Equal(0ul, b[CpuRegister.Rax]);
+            Assert.Equal(cursor + 0x14, ReadUInt64(memory, stubBuffer + 0x10));
+        }
+        finally
+        {
+            AgcExports.SetNativeWriterIdentity(null);
+        }
+    }
+
+    private static ulong PushMarker(CpuContext ctx, ulong buffer)
+    {
+        ctx[CpuRegister.Rdi] = buffer;
+        ctx[CpuRegister.Rsi] = MarkerStringAddress;
+        AgcExports.DcbPushMarker(ctx);
+        return ctx[CpuRegister.Rax];
+    }
+
     private static uint ReadUInt32(FakeCpuMemory memory, ulong address)
     {
         Span<byte> buffer = stackalloc byte[4];
