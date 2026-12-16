@@ -698,9 +698,32 @@ internal sealed partial class MetalRenderHost
     // [METAL-V2][WARN] line of each one.
     internal long DirectTextureNullBindings;
 
-    // One warning per distinct shader, image slot and descriptor, with no total cap (upstream's ReportSkippedTexture).
+    // One warning per distinct shader, image slot and descriptor (upstream's ReportSkippedTexture), up to a total cap:
+    // garbage T#s that vary per frame would otherwise grow the set for the whole session. Past the cap the bindings are
+    // still counted (DirectTextureNullBindings) and one line says the warnings stopped.
+    internal const int SkippedTextureWarningCap = 4096;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Image, string Words), byte>
         _skippedTextureWarnings = new();
+
+    // Whether a key is new and under the cap (then it is kept). Static for tests, with their own set.
+    internal static bool TakeBoundedWarning<TKey>(
+        System.Collections.Concurrent.ConcurrentDictionary<TKey, byte> seen, TKey key, int cap) where TKey : notnull
+    {
+        if (seen.ContainsKey(key))
+        {
+            return false;
+        }
+
+        if (seen.Count >= cap)
+        {
+            MetalV2Diagnostics.WarnOnce(
+                $"bounded-warnings:{typeof(TKey).Name}:{cap}",
+                $"More than {cap} distinct null direct texture descriptors: further ones are counted, not printed.");
+            return false;
+        }
+
+        return seen.TryAdd(key, 0);
+    }
 
     // A direct binding is held to the rule the bindless heap applies (RejectInvalidDescriptors): the console reads a T#
     // only when an image instruction runs, and games leave words that describe no texture in slots their shaders skip.
@@ -726,7 +749,7 @@ internal sealed partial class MetalRenderHost
             }
 
             var text = string.Join(",", words.Select(static word => word.ToString("X8")));
-            if (_skippedTextureWarnings.TryAdd((hash, index, text), 0))
+            if (TakeBoundedWarning(_skippedTextureWarnings, (hash, index, text), SkippedTextureWarningCap))
             {
                 Console.Error.WriteLine(
                     $"[METAL-V2][WARN] Texture descriptor that describes no texture binds as null: hash=0x{hash:X16} " +
