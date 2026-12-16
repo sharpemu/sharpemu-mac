@@ -2134,7 +2134,10 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                 : HostPageProtection.NoAccess;
     }
 
-    public void Clear()
+    public void Clear() => Clear(holdSplitArena: true);
+
+    // Dispose clears without holding the split arena again: the backing's owner goes next.
+    private void Clear(bool holdSplitArena)
     {
         lock (_guestAllocationGate)
         {
@@ -2174,6 +2177,11 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                     if (_ownsStartupAddressReservations)
                         _fixedGranuleReservationBases.Add(WindowsGuestAddressReservation.ImageStart);
                     _backedSpace?.ReleaseAddressRanges();
+                    if (holdSplitArena)
+                    {
+                        HoldSplitArenaAfterClear();
+                    }
+
                     _regions.Clear();
                     _allocationGaps.Clear();
                     _pageProtections.Clear();
@@ -3763,7 +3771,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     {
         if (!_disposed)
         {
-            Clear();
+            Clear(holdSplitArena: false);
             _backedSpace?.Dispose();
             _backedSpace = null;
             if (_ownsStartupAddressReservations && !_hostMemory.Free(WindowsGuestAddressReservation.ImageStart))
