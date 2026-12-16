@@ -273,17 +273,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ResourceSlotIdentifier result;
         bool scanDcc;
         long imageWriteSequence;
+        long[]? layerWrites;
         // One hold for the lookup and the DCC metadata the request brings: a texture
         // binding takes the lock once, and only a DCC slice scan takes it again.
         using (var held = _lock.Hold())
         {
             result = LookUpImageLocked(ref request, exactFormat);
-            scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence);
+            scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence, out layerWrites);
         }
 
         if (scanDcc)
         {
-            MaterializeDccClear(result, in request, metadataBaseLayer, imageWriteSequence);
+            MaterializeDccClear(result, in request, metadataBaseLayer, imageWriteSequence, layerWrites);
         }
 
         return result;
@@ -1585,6 +1586,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             NoteRefusedRewrite(image, whole: false);
             image.Uses.Storage = true;
             image.MarkGpuModified();
+            image.NoteLayerWrite(request.View.BaseLayer, Math.Max(request.View.LayerCount, 1));
             NoteLinearGpuWrite(image);
             image.GpuWriteSerial = _owner.CurrentSerial;
             image.NoteUse(image.GpuWriteSerial);
@@ -1758,7 +1760,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     _owner.HasPendingGpuWrite(metadataAddress + sliceSize * layer, sliceSize) ||
                     !TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code) ||
                     !PackedClearValue.TryDecodeDccColor(
-                        view.Format, code * 0x01010101u, description.Metadata,
+                        request.ColorMetadataFormat, code * 0x01010101u, description.Metadata,
                         allowClearToRegister: false, out clear))
                 {
                     continue;
@@ -1773,7 +1775,29 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 }
             }
 
-            ClearImageRange(imageIdentifier, view.Format, new SubresourceRange(view.BaseLevel, 1, layer, 1), in clear);
+            // The late rule of DecideDccClear: keys a host fill wrote stand for the layer as it was then; a layer the GPU
+            // wrote after the fill keeps that write, and the keys are consumed without the clear.
+            if (_dccKeyFills.Count != 0 && sliceSize != 0)
+            {
+                var sliceAddress = metadataAddress + sliceSize * layer;
+                var keys = _dccKeyFills.Newest(sliceAddress, sliceSize);
+                if (keys >= 0)
+                {
+                    _dccKeyFills.Forget(sliceAddress, sliceSize);
+                    if (image.LayerWriteSequence(layer) > keys)
+                    {
+                        Interlocked.Increment(ref _dccLateClearsSkipped);
+                        if (tracked)
+                        {
+                            SetMetadataSliceLocked(metadataAddress, layer, false);
+                        }
+
+                        continue;
+                    }
+                }
+            }
+
+            ClearImageRange(imageIdentifier, request.ColorMetadataFormat, new SubresourceRange(view.BaseLevel, 1, layer, 1), in clear);
             Interlocked.Increment(ref _sampledDccClears);
             if (tracked)
             {
@@ -1888,11 +1912,45 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.MarkGpuModified();
         }
 
+        image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
         image.NoteUse(image.GpuWriteSerial);
         return image.GetOrCreateView(request.View);
     }
+
+    /// <summary>
+    /// A depth bind acquired as read-only (<see cref="AcquireDepthTargetView"/> with writes false) that loads the clear
+    /// its HTile state holds, which the acquisition itself registered: the load writes the surface, so the image takes
+    /// ownership of its bytes and is GPU-modified as after a writing bind (upstream GuestImageCache.MarkDepthTargetCleared).
+    /// </summary>
+    public void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    {
+        using var held = _lock.Hold();
+        if (_slots.TryGet(imageIdentifier) is not { } image)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _readOnlyDepthClearLoads);
+        WatchImage(imageIdentifier);
+        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "depth-clear-load");
+        RefreshFromGuest(image);
+        MapSparseLayers(image, request.View.BaseLayer, request.View.LayerCount);
+        image.MarkGpuModified();
+        image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
+        NoteLinearGpuWrite(image);
+        image.GpuWriteSerial = _owner.CurrentSerial;
+    }
+
+    private long _readOnlyDepthClearLoads;
+    private long _movedStencilPlanes;
+
+    /// <summary>Depth binds that moved the image's stencil plane (AcquireDepthTargetView).</summary>
+    public long TakeMovedStencilPlanes() => Interlocked.Exchange(ref _movedStencilPlanes, 0);
+
+    /// <summary>Read-only depth binds that loaded an HTile clear their acquisition registered (MarkDepthTargetCleared).</summary>
+    public long TakeReadOnlyDepthClearLoads() => Interlocked.Exchange(ref _readOnlyDepthClearLoads, 0);
 
     /// <param name="writes">
     /// False when the pass only tests against the target: no depth or stencil write and
@@ -1930,6 +1988,20 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var stencil = request.Description.HasStencil
             ? ImageStencilPlane(in image.Description, in request.Description)
             : default;
+        // The surface bound again with its stencil plane somewhere else (upstream 8b5ac76eb, DetachMovedStencilPlane): the
+        // stencil the GPU wrote belongs to the former plane, so it goes there before the image takes the other plane, and
+        // the image then loads the new plane's bytes (below) instead of writing its old stencil over them.
+        var stencilMoved = request.Description.HasStencil && image.Description.HasStencil &&
+            ImageDescription.IsValidRange(image.Description.Stencil) && stencil != image.Description.Stencil;
+        if (stencilMoved)
+        {
+            Interlocked.Increment(ref _movedStencilPlanes);
+            if (image.IsGpuModified)
+            {
+                WriteBackToGuest(image, MetalWritebackCause.ImageOverlap);
+            }
+        }
+
         SynchronizeAliases(
             imageIdentifier, takesGpuOwnership: writes, keepsDepthPlane: stencilOnly, role: writes ? "depth" : "depth-read");
         // Only a target the pass writes can be one it clears. The refresh reads the
@@ -1968,6 +2040,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         if (request.Description.HasStencil)
         {
             image.Description.Stencil = stencil;
+            if (stencilMoved)
+            {
+                image.BindingVersion++;
+                // Another plane's memory is this image's now: the foreign-plane memos (NoForeignStencilVersion) of
+                // images over either plane are stale.
+                _stencilOwnersVersion++;
+                image.MarkCpuDirty(MetalImageDirtyCause.Invalidated);
+                RefreshFromGuest(image);
+            }
         }
 
         if (defer)
@@ -1990,6 +2071,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 image.MarkGpuModified(depthPlaneChanged: !stencilOnly);
             }
 
+            image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
             NoteLinearGpuWrite(image);
             image.GpuWriteSerial = _owner.CurrentSerial;
         }

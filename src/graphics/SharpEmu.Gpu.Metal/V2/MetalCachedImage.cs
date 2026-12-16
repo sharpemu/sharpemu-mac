@@ -1008,6 +1008,44 @@ internal sealed class MetalCachedImage : IDisposable
         Epochs?.NoteBindingChanged();
     }
 
+    // The GPU write order per layer of an array image (upstream CachedImage.LayerWriteSequence): a write that names its
+    // layers (NoteLayerWrite) dates those alone, every other write dates the whole image. A host-filled DCC key's clear
+    // is late for a layer written after the fill (MetalImageCache.Tracking.cs, _dccKeyFills).
+    private long _wholeWriteSequence;
+    private long _priorWholeWriteSequence;
+    private long[]? _layerWriteSequences;
+
+    /// <summary>The newest GPU write sequence of any image so far.</summary>
+    internal static long CurrentGpuWriteSequence => Interlocked.Read(ref _gpuWriteCounter);
+
+    /// <summary>The sequence of the newest GPU write that reached this layer.</summary>
+    public long LayerWriteSequence(uint layer) =>
+        _layerWriteSequences is { } layers && layer < layers.Length
+            ? Math.Max(_wholeWriteSequence, layers[layer])
+            : _wholeWriteSequence;
+
+    /// <summary>
+    /// The GPU write just marked (<see cref="MarkGpuModified(bool)"/>) reached only these layers. A volume, a
+    /// single-layer image or a range covering every layer stays a whole-image write.
+    /// </summary>
+    public void NoteLayerWrite(uint firstLayer, uint layerCount)
+    {
+        var layers = Description.IsVolume ? 1u : Description.TransferLayers;
+        if (layers <= 1 || layerCount == 0 || firstLayer >= layers || (firstLayer == 0 && layerCount >= layers) ||
+            _wholeWriteSequence != GpuWriteSequence)
+        {
+            return;
+        }
+
+        _wholeWriteSequence = _priorWholeWriteSequence;
+        _layerWriteSequences ??= new long[layers];
+        var end = Math.Min(layers, firstLayer + layerCount);
+        for (var layer = firstLayer; layer < end; layer++)
+        {
+            _layerWriteSequences[layer] = GpuWriteSequence;
+        }
+    }
+
     /// <param name="depthPlaneChanged">
     /// False for a depth-stencil target the GPU writes only the stencil of.
     /// </param>
@@ -1061,6 +1099,8 @@ internal sealed class MetalCachedImage : IDisposable
 
         _publishedCount = 0;
         GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+        _priorWholeWriteSequence = _wholeWriteSequence;
+        _wholeWriteSequence = GpuWriteSequence;
         if (!wasModified)
         {
             BindingVersion++;

@@ -119,9 +119,12 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
 
         public readonly List<SubresourceRange> ClearRanges = [];
 
+        public GpuClearColor LastClear;
+
         public void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color)
         {
             Clears++;
+            LastClear = color;
             ClearRanges.Add(range);
         }
 

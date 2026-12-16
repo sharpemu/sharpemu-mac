@@ -9,7 +9,8 @@ namespace SharpEmu.Libs.Gpu.Images;
 // GPU write sequence current when its fill wrote it. A newer fill replaces the part of a range it covers, and consumed,
 // rewritten or unmapped keys leave, so the set holds only keys still outstanding on live surfaces. The image cache lock
 // serializes every call but MayTouchPages, which reads the pages of the live records from a snapshot each change publishes.
-internal sealed class DccKeyFillRanges
+// Public for the Metal image cache, which keeps the same records (no InternalsVisibleTo reaches it).
+public sealed class DccKeyFillRanges
 {
     private readonly SortedList<ulong, (ulong End, long Sequence)> _ranges = new();
     private (ulong First, ulong End)[] _pages = [];
