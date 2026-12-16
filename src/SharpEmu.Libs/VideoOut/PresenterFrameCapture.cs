@@ -11,8 +11,11 @@ namespace SharpEmu.Libs.VideoOut;
 public interface IPresenterFrameCapture
 {
     /// <summary>
-    /// Reads back the next presented frame (with the overlay as shown) and calls <paramref name="callback"/> once
-    /// with it, or with null when it cannot be read; a callback added twice is called once per addition.
+    /// Reads back the next presented frame, as scaled into the window, and calls <paramref name="callback"/> once
+    /// with it, or with null when it cannot be read; a callback added twice is called once per addition. As upstream's
+    /// Vulkan presenter copies the frame before it draws its overlays, the frame carries the guest's image only: no
+    /// overlay layer (notices, the menu) and no performance overlay. A frame shown as HDR carries the PQ code values with
+    /// <see cref="CapturedFrame.IsHdr"/> set and the SDR white level in units of 80 nits.
     /// </summary>
     void RequestFrameCapture(Action<CapturedFrame?> callback);
 
@@ -24,6 +27,15 @@ public interface IPresenterFrameCapture
     /// is called with null.
     /// </summary>
     void ShowPausedFrame(PausedFrame? frame);
+}
+
+/// <summary>
+/// A presenter that can record a GPU trace of its next frames (upstream's F12 RenderDoc capture; a Metal GPU trace
+/// document on macOS). Implemented by the presenter service that also implements <see cref="IPresenterFrameCapture"/>.
+/// </summary>
+public interface IPresenterGpuCapture
+{
+    void RequestGpuCapture();
 }
 
 /// <summary>
@@ -63,6 +75,50 @@ public static class PresenterFrameCapture
     }
 
     public static void CancelFrameCapture(Action<CapturedFrame?> callback) => Service?.CancelFrameCapture(callback);
+
+    /// <summary>Refused GPU capture requests (no presenter that records GPU traces).</summary>
+    public static long GpuCapturesRefused;
+
+    /// <summary>Capture callbacks that threw (each is reported; the others still run).</summary>
+    public static long CallbacksFailed;
+
+    /// <summary>
+    /// Answers every callback of <paramref name="callbacks"/> one by one: one that throws is reported and counted, and the
+    /// others (a screenshot waiting with the menu) still get the frame; the exception does not reach the caller's loop.
+    /// </summary>
+    public static void InvokeEach(Action<CapturedFrame?>? callbacks, CapturedFrame? frame, string who)
+    {
+        if (callbacks is null)
+        {
+            return;
+        }
+
+        foreach (var callback in callbacks.GetInvocationList())
+        {
+            try
+            {
+                ((Action<CapturedFrame?>)callback)(frame);
+            }
+            catch (Exception exception)
+            {
+                Interlocked.Increment(ref CallbacksFailed);
+                Console.Error.WriteLine($"[LOADER][ERROR] capture_callback.failed ({who}): {exception}");
+            }
+        }
+    }
+
+    /// <summary>The capture key: a GPU trace of the next frames, where the presenter can record one.</summary>
+    public static void RequestGpuCapture()
+    {
+        if (Service is IPresenterGpuCapture gpu)
+        {
+            gpu.RequestGpuCapture();
+            return;
+        }
+
+        Interlocked.Increment(ref GpuCapturesRefused);
+        Console.Error.WriteLine("[LOADER][WARN] gpu_capture.refused: this presenter cannot record a GPU trace.");
+    }
 
     public static void ShowPausedFrame(PausedFrame? frame)
     {

@@ -24,6 +24,11 @@ internal sealed class SplitOverlayLayerSender : IDisposable
     // Wakes now and then even without a change signal, so a missed one costs a delay, not a stuck layer.
     private static readonly TimeSpan IdleWake = TimeSpan.FromMilliseconds(250);
 
+    // While a system layer shows (a banner slides and times out, the menu animates) without telling the registry, the
+    // layers are looked at every frame: a slide is sent as moves, a timeout as a hide.
+    private static readonly TimeSpan AnimationWake = TimeSpan.FromMilliseconds(16);
+    private volatile bool _animating;
+
     private readonly SplitWriter _writer;
     private readonly Func<bool> _alive;
     private readonly AutoResetEvent _wake = new(false);
@@ -91,7 +96,7 @@ internal sealed class SplitOverlayLayerSender : IDisposable
                 Console.Error.WriteLine($"[GPU-SPLIT][ERROR] An overlay layer could not be painted: {exception}");
             }
 
-            _ = _wake.WaitOne(IdleWake);
+            _ = _wake.WaitOne(_animating ? AnimationWake : IdleWake);
         }
     }
 
@@ -110,11 +115,27 @@ internal sealed class SplitOverlayLayerSender : IDisposable
         {
             _frames.Clear();
             _painter.Collect(width, height, _frames);
+            _animating = _frames.Exists(static frame => frame.IsSystem);
             foreach (var frame in _frames)
             {
-                if (_sent.TryGetValue(frame.Id, out var sent) && ReferenceEquals(sent, frame))
+                if (_sent.TryGetValue(frame.Id, out var sent))
                 {
-                    continue;
+                    if (ReferenceEquals(sent, frame))
+                    {
+                        continue;
+                    }
+
+                    if (ReferenceEquals(sent.Pixels, frame.Pixels) && sent.Revision == frame.Revision &&
+                        sent.SurfaceWidth == frame.SurfaceWidth && sent.SurfaceHeight == frame.SurfaceHeight)
+                    {
+                        if (sent.HorizontalOffset != frame.HorizontalOffset && !SendMove(frame))
+                        {
+                            return;
+                        }
+
+                        _sent[frame.Id] = frame;
+                        continue;
+                    }
                 }
 
                 if (!Send(frame))
@@ -127,7 +148,7 @@ internal sealed class SplitOverlayLayerSender : IDisposable
 
             foreach (var id in _sent.Keys.Where(id => !_frames.Exists(frame => frame.Id == id)).ToList())
             {
-                var hide = new OverlayLayerMessage { Id = (uint)id, Visible = 0 };
+                var hide = new OverlayLayerMessage { Id = (uint)id, Visible = OverlayLayerVisibility.Hidden };
                 if (!_writer.Write(GpuRemoteMessage.OverlayLayer, in hide))
                 {
                     return;
@@ -150,7 +171,7 @@ internal sealed class SplitOverlayLayerSender : IDisposable
                 var header = new OverlayLayerMessage
                 {
                     Id = (uint)frame.Id,
-                    Visible = 1,
+                    Visible = OverlayLayerVisibility.Painted,
                     Revision = frame.Revision,
                     SurfaceWidth = (uint)frame.SurfaceWidth,
                     SurfaceHeight = (uint)frame.SurfaceHeight,
@@ -160,6 +181,8 @@ internal sealed class SplitOverlayLayerSender : IDisposable
                     Height = (uint)frame.Height,
                     TotalBytes = (uint)frame.Pixels.Length,
                     Offset = (uint)offset,
+                    Order = frame.Order,
+                    HorizontalOffset = frame.HorizontalOffset,
                 };
                 if (!_writer.Write(GpuRemoteMessage.OverlayLayer, in header, frame.Pixels.AsSpan(offset, length)))
                 {
@@ -170,6 +193,32 @@ internal sealed class SplitOverlayLayerSender : IDisposable
             }
         }
 
+        return true;
+    }
+
+    // A layer B holds moved: no pixels cross again.
+    private bool SendMove(OverlayLayerFrame frame)
+    {
+        var move = new OverlayLayerMessage
+        {
+            Id = (uint)frame.Id,
+            Visible = OverlayLayerVisibility.Moved,
+            Revision = frame.Revision,
+            SurfaceWidth = (uint)frame.SurfaceWidth,
+            SurfaceHeight = (uint)frame.SurfaceHeight,
+            Left = frame.Left,
+            Top = frame.Top,
+            Width = (uint)frame.Width,
+            Height = (uint)frame.Height,
+            Order = frame.Order,
+            HorizontalOffset = frame.HorizontalOffset,
+        };
+        if (!_writer.Write(GpuRemoteMessage.OverlayLayer, in move))
+        {
+            return false;
+        }
+
+        RecordsSent++;
         return true;
     }
 
