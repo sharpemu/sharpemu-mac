@@ -34,6 +34,9 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
         _device = device;
     }
 
+    /// <summary>Layer textures held for the next pass (tests).</summary>
+    internal int CachedTextures => _textures.Count;
+
     /// <summary>Layers drawn by the last <see cref="Encode"/>.</summary>
     public int DrawnLayers { get; private set; }
 
@@ -43,13 +46,14 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
     /// another size (a resize the painting side has not caught up with) is skipped until its repaint.
     /// </summary>
     public unsafe bool Encode(
-        nint encoder, IReadOnlyList<OverlayLayerFrame> frames, int surfaceWidth, int surfaceHeight, bool hdr, double headroom)
+        nint encoder, IReadOnlyList<OverlayLayerFrame> frames, int surfaceWidth, int surfaceHeight, bool hdr, double headroom,
+        bool systemOnly = false)
     {
         DrawnLayers = 0;
         _drawn.Clear();
         if (frames.Count == 0 || surfaceWidth < 1 || surfaceHeight < 1 || !EnsurePipelines())
         {
-            ReleaseUndrawn();
+            ReleaseUndrawn(systemOnly);
             return false;
         }
 
@@ -60,8 +64,20 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
             {
                 if (frame.SurfaceWidth == surfaceWidth && frame.SurfaceHeight == surfaceHeight)
                 {
-                    Refuse($"layer {frame.Id} at {frame.Left},{frame.Top} {frame.Width}x{frame.Height} reaches past the " +
-                        $"{surfaceWidth}x{surfaceHeight} surface it was painted for");
+                    if (frame.VisibleColumns(surfaceWidth).Width > 0 || frame.HorizontalOffset == 0)
+                    {
+                        Refuse($"layer {frame.Id} at {frame.Left},{frame.Top} {frame.Width}x{frame.Height} reaches past the " +
+                            $"{surfaceWidth}x{surfaceHeight} surface it was painted for");
+                    }
+                    else
+                    {
+                        // Slid all the way off the surface (a banner at the end of its slide): nothing to draw, the
+                        // texture is kept for its way back.
+                        if (_textures.ContainsKey(frame.Id))
+                        {
+                            _drawn.Add(frame.Id);
+                        }
+                    }
                 }
 
                 continue;
@@ -89,12 +105,15 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
                 bound = true;
             }
 
+            // The viewport is the whole layer where it is drawn now (it may start left of or end right of the surface
+            // while it slides); the scissor keeps the part on the surface, so a sliding layer is clipped, not dropped.
+            var (visibleX, visibleWidth) = frame.VisibleColumns(surfaceWidth);
             MetalNative.SendVoidViewport(
                 encoder,
                 MetalNative.Selector("setViewport:"),
                 new MtlViewport
                 {
-                    OriginX = frame.Left,
+                    OriginX = frame.DrawLeft,
                     OriginY = frame.Top,
                     Width = frame.Width,
                     Height = frame.Height,
@@ -106,9 +125,9 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
                 MetalNative.Selector("setScissorRect:"),
                 new MtlScissorRect
                 {
-                    X = (nuint)frame.Left,
+                    X = (nuint)visibleX,
                     Y = (nuint)frame.Top,
-                    Width = (nuint)frame.Width,
+                    Width = (nuint)visibleWidth,
                     Height = (nuint)frame.Height,
                 });
             MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setFragmentTexture:atIndex:"), texture, 0);
@@ -131,13 +150,15 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
                 new MtlScissorRect { Width = (nuint)surfaceWidth, Height = (nuint)surfaceHeight });
         }
 
-        ReleaseUndrawn();
+        ReleaseUndrawn(systemOnly);
         return DrawnLayers != 0;
     }
 
     private unsafe nint TextureFor(OverlayLayerFrame frame)
     {
-        if (_textures.TryGetValue(frame.Id, out var cached) && ReferenceEquals(cached.Frame, frame))
+        // Keyed by the layer's stable id; a frame that only moved shares its pixels and keeps its texture.
+        if (_textures.TryGetValue(frame.Id, out var cached) && ReferenceEquals(cached.Frame.Pixels, frame.Pixels) &&
+            cached.Frame.Width == frame.Width && cached.Frame.Height == frame.Height)
         {
             return cached.Texture;
         }
@@ -177,10 +198,11 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
     }
 
     // A layer that was not drawn this time (hidden, or waiting for its repaint at a new size) gives
-    // its texture back; it is uploaded again when it returns.
-    private void ReleaseUndrawn()
+    // its texture back; it is uploaded again when it returns. A system-only pass (the pause menu) left the game's
+    // layers out on purpose: their textures stay for the resume, and the next full pass releases what is gone.
+    private void ReleaseUndrawn(bool systemOnly)
     {
-        if (_textures.Count == _drawn.Count)
+        if (systemOnly || _textures.Count == _drawn.Count)
         {
             return;
         }
