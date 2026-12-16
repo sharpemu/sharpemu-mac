@@ -1026,10 +1026,11 @@ internal sealed partial class MetalRenderHost :
         return seconds;
     }
 
-    // On the handler's thread: wakes the worker wherever it parks.
+    // On the handler's thread: wakes the worker wherever it parks. A host without a command
+    // stream (the device tests) has no stream park to end.
     private void WakeForFailure()
     {
-        CommandStream.Wake();
+        Volatile.Read(ref _commandStream)?.Wake();
         WakeWorker();
     }
 
