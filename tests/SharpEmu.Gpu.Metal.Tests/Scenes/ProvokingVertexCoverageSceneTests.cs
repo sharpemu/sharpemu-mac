@@ -37,7 +37,7 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
 
     // The words a dispatch of ComputeScenePrograms.GlobalLoadStore stores through its V# (s[4:7], a buffer the host knows
     // the GPU writes): each of the first 64 source dwords plus 1000. Returns the address of the written words.
-    private static ulong WrittenByDispatch(SceneRig rig, ScenePm4 pm4, uint[] words)
+    private static ulong WrittenByDispatch(SceneRig rig, ScenePm4 pm4, uint[] words, bool throughPointer = false)
     {
         var source = new uint[512];
         for (var index = 0; index < words.Length; index++)
@@ -53,7 +53,8 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
         state.ComputeShader(rig.Program(ComputeScenePrograms.GlobalLoadStore), 64, 1, 1,
             [Descriptors.Lo(data), Descriptors.Hi(data), 0, 0, .. Descriptors.Buffer(returned, 4, 64, BufferFormat)], true);
         state.Emit(pm4).DispatchDirect(1, 1, 1);
-        return returned;
+        // The program's global_store_dword writes the same words through the raw pointer s[0:1], 1024 bytes on.
+        return throughPointer ? data + 1024 : returned;
     }
 
     private static (uint Left, uint Right) Draw(SceneRig rig, SceneVertex[] vertices, uint primitiveType, bool last,
@@ -128,6 +129,49 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
         var (left, right) = Draw(rig, List, Prim.TriangleList, last,
             (_, pm4) => pm4.IndexType(1).DrawIndexed(indices, 6, 6),
             (r, pm4) => indices = WrittenByDispatch(r, pm4, [0, 1, 2, 3, 4, 5]));
+        Assert.Equal(last ? Blue : Red, left);
+        Assert.Equal(last ? Green : Blue, right);
+    }
+
+    // The same reads of memory a dispatch writes, but through its global_store_dword (a raw pointer, no V#): an indexed
+    // draw's indices, an indirect draw's record and an indexed indirect draw's record.
+    // Open (port-twins.md round 4): the three last-mode rows read the bytes from before the dispatch (nothing drawn) and
+    // the first-mode rows pass. The dispatch's device-address range is planned and written (0x1000000 bytes from the
+    // pointer) and is noted at its bind like a V# store; with SHARPEMU_METAL_V2_CONSERVATIVE_READS=1 all six pass, so the
+    // CPU read runs after the note but the host's answer for it does not see that 16 MiB write.
+    [Theory(Skip = "Open: a CPU read misses a dispatch's noted device-address write (port-twins.md round 4); fails on the device.")]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 2)]
+    [InlineData(true, 2)]
+    public void ADrawReadsWhatADispatchStoredThroughARawPointer(bool last, int read)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        ulong written = 0;
+        var (left, right) = Draw(rig, List, Prim.TriangleList, last,
+            (r, pm4) =>
+            {
+                switch (read)
+                {
+                    case 0:
+                        pm4.IndexType(1).DrawIndexed(written, 6, 6);
+                        break;
+                    case 1:
+                        pm4.DrawIndirect(written);
+                        break;
+                    default:
+                        var indices = r.Memory.Upload<ushort>(new ushort[] { 0, 1, 2, 3, 4, 5 }, 16);
+                        pm4.IndexType(0).Packet(ScenePm4.OpIndexBase, (uint)indices, (uint)(indices >> 32))
+                            .Packet(ScenePm4.OpIndexBufferSize, 6u);
+                        pm4.DrawIndexIndirect(written);
+                        break;
+                }
+            },
+            (r, pm4) => written = WrittenByDispatch(r, pm4,
+                read switch { 0 => [0, 1, 2, 3, 4, 5], 1 => [6, 1, 0, 0], _ => [6, 1, 0, 0, 0] }, throughPointer: true));
         Assert.Equal(last ? Blue : Red, left);
         Assert.Equal(last ? Green : Blue, right);
     }
