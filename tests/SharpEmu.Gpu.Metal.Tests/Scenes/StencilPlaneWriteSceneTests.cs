@@ -261,9 +261,11 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         var d = NewRig(rig);
         var other = rig.Memory.Allocate(0x100000, 0x10000);
         var (first, second) = otherFirst ? (other, d.Depth) : (d.Depth, other);
-        const byte Newer = 0x22;
+        const byte Newer = 0x33;
+        // The image made first writes last: neither creation order nor the order the cache lists them is GPU order.
         FillStencil(d, d.Pm4, Passed, first);
-        FillStencil(d, d.Pm4, Newer, second);
+        FillStencil(d, d.Pm4, 0x22, second);
+        FillStencil(d, d.Pm4, Newer, first);
         WriteIntoPlane(rig, d.Pm4, d.Stencil, compute: false);
         rig.Submit(d.Pm4);
 
@@ -405,7 +407,7 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
             Assert.Equal(expected, raw.Count(Written));
             var histogram = string.Join(' ', values.GroupBy(value => value).Select(group => $"{group.Key:X2}x{group.Count()}"));
             Assert.True(values.Count(value => value == Written) == expected, histogram);
-            Assert.Equal(Texels - expected, values.Count(value => value == Passed));
+            Assert.True(values.Count(value => value == Passed) == Texels - expected, histogram);
             Assert.Equal(expected, bytes.AsSpan(0, 16).Count(Written));
             Assert.Equal(Texels - expected, bytes.AsSpan(0, Texels).Count(Passed));
             Assert.Equal(!owed, stored);
