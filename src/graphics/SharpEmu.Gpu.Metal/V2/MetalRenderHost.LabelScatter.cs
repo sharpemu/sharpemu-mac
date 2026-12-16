@@ -57,7 +57,7 @@ internal sealed partial class MetalRenderHost
     internal (long Batches, long Copies, long Declined) LabelScatterTotals =>
         (_labelScatterBatches, _labelScatterCopies, _labelScatterDeclined);
 
-    private unsafe bool TryEncodeLabelScatter(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies)
+    private unsafe bool TryEncodeLabelScatter(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false)
     {
         if (!LabelScatterEnabled || copies.Length < LabelScatterMinCopies)
         {
@@ -70,7 +70,7 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        EncodeLabelBarrier(commandBuffer, copies);
+        EncodeLabelBarrier(commandBuffer, copies, cpuOrdered);
         var encoder = RetainEncoder(PassProfileEnabled
             ? PassProfileOpenEncoder(commandBuffer, MetalProfiledEncoder.HostCompute, $"label-scatter n={copies.Length}")
             : MetalNative.Send(commandBuffer, SelComputeEncoder));
@@ -240,6 +240,14 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
+        if (CpuOrderedLabels && NeedsCpuOrderedLabels(copies, _storesAwaitCpuBarrier))
+        {
+            // A label after a store the CPU cannot see yet needs the shared event behind that store, which a dispatch in
+            // the encoder cannot give (CpuOrderedLabels).
+            _labelInEncoderRefused[4]++;
+            return false;
+        }
+
         if (_oqPendingReductions.Count != 0)
         {
             // An occlusion prefix sum still owed is encoded with no encoder open, ahead of the copies that read it.
@@ -288,6 +296,7 @@ internal sealed partial class MetalRenderHost
         MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         // The next guest dispatch binds its own pipeline again; its buffers are bound per dispatch.
         _boundComputePipeline = 0;
+        _storesAwaitCpuBarrier |= HasStore(copies);
         _labelBarrierKinds[BarrierKindInEncoder]++;
         _labelsFolded++;
         var held = copies.Length;
@@ -350,6 +359,8 @@ internal sealed partial class MetalRenderHost
         EncodeLabelScatterDispatch(encoder, in list, sources, buffers, count);
         MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         _boundComputePipeline = 0;
+        // Device-ordered: a label after it has to wait for a CPU-visible barrier (CpuOrderedLabels).
+        _storesAwaitCpuBarrier = true;
         _cpWritesEncodedInEncoder += copies.Length;
         _labelCpInEncoder += copies.Length;
         if (PassProfileEnabled)

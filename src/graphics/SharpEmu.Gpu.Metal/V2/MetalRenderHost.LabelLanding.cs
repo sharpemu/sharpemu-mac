@@ -17,7 +17,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// label_mix      the landed copies: command-processor writes, causal ones, CPU-visible and device-only end-of-pipe
 ///                labels, and the rest (GDS stores, occlusion dumps).
 /// label_force_by the first held copy a forcing range overlapped, and label_force_range that range's size.
-/// label_in_encoder_refused why a landing with a compute encoder open did not fold into it.
+/// label_in_encoder_refused why a landing with a compute encoder open did not fold into it (cpu_order: a label in it
+///                follows a store the CPU cannot see yet, CpuOrderedLabels).
 /// label_staged   read-only compute bindings answered by a staged view instead of a landing (binds), views filled before
 ///                a dispatch (fills), fills skipped as still exact (reuse), KiB filled, and =verify checks and failures;
 ///                label_staged_refused why a binding over held copies landed them instead (MetalRenderHost.LabelStagedReads.cs).
@@ -44,7 +45,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // What a held copy is: it decides whether the copy needs the shared event (CpuVisible) and is counted by label_mix.
-    private enum LabelCopyKind : byte
+    internal enum LabelCopyKind : byte
     {
         Other,
         CpWrite,
@@ -61,7 +62,7 @@ internal sealed partial class MetalRenderHost
     private static readonly string[] LabelMixNames = ["cp", "cp_causal", "eop_cpu", "eop_dev", "other"];
     private static readonly string[] LabelForceByNames = ["cp", "eop_cpu", "eop_dev", "other"];
     private static readonly string[] LabelForceRangeNames = ["<64K", "<16M", "<1G", ">=1G"];
-    private static readonly string[] LabelRefusedNames = ["occlusion", "scatter", "no_fence", "staged"];
+    private static readonly string[] LabelRefusedNames = ["occlusion", "scatter", "no_fence", "staged", "cpu_order"];
 
     private const int BarrierKindShared = 0, BarrierKindDevice = 1, BarrierKindFenceOnly = 2, BarrierKindInEncoder = 3;
 
@@ -235,11 +236,166 @@ internal sealed partial class MetalRenderHost
         return counts;
     }
 
-    /// <summary>label_in_encoder_refused since the last take: occlusion, scatter, no_fence, staged.</summary>
+    /// <summary>label_in_encoder_refused since the last take: occlusion, scatter, no_fence, staged, cpu_order.</summary>
     internal long[] TakeLabelInEncoderRefusals()
     {
         var counts = new long[_labelInEncoderRefused.Length];
         for (var index = 0; index < counts.Length; index++) counts[index] = Interlocked.Exchange(ref _labelInEncoderRefused[index], 0);
         return counts;
+    }
+
+    // SHARPEMU_METAL_V2_LABEL_CPU_ORDER (on; =0 off): an end-of-pipe label never reaches memory the CPU reads before a store
+    // recorded ahead of it does. On the console the command processor's stores (WRITE_DATA, COPY_DATA immediates, the
+    // copies and dumps a held batch carries) land in stream order, so a guest polling a label reads every earlier store
+    // once it sees the label, whatever cache action the label asked for. Here the copies of one blit encoder or scatter
+    // dispatch, and copies ordered only by a device-only event, reach CPU-visible memory in no fixed order: the gpuflip
+    // synthetic guest saw its label while the four WRITE_DATA words before it still held its own zeros, and saw the words
+    // 2 ms later. So a label recorded after a store no CPU-visible barrier has published yet lands behind one
+    // (EncodeEventBarrier), recorded after that store. Labels with no such store before them keep their device-only event.
+    internal bool CpuOrderedLabels { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_CPU_ORDER") != "0";
+
+    // A store (a held copy other than a label, a command-processor write landed in the compute encoder) has been encoded
+    // and no CPU-visible barrier has been encoded after it: a label encoded now could reach the CPU ahead of it. Set when
+    // such a store is encoded, cleared by EncodeEventBarrier, which publishes everything encoded before it.
+    private bool _storesAwaitCpuBarrier;
+
+    private static bool IsLabel(in DeferredLabelCopy copy) => copy.Kind == LabelCopyKind.EndOfPipe;
+
+    // Whether landing these copies in stream order behind one barrier could let a label reach the CPU before a store
+    // recorded ahead of it: a label after a store of the batch, or any label while an earlier store is unpublished.
+    internal static bool NeedsCpuOrderedLabels(ReadOnlySpan<DeferredLabelCopy> copies, bool storesUnpublished)
+    {
+        var pending = storesUnpublished;
+        foreach (ref readonly var copy in copies)
+        {
+            if (IsLabel(in copy))
+            {
+                if (pending) return true;
+            }
+            else
+            {
+                pending = true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasStore(ReadOnlySpan<DeferredLabelCopy> copies)
+    {
+        foreach (ref readonly var copy in copies)
+        {
+            if (!IsLabel(in copy)) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The order in which a batch that <see cref="NeedsCpuOrderedLabels"/> lands: <paramref name="ordered"/> receives the
+    /// copies, <paramref name="cpuBarriers"/> the indices into it where a CPU-visible barrier goes first. Every label that
+    /// follows an unpublished store moves behind one barrier at the end of the batch, after the rest in stream order: a
+    /// label that lands later still only says that the work before it has finished. The moved labels keep their own
+    /// order. A label a later store of the batch writes over or reads (the store must see it, or win) cannot move; the
+    /// batch is then cut in stream order instead, a barrier ahead of each label that follows a store.
+    /// </summary>
+    internal static void PlanCpuOrderedLabels(
+        ReadOnlySpan<DeferredLabelCopy> copies, bool storesUnpublished, List<DeferredLabelCopy> ordered, List<int> cpuBarriers)
+    {
+        ordered.Clear();
+        cpuBarriers.Clear();
+        var pending = storesUnpublished;
+        var movable = true;
+        for (var index = 0; index < copies.Length && movable; index++)
+        {
+            if (IsLabel(in copies[index]))
+            {
+                movable = !pending || !LaterCopyMeets(copies, index);
+            }
+            else
+            {
+                pending = true;
+            }
+        }
+
+        pending = storesUnpublished;
+        if (movable)
+        {
+            var moved = 0;
+            foreach (ref readonly var copy in copies)
+            {
+                if (IsLabel(in copy) && pending)
+                {
+                    moved++;
+                    continue;
+                }
+
+                pending |= !IsLabel(in copy);
+                ordered.Add(copy);
+            }
+
+            if (moved == 0) return;
+            cpuBarriers.Add(ordered.Count);
+            pending = storesUnpublished;
+            foreach (ref readonly var copy in copies)
+            {
+                if (IsLabel(in copy) && pending)
+                {
+                    ordered.Add(copy);
+                }
+
+                pending |= !IsLabel(in copy);
+            }
+
+            return;
+        }
+
+        foreach (ref readonly var copy in copies)
+        {
+            if (IsLabel(in copy))
+            {
+                if (pending)
+                {
+                    cpuBarriers.Add(ordered.Count);
+                    pending = false;
+                }
+            }
+            else
+            {
+                pending = true;
+            }
+
+            ordered.Add(copy);
+        }
+    }
+
+    // Whether a store after copies[index] writes the same bytes (by guest address or by destination buffer range) or reads
+    // them (its source is the same buffer range), so that copies[index] has to land before it. Later labels move with it,
+    // in order, so they do not count.
+    private static bool LaterCopyMeets(ReadOnlySpan<DeferredLabelCopy> copies, int index)
+    {
+        ref readonly var label = ref copies[index];
+        var bytes = (ulong)label.Bytes;
+        for (var later = index + 1; later < copies.Length; later++)
+        {
+            ref readonly var copy = ref copies[later];
+            if (IsLabel(in copy)) continue;
+            var size = (ulong)copy.Bytes;
+            if (Overlaps(label.GuestAddress, bytes, copy.GuestAddress, size) ||
+                (copy.DestinationBuffer == label.DestinationBuffer &&
+                 Overlaps(label.DestinationOffset, bytes, copy.DestinationOffset, size)) ||
+                (copy.StagingBuffer == label.DestinationBuffer &&
+                 Overlaps(label.DestinationOffset, bytes, copy.StagingOffset, size)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+
+        static bool Overlaps(ulong a, ulong aSize, ulong b, ulong bSize) =>
+            aSize != 0 && bSize != 0 && a < (bSize > ulong.MaxValue - b ? ulong.MaxValue : b + bSize) &&
+            b < (aSize > ulong.MaxValue - a ? ulong.MaxValue : a + aSize);
     }
 }

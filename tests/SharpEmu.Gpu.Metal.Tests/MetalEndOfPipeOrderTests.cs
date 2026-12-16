@@ -239,10 +239,12 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
     }
 
     // Held to the commit, label copies inside and outside an open encoder wait for it and land
-    // behind one barrier, in stream order. A transfer over other bytes leaves them held; one
-    // over their bytes lands them first (MetalClearFoldingTests.AGpuWriteRecordedAfterTheOwedBytes...).
+    // behind one barrier, in stream order, except the labels recorded after a write: those land
+    // after the rest, behind a second barrier the CPU observes (CpuOrderedLabels). A transfer over
+    // other bytes leaves them held; one over their bytes lands them first
+    // (MetalClearFoldingTests.AGpuWriteRecordedAfterTheOwedBytes...).
     [Fact]
-    public void LabelCopiesWaitForTheCommitAndLandBehindOneBarrierInOrder()
+    public void LabelCopiesWaitForTheCommitAndLandInStreamOrderWithLabelsAfterAWriteLast()
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
@@ -274,7 +276,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
 
         host.FlushCommandBuffer();
         Assert.Equal(0, host.DeferredLabelCopyCount);
-        Assert.Equal(1L, host.TakeLabelBarriers());
+        Assert.Equal(2L, host.TakeLabelBarriers());
         WaitForGpu(host, host.LastWorkSerial);
         WaitForCompletions(host);
         Assert.Equal(3UL, rig.Backing.Read64(WindowedLabel));

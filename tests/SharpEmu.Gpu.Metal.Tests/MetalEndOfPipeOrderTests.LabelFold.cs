@@ -256,21 +256,22 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         _ = host.TakeLabelBarrierKinds();
 
         _ = host.EnsureComputeEncoder();
-        host.RecordCommandProcessorWrite(LaterLabel, BitConverter.GetBytes(0x55UL), "WRITE_DATA", causal: false);
-        host.OrderAfterDeferredCopies(LaterLabel, 8, MetalRenderHost.LabelLandCause.BindRead);
-        Assert.Equal(0, host.DeferredLabelCopyCount);
-        Assert.All(host.TakeLabelLandCounts(), count => Assert.Equal(0L, count));
-
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, WindowedLabel, 7));
         host.OrderAfterDeferredCopies(GuestBase, gib, MetalRenderHost.LabelLandCause.BindRead);
         Assert.True(host.ComputeEncoderOpen);
         Assert.Equal(0, host.DeferredLabelCopyCount);
 
+        // After the label: a device-only label after the write would wait for the CPU-visible event (CpuOrderedLabels).
+        host.RecordCommandProcessorWrite(LaterLabel, BitConverter.GetBytes(0x55UL), "WRITE_DATA", causal: false);
+        host.OrderAfterDeferredCopies(LaterLabel, 8, MetalRenderHost.LabelLandCause.BindRead);
+        Assert.Equal(0, host.DeferredLabelCopyCount);
+        Assert.Equal(1L, host.TakeLabelLandCounts()[(int)MetalRenderHost.LabelLandCause.BindRead - 1]);
+
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.WriteBack64, 1, WindowedLabel + 8, 8));
         host.OrderAfterDeferredCopies(GuestBase, gib, MetalRenderHost.LabelLandCause.BindRead);
         Assert.False(host.ComputeEncoderOpen);
         var lands = host.TakeLabelLandCounts();
-        Assert.Equal(2L, lands[(int)MetalRenderHost.LabelLandCause.BindRead - 1]);
+        Assert.Equal(1L, lands[(int)MetalRenderHost.LabelLandCause.BindRead - 1]);
         Assert.Equal(new long[] { 1, 0, 0, 1 }, host.TakeLabelBarrierKinds());
 
         host.FlushCommandBuffer();
@@ -456,6 +457,9 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
         var host = rig.Host;
+        // The second label follows the write, so the CPU ordering (MetalEndOfPipeOrderTests.CpuOrder.cs) would refuse the
+        // fold before the scatter is tried.
+        host.CpuOrderedLabels = false;
         _ = host.TakeLabelInEncoderRefusals();
         _ = host.TakeLabelBarrierKinds();
         if (!atOpen)
@@ -513,11 +517,13 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         Assert.Equal(0x00000022_33333333UL, rig.Backing.Read64(WindowedLabel));
     }
 
-    // With SHARPEMU_METAL_V2_LABELS_IN_ENCODER, _CP_WRITE_DEVICE_ORDER and _CP_WRITES_IN_ENCODER all 0, a mixed sequence
-    // lands as before the change: a batch with a command-processor write is CPU-visible and takes the shared event, a
-    // device-only label batch the device event, each ending the encoder; nothing is folded or encoded in the encoder.
+    // With SHARPEMU_METAL_V2_LABELS_IN_ENCODER, _CP_WRITE_DEVICE_ORDER, _CP_WRITES_IN_ENCODER and _LABEL_CPU_ORDER all 0,
+    // a mixed sequence lands as before the change: a batch with a command-processor write is CPU-visible and takes the
+    // shared event, a device-only label batch the device event, each ending the encoder; nothing is folded or encoded in
+    // the encoder. (With _LABEL_CPU_ORDER on, the second label would take the shared event: the first batch's writes are
+    // not published for the CPU by the barrier ahead of them.)
     [Fact]
-    public void WithTheThreeSwitchesOffAMixedSequenceLandsAsBefore()
+    public void WithTheFourSwitchesOffAMixedSequenceLandsAsBefore()
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
@@ -525,6 +531,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         host.LabelsInEncoder = false;
         host.CpWritesDeviceOrdered = false;
         host.CpWritesInEncoder = false;
+        host.CpuOrderedLabels = false;
         _ = host.TakeLabelBarriers();
         _ = host.TakeLabelBarrierKinds();
         var folded = host.LabelsFolded;
