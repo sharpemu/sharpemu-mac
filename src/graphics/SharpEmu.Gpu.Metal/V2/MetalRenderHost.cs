@@ -273,6 +273,10 @@ internal sealed partial class MetalRenderHost :
 
     public IImageFormatSupport FormatSupport => this;
 
+    // The pixel-output side asks the same colour-attachment question as the attachments (upstream's
+    // ShaderPipelineCache.ResolveBoundTargets PackedColorTarget.TrySelect), so both agree on slots and export mappings.
+    public IImageFormatSupport ColorTargetFormatSupport => this;
+
     public uint MaxPushDescriptors => 0;
 
     // Each stage has its own argument buffer, so compute and graphics stages share one per-stage budget
