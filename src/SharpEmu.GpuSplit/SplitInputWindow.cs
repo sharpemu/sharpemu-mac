@@ -105,6 +105,7 @@ internal sealed class SplitInputWindow : IInputWindowSink
     private readonly object _gate = new();
     private readonly MouseMotionCoalescer _motion = new(MotionIntervalTicks);
     private volatile bool _gameWants;
+    private bool _sendingMotion;
     private bool _controllerSent;
     private LiveInputSettings.ActiveController? _sentController;
     private string _sentText = string.Empty;
@@ -142,21 +143,41 @@ internal sealed class SplitInputWindow : IInputWindowSink
         }
     }
 
+    /// <summary>
+    /// Motion from the AppKit thread. The record is written after <c>_gate</c> is released, so a full ring (A not
+    /// reading) never holds the window's event handling; see <see cref="SendMotion"/> for the order.
+    /// </summary>
     public void AddMotion(float countsX, float countsY, long timestamp)
     {
         lock (_gate)
         {
             _motion.Add(countsX, countsY, timestamp);
-            SendMotion(Clock());
+            if (_sendingMotion)
+            {
+                return;
+            }
+
+            _sendingMotion = true;
         }
+
+        SendMotion();
     }
 
     // The window thread, each pass: motion held back by the rate limit, then the controller when it changed.
     public void Poll(long timestamp)
     {
+        var send = false;
         lock (_gate)
         {
-            SendMotion(Clock());
+            if (!_sendingMotion && _motion.Pending)
+            {
+                _sendingMotion = send = true;
+            }
+        }
+
+        if (send)
+        {
+            SendMotion();
         }
 
         var controller = LiveInputSettings.Controller;
@@ -201,11 +222,42 @@ internal sealed class SplitInputWindow : IInputWindowSink
         return controller.Guid + "\t" + text;
     }
 
-    private void SendMotion(long now)
+    /// <summary>
+    /// Writes the pending motion, by the one caller that set <c>_sendingMotion</c>. Each record is taken from the
+    /// coalescer under the lock and written outside it; a thread that adds motion meanwhile only sums it into the
+    /// coalescer, and this writer takes it next. One writer at a time means records reach A in the order they were
+    /// taken, the order of their event times.
+    /// </summary>
+    private void SendMotion()
     {
-        if (_motion.TryTake(now, out var message) && _writer.Write(GpuRemoteMessage.MouseMotion, in message))
+        try
         {
-            Interlocked.Increment(ref MotionRecordsSent);
+            while (true)
+            {
+                MouseMotionMessage message;
+                lock (_gate)
+                {
+                    if (!_motion.TryTake(Clock(), out message))
+                    {
+                        _sendingMotion = false;
+                        return;
+                    }
+                }
+
+                if (_writer.Write(GpuRemoteMessage.MouseMotion, in message))
+                {
+                    Interlocked.Increment(ref MotionRecordsSent);
+                }
+            }
+        }
+        catch
+        {
+            lock (_gate)
+            {
+                _sendingMotion = false;
+            }
+
+            throw;
         }
     }
 

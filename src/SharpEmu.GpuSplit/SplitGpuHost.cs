@@ -115,6 +115,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
     private readonly GpuRemoteChannel _channel;
     private readonly SplitWriter _writer;
+
+    /// <summary>The B → A ring's writer (tests).</summary>
+    internal SplitWriter Writer => _writer;
     private readonly SplitGpuHostOptions _options;
     private SplitSharedState? _state;
     private readonly object _barrierGate = new();

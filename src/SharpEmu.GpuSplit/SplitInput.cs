@@ -33,6 +33,8 @@ internal sealed class SplitInput
     private readonly MouseCaptureController _capture;
     private readonly object _gate = new();
     private int _sentWants = -1;
+    private int _wants = -1;
+    private bool _sending;
     private bool _started;
     private bool _stopped;
 
@@ -82,6 +84,13 @@ internal sealed class SplitInput
     /// The menu thread's poll (and each input record): the game side's wish to B when it changed, then upstream's rule
     /// with B's focus.
     /// </summary>
+    /// <remarks>
+    /// The wish is written after <c>_gate</c> is released: a full ring holds its writer for up to
+    /// <see cref="SplitWriter.TimeoutNanoseconds"/>, and Stop, the capture state and the other thread's poll must not
+    /// wait for that. One caller at a time writes (<c>_sending</c>), taking the newest wish under the lock before each
+    /// write; a caller that finds a write in progress leaves its wish to that writer, which sends it next. So the wishes
+    /// reach B in the order they were made and the last one B reads is the newest.
+    /// </remarks>
     public void Poll()
     {
         var wants = InputWindow.GameWantsCapture();
@@ -92,18 +101,53 @@ internal sealed class SplitInput
                 return;
             }
 
-            var value = wants ? 1 : 0;
-            if (_sentWants != value)
+            _wants = wants ? 1 : 0;
+            _capture.Update(wants, HostWindowInput.Focused);
+            if (_sending)
             {
-                _sentWants = value;
+                return;
+            }
+
+            _sending = true;
+        }
+
+        SendWishes();
+    }
+
+    private void SendWishes()
+    {
+        try
+        {
+            while (true)
+            {
+                int value;
+                lock (_gate)
+                {
+                    if (_stopped || _sentWants == _wants)
+                    {
+                        _sending = false;
+                        return;
+                    }
+
+                    value = _wants;
+                    _sentWants = value;
+                }
+
                 _ = _writer.Write(GpuRemoteMessage.Control, new ControlMessage
                 {
                     Kind = (uint)GpuSplitControl.MouseCapture,
                     Width = (uint)value,
                 });
             }
+        }
+        catch
+        {
+            lock (_gate)
+            {
+                _sending = false;
+            }
 
-            _capture.Update(wants, HostWindowInput.Focused);
+            throw;
         }
     }
 

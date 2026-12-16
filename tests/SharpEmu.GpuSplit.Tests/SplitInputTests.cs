@@ -97,6 +97,92 @@ public sealed class SplitInputTests
     }
 
     [MacOSFact]
+    public void AWishWaitingOnAFullRingHoldsNoOtherCallerAndTheNewestWishArrivesLast()
+    {
+        using var split = new InProcessSplit();
+        var input = split.Session.Input;
+        try
+        {
+            LiveInputSettings.Apply(Settings(immersiveMouse: false), sendToLauncher: false);
+            HostWindowInput.SetFocused(true);
+            input.Start();
+
+            Thread first;
+            // Holding the ring writer's gate is what a full ring looks like to a writer: its write waits.
+            lock (split.Session.Writer.Gate)
+            {
+                LiveInputSettings.Apply(Settings(immersiveMouse: true), sendToLauncher: false);
+                first = StartThread(input.Poll);
+                Wait.Until(() => IsWaiting(first), "the wish's write waiting on the ring");
+
+                // The menu thread's next poll, the capture state and Stop's lock are not held up by that write.
+                LiveInputSettings.Apply(Settings(immersiveMouse: false), sendToLauncher: false);
+                var second = StartThread(() =>
+                {
+                    input.Poll();
+                    _ = input.Captured;
+                });
+                Wait.Until(() => !second.IsAlive, "a second poll while the first write waits");
+            }
+
+            first.Join();
+            // B reads its ring in order: once a later record is applied, every wish before it was too.
+            var applied = Interlocked.Read(ref split.Host.InputWindowSink.SettingsApplied);
+            input.SendSettings(LiveInputSettings.Current);
+            Wait.Until(
+                () => Interlocked.Read(ref split.Host.InputWindowSink.SettingsApplied) == applied + 1,
+                "a record after the wishes");
+            Assert.False(split.Host.InputWindowSink.GameWantsCapture);
+        }
+        finally
+        {
+            input.Stop();
+            LiveInputSettings.Apply(new InputSettings(), sendToLauncher: false);
+        }
+    }
+
+    [MacOSFact]
+    public void MotionWaitingOnAFullRingDoesNotHoldTheWindowThread()
+    {
+        using var split = new InProcessSplit();
+        var sink = split.Host.InputWindowSink;
+        long now = 1_000_000;
+        sink.Clock = () => Interlocked.Read(ref now);
+        var eventTime = Stopwatch.GetTimestamp();
+
+        Thread first;
+        lock (split.Host.Writer.Gate)
+        {
+            first = StartThread(() => sink.AddMotion(3, -1, eventTime - 10));
+            Wait.Until(() => IsWaiting(first), "the motion record's write waiting on the ring");
+
+            // The AppKit thread's next events and a release of the capture go on.
+            var second = StartThread(() =>
+            {
+                sink.AddMotion(2, 4, eventTime);
+                sink.SetCaptured(true);
+            });
+            Wait.Until(() => !second.IsAlive, "more motion while the first write waits");
+        }
+
+        first.Join();
+        Wait.Until(() => split.Session.Input.MotionTaken == 1, "the first record");
+        Interlocked.Add(ref now, SplitInputWindow.MotionIntervalTicks);
+        sink.Poll(0);
+        Wait.Until(() => split.Session.Input.MotionTaken == 2, "the motion held back meanwhile");
+        Assert.Equal(0, split.Session.Input.MotionRejected);
+    }
+
+    private static Thread StartThread(Action action)
+    {
+        var thread = new Thread(() => action()) { IsBackground = true };
+        thread.Start();
+        return thread;
+    }
+
+    private static bool IsWaiting(Thread thread) => (thread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0;
+
+    [MacOSFact]
     public void TheControllerBReadsIsAnnouncedOnceAndOnEveryChange()
     {
         using var split = new InProcessSplit();
