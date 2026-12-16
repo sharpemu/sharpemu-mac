@@ -10,7 +10,7 @@ public static class LiveInputSettings
     private static readonly long ChannelCheckTicks = Stopwatch.Frequency / 20;
     private static InputSettings? _current;
     private static int _version;
-    private static InputSettingsChannel? _channel;
+    private static IGameInputSettingsChannel? _channel;
     private static bool _channelOpened;
     private static long _nextChannelCheck;
     private static ActiveController? _activeController;
@@ -29,7 +29,7 @@ public static class LiveInputSettings
         KeyboardLayout.Configure(settings);
         MouseLook.Configure(settings);
         Interlocked.Increment(ref _version);
-        if (sendToLauncher && OperatingSystem.IsWindows() && _channel is InputSettingsChannel channel)
+        if (sendToLauncher && _channel is { } channel)
         {
             channel.SendToLauncher(settings);
         }
@@ -43,15 +43,11 @@ public static class LiveInputSettings
         }
 
         _nextChannelCheck = now + ChannelCheckTicks;
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         if (!_channelOpened)
         {
+            // Whichever channel the launcher handed this process (InputSettingsChannels); none when started without one.
             _channelOpened = true;
-            _channel = InputSettingsChannel.OpenFromEnvironment();
+            _channel = InputSettingsChannels.OpenForGame();
         }
 
         if (_channel is { } channel && channel.TryReceiveFromLauncher(out var settings) && settings is not null)
@@ -60,7 +56,7 @@ public static class LiveInputSettings
         }
     }
 
-    internal static void Attach(InputSettingsChannel? channel)
+    internal static void Attach(IGameInputSettingsChannel? channel)
     {
         _channel = channel;
         _channelOpened = true;

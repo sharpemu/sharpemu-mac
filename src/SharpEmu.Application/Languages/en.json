@@ -390,7 +390,6 @@
   "Options.Controllers.Device.Desc": "The controller or keyboard that drives the PS5 controller in games. Mappings are saved for each controller model.",
   "Options.Controllers.None": "No controller is connected. Connect one to map its controls.",
   "Options.Controllers.InUse": "The running game is using the controllers. Stop it to change their mappings. Stick dead zones and mouse settings can still be changed from the in-game menu (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Mapping",
   "Options.Controllers.Mapping.Default": "Default mapping",
   "Options.Controllers.Mapping.Custom": "Custom mapping",

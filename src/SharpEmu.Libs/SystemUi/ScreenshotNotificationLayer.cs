@@ -47,7 +47,7 @@ internal sealed class ScreenshotNotificationLayer : OverlayBannerLayer
     }
 
     private static OverlayPrompt Prompt(Notice notice) => new(OverlayButton.Share,
-        Text(notice.Scheme == OverlayInputScheme.Keyboard ? "Shortcut" : "HoldShortcut"), "F5");
+        Text(notice.Scheme == OverlayInputScheme.Keyboard ? "Shortcut" : "HoldShortcut"), SystemUiKeys.ScreenshotKeyName);
 
     private float ThumbHeight(OverlayPainter p) => p.U(Height - 22);
 

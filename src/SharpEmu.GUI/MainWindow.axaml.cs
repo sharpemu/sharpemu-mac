@@ -1850,33 +1850,8 @@ public partial class MainWindow : Window
 
     private void LocateEmulator()
     {
-        var exeName = OperatingSystem.IsWindows() ? "SharpEmu.exe" : "SharpEmu";
-        var baseDirectory = AppContext.BaseDirectory;
-        var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(_settings.EmulatorPath))
-        {
-            candidates.Add(_settings.EmulatorPath);
-        }
-
-        // The GUI and CLI share one executable. The selected path is the
-        // isolated child executable and also defines the portable data root.
-        if (Environment.ProcessPath is { } selfPath &&
-            Path.GetFileNameWithoutExtension(selfPath).Equals("SharpEmu", StringComparison.OrdinalIgnoreCase))
-        {
-            candidates.Add(selfPath);
-        }
-
-        candidates.Add(Path.Combine(baseDirectory, exeName));
-        candidates.Add(Path.Combine(baseDirectory, "win-x64", exeName));
-        candidates.Add(Path.Combine(baseDirectory, "..", exeName));
-        // The native arm64 GUI host (SharpEmu.GuiHost): in a build tree the x64 emulator sits
-        // in the sibling RID folder; in the bundle it is "..", above.
-        candidates.Add(Path.Combine(baseDirectory, "..", "osx-x64", exeName));
-
-        _emulatorExePath = candidates.FirstOrDefault(File.Exists) is { } found
-            ? Path.GetFullPath(found)
-            : null;
-
+        // The selected path is the isolated child executable and also defines the portable data root.
+        _emulatorExePath = EmulatorLocator.FindExecutable(AppContext.BaseDirectory, _settings.EmulatorPath);
     }
 
     // ---- Game library ----

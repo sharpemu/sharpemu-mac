@@ -292,7 +292,6 @@
   "Options.Controllers.Device.Desc": "Oyunlarda PS5 kontrollerini idarə edən kontroller və ya klaviatura. Təyinatlar hər kontroller modeli üçün saxlanılır.",
   "Options.Controllers.None": "Heç bir kontroller qoşulmayıb. Düymələrini təyin etmək üçün birini qoşun.",
   "Options.Controllers.InUse": "İşləyən oyun kontrollerlərdən istifadə edir. Təyinatları dəyişmək üçün onu dayandırın. Çubuqların ölü zonaları və siçan ayarları hələ də oyundaxili menyudan (F3) dəyişdirilə bilər.",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Təyinat",
   "Options.Controllers.Mapping.Default": "Standart təyinat",
   "Options.Controllers.Mapping.Custom": "Fərdi təyinat",

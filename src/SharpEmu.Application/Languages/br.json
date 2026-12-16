@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "O controle ou o teclado que aciona o controle de PS5 nos jogos. Os mapeamentos são salvos para cada modelo de controle.",
   "Options.Controllers.None": "Nenhum controle conectado. Conecte um para mapear seus comandos.",
   "Options.Controllers.InUse": "O jogo em execução está usando os controles. Encerre-o para alterar os mapeamentos. As zonas mortas dos analógicos e as opções do mouse ainda podem ser alteradas pelo menu do jogo (F3).",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "Mapeamento",
   "Options.Controllers.Mapping.Default": "Mapeamento padrão",
   "Options.Controllers.Mapping.Custom": "Mapeamento personalizado",

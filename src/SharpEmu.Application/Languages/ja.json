@@ -425,7 +425,6 @@
   "Options.Controllers.Device.Desc": "ゲームで PS5 コントローラーを操作するコントローラーまたはキーボードです。割り当てはコントローラーのモデルごとに保存されます。",
   "Options.Controllers.None": "コントローラーが接続されていません。接続すると操作を割り当てられます。",
   "Options.Controllers.InUse": "実行中のゲームがコントローラーを使用しています。割り当てを変更するにはゲームを停止してください。スティックのデッドゾーンとマウスの設定は、ゲーム内メニュー（F3）から変更できます。",
-  "Options.Controllers.Unsupported": "Controller mapping is not available on this input backend. Keyboard mapping and mouse settings still work.",
   "Options.Controllers.Mapping.Label": "割り当て",
   "Options.Controllers.Mapping.Default": "標準の割り当て",
   "Options.Controllers.Mapping.Custom": "カスタム割り当て",

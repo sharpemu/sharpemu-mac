@@ -13,9 +13,10 @@ namespace SharpEmu.Libs.Pad;
 /// The provider is polled from the launcher's dispatcher thread, which GameController requires
 /// (it must be touched from the main thread) and SDL tolerates. Output (rumble, lightbar,
 /// adaptive triggers) is deliberately outside this contract — the launcher only reads
-/// navigation input, and a running session owns the pad's outputs.
+/// navigation input, and a running session owns the pad's outputs. Every provider also serves the controller-mapping
+/// page (<see cref="ILauncherControllerMapper"/>), so the launcher has one code path on every platform.
 /// </remarks>
-public interface ILauncherGamepadProvider
+public interface ILauncherGamepadProvider : ILauncherControllerMapper
 {
     void EnsureStarted();
 
@@ -72,10 +73,12 @@ public sealed class RawControllerInputs
 /// controllers, their raw elements for binding capture, the backend's default mapping and the user's profiles.
 /// </summary>
 /// <remarks>
-/// A provider that can serve the page implements this next to <see cref="ILauncherGamepadProvider"/>; whether it does is
-/// the capability (<see cref="LauncherGamepad.SupportsControllerMapping"/>). A provider that does not leaves the page
-/// saying controller mapping is not available on this input backend (keyboard mapping and mouse settings still work);
-/// it never shows an empty controller list as if nothing were connected. Called from the launcher's dispatcher thread.
+/// Every <see cref="ILauncherGamepadProvider"/> implements it: SDL on Windows and Linux forwards to SDL's joystick and
+/// game-controller API; GameController.framework on macOS exposes its logical elements as a fixed raw layout and
+/// evaluates the same binding strings itself (<see cref="RawControllerMapping"/>). Raw sources (<c>b3</c>, <c>a2</c>,
+/// <c>h0.1</c>) are backend-specific, which is why profiles are keyed by a controller identity
+/// (<see cref="ConnectedController.Guid"/>) that each backend makes in its own namespace: a profile written by one backend
+/// never applies on another and is kept untouched. Called from the launcher's dispatcher thread.
 /// </remarks>
 public interface ILauncherControllerMapper
 {
@@ -101,6 +104,10 @@ public interface ILauncherControllerMapper
 
     /// <summary>Applies the user's per-controller profiles to navigation and to the backend's default mappings.</summary>
     void SetMappings(InputSettings mappings);
+
+    /// <summary>A readable name for a raw source of the controller (<c>b3</c>, <c>+a2</c>, <c>h0.1</c>) when the backend
+    /// knows what the element is; null when it only knows the index, and the page then shows the index.</summary>
+    string? NameSource(uint controllerId, string source);
 }
 
 /// <summary>
@@ -147,12 +154,8 @@ public static class LauncherGamepad
 
     public static void Shutdown() => Provider?.Shutdown();
 
-    /// <summary>Whether the registered provider can serve the controller-mapping page.</summary>
-    public static bool SupportsControllerMapping => ControllerMapper is not null;
-
-    /// <summary>The registered provider's controller-mapping surface; null when it has none (see
-    /// <see cref="ILauncherControllerMapper"/>) or no provider is registered.</summary>
-    public static ILauncherControllerMapper? ControllerMapper => Provider as ILauncherControllerMapper;
+    /// <summary>The registered provider's controller-mapping surface; null only when no provider is registered.</summary>
+    public static ILauncherControllerMapper? ControllerMapper => Provider;
 
     private static ILauncherGamepadProvider? Provider
     {

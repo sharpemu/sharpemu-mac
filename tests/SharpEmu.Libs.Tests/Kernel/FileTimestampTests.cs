@@ -242,6 +242,20 @@ public sealed class FileTimestampTests
     [Fact]
     public void TimestampConversionCoversTheHostFileTimeRange()
     {
+        // The general rules, with no host range narrower than a DateTime (the next test covers a host that has one).
+        HostFileTimes.NoLimitOverride = true;
+        try
+        {
+            AssertConversionRules();
+        }
+        finally
+        {
+            HostFileTimes.NoLimitOverride = false;
+        }
+    }
+
+    private static void AssertConversionRules()
+    {
         var last = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
         Assert.True(KernelMemoryCompatExports.TryConvertUtimesTimeval(last, 999_999, out var latest));
         Assert.Equal(new DateTime(9999, 12, 31, 23, 59, 59, DateTimeKind.Utc).AddTicks(9_999_990), latest);
@@ -261,6 +275,89 @@ public sealed class FileTimestampTests
 
         public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) =>
             low.TryWrite(virtualAddress, source) || high.TryWrite(virtualAddress, source);
+    }
+
+    // A host that stores times in a narrower range than a timeval holds (APFS: int64 nanoseconds, 1677 to 2262) would
+    // clamp a time outside it and read back a different one. Such a time is refused with EINVAL and changes nothing;
+    // a time at either end of the range is stored exactly.
+    [Fact]
+    public void TimeOutsideTheHostRangeIsRefusedNotClamped()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        // APFS is the host whose range is narrower than a timeval's; it must declare one.
+        Assert.NotNull(HostFileTimes.Current);
+        var hostRange = HostFileTimes.Current!.Value;
+
+        var identity = Guid.NewGuid().ToString("N");
+        var mountPoint = $"/utimes-range-{identity}";
+        var hostRoot = Path.Combine(Path.GetTempPath(), $"sharpemu-utimes-range-{identity}");
+        var hostPath = Path.Combine(hostRoot, "SAVE.DAT");
+        Directory.CreateDirectory(hostRoot);
+        File.WriteAllBytes(hostPath, [1]);
+        KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, hostRoot);
+        var memory = new FakeCpuMemory(MemoryBase, 0x1000);
+        var context = new CpuContext(memory, Generation.Gen5);
+        try
+        {
+            memory.WriteCString(PathAddress, $"{mountPoint}/SAVE.DAT");
+            context[CpuRegister.Rdi] = PathAddress;
+            context[CpuRegister.Rsi] = TimesAddress;
+
+            // Both ends: exactly the first and the last microsecond the range holds.
+            foreach (var micros in new[] { hostRange.MinimumUnixMicroseconds, hostRange.MaximumUnixMicroseconds })
+            {
+                var seconds = Math.DivRem(micros, 1_000_000, out var remainder);
+                if (remainder < 0)
+                {
+                    seconds--;
+                    remainder += 1_000_000;
+                }
+
+                WriteTimeval(memory, TimesAddress, seconds, remainder);
+                WriteTimeval(memory, TimesAddress + 16, seconds, remainder);
+                Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, KernelMemoryCompatExports.KernelUtimes(context));
+                var expected = DateTime.UnixEpoch.AddTicks(micros * 10);
+                Assert.Equal(expected, File.GetLastWriteTimeUtc(hostPath));
+                Assert.Equal(expected, File.GetLastAccessTimeUtc(hostPath));
+            }
+
+            // One microsecond beyond either end, and the year-1 and year-9999 extremes: EINVAL, times unchanged.
+            var written = File.GetLastWriteTimeUtc(hostPath);
+            var refused = KernelMemoryCompatExports.FileTimesOutsideHostRange;
+            foreach (var micros in new[] { hostRange.MinimumUnixMicroseconds - 1, hostRange.MaximumUnixMicroseconds + 1 })
+            {
+                var seconds = Math.DivRem(micros, 1_000_000, out var remainder);
+                if (remainder < 0)
+                {
+                    seconds--;
+                    remainder += 1_000_000;
+                }
+
+                WriteTimeval(memory, TimesAddress, seconds, remainder);
+                WriteTimeval(memory, TimesAddress + 16, seconds, remainder);
+                Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, KernelMemoryCompatExports.KernelUtimes(context));
+                Assert.Equal(written, File.GetLastWriteTimeUtc(hostPath));
+            }
+
+            foreach (var seconds in new[] { DateTimeOffset.MinValue.ToUnixTimeSeconds(), DateTimeOffset.MaxValue.ToUnixTimeSeconds() })
+            {
+                WriteTimeval(memory, TimesAddress, seconds, 0);
+                WriteTimeval(memory, TimesAddress + 16, seconds, 0);
+                Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, KernelMemoryCompatExports.KernelUtimes(context));
+                Assert.Equal(written, File.GetLastWriteTimeUtc(hostPath));
+            }
+
+            Assert.Equal(refused + 4, KernelMemoryCompatExports.FileTimesOutsideHostRange);
+        }
+        finally
+        {
+            _ = KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
+            Directory.Delete(hostRoot, recursive: true);
+        }
     }
 
     private static void WriteTimeval(FakeCpuMemory memory, ulong address, long seconds, long microseconds)

@@ -264,16 +264,32 @@ public static partial class Gen5MslTranslator
 
                 // An integer input is flat in Metal; a packed slot that is not flat refuses to interpolate it
                 // (TryEmitInterpolation), so its bits are never weighted.
-                var qualifier = (PixelInputControl(attribute) & 0x400u) != 0 ||
-                    _flatParameterAttributes.Contains(attribute) || IsPackedPixelAttribute(attribute)
+                var flatInput = (PixelInputControl(attribute) & 0x400u) != 0 ||
+                    _flatParameterAttributes.Contains(attribute) || IsPackedPixelAttribute(attribute);
+                if (!flatInput && SampleZeroInterpolant(InterpolationBit(attribute)) is { } sampleZero)
+                {
+                    // Read at sample 0's programmed location (PixelSampleZero) through interpolate_at_offset.
+                    source.AppendLine($"    {sampleZero} attr{attribute} [[user(locn{locations[index]})]];");
+                    continue;
+                }
+
+                var qualifier = flatInput
                     ? ", flat"
-                    : InterpolationQualifier(attribute) is { } mode ? $", {mode}" : string.Empty;
+                    : HostBarycentricQualifier(InterpolationBit(attribute)) is { } mode ? $", {mode}" : string.Empty;
                 source.AppendLine($"    {PixelInputType(attribute)} attr{attribute} [[user(locn{locations[index]}){qualifier}]];");
             }
 
             foreach (var interpolant in _manualInterpolation?.Interpolants ?? [])
             {
-                var mode = BarycentricQualifier((int)interpolant.Barycentric) is { } qualifier ? $", {qualifier}" : string.Empty;
+                var field = InterpolantField(interpolant.Location, interpolant.Kind);
+                if (SampleZeroInterpolant((int)interpolant.Barycentric) is { } sampleZero)
+                {
+                    source.AppendLine(
+                        $"    {sampleZero} {field} [[user({InterpolantName(interpolant.Location, interpolant.Kind)})]];");
+                    continue;
+                }
+
+                var mode = HostBarycentricQualifier((int)interpolant.Barycentric) is { } qualifier ? $", {qualifier}" : string.Empty;
                 source.AppendLine(
                     $"    float4 {InterpolantField(interpolant.Location, interpolant.Kind)} " +
                     $"[[user({InterpolantName(interpolant.Location, interpolant.Kind)}){mode}]];");
@@ -323,8 +339,11 @@ public static partial class Gen5MslTranslator
             source.AppendLine("    sharpemu_bary_persp /= dot(sharpemu_bary_persp, float3(1.0f));");
         }
 
-        private string PixelInputField(uint attribute) =>
-            $"sharpemu_in.attr{(_sharedPixelInputs.TryGetValue(attribute, out var owner) ? owner : attribute)}";
+        private string PixelInputField(uint attribute)
+        {
+            var owner = _sharedPixelInputs.TryGetValue(attribute, out var shared) ? shared : attribute;
+            return ReadsAttributeAtSampleZero(owner) ? $"{SampleZeroLocalPrefix}attr{owner}" : $"sharpemu_in.attr{owner}";
+        }
 
         private string PixelInputType(uint attribute) => IsPackedPixelAttribute(attribute) ? "uint4" : "float4";
 
@@ -360,9 +379,13 @@ public static partial class Gen5MslTranslator
             var value = VertexValue(field, 0, interpolation.Channel, packed);
             if (!flat)
             {
-                value = $"({value} * {PerspectiveBarycentricField}.x + " +
-                    $"{VertexValue(field, 1, interpolation.Channel, packed)} * {PerspectiveBarycentricField}.y + " +
-                    $"{VertexValue(field, 2, interpolation.Channel, packed)} * {PerspectiveBarycentricField}.z)";
+                // A slot at PERSP_SAMPLE reads sample 0's location when the draw asks for it (PixelSampleZero).
+                var barycentrics = InterpolationBit(interpolation.Attribute) == 0 && SampleZeroPerspectiveBarycentrics
+                    ? SampleZeroPerspectiveField
+                    : PerspectiveBarycentricField;
+                value = $"({value} * {barycentrics}.x + " +
+                    $"{VertexValue(field, 1, interpolation.Channel, packed)} * {barycentrics}.y + " +
+                    $"{VertexValue(field, 2, interpolation.Channel, packed)} * {barycentrics}.z)";
             }
 
             StoreVector(destination, AsUInt(value));
@@ -544,9 +567,10 @@ public static partial class Gen5MslTranslator
         // I/J VGPR of its V_INTERP_P1/P2 is. SPI_PS_INPUT_ADDR lays those out in bit order
         // (PERSP_SAMPLE/CENTER/CENTROID two VGPRs each, PULL_MODEL three, LINEAR_SAMPLE/
         // CENTER/CENTROID two each). PERSP_SAMPLE and LINEAR_SAMPLE interpolate at the
-        // sample, which on a single-sample target is the pixel center. Null for the pixel
-        // center with perspective, Metal's default (and the pull model's).
-        private string? InterpolationQualifier(uint attribute)
+        // sample, which on a single-sample target is the pixel center, or at sample 0's
+        // programmed location with PixelSampleZero (Gen5MslTranslator.SampleZero.cs). The
+        // SPI_PS_INPUT_ADDR bit, or null when no P1/P2 of the slot reads a VGPR.
+        private int? FindInterpolationBit(uint attribute)
         {
             foreach (var instruction in _request.Program.Instructions)
             {
@@ -569,7 +593,7 @@ public static partial class Gen5MslTranslator
                     var count = bit == 3 ? 3u : 2u;
                     if (vgpr >= start && vgpr < start + count)
                     {
-                        return BarycentricQualifier(bit);
+                        return bit;
                     }
 
                     start += count;
@@ -633,7 +657,7 @@ public static partial class Gen5MslTranslator
 
             foreach (var rewrite in _interpolationRewrites[pc])
             {
-                var value = $"sharpemu_in.{InterpolantField(rewrite.Location, rewrite.Kind)}[{rewrite.Channel}]";
+                var value = $"{InterpolantInput(rewrite.Location, rewrite.Kind)}[{rewrite.Channel}]";
                 if (rewrite.Scale != 1f)
                 {
                     value = $"({value} * as_type<float>(0x{BitConverter.SingleToUInt32Bits(rewrite.Scale):X8}u))";
@@ -700,7 +724,13 @@ public static partial class Gen5MslTranslator
                 ];
             }
 
-            var field = bit < 4 ? PerspectiveBarycentricField : LinearBarycentricField;
+            var field = bit switch
+            {
+                0 when SampleZeroPerspectiveBarycentrics => SampleZeroPerspectiveField,
+                4 when SampleZeroLinearBarycentrics => SampleZeroLinearField,
+                < 4 => PerspectiveBarycentricField,
+                _ => LinearBarycentricField,
+            };
             return [$"{field}.y", $"{field}.z"];
         }
 

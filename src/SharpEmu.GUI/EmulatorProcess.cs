@@ -165,14 +165,9 @@ internal sealed class EmulatorProcess : IDisposable
 
     public void UpdateInputSettings(InputSettings settings, bool sendToGame)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         lock (_sync)
         {
-            if (sendToGame && _inputChannel is InputSettingsChannel channel)
+            if (sendToGame && _inputChannel is ILauncherInputSettingsChannel channel)
             {
                 channel.SendToGame(settings);
             }
@@ -187,14 +182,9 @@ internal sealed class EmulatorProcess : IDisposable
     public bool TryTakeInputSettingsFromGame(out InputSettings? settings)
     {
         settings = null;
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
         lock (_sync)
         {
-            return _inputChannel is InputSettingsChannel channel && channel.TryReceiveFromGame(out settings);
+            return _inputChannel is ILauncherInputSettingsChannel channel && channel.TryReceiveFromGame(out settings);
         }
     }
 
@@ -346,15 +336,42 @@ internal sealed class EmulatorProcess : IDisposable
                 SandboxLaunchPolicy.ShouldSandbox(SandboxEnabled, Environment.GetEnvironmentVariable(SandboxLaunchPolicy.Variable)) ? "1" : "0";
         }
 
-        var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Could not start the emulator process.");
+        // The live input-settings channel: a file the game maps read-only (its sandbox grants that one file), and the
+        // game's answers as checksummed lines on its standard output (InputSettingsFileChannel).
+        var inputChannel = InputSettingsChannels.CreateForLaunch(SharpEmu.Logging.SharpEmuPaths.DataRoot);
+        if (inputChannel is not null)
+        {
+            startInfo.Environment[inputChannel.ChildEnvironment.Key] = inputChannel.ChildEnvironment.Value;
+        }
+
+        Process process;
+        try
+        {
+            process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("Could not start the emulator process.");
+        }
+        catch
+        {
+            inputChannel?.Dispose();
+            throw;
+        }
+
         process.EnableRaisingEvents = true;
-        process.OutputDataReceived += (_, eventArgs) => ForwardOutput(eventArgs.Data, isError: false);
+        process.OutputDataReceived += (_, eventArgs) =>
+        {
+            if (eventArgs.Data is { } line && inputChannel?.OfferOutputLine(line) == true)
+            {
+                return;
+            }
+
+            ForwardOutput(eventArgs.Data, isError: false);
+        };
         process.ErrorDataReceived += (_, eventArgs) => ForwardOutput(eventArgs.Data, isError: true);
         process.Exited += (_, _) => OnExited(process.ExitCode);
 
         lock (_sync)
         {
+            _inputChannel = inputChannel;
             _fallbackProcess = process;
             _processId = process.Id;
             _fallbackProcessId = process.Id;
@@ -364,6 +381,13 @@ internal sealed class EmulatorProcess : IDisposable
 
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
+
+        // A child that exited before _running was set had its Exited event ignored (OnExited returns early when not
+        // running), which would leak the input channel file and the rest; finish the exit here. OnExited runs once.
+        if (process.HasExited)
+        {
+            OnExited(process.ExitCode);
+        }
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -665,18 +689,8 @@ internal sealed class EmulatorProcess : IDisposable
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static InputSettingsChannel? CreateInputChannel()
-    {
-        try
-        {
-            return InputSettingsChannel.Create();
-        }
-        catch (InvalidOperationException exception)
-        {
-            Log.Warn($"Input settings changed while the game runs will not reach it: {exception.Message}");
-            return null;
-        }
-    }
+    private static InputSettingsChannel? CreateInputChannel() =>
+        InputSettingsChannels.CreateForLaunch(SharpEmu.Logging.SharpEmuPaths.DataRoot) as InputSettingsChannel;
 
     private void StartPipeReader(nint handle, bool isError)
     {

@@ -9,11 +9,15 @@ namespace SharpEmu.Libs.Kernel;
 public static partial class KernelPosixCompatExports
 {
     private const int Eio = 5;
+    private const int Erofs = 30;
     private const int StatfsSize = 472;
     private const uint StatfsVersion = 0x20030518;
     private const ulong MountReadOnly = 0x1;
     private const uint FileReadOnlyVolume = 0x80000;
     private const int OwnerWriteBit = 0x80;
+    private const int HostPermissionMask = 0x1FF;
+    private const int HostOwnerReadWrite = 0x180;
+    private const int HostOwnerSearch = 0x40;
     private static int _directoryModeReported;
 
     [SysAbiExport(Nid = "n01yNbQO5W4", ExportName = "fchmod", Target = Generation.Gen5, LibraryName = "libkernel")]
@@ -30,11 +34,27 @@ public static partial class KernelPosixCompatExports
                 return PosixFailure(ctx, Einval);
         }
 
+        if (KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(path!))
+        {
+            // The answer the open path gives on a read-only mount.
+            Console.Error.WriteLine($"[LOADER][WARN] fchmod: '{path}' is on a read-only mount; returning EROFS.");
+            return PosixFailure(ctx, Erofs);
+        }
+
         try
         {
             if (!OperatingSystem.IsWindows())
             {
-                File.SetUnixFileMode(path!, (UnixFileMode)mode);
+                // The guest's bits are kept for stat (GuestFileModes). The host file keeps the owner's read and
+                // write access (and search on a directory) so the emulator can still open it, and never takes
+                // setuid, setgid or the sticky bit from a guest.
+                var hostMode = (mode & HostPermissionMask) | HostOwnerReadWrite |
+                    (kind == KernelMemoryCompatExports.GuestDescriptorKind.Directory ? HostOwnerSearch : 0);
+                File.SetUnixFileMode(path!, (UnixFileMode)hostMode);
+                if (hostMode != mode)
+                {
+                    Interlocked.Increment(ref _hostModeAdjustments);
+                }
             }
             else if (kind == KernelMemoryCompatExports.GuestDescriptorKind.File)
             {
@@ -61,8 +81,17 @@ public static partial class KernelPosixCompatExports
             return PosixFailure(ctx, Eio);
         }
 
+        var created = kind == KernelMemoryCompatExports.GuestDescriptorKind.Directory
+            ? Directory.GetCreationTimeUtc(path!)
+            : File.GetCreationTimeUtc(path!);
+        GuestFileModes.Record(path!, mode, created);
         return ReturnPosix(ctx, 0);
     }
+
+    private static long _hostModeAdjustments;
+
+    /// <summary>fchmod calls whose mode was widened or masked before reaching the host file.</summary>
+    internal static long HostModeAdjustments => Interlocked.Read(ref _hostModeAdjustments);
 
     [SysAbiExport(Nid = "17Mfe1B3X6U", ExportName = "_fstatfs", Target = Generation.Gen5, LibraryName = "libkernel")]
     public static int Fstatfs(CpuContext ctx)
@@ -86,7 +115,9 @@ public static partial class KernelPosixCompatExports
 
         var record = new byte[StatfsSize];
         BitConverter.GetBytes(StatfsVersion).CopyTo(record, 0);
-        BitConverter.GetBytes(volume.ReadOnly ? MountReadOnly : 0UL).CopyTo(record, 8);
+        // The read-only flag is the guest mount's: the host volume of /app0 or an image mount is writable.
+        var readOnly = volume.ReadOnly || KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(path!);
+        BitConverter.GetBytes(readOnly ? MountReadOnly : 0UL).CopyTo(record, 8);
         BitConverter.GetBytes(volume.BlockSize).CopyTo(record, 16);
         BitConverter.GetBytes(volume.BlockSize).CopyTo(record, 24);
         BitConverter.GetBytes(volume.TotalBytes / volume.BlockSize).CopyTo(record, 32);
@@ -127,16 +158,19 @@ public static partial class KernelPosixCompatExports
             return true;
         }
 
-        var drive = DriveInfo.GetDrives()
-            .Where(candidate => path.StartsWith(candidate.RootDirectory.FullName, StringComparison.Ordinal))
-            .MaxBy(candidate => candidate.RootDirectory.FullName.Length);
-        if (drive is null || !drive.IsReady)
+        // The sizes come from the statfs of the file's own volume: DriveInfo asks the host about the path it is given.
+        // Matching the path against the mount list picked "/" on macOS, the sealed system volume, for every file
+        // that lives on the data volume or an external one.
+        try
+        {
+            var drive = new DriveInfo(path);
+            volume = new HostVolume(4096, (ulong)drive.TotalSize, (ulong)drive.TotalFreeSpace, (ulong)drive.AvailableFreeSpace, 255, false);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
             return false;
         }
-
-        volume = new HostVolume(4096, (ulong)drive.TotalSize, (ulong)drive.TotalFreeSpace, (ulong)drive.AvailableFreeSpace, 255, false);
-        return true;
     }
 
     [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]

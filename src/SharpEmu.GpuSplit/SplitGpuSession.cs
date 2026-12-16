@@ -94,7 +94,14 @@ public sealed class SplitGpuSession : IDisposable
         ImageStore = new RemoteImageStore(this, channel.SyncCalls, _state);
         Backend = new RemoteGpuBackend(this);
         OverlayLayerSender = new SplitOverlayLayerSender(Writer, () => IsAlive);
+        SystemUi = new SplitSystemUi(Writer, SystemMenuTarget.Instance, Report);
     }
+
+    /// <summary>The pause menu's and screenshots' way to the GPU process's window and presenter (protocol 20).</summary>
+    internal SplitSystemUi SystemUi { get; private set; }
+
+    /// <summary>Tests: the system UI drives this target instead of the menu (before the session starts).</summary>
+    internal void UseSystemUiTarget(ISystemUiTarget target) => SystemUi = new SplitSystemUi(Writer, target, Report);
 
     /// <summary>Paints this process's overlay layers for the GPU process's drawable and sends them there.</summary>
     internal SplitOverlayLayerSender OverlayLayerSender { get; }
@@ -286,6 +293,8 @@ public sealed class SplitGpuSession : IDisposable
         HostCompileStall.Shared.Remote = _state;
         // The PSSR capture is kept there, with the images; the guest's requests and questions go there.
         PsmlExports.CaptureRelay = new PssrCaptureRelay(this);
+        // The pause menu runs here, on its own thread; captures and the paused frame cross to the presenter.
+        SystemUi.Start();
         _globalsInstalled = true;
     }
 
@@ -551,9 +560,24 @@ public sealed class SplitGpuSession : IDisposable
                 }
 
                 var text = GpuSplitWire.TextAfter<VideoOutNoticeMessage>(payload, (int)message.TextLength);
+                if (SplitSystemUi.IsSystemUiNotice((GpuSplitNotice)message.Kind))
+                {
+                    // Queued to the menu's own thread (fields only, here).
+                    SystemUi.TakeNotice((GpuSplitNotice)message.Kind, text);
+                    break;
+                }
+
                 Post(() => _guest.Notice((GpuSplitNotice)message.Kind, text));
                 break;
             }
+
+            case GpuRemoteMessage.CapturedFrame:
+                SystemUi.TakeCapturedPiece(payload);
+                break;
+
+            case GpuRemoteMessage.SystemMenuPointer:
+                SystemUi.TakePointer(payload);
+                break;
 
             case GpuRemoteMessage.Input:
                 TakeInput(payload);
@@ -950,6 +974,8 @@ public sealed class SplitGpuSession : IDisposable
 
     private void Detach()
     {
+        // The menu closes first: its guest pause and clock hold must not outlive the GPU process that showed it.
+        SystemUi.Dispose();
         CloseGuestClockHold();
         if (_agcBuffersPublished)
         {
