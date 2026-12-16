@@ -803,7 +803,11 @@ internal sealed partial class MetalRenderHost :
             MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _openOnHoist ? _hoistEvent : _sharedEvent, serial);
         }
 
-        if (_completions.WantsCompletionHandler && !_openOnHoist && discarded == 0)
+        if (discarded != 0)
+        {
+            _completions.Track(0, serial);
+        }
+        else if (_completions.WantsCompletionHandler && !_openOnHoist)
         {
             // The handler is a global block with no state: it wakes whoever waits on the shared
             // event, which the signal above has already advanced, and reads the buffer's status,
@@ -826,10 +830,6 @@ internal sealed partial class MetalRenderHost :
         if (discarded == 0)
         {
             MetalNative.SendVoid(_commandBuffer, SelCommit);
-        }
-        else
-        {
-            _completions.RecordFinished(serial, discarded, "injected by a test: the command buffer was discarded");
         }
 
         if (GateHoistProbe)

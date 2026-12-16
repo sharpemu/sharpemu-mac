@@ -224,11 +224,16 @@ internal sealed class MetalCompletionQueue : IDisposable
     // does not sit out a GPU that is seconds behind (or a serial nothing will signal).
     private volatile bool _waitsCancelled;
 
-    // Command buffers committed with the handler, by pointer, and the serials whose handler has
-    // not run yet: a submission's status is known only once its handler ran, and a failed one
-    // never signals the shared event.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<nint, ulong> _trackedBuffers = new();
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> _awaitingHandler = new();
+    // Submissions committed with the handler, in serial order, each with its outcome, until the
+    // worker has settled the labels they carried: a submission's status is known only once its
+    // handler ran, and a failed one never signals the shared event. One lock and one state per
+    // serial: the handler turns a serial from pending to completed or failed in one step, so the
+    // worker never sees it as neither (a failed serial's labels were dropped when the handler ran
+    // between the worker taking the failures and settling the labels).
+    private readonly object _trackGate = new();
+    private TrackedSubmission[] _tracked = new TrackedSubmission[128];
+    private int _trackedHead;
+    private int _trackedCount;
     private readonly System.Collections.Concurrent.ConcurrentQueue<MetalSubmissionFailure> _failures = new();
     private readonly object _abandonGate = new();
     private readonly SortedSet<ulong> _abandoned = new();
@@ -261,7 +266,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private void OnGpuCompleted(nint commandBuffer)
     {
         Interlocked.Increment(ref _handlerWakeups);
-        if (commandBuffer != 0 && _trackedBuffers.TryRemove(commandBuffer, out var serial))
+        if (commandBuffer != 0 && TryFindPending(commandBuffer, out var serial))
         {
             var status = MetalV2Native.SendValue(commandBuffer, SelStatus);
             if (status == CommandBufferStatusError)
@@ -295,12 +300,107 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// </summary>
     public void Track(nint commandBuffer, ulong serial)
     {
-        _awaitingHandler[serial] = 0;
-        _trackedBuffers[commandBuffer] = serial;
+        lock (_trackGate)
+        {
+            if (_trackedCount == _tracked.Length)
+            {
+                var grown = new TrackedSubmission[_tracked.Length * 2];
+                for (var index = 0; index < _trackedCount; index++)
+                {
+                    grown[index] = _tracked[(_trackedHead + index) % _tracked.Length];
+                }
+
+                _tracked = grown;
+                _trackedHead = 0;
+            }
+
+            _tracked[(_trackedHead + _trackedCount) % _tracked.Length] =
+                new TrackedSubmission(commandBuffer, serial, MetalSubmissionOutcome.Pending);
+            _trackedCount++;
+        }
     }
 
-    /// <summary>Whether a serial's command buffer was committed with the handler and the handler has not run.</summary>
-    public bool AwaitsHandler(ulong serial) => !_awaitingHandler.IsEmpty && _awaitingHandler.ContainsKey(serial);
+    /// <summary>
+    /// What became of a submission: pending while it was committed with the handler and the
+    /// handler has not run, then completed or failed. A serial committed without the handler, or
+    /// one already settled, reads as completed.
+    /// </summary>
+    public MetalSubmissionOutcome OutcomeOf(ulong serial)
+    {
+        lock (_trackGate)
+        {
+            var index = IndexOfLocked(serial);
+            return index < 0 ? MetalSubmissionOutcome.Completed : _tracked[index].Outcome;
+        }
+    }
+
+    /// <summary>The worker settled every submission through this serial: those whose outcome is known go.</summary>
+    public void ForgetSettledThrough(ulong serial)
+    {
+        lock (_trackGate)
+        {
+            while (_trackedCount != 0)
+            {
+                ref var head = ref _tracked[_trackedHead];
+                if (head.Serial > serial || head.Outcome == MetalSubmissionOutcome.Pending)
+                {
+                    return;
+                }
+
+                head = default;
+                _trackedHead = (_trackedHead + 1) % _tracked.Length;
+                _trackedCount--;
+            }
+        }
+    }
+
+    /// <summary>Submissions whose outcome the worker has not forgotten yet (tests).</summary>
+    internal int TrackedCount
+    {
+        get
+        {
+            lock (_trackGate)
+            {
+                return _trackedCount;
+            }
+        }
+    }
+
+    private bool TryFindPending(nint commandBuffer, out ulong serial)
+    {
+        lock (_trackGate)
+        {
+            for (var offset = 0; offset < _trackedCount; offset++)
+            {
+                ref var entry = ref _tracked[(_trackedHead + offset) % _tracked.Length];
+                if (entry.Buffer == commandBuffer && entry.Outcome == MetalSubmissionOutcome.Pending)
+                {
+                    serial = entry.Serial;
+                    return true;
+                }
+            }
+        }
+
+        serial = 0;
+        return false;
+    }
+
+    private int IndexOfLocked(ulong serial)
+    {
+        for (var offset = 0; offset < _trackedCount; offset++)
+        {
+            var index = (_trackedHead + offset) % _tracked.Length;
+            if (_tracked[index].Serial == serial)
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    private record struct TrackedSubmission(nint Buffer, ulong Serial, MetalSubmissionOutcome Outcome);
+
 
     /// <summary>
     /// A submission finished: errorCode zero when it completed, otherwise the NSError code
@@ -311,10 +411,29 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// </summary>
     public void RecordFinished(ulong serial, long errorCode, string? description)
     {
+        lock (_trackGate)
+        {
+            // Outcome first, in the one step the worker reads: by the time the serial can count
+            // as done below, its labels are known to need writing.
+            var index = IndexOfLocked(serial);
+            if (index >= 0)
+            {
+                _tracked[index] = _tracked[index] with
+                {
+                    Buffer = 0,
+                    Outcome = errorCode != 0 ? MetalSubmissionOutcome.Failed : MetalSubmissionOutcome.Completed,
+                };
+            }
+
+            if (errorCode != 0)
+            {
+                Interlocked.Increment(ref _failedSubmissions);
+                _failures.Enqueue(new MetalSubmissionFailure(serial, errorCode, description ?? $"code {errorCode}"));
+            }
+        }
+
         if (errorCode != 0)
         {
-            Interlocked.Increment(ref _failedSubmissions);
-            _failures.Enqueue(new MetalSubmissionFailure(serial, errorCode, description ?? $"code {errorCode}"));
             lock (_abandonGate)
             {
                 _abandoned.Add(serial);
@@ -322,7 +441,6 @@ internal sealed class MetalCompletionQueue : IDisposable
             }
         }
 
-        _awaitingHandler.TryRemove(serial, out _);
         WakeWaiters();
     }
 
@@ -1028,6 +1146,14 @@ internal sealed class MetalCompletionQueue : IDisposable
         Volatile.Write(ref _ended, ended);
         return ended;
     }
+}
+
+/// <summary>What became of a submission committed with the completion handler.</summary>
+internal enum MetalSubmissionOutcome : byte
+{
+    Pending,
+    Completed,
+    Failed,
 }
 
 /// <summary>A submission whose command buffer failed: its serial, the NSError code and Metal's description.</summary>

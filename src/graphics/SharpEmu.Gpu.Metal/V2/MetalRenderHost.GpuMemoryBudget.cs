@@ -75,14 +75,18 @@ internal sealed partial class MetalRenderHost
     private long _outOfMemoryReleasedBytes;
     private int _submissionFailureReports;
     private readonly HashSet<long> _reportedFailureCodes = [];
-    private readonly HashSet<ulong> _failedReplaySerials = [];
 
     /// <summary>
-    /// Test seam: called with each serial as its command buffer is committed; a non-zero NSError
-    /// code makes the host treat the buffer as one the GPU discarded with that error (it is not
-    /// committed, signals nothing, and the completion handler path reports the failure).
+    /// Test seam: called with each serial as its command buffer is committed; non-zero makes the
+    /// host treat the buffer as one the GPU discarded: it is not committed and signals nothing,
+    /// and its serial waits for its outcome as a committed one waits for its handler. The test
+    /// stands in for the handler: it calls <see cref="MetalCompletionQueue.RecordFinished"/>
+    /// for the serial, from any thread, when it chooses.
     /// </summary>
     internal Func<ulong, long>? SubmissionFailureInjection { get; set; }
+
+    /// <summary>Test seam: runs on the worker after it took the recorded failures and before it settles the labels.</summary>
+    internal Action? AfterFailuresTaken { get; set; }
 
     /// <summary>The budget for memory held by submissions not yet completed; zero when the bound is off.</summary>
     internal ulong DeferredMemoryBudgetBytes
@@ -220,7 +224,6 @@ internal sealed partial class MetalRenderHost
         while (_completions.TryTakeFailure(out var failure))
         {
             Interlocked.Increment(ref _failedSubmissions);
-            _failedReplaySerials.Add(failure.Serial);
             ulong released = 0;
             if (failure.OutOfMemory)
             {
@@ -247,6 +250,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
+        AfterFailuresTaken?.Invoke();
         if (_completions.WantsCompletionHandler)
         {
             SettleLabelReplaysThrough(completed);

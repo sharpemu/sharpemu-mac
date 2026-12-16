@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE;
@@ -117,6 +118,10 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
 
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label, 0x1234));
         var wait = Task.Run(host.FlushAndWaitForGpu);
+        // Nothing signals the discarded buffer; its handler, which the test stands in for, says it failed.
+        Assert.False(wait.Wait(100), "The wait returned before the failed submission's handler ran.");
+        Assert.NotEqual(0UL, failed);
+        host.Completions.RecordFinished(failed, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory");
         Assert.True(wait.Wait(5000), "The wait for a failed submission did not return.");
         WaitForCompletions(host);
         Assert.NotEqual(0UL, failed);
@@ -138,6 +143,52 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         var disposed = Stopwatch.StartNew();
         rig.Dispose();
         Assert.True(disposed.ElapsedMilliseconds < 2000, $"dispose took {disposed.ElapsedMilliseconds} ms");
+    }
+
+    // The handler for a failed submission can run while the worker settles labels: after it
+    // took the recorded failures, before it read whether the serial still waits for its handler.
+    // The serial then was neither waiting nor known to have failed, and its label was dropped as
+    // if the GPU had written it. A later submission has signalled past it here, as in the tester's
+    // log (serial=128990 completed=129053), so only the handler's outcome holds the label back.
+    [Fact]
+    public void AFailureRecordedWhileTheWorkerSettlesLabelsStillLandsItsLabel()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        var failed = InjectOneFailure(host);
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label, 0x1234));
+        host.FlushCommandBuffer();
+        Assert.NotEqual(0UL, failed.Value);
+        var recorded = false;
+        host.AfterFailuresTaken = () =>
+        {
+            // The handler runs exactly between the two, once a later submission signalled past it.
+            if (recorded || host.Completions.CompletedHint < failed.Value) return;
+            recorded = true;
+            host.Completions.RecordFinished(failed.Value, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory");
+        };
+
+        host.FlushAndWaitForGpu();
+        for (var poll = 0; poll < 4 && !recorded; poll++) host.PollGpuCompletions();
+        Assert.True(recorded, "The seam never ran with the failed serial passed.");
+        for (var poll = 0; poll < 4; poll++) host.PollGpuCompletions();
+        Assert.Equal(0x1234UL, rig.Backing.Read64(Label));
+        Assert.Equal(1L, host.ReplayedLabels);
+        Assert.Equal(0, host.Completions.TrackedCount);
+    }
+
+    // The first commit from now on is discarded; the test records its outcome itself.
+    private static StrongBox<ulong> InjectOneFailure(MetalRenderHost host)
+    {
+        var failed = new StrongBox<ulong>();
+        host.SubmissionFailureInjection = serial =>
+        {
+            if (failed.Value != 0) return 0;
+            failed.Value = serial;
+            return MetalCompletionQueue.OutOfMemoryErrorCode;
+        };
+        return failed;
     }
 
     // The presenter cancels the waits while it joins the worker: a worker inside a wait for a

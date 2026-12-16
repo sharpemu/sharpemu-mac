@@ -52,13 +52,21 @@ internal sealed partial class MetalRenderHost
     // the others drop theirs. Sampling cannot decide this: the in-flight ring lets a
     // submission go unsampled when it is full, and a failed one the ring let go had its
     // stores dropped as if it had finished, so the guest waited on them forever.
+    // The outcome is the one per-serial state the handler sets in a single step: a serial reads
+    // pending until then, so it is never neither waiting for its handler nor failed.
     private void SettleLabelReplaysThrough(ulong completed)
     {
-        while (_labelReplays.TryPeek(out var replay) && replay.Serial <= completed && !_completions.AwaitsHandler(replay.Serial))
+        while (_labelReplays.TryPeek(out var replay) && replay.Serial <= completed)
         {
+            var outcome = _completions.OutcomeOf(replay.Serial);
+            if (outcome == MetalSubmissionOutcome.Pending)
+            {
+                break;
+            }
+
             _labelReplays.Dequeue();
             var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
-            if (newest == replay.Serial && _failedReplaySerials.Contains(replay.Serial))
+            if (newest == replay.Serial && outcome == MetalSubmissionOutcome.Failed)
             {
                 WriteReplay(replay);
             }
@@ -69,11 +77,9 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        if (_failedReplaySerials.Count != 0)
-        {
-            var settledBelow = _labelReplays.TryPeek(out var next) ? Math.Min(next.Serial, completed + 1) : completed + 1;
-            _failedReplaySerials.RemoveWhere(serial => serial < settledBelow);
-        }
+        // Every serial below the first unsettled replay is settled: its outcome is no longer needed.
+        var settledThrough = _labelReplays.TryPeek(out var next) ? Math.Min(next.Serial - 1, completed) : completed;
+        _completions.ForgetSettledThrough(settledThrough);
     }
 
     private void WriteReplay(LabelReplay replay)
