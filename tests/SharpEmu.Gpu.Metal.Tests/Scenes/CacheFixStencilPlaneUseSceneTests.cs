@@ -85,8 +85,8 @@ public sealed class CacheFixStencilPlaneUseSceneTests(ITestOutputHelper output) 
         rig.DrawMesh(pm4, second.DepthControl(true, true, CompareFunc.Always), depth.Full(0.25f, 0, 1, 0));
         rig.Submit(pm4);
         cache.RefuseWritebackForTest = null;
-        Assert.Equal(1L, cache.TakeStencilPlaneMovesRefused());
 
+        // The bytes first: without the refusal check they are what fails (plane A never gets the stencil), the counter after.
         var depthValues = rig.Read<float>(depth.Depth, (int)(Size * Size));
         var planeA = rig.Read(depth.Stencil, (int)(Size * Size * 4));
         var planeBBytes = rig.Read(planeB, 0x10000);
@@ -94,6 +94,7 @@ public sealed class CacheFixStencilPlaneUseSceneTests(ITestOutputHelper output) 
         Assert.Equal(0.25f, depthValues[0]);
         Assert.Equal((int)(Size * Size), planeA.Count((byte)0x11));
         Assert.Equal(0x10000, planeBBytes.Count((byte)0x22));
+        Assert.Equal(1L, cache.TakeStencilPlaneMovesRefused());
     }
 
     // A read-only depth bind without stencil that loads a masked HTILE depth clear (MarkDepthTargetCleared) writes the depth
