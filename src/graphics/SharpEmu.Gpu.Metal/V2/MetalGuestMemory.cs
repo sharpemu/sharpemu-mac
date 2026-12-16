@@ -356,6 +356,13 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <summary>The backing alias size, which the granules cover.</summary>
     public ulong AliasBytes => _aliasSize;
 
+    // Bytes of the retired windows and views together, kept as they come and go: the in-flight
+    // bound reads it at every command buffer it opens, without either lock or a walk.
+    private long _retiredBytes;
+
+    /// <summary>Bytes the retired windows and dropped views hold until their submissions complete (the sum of both counts' bytes).</summary>
+    public ulong RetiredBytes => (ulong)Math.Max(0, Volatile.Read(ref _retiredBytes));
+
     /// <summary>
     /// Window buffers a move or re-cut replaced that wait for a submission to complete: their
     /// count, the bytes they map (part of <see cref="WindowCounts"/>' mapped bytes) and the
@@ -694,6 +701,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             if (window.Buffer != 0)
             {
                 _retired.Add((window, _submissionSerial));
+                Interlocked.Add(ref _retiredBytes, (long)window.Size);
             }
         }
 
@@ -711,6 +719,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
                 continue;
             }
 
+            Interlocked.Add(ref _retiredBytes, -(long)window.Size);
             ReleaseBuffer(window);
             _retired.RemoveAt(index);
         }
@@ -2180,6 +2189,11 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
                     MetalNative.SendVoid(window.Buffer, SelRelease);
                     window.Buffer = 0;
                 }
+            }
+
+            foreach (var (window, _) in _retired)
+            {
+                Interlocked.Add(ref _retiredBytes, -(long)window.Size);
             }
 
             _retired.Clear();

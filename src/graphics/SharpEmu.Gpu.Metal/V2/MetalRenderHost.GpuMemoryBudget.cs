@@ -58,6 +58,7 @@ internal readonly record struct MetalGpuMemoryAccount(
 internal sealed partial class MetalRenderHost
 {
     private const ulong MinimumDeferredBudgetBytes = 256UL * 1024 * 1024;
+    private const int PollModeBoundWaitMilliseconds = 2000;
 
     private static readonly long DeferredBudgetSettingMb =
         long.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_INFLIGHT_MB"), NumberStyles.Integer,
@@ -100,6 +101,9 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>Submissions that failed out of GPU memory, since startup.</summary>
     internal long OutOfMemoryFailures => Interlocked.Read(ref _outOfMemoryFailures);
+
+    /// <summary>Device bytes the recovery after out-of-memory failures released, since startup.</summary>
+    internal long OutOfMemoryReleasedBytes => Interlocked.Read(ref _outOfMemoryReleasedBytes);
 
     /// <summary>Label stores the host wrote because the submission carrying them failed, since startup.</summary>
     internal long ReplayedLabels => Interlocked.Read(ref _replayedLabels);
@@ -176,11 +180,20 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        var (held, oldest) = DeferredReleaseBytes;
-        if ((long)held > Interlocked.Read(ref _deferredBoundPeakBytes))
+        // The running total, without the locks and walks of DeferredReleaseBytes: those are paid
+        // only once the budget is passed.
+        var total = _guestMemory.RetiredBytes;
+        if ((long)total > Interlocked.Read(ref _deferredBoundPeakBytes))
         {
-            Interlocked.Exchange(ref _deferredBoundPeakBytes, (long)held);
+            Interlocked.Exchange(ref _deferredBoundPeakBytes, (long)total);
         }
+
+        if (total <= budget)
+        {
+            return;
+        }
+
+        var (held, oldest) = DeferredReleaseBytes;
 
         // Only a committed submission can be waited for; the one just opened is not.
         while (held > budget && oldest != 0 && oldest <= _previousSerial)
@@ -198,6 +211,19 @@ internal sealed partial class MetalRenderHost
             if (_completions.WaitsCancelled)
             {
                 // The worker is stopping: a wait would return at once and release nothing.
+                return;
+            }
+
+            if (!_completions.WantsCompletionHandler &&
+                !_completions.WaitForSignalled(oldest, PollModeBoundWaitMilliseconds))
+            {
+                // Without the completion handler (SHARPEMU_METAL_V2_POLL_COMPLETIONS=1) nothing
+                // resolves a failed submission's serial: if the oldest and everything after it
+                // failed, a wait for it would never return. The bound gives up on this opening.
+                MetalV2Diagnostics.WarnOnce(
+                    "inflight-bound-poll",
+                    $"The in-flight bound's wait timed out without the completion handler: oldest={oldest} " +
+                    $"completed={CompletedSerial} held_mb={held / (1024 * 1024)}; recording goes on over the budget.");
                 return;
             }
 

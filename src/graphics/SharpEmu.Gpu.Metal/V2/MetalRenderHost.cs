@@ -812,8 +812,10 @@ internal sealed partial class MetalRenderHost :
         {
             _completions.Track(0, serial);
         }
-        else if (_completions.WantsCompletionHandler && !_openOnHoist)
+        else if (_completions.WantsCompletionHandler)
         {
+            // A buffer the gate-hoist probe opened on its own event carries the handler too: its
+            // status is known only from it, and a failed one's labels are written like any other's.
             // The handler is a global block with no state: it wakes whoever waits on the shared
             // event, which the signal above has already advanced, and reads the buffer's status,
             // so a failed submission is known even when the in-flight ring never samples it.

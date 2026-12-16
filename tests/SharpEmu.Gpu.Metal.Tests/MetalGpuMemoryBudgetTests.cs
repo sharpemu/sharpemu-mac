@@ -66,6 +66,8 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
             }
 
             heldPeak = Math.Max(heldPeak, host.DeferredReleaseBytes.Bytes);
+            // The running total the bound reads without locks is the same sum the walk makes.
+            Assert.Equal(host.DeferredReleaseBytes.Bytes, host.GuestMemory.RetiredBytes);
             var edge = GuestBase + ((ulong)(step % 2) + 1) * Granule;
             var memory = host.GuestMemory;
             Assert.True(memory.Resolve(edge - 0x8000, 0x8000).IsValid);
@@ -95,6 +97,7 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         // Everything the GPU finished goes at the next submission.
         Assert.True(host.IsRecording);
         Assert.Equal(0UL, host.DeferredReleaseBytes.Bytes);
+        Assert.Equal(0UL, host.GuestMemory.RetiredBytes);
     }
 
     // A command buffer the GPU discards (out of memory) never signals its serial and copies none
