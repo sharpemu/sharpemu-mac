@@ -451,7 +451,7 @@ internal static class TranslationDiskCache
     internal static bool TryTranslate(string key, IGuestGpuBackend backend, Translation translate,
         out IGuestCompiledShader? compiled, out string error, ShaderCompileRequest? request = null)
     {
-        if (TryLoadCounted(key, backend, request, out compiled, out error))
+        if (TryLoadCounted(key, backend, request, out compiled, out error, out var rejected))
         {
             return true;
         }
@@ -476,8 +476,11 @@ internal static class TranslationDiskCache
 
         try
         {
-            // A translation that ended after this request first looked stored its entry before it left the table.
-            var translated = TryLoadCounted(key, backend, request, out compiled, out error) || TranslateAndStore(key, translate, out compiled, out error);
+            // A translation that ended after this request first looked stored its entry before it left the table. An entry
+            // this request found damaged is not read a second time: it stays one counted rejection (RejectedEntries) and is
+            // translated and replaced; a translation that replaced it in between only costs this one translation again.
+            var translated = (!rejected && TryLoadCounted(key, backend, request, out compiled, out error)) ||
+                TranslateAndStore(key, translate, out compiled, out error);
             flight.SetResult((translated, error));
             return translated;
         }
@@ -493,10 +496,13 @@ internal static class TranslationDiskCache
     }
 
     private static bool TryLoadCounted(string key, IGuestGpuBackend backend, ShaderCompileRequest? request,
-        out IGuestCompiledShader? compiled, out string error)
+        out IGuestCompiledShader? compiled, out string error) => TryLoadCounted(key, backend, request, out compiled, out error, out _);
+
+    private static bool TryLoadCounted(string key, IGuestGpuBackend backend, ShaderCompileRequest? request,
+        out IGuestCompiledShader? compiled, out string error, out bool rejected)
     {
         error = string.Empty;
-        compiled = TryLoad(key, backend, request);
+        compiled = TryLoad(key, backend, request, out rejected);
         if (compiled is null)
         {
             return false;
@@ -519,8 +525,13 @@ internal static class TranslationDiskCache
     }
 
     // The stored program for key as the backend's shader (for request, when given); null on a miss or a damaged entry.
-    internal static IGuestCompiledShader? TryLoad(string key, IGuestGpuBackend backend, ShaderCompileRequest? request = null)
+    internal static IGuestCompiledShader? TryLoad(string key, IGuestGpuBackend backend, ShaderCompileRequest? request = null) =>
+        TryLoad(key, backend, request, out _);
+
+    // rejected: an entry was there and was not taken (counted once in RejectedEntries).
+    private static IGuestCompiledShader? TryLoad(string key, IGuestGpuBackend backend, ShaderCompileRequest? request, out bool rejected)
     {
+        rejected = false;
         if (_folder is not { } folder)
         {
             return null;
@@ -538,7 +549,7 @@ internal static class TranslationDiskCache
             if (file.Length is <= 32 or > MaxEntryBytes ||
                 !CryptographicOperations.FixedTimeEquals(file.AsSpan(0, 32), SHA256.HashData(file.AsSpan(32))))
             {
-                return Rejected(key, "size or checksum");
+                return Rejected(key, "size or checksum", out rejected);
             }
 
             // The entry inflates as it is read, so its payload goes straight into its own array and no buffer holds the
@@ -546,7 +557,7 @@ internal static class TranslationDiskCache
             using var reader = new BinaryReader(new ZLibStream(new MemoryStream(file, 32, file.Length - 32, false), CompressionMode.Decompress));
             if (reader.ReadInt32() != Version || reader.ReadString() != key)
             {
-                return Rejected(key, "version or key");
+                return Rejected(key, "version or key", out rejected);
             }
 
             uint? mask = reader.ReadBoolean() ? reader.ReadUInt32() : null;
@@ -554,7 +565,7 @@ internal static class TranslationDiskCache
             var payload = reader.ReadBytes(payloadLength);
             if (payload.Length != payloadLength)
             {
-                return Rejected(key, "short payload");
+                return Rejected(key, "short payload", out rejected);
             }
 
             var shader = request is null
@@ -562,7 +573,7 @@ internal static class TranslationDiskCache
                 : backend.CreateCachedShader(payload, mask, request);
             if (shader is null)
             {
-                return Rejected(key, $"the {backend.BackendName} backend refused the payload");
+                return Rejected(key, $"the {backend.BackendName} backend refused the payload", out rejected);
             }
 
             MarkUsed(path);
@@ -570,13 +581,14 @@ internal static class TranslationDiskCache
         }
         catch (Exception error)
         {
-            return Rejected(key, $"{error.GetType().Name}: {error.Message}");
+            return Rejected(key, $"{error.GetType().Name}: {error.Message}", out rejected);
         }
     }
 
     // A rejected entry is a miss: counted, and the first one of the process logged with its reason.
-    private static IGuestCompiledShader? Rejected(string key, string reason)
+    private static IGuestCompiledShader? Rejected(string key, string reason, out bool rejected)
     {
+        rejected = true;
         if (Interlocked.Increment(ref _rejectedEntries) == 1)
         {
             Console.Error.WriteLine($"[PERF][TRANSLATION_CACHE] entry {key[..Math.Min(16, key.Length)]} not taken ({reason}); translating again.");
