@@ -143,6 +143,8 @@ public static class GpuHostMain
             });
             HostMainThread.Pump();
             _ = ring.Join(TimeSpan.FromSeconds(5));
+            // Always printed (cheap): what this process was given and what it presented, for tests and logs.
+            Console.Error.WriteLine(service.Summary);
             return exitCode;
         }
     }
