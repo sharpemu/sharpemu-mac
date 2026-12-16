@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE;
+using SharpEmu.HLE.FileSystem;
 using SharpEmu.Libs.Kernel;
 using Xunit;
 
@@ -20,6 +21,7 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
     private const ulong FsBase = MemoryBase + 0x2000;
     private const int Erofs = 30;
     private const int StatModeOffset = 8;
+    private const int DefaultRegularMode = 0x1A4;
     private const ulong StatfsFlagsOffset = 8;
 
     private readonly string _identity = Guid.NewGuid().ToString("N");
@@ -197,6 +199,112 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
 
         Assert.True(KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(file));
         Assert.Equal(File.Exists(respelled), KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(respelled));
+    }
+
+    [Fact]
+    public void AGuestModeBelongsToItsFileThroughRenamesAndANewFileAtTheOldNameStartsWithTheDefault()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(Path.Combine(_hostRoot, "DIR"));
+        CreateFile(Path.Combine("DIR", "SAVE.DAT"));
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var fd = Open("DIR/SAVE.DAT", 0x2);
+        Assert.Equal(0, Fchmod(fd, 0x124));
+        Assert.Equal(0, Close(fd));
+
+        // The mode moves with the file, and a new file under the old name is a different file.
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "DIR", "SAVE.DAT"), Path.Combine(_hostRoot, "DIR", "MOVED.DAT")));
+        CreateFile(Path.Combine("DIR", "SAVE.DAT"));
+        Assert.Equal(0x124, StatModeOf("DIR/MOVED.DAT"));
+        Assert.Equal(DefaultRegularMode, StatModeOf("DIR/SAVE.DAT"));
+
+        // Renaming a folder on the way keeps it too, and so does moving it back.
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "DIR"), Path.Combine(_hostRoot, "DIR2")));
+        Assert.Equal(0x124, StatModeOf("DIR2/MOVED.DAT"));
+        File.Delete(Path.Combine(_hostRoot, "DIR2", "SAVE.DAT"));
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "DIR2", "MOVED.DAT"), Path.Combine(_hostRoot, "DIR2", "SAVE.DAT")));
+        Assert.Equal(0x124, StatModeOf("DIR2/SAVE.DAT"));
+    }
+
+    [Fact]
+    public void AGuestModeIsFoundThroughAnotherSpellingOfTheNameWhereTheVolumeFoldsCase()
+    {
+        if (OperatingSystem.IsWindows() || !HostVolumeCase.FoldsAt(_hostRoot))
+        {
+            return;
+        }
+
+        CreateFile("save.dat");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var fd = Open("save.dat", 0x2);
+        Assert.Equal(0, Fchmod(fd, 0x100));
+        Assert.Equal(0, Close(fd));
+
+        Assert.Equal(0x100, StatModeOf("SAVE.DAT"));
+
+        // Renaming it to another case of its own name replaces nothing: the mode stays.
+        var count = GuestFileModes.Count;
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "save.dat"), Path.Combine(_hostRoot, "SAVE.DAT")));
+        Assert.Equal(count, GuestFileModes.Count);
+        Assert.Equal(0x100, StatModeOf("save.dat"));
+    }
+
+    [Fact]
+    public void AGuestModeIsForgottenWhenItsFileIsUnlinkedOrReplacedByARename()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CreateFile("GONE.DAT");
+        CreateFile("TARGET.DAT");
+        CreateFile("SOURCE.DAT");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var before = GuestFileModes.Count;
+        foreach (var name in new[] { "GONE.DAT", "TARGET.DAT" })
+        {
+            var fd = Open(name, 0x2);
+            Assert.Equal(0, Fchmod(fd, 0x100));
+            Assert.Equal(0, Close(fd));
+        }
+
+        Assert.Equal(before + 2, GuestFileModes.Count);
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/GONE.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelUnlink(_context));
+        Assert.Equal(before + 1, GuestFileModes.Count);
+
+        Assert.Equal(0, KernelMemoryCompatExports.RenameHostPath(
+            Path.Combine(_hostRoot, "SOURCE.DAT"), Path.Combine(_hostRoot, "TARGET.DAT")));
+        Assert.Equal(before, GuestFileModes.Count);
+        Assert.Equal(DefaultRegularMode, StatModeOf("TARGET.DAT"));
+
+        Directory.CreateDirectory(Path.Combine(_hostRoot, "EMPTY"));
+        var directory = Open("EMPTY", 0x0);
+        Assert.Equal(0, Fchmod(directory, 0x1C0));
+        Assert.Equal(0, Close(directory));
+        Assert.Equal(before + 1, GuestFileModes.Count);
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/EMPTY");
+        _context[CpuRegister.Rdi] = PathAddress;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelRmdir(_context));
+        Assert.Equal(before, GuestFileModes.Count);
+    }
+
+    private int StatModeOf(string name)
+    {
+        var fd = Open(name, 0x0);
+        var mode = StatMode(fd) & 0xFFF;
+        Assert.Equal(0, Close(fd));
+        return mode;
     }
 
     private string CreateFile(string name)

@@ -697,6 +697,8 @@ public static partial class KernelMemoryCompatExports
 
             var toIsDirectory = Directory.Exists(toHost);
             var toIsFile = !toIsDirectory && File.Exists(toHost);
+            // A replaced target dies with its guest mode; the source keeps its own (GuestFileModes).
+            var dying = toIsDirectory || toIsFile ? GuestFileModes.Dying(toHost, survivor: fromHost) : null;
             if (fromIsDirectory)
             {
                 if (toIsFile)
@@ -715,6 +717,7 @@ public static partial class KernelMemoryCompatExports
                 }
 
                 Directory.Move(fromHost, toHost);
+                GuestFileModes.Forget(dying);
                 return 0;
             }
 
@@ -724,6 +727,7 @@ public static partial class KernelMemoryCompatExports
             }
 
             File.Move(fromHost, toHost, overwrite: true);
+            GuestFileModes.Forget(dying);
             return 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

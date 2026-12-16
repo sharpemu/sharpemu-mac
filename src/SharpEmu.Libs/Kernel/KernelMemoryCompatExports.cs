@@ -2663,7 +2663,9 @@ public static partial class KernelMemoryCompatExports
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }
 
+            var dying = GuestFileModes.Dying(hostPath);
             File.Delete(hostPath);
+            GuestFileModes.Forget(dying);
             InvalidateNegativeStatCacheForPathAndAncestors(guestPath);
             InvalidateAprFileSizeCache(hostPath);
             AddNegativeStatCacheForGuestPath(guestPath);
@@ -2850,7 +2852,9 @@ public static partial class KernelMemoryCompatExports
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_ENOTEMPTY;
             }
 
+            var dying = GuestFileModes.Dying(hostPath);
             Directory.Delete(hostPath, recursive: false);
+            GuestFileModes.Forget(dying);
             InvalidateNegativeStatCacheForPathAndAncestors(guestPath);
             AddNegativeStatCacheForGuestPath(guestPath);
             if (_logOpen)
