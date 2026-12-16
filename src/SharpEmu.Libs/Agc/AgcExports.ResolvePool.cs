@@ -604,18 +604,33 @@ public static partial class AgcExports
                 }
             }
 
-            public void Dispose()
+            private int _stopped;
+            private bool _ended = true;
+
+            // Ends the workers, a bounded wait each (one still resolving is reported and left); whether all ended.
+            public bool Stop()
             {
+                if (Interlocked.Exchange(ref _stopped, 1) != 0)
+                {
+                    return Volatile.Read(ref _ended);
+                }
+
                 foreach (var worker in _workers)
                 {
                     worker.Queue.CompleteAdding();
                 }
 
+                var ended = true;
                 foreach (var worker in _workers)
                 {
-                    worker.Thread.Join();
+                    ended &= SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(worker.Thread, TimeSpan.FromSeconds(5));
                 }
+
+                Volatile.Write(ref _ended, ended);
+                return ended;
             }
+
+            public void Dispose() => _ = Stop();
         }
     }
 }

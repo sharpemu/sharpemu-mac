@@ -92,6 +92,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     private readonly Thread _thread;
     private readonly bool _useHostQos;
     private SharpEmu.HLE.Host.HostHelperThread? _helperThread;
+    /// <summary>The producer thread's name (and its HostThreadLifetime kind).</summary>
+    public const string ThreadName = "SharpEmu command stream";
+
     private int _producerThreadId;
     private int _started;
     private readonly object _lock = new();
@@ -144,7 +147,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         _useHostQos = useHostQos;
         if (recycleAsyncItems ?? RecycleAsyncItemsEnabled)
             _recycledItems = new Item?[MaxOutstanding];
-        _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu command stream" };
+        _thread = new Thread(SharpEmu.HLE.Host.HostThreadLifetime.Tracked(ThreadName, Run).Invoke) { IsBackground = true, Name = ThreadName };
     }
 
     public void Start()
@@ -152,7 +155,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         if (Interlocked.Exchange(ref _started, 1) != 0)
             throw new ThreadStateException("The command thread has already started.");
         if (_useHostQos)
-            _helperThread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu command stream", 16 * 1024 * 1024, Run);
+            _helperThread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 16 * 1024 * 1024, Run);
         else
             _thread.Start();
     }
@@ -1140,21 +1143,68 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     }
 
     // Ends the thread after its current slice; the render thread keeps running its items
-    // meanwhile, since the slice may wait for one.
-    public void Stop(Action runItems)
+    // meanwhile, since the slice may wait for one. A thread still running after the bound is
+    // reported and left (it stops at its next slice): a shutdown never waits for it forever.
+    // Returns whether the thread has ended (true when it never started): only then may its owner
+    // release what it uses. Called on the command thread itself, it neither waits for itself nor
+    // runs the items (they are the consumer's): the thread is told to stop, leaves at its next look
+    // at the flag once this call has returned, and Stop answers false, so the owner keeps what the
+    // thread still uses on its way out.
+    public bool Stop(Action runItems)
     {
         _stopping = true;
         _queue.Wake();
+        // The producer may be parked for room or for a synchronous item: the items it waits on run below.
+        lock (_lock) Monitor.PulseAll(_lock);
+        if (Volatile.Read(ref _started) == 0)
+        {
+            runItems();
+            return true;
+        }
+
+        if (IsProducerThread)
+        {
+            return false;
+        }
+
+        // An item that fails does not end the wait: the thread still has to end before its owner releases
+        // what it uses. The first failure is thrown once it has (or once it was reported).
+        Exception? failure = null;
         var deadline = Stopwatch.GetTimestamp() + 5 * Stopwatch.Frequency;
         while (IsAlive && Stopwatch.GetTimestamp() < deadline)
         {
-            runItems();
+            RunItems();
             if (_helperThread is { } helper) helper.Join(TimeSpan.FromMilliseconds(1));
             else _thread.Join(1);
         }
 
-        runItems();
+        RunItems();
+        if (IsAlive && Interlocked.Exchange(ref _stopReported, 1) == 0)
+        {
+            Console.Error.WriteLine($"[GPU][WARN] The thread \"{ThreadName}\" did not end within 5000 ms of its owner's shutdown; it is left running.");
+        }
+
+        if (failure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        }
+
+        return !IsAlive;
+
+        void RunItems()
+        {
+            try
+            {
+                runItems();
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
+        }
     }
+
+    private int _stopReported;
 
     private void Run()
     {

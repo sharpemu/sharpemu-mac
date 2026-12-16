@@ -393,13 +393,34 @@ public sealed class ComputeTickets : IDisposable
             $"[PERF][TICKETS] requested={Interlocked.Exchange(ref tickets.Requested, 0)} served={Interlocked.Exchange(ref tickets.Served, 0)} not_ready={Interlocked.Exchange(ref tickets.NotReady, 0)} no_ticket={Interlocked.Exchange(ref tickets.NoTicket, 0)} unused={Interlocked.Exchange(ref tickets.Unused, 0)} refused={Interlocked.Exchange(ref tickets.Refused, 0)} verified={Interlocked.Exchange(ref tickets.Verified, 0)} mismatches={Interlocked.Exchange(ref tickets.Mismatches, 0)}");
     }
 
-    public void Dispose()
+    private int _stopped;
+    private bool _ended = true;
+
+    // How long Stop waits for each worker (tests shorten it).
+    internal TimeSpan StopTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>Ends the workers, a bounded wait each (one still running is reported and left); whether all ended.</summary>
+    public bool Stop()
     {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+        {
+            return Volatile.Read(ref _ended);
+        }
+
         _queue?.CompleteAdding();
+        var ended = true;
         foreach (var thread in _threads)
         {
-            thread.Join();
+            ended &= HostThreadLifetime.JoinOrReport(thread, StopTimeout);
         }
+
+        Volatile.Write(ref _ended, ended);
+        return ended;
+    }
+
+    public void Dispose()
+    {
+        _ = Stop();
 
         if (ReferenceEquals(_reported, this))
         {

@@ -189,6 +189,9 @@ internal sealed class MetalGpuWorkerRelay : IGpuQueueRelay
 /// </summary>
 internal sealed class MetalCompletionQueue : IDisposable
 {
+    /// <summary>The queue thread's name (and its HostThreadLifetime kind).</summary>
+    internal const string ThreadName = "SharpEmu Metal completion";
+
     private const ulong WaitTimeoutMilliseconds = 50;
 
     // The safety net behind a completion handler: a missed wakeup costs this much
@@ -230,7 +233,7 @@ internal sealed class MetalCompletionQueue : IDisposable
                 : "[METAL-V2][INFO] Submission completions are polled on the shared event.");
         // TryApplyToCurrentThread in Run cannot raise a thread CoreCLR created: the class is set
         // when the thread is made.
-        _thread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu Metal completion", 4 * 1024 * 1024, Run);
+        _thread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 4 * 1024 * 1024, Run);
     }
 
     /// <summary>Whether a committed command buffer should carry the wakeup handler.</summary>
@@ -822,8 +825,24 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
     }
 
-    public void Dispose()
+    public void Dispose() => _ = Stop();
+
+    private int _stopRequested;
+    private bool _ended = true;
+
+    /// <summary>
+    /// Ends the queue's thread (a bounded wait: one still waiting on the event or running completion work is reported
+    /// and left). Returns whether it ended: one left running still reads the shared event, which this queue does not
+    /// retain, and runs completion work that may touch any of the host's state. A second call returns the first
+    /// one's answer.
+    /// </summary>
+    public bool Stop()
     {
+        if (Interlocked.Exchange(ref _stopRequested, 1) != 0)
+        {
+            return Volatile.Read(ref _ended);
+        }
+
         MetalCompletionSignal.Unbind(_wakeHandler);
         lock (_gate)
         {
@@ -836,7 +855,9 @@ internal sealed class MetalCompletionQueue : IDisposable
             Monitor.PulseAll(_wakeGate);
         }
 
-        _thread.Join(TimeSpan.FromSeconds(2));
+        var ended = _thread.JoinOrReport(TimeSpan.FromSeconds(2)) && !_thread.IsCurrentThread;
+        Volatile.Write(ref _ended, ended);
+        return ended;
     }
 }
 

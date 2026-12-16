@@ -46,7 +46,7 @@ public sealed class GuestFramePacer : IDisposable
         _budget = (long)(Stopwatch.Frequency / minGuestFps);
         _lastFlip = Stopwatch.GetTimestamp();
         _lastPoll = _lastFlip;
-        _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu guest frame pacer" };
+        _thread = new Thread(SharpEmu.HLE.Host.HostThreadLifetime.Tracked(ThreadName, Run).Invoke) { IsBackground = true, Name = ThreadName };
         _thread.Start();
     }
 
@@ -120,10 +120,21 @@ public sealed class GuestFramePacer : IDisposable
             $"guest_pacer=holds:{holds},held_ms:{ticks * 1000 / Stopwatch.Frequency},gpu_held_ms:{gpuTicks * 1000 / Stopwatch.Frequency}");
     }
 
-    public void Dispose()
+    /// <summary>The polling thread's name (and its HostThreadLifetime kind).</summary>
+    public const string ThreadName = "SharpEmu guest frame pacer";
+
+    /// <summary>
+    /// Ends the polling thread (it polls every 2 ms: a second is a stuck poll, reported and left) and resumes the
+    /// clock. Returns whether the thread ended: only then may its owner release what its polls read. Called on the
+    /// pacer's own thread (from a poll), it does not wait for itself and answers false.
+    /// </summary>
+    public bool Stop()
     {
         _stopping = true;
-        _thread.Join(1000);
+        var ended = SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(_thread, TimeSpan.FromSeconds(1));
         lock (_gate) Release();
+        return ended;
     }
+
+    public void Dispose() => _ = Stop();
 }

@@ -1224,18 +1224,19 @@ internal sealed partial class MetalRenderHost
         variants.Count = 0;
     }
 
-    // Before the pipelines are released at disposal: the builders finish what they hold.
-    private void StopBufferWordBuilders()
+    // Before the pipelines are released at disposal: the builders finish what they hold. Whether every builder
+    // ended: one left running still reads the pipeline entries and module functions it builds from.
+    private bool StopBufferWordBuilders()
     {
         _bufferWordStopping = true;
         _bufferWordQueue.CompleteAdding();
+        var ended = true;
         foreach (var builder in _bufferWordBuilders ?? [])
         {
-            if (!builder.IsCurrentThread)
-            {
-                builder.Join(TimeSpan.FromSeconds(30));
-            }
+            ended &= !builder.IsCurrentThread && builder.JoinOrReport(TimeSpan.FromSeconds(30));
         }
+
+        return ended;
     }
 
     // The PERF line's view: variants built, queued or compiling, and refused at a module's cap

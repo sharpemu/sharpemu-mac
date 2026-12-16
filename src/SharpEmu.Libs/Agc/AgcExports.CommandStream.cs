@@ -205,7 +205,7 @@ public static partial class AgcExports
         new(memory, host);
 
     // Translates the draws, dispatches, resets and flips of one interpreter host thread.
-    public sealed partial class CommandStreamTranslation
+    public sealed partial class CommandStreamTranslation : IDisposable
     {
         private readonly ICommandStreamHost _host;
         private readonly CpuContext _context;
@@ -614,6 +614,25 @@ public static partial class AgcExports
 
         // The resolution worker, so the render thread can order it with the stream's other work.
         public ParallelProgramPrefetch? Prefetch => _parallel;
+
+        /// <summary>
+        /// Ends the threads this translation started: the pools the sink brought (resolve workers, deferred
+        /// dispatch runs, compute tickets) and the program prefetch's resolvers, each with a bounded wait (one still
+        /// running then is reported and left). The owner calls it once the stream that fed them has stopped (no
+        /// command thread produces into them). Returns whether every one of them ended: only then may the owner
+        /// release what they read.
+        /// </summary>
+        public bool Stop()
+        {
+            var ended = _resolvePool?.Stop() ?? true;
+            ended &= _dispatchRuns?.Stop() ?? true;
+            ended &= _computeTicketPool?.Stop() ?? true;
+            Sink = null;
+            ended &= _parallel?.Stop() ?? true;
+            return ended;
+        }
+
+        public void Dispose() => _ = Stop();
 
         // Host work ordered behind the deferred draws before it (a barrier) rather than draining them.
         private sealed record PendingAction(Action Run, ulong WriteAddress, ulong WriteSize) : DeferredWork;
