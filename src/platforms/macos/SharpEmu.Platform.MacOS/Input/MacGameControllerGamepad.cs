@@ -1,7 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Runtime.InteropServices;
+using System.Diagnostics;
 using System.Runtime.Versioning;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Pad;
@@ -19,9 +19,15 @@ namespace SharpEmu.Platform.MacOS.Input;
 /// loop (<see cref="Windowing.MacHostWindow"/>), and the <see cref="IHostGamepadOutput"/>
 /// calls that arrive from guest threads only record intent under a lock; the
 /// polling tick applies it. Connect/disconnect is detected by comparing
-/// <c>+[GCController controllers]</c> each tick rather than by installing an
-/// NSNotificationCenter observer, which keeps this file free of Objective-C
-/// subclassing while still reacting within one frame.
+/// <c>+[GCController controllers]</c> each tick (<see cref="GameControllerSource"/>)
+/// rather than by installing an NSNotificationCenter observer, which keeps this
+/// file free of Objective-C subclassing while still reacting within one frame.
+///
+/// The controller and its mapping follow the launcher's input settings
+/// (<see cref="LiveInputSettings"/>, updated while the game runs): the chosen
+/// device, its binding string, stick dead zones and touch-pad halves, and its
+/// profile slot (<see cref="HostGamepadState.InputProfile"/>), exactly as the SDL
+/// window applies them; the active controller is reported for the in-game menu.
 ///
 /// <c>GCController.shouldMonitorBackgroundEvents</c> is deliberately left alone:
 /// the SDL window only fed the guest while focused, and
@@ -31,7 +37,16 @@ namespace SharpEmu.Platform.MacOS.Input;
 internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
 {
     private readonly object _outputGate = new();
+    private readonly IGameControllerSource _source;
+    private readonly IDisposable? _ownedSource;
+    private readonly MacControllerReader _reader;
+    private readonly Func<InputSettings> _settings;
+    private readonly RawControllerInputs _inputs = new();
 
+    private GameControllerDevice? _device;
+    private InputSettings? _profileSettings;
+    private GamepadProfile? _padProfile;
+    private byte _profileSlot;
     private nint _controller;
     private nint _profile;
     private string _name = "GameController gamepad";
@@ -64,59 +79,39 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
 
     private readonly bool _outputEnabled;
 
-    /// <param name="outputEnabled">
-    /// False for read-only consumers such as the launcher's menu navigation,
-    /// which must not build CoreHaptics engines or drive a running game's pad.
-    /// </param>
-    public MacGameControllerGamepad(bool outputEnabled = true)
+    public MacGameControllerGamepad()
+        : this(new GameControllerSource(), outputEnabled: true, settings: null, ownsSource: true)
     {
+    }
+
+    /// <param name="source">Where controllers come from: GameController in the app, a scripted source in tests.</param>
+    /// <param name="outputEnabled">False when nothing may drive the pad's rumble, lightbar or triggers.</param>
+    /// <param name="settings">The input settings; null reads <see cref="LiveInputSettings.Current"/> and polls its
+    /// channel for live changes.</param>
+    internal MacGameControllerGamepad(IGameControllerSource source, bool outputEnabled, Func<InputSettings>? settings, bool ownsSource = false)
+    {
+        _source = source;
+        _ownedSource = ownsSource ? source as IDisposable : null;
+        _reader = new MacControllerReader(source);
         _outputEnabled = outputEnabled;
-        // Loading the framework is what makes +[GCController controllers] and the
-        // GC* classes resolvable through objc_getClass.
-        NativeLibrary.TryLoad(MacObjC.GameControllerFramework, out _);
+        _settings = settings ?? PollLiveSettings;
     }
 
-    public bool IsConnected => _controller != 0;
+    public bool IsConnected => _device is not null;
 
-    /// <summary>
-    /// Reconciles the connected pad and reads one snapshot without publishing it
-    /// to <see cref="HostWindowInput"/> or applying any output. Main thread only.
-    /// </summary>
-    public bool TryReadState(out HostGamepadState state)
+    /// <summary>The controller being read, for tests and diagnostics.</summary>
+    internal GameControllerDevice? Device => _device;
+
+    private static InputSettings PollLiveSettings()
     {
-        state = default;
-        if (_disposed)
-        {
-            return false;
-        }
-
-        var pool = MacObjC.objc_autoreleasePoolPush();
-        try
-        {
-            SyncConnectedController();
-            if (_controller == 0)
-            {
-                return false;
-            }
-
-            state = ReadState();
-            return true;
-        }
-        catch (Exception exception)
-        {
-            Console.Error.WriteLine($"[PAD][WARN] GameController read failed: {exception.Message}");
-            return false;
-        }
-        finally
-        {
-            MacObjC.objc_autoreleasePoolPop(pool);
-        }
+        LiveInputSettings.Poll(Stopwatch.GetTimestamp());
+        return LiveInputSettings.Current;
     }
 
     /// <summary>
-    /// One tick of the window loop: reconciles the connected controller, applies
-    /// queued output, and publishes a fresh snapshot to
-    /// <see cref="HostWindowInput"/>. Main thread only.
+    /// One tick of the window loop: follows the input settings, reconciles the
+    /// connected controller, applies queued output, and publishes a fresh
+    /// snapshot to <see cref="HostWindowInput"/>. Main thread only.
     /// </summary>
     public void Poll()
     {
@@ -128,8 +123,7 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
         var pool = MacObjC.objc_autoreleasePoolPush();
         try
         {
-            SyncConnectedController();
-            if (_controller == 0)
+            if (!TryReadState(out var state))
             {
                 HostWindowInput.ClearGamepad();
                 return;
@@ -140,7 +134,7 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
                 ApplyPendingOutput();
             }
 
-            HostWindowInput.SetGamepad(_name, ReadState());
+            HostWindowInput.SetGamepad(_name, state);
         }
         catch (Exception exception)
         {
@@ -152,72 +146,91 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
         }
     }
 
-    // ---- Connection ----
-
-    private void SyncConnectedController()
+    /// <summary>Chooses the controller and reads it with its profile. Main thread only.</summary>
+    internal bool TryReadState(out HostGamepadState state)
     {
-        var controllerClass = MacObjC.Class("GCController");
-        if (controllerClass == 0)
+        state = default;
+        var settings = _settings();
+        SyncConnectedController(settings);
+        if (_device is not { } device)
         {
-            return;
+            return false;
         }
 
-        var controllers = MacObjC.Send(controllerClass, MacObjC.Selector("controllers"));
-        if (_controller != 0)
+        if (!ReferenceEquals(settings, _profileSettings))
         {
-            // Membership in +controllers is the connection state; a disconnected
-            // GCController instance stays alive but drops out of the array.
-            if (controllers != 0 &&
-                MacObjC.SendBool(controllers, MacObjC.Selector("containsObject:"), _controller))
+            _profileSettings = settings;
+            _padProfile = settings.Find(device.Guid);
+            _profileSlot = settings.ProfileSlot(device.Guid);
+        }
+
+        if (!_reader.TryRead(device, _padProfile, _inputs, out state))
+        {
+            Console.Error.WriteLine("[PAD][INFO] GameController gamepad disconnected.");
+            CloseController();
+            return false;
+        }
+
+        state = state with
+        {
+            InputProfile = _profileSlot,
+            // GameController exposes no wired/wireless transport for a pad, so
+            // the guest sees Unknown rather than a guess.
+            Connection = HostGamepadConnection.Unknown,
+            Motion = ReadMotion(),
+            Touch = ReadTouch(),
+            BatteryPercent = ReadBatteryPercent(),
+        };
+        return true;
+    }
+
+    // ---- Connection ----
+
+    private void SyncConnectedController(InputSettings settings)
+    {
+        _reader.Refresh();
+        var chosen = _reader.Choose(settings);
+        if (_device is { } current)
+        {
+            var stillConnected = _reader.TryFind(current.Id, out _);
+            if (stillConnected && chosen is { } better && better.Id != current.Id &&
+                MacControllerReader.Rank(better, settings) <= MacControllerReader.Rank(current, settings))
             {
                 return;
             }
 
-            Console.Error.WriteLine("[PAD][INFO] GameController gamepad disconnected.");
+            if (stillConnected && chosen?.Id == current.Id)
+            {
+                return;
+            }
+
+            Console.Error.WriteLine(stillConnected
+                ? "[PAD][INFO] GameController gamepad released for the chosen controller."
+                : "[PAD][INFO] GameController gamepad disconnected.");
             CloseController();
         }
 
-        var count = MacObjC.ArrayCount(controllers);
-        nint selected = 0;
-        nint selectedProfile = 0;
-        var selectedType = HostGamepadType.Generic;
-        for (nuint index = 0; index < count; index++)
+        if (chosen is { } selected)
         {
-            var candidate = MacObjC.ArrayObjectAt(controllers, index);
-            var profile = MacObjC.Send(candidate, MacObjC.Selector("extendedGamepad"));
-            if (profile == 0)
-            {
-                continue;
-            }
-
-            var type = ClassifyProfile(profile, candidate);
-            // Mirror the SDL reader: prefer a real DualSense/DualShock over any
-            // other pad so DualSense-only features light up when one is present.
-            if (selected == 0 || (selectedType == HostGamepadType.Generic && type != HostGamepadType.Generic))
-            {
-                selected = candidate;
-                selectedProfile = profile;
-                selectedType = type;
-            }
+            OpenController(selected, settings);
         }
+    }
 
-        if (selected == 0)
-        {
-            return;
-        }
-
-        _controller = MacObjC.Send(selected, MacObjC.Selector("retain"));
-        _profile = MacObjC.Send(selectedProfile, MacObjC.Selector("retain"));
-        _type = selectedType;
-        _name = MacObjC.ReadNsString(MacObjC.Send(_controller, MacObjC.Selector("vendorName")))
-            ?? "GameController gamepad";
-        _supportsAdaptiveTriggers = _type == HostGamepadType.DualSense &&
+    private void OpenController(in GameControllerDevice device, InputSettings settings)
+    {
+        _device = device;
+        _profileSettings = null;
+        _controller = device.Controller == 0 ? 0 : MacObjC.Send(device.Controller, MacObjC.Selector("retain"));
+        _profile = device.Profile == 0 ? 0 : MacObjC.Send(device.Profile, MacObjC.Selector("retain"));
+        _type = device.Type;
+        _name = device.Name;
+        _supportsAdaptiveTriggers = _profile != 0 && _type == HostGamepadType.DualSense &&
             MacObjC.Responds(
                 MacObjC.Send(_profile, MacObjC.Selector("leftTrigger")),
                 "setModeOff");
-        _supportsTouchpad = MacObjC.Responds(_profile, "touchpadPrimary");
+        _supportsTouchpad = _profile != 0 && MacObjC.Responds(_profile, "touchpadPrimary");
         CreateHaptics();
-        var motionFed = _outputEnabled && MacMotionFeed.Attach(_controller);
+        var motionFed = _outputEnabled && _controller != 0 && MacMotionFeed.Attach(_controller);
         // A fresh pad starts from the configured lightbar colour and silent motors.
         lock (_outputGate)
         {
@@ -226,35 +239,16 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
             _effectsDirty = _supportsAdaptiveTriggers;
         }
 
+        LiveInputSettings.SetActiveController(device.Guid, device.Name);
+        if (settings.Device is not null && MacControllerReader.Rank(device, settings) < 3)
+        {
+            Console.Error.WriteLine($"[PAD][INFO] The chosen controller is not connected; {device.Name} is used until it is.");
+        }
+
         Console.Error.WriteLine(
             $"[PAD][INFO] GameController gamepad connected: {_name} type={_type} " +
-            $"adaptive_triggers={_supportsAdaptiveTriggers} touchpad={_supportsTouchpad} motion_feed={motionFed}");
-    }
-
-    /// <summary>
-    /// Maps a GameController profile to the host pad type. The concrete profile
-    /// class is authoritative; <c>-productCategory</c> is the fallback for pads
-    /// GameController exposes only as a plain extended gamepad.
-    /// </summary>
-    internal static HostGamepadType ClassifyProfile(nint profile, nint controller)
-    {
-        if (MacObjC.IsKindOf(profile, "GCDualSenseGamepad"))
-        {
-            return HostGamepadType.DualSense;
-        }
-
-        if (MacObjC.IsKindOf(profile, "GCDualShockGamepad"))
-        {
-            return HostGamepadType.DualShock4;
-        }
-
-        if (MacObjC.IsKindOf(profile, "GCXboxGamepad"))
-        {
-            return HostGamepadType.Xbox;
-        }
-
-        return MapProductCategory(
-            MacObjC.ReadNsString(MacObjC.Send(controller, MacObjC.Selector("productCategory"))));
+            $"adaptive_triggers={_supportsAdaptiveTriggers} touchpad={_supportsTouchpad} motion_feed={motionFed} " +
+            $"profile={(settings.Find(device.Guid) is null ? "default" : "custom")}");
     }
 
     /// <summary>GCProductCategory* string to host pad type. Pure — unit tested.</summary>
@@ -269,7 +263,7 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
 
     private void CreateHaptics()
     {
-        if (!_outputEnabled)
+        if (!_outputEnabled || _controller == 0)
         {
             return;
         }
@@ -289,7 +283,7 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
 
     private void CloseController()
     {
-        if (_outputEnabled)
+        if (_outputEnabled && _controller != 0)
         {
             MacMotionFeed.Detach(_controller);
         }
@@ -307,106 +301,26 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
         MacObjC.Release(_controller);
         _profile = 0;
         _controller = 0;
+        _device = null;
+        _profileSettings = null;
+        _padProfile = null;
+        _profileSlot = 0;
         _type = HostGamepadType.Generic;
         _supportsAdaptiveTriggers = false;
         _supportsTouchpad = false;
+        LiveInputSettings.SetActiveController(null, null);
         HostWindowInput.ClearGamepad();
     }
 
     // ---- Input ----
 
-    private HostGamepadState ReadState()
-    {
-        var buttons = HostGamepadButtons.None;
-        AddButton(_profile, "buttonA", HostGamepadButtons.Cross, ref buttons);
-        AddButton(_profile, "buttonB", HostGamepadButtons.Circle, ref buttons);
-        AddButton(_profile, "buttonX", HostGamepadButtons.Square, ref buttons);
-        AddButton(_profile, "buttonY", HostGamepadButtons.Triangle, ref buttons);
-        AddButton(_profile, "leftShoulder", HostGamepadButtons.L1, ref buttons);
-        AddButton(_profile, "rightShoulder", HostGamepadButtons.R1, ref buttons);
-        AddButton(_profile, "leftThumbstickButton", HostGamepadButtons.L3, ref buttons);
-        AddButton(_profile, "rightThumbstickButton", HostGamepadButtons.R3, ref buttons);
-        // GameController names the two system buttons after their Xbox meaning:
-        // buttonOptions is Create/Share, buttonMenu is Options/Start.
-        AddButton(_profile, "buttonOptions", HostGamepadButtons.Create, ref buttons);
-        AddButton(_profile, "buttonMenu", HostGamepadButtons.Options, ref buttons);
-        AddButton(_profile, "buttonHome", HostGamepadButtons.Ps, ref buttons);
-        if (_supportsTouchpad)
-        {
-            AddButton(_profile, "touchpadButton", HostGamepadButtons.TouchPad, ref buttons);
-        }
-
-        var dpad = MacObjC.Send(_profile, MacObjC.Selector("dpad"));
-        AddButton(dpad, "up", HostGamepadButtons.Up, ref buttons);
-        AddButton(dpad, "down", HostGamepadButtons.Down, ref buttons);
-        AddButton(dpad, "left", HostGamepadButtons.Left, ref buttons);
-        AddButton(dpad, "right", HostGamepadButtons.Right, ref buttons);
-
-        var leftTrigger = ToTriggerByte(ReadAxis(_profile, "leftTrigger"));
-        var rightTrigger = ToTriggerByte(ReadAxis(_profile, "rightTrigger"));
-        if (leftTrigger > 64)
-        {
-            buttons |= HostGamepadButtons.L2;
-        }
-
-        if (rightTrigger > 64)
-        {
-            buttons |= HostGamepadButtons.R2;
-        }
-
-        var leftStick = MacObjC.Send(_profile, MacObjC.Selector("leftThumbstick"));
-        var rightStick = MacObjC.Send(_profile, MacObjC.Selector("rightThumbstick"));
-        return new HostGamepadState(
-            Connected: true,
-            Buttons: buttons,
-            LeftX: ToStickByte(ReadAxis(leftStick, "xAxis")),
-            // GameController reports sticks with Y growing upward; the host seam
-            // (and the guest) expect Y growing downward.
-            LeftY: ToStickByte(-ReadAxis(leftStick, "yAxis")),
-            RightX: ToStickByte(ReadAxis(rightStick, "xAxis")),
-            RightY: ToStickByte(-ReadAxis(rightStick, "yAxis")),
-            LeftTrigger: leftTrigger,
-            RightTrigger: rightTrigger,
-            Type: _type,
-            // GameController exposes no wired/wireless transport for a pad, so
-            // the guest sees Unknown rather than a guess.
-            Connection: HostGamepadConnection.Unknown,
-            Motion: ReadMotion(),
-            Touch: ReadTouch(),
-            BatteryPercent: ReadBatteryPercent());
-    }
-
-    private static void AddButton(
-        nint owner,
-        string selector,
-        HostGamepadButtons target,
-        ref HostGamepadButtons buttons)
-    {
-        if (owner == 0)
-        {
-            return;
-        }
-
-        var button = MacObjC.Send(owner, MacObjC.Selector(selector));
-        if (button != 0 && MacObjC.SendBool(button, MacObjC.Selector("isPressed")))
-        {
-            buttons |= target;
-        }
-    }
-
-    private static float ReadAxis(nint owner, string selector)
-    {
-        if (owner == 0)
-        {
-            return 0f;
-        }
-
-        var input = MacObjC.Send(owner, MacObjC.Selector(selector));
-        return input == 0 ? 0f : MacObjC.SendFloat(input, MacObjC.Selector("value"));
-    }
-
     private HostMotionState ReadMotion()
     {
+        if (_controller == 0)
+        {
+            return default;
+        }
+
         var motion = MacObjC.Send(_controller, MacObjC.Selector("motion"));
         if (motion == 0)
         {
@@ -441,6 +355,17 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
     }
 
     private const double StandardGravity = 9.80665;
+
+    private static float ReadAxis(nint owner, string selector)
+    {
+        if (owner == 0)
+        {
+            return 0f;
+        }
+
+        var input = MacObjC.Send(owner, MacObjC.Selector(selector));
+        return input == 0 ? 0f : MacObjC.SendFloat(input, MacObjC.Selector("value"));
+    }
 
     private HostTouchState ReadTouch()
     {
@@ -485,7 +410,7 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
 
     private byte ReadBatteryPercent()
     {
-        if (!MacObjC.Responds(_controller, "battery"))
+        if (_controller == 0 || !MacObjC.Responds(_controller, "battery"))
         {
             return 0;
         }
@@ -498,22 +423,6 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
 
         var level = MacObjC.SendFloat(battery, MacObjC.Selector("batteryLevel"));
         return (byte)Math.Clamp((int)MathF.Round(level * 100f), 0, 100);
-    }
-
-    // Byte conversions kept bit-identical to the SDL reader's
-    // HostWindowInput.ToStickByte/ToTriggerByte (which took SDL's 16-bit axes) so
-    // guest-visible stick centres and trigger ramps do not shift with the backend.
-    private static byte ToStickByte(float axis)
-    {
-        var value = (short)Math.Clamp((int)MathF.Round(axis * 32767f), short.MinValue, short.MaxValue);
-        var normalized = value + 32768;
-        return (byte)Math.Clamp((normalized * 255 + 32767) / 65535, 0, 255);
-    }
-
-    private static byte ToTriggerByte(float value)
-    {
-        var scaled = (short)Math.Clamp((int)MathF.Round(value * 32767f), 0, 32767);
-        return (byte)Math.Clamp(scaled * 255 / 32767, 0, 255);
     }
 
     // ---- Output (IHostGamepadOutput) ----
@@ -784,10 +693,12 @@ internal sealed class MacGameControllerGamepad : IHostGamepadOutput, IDisposable
                 ApplyAdaptiveTrigger("rightTrigger", MacAdaptiveTriggerCommand.Off);
             }
 
-            if (_controller != 0)
+            if (_device is not null)
             {
                 CloseController();
             }
+
+            _ownedSource?.Dispose();
         }
         catch (Exception exception)
         {
