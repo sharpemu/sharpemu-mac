@@ -888,7 +888,8 @@ internal static class Gen5ComputeFixtures
         uint meshPerVertexParameterMask = 0, IReadOnlyList<uint>? vertexInterpolants = null,
         Gen5TessellationLaunch? tessellation = null, bool pixelEarlyDepth = false, bool supportsDrawParameters = false,
         int baseVertexUserData = -1, int startInstanceUserData = -1, bool? graphicsPartialSubgroupLanes = null,
-        bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null)
+        bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null,
+        uint localSizeY = 1)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, userDataBase, UserDataCount,
             excludedUserDataRegisters: excludedUserDataRegisters);
@@ -916,6 +917,7 @@ internal static class Gen5ComputeFixtures
             Dx10Clamp = dx10Clamp,
             PixelGuestWave32 = pixelGuestWave32,
             LocalSizeX = stage == ShaderStage.Compute ? localSizeX : 1,
+            LocalSizeY = stage == ShaderStage.Compute ? localSizeY : 1,
             PixelOutputs = pixelOutputs ?? (stage == ShaderStage.Pixel ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)] : []),
             RequiredVertexOutputCount = requiredVertexOutputCount,
             PrimitiveShader = primitiveShader,
@@ -958,7 +960,8 @@ internal static class Gen5ComputeFixtures
     }
 
     public static ShaderCompileRequest CreateComputeRequest(Gen5ComputeFixture fixture, uint waveLaneCount = 32, uint localSizeX = 32,
-        uint localDataShareDwords = 0, uint pushDataStartDword = 0, uint floatMode = ShaderCompileRequest.DefaultFloatMode)
+        uint localDataShareDwords = 0, uint pushDataStartDword = 0, uint floatMode = ShaderCompileRequest.DefaultFloatMode,
+        uint localSizeY = 1)
     {
         var program = DecodeOrThrow(fixture);
         var hasBufferDescriptor = program.Instructions.Any(instruction => instruction.Control is Gen5BufferMemoryControl);
@@ -973,7 +976,8 @@ internal static class Gen5ComputeFixtures
             runtimeInputs: hasBufferDescriptor ? new ResourceRuntimeInputs { UserData = userData } : null,
             localDataShareDwords: localDataShareDwords,
             pushDataStartDword: pushDataStartDword,
-            floatMode: floatMode);
+            floatMode: floatMode,
+            localSizeY: localSizeY);
     }
 
     public static Gen5MslShader CompileStageRequestOrThrow(uint[] words, ShaderStage stage, int requiredVertexOutputCount = 0,

@@ -435,12 +435,27 @@ public static partial class Gen5MslTranslator
 
         private ulong ComputeThreads => (ulong)_localSizeX * _localSizeY * _localSizeZ;
 
-        /// <summary>Upstream's PadPartialWave: a wave64 group of fewer than 64 threads whose program can turn on a
-        /// lane that was off at launch (<see cref="CanExpandLaunchMask"/>) runs as one whole 64-thread wave. The
-        /// padding threads are the wave's lanes past the group: they run with their EXEC bit clear and registers
-        /// that no launched write touched, so a later EXEC write brings them in as the hardware's lanes come.</summary>
-        private bool PadsPartialWave =>
-            CanExpandLaunchMask && ComputeThreads < 64 && _request.Tessellation is null;
+        /// <summary>Upstream's PadPartialWave: a wave64 group of fewer than 64 threads that writes EXEC
+        /// (<see cref="CanExpandLaunchMask"/>) runs as one whole 64-thread wave when running it as 32-wide simdgroups
+        /// could be told apart from one wave. The padding threads are the wave's lanes past the group: they run with
+        /// their EXEC bit clear and registers that no launched write touched, so a later EXEC write brings them in as
+        /// the hardware's lanes come.
+        /// The rule: pad when (a) the program can tell it ran as two wave32s (<see cref="NeedsWholeWaves"/>: a
+        /// cross-lane read or write, LDS seen within the wave, a scalar op on wave state, or a lane mask read as data;
+        /// upstream pads on its subgroup-operation set, Gen5SpirvTranslator.cs:226), or (b) some EXEC write can set a
+        /// lane the launch left off (<see cref="Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch"/> fails: a constant or
+        /// loaded mask, S_WQM, a 32-bit half, a lane read). An EXEC write that can only narrow the launch mask (if/else
+        /// through s_and_saveexec/s_xor/s_or_saveexec, loop masks s_and*/s_andn2* of EXEC with a compare, the restore
+        /// of an EXEC saved in the program) does not pad: such a group never runs a lane past the group, and each
+        /// simdgroup computes lane for lane what the wave would, so it keeps the cheap wave32 layout, its guard
+        /// elision and its unobserved-write elisions (<see cref="LaunchesWithExecMask"/> stays false).
+        /// Deliberately narrower than upstream, whose subgroup set includes every EXEC/VCC operand and V_CMP
+        /// (UsesWaveControl) and so pads every group that writes EXEC.</summary>
+        private bool PadsPartialWave => _padsPartialWave ??=
+            CanExpandLaunchMask && ComputeThreads < 64 && _request.Tessellation is null &&
+            (NeedsWholeWaves || !Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch(_request.Program));
+
+        private bool? _padsPartialWave;
 
         /// <summary>A one-wave64 group that can widen its launch mask starts with EXEC holding only the launched
         /// lanes (upstream's _partialExecAtEntry): those of the group inside the dispatch. The others run with
