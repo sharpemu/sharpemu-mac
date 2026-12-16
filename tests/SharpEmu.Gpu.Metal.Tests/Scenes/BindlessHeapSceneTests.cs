@@ -37,7 +37,7 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
     // R128 T# has no array fields, so it names a 1D or 2D image only (ResourceMaterializer.ValidImageDescriptor); a
     // table of 16-byte T#s loaded with s_buffer_load_dwordx4 is not planned as a heap (TryPlanHeapRecord takes an image
     // handle of eight loaded words, as upstream's does).
-    private static readonly uint[] R128Program = Patch(Program, (29, 0xF0908F08));
+    internal static readonly uint[] R128Program = Patch(Program, (29, 0xF0908F08));
 
     // A depth-compare read: v4 = 0.35 (the reference), v5/v6 = 0.5, v7 = layer 1, v8 = lod 0 (the four v_movs replaced
     // by five, two words longer before the loop, so the loop's branch keeps its offset), then

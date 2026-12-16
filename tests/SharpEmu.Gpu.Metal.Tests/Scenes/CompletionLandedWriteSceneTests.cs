@@ -17,7 +17,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// a reader recorded without the wait gets (MetalRenderHost.OrderAfterCompletionStores). With GPU labels on the store is a
 /// GPU copy ordered by the stream; those rows check the same results on that path.
 /// </summary>
-public sealed class CompletionLandedWriteSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+public sealed partial class CompletionLandedWriteSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     private const uint Rgba8 = 56;
     private const uint Side = 8;
