@@ -135,7 +135,7 @@ public sealed class KernelClocksTests
     [InlineData(KernelClocks.Prof, 0L, 1_000_000L)]
     [InlineData(KernelClocks.Second, 1L, 0L)]
     [InlineData(KernelClocks.ThreadCputime, 0L, 1_000L)]
-    [InlineData(KernelClocks.ProcessCputime, 0L, 1_000L)]
+    [InlineData(KernelClocks.ProcTime, 0L, 1_000L)]
     public void ResolutionMatchesFreeBsd(int clockId, long expectedSeconds, long expectedNanoseconds)
     {
         var ctx = NewContext(out var memory);
