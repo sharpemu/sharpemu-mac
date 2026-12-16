@@ -557,10 +557,11 @@ static inline uint sharpemu_med3_f16(uint a, uint b, uint c, bool ieee)
     return sharpemu_max_f16(a, b, ieee);
 }
 
-// Guest sin/cos take revolutions and reduce them to one cycle as x - floor(x), the
-// SPIR-V translator's Fract (MSL fract clamps just below 1.0, so it is not used).
-// A finite magnitude of 2^23 or more has no fraction and reduces to exactly zero;
-// infinity and NaN reduce to NaN. Sine passes a signed zero through so sin(-0) is -0.
+// Guest sin/cos take revolutions and reduce them to turns in [-0.5, 0.5] as x - round(x)
+// (upstream's EmitTrigTurns): exact for every finite input, and symmetric around zero so
+// sin(-x) = -sin(x). A finite magnitude of 2^23 or more has no fraction and reduces to
+// exactly zero; infinity and NaN reduce to NaN. Sine passes a signed zero through so
+// sin(-0) is -0 (a denormal is read as a zero of its sign).
 static inline float sharpemu_trig_cycle_f32(float value, bool preserveSignedZero)
 {
     uint magnitude = as_type<uint>(value) & 0x7FFFFFFFu;
@@ -575,7 +576,59 @@ static inline float sharpemu_trig_cycle_f32(float value, bool preserveSignedZero
         return 0.0f;
     }
 
-    return value - floor(value);
+    return value - round(value);
+}
+
+// V_SIN_F32 / V_COS_F32 (and the F16 forms, widened): sin/cos(turns * 2pi), with the zeros
+// of the reduced turns exact, as the hardware returns them: sine at |turns| = 0.5 and cosine
+// at |turns| = 0.25 are +0, where the rounded 2pi product leaves -8.7e-8 or -4.4e-8.
+static inline float sharpemu_trig_turns_f32(float value, bool cosine)
+{
+    float turns = sharpemu_trig_cycle_f32(value, !cosine);
+    float magnitude = fabs(turns);
+    if (magnitude == (cosine ? 0.25f : 0.5f))
+    {
+        return 0.0f;
+    }
+
+    if (!cosine && magnitude == 0.0f)
+    {
+        return turns;
+    }
+
+    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);
+}
+
+// V_LOG_F32 (upstream's EmitLog2F32, bit for bit): the exponent plus a degree-nine polynomial
+// for log2 of the mantissa reduced to [2/3, 4/3), so log2(2^k) = k exactly and the error stays
+// within 1 ulp (Metal's fast log2 is 3 ulps just above 1.0). Every fma is its own rounding.
+// A zero or denormal operand (flushed) gives -inf, +inf gives +inf, a negative one 0xFFC00000,
+// and a NaN operand passes through, as sharpemu_invalid_nan_f32 keeps it.
+static inline float sharpemu_log2_f32(float operand)
+{
+    uint bits = as_type<uint>(operand);
+    if ((bits & 0x7FFFFFFFu) < 0x00800000u) return as_type<float>(0xFF800000u);
+    if (isnan(operand) || bits == 0x7F800000u) return operand;
+    if ((bits & 0x80000000u) != 0u) return as_type<float>(0xFFC00000u);
+    float mantissa = as_type<float>((bits & 0x7FFFFFu) | 0x3F800000u);
+    bool upper = mantissa >= 1.33333337f;
+    float reduced = upper ? mantissa * 0.5f : mantissa;
+    float whole = (float)((int)(bits >> 23) - (upper ? 126 : 127));
+    float x = reduced - 1.0f;
+    float p = -0.1882154942f;
+    p = fma(p, x, 0.2032371908f);
+    p = fma(p, x, -0.1751666814f);
+    p = fma(p, x, 0.2016990036f);
+    p = fma(p, x, -0.2407077998f);
+    p = fma(p, x, 0.2887182832f);
+    p = fma(p, x, -0.3606685400f);
+    p = fma(p, x, 0.4808958173f);
+    p = fma(p, x, -0.7213475704f);
+    float square = x * x;
+    float low = x * 2.494222429e-8f;
+    float correction = fma(square, p, low);
+    float fractional = fma(x, 1.442695022f, correction);
+    return whole + fractional;
 }
 
 // A NaN a function made from a non-NaN operand is the ISA's 0xFFC00000 (RDNA2 ISA 12.8

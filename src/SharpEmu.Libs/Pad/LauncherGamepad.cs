@@ -123,6 +123,15 @@ public static class LauncherGamepad
         }
     }
 
+    /// <summary>Removes the registered provider, so a test leaves the launcher as it found it.</summary>
+    internal static void ResetForTests()
+    {
+        lock (Gate)
+        {
+            _provider = null;
+        }
+    }
+
     public static void EnsureStarted() => Provider?.EnsureStarted();
 
     public static bool TryGetState(out HostGamepadState state)

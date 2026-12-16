@@ -110,8 +110,11 @@ public sealed class RepeatDrawTests : IDisposable
             var draw = _sink.Draws[^1];
             var stages = (vertexAddress != 0 ? Silk.NET.Vulkan.PipelineStageFlags.VertexShaderBit : 0) |
                 (pixelActive && pixelAddress != 0 ? Silk.NET.Vulkan.PipelineStageFlags.FragmentShaderBit : 0);
+            // The fork also counts the fragment stage's storage-image stores as fragment writes, so a tile-based host
+            // defers their pass end (RenderExecutor.FillDraw, RenderRecorder.NoteFragmentWrites).
+            var writeStages = stages.ToNeutral() | (pixelActive && storageImage ? SharpEmu.Libs.Gpu.Abstractions.GpuPipelineStage.FragmentShaderBit : SharpEmu.Libs.Gpu.Abstractions.GpuPipelineStage.None);
             Assert.Equal(ResolvedDrawKind.Draw, draw.Kind);
-            Assert.Equal(stages.ToNeutral(), draw.WriteStages);
+            Assert.Equal(writeStages, draw.WriteStages);
             Assert.Equal(stages != 0 || (pixelActive && (storageImage || deviceAddresses)), draw.WritesMemory);
         }
     }
@@ -163,6 +166,9 @@ public sealed class RepeatDrawTests : IDisposable
         Assert.NotNull(template.State.Targets.Epoch);
         Assert.Equal(template.State.Targets, repeat.State.Targets);
         Assert.Equal(template.State.Targets, full.State.Targets);
+        // The fork keeps the targets, and their witness, when the target registers are written again with the values
+        // they held (RenderExecutor.TargetValueReuse); a rebuild needs a value that changed.
+        banks.Context.DepthClearValue = 0.5f;
         banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
         _executor.DrawIndexed(9, banks, IndirectIndexed(24));
         Assert.NotEqual(template.State.Targets, _sink.Draws[^1].State.Targets);

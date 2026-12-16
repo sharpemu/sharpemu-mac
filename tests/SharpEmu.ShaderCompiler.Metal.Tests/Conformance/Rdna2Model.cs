@@ -192,9 +192,9 @@ internal static class Deviations
     /// asks, the mode titles run with.</summary>
     public const bool F64F16DenormalsKept = true;
 
-    /// <summary>V_LOG_F32 error in ULPs the translator delivers (Metal's fast::log2): the ISA says 1,
-    /// the result for 1 + 2^-23 is 2 ULP off.</summary>
-    public const int LogUlps = 2;
+    /// <summary>V_LOG_F32 error in ULPs the translator delivers: the ISA's 1, with upstream's polynomial
+    /// (sharpemu_log2_f32). Metal's fast::log2, used before, was 3 ULP off at 1 + 5 * 2^-23.</summary>
+    public const int LogUlps = 1;
 
     /// <summary>Metal detects f32 tininess before rounding: an exact result below the smallest normal
     /// is flushed to a zero of its sign even where rounding would carry it up to 2^-126. The ISA does

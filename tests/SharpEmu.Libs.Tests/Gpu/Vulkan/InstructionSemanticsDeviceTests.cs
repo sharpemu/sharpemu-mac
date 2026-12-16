@@ -379,10 +379,14 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void LegacyMultiplyAddRoundsOnceAndFlushesInputs(bool accumulate)
+    public void LegacyMultiplyAddRoundsTheProductAndFlushesInputs(bool accumulate)
     {
+        // VOP2 0x06 / VOP3 0x140 are gfx10.1's V_MAC/MAD_LEGACY_F32 on the PS5 (gfx1013): the product is
+        // rounded before the add, as measured on gfx1010 hardware ((1 + 2^-12)^2 - 1 = 2^-11). Upstream's
+        // first row expected the fused gfx10.3 V_FMA_LEGACY_F32 result 0xA8800000 (-2^-46).
         uint[] body = accumulate ? [0x0C000501] : Ternary(0x140);
-        Check(body, [new(0x3F800001, 0x3F7FFFFE, 0xBF800000, 0xA8800000), new(1, 0x3F800000, 0, 0),
+        Check(body, [new(0x3F800001, 0x3F7FFFFE, 0xBF800000, 0), new(0x3F800800, 0x3F800800, 0xBF800000, 0x3A000000),
+            new(1, 0x3F800000, 0, 0),
             new(1, 0x7F800000, 0x3F800000, 0x3F800000), new(0, 0xFF800000, 0x3F800000, 0x3F800000),
             new(0, 0x7FC00000, 0x80000001, 0)]);
     }

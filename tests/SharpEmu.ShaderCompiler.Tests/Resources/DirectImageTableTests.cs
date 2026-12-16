@@ -694,7 +694,7 @@ public sealed class DirectImageTableTests
 
     // The descriptor table holds `records` bytes at 0x2000: entry 3 repeats entry 0, and a read
     // past the V#'s reach fails, so the host must not probe beyond it.
-    private static GuestWordReader BufferHeapMemory(uint records) => (ulong address, out uint word) =>
+    private static GuestWordReader BufferHeapMemory(uint records, uint format = 20) => (ulong address, out uint word) =>
     {
         word = 0;
         switch (address)
@@ -716,7 +716,7 @@ public sealed class DirectImageTableTests
         word = (relative % 32 / 4) switch
         {
             0 => 0x3000u + (uint)entry * 0x100u,
-            1 => 20u << 20,
+            1 => format << 20,
             3 => 0xFACu | (9u << 28),
             _ => 0,
         };
@@ -758,6 +758,34 @@ public sealed class DirectImageTableTests
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var metal, out var metalError), metalError);
         Assert.Contains("bindless_images[0u]", metal!.Source);
         // Only the Metal backend binds a handle table; SPIR-V reads the null root, as it did before.
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var spirvError), spirvError);
+    }
+
+    // A compare through a V# table of colour textures compares in the shader with the S# function it reads at run
+    // time (RuntimeDepthCompare.SamplerFunction), as a direct image does, so the live specialization is the one its
+    // prewarm record canonicalizes to and the prewarmed program is the one the draw looks up.
+    [Fact]
+    public void ACompareThroughAVSharpTableMatchesItsCanonicalPrewarmRecord()
+    {
+        var program = CreateBufferHeapWaterfallProgram(imageOpcode: "ImageSampleCL");
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2);
+        Assert.True(plan.DescriptorSources[(int)plan.Info.Images[0].Source].IndirectImage!.Bindless, "bindless");
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        var memory = BufferHeapMemory(4 * 32, format: 1); // 8_UNORM: no depth view, the shader compares
+        var inputs = Inputs([0x1000, 0], readMemory: memory, readCleanMemory: memory);
+        Assert.True(ResourceMaterializer.Materialize(plan, inputs, ref snapshot, ref specialization, out var failure), $"materialize {failure}");
+        Assert.Contains(specialization.Images, image => image.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction);
+        Assert.DoesNotContain(specialization.Images, image => image.EmulatedCompareFunction is >= 0 and < RuntimeDepthCompare.SamplerFunction);
+        Assert.Equal(specialization, ResourceMaterializer.CanonicalPrewarm(plan, specialization));
+
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        Assert.NotEqual(0u, layout.CompareSamplerCount);
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 64 };
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var metal, out var metalError), metalError);
+        Assert.Contains("0xAAu", metal!.Source);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var spirvError), spirvError);
     }
 

@@ -1819,6 +1819,9 @@ public sealed class RenderExecutorDrawTests : IDisposable
         banks.MarkWritten(1u << (int)RegisterStamp.ShaderPrograms);
         Assert.True(_executor.DrawHasTargets(banks));
         if (!RenderTrace.Enabled) Assert.Equal(first, layout.Targets);
+        // The fork keeps the targets, and their witness, when the target registers are written again with the values
+        // they held (RenderExecutor.TargetValueReuse); a rebuild needs a value that changed.
+        banks.Context.DepthClearValue = 0.5f;
         banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
         Assert.True(_executor.DrawHasTargets(banks));
         Assert.NotEqual(first, layout.Targets);

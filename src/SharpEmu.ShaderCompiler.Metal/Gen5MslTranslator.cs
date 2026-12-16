@@ -1456,7 +1456,8 @@ public static partial class Gen5MslTranslator
         // ballot holds them too — the SPIR-V translator's subgroup model, and what
         // keeps the EXEC guard elision's "EXEC starts full" premise true. Helper
         // threads' stores and atomics have no effect and their outputs are
-        // dropped, so only a guest ballot of the entry mask can tell.
+        // dropped, so only a guest ballot of the entry mask can tell. A program
+        // with memory atomics leaves them out (PixelExecExcludesHelpers).
         private Gen5MslPreludes ModulePreludes()
         {
             var preludes = Gen5MslPreludes.None;
@@ -1526,7 +1527,7 @@ public static partial class Gen5MslTranslator
                 EmitFormatLoadPrelude(source);
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0);
         }
 
         // The helpers after the resource struct. A pair lock reads through the coherent
@@ -1576,7 +1577,9 @@ public static partial class Gen5MslTranslator
 
             if ((preludes & (Gen5MslPreludes.CoherentLoads | Gen5MslPreludes.PairLocks)) != 0)
             {
-                source.Append(MslTemplates.Render("coherent_load_prelude"));
+                source.Append(MslTemplates.Render(
+                    "coherent_load_prelude",
+                    ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0))));
             }
 
             if ((preludes & Gen5MslPreludes.PairLocks) != 0)
@@ -1610,7 +1613,7 @@ public static partial class Gen5MslTranslator
             var table = new StringBuilder();
             for (uint format = 0; format < 128; format++)
             {
-                Gfx10UnifiedFormat.TryDecode(format, out var dataFormat, out var numberFormat);
+                Gfx10UnifiedFormat.TryDecodeBuffer(format, out var dataFormat, out var numberFormat);
                 if ((format & 15) == 0)
                 {
                     if (format != 0)
@@ -1752,7 +1755,7 @@ public static partial class Gen5MslTranslator
             }
             else
             {
-                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_ballot(true);");
+                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_ballot({EntryLaneCondition});");
                 source.AppendLine($"    s[{ExecHiRegister}] = 0u;");
                 InitializeGuestExec(source);
             }
@@ -1878,6 +1881,14 @@ public static partial class Gen5MslTranslator
         private bool LocksPersistentRecords => _options.PersistentRecordLocks && IsPersistentThreadsKernel();
 
         private bool? _persistentThreads;
+
+        /// <summary>S_WAITCNT_VSCNT with SDST = null (125) and a zero count (word 0xBBFD0000).</summary>
+        private static bool IsVectorStoreCompletion(Gen5ShaderInstruction instruction)
+        {
+            var word = instruction.Words.Count == 0 ? 0u : instruction.Words[0];
+            return instruction.Encoding == Gen5ShaderEncoding.Sopk &&
+                ((word >> 23) & 0x1F) == 0x17 && ((word >> 16) & 0x7F) == 125 && (word & 0x3F) == 0;
+        }
 
         private bool IsPersistentThreadsKernel() => _persistentThreads ??=
             _stage == Gen5MslStage.Compute &&
@@ -2367,6 +2378,13 @@ public static partial class Gen5MslTranslator
                 // (Gen5MslCodegenOptions.PersistentWaitFences).
                 case "SWaitcnt" when _options.PersistentWaitFences && IsPersistentThreadsKernel():
                     Line("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);");
+                    return true;
+                // S_WAITCNT_VSCNT null, 0 (SOPK 0x17, SDST null, count 0): every earlier vector store has
+                // completed, so a later atomic or GLC store that publishes them (a BVH refit's parent count
+                // after its children's bounds) must not pass them: a device-scope fence over buffer and
+                // texture memory (upstream EmitVectorStoreCompletion). Other counts order nothing.
+                case "SWaitcnt" when IsVectorStoreCompletion(instruction):
+                    Line("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);");
                     return true;
                 case "SNop":
                 case "SWaitcnt":
@@ -3228,7 +3246,7 @@ public static partial class Gen5MslTranslator
             uint componentCount,
             bool glc)
         {
-            if (!Gfx10UnifiedFormat.TryDecode((word3 >> 12) & 0x7Fu, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer((word3 >> 12) & 0x7Fu, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -3341,7 +3359,7 @@ public static partial class Gen5MslTranslator
             uint transferred,
             FormatD16 d16)
         {
-            if (!Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -3417,7 +3435,7 @@ public static partial class Gen5MslTranslator
             uint transferred,
             FormatD16 d16)
         {
-            if (!Gfx10UnifiedFormat.TryDecode(unifiedFormat, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer(unifiedFormat, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -3612,6 +3630,8 @@ public static partial class Gen5MslTranslator
                     return TryEmitDataSharePermute(instruction, control, out error);
                 case "DsNop":
                     return true;
+                case "DsBvhStackPush8Pop1RtnB32":
+                    return TryEmitBvhStack(instruction, control, out error);
                 case "DsWriteB8":
                 case "DsWriteB16":
                 case "DsWriteB8D16Hi":

@@ -14,7 +14,6 @@ public static partial class Gen5MslTranslator
             (Environment.GetEnvironmentVariable("SHARPEMU_DIAG_RCP_ZERO_HASH") ?? string.Empty).Replace("0x", string.Empty),
             System.Globalization.NumberStyles.HexNumber, null, out var diagRcpZeroHash) ? diagRcpZeroHash : 0;
 
-        private const string TauLiteral = "6.2831853071795862f";
 
         // ---- vector ALU ----
 
@@ -289,7 +288,7 @@ public static partial class Gen5MslTranslator
                 "VMadF32" or "VMadAkF32" or "VMadMkF32" when FusesLegacyMultiplyAdd =>
                     FloatResult(instruction, $"fma({F(instruction, 0)}, {F(instruction, 1)}, {F(instruction, 2)})"),
                 "VMacF32" when FusesLegacyMultiplyAdd =>
-                    FloatResult(instruction, $"fma({F(instruction, 0)}, {F(instruction, 1)}, as_type<float>(v[{destination}]))"),
+                    FloatResult(instruction, $"fma({F(instruction, 0)}, {F(instruction, 1)}, {Accumulator(instruction, destination)})"),
                 "VMadF32" or "VMadAkF32" or "VMadMkF32" => EmitUnfusedMultiplyAdd(instruction, F(instruction, 2)),
                 // Metal's half fma rounds once (MslPackedHalfFusedMultiplyAddDeviceTests); an f32 fma of the
                 // widened halves rounds twice on the way to f16 and is off by one ulp near a tie.
@@ -298,8 +297,8 @@ public static partial class Gen5MslTranslator
                     destination,
                     $"(float)fma(half({F16(instruction, 0)}), half({F16(instruction, 1)}), half({F16(instruction, 2)}))"),
                 "VFmacF32" =>
-                    FloatResult(instruction, $"fma({F(instruction, 0)}, {F(instruction, 1)}, as_type<float>(v[{destination}]))"),
-                "VMacF32" => EmitUnfusedMultiplyAdd(instruction, $"as_type<float>(v[{destination}])"),
+                    FloatResult(instruction, $"fma({F(instruction, 0)}, {F(instruction, 1)}, {Accumulator(instruction, destination)})"),
+                "VMacF32" => EmitUnfusedMultiplyAdd(instruction, Accumulator(instruction, destination)),
                 // DX9 legacy multiplies: a zero operand makes the product +0 (see EmitLegacyMultiply).
                 // V_MULLIT_F32's ISA text only adds "specific INF, NaN, overflow rules" that it
                 // does not spell out; it is the legacy multiply here.
@@ -324,9 +323,11 @@ public static partial class Gen5MslTranslator
                 "VCeilF16" => Float16Result(instruction, destination, $"ceil({F16(instruction, 0)})"),
                 "VTruncF16" => Float16Result(instruction, destination, $"trunc({F16(instruction, 0)})"),
                 "VRndneF16" => Float16Result(instruction, destination, $"rint({F16(instruction, 0)})"),
-                "VFractF16" => Float16Result(instruction, destination, $"fract({F16(instruction, 0)})"),
-                "VSinF16" => Float16Result(instruction, destination, $"sin({F16(instruction, 0)} * {TauLiteral})"),
-                "VCosF16" => Float16Result(instruction, destination, $"cos({F16(instruction, 0)} * {TauLiteral})"),
+                "VFractF16" => Float16Result(instruction, destination, EmitFractF16(instruction)),
+                // The same turns reduction as the f32 forms on the widened half (exact), so sin(0.5) and
+                // cos(0.25) are +0 and sin(-0) is -0.
+                "VSinF16" => Float16Result(instruction, destination, $"sharpemu_trig_turns_f32({F16(instruction, 0)}, false)"),
+                "VCosF16" => Float16Result(instruction, destination, $"sharpemu_trig_turns_f32({F16(instruction, 0)}, true)"),
                 "VRsqF16" => Float16Result(
                     instruction,
                     destination,
@@ -339,12 +340,14 @@ public static partial class Gen5MslTranslator
                         ? $"fast::divide(1.0f, sharpemu_flush_f32_denorm({F(instruction, 0)}))"
                         : $"(1.0f / sharpemu_flush_f32_denorm({F(instruction, 0)}))"),
                 "VRcpIflagF32" => FloatResult(instruction, EmitIntegerReciprocal(F(instruction, 0))),
-                "VLogF32" => InvalidNanF32Result(instruction, "fast::log2"),
-                "VExpF32" => FloatResult(instruction, $"fast::exp2(sharpemu_flush_f32_denorm({F(instruction, 0)}))"),
-                // GCN sin/cos take revolutions; reduce to one cycle first, then mirror
-                // the SPIR-V Tau prescale. Only sine keeps the sign of a zero input.
-                "VSinF32" => InvalidNanF32Result(instruction, "sin", cycle: "true"),
-                "VCosF32" => InvalidNanF32Result(instruction, "cos", cycle: "false"),
+                "VLogF32" => FloatResult(instruction, $"sharpemu_log2_f32({F(instruction, 0)})"),
+                // The exp unit makes no denormal: a result below 2^-126 is a zero of its sign in every
+                // FLOAT_MODE (upstream flushes it the same way), so exp2(-127) is +0, not 2^-127.
+                "VExpF32" => FloatResult(instruction, FlushToSignedZeroF32($"fast::exp2(sharpemu_flush_f32_denorm({F(instruction, 0)}))")),
+                // GCN sin/cos take revolutions; reduce to turns first (sharpemu_trig_turns_f32), then
+                // mirror the SPIR-V Tau prescale. Only sine keeps the sign of a zero input.
+                "VSinF32" => InvalidNanF32Result(instruction, "sin", cycle: "false"),
+                "VCosF32" => InvalidNanF32Result(instruction, "cos", cycle: "true"),
                 "VLdexpF32" =>
                     FloatResult(instruction, $"ldexp({F(instruction, 0)}, as_type<int>({RawSource(instruction, 1)}))"),
                 // D.f16 = S0.f16 * 2^S1.i16. Past +-100 the f16 result is already 0 or infinity, so
@@ -654,10 +657,12 @@ public static partial class Gen5MslTranslator
                     case "VMacLegacyF32":
                     {
                         // The accumulator is the destination itself (its low f16 half for FMAC_F16).
-                        // A VOP3 form that selects, negates or takes the absolute value of it, or
-                        // writes the high half, has no plain reading and is refused.
+                        // V_MAC_LEGACY_F32's VOP3 form takes src2's abs/neg on it (Accumulator), as
+                        // V_MAC/FMAC_F32 do. An op_sel on it, or abs/neg on FMAC_F16's half, has no
+                        // plain reading and is refused.
                         if (instruction.Control is Gen5Vop3Control tied &&
-                            (((tied.AbsoluteMask | tied.NegateMask) & 4) != 0 || (tied.OperandSelect & 0xC) != 0))
+                            ((instruction.Opcode == "VFmacF16" && ((tied.AbsoluteMask | tied.NegateMask) & 4) != 0) ||
+                             (tied.OperandSelect & 0xC) != 0))
                         {
                             error = $"{instruction.Opcode}: modifiers or op_sel on the accumulator are not supported";
                             return false;
@@ -669,7 +674,7 @@ public static partial class Gen5MslTranslator
                                 instruction,
                                 destination,
                                 $"(float)fma(half({F16(instruction, 0)}), half({F16(instruction, 1)}), as_type<half>((ushort)(v[{destination}] & 0xFFFFu)))")
-                            : EmitLegacyMultiply(instruction, $"as_type<float>(v[{destination}])");
+                            : EmitLegacyMultiply(instruction, Accumulator(instruction, destination));
                         break;
                     }
                     case "VPkMadI16":
@@ -979,9 +984,16 @@ public static partial class Gen5MslTranslator
         // the per-thread exec, a fragment's helper lanes included (EXEC starts true in all of them and
         // V_READFIRSTLANE broadcasts from the first lane of sharpemu_ballot(exec)), so no lane outside the guest EXEC
         // can take part, which is what the SPIR-V translator's paired-lane and helper-exclusion cases guard against.
+        // A pixel program that leaves its helpers out of the entry EXEC (PixelExecExcludesHelpers) can bring them
+        // back with whole-quad mode, so there it proves nothing, as upstream.
         // Independent of guard elision: this is a proof about the program, not an elision.
         private bool VectorWriteCoversRead(uint writePc, uint readPc)
         {
+            if (PixelExecExcludesHelpers)
+            {
+                return false;
+            }
+
             _writeCoverExecFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(
                 _request.Program,
                 wave32: _waveLaneCount == 32,
@@ -3111,10 +3123,13 @@ public static partial class Gen5MslTranslator
                 return FloatResult(instruction, $"({flushed} < 0.0f ? as_type<float>(0xFFC00000u) : {function}({flushed}))");
             }
 
-            var argument = cycle is null
-                ? $"sharpemu_flush_f32_denorm({operand})"
-                : $"sharpemu_trig_cycle_f32({operand}, {cycle}) * {TauLiteral}";
-            return FloatResult(instruction, $"sharpemu_invalid_nan_f32({function}({argument}), {operand})");
+            if (cycle is not null)
+            {
+                // cycle names the cosine flag of sharpemu_trig_turns_f32.
+                return FloatResult(instruction, $"sharpemu_invalid_nan_f32(sharpemu_trig_turns_f32({operand}, {cycle}), {operand})");
+            }
+
+            return FloatResult(instruction, $"sharpemu_invalid_nan_f32({function}(sharpemu_flush_f32_denorm({operand})), {operand})");
         }
 
         /// <summary>V_FRACT_F32: D = S0 + -floor(S0) (RDNA2 ISA 12.8), so an infinity gives inf + -inf, a
@@ -3124,6 +3139,17 @@ public static partial class Gen5MslTranslator
         {
             var operand = Temp("float", F(instruction, 0));
             return FloatResult(instruction, $"(isinf({operand}) ? as_type<float>(0xFFC00000u) : fract({operand}))");
+        }
+
+        /// <summary>V_FRACT_F16: S0 + -floor(S0) rounded once to f16 (upstream EmitFraction(half: true)). The
+        /// f32 fraction of a half is exact; one that would round to 1.0 in f16 (from 1 - 2^-12 up, a tiny
+        /// negative operand) is clamped to 2047/2048, the largest half below one. An infinity gives the ISA's
+        /// NaN (Metal's fract(inf) is 0); a NaN passes the ordered compare unchanged.</summary>
+        private string EmitFractF16(Gen5ShaderInstruction instruction)
+        {
+            var operand = Temp("float", F16(instruction, 0));
+            var fraction = Temp("float", $"(isinf({operand}) ? as_type<float>(0xFFC00000u) : fract({operand}))");
+            return $"({fraction} >= 0.999755859375f ? 0.99951171875f : {fraction})";
         }
 
         private bool OutputModifierApplies(bool halfOrDouble) =>
@@ -3177,6 +3203,13 @@ public static partial class Gen5MslTranslator
                     var signed = -(long)(operand.Value - 192);
                     return $"0x{unchecked((ulong)signed):X}ul";
                 }
+                // A 64-bit operand reads the aperture constants as their 64-bit bases, and the float
+                // constants 240-248 as IEEE doubles (S_MOV_B64 s[20:21], 0.5 is 0x3FE0000000000000),
+                // as upstream's 64-bit source and Gen5EvaluableLowering read them.
+                case Gen5OperandKind.EncodedConstant when Gen5InlineConstants.IsAperture(operand.Value):
+                    return $"0x{Gen5InlineConstants.DecodeAperture64(operand.Value):X}ul";
+                case Gen5OperandKind.EncodedConstant when Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var floatBits):
+                    return $"0x{floatBits:X}ul";
                 default:
                     return $"(ulong)({RawSource(instruction, sourceIndex)})";
             }

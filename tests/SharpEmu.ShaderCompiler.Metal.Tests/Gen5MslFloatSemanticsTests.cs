@@ -149,7 +149,7 @@ public sealed class Gen5MslFloatSemanticsTests(ITestOutputHelper output)
             : new Gen5ShaderInstruction(28, encoding, opcode, [], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)], [Gen5Operand.Vector(3)], null);
         var options = Gen5MslCodegenOptions.FromEnvironment with { FuseLegacyMultiplyAdd = true };
         Assert.True(TryCompile([instruction], Factor, Factor, Addend, Addend, out var fused, out var error, options: options), error);
-        Assert.Contains("fma(", fused!.Source);
+        Assert.Contains("fma(", KernelBody(fused!));
         var exact = options with { FuseLegacyMultiplyAdd = false };
         Assert.True(TryCompile([instruction], Factor, Factor, Addend, Addend, out var unfused, out error, options: exact), error);
         if (!RequireDevice()) return;
@@ -164,10 +164,10 @@ public sealed class Gen5MslFloatSemanticsTests(ITestOutputHelper output)
         Assert.True(new Gen5MslCodegenOptions().FuseLegacyMultiplyAdd);
         var instruction = Vop3("VMadF32", V012);
         Assert.True(TryCompile([instruction], 0u, 0u, 0u, 0u, out var byDefault, out var error, options: new Gen5MslCodegenOptions()), error);
-        Assert.Contains("fma(", byDefault!.Source);
+        Assert.Contains("fma(", KernelBody(byDefault!));
         var exact = new Gen5MslCodegenOptions { FuseLegacyMultiplyAdd = false };
         Assert.True(TryCompile([instruction], 0u, 0u, 0u, 0u, out var unfused, out error, options: exact), error);
-        Assert.DoesNotContain("fma(", unfused!.Source);
+        Assert.DoesNotContain("fma(", KernelBody(unfused!));
     }
 
     // V_MAD_LEGACY_F32 flushes its denormal sources, so a denormal factor takes the DX9 zero
@@ -178,6 +178,75 @@ public sealed class Gen5MslFloatSemanticsTests(ITestOutputHelper output)
         var shader = Compile([Vop3("VMadLegacyF32", V012)], 0x00000001u, 0x7F800000u, 0x80000000u);
         if (!RequireDevice()) return;
         Assert.Equal(0u, Execute(shader));
+    }
+
+    // VOP3 0x140 / VOP2 0x06 are gfx10.1's V_MAD/MAC_LEGACY_F32 on the PS5's gfx1013: the product
+    // is rounded before the add (measured on gfx1010 hardware: (1 + 2^-12)^2 - 1 = 2^-11, fused
+    // 2^-11 + 2^-24), a zero or denormal factor makes the product +0 even against NaN or infinity,
+    // and the denormal addend, product and result flush to a zero of their sign in every FLOAT_MODE.
+    // The SPIR-V translator lowers them the same way (InstructionSemanticsDeviceTests).
+    [Theory]
+    [InlineData(0x3F800800u, 0x3F800800u, 0xBF800000u, 0x3A000000u)]
+    [InlineData(0x3F800001u, 0x3F7FFFFEu, 0xBF800000u, 0u)]
+    [InlineData(0x7F7FFFFFu, 0x40000000u, 0xFF7FFFFFu, 0x7F800000u)]
+    [InlineData(0u, 0x7FC00000u, 0x80000001u, 0u)]
+    [InlineData(1u, 0x7F800000u, 0x3F800000u, 0x3F800000u)]
+    [InlineData(0x80000000u, 0xBF800000u, 0x80000000u, 0u)]
+    [InlineData(0x1C800000u, 0x1C800000u, 0u, 0u)]
+    [InlineData(0x9C800000u, 0x1C800000u, 0x80000000u, 0x80000000u)]
+    [InlineData(0x00800001u, 0x3F800000u, 0x80800000u, 0u)]
+    [InlineData(0x80800001u, 0x3F800000u, 0x00800000u, 0x80000000u)]
+    [InlineData(0x40000000u, 0x40400000u, 0x00000001u, 0x40C00000u)]
+    [InlineData(0x40400000u, 0x3EAAAAABu, 0xBF800000u, 0u)]
+    public void LegacyMultiplyAddRoundsTheProductAndFlushes(uint a, uint b, uint c, uint expected)
+    {
+        var mad = Compile([Vop3("VMadLegacyF32", V012)], a, b, c);
+        var mac = Compile([new Gen5ShaderInstruction(28, Gen5ShaderEncoding.Vop2, "VMacLegacyF32", [],
+            [Gen5Operand.Vector(0), Gen5Operand.Vector(1)], [Gen5Operand.Vector(3)], null)], a, b, 0, c);
+        var full = Compile([Vop3("VMadLegacyF32", V012)], a, b, c, floatMode: 0xF0u);
+        if (!RequireDevice()) return;
+        Assert.Equal(expected, Execute(mad));
+        Assert.Equal(expected, Execute(mac));
+        Assert.Equal(expected, Execute(full));
+    }
+
+    // A VOP3 V_MAC_LEGACY_F32 / V_MAC_F32 / V_FMAC_F32 takes src2's abs and neg on its accumulator, the
+    // destination register: 1 * 2 + -(1) = 1 and 1 * 2 + |-1| = 3.
+    [Theory]
+    [InlineData("VMacLegacyF32", 0x3F800000u, false, 0x3F800000u)]
+    [InlineData("VMacLegacyF32", 0xBF800000u, true, 0x40400000u)]
+    [InlineData("VMacF32", 0x3F800000u, false, 0x3F800000u)]
+    [InlineData("VMacF32", 0xBF800000u, true, 0x40400000u)]
+    [InlineData("VFmacF32", 0x3F800000u, false, 0x3F800000u)]
+    [InlineData("VFmacF32", 0xBF800000u, true, 0x40400000u)]
+    public void Vop3MacAppliesSourceTwoModifiersToTheAccumulator(string opcode, uint old, bool absolute, uint expected)
+    {
+        var control = absolute ? new Gen5Vop3Control(4, 0, 0, false, 0, null) : new Gen5Vop3Control(0, 4, 0, false, 0, null);
+        var shader = Compile([Vop3(opcode, [Gen5Operand.Vector(0), Gen5Operand.Vector(1)], control)],
+            0x3F800000u, 0x40000000u, 0u, old);
+        if (!RequireDevice()) return;
+        Assert.Equal(expected, Execute(shader));
+    }
+
+    // A 64-bit operand reads the inline float constants 240-248 as IEEE doubles (upstream
+    // Gen5InlineConstantWidthTests): S_MOV_B64 s[20:21], 0.5 then V_CVT_F32_F64 gives 0.5, and the
+    // high dword is the double's. The old zero-extended f32 word read as a denormal double (0).
+    [Theory]
+    [InlineData(240u, false, 0x3F000000u)]
+    [InlineData(243u, false, 0xBF800000u)]
+    [InlineData(248u, false, 0x3E22F983u)]
+    [InlineData(240u, true, 0x3FE00000u)]
+    [InlineData(248u, true, 0x3FC45F30u)]
+    public void ScalarMove64SuppliesDoublePrecisionInlineFloats(uint selector, bool high, uint expected)
+    {
+        var move = new Gen5ShaderInstruction(28, Gen5ShaderEncoding.Sop1, "SMovB64", [], [Gen5Operand.Source(selector)],
+            [Gen5Operand.Scalar(20)], null);
+        var read = high
+            ? new Gen5ShaderInstruction(32, Gen5ShaderEncoding.Vop1, "VMovB32", [], [Gen5Operand.Scalar(21)], [Gen5Operand.Vector(3)], null)
+            : new Gen5ShaderInstruction(32, Gen5ShaderEncoding.Vop1, "VCvtF32F64", [], [Gen5Operand.Scalar(20)], [Gen5Operand.Vector(3)], null);
+        var shader = Compile([move, read], 0u, 0u);
+        if (!RequireDevice()) return;
+        Assert.Equal(expected, Execute(shader));
     }
 
     // gfx10 16-bit results keep the other half of the destination VGPR, in VOP1 and VOP3 forms.
@@ -283,6 +352,10 @@ public sealed class Gen5MslFloatSemanticsTests(ITestOutputHelper output)
 
     private static Gen5ShaderInstruction Vop3(string opcode, Gen5Operand[] sources, Gen5InstructionControl? control = null) =>
         new(28, Gen5ShaderEncoding.Vop3, opcode, [], sources, [Gen5Operand.Vector(3)], control ?? new Gen5Vop3Control(0, 0, 0, false, 0, null));
+
+    // The kernel after the preludes: the prelude's V_LOG_F32 polynomial (sharpemu_log2_f32) is built of fmas.
+    private static string KernelBody(Gen5MslShader shader) =>
+        shader.Source[shader.Source.IndexOf("kernel void", StringComparison.Ordinal)..];
 
     private static readonly Gen5Operand[] V012 = [Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(2)];
 

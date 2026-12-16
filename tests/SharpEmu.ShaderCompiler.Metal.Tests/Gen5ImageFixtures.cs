@@ -79,7 +79,10 @@ internal static class Gen5ImageFixtures
         int resultRegisters = 4,
         Func<Gen5ImageControl, Gen5ImageControl>? configure = null,
         bool? runtimeImageSwizzles = null,
-        Action<ShaderCompileRequest, ResourceSnapshot>? inspect = null)
+        Action<ShaderCompileRequest, ResourceSnapshot>? inspect = null,
+        StableImageDescriptorLimits stableImageLimits = default,
+        string? followingOpcode = null,
+        uint? storeDmask = null)
     {
         var isArray = arrayed ?? descriptorType is ImageType1DArray or ImageType2DArray or ImageTypeCube or ImageType2DMsaaArray;
         var dimension = instructionDimension ?? descriptorType switch
@@ -143,6 +146,18 @@ internal static class Gen5ImageFixtures
         }
         instructions.Add(imageInstruction with { Pc = pc });
         pc += 8;
+        if (followingOpcode is not null)
+        {
+            // A second access of the same image, address and data registers (a store after an atomic, say).
+            instructions.Add(imageInstruction with
+            {
+                Pc = pc,
+                Opcode = followingOpcode,
+                Control = control with { Dmask = storeDmask ?? control.Dmask },
+            });
+            pc += 8;
+        }
+
         if (storeResults)
         {
             for (uint component = 0; component < resultRegisters; component++)
@@ -157,7 +172,7 @@ internal static class Gen5ImageFixtures
         var program = new Gen5ShaderProgram(ShaderAddress, instructions);
 
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, 0, UserDataCount,
-            runtimeImageSwizzles: runtimeImageSwizzles);
+            runtimeImageSwizzles: runtimeImageSwizzles, stableImageLimits: stableImageLimits);
         var userData = new uint[UserDataCount];
         WriteDescriptor(userData, descriptorType, unifiedFormat, dstSelect);
         if (addressValues is not null) userData[18] = 1u << 26;

@@ -7,8 +7,8 @@ using namespace metal;
 
 static constant uint sharpemu_gfx10_formats[128] = {
     0x0u, 0x1u, 0x101u, 0x201u, 0x301u, 0x401u, 0x501u, 0x2u, 0x102u, 0x202u, 0x302u, 0x402u, 0x502u, 0x702u, 0x3u, 0x103u,
-    0x203u, 0x303u, 0x403u, 0x503u, 0x404u, 0x504u, 0x704u, 0x5u, 0x105u, 0x205u, 0x305u, 0x405u, 0x505u, 0x705u, 0x0u, 0x0u,
-    0x0u, 0x0u, 0x0u, 0x0u, 0x706u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x707u, 0x8u, 0x108u, 0x0u, 0x0u,
+    0x203u, 0x303u, 0x403u, 0x503u, 0x404u, 0x504u, 0x704u, 0x5u, 0x105u, 0x205u, 0x305u, 0x405u, 0x505u, 0x705u, 0x6u, 0x106u,
+    0x206u, 0x306u, 0x406u, 0x506u, 0x706u, 0x7u, 0x107u, 0x207u, 0x307u, 0x407u, 0x507u, 0x707u, 0x8u, 0x108u, 0x208u, 0x308u,
     0x408u, 0x508u, 0x9u, 0x109u, 0x209u, 0x309u, 0x409u, 0x509u, 0xAu, 0x10Au, 0x20Au, 0x30Au, 0x40Au, 0x50Au, 0x40Bu, 0x50Bu,
     0x70Bu, 0xCu, 0x10Cu, 0x20Cu, 0x30Cu, 0x40Cu, 0x50Cu, 0x70Cu, 0x40Du, 0x50Du, 0x70Du, 0x40Eu, 0x50Eu, 0x70Eu, 0x0u, 0x0u,
     0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u,
@@ -59,17 +59,70 @@ static inline uint sharpemu_format_one(uint nfmt)
     return (nfmt == 4u || nfmt == 5u) ? 1u : 0x3F800000u;
 }
 
+// code / (2^width - 1) correctly rounded to binary32 (upstream SpirvNormalized.DecodeMagnitude): the code's
+// binary digits repeat with period width, so they are copied down the word and rounded once on the bit
+// below the mantissa (a repeating fraction is never exactly half). Metal's division is 1 ulp off for some
+// codes (0x3 / 255, 0x101 / 65535).
+static inline uint sharpemu_norm_decode_magnitude(uint code, uint width)
+{
+    if (code == 0u) return 0u;
+    uint msb = 31u - clz(code);
+    uint stream = code << (31u - msb);
+    for (uint distance = width; distance < 25u; distance += distance)
+    {
+        stream |= stream >> distance;
+    }
+    uint exponent = (127u + msb - width) << 23;
+    return (exponent | ((stream >> 8) & 0x7FFFFFu)) + ((stream >> 7) & 1u);
+}
+
+// clamp(x) * scale rounded once to the nearest integer, ties to even, on the exact product (upstream
+// SpirvNormalized.Encode), in integers so no f32 rounding of the product moves a value across a midpoint;
+// scale is 2^width - 1 (UNORM) or 2^(width-1) - 1 (SNORM). NaN encodes 0; a negative UNORM value 0.
+static inline uint sharpemu_norm_encode(uint bits, uint width, bool signedFormat)
+{
+    uint magnitude = bits & 0x7FFFFFFFu;
+    if (magnitude > 0x7F800000u) return 0u;
+    uint scale = signedFormat ? ((1u << (width - 1u)) - 1u) : ((1u << width) - 1u);
+    uint code = scale;
+    if (magnitude < 0x3F800000u)
+    {
+        uint exponent = magnitude >> 23;
+        code = 0u;
+        // Below 2^-40 the product is under 2^-8 for any width below 32 bits (a denormal input is far
+        // below): it rounds to 0.
+        if (exponent >= 87u)
+        {
+            ulong product = (ulong)((magnitude & 0x7FFFFFu) | 0x800000u) * (ulong)scale;
+            uint shift = 150u - exponent;
+            ulong integer = product >> shift;
+            ulong remainder = product & ((1ul << shift) - 1ul);
+            ulong midpoint = 1ul << (shift - 1u);
+            code = (uint)integer + ((remainder > midpoint || (remainder == midpoint && (integer & 1ul) != 0ul)) ? 1u : 0u);
+        }
+    }
+    if (bits <= 0x7FFFFFFFu) return code;
+    return signedFormat ? ((0u - code) & ((1u << width) - 1u)) : 0u;
+}
+
 static inline uint sharpemu_format_convert(uint raw, uint bits, uint nfmt, uint dfmt)
 {
     uint lowMask = bits >= 32u ? 0xFFFFFFFFu : ((1u << bits) - 1u);
     int signedRaw = extract_bits(as_type<int>(raw), 0u, bits);
     switch (nfmt)
     {
-    case 0u: return as_type<uint>((float)raw / (float)lowMask);
+    case 0u: return bits >= 32u ? as_type<uint>((float)raw / (float)lowMask) : sharpemu_norm_decode_magnitude(raw, bits);
     case 1u:
     {
-        float snorm = (float)signedRaw / (float)(lowMask >> 1);
-        return as_type<uint>(fmax(snorm, -1.0f));
+        if (bits >= 32u)
+        {
+            return as_type<uint>(fmax((float)signedRaw / (float)(lowMask >> 1), -1.0f));
+        }
+        // |code| / (2^(w-1) - 1) with the code's sign; the most negative code clamps to -1.
+        uint magnitude = (uint)abs(signedRaw);
+        if (magnitude == 0u) return 0u;
+        return magnitude >= (lowMask >> 1) ? (signedRaw < 0 ? 0xBF800000u : 0x3F800000u)
+            : (sharpemu_norm_decode_magnitude(magnitude, bits - 1u) | (signedRaw < 0 ? 0x80000000u : 0u));
     }
     case 2u: return as_type<uint>((float)raw);
     case 3u: return as_type<uint>((float)signedRaw);
@@ -133,8 +186,8 @@ static inline uint sharpemu_format_encode(uint value, uint bits, uint nfmt, uint
     float finite = isnan(f) ? 0.0f : f;
     switch (nfmt)
     {
-    case 0u: return (uint)rint(clamp(finite, 0.0f, 1.0f) * (float)mask);
-    case 1u: return (uint)(int)rint(clamp(finite, -1.0f, 1.0f) * (float)signedMaximum) & mask;
+    case 0u: return sharpemu_norm_encode(value, bits, false);
+    case 1u: return sharpemu_norm_encode(value, bits, true);
     case 2u: return (uint)rint(clamp(finite, 0.0f, (float)mask));
     case 3u: return (uint)(int)rint(clamp(finite, -(float)signedMaximum - 1.0f, (float)signedMaximum)) & mask;
     case 4u: return min(value, mask);
@@ -147,7 +200,11 @@ static inline uint sharpemu_format_encode(uint value, uint bits, uint nfmt, uint
         }
         if (bits == 16u)
         {
-            return (uint)as_type<ushort>((half)f);
+            // A finite value beyond the half range stores the largest half of its sign (65504), as the
+            // console does, not the infinity a host conversion makes; infinity and NaN pass unchanged.
+            uint magnitude = value & 0x7FFFFFFFu;
+            uint saturated = (magnitude > 0x477FE000u && magnitude < 0x7F800000u) ? ((value & 0x80000000u) | 0x477FE000u) : value;
+            return (uint)as_type<ushort>((half)as_type<float>(saturated));
         }
         return value & mask;
     }
@@ -729,10 +786,11 @@ static inline uint sharpemu_med3_f16(uint a, uint b, uint c, bool ieee)
     return sharpemu_max_f16(a, b, ieee);
 }
 
-// Guest sin/cos take revolutions and reduce them to one cycle as x - floor(x), the
-// SPIR-V translator's Fract (MSL fract clamps just below 1.0, so it is not used).
-// A finite magnitude of 2^23 or more has no fraction and reduces to exactly zero;
-// infinity and NaN reduce to NaN. Sine passes a signed zero through so sin(-0) is -0.
+// Guest sin/cos take revolutions and reduce them to turns in [-0.5, 0.5] as x - round(x)
+// (upstream's EmitTrigTurns): exact for every finite input, and symmetric around zero so
+// sin(-x) = -sin(x). A finite magnitude of 2^23 or more has no fraction and reduces to
+// exactly zero; infinity and NaN reduce to NaN. Sine passes a signed zero through so
+// sin(-0) is -0 (a denormal is read as a zero of its sign).
 static inline float sharpemu_trig_cycle_f32(float value, bool preserveSignedZero)
 {
     uint magnitude = as_type<uint>(value) & 0x7FFFFFFFu;
@@ -747,7 +805,59 @@ static inline float sharpemu_trig_cycle_f32(float value, bool preserveSignedZero
         return 0.0f;
     }
 
-    return value - floor(value);
+    return value - round(value);
+}
+
+// V_SIN_F32 / V_COS_F32 (and the F16 forms, widened): sin/cos(turns * 2pi), with the zeros
+// of the reduced turns exact, as the hardware returns them: sine at |turns| = 0.5 and cosine
+// at |turns| = 0.25 are +0, where the rounded 2pi product leaves -8.7e-8 or -4.4e-8.
+static inline float sharpemu_trig_turns_f32(float value, bool cosine)
+{
+    float turns = sharpemu_trig_cycle_f32(value, !cosine);
+    float magnitude = fabs(turns);
+    if (magnitude == (cosine ? 0.25f : 0.5f))
+    {
+        return 0.0f;
+    }
+
+    if (!cosine && magnitude == 0.0f)
+    {
+        return turns;
+    }
+
+    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);
+}
+
+// V_LOG_F32 (upstream's EmitLog2F32, bit for bit): the exponent plus a degree-nine polynomial
+// for log2 of the mantissa reduced to [2/3, 4/3), so log2(2^k) = k exactly and the error stays
+// within 1 ulp (Metal's fast log2 is 3 ulps just above 1.0). Every fma is its own rounding.
+// A zero or denormal operand (flushed) gives -inf, +inf gives +inf, a negative one 0xFFC00000,
+// and a NaN operand passes through, as sharpemu_invalid_nan_f32 keeps it.
+static inline float sharpemu_log2_f32(float operand)
+{
+    uint bits = as_type<uint>(operand);
+    if ((bits & 0x7FFFFFFFu) < 0x00800000u) return as_type<float>(0xFF800000u);
+    if (isnan(operand) || bits == 0x7F800000u) return operand;
+    if ((bits & 0x80000000u) != 0u) return as_type<float>(0xFFC00000u);
+    float mantissa = as_type<float>((bits & 0x7FFFFFu) | 0x3F800000u);
+    bool upper = mantissa >= 1.33333337f;
+    float reduced = upper ? mantissa * 0.5f : mantissa;
+    float whole = (float)((int)(bits >> 23) - (upper ? 126 : 127));
+    float x = reduced - 1.0f;
+    float p = -0.1882154942f;
+    p = fma(p, x, 0.2032371908f);
+    p = fma(p, x, -0.1751666814f);
+    p = fma(p, x, 0.2016990036f);
+    p = fma(p, x, -0.2407077998f);
+    p = fma(p, x, 0.2887182832f);
+    p = fma(p, x, -0.3606685400f);
+    p = fma(p, x, 0.4808958173f);
+    p = fma(p, x, -0.7213475704f);
+    float square = x * x;
+    float low = x * 2.494222429e-8f;
+    float correction = fma(square, p, low);
+    float fractional = fma(x, 1.442695022f, correction);
+    return whole + fractional;
 }
 
 // A NaN a function made from a non-NaN operand is the ISA's 0xFFC00000 (RDNA2 ISA 12.8

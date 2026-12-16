@@ -271,7 +271,7 @@ public sealed class SelfLoaderTests
         var image = new SelfLoader().Load(
             CreateElfWithDynamicTable(ValidDynamicEntries(importName: null), importName: null), new VirtualMemory());
 
-        Assert.Empty(image.ImportStubs);
+        Assert.Empty(GuestImports(image));
     }
 
     [Fact]
@@ -295,7 +295,7 @@ public sealed class SelfLoaderTests
         var image = new SelfLoader().Load(
             CreateElfWithDynamicTable(ValidDynamicEntries(name), name), memory);
 
-        var (stubAddress, nid) = Assert.Single(image.ImportStubs);
+        var (stubAddress, nid) = Assert.Single(GuestImports(image));
         Assert.Equal(ImportNid, nid);
 
         Span<byte> gotEntry = stackalloc byte[sizeof(ulong)];
@@ -458,4 +458,9 @@ public sealed class SelfLoaderTests
         BinaryPrimitives.WriteInt64LittleEndian(entry, tag);
         BinaryPrimitives.WriteUInt64LittleEndian(entry[0x08..], value);
     }
+
+    // The fork's loader always binds the raw-syscall trap stub (GuestSyscallPatcher, NID GuestSyscallFrame.TrapNid) into the
+    // import stubs; upstream's dynamic-table tests count only the guest's own imports.
+    private static IEnumerable<KeyValuePair<ulong, string>> GuestImports(SelfImage image) =>
+        image.ImportStubs.Where(stub => stub.Value != SharpEmu.HLE.GuestSyscallFrame.TrapNid);
 }

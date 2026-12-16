@@ -181,7 +181,8 @@ public class AmprFileRegistryTests
 
         var id = AmprFileRegistry.RegisterAprResolvedPath("/app0/" + relative, host);
 
-        Assert.Equal(AmprFileRegistry.ComputeFileId("/app0/" + relative), id);
+        // ResolveFilepathsToIds hands out 24-bit ids (upstream #1222); the cooked 31-bit spellings resolve through the alias index.
+        Assert.Equal(AmprFileRegistry.ComputeFileId("/app0/" + relative) & 0x00FFFFFFu, id);
         foreach (var spelling in new[] { "$/" + relative, "/app0/" + relative, "app0/" + relative, relative })
         {
             Assert.True(AmprFileRegistry.TryGetHostPath(AmprFileRegistry.ComputeFileId(spelling), out var result));

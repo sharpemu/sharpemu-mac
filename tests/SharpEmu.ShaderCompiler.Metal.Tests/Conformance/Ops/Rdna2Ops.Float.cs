@@ -91,7 +91,7 @@ internal static partial class Rdna2Ops
 
         // --- Hardware-approximate f32 functions (1 ULP per ISA 12.8; special values exact).
         yield return Op("v_exp_f32", Vop1, F32, [F32], FloatModel.Exp2, "ISA 12.8 V_EXP_F32", VectorFlags.Approximate) with { UlpTolerance = 1, Pool = FloatModel.ExpPool };
-        // Metal's fast::log2 is within 2 ULP just above 1.0 where the ISA says 1 ULP (an intentional deviation).
+        // Upstream's polynomial (sharpemu_log2_f32) keeps the ISA's 1 ULP; Metal's fast::log2 did not just above 1.0.
         yield return Op("v_log_f32", Vop1, F32, [F32], FloatModel.Log2, "ISA 12.8 V_LOG_F32", VectorFlags.Approximate) with { UlpTolerance = Deviations.LogUlps };
         yield return Op("v_rcp_f32", Vop1, F32, [F32], FloatModel.Rcp32, "ISA 12.8 V_RCP_F32", VectorFlags.Approximate) with { UlpTolerance = 1 };
         yield return Op("v_rcp_iflag_f32", Vop1, F32, [F32], FloatModel.Rcp32, "ISA 12.8 V_RCP_IFLAG_F32", VectorFlags.Approximate) with { UlpTolerance = 1 };

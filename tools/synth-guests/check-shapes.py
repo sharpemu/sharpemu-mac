@@ -7,10 +7,11 @@ loop shapes can be checked without running it. The totals line up with the loade
 "spin-nap: pause_sites=.. non_loop=.. locked_sites=.. locked_non_loop=.." log line (the loader additionally drops
 loop sites it cannot relocate, which this script does not model).
 
-Usage: check-shapes.py guest.bin [--expect-jobpool]
+Usage: check-shapes.py guest.bin [--expect-jobpool]   (OBJDUMP=path picks the objdump, GNU or LLVM)
   --expect-jobpool: exit 1 unless scan_slots has exactly one locked cmpxchg that is an eligible locked loop (<= 256 B,
   no call/ret/indirect jmp) and wait_for_jobs' pause is rejected because a call sits in its window.
 """
+import os
 import re
 import subprocess
 import sys
@@ -21,7 +22,7 @@ PREFIXES = ("lock", "rep", "repz", "repnz", "bnd", "notrack")
 
 
 def disasm(path):
-    out = subprocess.check_output(["objdump", "-d", "-M", "intel", "--no-show-raw-insn", path], text=True)
+    out = subprocess.check_output([os.environ.get("OBJDUMP") or "objdump", "-d", "-M", "intel", "--no-show-raw-insn", path], text=True)
     funcs, cur = {}, None
     for line in out.splitlines():
         m = re.match(r"^([0-9a-f]+) <(.+)>:$", line)

@@ -61,6 +61,8 @@ public static class SaveDataExports
     private static int _nextTransactionResource = 1;
     private static string? _titleId;
     private static int _legacySaveMigrationChecked;
+    // Progress of the last sceSaveDataConvert: 0.0 until a conversion completes, 1.0 after it (fork 5af2e4689).
+    private static float _convertProgress;
 
     public static void ConfigureApplicationInfo(string? titleId)
     {
@@ -71,6 +73,8 @@ public static class SaveDataExports
             _transactionResources.Clear();
             _nextTransactionResource = 1;
         }
+
+        Volatile.Write(ref _convertProgress, 0.0f);
 
         lock (_eventGate)
         {
@@ -112,7 +116,8 @@ public static class SaveDataExports
     private static readonly StringComparer SlotPathComparer = StringComparer.OrdinalIgnoreCase;
     private static readonly HashSet<string> _memorySlots = new(SlotPathComparer);
     // A slot undergoing host I/O may also have a reserved, unpublished mount point.
-    private static readonly Dictionary<string, (string? MountPoint, string? DirName)> _slotOperations = new(SlotPathComparer);
+    // UserId is meaningful only when DirName is set (a reserved, unpublished mount).
+    private static readonly Dictionary<string, (string? MountPoint, string? DirName, int UserId)> _slotOperations = new(SlotPathComparer);
     // mountPoint -> live mount, for umount/IsMounted/GetMountInfo.
     private static readonly Dictionary<string, MountEntry> _mounts = new(StringComparer.Ordinal);
 
@@ -657,6 +662,7 @@ public static class SaveDataExports
     [SysAbiExport(Nid = "2mfSRGdshtk", ExportName = "sceSaveDataConvert", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
     public static int SaveDataConvert(CpuContext ctx)
     {
+        Volatile.Write(ref _convertProgress, 0.0f);
         var address = ctx[CpuRegister.Rdi];
         if (address == 0 || !TryReadInt32(ctx, address, out var user) ||
             !ctx.TryReadUInt64(address + 8, out var sourcePtr) ||
@@ -689,11 +695,25 @@ public static class SaveDataExports
             try
             {
                 var metadata = SaveDataStorage.ReadMetadata(sourcePath);
-                if (metadata.Blocks is < SaveDataBlocksMin or > SaveDataBlocksMax)
+                if (metadata.Blocks == 0)
+                {
+                    // A save whose size was never recorded (written before mounts recorded blocks) is in the current
+                    // format; the next mount records its size. Titles mount as usual after NO_NEED_CONVERT.
+                    Volatile.Write(ref _convertProgress, 1.0f);
+                    return SetReturn(ctx, OrbisSaveDataErrorNoNeedConvert);
+                }
+
+                // A recorded size outside the bounds a mount accepts (MountBlocksMin..Max) is broken.
+                if (metadata.Blocks is < MountBlocksMin or > MountBlocksMax)
                     result = unchecked((int)0x809F000F);
                 else
                 {
-                    if (blocks == metadata.Blocks) return SetReturn(ctx, OrbisSaveDataErrorNoNeedConvert);
+                    if (blocks == metadata.Blocks)
+                    {
+                        Volatile.Write(ref _convertProgress, 1.0f);
+                        return SetReturn(ctx, OrbisSaveDataErrorNoNeedConvert);
+                    }
+
                     if (blocks < metadata.Blocks) return SetReturn(ctx, unchecked((int)0x809F0020));
                     if (destPtr != 0) Directory.Move(sourcePath, destPath);
                     try
@@ -714,6 +734,7 @@ public static class SaveDataExports
             }
 
             EnqueueEvent(5, user, title, eventName, result);
+            Volatile.Write(ref _convertProgress, 1.0f);
             return SetReturn(ctx, 0);
         }
     }
@@ -736,7 +757,20 @@ public static class SaveDataExports
     }
 
     [SysAbiExport(Nid = "8EA5OMIL1lQ", ExportName = "sceSaveDataGetConvertProgress", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataGetConvertProgress(CpuContext ctx) => SaveDataGetProgress(ctx);
+    public static int SaveDataGetConvertProgress(CpuContext ctx)
+    {
+        var progressAddress = ctx[CpuRegister.Rdi];
+        if (progressAddress == 0)
+        {
+            return SetReturn(ctx, OrbisSaveDataErrorParameter);
+        }
+
+        Span<byte> progress = stackalloc byte[sizeof(float)];
+        BinaryPrimitives.WriteSingleLittleEndian(progress, Volatile.Read(ref _convertProgress));
+        return ctx.Memory.TryWrite(progressAddress, progress)
+            ? SetReturn(ctx, 0)
+            : SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
 
     // Cancels a prepared update. Writes go straight to the host directory, so only the prepared state is released.
     [SysAbiExport(Nid = "e6y3WMBYbiM", ExportName = "sceSaveDataCancel", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
@@ -1167,13 +1201,20 @@ public static class SaveDataExports
             bool existed;
             lock (_mountGate)
             {
-                // A save is busy while the same user already has the same title's directory
-                // mounted. Host saves are not split by user, but the SDK keys a mount by user
-                // and directory, so another user's mount of the same name is not BUSY.
-                if (_mounts.Values.Any(entry =>
-                        entry.UserId == userId &&
-                        string.Equals(entry.TitleId, sanitizedTitleId, StringComparison.Ordinal) &&
-                        string.Equals(entry.DirName, dirName, StringComparison.Ordinal)))
+                // Creating a save that exists is EXISTS even while it is mounted: the existence check comes before
+                // the BUSY check (upstream 3b5896ee4).
+                existed = Directory.Exists(savePath);
+                if (existed && create)
+                {
+                    return SetReturn(ctx, OrbisSaveDataErrorExists);
+                }
+
+                // A save is busy while the same user already holds it, published or reserved. The SDK keys a mount
+                // by user and directory, so another user's mount of the same name is not BUSY (host saves are not
+                // split by user). For one user, the slot path is compared case-insensitively (save roots can be
+                // case-insensitive) and the guest directory name is exclusive across title roots, which a
+                // transferring mount of another title reaches (upstream 3b5896ee4).
+                if (IsSlotHeldByUserLocked(userId, savePath, dirName))
                 {
                     TraceSaveData($"{operation}.busy user={userId} title={titleId} dir={dirName} mount_mode=0x{mountMode:X}");
                     return SetReturn(ctx, OrbisSaveDataErrorMountBusy);
@@ -1188,20 +1229,14 @@ public static class SaveDataExports
                     return SetReturn(ctx, OrbisSaveDataErrorMountFull);
                 }
 
-                existed = Directory.Exists(savePath);
                 if (!existed && open)
                 {
                     TraceSaveData($"{operation}.not_found user={userId} title={titleId} dir={dirName} mount_mode=0x{mountMode:X} root='{savePath}'");
                     return SetReturn(ctx, OrbisSaveDataErrorNotFound);
                 }
 
-                if (existed && create)
-                {
-                    return SetReturn(ctx, OrbisSaveDataErrorExists);
-                }
-
                 mountPoint = freePoint;
-                _slotOperations[savePath] = (mountPoint, dirName);
+                _slotOperations[savePath] = (mountPoint, dirName, userId);
             }
 
             var creating = !existed;
@@ -1933,6 +1968,12 @@ public static class SaveDataExports
 
     private static bool IsSlotMountedLocked(string slotDir) =>
         _mounts.Values.Any(mount => SlotPathComparer.Equals(mount.SlotDir, slotDir));
+
+    private static bool IsSlotHeldByUserLocked(int userId, string slotDir, string dirName) =>
+        _mounts.Values.Any(mount => mount.UserId == userId &&
+            (SlotPathComparer.Equals(mount.SlotDir, slotDir) || mount.DirName == dirName)) ||
+        _slotOperations.Any(pending => pending.Value.DirName != null && pending.Value.UserId == userId &&
+            (SlotPathComparer.Equals(pending.Key, slotDir) || pending.Value.DirName == dirName));
 
     private static bool IsSlotOwnedLocked(string slotDir) =>
         _memorySlots.Contains(slotDir) || IsSlotMountedLocked(slotDir);

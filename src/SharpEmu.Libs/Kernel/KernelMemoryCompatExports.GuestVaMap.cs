@@ -173,8 +173,10 @@ public static partial class KernelMemoryCompatExports
             state |= VirtualQueryPooled;
         if (!region.IsReserved)
             state |= VirtualQueryCommitted;
-        // Upstream #1242: Gen5 reports the PRT bit for the queried byte, not for the whole entry.
-        if (ctx.TargetGeneration == Generation.Gen5 && KernelRuntimeCompatExports.ContainsConfiguredPrtRange(queryAddress, 1))
+        // GPU_PRT describes the queried byte, not the whole entry: an aperture can cover part of a reservation
+        // (upstream 3b5896ee4, Gen5 only). A find-next query that lands past a gap describes the entry's first byte.
+        if (ctx.TargetGeneration == Generation.Gen5 && !range.IsStack &&
+            KernelRuntimeCompatExports.ContainsConfiguredPrtRange(Math.Max(queryAddress, range.Start), 1))
             state |= VirtualQueryGpuPrt;
 
         var offset = region.IsDirect ? region.DirectStart
@@ -226,7 +228,7 @@ public static partial class KernelMemoryCompatExports
         var flags = ctx[CpuRegister.Rsi];
         var infoAddress = ctx[CpuRegister.Rdx];
         var infoSize = ctx[CpuRegister.Rcx];
-        // Gen5 takes exactly the 72-byte info struct (upstream #1242); Gen4 accepts a larger buffer.
+        // Gen5 takes exactly the 72-byte info (upstream #1242); Gen4 accepts a larger buffer.
         if (infoAddress == 0 || infoSize < OrbisVirtualQueryInfoSize || (flags & ~1UL) != 0 ||
             (ctx.TargetGeneration == Generation.Gen5 && infoSize != OrbisVirtualQueryInfoSize))
             return MemoryInvalidArgument;

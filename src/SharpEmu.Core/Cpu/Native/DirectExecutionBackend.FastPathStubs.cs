@@ -48,8 +48,9 @@ public sealed unsafe partial class DirectExecutionBackend
 	private static nint PerformanceCounterAddress => ResolveRuntimeRoutine(HostRuntimeFunction.QueryPerformanceCounter);
 	// The yield stub stays Windows-only: on macOS sched_yield/pthread_yield keep their HLE export, which naps a
 	// spinning yielder (KernelPthreadCompatExports yield nap) instead of only yielding the host thread.
-	private static readonly nint SwitchToThreadAddress = ResolveKernel32Export("SwitchToThread");
-	private static readonly nint SleepAddress = ResolveKernel32Export("Sleep");
+	// Resolved when a stub is built, not at type load: the platform is registered by then.
+	private static nint SwitchToThreadAddress => ResolveYieldRoutine(HostRuntimeFunction.SwitchToThread);
+	private static nint SleepAddress => ResolveYieldRoutine(HostRuntimeFunction.Sleep);
 
 	internal static bool IsThreadStubImport(string nid) =>
 		nid is PthreadSelfStubNid or PosixPthreadSelfStubNid or PthreadGetspecificStubNid or PosixPthreadGetspecificStubNid or
@@ -66,12 +67,12 @@ public sealed unsafe partial class DirectExecutionBackend
 			? DirectExecutionPlatform.Current.GetRuntimeRoutine(routine)
 			: 0;
 
-	private static nint ResolveKernel32Export(string name) =>
-		OperatingSystem.IsWindows() &&
-		RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
-		NativeLibrary.TryLoad("kernel32.dll", out var kernel32) &&
-		NativeLibrary.TryGetExport(kernel32, name, out var address)
-			? address
+	// The yield stub's routines, only on a platform that answers sched_yield natively (EmittedYieldStub); elsewhere 0,
+	// and the import keeps its HLE export.
+	private static nint ResolveYieldRoutine(HostRuntimeFunction routine) =>
+		RuntimeInformation.ProcessArchitecture == Architecture.X64 && DirectExecutionPlatform.IsRegistered &&
+		(DirectExecutionPlatform.Current.Capabilities & DirectExecutionCapabilities.EmittedYieldStub) != 0
+			? DirectExecutionPlatform.Current.GetRuntimeRoutine(routine)
 			: 0;
 
 	internal static List<byte> EmitGuestThreadStub(string nid, uint blockTlsIndex, nint fallbackTrampoline) => nid switch

@@ -384,8 +384,9 @@ public static partial class VideoOutExports
     }
 
     // int sceVideoOutClearFlipMaster(int slaveHandle). Neither reference establishes the
-    // signature; it is taken as the slave handle sceVideoOutSetFlipMaster linked. Clearing a
-    // port without a link succeeds, as deleting an absent event does.
+    // signature; it is taken as the slave handle sceVideoOutSetFlipMaster linked. A port with
+    // no link has no flip master to clear: UNSUPPORTED_OPERATION, as upstream answers for a
+    // main port (3b5896ee4); an unknown handle is INVALID_HANDLE.
     [SysAbiExport(
         Nid = "T0ynQY3mH-0",
         ExportName = "sceVideoOutClearFlipMaster",
@@ -401,10 +402,12 @@ public static partial class VideoOutExports
                 return OrbisVideoOutErrorInvalidHandle;
             }
 
-            if (_portExtendedState.TryGetValue(slave, out var state))
+            if (GetFlipMasterLocked(slave) == 0)
             {
-                state.FlipMasterHandle = 0;
+                return OrbisVideoOutErrorUnsupportedOperation;
             }
+
+            GetExtendedStateLocked(slave).FlipMasterHandle = 0;
         }
 
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
