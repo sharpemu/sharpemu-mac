@@ -12,7 +12,9 @@ namespace SharpEmu.Platform.MacOS.Windowing;
 /// Command or Caps Lock, only the new modifier flags and the key code of the key that changed. The side is read from the
 /// device-dependent bits (IOKit's <c>NX_DEVICE*KEYMASK</c>), so both sides held together and released one at a time each
 /// get their own press and release. Events without device bits (synthesised by some tools) fall back to the
-/// device-independent flag of the family.
+/// device-independent flag of the family; such a flag stays set while either side is held, so the release of the first of
+/// two keys of a family reads as held, and both sides are released when the family's flag clears
+/// (<see cref="MacFocusInput.ModifierChanged"/>).
 /// </summary>
 internal static partial class MacModifierKeys
 {
@@ -95,14 +97,15 @@ internal static partial class MacModifierKeys
     private const ulong LeftDevices = DeviceLeftShift | DeviceLeftControl | DeviceLeftOption | DeviceLeftCommand;
 
     /// <summary>
-    /// The family of the modifier <paramref name="keyCode"/>: its device-independent flag, both sides' device bits, and
-    /// the left key with its device bit.
+    /// The family of the modifier <paramref name="keyCode"/>: its device-independent flag, both sides' device bits, the
+    /// left key with its device bit, and the right key.
     /// </summary>
     internal static bool TryGetFamily(
-        ushort keyCode, out ulong family, out ulong familyDevices, out ushort leftKeyCode, out ulong leftDevice)
+        ushort keyCode, out ulong family, out ulong familyDevices, out ushort leftKeyCode, out ulong leftDevice,
+        out ushort rightKeyCode)
     {
         family = familyDevices = leftDevice = 0;
-        leftKeyCode = 0;
+        leftKeyCode = rightKeyCode = 0;
         if (Masks(keyCode) is not { } masks)
         {
             return false;
@@ -111,12 +114,12 @@ internal static partial class MacModifierKeys
         family = masks.Family;
         familyDevices = masks.FamilyDevices;
         leftDevice = masks.FamilyDevices & LeftDevices;
-        leftKeyCode = family switch
+        (leftKeyCode, rightKeyCode) = family switch
         {
-            FlagShift => MacVirtualKeyCode.Shift,
-            FlagControl => MacVirtualKeyCode.Control,
-            FlagOption => MacVirtualKeyCode.Option,
-            _ => MacVirtualKeyCode.Command,
+            FlagShift => (MacVirtualKeyCode.Shift, MacVirtualKeyCode.RightShift),
+            FlagControl => (MacVirtualKeyCode.Control, MacVirtualKeyCode.RightControl),
+            FlagOption => (MacVirtualKeyCode.Option, MacVirtualKeyCode.RightOption),
+            _ => (MacVirtualKeyCode.Command, MacVirtualKeyCode.RightCommand),
         };
         return true;
     }
@@ -167,7 +170,7 @@ internal static class MacFocusInput
             }
 
             HostWindowInput.SetKey(virtualKey, true);
-            if (MacModifierKeys.TryGetFamily(keyCode, out var family, out var familyDevices, out _, out _) &&
+            if (MacModifierKeys.TryGetFamily(keyCode, out var family, out var familyDevices, out _, out _, out _) &&
                 (modifierFlags & familyDevices) == 0)
             {
                 _sidelessFamilies |= family;
@@ -184,8 +187,29 @@ internal static class MacFocusInput
         }
 
         HostWindowInput.SetKey(virtualKey, down);
-        if (!MacModifierKeys.TryGetFamily(keyCode, out var family, out var familyDevices, out var leftKeyCode, out var leftDevice) ||
-            (_sidelessFamilies & family) == 0 ||
+        if (!MacModifierKeys.TryGetFamily(
+                keyCode, out var family, out var familyDevices, out var leftKeyCode, out var leftDevice, out var rightKeyCode))
+        {
+            return;
+        }
+
+        if ((modifierFlags & family) == 0)
+        {
+            // No key of the family is held. Without device bits the release of the first of two held keys read as held
+            // (the family's flag was still set), so both sides are let go here; nothing of the family is left to settle.
+            _sidelessFamilies &= ~family;
+            foreach (var sideKeyCode in (ReadOnlySpan<ushort>)[leftKeyCode, rightKeyCode])
+            {
+                if (MacKeyMap.TryMapVirtualKey(sideKeyCode, out var sideKey))
+                {
+                    HostWindowInput.SetKey(sideKey, false);
+                }
+            }
+
+            return;
+        }
+
+        if ((_sidelessFamilies & family) == 0 ||
             (down && (modifierFlags & family) != 0 && (modifierFlags & familyDevices) == 0))
         {
             return;

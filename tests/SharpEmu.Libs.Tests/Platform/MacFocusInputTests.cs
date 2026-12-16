@@ -76,6 +76,28 @@ public sealed class MacFocusInputTests : IDisposable
     }
 
     [Fact]
+    public void TwoKeysOfAFamilyFromASourceWithoutDeviceBitsAreBothReleasedWhenTheFlagClears()
+    {
+        MacFocusInput.Changed(true, 0);
+
+        // Left Shift, then Right Shift, with only the family flag.
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.Shift, MacModifierKeys.FlagShift);
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.RightShift, MacModifierKeys.FlagShift);
+        Assert.Equal([LeftShift, RightShift], PressedKeys());
+
+        // Right Shift let go first: the flag still says Shift, so it reads as held until the family's flag clears.
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.RightShift, MacModifierKeys.FlagShift);
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.Shift, 0);
+        Assert.Empty(PressedKeys());
+
+        // Other families are left alone.
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.Command, MacModifierKeys.FlagCommand);
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.RightShift, MacModifierKeys.FlagShift | MacModifierKeys.FlagCommand);
+        MacFocusInput.ModifierChanged(MacVirtualKeyCode.Shift, MacModifierKeys.FlagCommand);
+        Assert.Equal([LeftCommand], PressedKeys());
+    }
+
+    [Fact]
     public void AnEventWithDeviceBitsSettlesWhichSideIsHeld()
     {
         MacFocusInput.Changed(true, MacModifierKeys.FlagShift);
