@@ -109,6 +109,26 @@ internal sealed partial class MetalGuestMemory
         }
     }
 
+    /// <summary>Dropped views whose buffers wait for a submission to complete: count, bytes, oldest serial (zero when none).</summary>
+    public (int Count, ulong Bytes, ulong OldestSerial) RetiredViewCounts
+    {
+        get
+        {
+            lock (_viewLock)
+            {
+                ulong bytes = 0;
+                var oldest = ulong.MaxValue;
+                foreach (var (_, size, serial) in _retiredViews)
+                {
+                    bytes += size;
+                    oldest = Math.Min(oldest, serial);
+                }
+
+                return (_retiredViews.Count, bytes, _retiredViews.Count == 0 ? 0 : oldest);
+            }
+        }
+    }
+
     /// <summary>True when the buffer is a guest view's.</summary>
     public bool IsGuestView(nint buffer)
     {

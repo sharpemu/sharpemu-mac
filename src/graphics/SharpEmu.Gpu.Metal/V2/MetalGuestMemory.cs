@@ -356,6 +356,30 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <summary>The backing alias size, which the granules cover.</summary>
     public ulong AliasBytes => _aliasSize;
 
+    /// <summary>
+    /// Window buffers a move or re-cut replaced that wait for a submission to complete: their
+    /// count, the bytes they map (part of <see cref="WindowCounts"/>' mapped bytes) and the
+    /// oldest serial one waits for (zero when none waits).
+    /// </summary>
+    public (int Count, ulong Bytes, ulong OldestSerial) RetiredWindowCounts
+    {
+        get
+        {
+            lock (_windowLock)
+            {
+                ulong bytes = 0;
+                var oldest = ulong.MaxValue;
+                foreach (var (window, serial) in _retired)
+                {
+                    bytes += window.Size;
+                    oldest = Math.Min(oldest, serial);
+                }
+
+                return (_retired.Count, bytes, _retired.Count == 0 ? 0 : oldest);
+            }
+        }
+    }
+
     /// <summary>Window buffers alive now, created and released since startup, and the bytes the alive ones map.</summary>
     public (int Alive, long Created, long Released, ulong MappedBytes) WindowCounts
     {
@@ -449,6 +473,11 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             }
 
             ApplySingleCopyHolesLocked();
+            // The replaced windows the GPU is done with go here, at every submission: a stream
+            // that never waits for the GPU (Astro Bot's whole run: host_waits=0) never reached
+            // NoteCompleted, so every move or re-cut kept its old buffer, up to a GiB each,
+            // for the rest of the run.
+            ReleaseRetired();
             RetireReplaced();
         }
 

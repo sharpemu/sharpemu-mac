@@ -187,6 +187,46 @@ public sealed unsafe class MetalGuestWindowGranuleTests(ITestOutputHelper output
         Assert.Equal(released + 2, memory.WindowCounts.Released);
     }
 
+    // A stream that never waits for the GPU calls only BeginSubmission. Replaced windows used
+    // to be released only by a host wait (NoteCompleted), so every move kept its old buffer
+    // for the rest of the run: Astro Bot's device allocation grew by GBs with host_waits=0.
+    [Fact]
+    public void ReplacedWindowsAreReleasedByLaterSubmissionsWithoutAHostWait()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new Backing();
+        using var memory = Memory(backing);
+        memory.BeginSubmission(1, 0);
+        var half = StraddleSize / 2;
+        Assert.True(memory.Resolve(StraddleAddress, half).IsValid);
+        Assert.True(memory.Resolve(StraddleAddress + half, half).IsValid);
+        Assert.False(memory.TryResolveInPlace(StraddleAddress, StraddleSize, out _));
+        Assert.True(memory.Resolve(StraddleAddress, StraddleSize).IsValid);
+
+        // Submission 2 moves the cut: the two granule windows wait for it to complete.
+        memory.BeginSubmission(2, 1);
+        Assert.Equal(1L, memory.WindowLayoutCounts.Moves);
+        Assert.True(memory.IsInPlace(memory.Resolve(StraddleAddress, StraddleSize)));
+        var retired = memory.RetiredWindowCounts;
+        Assert.Equal(2, retired.Count);
+        Assert.Equal(2 * GranuleBytes, retired.Bytes);
+        Assert.Equal(2UL, retired.OldestSerial);
+        var mapped = memory.WindowCounts.MappedBytes;
+
+        // Not yet: submission 2 has not completed.
+        memory.BeginSubmission(3, 1);
+        Assert.Equal(2, memory.RetiredWindowCounts.Count);
+
+        // Submission 2 completed: the next submission releases them, no wait involved.
+        memory.BeginSubmission(4, 2);
+        Assert.Equal((0, 0UL, 0UL), memory.RetiredWindowCounts);
+        Assert.Equal(mapped - (2 * GranuleBytes), memory.WindowCounts.MappedBytes);
+    }
+
     // A written binding across the edge stores into guest memory on both sides of it.
     [Fact]
     public void AStraddlingWrittenBindingStoresIntoGuestMemory()
