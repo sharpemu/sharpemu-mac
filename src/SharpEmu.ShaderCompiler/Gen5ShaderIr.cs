@@ -279,6 +279,11 @@ public readonly record struct Gen5NggStageInfo(
     /// per thread. Black Myth: Wukong's Nanite hardware rasterizer is one. Zero otherwise.</summary>
     public uint AmplifiedVerticesOut { get; init; }
 
+    /// <summary>VGT_ESGS_RING_ITEMSIZE (low 15 bits): the dwords one ES vertex takes in the ES->GS ring. The GS
+    /// vertex offsets the geometry engine hands a GS half (v0/v1) are vertex indices in units of this size
+    /// (upstream Gen5SpirvTranslator.Mesh, MeshShaderConfiguration.ExportRingItemSize). 4 when unset.</summary>
+    public uint ExportRingItemSize { get; init; } = 4;
+
     /// <summary>The most primitives one amplified subgroup emits
     /// (GE_NGG_SUBGRP_CNTL.PRIM_AMP_FACTOR).</summary>
     public uint AmplifiedPrimitivesOut => PrimitiveAmplificationFactor & 0x1FFu;

@@ -78,6 +78,12 @@ public static class StageStaticKey
             key.Add(descriptor.OutOfBounds);
             key.Add(Bit(descriptor.AddThreadId));
         }
+
+        // The GS vertex offsets scale with the ESGS ring item size; the keys of programs at the default 4 are unchanged.
+        if (primitiveShader is { ExportRingItemSize: not 4u } ringNgg)
+        {
+            key.Add(ringNgg.ExportRingItemSize);
+        }
     }
 
     public static void Build(PixelInputInfo info, List<uint> key)
