@@ -73,6 +73,28 @@ public sealed class MetalImageMsaaLoadExecutionTests(ITestOutputHelper output)
         }
     }
 
+    // The PCK loads are loads (upstream ad3cecef7 IsImageLoadOperation): one of a multisampled view reads the sample
+    // the address names, its 32-bit float components as their bits. They were refused as non-load opcodes.
+    [Theory]
+    [InlineData("ImageLoadPck", 1u, 3u, 1u, 2u)]
+    [InlineData("ImageLoadPckSgn", 0u, 0u, 2u, 3u)]
+    public void APackedLoadOfAMultisampledViewReadsTheSampleBits(string opcode, uint layer, uint x, uint y, uint sample)
+    {
+        Assert.True(Gen5ImageFixtures.TryCompile(opcode, Gen5ImageFixtures.ImageType2DMsaaArray, out var shader,
+            out var error, addressValues: [x, y, layer, sample], storeResults: true), error);
+        if (!DeviceGate())
+        {
+            return;
+        }
+
+        var result = Execute(shader!, 2, 4);
+        for (uint component = 0; component < 4; component++)
+        {
+            Assert.Equal(BitConverter.SingleToUInt32Bits(Value(layer, sample, x, y) + component),
+                BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan((int)component * 4)));
+        }
+    }
+
     [Fact]
     public void D16MsaaLoadPacksFourHalvesIntoTwoRegisters()
     {

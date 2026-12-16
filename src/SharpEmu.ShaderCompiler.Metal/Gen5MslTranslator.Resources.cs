@@ -2534,7 +2534,8 @@ public static partial class Gen5MslTranslator
             // Metal multisampled textures expose read() with a sample index and nothing
             // else: no sampling, no writes. The binding layout already refuses storage
             // MSAA classes, so only the sampled fetch paths can reach one.
-            if (imageClass.Multisampled && instruction.Opcode is not ("ImageLoad" or "ImageLoadMip" or "ImageMsaaLoad" or "ImageGetResinfo"))
+            if (imageClass.Multisampled && !Gen5ShaderTranslator.IsImageLoadOperation(instruction.Opcode) &&
+                instruction.Opcode is not ("ImageMsaaLoad" or "ImageGetResinfo"))
             {
                 error = $"multisampled image opcode {instruction.Opcode} is not supported on Metal";
                 return false;
@@ -2576,6 +2577,14 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
+                heapSlot = BindlessHeap.VolumeLayerSlot;
+                imageClass = HeapVolumeLayerClass();
+            }
+            else if (fromHeap && heapSlot == BindlessHeap.OneDimensionalSlot && instruction.Opcode == "ImageGetResinfo")
+            {
+                // IMAGE_GET_RESINFO reports the T#'s own size whatever dimension the instruction names, and compilers
+                // commonly encode it 1D. A record's 2D texture has no 1D view, so the query reads it through the 2D-array
+                // class, which serves one-row, 2D and 2D-array textures alike (upstream d06586e7f).
                 heapSlot = BindlessHeap.VolumeLayerSlot;
                 imageClass = HeapVolumeLayerClass();
             }
