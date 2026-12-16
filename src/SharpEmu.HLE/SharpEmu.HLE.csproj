@@ -19,6 +19,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
   <ItemGroup>
     <ProjectReference Include="..\SharpEmu.Logging\SharpEmu.Logging.csproj" />
+    <!-- HostChildProcess: child processes started without fork (Rosetta fork/GC deadlock). A leaf, AnyCPU. -->
+    <ProjectReference Include="..\SharpEmu.GpuRemote\SharpEmu.GpuRemote.csproj" />
   </ItemGroup>
 
   <ItemGroup>
