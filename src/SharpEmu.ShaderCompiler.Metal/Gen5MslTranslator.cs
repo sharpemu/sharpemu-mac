@@ -429,11 +429,25 @@ public static partial class Gen5MslTranslator
         /// several whole waves at each wave's pair barrier (<see cref="IsBridgedComputeWaves"/>).
         /// Any other workgroup runs each 32-wide simdgroup as a wave.</summary>
         private bool IsWave64 =>
-            (_waveLaneCount == 64 && _stage == Gen5MslStage.Compute && ComputeThreads == 64) ||
+            (_waveLaneCount == 64 && _stage == Gen5MslStage.Compute && (ComputeThreads == 64 || PadsPartialWave)) ||
             IsBridgedComputeWaves ||
             IsBridgedMeshWave64;
 
         private ulong ComputeThreads => (ulong)_localSizeX * _localSizeY * _localSizeZ;
+
+        /// <summary>Upstream's PadPartialWave: a wave64 group of fewer than 64 threads whose program can turn on a
+        /// lane that was off at launch (<see cref="CanExpandLaunchMask"/>) runs as one whole 64-thread wave. The
+        /// padding threads are the wave's lanes past the group: they run with their EXEC bit clear and registers
+        /// that no launched write touched, so a later EXEC write brings them in as the hardware's lanes come.</summary>
+        private bool PadsPartialWave =>
+            CanExpandLaunchMask && ComputeThreads < 64 && _request.Tessellation is null;
+
+        /// <summary>A one-wave64 group that can widen its launch mask starts with EXEC holding only the launched
+        /// lanes (upstream's _partialExecAtEntry): those of the group inside the dispatch. The others run with
+        /// EXEC clear instead of leaving, as upstream's lanes do, so the elisions that take EXEC as full at entry are
+        /// off.</summary>
+        private bool LaunchesWithExecMask =>
+            CanExpandLaunchMask && _request.Tessellation is null && (PadsPartialWave || ComputeThreads == 64);
 
         /// <summary>A wave64 compute workgroup of several whole waves, each bridged across its
         /// two simdgroups. Run as 32-wide simdgroup waves, a program that needs its whole wave
@@ -792,9 +806,9 @@ public static partial class Gen5MslTranslator
                         Gen5MslStage.Vertex or Gen5MslStage.Mesh => (uint)_vertexOutputs.Count,
                         _ => 0,
                     },
-                    _stage == Gen5MslStage.Mesh ? Mesh.ThreadsPerThreadgroup : _localSizeX,
-                    _localSizeY,
-                    _localSizeZ,
+                    _stage == Gen5MslStage.Mesh ? Mesh.ThreadsPerThreadgroup : PadsPartialWave ? 64u : _localSizeX,
+                    PadsPartialWave ? 1u : _localSizeY,
+                    PadsPartialWave ? 1u : _localSizeZ,
                     ArgumentLayout: _argumentLayout,
                     MeshInfo: _meshInfo,
                     WritesLayer: _writesLayer,
@@ -899,7 +913,7 @@ public static partial class Gen5MslTranslator
         /// is not declared.</summary>
         private string ThreadgroupSizeAttribute()
         {
-            var threads = (ulong)_localSizeX * _localSizeY * _localSizeZ;
+            var threads = PadsPartialWave ? 64ul : (ulong)_localSizeX * _localSizeY * _localSizeZ;
             return _options.ThreadgroupSizeHint && _stage == Gen5MslStage.Compute && threads is > 1 and <= 1024
                 ? $"[[max_total_threads_per_threadgroup({threads})]] "
                 : string.Empty;
@@ -1095,7 +1109,10 @@ public static partial class Gen5MslTranslator
 
             if (_stage == Gen5MslStage.Compute)
             {
-                source.AppendLine("    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
+                // A padded wave is dispatched as one 64-thread row; the body numbers its threads in the guest group.
+                source.AppendLine(PadsPartialWave
+                    ? "    uint3 sharpemu_padded_id [[thread_position_in_threadgroup]],"
+                    : "    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
                 source.AppendLine("    uint3 sharpemu_group_id [[threadgroup_position_in_grid]],");
             }
 
@@ -1708,19 +1725,59 @@ public static partial class Gen5MslTranslator
             }
             else if (_stage == Gen5MslStage.Compute)
             {
+                if (PadsPartialWave)
+                {
+                    // Thread i of the row is the guest group's thread i; one past the group has a z past the last.
+                    source.AppendLine(
+                        $"    const uint3 sharpemu_local_id = uint3(sharpemu_padded_id.x % {_localSizeX}u, " +
+                        $"(sharpemu_padded_id.x / {_localSizeX}u) % {_localSizeY}u, " +
+                        $"sharpemu_padded_id.x / {_localSizeX * _localSizeY}u);");
+                }
+
                 source.AppendLine("    v[0] = sharpemu_local_id.x;");
                 source.AppendLine("    v[1] = sharpemu_local_id.y;");
                 source.AppendLine("    v[2] = sharpemu_local_id.z;");
 
-                // Partial-group guard: lanes whose global id falls outside the
-                // guest dispatch stay inactive, matching the SPIR-V bounds
-                // check driven by the same uniform.
-                source.AppendLine(
-                    $"    active = (sharpemu_group_id.x * {_localSizeX}u + sharpemu_local_id.x) < {ComputeThreadLimit(0)}");
-                source.AppendLine(
-                    $"        && (sharpemu_group_id.y * {_localSizeY}u + sharpemu_local_id.y) < {ComputeThreadLimit(1)}");
-                source.AppendLine(
-                    $"        && (sharpemu_group_id.z * {_localSizeZ}u + sharpemu_local_id.z) < {ComputeThreadLimit(2)};");
+                if (LaunchesWithExecMask)
+                {
+                    // The launch EXEC of the one wave: the group's lanes inside the dispatch. Every thread works it
+                    // out for all 64 lanes, so the scalar mask is uniform without an exchange. The wave runs when a
+                    // lane launched; the lanes that did not run with EXEC clear and can be turned on later.
+                    source.AppendLine("    uint sharpemu_launch_lo = 0u;");
+                    source.AppendLine("    uint sharpemu_launch_hi = 0u;");
+                    source.AppendLine($"    for (uint lane = 0u; lane < {ComputeThreads}u; lane++)");
+                    source.AppendLine("    {");
+                    source.AppendLine(
+                        $"        const uint3 id = uint3(lane % {_localSizeX}u, (lane / {_localSizeX}u) % {_localSizeY}u, " +
+                        $"lane / {_localSizeX * _localSizeY}u);");
+                    source.AppendLine(
+                        $"        if ((sharpemu_group_id.x * {_localSizeX}u + id.x) < {ComputeThreadLimit(0)} && " +
+                        $"(sharpemu_group_id.y * {_localSizeY}u + id.y) < {ComputeThreadLimit(1)} && " +
+                        $"(sharpemu_group_id.z * {_localSizeZ}u + id.z) < {ComputeThreadLimit(2)})");
+                    source.AppendLine("        {");
+                    source.AppendLine("            if (lane < 32u) sharpemu_launch_lo |= 1u << lane; else sharpemu_launch_hi |= 1u << (lane - 32u);");
+                    source.AppendLine("        }");
+                    source.AppendLine("    }");
+                    source.AppendLine("    active = (sharpemu_launch_lo | sharpemu_launch_hi) != 0u;");
+                    source.AppendLine(
+                        $"    const uint sharpemu_wave_lane = sharpemu_local_id.x + sharpemu_local_id.y * {_localSizeX}u + " +
+                        $"sharpemu_local_id.z * {_localSizeX * _localSizeY}u;");
+                    source.AppendLine(
+                        "    exec = ((sharpemu_wave_lane < 32u ? (sharpemu_launch_lo >> sharpemu_wave_lane) : " +
+                        "(sharpemu_launch_hi >> (sharpemu_wave_lane - 32u))) & 1u) != 0u;");
+                }
+                else
+                {
+                    // Partial-group guard: lanes whose global id falls outside the
+                    // guest dispatch stay inactive, matching the SPIR-V bounds
+                    // check driven by the same uniform.
+                    source.AppendLine(
+                        $"    active = (sharpemu_group_id.x * {_localSizeX}u + sharpemu_local_id.x) < {ComputeThreadLimit(0)}");
+                    source.AppendLine(
+                        $"        && (sharpemu_group_id.y * {_localSizeY}u + sharpemu_local_id.y) < {ComputeThreadLimit(1)}");
+                    source.AppendLine(
+                        $"        && (sharpemu_group_id.z * {_localSizeZ}u + sharpemu_local_id.z) < {ComputeThreadLimit(2)};");
+                }
 
                 if (_request.ComputeSystemRegisters is { } registers)
                 {
@@ -1767,7 +1824,12 @@ public static partial class Gen5MslTranslator
             // first instruction.
             source.AppendLine($"    s[{VccLoRegister}] = 0u;");
             source.AppendLine($"    s[{VccHiRegister}] = 0u;");
-            if (IsWave64)
+            if (LaunchesWithExecMask)
+            {
+                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_launch_lo;");
+                source.AppendLine($"    s[{ExecHiRegister}] = sharpemu_launch_hi;");
+            }
+            else if (IsWave64)
             {
                 // A bridged wave is one 64-thread threadgroup, or a whole wave of a
                 // group that cannot be partial, and dispatchThreadgroups always

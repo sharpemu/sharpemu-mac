@@ -82,7 +82,7 @@ public static partial class Gen5MslTranslator
             // Only pure ALU destination writes participate. Memory, exports and
             // mask updates retain their guards even when their result is dead.
             if (_options.UnobservedAluWrites && _options.ExecGuardElision && _request.EnableExecGuardElision &&
-                !PixelExecExcludesHelpers && UnobservedWritesApply() &&
+                !PixelExecExcludesHelpers && !LaunchesWithExecMask && UnobservedWritesApply() &&
                 instruction.Encoding is (Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or
                     Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vop3p) &&
                 instruction.Control is not (Gen5DppControl or Gen5Dpp8Control))
@@ -124,7 +124,8 @@ public static partial class Gen5MslTranslator
 
         private bool IsExecKnownFull(uint pc)
         {
-            if (!_options.ExecGuardElision || !_request.EnableExecGuardElision || PixelExecExcludesHelpers)
+            if (!_options.ExecGuardElision || !_request.EnableExecGuardElision || PixelExecExcludesHelpers ||
+                LaunchesWithExecMask)
             {
                 return false;
             }
@@ -148,7 +149,7 @@ public static partial class Gen5MslTranslator
         private bool IsUnobservedAluInstruction(Gen5ShaderInstruction instruction)
         {
             if (!_options.LaneExactUnobservedWrites || !_options.ExecGuardElision || !_request.EnableExecGuardElision ||
-                PixelExecExcludesHelpers ||
+                PixelExecExcludesHelpers || LaunchesWithExecMask ||
                 !(_stage is Gen5MslStage.Compute or Gen5MslStage.Pixel or Gen5MslStage.Vertex ||
                     (_stage == Gen5MslStage.Mesh && _waveLaneCount == 32 && Mesh.ThreadsPerThreadgroup <= 32)) ||
                 IsExecKnownFull(instruction.Pc) || !IsLaneLocalAlu(instruction))

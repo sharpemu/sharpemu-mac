@@ -63,7 +63,8 @@ public sealed class Gen5MslLaunchWidenedExecTests(ITestOutputHelper output)
                 new byte[Fixture.StoreBackingBytes],
                 new byte[Resources.PushData.ByteSize],
                 shader.ArgumentLayout ?? throw new InvalidOperationException("no argument layout"),
-                threads,
+                // A group of 48 runs as a whole 64-lane wave (the shader's threadgroup size), its last 16 lanes off.
+                shader.ThreadgroupSizeX * shader.ThreadgroupSizeY * shader.ThreadgroupSizeZ,
                 out var result,
                 out var runError),
             runError);
@@ -75,6 +76,20 @@ public sealed class Gen5MslLaunchWidenedExecTests(ITestOutputHelper output)
             var expected = lane >= threads ? 0u : threads == 64 ? (3 * lane) + 7 : lane;
             Assert.Equal(expected, BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan((int)lane * 4)));
         }
+    }
+
+    // Upstream's PadPartialWave: the 48-thread group is dispatched as one 64-thread wave whose padding lanes start with
+    // EXEC clear (the launch mask in exec_lo/exec_hi), and the elisions that take EXEC as full at entry are off. A full
+    // group keeps its own size and the constant all-lanes mask.
+    [Theory]
+    [InlineData(48u, 64u, true)]
+    [InlineData(64u, 64u, false)]
+    public void APartialWave64GroupThatWritesExecRunsAsAWholeWave(uint threads, uint dispatched, bool launchMask)
+    {
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(Fixture, waveLaneCount: 64, localSizeX: threads);
+        Assert.Equal(dispatched, shader.ThreadgroupSizeX * shader.ThreadgroupSizeY * shader.ThreadgroupSizeZ);
+        Assert.Equal(launchMask, shader.Source.Contains("= sharpemu_launch_lo;", StringComparison.Ordinal));
+        Assert.Contains($"max_total_threads_per_threadgroup({dispatched})", shader.Source, StringComparison.Ordinal);
     }
 
     private bool SkipWithoutMetalDevice(string activity)

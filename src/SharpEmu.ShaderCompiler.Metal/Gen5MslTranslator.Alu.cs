@@ -975,6 +975,19 @@ public static partial class Gen5MslTranslator
         private IReadOnlyDictionary<uint, uint[]>? _moveRelativeOffsets;
 
         private IReadOnlySet<uint>? _writeCoverExecFullPcs;
+        private bool? _canExpandLaunchMask;
+
+        // Upstream Gen5SpirvTranslator.Resources.cs _canExpandLaunchMask: a wave64 compute group that can launch with
+        // some of its lanes off (a group size that is not a whole number of waves, or a dispatch that ends inside a
+        // group) and a program that writes EXEC, so a lane off at launch can be turned on later. Only the cross-lane
+        // proof in VectorWriteCoversRead depends on it: every thread that runs here starts with its EXEC bit set, so the per-lane guard
+        // elision (IsExecKnownFull) stays sound for the threads that exist.
+        private bool CanExpandLaunchMask => _canExpandLaunchMask ??=
+            _stage == Gen5MslStage.Compute && _waveLaneCount == 64 &&
+            (ComputeThreads % 64 != 0 || ComputeGroupCanBePartial) &&
+            _request.Program.Instructions.Any(static i =>
+                i.Destinations.Any(static d => d.Kind == Gen5OperandKind.ScalarRegister && d.Value is 126 or 127) ||
+                i.Opcode.Contains("Saveexec", StringComparison.Ordinal) || i.Opcode.Contains("Wrexec", StringComparison.Ordinal));
         private Ir.Gen5ExecSubsetAnalysis? _execSubsets;
 
         // Whether a vector register write at writePc set the register in every lane active at readPc, so a
@@ -994,14 +1007,21 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            _writeCoverExecFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(
-                _request.Program,
-                wave32: _waveLaneCount == 32,
-                trackLaneSpills: _options.ExecLaneSpills,
-                trackWholeWave: _options.ExecWholeWave);
-            if (_writeCoverExecFullPcs.Contains(writePc))
+            // Gen5ExecFullAnalysis takes EXEC as full at entry. In a partial wave64 group whose program writes EXEC
+            // (CanExpandLaunchMask, upstream's _canExpandLaunchMask) "full" is only the launch mask: a lane off at
+            // launch can be enabled later without having seen the write (here it has no thread, so its registers read
+            // as zero). The subset proof, which compares with the EXEC the write ran with, still holds.
+            if (!CanExpandLaunchMask)
             {
-                return true;
+                _writeCoverExecFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(
+                    _request.Program,
+                    wave32: _waveLaneCount == 32,
+                    trackLaneSpills: _options.ExecLaneSpills,
+                    trackWholeWave: _options.ExecWholeWave);
+                if (_writeCoverExecFullPcs.Contains(writePc))
+                {
+                    return true;
+                }
             }
 
             _execSubsets ??= new Ir.Gen5ExecSubsetAnalysis(_request.Program, wave32: _waveLaneCount == 32);
