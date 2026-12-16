@@ -219,14 +219,21 @@ internal sealed partial class MetalRenderHost
             {
                 try
                 {
-                    var resolution = ImageRequestBuilders.Texture(words, shape);
+                    TextureRequestResolution resolution;
+                    using (ImageRequestBuilders.RejectInvalidDescriptors())
+                    {
+                        resolution = ImageRequestBuilders.Texture(words, shape);
+                        resolution.Request.Description.Validate();
+                    }
+
                     (packet.Resolutions is { } held && held.Length >= images ? held : packet.Resolutions = new TextureRequestResolution[images])[index] =
                         resolution;
                     packet.ResolutionMask |= 1UL << index;
                 }
                 catch
                 {
-                    // A T# the builder refuses: the worker resolves it and stops there.
+                    // A T# the builder refuses: the worker resolves it again, and ResolveDirectTexture binds one that
+                    // describes no texture as null, counted and warned.
                 }
             }
         }
