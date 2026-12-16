@@ -45,6 +45,9 @@ public sealed class MetalPipeBankXorIdentityTests(ITestOutputHelper output)
         var b = Description(MetalPassRig.GuestBase, 3);
         Assert.True(MetalImageCache.SameTexelLayout(in a, in a));
         Assert.False(MetalImageCache.SameTexelLayout(in a, in b));
+        // The layer-subset device copy pairs layers byte for byte: another XOR decodes the bytes differently.
+        Assert.True(MetalImageTransfer.SameLayerShape(in a, in a));
+        Assert.False(MetalImageTransfer.SameLayerShape(in a, in b));
     }
 
     [Fact]

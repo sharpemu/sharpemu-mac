@@ -505,7 +505,8 @@ internal sealed partial class MetalRenderHost
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            var layers = ClampedCopyLayers(source, destination, in sourceRange, in destinationRange, in extent, out var size);
+            var layers = ClampedCopyLayers(
+                source, destination, in sourceRange, in destinationRange, in extent, out var size, out var sourceLevel, out var destinationLevel);
             for (var layer = 0u; layer < layers; layer++)
             {
                 MetalNative.SendCopyTextureSlice(
@@ -513,12 +514,12 @@ internal sealed partial class MetalRenderHost
                     SelCopyTextureSlice,
                     source.Texture,
                     sourceRange.BaseLayer + layer,
-                    sourceRange.BaseLevel,
+                    sourceLevel,
                     default,
                     size,
                     destination.Texture,
                     destinationRange.BaseLayer + layer,
-                    destinationRange.BaseLevel,
+                    destinationLevel,
                     default);
             }
         }

@@ -27,13 +27,21 @@ internal sealed partial class MetalRenderHost
         in SubresourceRange sourceRange,
         in SubresourceRange destinationRange,
         in GpuExtent3D extent,
-        out MtlSize size)
+        out MtlSize size,
+        out uint sourceLevel,
+        out uint destinationLevel)
     {
         var sourceShape = source.Shape;
         var destinationShape = destination.Shape;
         var block = source.Description.IsBlock || destination.Description.IsBlock ? 4u : 1u;
-        size = ClampedCopySize(
-            in sourceShape, sourceRange.BaseLevel, in destinationShape, destinationRange.BaseLevel, in extent, block);
+        // A texture held from its BASE_LEVEL (FirstLevel) starts at that guest level: guest level L is texture
+        // level L - FirstLevel, and a level below FirstLevel is not in the texture at all.
+        var levelsHeld = sourceRange.BaseLevel >= source.FirstLevel && destinationRange.BaseLevel >= destination.FirstLevel;
+        sourceLevel = levelsHeld ? sourceRange.BaseLevel - source.FirstLevel : uint.MaxValue;
+        destinationLevel = levelsHeld ? destinationRange.BaseLevel - destination.FirstLevel : uint.MaxValue;
+        size = levelsHeld
+            ? ClampedCopySize(in sourceShape, sourceLevel, in destinationShape, destinationLevel, in extent, block)
+            : default;
         // A volume's depth slices are the copy's depth, never its slices.
         var sourceSlices = sourceShape.Depth > 1 ? 1u : Math.Max(sourceShape.ArrayLength, 1);
         var destinationSlices = destinationShape.Depth > 1 ? 1u : Math.Max(destinationShape.ArrayLength, 1);
@@ -42,7 +50,7 @@ internal sealed partial class MetalRenderHost
         layers = destinationRange.BaseLayer >= destinationSlices
             ? 0
             : Math.Min(layers, destinationSlices - destinationRange.BaseLayer);
-        if (sourceRange.BaseLevel >= sourceShape.MipLevels || destinationRange.BaseLevel >= destinationShape.MipLevels ||
+        if (!levelsHeld || sourceLevel >= sourceShape.MipLevels || destinationLevel >= destinationShape.MipLevels ||
             size.Width == 0 || size.Height == 0 || size.Depth == 0 || layers == 0)
         {
             Interlocked.Increment(ref _refusedImageCopies);
@@ -50,9 +58,10 @@ internal sealed partial class MetalRenderHost
                 "image-copy-outside",
                 $"An image copy names nothing both textures hold and is skipped: " +
                 $"source={sourceShape.Width}x{sourceShape.Height}x{sourceShape.Depth} levels={sourceShape.MipLevels} " +
-                $"slices={sourceSlices} level={sourceRange.BaseLevel} layer={sourceRange.BaseLayer} " +
+                $"slices={sourceSlices} level={sourceRange.BaseLevel} first_level={source.FirstLevel} layer={sourceRange.BaseLayer} " +
                 $"destination={destinationShape.Width}x{destinationShape.Height}x{destinationShape.Depth} " +
                 $"levels={destinationShape.MipLevels} slices={destinationSlices} level={destinationRange.BaseLevel} " +
+                $"first_level={destination.FirstLevel} " +
                 $"layer={destinationRange.BaseLayer} extent={extent.Width}x{extent.Height}x{extent.Depth}.");
             return 0;
         }

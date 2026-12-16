@@ -133,7 +133,7 @@ internal sealed partial class MetalImageTransfer
         return true;
     }
 
-    private static bool SameLayerShape(in ImageDescription source, in ImageDescription target) =>
+    internal static bool SameLayerShape(in ImageDescription source, in ImageDescription target) =>
         source.Type is GuestImageType.Color2D or GuestImageType.Color2DArray &&
         target.Type is GuestImageType.Color2D or GuestImageType.Color2DArray &&
         !source.IsDepth && !target.IsDepth && !source.HasStencil && !target.HasStencil &&
@@ -142,7 +142,7 @@ internal sealed partial class MetalImageTransfer
         source.Resources.Levels == 1 && target.Resources.Levels == 1 &&
         source.Resources.Layers != 0 && target.Resources.Layers != 0 &&
         source.GuestFormat == target.GuestFormat && source.PixelFormat == target.PixelFormat &&
-        source.TileMode == target.TileMode && source.Bgra16 == target.Bgra16 &&
+        source.SameTiling(in target) && source.Bgra16 == target.Bgra16 &&
         source.Extent.Width == target.Extent.Width && source.Extent.Height == target.Extent.Height &&
         source.Extent.Depth <= 1 && target.Extent.Depth <= 1 &&
         source.Pitch == target.Pitch && source.BytesPerBlock == target.BytesPerBlock &&

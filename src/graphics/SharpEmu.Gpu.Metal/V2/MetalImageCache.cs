@@ -1267,7 +1267,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             depth.IsCpuDirty || image.IsGpuModified ||
             depth.IsWindowLinearView || image.IsWindowLinearView ||
             depth.FirstLevel != 0 || image.FirstLevel != 0 ||
-            image.Description.TileMode != depth.Description.TileMode ||
+            !image.Description.SameTiling(in depth.Description) ||
             image.Description.Data.Address != depth.Description.Stencil.Address ||
             image.Description.Data.Size > depth.Description.Stencil.Size)
         {

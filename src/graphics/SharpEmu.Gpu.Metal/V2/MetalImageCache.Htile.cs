@@ -227,6 +227,7 @@ internal sealed partial class MetalImageCache
                 image.Shape.SampleCount != 1 || image.FirstLevel != 0 || slice >= image.Description.TransferLayers ||
                 !TryHtileDepthEncoding(image.Shape.PixelFormat, out var encoding, out var depthBytes))
             {
+                Interlocked.Increment(ref _htileSlicesRefused);
                 return;
             }
 
@@ -234,6 +235,11 @@ internal sealed partial class MetalImageCache
             var height = image.Shape.Height;
             if (width == 0 || height == 0 || HtileAddressing.SliceSize(width, height) != entry.SliceSize)
             {
+                Interlocked.Increment(ref _htileSlicesRefused);
+                MetalV2Diagnostics.WarnOnce(
+                    "htile-slice-size",
+                    $"Stale HTile words cover a depth image of another size and stay as the guest left them: " +
+                    $"{width}x{height} slice_size=0x{entry.SliceSize:X}.");
                 return;
             }
 
