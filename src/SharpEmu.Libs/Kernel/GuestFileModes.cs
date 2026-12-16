@@ -66,7 +66,9 @@ internal static class GuestFileModes
     /// </summary>
     internal static (ulong Device, ulong Inode)? Dying(string hostPath, string? survivor = null)
     {
-        if (_modes.IsEmpty || !HostFileIdentity.TryGet(hostPath, out var identity))
+        // A symbolic link's removal ends the link, not the file it names (whose identity stat would read).
+        if (_modes.IsEmpty || new FileInfo(hostPath).LinkTarget is not null ||
+            !HostFileIdentity.TryGet(hostPath, out var identity))
         {
             return null;
         }

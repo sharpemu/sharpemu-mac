@@ -299,6 +299,30 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         Assert.Equal(before, GuestFileModes.Count);
     }
 
+    [Fact]
+    public void UnlinkingASymbolicLinkLeavesTheModeOfTheFileItNames()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var target = CreateFile("REAL.DAT");
+        File.CreateSymbolicLink(Path.Combine(_hostRoot, "LINK.DAT"), target);
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+        var fd = Open("REAL.DAT", 0x2);
+        Assert.Equal(0, Fchmod(fd, 0x100));
+        Assert.Equal(0, Close(fd));
+        var count = GuestFileModes.Count;
+
+        _memory.WriteCString(PathAddress, $"{_mountPoint}/LINK.DAT");
+        _context[CpuRegister.Rdi] = PathAddress;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelUnlink(_context));
+
+        Assert.Equal(count, GuestFileModes.Count);
+        Assert.Equal(0x100, StatModeOf("REAL.DAT"));
+    }
+
     private int StatModeOf(string name)
     {
         var fd = Open(name, 0x0);
