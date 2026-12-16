@@ -118,7 +118,20 @@ public sealed partial class RenderExecutor
         // gpuThreadCounts (IRenderHost.PrepareThreadDispatch, the Vulkan host's).
         var threadsOnGpu = useThreadDimensions && indirectArgumentsAddress != 0 &&
             groupsX == 0 && groupsY == 0 && groupsZ == 0 && _host.DispatchesThreadsIndirectOnGpu;
-        var gpuThreadCounts = !threadsOnGpu && GpuThreadCountsFor(dispatchInitiator, indirectArgumentsAddress);
+        // The command processor kept this packet's operand (IndirectArgumentWindow: its own shader overwrites the record):
+        // the GPU must not read the record, and the thread counts are known here, so they are converted below as counts
+        // the CPU read are (a zero axis skips the dispatch).
+        var keptThreads = false;
+        if (threadsOnGpu && (DeferredArguments is { } deferred ? deferred.Operand : IndirectArguments?.DispatchOperand) is { Length: >= 12 } kept)
+        {
+            threadsOnGpu = false;
+            keptThreads = true;
+            groupsX = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(kept);
+            groupsY = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(kept.AsSpan(4));
+            groupsZ = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(kept.AsSpan(8));
+            Interlocked.Increment(ref KeptThreadOperandConversions);
+        }
+        var gpuThreadCounts = !threadsOnGpu && !keptThreads && GpuThreadCountsFor(dispatchInitiator, indirectArgumentsAddress);
         if ((indirectArgumentsAddress == 0 || useThreadDimensions) && !threadsOnGpu && !gpuThreadCounts &&
             IsEmptyDispatch(compute, useThreadDimensions, groupsX, groupsY, groupsZ))
         {
@@ -563,6 +576,9 @@ public sealed partial class RenderExecutor
             Console.Error.WriteLine($"[GPU][INFO][LINKED_COMPILE] Recorded a linked module that no longer compiles for minutes: hash=0x{hash:X16} ready_ms={milliseconds}.");
         }
     }
+
+    // Thread-unit indirect dispatches whose kept operand (IndirectArgumentWindow) was converted to groups on the CPU.
+    public static long KeptThreadOperandConversions;
 
     // The dispatch counts threads; the host counts groups of the shader's thread size.
     public static long ZeroGroupSkips;

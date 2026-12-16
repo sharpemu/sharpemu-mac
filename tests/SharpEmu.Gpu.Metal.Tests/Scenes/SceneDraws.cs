@@ -142,6 +142,35 @@ internal static class SceneDraws
         SceneVertex.At(1, 1, z, 1, 0, 0, 1),
     ];
 
+    /// <summary>
+    /// <see cref="DrawMesh"/> with DRAW_INDIRECT: the vertex and instance counts come from the record at <paramref name="argumentsAddress"/>
+    /// ({vertex count, instance count, first vertex, first instance}) when the command processor reaches the packet.
+    /// </summary>
+    public static ScenePm4 DrawMeshIndirect(this SceneRig rig, ScenePm4 pm4, SceneState state, IReadOnlyList<SceneVertex> vertices,
+        ulong argumentsAddress, uint[]? pixelProgram = null, uint[]? pixelUserData = null)
+    {
+        var vertex = rig.Program(ScenePrograms.FetchVertex);
+        var pixel = rig.Program(pixelProgram ?? ScenePrograms.InterpolatedColor);
+        state.VertexShader(vertex, rig.UploadMesh(vertices));
+        state.PixelShader(pixel, pixelUserData ?? []);
+        state.Emit(pm4);
+        pm4.NumInstances(1);
+        pm4.DrawIndirect(argumentsAddress);
+        return pm4;
+    }
+
+    /// <summary>The compute registers and user data of one dispatch, without the dispatch packet (direct or indirect follows).</summary>
+    public static ScenePm4 ComputeSetup(this SceneRig rig, ScenePm4 pm4, uint[] program, uint[] userData, uint threadsX,
+        uint threadsY = 1, uint threadsZ = 1, uint ldsBytes = 0, bool groupIdY = false, bool groupIdZ = false, uint threadIdComponents = 0)
+    {
+        var state = new SceneState(1, 1);
+        state.Context.Clear();
+        state.Uconfig.Clear();
+        state.ComputeShader(rig.Program(program), threadsX, threadsY, threadsZ, userData, true, groupIdY, groupIdZ,
+            threadIdComponents, ldsBytes);
+        return state.Emit(pm4);
+    }
+
     /// <summary>Dispatches <paramref name="program"/> with the given user data.</summary>
     public static ScenePm4 Dispatch(this SceneRig rig, ScenePm4 pm4, uint[] program, uint[] userData, uint groupsX,
         uint groupsY = 1, uint groupsZ = 1, uint threadsX = 64, uint threadsY = 1, uint threadsZ = 1, uint ldsBytes = 0,
@@ -170,7 +199,13 @@ public abstract class SceneTestBase(ITestOutputHelper output)
 
     private static readonly Lazy<nint> Device = new(MetalNative.MTLCreateSystemDefaultDevice);
 
-    internal SceneRig? CreateRig()
+    internal SceneRig? CreateRig() => CreateRig(ownMemory: false);
+
+    /// <summary>
+    /// A rig; with <paramref name="ownMemory"/> its guest memory is a block of its own that the scene can unmap and map
+    /// sub-ranges of (<see cref="SceneRig.UnmapRange"/>), without touching the scenes running beside it.
+    /// </summary>
+    internal SceneRig? CreateRig(bool ownMemory)
     {
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
         {
@@ -180,6 +215,6 @@ public abstract class SceneTestBase(ITestOutputHelper output)
 
         Assert.True(OperatingSystem.IsMacOS());
         Assert.NotEqual(0, Device.Value);
-        return new SceneRig(Device.Value);
+        return new SceneRig(Device.Value, null, ownMemory);
     }
 }

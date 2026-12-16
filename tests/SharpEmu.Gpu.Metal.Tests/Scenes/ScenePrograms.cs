@@ -43,6 +43,28 @@ internal static class ScenePrograms
     ];
 
     /// <summary>
+    /// Every fragment stores s4 to record 0 (one dword) of the V# in s[0:3], then MRT0 = interpolated PARAM0 (five user
+    /// SGPRs, so the primitive mask is s5): the smallest graphics program that writes a buffer.
+    /// </summary>
+    public static readonly uint[] StoreUserWordColor =
+    [
+        0x7E0C0204,                // v_mov_b32_e32 v6, s4
+        0x7E0E0280,                // v_mov_b32_e32 v7, 0
+        0xE0702000, 0x80000607,    // buffer_store_dword v6, v7, s[0:3], 0 idxen
+        0xBEFC0305,                // s_mov_b32 m0, s5
+        0xC8080000,                // v_interp_p1_f32_e32 v2, v0, attr0.x
+        0xC8090001,                // v_interp_p2_f32_e32 v2, v1, attr0.x
+        0xC80C0100,                // v_interp_p1_f32_e32 v3, v0, attr0.y
+        0xC80D0101,                // v_interp_p2_f32_e32 v3, v1, attr0.y
+        0xC8100200,                // v_interp_p1_f32_e32 v4, v0, attr0.z
+        0xC8110201,                // v_interp_p2_f32_e32 v4, v1, attr0.z
+        0xC8140300,                // v_interp_p1_f32_e32 v5, v0, attr0.w
+        0xC8150301,                // v_interp_p2_f32_e32 v5, v1, attr0.w
+        0xF800180F, 0x05040302,    // exp mrt0 v2, v3, v4, v5 done vm
+        0xBF810000,                // s_endpgm
+    ];
+
+    /// <summary>
     /// MRT0 = the 2D image T# s[0:7] sampled through S# s[8:11] at the interpolated
     /// PARAM0.xy (twelve user SGPRs, so the primitive mask is s12).
     /// </summary>
