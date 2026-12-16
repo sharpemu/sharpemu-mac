@@ -2447,6 +2447,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 continue;
             }
 
+            if (image.IsWindowLinearView)
+            {
+                image.NoteWindowWrittenByGpu();
+            }
+
             if (TryKeepGpuOwnershipOverGpuWriteLocked(image, address, size))
             {
                 continue;

@@ -851,6 +851,21 @@ internal sealed class MetalCachedImage : IDisposable
     public void MarkCpuDirty(MetalImageDirtyCause cause = MetalImageDirtyCause.Invalidated) =>
         MarkCpuDirty(cause, 0, Description.Data.Size);
 
+    /// <summary>
+    /// A GPU or command-processor write into a window view's bytes was recorded. The view has nothing to reload (it reads
+    /// guest memory in place, so <see cref="MarkCpuDirty(MetalImageDirtyCause, ulong, ulong)"/> leaves it clean), but the
+    /// write may not be in guest memory when a later bind's work runs: a store the CPU lands at its submission's
+    /// completion, a copy or fill held to an encoder boundary or the commit. Only the full acquire orders a bind after
+    /// those (MetalImageCache.LandCompletionStoresUnder, OrderWindowViewAfterHeldWrites), so every memo of a bind of the
+    /// view - its stamp, a bindless table or heap pass, a replayed draw - must stop holding, as a write that dirties an
+    /// owned image makes it. Caller holds the cache lock.
+    /// </summary>
+    public void NoteWindowWrittenByGpu()
+    {
+        BindingVersion++;
+        Epochs?.NoteBindingChanged();
+    }
+
     /// <summary>Guest memory is newer than the texture over <c>[start, end)</c> of the image.</summary>
     public void MarkCpuDirty(MetalImageDirtyCause cause, ulong start, ulong end)
     {
