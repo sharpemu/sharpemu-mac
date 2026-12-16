@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Threading;
@@ -178,11 +179,15 @@ public sealed class SemaphoreAndEventFlagWaitTests
         ctx[CpuRegister.Rsi] = 1;
         ctx[CpuRegister.Rdx] = Scratch(1, 0);
         IGuestThreadBlockWaiter? parked = null;
+        var (scheduler, recorder) = RecordingWakeScheduler.Create();
         var previousThread = GuestThreadExecution.EnterGuestThread(0x4401);
         var previousFrame = GuestThreadExecution.EnterImportCallFrame(0x1_0000, 0x2_0000, 0x3_0000);
+        long waitStart, waitEnd, signalStart, signalEnd;
         try
         {
+            waitStart = Stopwatch.GetTimestamp();
             KernelSemaphoreCompatExports.KernelWaitSema(ctx);
+            waitEnd = Stopwatch.GetTimestamp();
             Assert.True(GuestThreadExecution.TryConsumeCurrentThreadBlock(out var reason, out _, out _, out _, out parked, out var deadline));
             Assert.Equal("sceKernelWaitSema", reason);
             Assert.Equal(0, deadline);
@@ -196,13 +201,13 @@ public sealed class SemaphoreAndEventFlagWaitTests
         Assert.NotNull(parked);
         Assert.False(parked!.TryWake());
         // The signal asks the scheduler to ready the parked thread. GuestThreadExecution.Scheduler is process-wide and
-        // tests in other collections install their own backend and hold its gate for seconds, which stalled this wake
-        // past the 1 s the remaining-time check allows; answer it on this thread instead.
-        var (scheduler, recorder) = RecordingWakeScheduler.Create();
+        // tests in other collections install their own backend there (and hold its gate); answer it on this thread.
         var previousScheduler = GuestThreadExecution.OverrideSchedulerForCurrentThread(scheduler);
         try
         {
+            signalStart = Stopwatch.GetTimestamp();
             Assert.Equal(Ok, KernelSemaphoreCompatExports.KernelSignalSema(NewContext(0), handle, 1));
+            signalEnd = Stopwatch.GetTimestamp();
         }
         finally
         {
@@ -213,7 +218,11 @@ public sealed class SemaphoreAndEventFlagWaitTests
         Assert.True(parked.TryWake());
         Assert.Equal(Ok, parked.Resume());
         Assert.True(_probe.TryReadUInt32(Scratch(1, 0), out var remaining));
-        Assert.InRange(remaining, 1_000_000u, 2_000_000u);
+        // The deadline is 2 s after a point inside the wait call and the wait completes inside the signal call. A fixed
+        // 1 s floor failed on a loaded x64 run (load average ~200) that spent 1.35 s between the two calls.
+        static long Microseconds(long from, long to) => (long)Stopwatch.GetElapsedTime(from, to).TotalMicroseconds;
+        Assert.InRange((long)remaining, 2_000_000 - Microseconds(waitStart, signalEnd) - 1,
+            2_000_000 - Microseconds(waitEnd, signalStart) + 1);
         Delete(handle);
     }
 
