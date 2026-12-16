@@ -333,4 +333,64 @@ public sealed class MetalPendingWriteOverlayTests
         overlay.Retire(5);
         Assert.Equal(0, overlay.Count);
     }
+
+    // A held entry (an owed command-processor store) is bytes memory does not hold yet: a clear for a write of unknown
+    // extent dropped it, and a reader then went to memory and read the bytes from before the store. The GPU-landed
+    // entries still go.
+    [Fact]
+    public void AClearKeepsTheHeldEntryAndDropsTheOthers()
+    {
+        var overlay = new MetalPendingWriteOverlay();
+        var handle = overlay.AddHeld(0x7000_0000, [0, 0, 0, 0]);
+        overlay.Add(0x7000_1000, [5, 5, 5, 5], serial: 3);
+
+        overlay.Clear();
+
+        Assert.Equal(1, overlay.HeldCount);
+        Assert.Equal(1, overlay.Count);
+        Span<byte> held = [1, 1, 1, 1];
+        overlay.Apply(0x7000_0000, held);
+        Assert.Equal([0, 0, 0, 0], held.ToArray());
+        Assert.Equal(MetalOverlayCoverage.None, overlay.Coverage(0x7000_1000, 4, () => 0));
+        overlay.Release(handle);
+        Assert.Equal(0, overlay.HeldCount);
+        Assert.Equal(0, overlay.Count);
+    }
+
+    // A held entry at the head of the retire order stopped every retire behind it until its landing, so the entries the
+    // GPU had landed piled up (the 256-entry retire cap did nothing while one was there).
+    [Fact]
+    public void AHeldEntryDoesNotStopTheRetireOfLaterEntries()
+    {
+        var overlay = new MetalPendingWriteOverlay();
+        var handle = overlay.AddHeld(0x7000_0000, [0, 0, 0, 0]);
+        for (var index = 0; index < 300; index++)
+        {
+            overlay.Add(0x7100_0000 + (ulong)index * 16, [1, 2, 3, 4], serial: 7);
+        }
+
+        overlay.Retire(7);
+
+        Assert.Equal(1, overlay.Count);
+        Assert.Equal(1, overlay.HeldCount);
+        overlay.Release(handle);
+        Assert.Equal(0, overlay.Count);
+    }
+
+    // A held entry is never given back to the pool (a late release may name it), so renting one for it drained the pool
+    // by one entry per owed store.
+    [Fact]
+    public void AHeldEntryDoesNotTakeAPooledEntry()
+    {
+        var overlay = new MetalPendingWriteOverlay();
+        overlay.Add(0x7000_1000, [5, 5, 5, 5], serial: 3);
+        overlay.Retire(3);
+        Assert.Equal(1, overlay.SpareEntryCount);
+
+        var handle = overlay.AddHeld(0x7000_0000, [0, 0, 0, 0]);
+        Assert.Equal(1, overlay.SpareEntryCount);
+        overlay.Release(handle);
+        overlay.Retire(ulong.MaxValue - 1);
+        Assert.Equal(1, overlay.SpareEntryCount);
+    }
 }

@@ -266,6 +266,57 @@ internal sealed class MetalCompletionQueue : IDisposable
 
     private ulong _completedHint;
 
+    // The newest serial whose command buffer the host found finished with an error (ReleaseFailedThrough). A failed
+    // buffer never signals the event, so without this its completion work - and that of every serial before it the
+    // event has not passed - would wait for a later submission to signal, which only the waiting worker can make.
+    private ulong _failedThrough;
+
+    /// <summary>
+    /// Test seam: the highest event value the completion work treats as signalled (null: no cap), so a scene can stand
+    /// for a submission whose serial the GPU never signals.
+    /// </summary>
+    internal ulong? SignalCeilingForTest { get; set; }
+
+    // What the completion work runs up to and what WaitFor waits for: the event, or a failed serial the host released.
+    // Only this queue's own waits read it; SignaledValue and the completed hint stay the event's own value.
+    private ulong ReachedValue
+    {
+        get
+        {
+            var signaled = SignaledValue;
+            if (SignalCeilingForTest is { } ceiling && signaled > ceiling)
+            {
+                signaled = ceiling;
+            }
+
+            return Math.Max(signaled, Volatile.Read(ref _failedThrough));
+        }
+    }
+
+    /// <summary>
+    /// The command buffer of <paramref name="serial"/> finished with an error and will never signal it: its completion
+    /// work, and every earlier serial's, runs now, in serial order on this thread, as if the event had passed it. The
+    /// stores, labels and interrupts it carries then land in the order the guest made them, after the earlier
+    /// submissions' and before the later ones'.
+    /// </summary>
+    public void ReleaseFailedThrough(ulong serial)
+    {
+        lock (_gate)
+        {
+            if (serial > _failedThrough)
+            {
+                Volatile.Write(ref _failedThrough, serial);
+            }
+
+            Monitor.PulseAll(_gate);
+        }
+
+        lock (_wakeGate)
+        {
+            Monitor.PulseAll(_wakeGate);
+        }
+    }
+
     /// <summary>
     /// The newest value of the shared event any reader has seen: never above the event's own,
     /// which only grows. Read without a message send.
@@ -372,7 +423,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         // same test here the wait becomes a hot spin that never ends: the worker
         // then misses its five-second shutdown deadline.
         var complainAfter = started + (System.Diagnostics.Stopwatch.Frequency * StallSeconds);
-        while (SignaledValue < serial && !_stopping)
+        while (ReachedValue < serial && !_stopping)
         {
             WaitForSignal(serial);
             if (System.Diagnostics.Stopwatch.GetTimestamp() < complainAfter)
@@ -458,7 +509,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             // This thread has no pool, and the completions it runs call into Metal: each
             // pass frees what the event reads and the completion work autorelease.
             using var pool = MetalAutoreleasePool.Enter();
-            if (SignaledValue < target)
+            if (ReachedValue < target)
             {
                 var waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 WaitForSignal(target);
@@ -471,7 +522,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             }
 
             Interlocked.Exchange(ref _lastSignalObserved, System.Diagnostics.Stopwatch.GetTimestamp());
-            Drain(SignaledValue);
+            Drain(ReachedValue);
         }
     }
 
@@ -492,7 +543,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             return;
         }
 
-        while (SignaledValue < target)
+        while (ReachedValue < target)
         {
             if (System.Diagnostics.Stopwatch.GetTimestamp() < spinDeadline)
             {
@@ -504,7 +555,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             {
                 // Inside the lock the handler cannot pulse between the test and the
                 // wait, so a completion is never missed.
-                if (SignaledValue >= target || _stopping)
+                if (ReachedValue >= target || _stopping)
                 {
                     return;
                 }
@@ -603,7 +654,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private void PollForSignal(ulong target, long started, long spinDeadline, long pollDeadline)
     {
         _ = started;
-        while (SignaledValue < target)
+        while (ReachedValue < target)
         {
             var now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (now < spinDeadline)
