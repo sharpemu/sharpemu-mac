@@ -12,6 +12,7 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Kernel;
 
+[Collection(GuestDescriptorTableCollection.Name)]
 public sealed class KernelSocketConnectionTests
 {
     private const string WorkerVariable = "SHARPEMU_SOCKET_CONNECTION_TEST_WORKER";

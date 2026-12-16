@@ -11,6 +11,7 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Kernel;
 
+[Collection(GuestDescriptorTableCollection.Name)]
 public sealed class KernelSocketCompatExportsTests
 {
     [Fact]

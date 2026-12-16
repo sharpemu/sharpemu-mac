@@ -10,6 +10,7 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Kernel;
 
+[Collection(GuestDescriptorTableCollection.Name)]
 public sealed class KernelReadEventTests
 {
     private const ulong BaseAddress = 0x1_0000_0000;
