@@ -116,6 +116,7 @@ internal sealed partial class MetalRenderHost
                 return false;
             }
 
+            _imageCache.PublishStencilPlanesUnderGpuWrite(destination, size);
             OrderAfterDeferredCopies(destination, size, LabelLandCause.Transfer);
             (sourceBuffer, sourceOffset, destinationBuffer, destinationOffset) = (gds, source, target.Buffer, target.Offset);
         }

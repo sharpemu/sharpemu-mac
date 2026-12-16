@@ -38,6 +38,7 @@ internal sealed partial class MetalImageCache
         {
             _stencilOwners.Add(imageIdentifier);
             _stencilOwnersVersion++;
+            RebuildStencilPlaneSpansLocked();
         }
 
         image.Registered = true;
@@ -74,6 +75,7 @@ internal sealed partial class MetalImageCache
         if (_stencilOwners.Remove(imageIdentifier))
         {
             _stencilOwnersVersion++;
+            RebuildStencilPlaneSpansLocked();
         }
 
         _totalUsedMemory -= Math.Min(image.CountedBytes, _totalUsedMemory);

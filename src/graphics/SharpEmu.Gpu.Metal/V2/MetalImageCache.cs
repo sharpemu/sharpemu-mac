@@ -2134,7 +2134,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         if (request.Description.HasStencil)
         {
+            var planeChanged = image.Description.Stencil != stencil;
             image.Description.Stencil = stencil;
+            if (planeChanged && image.Registered)
+            {
+                RebuildStencilPlaneSpansLocked();
+            }
+
             if (stencilMoved)
             {
                 image.BindingVersion++;
@@ -2295,12 +2301,21 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.GpuWriteFlush);
         // HTile words of rendered depth are what the consumer reads (MetalImageCache.Htile.cs).
         PublishStaleHtiles(address, size);
-        if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size))
+        // A depth image's stencil plane is not in the page index: its pending stencil goes out here too, and a written
+        // consumer leaves the plane in the texture stale (MetalImageCache.StencilPlaneWrites.cs).
+        var planes = false;
+        if (IsValidRange(address, size) && MayHaveStencilPlane(address, size))
         {
-            return false;
+            using var planeHeld = _lock.Hold();
+            planes = PublishStencilPlanesLocked(address, size, written, cause);
         }
 
-        var found = false;
+        if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size))
+        {
+            return planes;
+        }
+
+        var found = planes;
         using var held = _lock.Hold();
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
@@ -2349,6 +2364,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             // Recorded with no image over the bytes too: a sampled image made over them
             // later holds what the GPU wrote, and is not made lossy (MetalImageCache.Lossy.cs).
             _gpuWrittenBytes.Mark(address, size);
+        }
+
+        if (MayHaveStencilPlane(address, size))
+        {
+            using var planeHeld = _lock.Hold();
+            NoteStencilPlanesWrittenLocked(address, size);
         }
 
         if (!_pageOwners.MayHaveOwners(address, size))
@@ -3265,6 +3286,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             PrepareSparseUpload(image, residentStart, residentEnd);
             _owner.LandHeldCopies(description.Data.Address + residentStart, residentEnd - residentStart);
+            if (description.HasStencil)
+            {
+                // The upload reads the stencil plane too: a command-processor store held for the commit over it lands first.
+                _owner.LandHeldCopies(description.Stencil.Address, description.Stencil.Size);
+            }
+
             context = _owner.BeginTransfer(MetalTransferCause.Upload, image.Texture);
             var residentSize = residentEnd - residentStart;
             var whole = residentSize <= TransferPieceBytes

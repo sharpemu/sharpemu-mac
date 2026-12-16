@@ -1,0 +1,180 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.Libs.Gpu.Images;
+
+namespace SharpEmu.Gpu.Metal.V2;
+
+// GPU and command-processor writes into a depth image's stencil plane. Upstream keeps the plane as its own record in the
+// page index (GuestImageCache.AssociateStencilRange), so a write finds it like any image: InvalidateMemoryFromGpu, called
+// before the write is recorded, publishes the plane's pending stencil first (PublishPartlyWrittenImages ->
+// TryDownloadStencilToBuffer), then takes the record's GPU ownership away and marks it buffer-modified, and the next bind
+// that uses stencil uploads the plane again (RefreshStencilPlane). Metal keeps the plane inside the depth texture and the
+// page index holds the depth plane only, so the write reaches the depth image through _stencilOwners here: a stencil the
+// image still owes guest memory goes out before the write is recorded (no writeback can land over the write afterwards),
+// and the plane in the texture is marked stale (StencilPlaneStale: the writebacks leave it, and the next bind that claims
+// it reloads it from guest memory, SynchronizeStencilPlanes).
+internal sealed partial class MetalImageCache
+{
+    private readonly record struct StencilPlaneSpan(ulong Begin, ulong End);
+
+    // The planes of _stencilOwners, replaced whole under the lock whenever an owner or its plane changes, so the GPU-write
+    // paths test them without the lock (most writes are nowhere near a stencil plane).
+    private StencilPlaneSpan[] _stencilPlaneSpans = [];
+
+    private long _stencilPlaneWritePublishes;
+    private long _stencilPlanesOverwritten;
+    private long _stencilPlaneWritesUnordered;
+    private long _stencilPlaneWritePublishesFailed;
+
+    /// <summary>Depth images whose pending stencil went out because a GPU or CP write into the plane was about to be recorded.</summary>
+    public long TakeStencilPlaneWritePublishes() => Interlocked.Exchange(ref _stencilPlaneWritePublishes, 0);
+
+    /// <summary>Stencil planes a GPU or CP write made stale in their depth texture (reloaded at the next stencil bind).</summary>
+    public long TakeStencilPlanesOverwritten() => Interlocked.Exchange(ref _stencilPlanesOverwritten, 0);
+
+    /// <summary>
+    /// Writes into a plane whose depth image still owed it once the write was recorded (a write path that did not call
+    /// <see cref="PublishStencilPlanesUnderGpuWrite"/> first): the pending stencil is dropped there.
+    /// </summary>
+    public long TakeStencilPlaneWritesUnordered() => Interlocked.Exchange(ref _stencilPlaneWritesUnordered, 0);
+
+    /// <summary>Pending stencil planes a write could not publish first (the writeback recorded nothing); dropped.</summary>
+    public long TakeStencilPlaneWritePublishesFailed() => Interlocked.Exchange(ref _stencilPlaneWritePublishesFailed, 0);
+
+    // Caller holds the lock.
+    private void RebuildStencilPlaneSpansLocked()
+    {
+        var spans = new List<StencilPlaneSpan>(_stencilOwners.Count);
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (_slots.TryGet(ownerIdentifier) is { } depth && depth.Description.HasStencil &&
+                IsValidRange(depth.Description.Stencil.Address, depth.Description.Stencil.Size))
+            {
+                spans.Add(new StencilPlaneSpan(depth.Description.Stencil.Address, depth.Description.Stencil.End));
+            }
+        }
+
+        Volatile.Write(ref _stencilPlaneSpans, spans.ToArray());
+    }
+
+    // Lock-free; the range is valid. A plane added after this answer is added by a bind on the submission thread, which is
+    // the thread that records the write.
+    private bool MayHaveStencilPlane(ulong address, ulong size)
+    {
+        var spans = Volatile.Read(ref _stencilPlaneSpans);
+        var end = address + size;
+        foreach (var span in spans)
+        {
+            if (span.Begin < end && address < span.End)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Called before a GPU or command-processor write into the range is recorded (a fill, a copy or DMA destination, a
+    /// WRITE_DATA, a report): a depth image that still owes guest memory the stencil a pass wrote into a plane under the
+    /// write publishes it now, ahead of the write in the stream, and the plane in its texture goes stale.
+    /// </summary>
+    public void PublishStencilPlanesUnderGpuWrite(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size) || !MayHaveStencilPlane(address, size))
+        {
+            return;
+        }
+
+        using var held = _lock.Hold();
+        PublishStencilPlanesLocked(address, size, written: true, MetalWritebackCause.GuestCopy);
+    }
+
+    // The stencil planes under an access of the range: a plane whose depth image owes guest memory its stencil (a pass
+    // claimed and wrote it, nothing published it since) goes out now. Upstream publishes only a record the write covers in
+    // part and drops one it covers whole; Metal publishes either way, as FlushGpuWrites does for the page-indexed images
+    // under a written binding (which need not write every byte it names). A written access then marks the plane stale.
+    // True when a plane was published. Caller holds the lock.
+    private bool PublishStencilPlanesLocked(ulong address, ulong size, bool written, MetalWritebackCause cause)
+    {
+        var published = false;
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (_slots.TryGet(ownerIdentifier) is not { } depth || !depth.Description.HasStencil ||
+                !GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, address, size))
+            {
+                continue;
+            }
+
+            if (OwesStencilPlane(depth))
+            {
+                if (WriteBackToGuest(depth, cause) == MetalWritebackOutcome.Failed)
+                {
+                    // Nothing was recorded (warned and counted inside): the stencil the pass wrote is only in the texture. A
+                    // read leaves it there; a write is about to replace guest memory under it, and upstream drops a record
+                    // it cannot copy the same way (PublishPartlyWrittenImages: "contents that cannot be copied are lost").
+                    if (written)
+                    {
+                        Interlocked.Increment(ref _stencilPlaneWritePublishesFailed);
+                    }
+                }
+                else
+                {
+                    published = true;
+                    if (written)
+                    {
+                        Interlocked.Increment(ref _stencilPlaneWritePublishes);
+                    }
+                }
+            }
+
+            if (written)
+            {
+                MarkStencilPlaneOverwrittenLocked(depth);
+            }
+        }
+
+        return published;
+    }
+
+    // After a GPU or CP write into the range was recorded (InvalidateMemoryFromGpu). Every write path publishes the planes
+    // under it before it records the write; one that still finds a plane owed lost the ordering, and publishing it now
+    // would land over the write, so the pending stencil is dropped there, loudly. Caller holds the lock.
+    private void NoteStencilPlanesWrittenLocked(ulong address, ulong size)
+    {
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (_slots.TryGet(ownerIdentifier) is not { } depth || !depth.Description.HasStencil ||
+                !GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, address, size))
+            {
+                continue;
+            }
+
+            if (OwesStencilPlane(depth))
+            {
+                Interlocked.Increment(ref _stencilPlaneWritesUnordered);
+                MetalV2Diagnostics.WarnOnce(
+                    "stencil-plane-write-unordered",
+                    "A GPU write into a stencil plane was recorded before the plane's pending stencil was published; the " +
+                    $"pending stencil is dropped there: write=0x{address:X16}+0x{size:X} " +
+                    $"plane=0x{depth.Description.Stencil.Address:X16}+0x{depth.Description.Stencil.Size:X}.");
+            }
+
+            MarkStencilPlaneOverwrittenLocked(depth);
+        }
+    }
+
+    // The texture holds stencil the guest wrote over since; a depth plane still owed stays owed.
+    private static bool OwesStencilPlane(MetalCachedImage depth) =>
+        depth.IsGpuModified && !depth.StencilPlaneStale && !depth.StencilPlaneUnclaimed;
+
+    private void MarkStencilPlaneOverwrittenLocked(MetalCachedImage depth)
+    {
+        if (!depth.StencilPlaneStale)
+        {
+            depth.StencilPlaneStale = true;
+            Interlocked.Increment(ref _stencilPlanesOverwritten);
+        }
+    }
+}
