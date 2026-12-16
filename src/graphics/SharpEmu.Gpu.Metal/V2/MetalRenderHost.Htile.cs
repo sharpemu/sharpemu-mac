@@ -32,6 +32,10 @@ internal sealed partial class MetalRenderHost
             resolution.HtileSize, depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue);
     }
 
+    // Before a masked HTILE depth clear dispatch: the shader reads the old HTile words before it replaces their depth
+    // bits, so words still owed by a depth-writing bind are generated now, not after the dispatch overwrote half of them.
+    public void PrepareMaskedHtileDepthClear(ulong address, ulong size) => _imageCache.PublishStaleHtiles(address, size);
+
     // The shared engine recognised a masked HTILE depth clear dispatch (RenderExecutor.DecodeMaskedHtileClear); the dispatch
     // itself ran. The depth surface behind that HTile is cleared to the dispatch's depth from here on.
     public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) =>

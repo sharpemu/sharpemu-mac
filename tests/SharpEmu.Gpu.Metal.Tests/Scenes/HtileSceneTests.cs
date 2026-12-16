@@ -192,6 +192,24 @@ public sealed class HtileSceneTests(ITestOutputHelper output) : SceneTestBase(ou
         Assert.All(words, word => Assert.Equal(Garbage, word));
     }
 
+    // The masked clear dispatch reads the old words: preparing it generates the words a depth-writing bind still owes.
+    [Fact]
+    public void PreparingAMaskedHtileDepthClearPublishesTheOwedWords()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var h = new HtileRig(rig, zFormat: 3, stencil: false);
+        h.Depth.Draw(h.State().DepthControl(true, true, CompareFunc.Always), h.Depth.Full(0.5f, 1, 0, 0));
+        rig.Submit(h.Depth.Pm4);
+        _ = rig.Host.ImageCache.TakeHtileGenerationCounters();
+        Assert.True(rig.Host.ImageCache.HasStaleHtile(h.Htile, h.SliceSize));
+        ((SharpEmu.Libs.Gpu.Rendering.IRenderHost)rig.Host).PrepareMaskedHtileDepthClear(h.Htile, h.SliceSize);
+        Assert.False(rig.Host.ImageCache.HasStaleHtile(h.Htile, h.SliceSize));
+        var (generated, _) = rig.Host.ImageCache.TakeHtileGenerationCounters();
+        Assert.True(generated >= 1, $"generated={generated}");
+        Assert.Empty(rig.Fatals);
+    }
+
     // A masked HTILE clear (RenderExecutor.DecodeMaskedHtileClear) leaves the depth surface cleared to the dispatch's depth:
     // a sample before the next bind reads it.
     [Fact]
