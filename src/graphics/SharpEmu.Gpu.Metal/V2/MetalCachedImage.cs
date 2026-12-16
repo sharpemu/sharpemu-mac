@@ -1018,19 +1018,40 @@ internal sealed class MetalCachedImage : IDisposable
     /// <summary>The newest GPU write sequence of any image so far.</summary>
     internal static long CurrentGpuWriteSequence => Interlocked.Read(ref _gpuWriteCounter);
 
-    /// <summary>The sequence of the newest GPU write that reached this layer.</summary>
+    /// <summary>The sequence of the newest GPU write that reached this layer (a volume's depth slice).</summary>
     public long LayerWriteSequence(uint layer) =>
         _layerWriteSequences is { } layers && layer < layers.Length
             ? Math.Max(_wholeWriteSequence, layers[layer])
             : _wholeWriteSequence;
 
     /// <summary>
-    /// The GPU write just marked (<see cref="MarkGpuModified(bool)"/>) reached only these layers. A volume, a
-    /// single-layer image or a range covering every layer stays a whole-image write.
+    /// The GPU write just marked (<see cref="MarkGpuModified(bool)"/>) reached only these view layers. A single-layer
+    /// image or a range covering every layer stays a whole-image write, and so does any view write of a volume
+    /// (upstream AcquireColorTargetCore dates a volume target whole): only <see cref="NoteDepthSliceWrite"/> dates its
+    /// depth slices.
     /// </summary>
     public void NoteLayerWrite(uint firstLayer, uint layerCount)
     {
-        var layers = Description.IsVolume ? 1u : Description.TransferLayers;
+        if (!Description.IsVolume)
+        {
+            NoteWrittenLayers(Description.TransferLayers, firstLayer, layerCount);
+        }
+    }
+
+    /// <summary>
+    /// The GPU write just marked reached only these depth slices of a volume (a DCC clear of some planes; upstream
+    /// CachedImage.NoteLayerWrite counts a volume's layers as Extent.Depth).
+    /// </summary>
+    public void NoteDepthSliceWrite(uint firstSlice, uint sliceCount)
+    {
+        if (Description.IsVolume)
+        {
+            NoteWrittenLayers(Description.Extent.Depth, firstSlice, sliceCount);
+        }
+    }
+
+    private void NoteWrittenLayers(uint layers, uint firstLayer, uint layerCount)
+    {
         if (layers <= 1 || layerCount == 0 || firstLayer >= layers || (firstLayer == 0 && layerCount >= layers) ||
             _wholeWriteSequence != GpuWriteSequence)
         {

@@ -273,13 +273,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ResourceSlotIdentifier result;
         bool scanDcc;
         long imageWriteSequence;
-        long[]? layerWrites;
+        // The scanned slices' write order (AdoptDccMetadataLocked); a request with more slices brings its own array.
+        Span<long> layerWrites = stackalloc long[DccLayerWriteStackSlices];
         // One hold for the lookup and the DCC metadata the request brings: a texture
         // binding takes the lock once, and only a DCC slice scan takes it again.
         using (var held = _lock.Hold())
         {
             result = LookUpImageLocked(ref request, exactFormat);
-            scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence, out layerWrites);
+            scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence, ref layerWrites);
         }
 
         if (scanDcc)
@@ -289,6 +290,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         return result;
     }
+
+    private const int DccLayerWriteStackSlices = 64;
 
     // Caller holds the lock.
     private ResourceSlotIdentifier LookUpImageLocked(ref ImageRequest request, bool exactFormat)

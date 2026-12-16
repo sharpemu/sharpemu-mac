@@ -2175,10 +2175,11 @@ internal sealed partial class MetalImageCache
     /// the image's GPU write sequence as it stood before that scan. Caller holds the lock.
     /// </summary>
     private bool AdoptDccMetadataLocked(
-        ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out long imageWriteSequence, out long[]? layerWrites)
+        ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out long imageWriteSequence, ref Span<long> layerWrites)
     {
         imageWriteSequence = 0;
-        layerWrites = null;
+        var buffer = layerWrites;
+        layerWrites = default;
         if (request.Description.Metadata.Kind != MetadataKind.Dcc ||
             _slots.TryGet(imageIdentifier) is not { } found)
         {
@@ -2200,14 +2201,19 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        // The layers' GPU write order before the scan clears anything, for the late rule (DecideDccClear); only taken
-        // while a host fill's keys are outstanding.
-        if (_dccKeyFills.Count != 0 && request.View.LayerCount != 0)
+        // Each scanned slice's GPU write order (a view layer, or a depth slice of a volume viewed whole) before the scan
+        // clears anything, for the late rule (DecideDccClear; upstream MaterializeDccClear writtenBefore). Taken on every
+        // scan, as upstream: a fill noted between this hold and the scan still finds its slice's own order. Into the
+        // caller's stack buffer: no allocation on the lookup path unless a request scans more slices than it holds.
+        var volume = description.IsVolume && request.View.Type == GpuImageViewType.Type3D;
+        var firstSlice = volume ? 0u : request.View.BaseLayer;
+        var slices = volume ? description.Extent.Depth : request.View.LayerCount;
+        if (slices != 0)
         {
-            layerWrites = new long[request.View.LayerCount];
-            for (var index = 0u; index < request.View.LayerCount; index++)
+            layerWrites = slices <= buffer.Length ? buffer[..(int)slices] : new long[slices];
+            for (var index = 0u; index < slices; index++)
             {
-                layerWrites[index] = found.LayerWriteSequence(request.View.BaseLayer + index);
+                layerWrites[(int)index] = found.LayerWriteSequence(firstSlice + index);
             }
         }
 
@@ -2224,7 +2230,7 @@ internal sealed partial class MetalImageCache
     /// </summary>
     private void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, uint metadataBaseLayer, long imageWriteSequence,
-        long[]? layerWrites = null)
+        ReadOnlySpan<long> layerWrites = default)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DccClearScan);
         ref readonly var description = ref request.Description;
@@ -2456,7 +2462,7 @@ internal sealed partial class MetalImageCache
                 // what has been done; a rewrite of the metadata re-arms it, so a surface
                 // the game clears every frame keeps working.
                 var decision = DecideDccClear(imageIdentifier, address, sliceSize, code, imageWriteSequence,
-                    layerWrites is null || volume ? imageWriteSequence : layerWrites[(int)slice], request.Role);
+                    slice < layerWrites.Length ? layerWrites[(int)slice] : imageWriteSequence, request.Role);
                 if (DccTraceActive)
                 {
                     TraceDcc(imageIdentifier, in request, address, sliceSize, $"decision={decision} code=0x{code:X2} recorded={recorded}");
@@ -2659,8 +2665,13 @@ internal sealed partial class MetalImageCache
         NoteRefusedRewrite(image, fullImage);
         image.RefreshComplete();
         image.MarkGpuModified();
-        // A clear of some layers dates those alone (upstream TakeGpuOwnership(image, firstLayer, layerCount)).
-        if (!volume)
+        // A clear of some layers (a volume's depth planes) dates those alone (upstream TakeGpuOwnership(image, firstLayer,
+        // layerCount), CachedImage.NoteLayerWrite).
+        if (volume)
+        {
+            image.NoteDepthSliceWrite(range.BaseLayer, layerCount);
+        }
+        else
         {
             image.NoteLayerWrite(range.BaseLayer, layerCount);
         }
