@@ -466,8 +466,12 @@ internal sealed partial class MetalRenderHost :
         return _commandBuffer;
     }
 
+    // Stores a recorded dispatch made into a staged copy of the bytes count too: they reach guest memory only when the
+    // open encoder ends (EncodeStagedStores), so a window view bound by the next dispatch of the same encoder read the
+    // bytes from before them.
     bool IMetalImageCacheOwner.HeldWritesTouch(ulong address, ulong size) =>
-        (_deferredLabelCopies.Count != 0 && DeferredLabelCopiesTouch(address, size)) || DeferredFillsOver(address, size);
+        (_deferredLabelCopies.Count != 0 && DeferredLabelCopiesTouch(address, size)) || DeferredFillsOver(address, size) ||
+        (_stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(address, size));
 
     private long _windowViewOrderFailures;
 
@@ -488,6 +492,7 @@ internal sealed partial class MetalRenderHost :
     {
         NoteUploadOverCompletionStores(address, size);
         OrderAfterDeferredCopies(address, size, LabelLandCause.Image);
+        OrderAfterStagedStores(address, size);
     }
 
     IMetalSubmissionContext IMetalImageCacheOwner.BeginTransfer(MetalTransferCause cause) =>
