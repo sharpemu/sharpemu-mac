@@ -407,7 +407,48 @@ internal sealed class MetalCompletionQueue : IDisposable
         return -1;
     }
 
-    private record struct TrackedSubmission(nint Buffer, ulong Serial, MetalSubmissionOutcome Outcome);
+    // LandedStores: completion-landed stores of the serial that landed while its outcome was still pending (the event
+    // passed it before its handler ran); a failure carries them to the worker's count (MetalSubmissionFailure).
+    private record struct TrackedSubmission(nint Buffer, ulong Serial, MetalSubmissionOutcome Outcome, int LandedStores = 0);
+
+    /// <summary>
+    /// On the completion thread, as a completion-landed store of the work it runs lands: whether that serial failed.
+    /// Failed when the work runs because a failure released it (<see cref="RunningReleasedWork"/>) or the handler already
+    /// said so; while the handler has not run yet the store is counted on the serial, and a failure the handler records
+    /// later carries the count (<see cref="MetalSubmissionFailure.StoresLandedFirst"/>). One lock with the handler's
+    /// outcome, so a store is counted once either way.
+    /// </summary>
+    public bool NoteStoreLandingOfFailedSubmission()
+    {
+        if (!_thread.IsCurrentThread)
+        {
+            // A completion run inline on the worker (nothing pending, its serial already completed): no failure behind it.
+            return false;
+        }
+
+        if (_runningReleasedWork)
+        {
+            return true;
+        }
+
+        lock (_trackGate)
+        {
+            var index = IndexOfLocked(Volatile.Read(ref _runningSerial));
+            if (index < 0)
+            {
+                return false;
+            }
+
+            ref var entry = ref _tracked[index];
+            if (entry.Outcome == MetalSubmissionOutcome.Pending)
+            {
+                entry.LandedStores++;
+                return false;
+            }
+
+            return entry.Outcome == MetalSubmissionOutcome.Failed;
+        }
+    }
 
     /// <summary>Runs on the thread that recorded a failure: the host wakes its worker to act on it.</summary>
     public Action? FailureRecorded { get; set; }
@@ -430,19 +471,22 @@ internal sealed class MetalCompletionQueue : IDisposable
             // Outcome first, in the one step the worker reads: by the time the serial can count
             // as done below, its labels are known to need writing.
             var index = IndexOfLocked(serial);
+            var landedFirst = 0;
             if (index >= 0)
             {
+                landedFirst = _tracked[index].Outcome == MetalSubmissionOutcome.Pending ? _tracked[index].LandedStores : 0;
                 _tracked[index] = _tracked[index] with
                 {
                     Buffer = 0,
                     Outcome = errorCode != 0 ? MetalSubmissionOutcome.Failed : MetalSubmissionOutcome.Completed,
+                    LandedStores = 0,
                 };
             }
 
             if (errorCode != 0)
             {
                 Interlocked.Increment(ref _failedSubmissions);
-                _failures.Enqueue(new MetalSubmissionFailure(serial, errorCode, description ?? $"code {errorCode}"));
+                _failures.Enqueue(new MetalSubmissionFailure(serial, errorCode, description ?? $"code {errorCode}", landedFirst));
             }
         }
 
@@ -606,6 +650,9 @@ internal sealed class MetalCompletionQueue : IDisposable
 
     private volatile bool _runningReleasedWork;
 
+    // The serial whose completion work the completion thread runs (zero between works).
+    private ulong _runningSerial;
+
     /// <summary>
     /// The newest serial through which every completion work queued here has run: one below the lowest serial still
     /// pending (its work queued or running), or <paramref name="reached"/> when none is. A worker that writes what a
@@ -649,8 +696,9 @@ internal sealed class MetalCompletionQueue : IDisposable
     }
 
     /// <summary>
-    /// The newest value of the shared event any reader has seen: never above the event's own,
-    /// which only grows. Read without a message send.
+    /// The newest <see cref="SignaledValue"/> any reader has seen: the event's value carried past the failed serials the
+    /// handler recorded (<see cref="ResolveSignaled"/>), so it can be above the event's own value, never above a serial
+    /// that has not signalled or failed. It only grows. Read without a message send.
     /// </summary>
     public ulong CompletedHint => Volatile.Read(ref _completedHint);
 
@@ -1133,6 +1181,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             try
             {
                 _runningReleasedWork = serial > eventValue;
+                Volatile.Write(ref _runningSerial, serial);
                 work();
             }
             catch (Exception exception)
@@ -1143,6 +1192,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             finally
             {
                 _runningReleasedWork = false;
+                Volatile.Write(ref _runningSerial, 0);
             }
 
             lock (_gate)
@@ -1202,8 +1252,12 @@ internal enum MetalSubmissionOutcome : byte
     Failed,
 }
 
-/// <summary>A submission whose command buffer failed: its serial, the NSError code and Metal's description.</summary>
-internal readonly record struct MetalSubmissionFailure(ulong Serial, long ErrorCode, string Description)
+/// <summary>
+/// A submission whose command buffer failed: its serial, the NSError code and Metal's description, and its
+/// completion-landed stores that landed before the handler said it failed (the event had passed its serial), which the
+/// completion thread could not count as a failed submission's.
+/// </summary>
+internal readonly record struct MetalSubmissionFailure(ulong Serial, long ErrorCode, string Description, int StoresLandedFirst = 0)
 {
     public bool OutOfMemory => ErrorCode == MetalCompletionQueue.OutOfMemoryErrorCode;
 }

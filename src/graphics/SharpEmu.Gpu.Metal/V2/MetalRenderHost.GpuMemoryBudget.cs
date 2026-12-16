@@ -250,6 +250,11 @@ internal sealed partial class MetalRenderHost
         while (_completions.TryTakeFailure(out var failure))
         {
             Interlocked.Increment(ref _failedSubmissions);
+            if (failure.StoresLandedFirst != 0)
+            {
+                NoteFailedSubmissionStore(failure.Serial, 0, 0, failure.StoresLandedFirst);
+            }
+
             ulong released = 0;
             if (failure.OutOfMemory)
             {

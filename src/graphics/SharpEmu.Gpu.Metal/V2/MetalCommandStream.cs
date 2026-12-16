@@ -1665,9 +1665,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     private void LandCompletionStore(CompletionStore store)
     {
         CompletionStoreLandingForTest?.Invoke();
-        if (_completions.RunningReleasedWork)
+        if (_completions.NoteStoreLandingOfFailedSubmission())
         {
-            NoteFailedSubmissionStore(store);
+            NoteFailedSubmissionStore(store.Serial, store.Address, store.Bytes.Length, 1);
         }
 
         var address = store.Address;
@@ -1947,22 +1947,23 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     private int _failedSubmissionStoreLogged;
 
     /// <summary>
-    /// Completion-landed stores that landed because a failed submission was released to the completion queue: the event
-    /// never passed their serial.
+    /// Completion-landed stores of a failed submission: released to the completion queue (the event never passed their
+    /// serial), or landed with the event before the handler said the submission failed.
     /// </summary>
     public long TakeFailedSubmissionStores() => Interlocked.Exchange(ref _failedSubmissionStores, 0);
 
-    // On the completion thread, from LandCompletionStore: a store of a serial the event never passed lands because the
-    // handler recorded a failure (MetalCompletionQueue.RunningReleasedWork).
-    private void NoteFailedSubmissionStore(CompletionStore store)
+    // On the completion thread, from LandCompletionStore: a store of a failed submission lands (the handler recorded the
+    // failure first: MetalCompletionQueue.NoteStoreLandingOfFailedSubmission). On the worker, from ActOnSubmissionFailures:
+    // the stores of one that landed with the event before its handler ran (address zero: not known there).
+    private void NoteFailedSubmissionStore(ulong serial, ulong address, int bytes, int count)
     {
-        Interlocked.Increment(ref _failedSubmissionStores);
+        Interlocked.Add(ref _failedSubmissionStores, count);
         if (Interlocked.Exchange(ref _failedSubmissionStoreLogged, 1) == 0)
         {
             ErrorLines.WriteLine(
-                $"[METAL-V2][ERROR] A submission that carries command-processor stores failed: serial={store.Serial} " +
-                $"address=0x{store.Address:X16} bytes={store.Bytes.Length}; its completion work runs now instead of " +
-                $"waiting for a serial the GPU never signals. Later ones are counted only (TakeFailedSubmissionStores).");
+                $"[METAL-V2][ERROR] A submission that carries command-processor stores failed: serial={serial} " +
+                $"address=0x{address:X16} bytes={bytes} stores={count}; its completion work runs without waiting for a " +
+                $"serial the GPU never signals. Later ones are counted only (TakeFailedSubmissionStores).");
         }
     }
 
