@@ -213,6 +213,49 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         Assert.Equal(1L, host.OutOfMemoryFailures);
     }
 
+    // A failure in the middle of the in-flight ring, as in the tester's log: submissions before
+    // it hold replaced windows, the ones after it run and signal past it, and its handler runs
+    // only then. The host lands its label, keeps the later one the GPU wrote, and the recovery
+    // releases what the finished submissions held: the retired windows go at the failure, not
+    // at the next submission's trim.
+    [Fact]
+    public void AnOutOfMemoryFailureMidRingLandsItsLabelAndReleasesWhatTheGpuFinished()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        host.DeferredMemoryBudgetBytes = 0;
+        var gate = rig.HoldQueue();
+        Recut(host, 3);
+        var memory = host.GuestMemory;
+        var retiredBefore = memory.RetiredWindowCounts;
+        Assert.True(retiredBefore.Count > 0);
+        var failed = InjectOneFailure(host);
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label, 0x1234));
+        host.FlushCommandBuffer();
+        const ulong Later = Label + 0x100;
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Later, 0x5678));
+        host.FlushCommandBuffer();
+        var newest = host.SubmissionSerial - 1;
+        Assert.True(newest > failed.Value && failed.Value > retiredBefore.OldestSerial);
+
+        MetalV2Native.SendVoidValue64(gate, SelSetSignaledValue, 1);
+        Assert.True(host.Completions.WaitForSignalled(newest, 5000), "The later submissions did not signal past the failed one.");
+        // Nothing has released the finished submissions' windows yet: no host wait, no new submission.
+        Assert.Equal(retiredBefore.Count, memory.RetiredWindowCounts.Count);
+        Task.Run(() => host.Completions.RecordFinished(failed.Value, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory")).Wait();
+        host.PollGpuCompletions();
+        output.WriteLine($"failed={failed.Value} newest={newest} retired_before={retiredBefore} " +
+            $"retired_after={memory.RetiredWindowCounts} released_mb={host.OutOfMemoryReleasedBytes / (long)Mb}");
+        Assert.Equal(1L, host.OutOfMemoryFailures);
+        Assert.Equal(0, memory.RetiredWindowCounts.Count);
+        Assert.Equal(0, memory.RetiredViewCounts.Count);
+        Assert.True(host.OutOfMemoryReleasedBytes > 0, "The recovery released nothing.");
+        Assert.Equal(0x1234UL, rig.Backing.Read64(Label));
+        Assert.Equal(0x5678UL, rig.Backing.Read64(Later));
+        Assert.Equal(1L, host.ReplayedLabels);
+    }
+
     // The first commit from now on is discarded; the test records its outcome itself.
     private static StrongBox<ulong> InjectOneFailure(MetalRenderHost host)
     {
