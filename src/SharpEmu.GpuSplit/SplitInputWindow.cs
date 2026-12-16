@@ -105,7 +105,10 @@ internal sealed class SplitInputWindow : IInputWindowSink
     private readonly object _gate = new();
     private readonly MouseMotionCoalescer _motion = new(MotionIntervalTicks);
     private volatile bool _gameWants;
-    private bool _sendingMotion;
+    private Thread? _sender;
+    private bool _closed;
+    private string? _pendingNotice;
+    private MouseMotionMessage _lastMotion;
     private bool _controllerSent;
     private LiveInputSettings.ActiveController? _sentController;
     private string _sentText = string.Empty;
@@ -121,6 +124,7 @@ internal sealed class SplitInputWindow : IInputWindowSink
 
     internal long MotionRecordsSent;
     internal long NoticesSent;
+    internal long NoticesQueued;
     internal long SettingsApplied;
     internal long SettingsRejected;
     internal long CaptureRejected;
@@ -146,42 +150,28 @@ internal sealed class SplitInputWindow : IInputWindowSink
     }
 
     /// <summary>
-    /// Motion from the AppKit thread. The record is written after <c>_gate</c> is released, so a full ring (A not
-    /// reading) never holds the window's event handling; see <see cref="SendMotion"/> for the order.
+    /// Motion from the AppKit thread. It is only summed into the coalescer and the sender thread is woken: this thread
+    /// never writes to the ring, so a full ring (A not reading) or another writer of the ring waiting on it never holds the
+    /// window's event handling. See <see cref="SendRecords"/> for the order.
     /// </summary>
     public void AddMotion(float countsX, float countsY, long timestamp)
     {
         lock (_gate)
         {
-            _motion.Add(countsX, countsY, timestamp);
-            if (_sendingMotion)
+            if (_closed)
             {
                 return;
             }
 
-            _sendingMotion = true;
+            _motion.Add(countsX, countsY, timestamp);
+            WakeSenderLocked();
         }
-
-        SendMotion();
     }
 
-    // The window thread, each pass: motion held back by the rate limit, then the controller when it changed.
+    // The window thread, each pass: the controller when it changed. Nothing here writes to the ring either; the notice is
+    // handed to the sender thread, which also sends the motion the rate limit held back.
     public void Poll(long timestamp)
     {
-        var send = false;
-        lock (_gate)
-        {
-            if (!_sendingMotion && _motion.Pending)
-            {
-                _sendingMotion = send = true;
-            }
-        }
-
-        if (send)
-        {
-            SendMotion();
-        }
-
         var controller = LiveInputSettings.Controller;
         if (_controllerSent && Equals(controller, _sentController))
         {
@@ -197,8 +187,43 @@ internal sealed class SplitInputWindow : IInputWindowSink
         _sentText = text;
         if (!announced)
         {
-            SendNotice(GpuSplitNotice.ActiveController, text);
+            lock (_gate)
+            {
+                if (_closed)
+                {
+                    return;
+                }
+
+                // A notice the sender has not written yet is replaced: A only needs the controller B reads now.
+                _pendingNotice = text;
+                Interlocked.Increment(ref NoticesQueued);
+                WakeSenderLocked();
+            }
         }
+    }
+
+    /// <summary>Tests: the last motion record taken for the ring.</summary>
+    internal MouseMotionMessage LastMotion
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _lastMotion;
+            }
+        }
+    }
+
+    // Under _gate. The sender is started on first use, so a session without a window starts no thread.
+    private void WakeSenderLocked()
+    {
+        if (_sender is null)
+        {
+            _sender = new Thread(SendRecords) { IsBackground = true, Name = "SharpEmu GPU split window input" };
+            _sender.Start();
+        }
+
+        Monitor.Pulse(_gate);
     }
 
     /// <summary><c>guid\tname</c>, empty for none; tabs and line breaks in the name become spaces, the name is cut to 256 bytes.</summary>
@@ -225,43 +250,66 @@ internal sealed class SplitInputWindow : IInputWindowSink
     }
 
     /// <summary>
-    /// Writes the pending motion, by the one caller that set <c>_sendingMotion</c>. Each record is taken from the
-    /// coalescer under the lock and written outside it; a thread that adds motion meanwhile only sums it into the
-    /// coalescer, and this writer takes it next. One writer at a time means records reach A in the order they were
-    /// taken, the order of their event times.
+    /// The one thread that writes the window's records (motion and the controller notice). Each motion record is taken
+    /// from the coalescer under the lock and written outside it; motion added meanwhile is summed into the coalescer and
+    /// taken next. One writer means records reach A in the order they were taken, the order of their event times. A
+    /// controller notice not written yet is replaced by a newer one, so the last notice A reads is the newest controller.
+    /// Motion held back by the rate limit is taken when its interval has passed, without a window pass to ask for it.
     /// </summary>
-    private void SendMotion()
+    private void SendRecords()
     {
-        try
+        while (true)
         {
-            while (true)
-            {
-                MouseMotionMessage message;
-                lock (_gate)
-                {
-                    if (!_motion.TryTake(Clock(), out message))
-                    {
-                        _sendingMotion = false;
-                        return;
-                    }
-                }
-
-                if (_writer.Write(GpuRemoteMessage.MouseMotion, in message))
-                {
-                    Interlocked.Increment(ref MotionRecordsSent);
-                }
-            }
-        }
-        catch
-        {
+            MouseMotionMessage message;
+            bool motion;
+            string? notice;
             lock (_gate)
             {
-                _sendingMotion = false;
+                while (true)
+                {
+                    if (_closed)
+                    {
+                        return;
+                    }
+
+                    notice = _pendingNotice;
+                    _pendingNotice = null;
+                    motion = _motion.TryTake(Clock(), out message);
+                    if (motion)
+                    {
+                        _lastMotion = message;
+                    }
+
+                    if (motion || notice is not null)
+                    {
+                        break;
+                    }
+
+                    if (_motion.Pending)
+                    {
+                        // Held back by the rate limit: due within one interval.
+                        Monitor.Wait(_gate, MotionInterval);
+                    }
+                    else
+                    {
+                        Monitor.Wait(_gate);
+                    }
+                }
             }
 
-            throw;
+            if (motion && _writer.Write(GpuRemoteMessage.MouseMotion, in message))
+            {
+                Interlocked.Increment(ref MotionRecordsSent);
+            }
+
+            if (notice is not null)
+            {
+                SendNotice(GpuSplitNotice.ActiveController, notice);
+            }
         }
     }
+
+    private static readonly TimeSpan MotionInterval = TimeSpan.FromSeconds((double)MotionIntervalTicks / Stopwatch.Frequency);
 
     private void SendNotice(GpuSplitNotice kind, string text)
     {
@@ -352,13 +400,19 @@ internal sealed class SplitInputWindow : IInputWindowSink
         return true;
     }
 
-    /// <summary>The guest process is gone: nothing wants the cursor held any more.</summary>
+    /// <summary>
+    /// The guest process is gone: nothing wants the cursor held any more and nothing more is sent. The sender thread ends
+    /// (a write in progress finishes first; the ring's writer is closed after this).
+    /// </summary>
     public void PeerLost()
     {
         _gameWants = false;
         lock (_gate)
         {
+            _closed = true;
             _motion.Clear();
+            _pendingNotice = null;
+            Monitor.PulseAll(_gate);
         }
     }
 }

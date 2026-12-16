@@ -84,6 +84,7 @@ public sealed class SplitInputTests
 
         sink.AddMotion(3, -1, eventTime - 10);
         Wait.Until(() => split.Session.Input.MotionTaken == 1, "the first record");
+        Wait.Until(() => Interlocked.Read(ref sink.MotionRecordsSent) == 1, "the first record counted as sent");
         // Within the rate limit: summed, held back.
         sink.AddMotion(2, 4, eventTime - 5);
         sink.AddMotion(1.5f, 0.5f, eventTime);
@@ -150,7 +151,7 @@ public sealed class SplitInputTests
     }
 
     [MacOSFact]
-    public void MotionWaitingOnAFullRingDoesNotHoldTheWindowThread()
+    public void TheWindowThreadNeverWaitsOnAFullRingAndTheMotionMeanwhileArrivesSummedOnce()
     {
         using var split = new InProcessSplit();
         var sink = split.Host.InputWindowSink;
@@ -158,26 +159,30 @@ public sealed class SplitInputTests
         sink.Clock = () => Interlocked.Read(ref now);
         var eventTime = Stopwatch.GetTimestamp();
 
-        Thread first;
+        // Holding the ring writer's gate is what a full ring (or another writer waiting on one) looks like.
         lock (split.Host.Writer.Gate)
         {
-            first = StartThread(() => sink.AddMotion(3, -1, eventTime - 10));
-            Wait.Until(() => IsWaiting(first), "the motion record's write waiting on the ring");
+            // The first motion with no write in progress: the window thread hands it over and returns.
+            var window = StartThread(() => sink.AddMotion(3, -1, eventTime - 10));
+            Wait.Until(() => !window.IsAlive, "the window thread back from the first motion while the ring is full");
+            Wait.Until(() => sink.LastMotion.EventCount == 1, "the first record taken for the ring");
 
-            // The AppKit thread's next events and a release of the capture go on.
-            var second = StartThread(() =>
+            // More events past the rate limit, and a window pass with a controller to announce, while that record waits.
+            Interlocked.Add(ref now, SplitInputWindow.MotionIntervalTicks);
+            window = StartThread(() =>
             {
-                sink.AddMotion(2, 4, eventTime);
-                sink.SetCaptured(true);
+                sink.AddMotion(2, 4, eventTime - 5);
+                sink.AddMotion(1, 2, eventTime);
+                sink.Poll(0);
             });
-            Wait.Until(() => !second.IsAlive, "more motion while the first write waits");
+            Wait.Until(() => !window.IsAlive, "the window thread back from more motion while the ring is full");
+            Assert.Equal(0, Interlocked.Read(ref sink.MotionRecordsSent));
         }
 
-        first.Join();
-        Wait.Until(() => split.Session.Input.MotionTaken == 1, "the first record");
-        Interlocked.Add(ref now, SplitInputWindow.MotionIntervalTicks);
-        sink.Poll(0);
-        Wait.Until(() => split.Session.Input.MotionTaken == 2, "the motion held back meanwhile");
+        Wait.Until(() => Interlocked.Read(ref sink.MotionRecordsSent) == 2, "both motion records once the ring has room");
+        Wait.Until(() => split.Session.Input.MotionTaken == 2, "both motion records in the guest process");
+        var summed = sink.LastMotion;
+        Assert.Equal((3f, 6f, 2u), (summed.CountsX, summed.CountsY, summed.EventCount));
         Assert.Equal(0, split.Session.Input.MotionRejected);
     }
 
@@ -237,13 +242,13 @@ public sealed class SplitInputTests
             sink.Poll(0);
             sink.Poll(0);
             Wait.Until(() => split.Session.Input.ControllerTaken == 1, "the controller in the guest process");
-            Assert.Equal(1, Interlocked.Read(ref sink.NoticesSent));
+            Assert.Equal(1, Interlocked.Read(ref sink.NoticesQueued));
 
             // Both sides share one LiveInputSettings here, so the guest side's take has replaced the controller with
             // the cleaned name it was sent. That is the controller already announced, not a change.
             Assert.Equal("DualSense Wireless", LiveInputSettings.Controller!.Name);
             sink.Poll(0);
-            Assert.Equal(1, Interlocked.Read(ref sink.NoticesSent));
+            Assert.Equal(1, Interlocked.Read(ref sink.NoticesQueued));
             Assert.Equal(1, split.Session.Input.ControllerTaken);
 
             LiveInputSettings.SetActiveController(null, null);
