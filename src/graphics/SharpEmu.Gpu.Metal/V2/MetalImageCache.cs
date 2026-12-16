@@ -2726,6 +2726,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
+        // Two read-only copies of a streamed area stay side by side (ResidentLevels.cs, KeepsStreamedNeighbour).
+        if (KeepsStreamedNeighbour(cached, in request))
+        {
+            return new OverlapResolution(mergedImageIdentifier);
+        }
+
         if (sameSurface)
         {
             // Anything else at the same address needs its own texture. A surface the

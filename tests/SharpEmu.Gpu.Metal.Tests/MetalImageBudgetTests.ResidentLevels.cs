@@ -267,6 +267,96 @@ public sealed unsafe partial class MetalImageBudgetTests
         }
     }
 
+    // Upstream's HoldsWholeChain (ad3cecef7): mapped space beyond a sampled BC mip tail can hold other textures, so a
+    // tiled block-compressed texture bound from level 2 stays held from level 2 even when the guest maps its whole
+    // chain. An uncompressed one whose chain is all mapped takes the whole chain (the base-level cut is off here, so the
+    // memory policy alone would start every texture at level 0).
+    [Theory]
+    [InlineData(GuestPixelFormat.Bc1UNorm, 2u)]
+    [InlineData(GuestPixelFormat.Bits8_8_8_8UNorm, 0u)]
+    public void AMappedTiledBlockCompressedChainIsHeldFromItsBindingLevel(GuestPixelFormat format, uint expectedFirstLevel)
+    {
+        if (!RequireDevice()) return;
+        using var scope = new ResidentLevelsScope(baseLevelCut: false);
+        using var rig = new Rig(Device.Value);
+        var whole = StreamedRequest(StreamedAddress, baseLevel: 0, format).Description;
+        Assert.True(whole.IsTiled);
+        Assert.True(StreamedAddress + whole.Data.Size <= ReferenceAddress);
+        rig.WriteGuest(StreamedAddress, MetalTileOracle.Pattern((int)whole.Data.Size, 0x3C));
+        rig.GuestBacking.Unmapped.Clear();
+
+        var request = StreamedRequest(StreamedAddress, baseLevel: 2, format);
+        var floorsBefore = rig.Cache.ResidentLevelCounters.Floors;
+        var identifier = rig.Cache.FindImage(ref request);
+        _ = rig.Cache.AcquireTextureView(identifier, request);
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        var image = rig.Cache.GetImage(identifier);
+        Assert.Equal(expectedFirstLevel, image.FirstLevel);
+        Assert.Equal(expectedFirstLevel != 0, rig.Cache.ResidentLevelCounters.Floors > floorsBefore);
+        Assert.False(image.IsCpuDirty);
+    }
+
+    // Upstream's ReplacesResidentLevels (3b5896ee4): adjacent streamed textures each describe their whole chain while
+    // only their disjoint tails are resident; the second one's tail lies in the first one's unmapped finer levels. Two
+    // read-only copies of guest bytes stay side by side: neither lookup releases the other, nothing is uploaded again
+    // frame after frame, and each samples its own texels. The first texture exists alone for a frame; from then on the
+    // second one is looked up first in every frame, so the first one is not yet used in that frame (and older than the
+    // removal window) when the second one's lookup resolves the overlap.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AdjacentStreamedTexturesWithDisjointResidentTailsStaySideBySide(bool frameAliases)
+    {
+        if (!RequireDevice()) return;
+        using var scope = new ResidentLevelsScope(baseLevelCut: false);
+        using var rig = new Rig(Device.Value);
+        rig.Cache.FrameAliases = frameAliases;
+        var whole = StreamedRequest(StreamedAddress, baseLevel: 0).Description;
+        var (start, end) = rig.Harness.Transfer.LevelBytes(in whole, 2);
+        Assert.Equal(0UL, start);
+        var tail = (end + 0xFFF) & ~0xFFFUL;
+        var second = StreamedAddress + tail;
+        Assert.True(second + whole.Data.Size <= ReferenceAddress);
+        Assert.True(second < StreamedAddress + whole.Data.Size, "the second chain starts inside the first one's range");
+        var reference = AcquireReference(rig, seed: 0x5B);
+        rig.WriteGuest(StreamedAddress, MetalTileOracle.Pattern((int)whole.Data.Size, 0x11));
+        rig.WriteGuest(second, MetalTileOracle.Pattern((int)whole.Data.Size, 0x5B));
+        rig.GuestBacking.Unmapped.Clear();
+        rig.GuestBacking.Unmapped.Add((second + tail, whole.Data.Size - tail));
+
+        ResourceSlotIdentifier firstId = default, secondId = default;
+        nint secondView = 0;
+        long uploads = 0;
+        rig.Frame(seconds: 0.1, submit: false);
+        (firstId, _) = AcquireStreamed(rig, StreamedAddress, baseLevel: 2);
+        for (var frame = 0; frame < 5; frame++)
+        {
+            rig.Frame(seconds: 0.1, submit: false);
+            var (b, bView) = AcquireStreamed(rig, second, baseLevel: 2);
+            var (a, _) = AcquireStreamed(rig, StreamedAddress, baseLevel: 2);
+            if (frame == 0)
+            {
+                Assert.Equal(firstId, a);
+                (secondId, secondView, uploads) = (b, bView, rig.Cache.Counters.Uploads);
+                continue;
+            }
+
+            Assert.Equal(secondId, b);
+            Assert.Equal(firstId, a);
+            Assert.True(rig.Cache.TryGetImage(firstId, out _));
+            Assert.Equal(uploads, rig.Cache.Counters.Uploads);
+            secondView = bView;
+        }
+
+        Assert.Equal(2u, rig.Cache.GetImage(firstId).FirstLevel);
+        Assert.Equal(2u, rig.Cache.GetImage(secondId).FirstLevel);
+        for (uint level = 0; level < MipLevels - 2; level++)
+        {
+            Assert.Equal(ReadLevel(rig, reference.Texture, level + 2), ReadLevel(rig, secondView, level));
+        }
+    }
+
     // ---- Helpers -----------------------------------------------------------------------
 
     // Resident-levels requests from the builder, the port on, and the base-level memory policy as the test asks;
