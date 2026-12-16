@@ -3430,6 +3430,7 @@ internal sealed partial class MetalRenderHost :
         // A command thread that did not end still produces into the translation: it keeps it (and its resolvers).
         var resolversEnded = streamEnded && (_translation?.Stop() ?? true);
         var pacerEnded = (Interlocked.Exchange(ref _framePacer, null)?.Stop() ?? true) && !_framePacerLeft;
+        ThreadsStoppedForTests?.Invoke();
         var left = new List<string>();
         if (!streamEnded) left.Add(SharpEmu.Libs.Gpu.GpuCommands.DeferredCommandThread.ThreadName);
         if (!resolversEnded) left.Add(SharpEmu.Libs.Gpu.Rendering.ParallelProgramPrefetch.ThreadName);
@@ -3546,6 +3547,9 @@ internal sealed partial class MetalRenderHost :
         KeptOnDispose = kept;
         ReportKept(left, kept);
     }
+
+    /// <summary>Tests: runs in Dispose right after the command thread, the resolvers and the frame pacer were stopped.</summary>
+    internal Action? ThreadsStoppedForTests { get; set; }
 
     /// <summary>What Dispose did not release because a thread left running may still read it (empty normally).</summary>
     internal IReadOnlyList<string> KeptOnDispose { get; private set; } = [];

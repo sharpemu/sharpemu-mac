@@ -92,6 +92,39 @@ public sealed class HostThreadLifetimeSceneTests(ITestOutputHelper output) : Sce
         Assert.Equal(baseline.GetValueOrDefault(GuestFramePacer.ThreadName), after.GetValueOrDefault(GuestFramePacer.ThreadName));
     }
 
+    // Dispose joins the threads it ends, not merely tells them to end: right after it has stopped them, and again the
+    // moment it returns, with no settling, the counts are back where they were. (A settled count passed with the
+    // resolvers' join removed: they leave within microseconds of the wake, long before a settle.)
+    [Fact]
+    public void TheCountsAreBackTheMomentDisposeHasStoppedTheThreads()
+    {
+        if (!RunOneHost(out _))
+        {
+            return;
+        }
+
+        var baseline = SettledSnapshot(null);
+        string[] kinds = [DeferredCommandThread.ThreadName, ParallelProgramPrefetch.ThreadName, GuestFramePacer.ThreadName];
+        for (var index = 0; index < Hosts; index++)
+        {
+            IReadOnlyDictionary<string, int>? atStop = null;
+            IReadOnlyDictionary<string, int>? atReturn = null;
+            Assert.True(RunOneHost(out var whileRunning, host => host.ThreadsStoppedForTests = () => atStop = HostThreadLifetime.Snapshot(),
+                () => atReturn = HostThreadLifetime.Snapshot()));
+            Assert.True(whileRunning[ParallelProgramPrefetch.ThreadName] > baseline.GetValueOrDefault(ParallelProgramPrefetch.ThreadName),
+                Describe("while running", whileRunning));
+            Assert.NotNull(atStop);
+            Assert.NotNull(atReturn);
+            foreach (var kind in kinds)
+            {
+                Assert.True(baseline.GetValueOrDefault(kind) == atStop.GetValueOrDefault(kind),
+                    $"\"{kind}\" right after Dispose stopped the threads: {atStop.GetValueOrDefault(kind)}, baseline {baseline.GetValueOrDefault(kind)}. {Describe("at stop", atStop)}");
+                Assert.True(baseline.GetValueOrDefault(kind) == atReturn.GetValueOrDefault(kind),
+                    $"\"{kind}\" the moment Dispose returned: {atReturn.GetValueOrDefault(kind)}, baseline {baseline.GetValueOrDefault(kind)}. {Describe("at return", atReturn)}");
+            }
+        }
+    }
+
     // A thread still running when its owner's bounded join gives up (here the completion queue's, held in a piece of
     // completion work the test blocks) is reported and left, and Dispose does not release what it may still read: the
     // shared event (which the queue does not retain) and the host state completion work touches. Once let go, the
