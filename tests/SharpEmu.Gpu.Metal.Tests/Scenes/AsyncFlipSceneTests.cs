@@ -407,6 +407,8 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         HostCompileStall.Shared.Publisher = recorder;
         try
         {
+            // The scope count is the process's: a scope an earlier host left open is not this case's.
+            Assert.True(recorder.Last.Active == 0, $"a compile-stall scope was open before the case: active={recorder.Last.Active}");
             long activeDuringCapture = -1;
             // With the switch off the command thread waits in PrepareFlip while the worker captures.
             session.Target.OnPublish = () => activeDuringCapture = recorder.Last.Active;
@@ -415,6 +417,40 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
             Flip(pm4, 0, 1);
             session.Rig.Submit(pm4);
             Assert.True(activeDuringCapture >= 1, $"active={activeDuringCapture}");
+            Assert.Equal(0, recorder.Last.Active);
+        }
+        finally
+        {
+            HostCompileStall.Shared.Publisher = previous;
+        }
+    }
+
+    // A case that fails while its command thread waits for the worker (a timed-out Drain) disposes the host with the
+    // compile-stall scope of that wait still open. The scope count is process-wide: a disposed host that left it open
+    // held every later long guest sleep and failed the next case that counts scopes. The host's dispose runs the
+    // waited-for item, so the scope closes with the host.
+    [Fact]
+    public void AHostDisposedWhileItsCommandThreadWaitsForTheWorkerClosesTheCompileStallScope()
+    {
+        var recorder = new StallRecorder();
+        var previous = HostCompileStall.Shared.Publisher;
+        HostCompileStall.Shared.Publisher = recorder;
+        try
+        {
+            using (var session = Open(asyncFlip: false))
+            {
+                if (session is null) return;
+                Assert.True(recorder.Last.Active == 0, $"a compile-stall scope was open before the case: active={recorder.Last.Active}");
+                var pm4 = new ScenePm4();
+                Fill(pm4, session.Display, DisplayBytes, Color(0));
+                Flip(pm4, 0, 1);
+                session.Rig.Enqueue(pm4.ToArray());
+                // One worker pass starts the command thread and runs only the items queued when it began: the flip's
+                // waits for the worker come after it, and nothing serves them until the host is disposed.
+                session.Rig.Step();
+                Assert.True(SpinWait.SpinUntil(() => recorder.Last.Active >= 1, 10_000), "the command thread never waited for the worker");
+            }
+
             Assert.Equal(0, recorder.Last.Active);
         }
         finally

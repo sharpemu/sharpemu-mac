@@ -304,10 +304,19 @@ internal sealed unsafe class SceneRig : IDisposable
                 () => Volatile.Write(ref producerDrained, -1)))
             throw new InvalidOperationException("The scene could not enqueue its producer barrier.");
         var deadline = DateTime.UtcNow.AddSeconds(30);
+        var steps = 0L;
         while (true)
         {
-            if (DateTime.UtcNow > deadline || Volatile.Read(ref producerDrained) < 0)
-                throw new TimeoutException("The scene's command stream did not finish its producer barrier.");
+            // Which of the three it was: the barrier cancelled (the stream failed or stopped), never reached, or
+            // reached with the worker still running items at the deadline.
+            var barrier = Volatile.Read(ref producerDrained);
+            if (barrier < 0)
+                throw new TimeoutException("The scene's command stream cancelled its producer barrier (the stream failed or stopped).");
+            if (DateTime.UtcNow > deadline)
+                throw new TimeoutException(barrier == 0
+                    ? $"The scene's command stream did not finish its producer barrier: worker steps={steps} {DescribeStream()}."
+                    : $"The scene's command stream finished its producer barrier but still had work: worker steps={steps} {DescribeStream()}.");
+            steps++;
             RunWorkerStep();
             if (Host.CommandStream.HasUnblockedPending || Host.CommandThreadHasWork || _relay.HasPendingCommands)
             {
@@ -333,6 +342,10 @@ internal sealed unsafe class SceneRig : IDisposable
             Host.CommandStream.RetryBlocked();
         }
     }
+
+    private string DescribeStream() =>
+        $"pending={Host.CommandStream.HasPending} runnable={Host.CommandStream.HasUnblockedPending} " +
+        $"command_thread_work={Host.CommandThreadHasWork} relay={_relay.HasPendingCommands}";
 
     /// <summary>Guest bytes after every GPU write to them landed (the host's synchronized read).</summary>
     public byte[] Read(ulong address, int length)
