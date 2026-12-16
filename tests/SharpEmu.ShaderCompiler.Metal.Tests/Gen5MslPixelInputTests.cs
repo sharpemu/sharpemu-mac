@@ -1004,10 +1004,12 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         bool fromPrimitive = false,
         bool manualInterpolation = false,
         ulong sampleZeroState = 0,
-        bool perPixelSampleInputs = false)
+        bool perPixelSampleInputs = false,
+        bool provokingVertexLast = false)
     {
         var request = Request(words, inputs, enable ?? inputs, cntl ?? [], customMask, supportsPerVertex, outputKind,
-            frontFaceAllBits, ieeeMode, fromPrimitive, manualInterpolation, sampleZeroState, perPixelSampleInputs);
+            frontFaceAllBits, ieeeMode, fromPrimitive, manualInterpolation, sampleZeroState, perPixelSampleInputs,
+            provokingVertexLast);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         return shader;
     }
@@ -1025,7 +1027,8 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         bool fromPrimitive = false,
         bool manualInterpolation = false,
         ulong sampleZeroState = 0,
-        bool perPixelSampleInputs = false)
+        bool perPixelSampleInputs = false,
+        bool provokingVertexLast = false)
     {
         var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("pixel-inputs", words, 0, 0));
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, 0x5049_5850_494E_5055, 0, 16);
@@ -1051,6 +1054,7 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
             IeeeMode = ieeeMode,
             PixelSampleZeroState = sampleZeroState,
             PixelPerPixelSampleInputs = perPixelSampleInputs,
+            PixelProvokingVertexLast = provokingVertexLast,
         };
     }
 
