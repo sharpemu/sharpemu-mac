@@ -238,10 +238,15 @@ internal sealed class MetalCompletionQueue : IDisposable
     private int _trackedHead;
     private int _trackedCount;
     private readonly System.Collections.Concurrent.ConcurrentQueue<MetalSubmissionFailure> _failures = new();
-    private readonly object _abandonGate = new();
-    private readonly SortedSet<ulong> _abandoned = new();
-    private ulong _abandonedThrough;
-    private int _abandonedCount;
+    // Failed serials the handler recorded (ReleaseFailedThrough) and the end of the chain they
+    // form: _failedThrough is the newest failed serial whose every predecessor signalled or failed.
+    // A failed buffer never signals the event, so without the chain its completion work - and that
+    // of every serial before it the event has not passed - would wait for a later submission to
+    // signal, which only a worker that may be the one waiting can make.
+    private readonly object _failedGate = new();
+    private readonly SortedSet<ulong> _failed = new();
+    private ulong _failedThrough;
+    private int _failedCount;
     private long _failedSubmissions;
 
     // bindHandler=false: a second queue (SHARPEMU_GATE_HOIST_PROBE) polls its event and leaves the one
@@ -443,11 +448,9 @@ internal sealed class MetalCompletionQueue : IDisposable
 
         if (errorCode != 0)
         {
-            lock (_abandonGate)
-            {
-                _abandoned.Add(serial);
-                Volatile.Write(ref _abandonedCount, _abandoned.Count);
-            }
+            // The one place a failure reaches the completion work: after the outcome, so the
+            // completion thread that runs this serial's work finds it failed.
+            ReleaseFailedThrough(serial);
         }
 
         WakeWaiters();
@@ -471,26 +474,29 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// </summary>
     public ulong ResolveSignaled(ulong signaled)
     {
-        if (Volatile.Read(ref _abandonedCount) == 0 && signaled >= Volatile.Read(ref _abandonedThrough))
+        if (Volatile.Read(ref _failedCount) == 0)
         {
-            return signaled;
+            return Math.Max(signaled, Volatile.Read(ref _failedThrough));
         }
 
-        lock (_abandonGate)
+        lock (_failedGate)
         {
-            var value = Math.Max(signaled, _abandonedThrough);
-            while (_abandoned.Count != 0 && _abandoned.Min <= value + 1)
+            // Only failed serials go into _failedThrough, never the event's own value: it is the
+            // end of the failure chain, which the completion work and every wait read with the event.
+            var value = Math.Max(signaled, _failedThrough);
+            while (_failed.Count != 0 && _failed.Min <= value + 1)
             {
-                var next = _abandoned.Min;
-                _abandoned.Remove(next);
-                if (next == value + 1)
+                var next = _failed.Min;
+                _failed.Remove(next);
+                if (next > _failedThrough)
                 {
-                    value = next;
+                    Volatile.Write(ref _failedThrough, next);
                 }
+
+                value = Math.Max(value, next);
             }
 
-            _abandonedThrough = value;
-            Volatile.Write(ref _abandonedCount, _abandoned.Count);
+            Volatile.Write(ref _failedCount, _failed.Count);
             return value;
         }
     }
@@ -578,56 +584,46 @@ internal sealed class MetalCompletionQueue : IDisposable
 
     private ulong _completedHint;
 
-    // The newest serial whose command buffer the host found finished with an error (ReleaseFailedThrough). A failed
-    // buffer never signals the event, so without this its completion work - and that of every serial before it the
-    // event has not passed - would wait for a later submission to signal, which only the waiting worker can make.
-    private ulong _failedThrough;
-
-    /// <summary>
-    /// Test seam: the highest event value the completion work treats as signalled (null: no cap), so a scene can stand
-    /// for a submission whose serial the GPU never signals.
-    /// </summary>
-    internal ulong? SignalCeilingForTest
+    // What the completion work runs up to (SignaledValue: the event, carried past the failed serials the handler recorded,
+    // ReleaseFailedThrough), and the event's own value: work of a serial above it runs only because a failure released
+    // it (RunningReleasedWork).
+    private (ulong Reached, ulong Event) ReachedValueAndEvent
     {
         get
         {
-            var ceiling = Volatile.Read(ref _signalCeilingForTest);
-            return ceiling == ulong.MaxValue ? null : ceiling;
-        }
-        set => Volatile.Write(ref _signalCeilingForTest, value ?? ulong.MaxValue);
-    }
-
-    // One word, so the completion thread never reads half of a value a test thread is setting.
-    private ulong _signalCeilingForTest = ulong.MaxValue;
-
-    // What the completion work runs up to and what WaitFor waits for: the event, or a failed serial the host released.
-    // Only this queue's own waits read it; SignaledValue and the completed hint stay the event's own value.
-    private ulong ReachedValue
-    {
-        get
-        {
-            var signaled = SignaledValue;
-            signaled = Math.Min(signaled, Volatile.Read(ref _signalCeilingForTest));
-
-            return Math.Max(signaled, Volatile.Read(ref _failedThrough));
+            var raw = MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue);
+            var reached = ResolveSignaled(raw);
+            NoteSignaled(reached);
+            return (reached, raw);
         }
     }
 
     /// <summary>
-    /// The command buffer of <paramref name="serial"/> finished with an error and will never signal it: its completion
-    /// work, and every earlier serial's, runs now, in serial order on this thread, as if the event had passed it. The
-    /// stores, labels and interrupts it carries then land in the order the guest made them, after the earlier
-    /// submissions' and before the later ones'.
+    /// True on the completion thread while it runs the work of a serial the event has not passed: a failed submission
+    /// the handler recorded, or one before it, released by <see cref="ReleaseFailedThrough"/>.
     /// </summary>
-    public void ReleaseFailedThrough(ulong serial)
+    public bool RunningReleasedWork => _runningReleasedWork;
+
+    private volatile bool _runningReleasedWork;
+
+    // The command buffer of serial finished with an error and will never signal it (RecordFinished, the one caller): it
+    // counts as reached once every serial before it signalled or failed, and then its completion work and every earlier
+    // serial's runs, in serial order on the completion thread, as if the event had passed it. The stores, labels and
+    // interrupts it carries then land in the order the guest made them, after the earlier submissions' and before the
+    // later ones', and a wait for it (WaitFor, Run, the worker's waits) returns.
+    private void ReleaseFailedThrough(ulong serial)
     {
+        lock (_failedGate)
+        {
+            if (serial > Volatile.Read(ref _failedThrough))
+            {
+                _failed.Add(serial);
+                Volatile.Write(ref _failedCount, _failed.Count);
+            }
+        }
+
         lock (_gate)
         {
-            if (serial > _failedThrough)
-            {
-                Volatile.Write(ref _failedThrough, serial);
-            }
-
             Monitor.PulseAll(_gate);
         }
 
@@ -743,7 +739,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         // same test here the wait becomes a hot spin that never ends: the worker
         // then misses its five-second shutdown deadline.
         var complainAfter = started + (System.Diagnostics.Stopwatch.Frequency * StallSeconds);
-        while (ReachedValue < serial && !_stopping && !WaitsCancelled)
+        while (SignaledValue < serial && !_stopping && !WaitsCancelled)
         {
             WaitForSignal(serial);
             if (System.Diagnostics.Stopwatch.GetTimestamp() < complainAfter)
@@ -834,7 +830,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             // This thread has no pool, and the completions it runs call into Metal: each
             // pass frees what the event reads and the completion work autorelease.
             using var pool = MetalAutoreleasePool.Enter();
-            if (ReachedValue < target)
+            if (SignaledValue < target)
             {
                 var waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 WaitForSignal(target);
@@ -847,8 +843,9 @@ internal sealed class MetalCompletionQueue : IDisposable
             }
 
             Interlocked.Exchange(ref _lastSignalObserved, System.Diagnostics.Stopwatch.GetTimestamp());
-            Drain(ReachedValue);
-            if (_stopping && ReachedValue < target)
+            var (reached, eventValue) = ReachedValueAndEvent;
+            Drain(reached, eventValue);
+            if (_stopping && SignaledValue < target)
             {
                 lock (_gate)
                 {
@@ -925,7 +922,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             return;
         }
 
-        while (ReachedValue < target)
+        while (SignaledValue < target)
         {
             if (System.Diagnostics.Stopwatch.GetTimestamp() < spinDeadline)
             {
@@ -937,7 +934,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             {
                 // Inside the lock the handler cannot pulse between the test and the
                 // wait, so a completion is never missed.
-                if (ReachedValue >= target || _stopping || WaitsCancelled)
+                if (SignaledValue >= target || _stopping || WaitsCancelled)
                 {
                     return;
                 }
@@ -959,7 +956,8 @@ internal sealed class MetalCompletionQueue : IDisposable
         var deadline = started + (frequency * timeoutMilliseconds / 1000);
         while (!done())
         {
-            if (_stopping)
+            // Stopping or cancelled: the caller reads done() again and finds it false.
+            if (_stopping || WaitsCancelled)
             {
                 return true;
             }
@@ -979,7 +977,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             lock (_wakeGate)
             {
                 // Inside the lock a wakeup cannot fall between the test and the wait.
-                if (done() || _stopping)
+                if (done() || _stopping || WaitsCancelled)
                 {
                     return true;
                 }
@@ -1036,7 +1034,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private void PollForSignal(ulong target, long started, long spinDeadline, long pollDeadline)
     {
         _ = started;
-        while (ReachedValue < target && !WaitsCancelled)
+        while (SignaledValue < target && !WaitsCancelled)
         {
             var now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (now < spinDeadline)
@@ -1073,7 +1071,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     }
 
     // Runs completed work in submission order; a failure never stops the queue.
-    private void Drain(ulong signaled)
+    private void Drain(ulong signaled, ulong eventValue)
     {
         while (true)
         {
@@ -1113,12 +1111,17 @@ internal sealed class MetalCompletionQueue : IDisposable
 
             try
             {
+                _runningReleasedWork = serial > eventValue;
                 work();
             }
             catch (Exception exception)
             {
                 Console.Error.WriteLine(
                     $"[METAL-V2][ERROR] An end-of-pipe completion failed: serial={serial} {exception}");
+            }
+            finally
+            {
+                _runningReleasedWork = false;
             }
 
             lock (_gate)

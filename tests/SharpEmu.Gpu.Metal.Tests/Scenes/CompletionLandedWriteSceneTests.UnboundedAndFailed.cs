@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 
@@ -149,7 +150,9 @@ public sealed partial class CompletionLandedWriteSceneTests
 
     // Store A (submission S1, which succeeded) and store B (S2, which failed) into one word. The completion thread was
     // writing A when the worker found S2 failed: the worker skipped A as claimed, wrote B and went on, and A's write then
-    // landed over B. A failed submission's completion work now runs on the completion thread, after S1's.
+    // landed over B. A failed submission's completion work now runs on the completion thread, after S1's. S2 is a buffer
+    // the GPU discarded (the failure injection: never committed, never signalled), and the test stands in for its
+    // completion handler (RecordFinished), the one way a failure reaches the completion queue.
     [Fact]
     public void AFailedSubmissionsStoreLandsAfterAnEarlierStoreStillLanding()
     {
@@ -168,6 +171,7 @@ public sealed partial class CompletionLandedWriteSceneTests
         host.ErrorLines = new StringWriter();
         using var landingA = new ManualResetEventSlim();
         using var releaseA = new ManualResetEventSlim();
+        using var committed = new ManualResetEventSlim();
         var landings = 0;
         host.CompletionStoreLandingForTest = () =>
         {
@@ -178,6 +182,7 @@ public sealed partial class CompletionLandedWriteSceneTests
             }
         };
         bool readerReturnedWhileALanding;
+        Task? reader = null;
         try
         {
             OpenBuffer(rig);
@@ -189,10 +194,16 @@ public sealed partial class CompletionLandedWriteSceneTests
             host.FillGuestMemory(scratch, 256, 0x5EED5EEDu, allowHost: false);
             var failing = host.SubmissionSerial;
             Assert.Equal(failing, host.LastWorkSerial);
-            queue.SignalCeilingForTest = failing - 1;
-            host.SubmissionFailedForTest = serial => serial == failing;
+            host.SubmissionFailureInjection = serial =>
+            {
+                if (serial != failing) return 0;
+                committed.Set();
+                return MetalCompletionQueue.OutOfMemoryErrorCode;
+            };
             host.RecordCommandProcessorWrite(word, BitConverter.GetBytes(0xBBBBBBBBu), "WRITE_DATA");
-            var reader = Task.Run(() => host.CopyGuestMemory(destination, word, 4));
+            reader = Task.Run(() => host.CopyGuestMemory(destination, word, 4));
+            Assert.True(committed.Wait(5000), "the failing submission was not committed");
+            Task.Run(() => queue.RecordFinished(failing, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory")).Wait();
             readerReturnedWhileALanding = reader.Wait(1000);
             releaseA.Set();
             Assert.True(reader.Wait(10_000), "the reader of the failed submission's store did not return");
@@ -200,9 +211,12 @@ public sealed partial class CompletionLandedWriteSceneTests
         finally
         {
             releaseA.Set();
-            queue.SignalCeilingForTest = null;
-            host.SubmissionFailedForTest = null;
-            rig.Drain();
+            host.SubmissionFailureInjection = null;
+            if (LetGoOfAStuckReader(host, reader))
+            {
+                rig.Drain();
+            }
+
             host.CompletionStoreLandingForTest = null;
             host.ErrorLines = savedErrors;
         }
@@ -214,5 +228,30 @@ public sealed partial class CompletionLandedWriteSceneTests
         Assert.Equal(0xBBBBBBBBu, copied);
         Assert.False(readerReturnedWhileALanding, "the reader went on while an older store into its bytes was still landing");
         Assert.Empty(rig.Fatals);
+    }
+
+    // A row that failed with its reader still waiting for a serial nothing will release: the reader is let go (the waits
+    // are cancelled, then resumed) before the host is disposed under it. False when the reader had to be let go.
+    internal static bool LetGoOfAStuckReader(MetalRenderHost host, Task? reader)
+    {
+        if (reader is null || reader.IsCompleted)
+        {
+            return true;
+        }
+
+        host.Completions.CancelWaits();
+        try
+        {
+            reader.Wait(10_000);
+        }
+        catch (AggregateException)
+        {
+        }
+        finally
+        {
+            host.Completions.ResumeWaits();
+        }
+
+        return false;
     }
 }

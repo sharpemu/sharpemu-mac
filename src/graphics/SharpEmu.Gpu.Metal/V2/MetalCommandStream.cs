@@ -1449,8 +1449,16 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         if (_labelWakeSerial != serial)
         {
             _labelWakeSerial = serial;
+            var settleReplays = LabelReplayEnabled && _completions.WantsCompletionHandler;
             _completions.Enqueue(serial, () =>
             {
+                if (settleReplays)
+                {
+                    // A failed submission released to the completion queue has its labels written here, in serial
+                    // order with its stores, host labels and interrupts (SettleLabelReplaysOnCompletion).
+                    SettleLabelReplaysOnCompletion(serial);
+                }
+
                 if (DsTrace.Gpu)
                 {
                     DsNoteLabelsLanded(serial);
@@ -1651,12 +1659,17 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     // Writes a completion-landed store into guest memory: from its submission's completion work only, which the completion
-    // queue runs in serial order on its one thread, a failed submission's included (ReleaseFailedSubmission). So two
+    // queue runs in serial order on its one thread, a failed submission's included (ReleaseFailedThrough). So two
     // stores, or a store and a host label or interrupt of another submission, land in the order the guest made them, and
     // no other thread writes one while this one is still writing an older one.
     private void LandCompletionStore(CompletionStore store)
     {
         CompletionStoreLandingForTest?.Invoke();
+        if (_completions.RunningReleasedWork)
+        {
+            NoteFailedSubmissionStore(store);
+        }
+
         var address = store.Address;
         var bytes = store.Bytes;
         try
@@ -1870,29 +1883,28 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
     }
 
-    // A submission that fails never signals its serial (MetalRenderHost.SampleSubmission), so its completion work, the
-    // store's landing among it, runs only once a later submission signals - and the worker waiting here is the one
-    // thread that submits. So before that wait the worker asks the submission itself, once it has finished: a failed one
-    // is released to the completion queue (MetalCompletionQueue.ReleaseFailedThrough), which then runs its completion
-    // work and every earlier serial's in serial order, as it would have had the event passed it, and the wait after this
-    // returns once that has run. The earlier submissions still in the ring are sampled first (SampleSubmission, in serial
-    // order), so the labels a failed one among them carried (SettleLabelReplays) are in memory before the stores of later
-    // ones land. The wait for the buffer is the completion queue's, which returns when the queue stops (a GPU that hangs
-    // at shutdown does not hold the worker).
+    // A submission that fails never signals its serial, so its completion work, the store's landing among it, would run
+    // only once a later submission signals - and the worker waiting here is the one thread that submits. Its completion
+    // handler records the failure (MetalCompletionQueue.RecordFinished), which releases it to the completion queue
+    // (ReleaseFailedThrough): its completion work and every earlier serial's then run in serial order on the completion
+    // thread, and the wait after this returns once that has run. That is the one path for a failed buffer. Without the
+    // handler (SHARPEMU_METAL_V2_POLL_COMPLETIONS=1) nothing would record it, so the worker samples the finished
+    // submissions through this serial here, in serial order, and SampleSubmission records a failed one in the handler's
+    // place. The wait for the buffer is the completion queue's, which returns when the queue stops or the waits are
+    // cancelled (a GPU that hangs at shutdown does not hold the worker).
     private void ReleaseFailedSubmission(ulong serial)
     {
-        var buffer = InFlightBufferFor(serial, out _);
-        if (buffer == 0 || !WaitForBufferFinished(buffer))
+        if (_completions.WantsCompletionHandler)
         {
-            // Not in the ring: sampled and released, so the event passed it and its completions run without anyone
-            // submitting. Not finished: the queue is stopping, and the wait after this returns at once.
             return;
         }
 
-        var failed = SubmissionFailedForTest?.Invoke(serial) ??
-            MetalV2Native.SendValue(buffer, SelCommandBufferStatus) == CommandBufferStatusError;
-        if (!failed)
+        var buffer = InFlightBufferFor(serial, out _);
+        if (buffer == 0 || !WaitForBufferFinished(buffer) ||
+            MetalV2Native.SendValue(buffer, SelCommandBufferStatus) != CommandBufferStatusError)
         {
+            // Not in the ring: sampled and released, so the event passed it or its failure is recorded. Not finished:
+            // the queue is stopping, and the wait after this returns at once. Completed: the event passes it.
             return;
         }
 
@@ -1910,22 +1922,6 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             _inFlightCount--;
             SampleSubmission(head, headSerial);
             MetalNative.SendVoid(head, SelRelease);
-        }
-
-        int owed;
-        lock (_completionStores)
-        {
-            owed = _completionStores.Count(store => !store.Landed && store.Serial <= serial);
-        }
-
-        _completions.ReleaseFailedThrough(serial);
-        Interlocked.Add(ref _failedSubmissionStores, owed);
-        if (Interlocked.Exchange(ref _failedSubmissionStoreLogged, 1) == 0)
-        {
-            ErrorLines.WriteLine(
-                $"[METAL-V2][ERROR] A submission that carries command-processor stores failed: serial={serial} " +
-                $"stores={owed}; its completion work runs now instead of waiting for a serial the GPU never signals. " +
-                $"Later ones are counted only (TakeFailedSubmissionStores).");
         }
     }
 
@@ -1950,11 +1946,25 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     private long _failedSubmissionStores;
     private int _failedSubmissionStoreLogged;
 
-    /// <summary>Completion-landed stores of a failed submission, which the worker released to the completion queue.</summary>
+    /// <summary>
+    /// Completion-landed stores that landed because a failed submission was released to the completion queue: the event
+    /// never passed their serial.
+    /// </summary>
     public long TakeFailedSubmissionStores() => Interlocked.Exchange(ref _failedSubmissionStores, 0);
 
-    /// <summary>Test seam: whether the finished submission of a serial failed, in place of its status.</summary>
-    internal Func<ulong, bool>? SubmissionFailedForTest { get; set; }
+    // On the completion thread, from LandCompletionStore: a store of a serial the event never passed lands because the
+    // handler recorded a failure (MetalCompletionQueue.RunningReleasedWork).
+    private void NoteFailedSubmissionStore(CompletionStore store)
+    {
+        Interlocked.Increment(ref _failedSubmissionStores);
+        if (Interlocked.Exchange(ref _failedSubmissionStoreLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A submission that carries command-processor stores failed: serial={store.Serial} " +
+                $"address=0x{store.Address:X16} bytes={store.Bytes.Length}; its completion work runs now instead of " +
+                $"waiting for a serial the GPU never signals. Later ones are counted only (TakeFailedSubmissionStores).");
+        }
+    }
 
     // Every completion-landed store still owed lands: for a reader whose ranges are only known inside the preparation
     // (a bindless heap's records and their textures, MetalRenderHost.LandOwedStoresBeforePreparation). The hull of the

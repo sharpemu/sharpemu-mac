@@ -19,6 +19,11 @@ internal sealed partial class MetalRenderHost
 
     private readonly Queue<LabelReplay> _labelReplays = new();
 
+    // The worker records and settles replays; the completion thread settles them too (SettleLabelReplaysOnCompletion).
+    // The queue and the newest map change under this lock; the writes run outside it (an older replay to an address a
+    // newer one is kept for is never written, so two writers cannot put one address's bytes out of order).
+    private readonly object _labelReplayGate = new();
+
     // The newest submission to carry a store to each address the queue holds one for.
     private readonly Dictionary<ulong, ulong> _labelReplayNewest = [];
 
@@ -42,8 +47,11 @@ internal sealed partial class MetalRenderHost
             }
 
             var bytes = new ReadOnlySpan<byte>((byte*)contents + copy.StagingOffset, copy.Bytes).ToArray();
-            _labelReplays.Enqueue(new LabelReplay(serial, copy.GuestAddress, bytes));
-            _labelReplayNewest[copy.GuestAddress] = serial;
+            lock (_labelReplayGate)
+            {
+                _labelReplays.Enqueue(new LabelReplay(serial, copy.GuestAddress, bytes));
+                _labelReplayNewest[copy.GuestAddress] = serial;
+            }
         }
     }
 
@@ -56,30 +64,53 @@ internal sealed partial class MetalRenderHost
     // pending until then, so it is never neither waiting for its handler nor failed.
     private void SettleLabelReplaysThrough(ulong completed)
     {
-        while (_labelReplays.TryPeek(out var replay) && replay.Serial <= completed)
+        var settledThrough = SettleKnownLabelReplaysThrough(completed);
+        // Every serial below the first unsettled replay is settled: its outcome is no longer needed.
+        _completions.ForgetSettledThrough(settledThrough);
+    }
+
+    // On the completion thread, as the completion work of a serial that carries labels runs (in serial order with its
+    // stores, host labels and interrupts): a failed one the handler recorded before the serial was reached - the only
+    // way a serial the event never passes is reached (MetalCompletionQueue.ReleaseFailedThrough) - has its labels
+    // written here, after every earlier serial's completion work and before any later one's. A serial whose handler has
+    // not run yet (the common case: its own signal ran) stops the walk; the worker settles it as before.
+    private void SettleLabelReplaysOnCompletion(ulong serial) => _ = SettleKnownLabelReplaysThrough(serial);
+
+    // Settles the replays through serial whose submission's outcome is known, in order, each once; stops at the first
+    // still waiting for its handler. Returns the serial through which every replay is settled.
+    private ulong SettleKnownLabelReplaysThrough(ulong serial)
+    {
+        while (true)
         {
-            var outcome = _completions.OutcomeOf(replay.Serial);
-            if (outcome == MetalSubmissionOutcome.Pending)
+            LabelReplay replay;
+            bool write;
+            lock (_labelReplayGate)
             {
-                break;
+                if (!_labelReplays.TryPeek(out replay) || replay.Serial > serial)
+                {
+                    return _labelReplays.TryPeek(out var next) ? Math.Min(next.Serial - 1, serial) : serial;
+                }
+
+                var outcome = _completions.OutcomeOf(replay.Serial);
+                if (outcome == MetalSubmissionOutcome.Pending)
+                {
+                    return Math.Min(replay.Serial - 1, serial);
+                }
+
+                _labelReplays.Dequeue();
+                var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
+                write = newest == replay.Serial && outcome == MetalSubmissionOutcome.Failed;
+                if (newest <= replay.Serial)
+                {
+                    _labelReplayNewest.Remove(replay.GuestAddress);
+                }
             }
 
-            _labelReplays.Dequeue();
-            var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
-            if (newest == replay.Serial && outcome == MetalSubmissionOutcome.Failed)
+            if (write)
             {
                 WriteReplay(replay);
             }
-
-            if (newest <= replay.Serial)
-            {
-                _labelReplayNewest.Remove(replay.GuestAddress);
-            }
         }
-
-        // Every serial below the first unsettled replay is settled: its outcome is no longer needed.
-        var settledThrough = _labelReplays.TryPeek(out var next) ? Math.Min(next.Serial - 1, completed) : completed;
-        _completions.ForgetSettledThrough(settledThrough);
     }
 
     private void WriteReplay(LabelReplay replay)
@@ -88,7 +119,7 @@ internal sealed partial class MetalRenderHost
         {
             _imageCache.InvalidateMemory(replay.GuestAddress, (ulong)replay.Bytes.Length);
             Interlocked.Increment(ref _replayedLabels);
-            if (++_replayReports <= 32)
+            if (Interlocked.Increment(ref _replayReports) <= 32)
             {
                 Console.Error.WriteLine(
                     $"[METAL-V2][WARN] A label the failed submission {replay.Serial} carried is written by the host: " +
@@ -102,18 +133,29 @@ internal sealed partial class MetalRenderHost
     // one writes it.
     private void SettleLabelReplays(ulong serial, bool failed)
     {
-        while (_labelReplays.TryPeek(out var replay) && replay.Serial <= serial)
+        while (true)
         {
-            _labelReplays.Dequeue();
-            var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
-            if (failed && replay.Serial == serial && newest == serial)
+            LabelReplay replay;
+            bool write;
+            lock (_labelReplayGate)
             {
-                WriteReplay(replay);
+                if (!_labelReplays.TryPeek(out replay) || replay.Serial > serial)
+                {
+                    return;
+                }
+
+                _labelReplays.Dequeue();
+                var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
+                write = failed && replay.Serial == serial && newest == serial;
+                if (newest <= replay.Serial)
+                {
+                    _labelReplayNewest.Remove(replay.GuestAddress);
+                }
             }
 
-            if (newest <= replay.Serial)
+            if (write)
             {
-                _labelReplayNewest.Remove(replay.GuestAddress);
+                WriteReplay(replay);
             }
         }
     }

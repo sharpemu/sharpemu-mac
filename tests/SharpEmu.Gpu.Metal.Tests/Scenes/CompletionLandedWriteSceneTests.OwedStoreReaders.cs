@@ -347,8 +347,8 @@ public sealed partial class CompletionLandedWriteSceneTests
 
     // A reader that waits for a store whose submission failed: nothing signals that serial again until the worker - the
     // waiter - submits, so the wait lasted until shutdown. The worker now releases the failed submission's completion
-    // work to the completion queue, which lands the store. The queue's signal ceiling stands for the serial the GPU never
-    // signals.
+    // work to the completion queue, which lands the store. The buffer is one the GPU discarded (the failure injection), and
+    // the test stands in for its completion handler (RecordFinished), which releases the serial.
     [Fact]
     public void AReaderOfAStoreWhoseSubmissionFailedDoesNotWaitForever()
     {
@@ -364,25 +364,37 @@ public sealed partial class CompletionLandedWriteSceneTests
         var savedErrors = host.ErrorLines;
         host.ErrorLines = errors;
         long elapsed;
+        using var committed = new ManualResetEventSlim();
+        var readerReturned = false;
+        Task? reader = null;
         try
         {
             OpenBuffer(rig);
             var failing = host.SubmissionSerial;
-            host.Completions.SignalCeilingForTest = failing - 1;
-            host.SubmissionFailedForTest = serial => serial == failing;
+            host.SubmissionFailureInjection = serial =>
+            {
+                if (serial != failing) return 0;
+                committed.Set();
+                return MetalCompletionQueue.OutOfMemoryErrorCode;
+            };
             host.RecordCommandProcessorWrite(label, BitConverter.GetBytes(0xFA11ED01u), "WRITE_DATA");
             var started = Environment.TickCount64;
-            var reader = Task.Run(() => host.CopyGuestMemory(destination, label, 4));
-            reader.Wait(10_000);
+            reader = Task.Run(() => host.CopyGuestMemory(destination, label, 4));
+            Assert.True(committed.Wait(5000), "the failing submission was not committed");
+            Task.Run(() => host.Completions.RecordFinished(
+                failing, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory")).Wait();
+            readerReturned = reader.Wait(10_000);
             elapsed = Environment.TickCount64 - started;
-            host.Completions.SignalCeilingForTest = null;
-            Assert.True(reader.Wait(10_000), "the reader did not return once the serial was signalled");
+            Assert.True(readerReturned, "the reader did not return once the failure was recorded");
         }
         finally
         {
-            host.Completions.SignalCeilingForTest = null;
-            host.SubmissionFailedForTest = null;
-            rig.Drain();
+            host.SubmissionFailureInjection = null;
+            if (LetGoOfAStuckReader(host, reader) && readerReturned)
+            {
+                rig.Drain();
+            }
+
             host.ErrorLines = savedErrors;
         }
 

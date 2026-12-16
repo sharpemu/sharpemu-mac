@@ -100,7 +100,6 @@ internal sealed partial class MetalRenderHost :
     // can reach. A recorded but unsubmitted command buffer cannot advance it.
     private ulong _submittedSerial;
     private long _failedSubmissions;
-    private long _reportedFailedSubmissions;
     private double _gpuBusySeconds;
     private long _gpuBusySamples;
     private ulong _submissionSerial;
@@ -1099,14 +1098,13 @@ internal sealed partial class MetalRenderHost :
 
         if (status == CommandBufferStatusError)
         {
-            Interlocked.Increment(ref _failedSubmissions);
+            // Without the handler this sampling stands in for it: the failure goes the handler's one way
+            // (MetalCompletionQueue.RecordFinished), which releases the serial's completion work and hands the
+            // failure to ActOnSubmissionFailures (counted, reported, out-of-memory recovery).
             var error = MetalNative.Send(buffer, MetalNative.Selector("error"));
-            // Each one, not the first: a GPU error discards innocent buffers along with the one
-            // that caused it, and the first to be sampled is rarely the cause.
-            if (Interlocked.Increment(ref _reportedFailedSubmissions) <= 32)
-                Console.Error.WriteLine(
-                    $"[METAL-V2][WARN] A Metal submission failed and will never signal its serial: serial={serial} " +
-                    $"completed={CompletedSerial} {MetalNative.DescribeError(error)}{DescribeEncoderStatus(error)}");
+            var code = error == 0 ? 0 : (long)MetalNative.Send(error, MetalNative.Selector("code"));
+            _completions.RecordFinished(
+                serial, code == 0 ? -1 : code, $"{MetalNative.DescribeError(error)}{DescribeEncoderStatus(error)}");
             OcclusionAuditResolve(serial, false);
             PassProfileResolve(serial, false, 0);
             return;
