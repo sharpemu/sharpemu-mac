@@ -14,7 +14,7 @@ namespace SharpEmu.Platform.MacOS.Windowing;
 /// get their own press and release. Events without device bits (synthesised by some tools) fall back to the
 /// device-independent flag of the family.
 /// </summary>
-internal static class MacModifierKeys
+internal static partial class MacModifierKeys
 {
     // NSEventModifierFlags (device independent).
     internal const ulong FlagCapsLock = 1 << 16;
@@ -66,6 +66,70 @@ internal static class MacModifierKeys
     }
 
     internal static bool IsCapsLock(ushort keyCode) => keyCode == MacVirtualKeyCode.CapsLock;
+
+    /// <summary>Every held modifier key, left before right (Caps Lock is a lock, see <see cref="MacCapsLockPulse"/>).</summary>
+    internal static ReadOnlySpan<ushort> HeldModifierKeyCodes =>
+    [
+        MacVirtualKeyCode.Shift, MacVirtualKeyCode.RightShift,
+        MacVirtualKeyCode.Control, MacVirtualKeyCode.RightControl,
+        MacVirtualKeyCode.Option, MacVirtualKeyCode.RightOption,
+        MacVirtualKeyCode.Command, MacVirtualKeyCode.RightCommand,
+    ];
+
+    /// <summary>
+    /// Whether <paramref name="modifierFlags"/> (a state, not an event) hold the modifier <paramref name="keyCode"/>:
+    /// its device bit, or with no device bits for its family the family flag, which then counts as the left key only.
+    /// </summary>
+    internal static bool IsHeld(ushort keyCode, ulong modifierFlags)
+    {
+        if (Masks(keyCode) is not { } masks)
+        {
+            return false;
+        }
+
+        return (modifierFlags & masks.FamilyDevices) != 0
+            ? (modifierFlags & masks.Device) != 0
+            : (modifierFlags & masks.Family) != 0 && (masks.Device & LeftDevices) != 0;
+    }
+
+    private const ulong LeftDevices = DeviceLeftShift | DeviceLeftControl | DeviceLeftOption | DeviceLeftCommand;
+
+    // kCGEventSourceStateCombinedSessionState: every source of the login session, what AppKit's events report.
+    private const int CombinedSessionState = 0;
+
+    [LibraryImport(MacObjC.CoreGraphicsFramework)]
+    private static partial ulong CGEventSourceFlagsState(int stateId);
+
+    /// <summary>The modifier flags held now, device bits included, read from the window server (nothing is grabbed).</summary>
+    internal static ulong CurrentFlags() => CGEventSourceFlagsState(CombinedSessionState);
+}
+
+/// <summary>
+/// The window's focus as the guest's keyboard sees it. Losing it releases every key (keys let go in another window send
+/// this one no key-up). AppKit sends no flags-changed event for a modifier that is already down when focus returns, so
+/// gaining it presses the modifiers the window server reports held at that moment; their release then arrives as the
+/// usual flags-changed event.
+/// </summary>
+internal static class MacFocusInput
+{
+    /// <summary>The window became or stopped being the key window; <paramref name="modifierFlags"/> are held now.</summary>
+    internal static void Changed(bool focused, ulong modifierFlags)
+    {
+        HostWindowInput.SetFocused(focused);
+        if (!focused)
+        {
+            return;
+        }
+
+        foreach (var keyCode in MacModifierKeys.HeldModifierKeyCodes)
+        {
+            if (MacModifierKeys.IsHeld(keyCode, modifierFlags) &&
+                MacKeyMap.TryMapVirtualKey(keyCode, out var virtualKey))
+            {
+                HostWindowInput.SetKey(virtualKey, true);
+            }
+        }
+    }
 }
 
 /// <summary>

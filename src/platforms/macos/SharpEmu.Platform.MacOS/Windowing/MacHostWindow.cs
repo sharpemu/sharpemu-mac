@@ -583,7 +583,7 @@ public sealed class MacHostWindow : IMetalHostWindow
         {
             _focused = focused;
             UpdateCursorVisibility();
-            HostWindowInput.SetFocused(focused);
+            MacFocusInput.Changed(focused, focused ? MacModifierKeys.CurrentFlags() : 0);
         }
 
         var nativeFullscreen = (MacObjC.SendUInt(_window, MacObjC.Selector("styleMask")) & StyleFullScreen) != 0;
