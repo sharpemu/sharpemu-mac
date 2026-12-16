@@ -25,6 +25,35 @@ public sealed partial class Gen5MslPixelInputTests
         AssertCompiles(shader);
     }
 
+    // Upstream's refusals in last provoking vertex mode (Gen5SpirvTranslator.Interpolation.cs:81): any other V_INTERP_MOV
+    // of a FLAT_SHADE slot (P0, P20) would need the flat slot's vertex values, whose order is not defined there, so the
+    // shader is refused instead of reading the first vertex.
+    [Theory]
+    [InlineData(2u, true)]
+    [InlineData(2u, false)]
+    [InlineData(1u, true)]
+    [InlineData(1u, false)]
+    public void LastProvokingVertex_AFlatSlotsOtherMovesAreRefused(uint selector, bool supportsPerVertex)
+    {
+        var failure = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => Compile(
+            [Interp(4, 2, 1, 0, selector), .. ExportAndEnd(4, 4, 4, 4)], PerspCenter,
+            cntl: [0, 0x401], supportsPerVertex: supportsPerVertex, provokingVertexLast: true));
+        Assert.Contains("last provoking vertex mode", failure.Message, StringComparison.Ordinal);
+    }
+
+    // The rule is only for flat slots in last-vertex mode: a smooth slot's P10 stays a vertex difference, and with the
+    // first vertex provoking a flat slot's P10 keeps its per-vertex read.
+    [Theory]
+    [InlineData(0x1u, true)]
+    [InlineData(0x401u, false)]
+    public void LastProvokingVertex_OnlyAFlatSlotInLastVertexModeReadsTheFlatInput(uint cntl, bool provokingVertexLast)
+    {
+        var shader = Compile([Interp(4, 2, 1, 0, 0), .. ExportAndEnd(4, 4, 4, 4)], PerspCenter,
+            cntl: [0, cntl], supportsPerVertex: true, provokingVertexLast: provokingVertexLast);
+        Assert.True(shader.UsesPerVertexInputs);
+        AssertCompiles(shader);
+    }
+
     // PERSP_SAMPLE (bit 0) and LINEAR_SAMPLE (bit 4) are sample-rate locations: unless the draw shades once per pixel
     // they take Metal's sample qualifiers (the sample id upstream reads); once per pixel they read the pixel centre and
     // no sample qualifier makes Metal shade per sample. PERSP_CENTER (bit 1) is never sample rate.

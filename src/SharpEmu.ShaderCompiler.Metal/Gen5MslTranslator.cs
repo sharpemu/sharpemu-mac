@@ -728,6 +728,12 @@ public static partial class Gen5MslTranslator
                         error = $"no manual interpolation plan: {failure}";
                         return false;
                     }
+
+                    if (ProvokingVertexLastFailure() is { } provokingFailure)
+                    {
+                        error = provokingFailure;
+                        return false;
+                    }
                 }
 
                 if (_stage == Gen5MslStage.Mesh)
