@@ -33,6 +33,10 @@ public sealed class MetalImagePackedExecutionTests(ITestOutputHelper output)
     [InlineData("ImageLoadPck", 69u, 113u, 8u, "0100020003000400", 2u)]
     [InlineData("ImageLoadPck", 75u, 123u, 16u, "01000000020000000300000004000000", 10u)] // 32_32_32_32 UINT
     [InlineData("ImageLoadPck", 77u, 125u, 16u, "0000803F000000C00000C07F01000080", 15u)] // 32_32_32_32 FLOAT
+    // 10_11_11 FLOAT (AMD names fields MSB first: R bits 0-10, G 11-21, B 22-31, the host RG11B10Float): 1.0 (0x3C0), +inf (0x7C0), +inf (10-bit 0x3E0); a denormal
+    // (0x01F), 2^-13 (0x080) and the smallest 10-bit denormal (0x001).
+    [InlineData("ImageLoadPck", 36u, 92u, 4u, "C0033EF8", 1u)]
+    [InlineData("ImageLoadPck", 36u, 92u, 4u, "1F004400", 1u)]
     [InlineData("ImageLoadMipPck", 56u, 70u, 4u, "1280FE01", 1u)]
     [InlineData("ImageLoadMipPckSgn", 1u, 10u, 1u, "80", 1u)]
     public void PackedLoadReturnsTheTexelBits(string opcode, uint unifiedFormat, uint pixelFormat,
@@ -91,6 +95,8 @@ public sealed class MetalImagePackedExecutionTests(ITestOutputHelper output)
     [InlineData("ImageStorePck", 69u, 113u, 8u, 3u, new uint[] { 0x00020001, 0x00040003 })]
     [InlineData("ImageStorePck", 75u, 123u, 16u, 5u, new uint[] { 7, 9 })]
     [InlineData("ImageStorePck", 77u, 125u, 16u, 15u, new uint[] { 0x3F800000, 0xC0000000, 0x7FC00000, 0x80000001 })]
+    [InlineData("ImageStorePck", 36u, 92u, 4u, 1u, new uint[] { 0xF83E03C0 })]
+    [InlineData("ImageStorePck", 36u, 92u, 4u, 1u, new uint[] { 0x0044001F })]
     [InlineData("ImageStoreMipPck", 56u, 70u, 4u, 1u, new uint[] { 0x80FF0001 })]
     public void PackedStoreWritesTheTexelBits(string opcode, uint unifiedFormat, uint pixelFormat,
         uint bytesPerPixel, uint dmask, uint[] data)
