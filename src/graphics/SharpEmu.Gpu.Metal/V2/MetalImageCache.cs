@@ -44,6 +44,16 @@ internal interface IMetalImageCacheOwner
     // Whether any such store is still to land: the one read a bind pays while none is.
     bool HasPendingCompletionStores => false;
 
+    // Whether a GPU write recorded ahead of now and held to an encoder boundary or the commit - a command-processor copy,
+    // a guest fill the open pass holds - lands in these guest bytes (MetalImageCache.OrderWindowViewAfterHeldWrites).
+    // With nothing held this is a count read.
+    bool HeldWritesTouch(ulong address, ulong size) => false;
+
+    // A window view is bound over a held write that did not land ahead of it: an error line and a counter.
+    void NoteWindowViewOverHeldWrite(ulong address, ulong size)
+    {
+    }
+
     // The same, for a transfer that reads or writes only these textures (zero for an
     // unused one). A clear still waiting for its pass has to land before the transfer
     // only when the transfer touches the cleared texture; every other one keeps waiting.
@@ -1622,6 +1632,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// </summary>
     public bool StampHoldsUnlocked(in TextureMemoStamp stamp, bool imageSetUnchanged) =>
         Volatile.Read(ref stamp.Image.BindingVersion) == stamp.ImageVersion &&
+        !WindowViewOwesHeldWrites(stamp.Image) &&
         stamp.StencilOwners == Volatile.Read(ref _stencilOwnersVersion) &&
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
@@ -1637,6 +1648,33 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
         _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions;
+
+    /// <summary>
+    /// A window view reads (or a storage binding of one writes) guest memory in place, so guest memory is never newer
+    /// than it (MetalCachedImage.MarkCpuDirty) and a write into its bytes leaves nothing to reload. A GPU write recorded
+    /// ahead of the bind and held to an encoder boundary or the commit - a command-processor copy (EncodeOrderedCopies),
+    /// a guest fill the open pass holds - is not in guest memory yet when the bound draw or dispatch runs, though, and on
+    /// the PS5 (upstream stores a command-processor write at its packet) every later reader sees it. So the bind lands
+    /// those writes first, as a buffer binding over them does (OrderAfterDeferredCopies). False when one would still
+    /// land after the bind: the caller does the full acquire, which lands it. With nothing held: a count read.
+    /// </summary>
+    private bool WindowViewOwesHeldWrites(MetalCachedImage image) =>
+        image.IsWindowLinearView && _owner.HeldWritesTouch(image.Description.Data.Address, image.Description.Data.Size);
+
+    private void OrderWindowViewAfterHeldWrites(MetalCachedImage image)
+    {
+        if (!WindowViewOwesHeldWrites(image))
+        {
+            return;
+        }
+
+        ref readonly var data = ref image.Description.Data;
+        _owner.LandHeldCopies(data.Address, data.Size);
+        if (_owner.HeldWritesTouch(data.Address, data.Size))
+        {
+            _owner.NoteWindowViewOverHeldWrite(data.Address, data.Size);
+        }
+    }
 
     private nint AcquireTextureViewLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ulong resourceId)
     {
@@ -1662,6 +1700,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             EnsureSparseBacked(image);
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "storage");
+            OrderWindowViewAfterHeldWrites(image);
             RefreshFromGuest(image);
             // Read or written is not known here: counted as a read (conservative), and as a write of unknown extent.
             NoteRefusedRead(
@@ -1698,6 +1737,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false, role: "texture");
+            OrderWindowViewAfterHeldWrites(image);
             RefreshFromGuest(image);
             NoteRefusedSampled(image, request.View.BaseLayer, request.View.LayerCount);
             image.Uses.Texture = true;
@@ -1783,7 +1823,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.BindingVersion != stamp.ImageVersion || _stencilOwnersVersion != stamp.StencilOwners ||
             (stamp.Others is not null && AliasVersion(image, stamp.Others) != stamp.OthersVersion) ||
             !SampledDepthClearStampHolds(stamp.DepthClears) ||
-            _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions)
+            _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ||
+            WindowViewOwesHeldWrites(image))
         {
             return false;
         }

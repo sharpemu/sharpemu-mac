@@ -466,6 +466,23 @@ internal sealed partial class MetalRenderHost :
         return _commandBuffer;
     }
 
+    bool IMetalImageCacheOwner.HeldWritesTouch(ulong address, ulong size) =>
+        (_deferredLabelCopies.Count != 0 && DeferredLabelCopiesTouch(address, size)) || DeferredFillsOver(address, size);
+
+    private long _windowViewOrderFailures;
+
+    /// <summary>Window views bound over a held GPU write that did not land ahead of the bind.</summary>
+    internal long TakeWindowViewOrderFailures() => Interlocked.Exchange(ref _windowViewOrderFailures, 0);
+
+    void IMetalImageCacheOwner.NoteWindowViewOverHeldWrite(ulong address, ulong size)
+    {
+        Interlocked.Increment(ref _windowViewOrderFailures);
+        Console.Error.WriteLine(
+            $"[METAL-V2][ERROR] A texture that reads guest memory in place was bound before a held GPU write into its " +
+            $"bytes landed, so it reads the bytes from before the write: range=0x{address:X16}+0x{size:X} " +
+            $"held_copies={_deferredLabelCopies.Count} held_fills={_deferredFills.Count} serial={_submissionSerial}.");
+    }
+
     // Everything the cache and the transfers encode needs the encoders closed first.
     void IMetalImageCacheOwner.LandHeldCopies(ulong address, ulong size)
     {
