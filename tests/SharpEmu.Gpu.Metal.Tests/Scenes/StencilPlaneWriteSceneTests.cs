@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 using Xunit.Abstractions;
@@ -57,6 +58,17 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         pm4.Event(ScenePm4.EventCsPartialFlush);
     }
 
+    private SceneRig? CreateRig(bool gpuLabels)
+    {
+        var rig = CreateRig();
+        if (rig is not null)
+        {
+            rig.Host.GpuTimedLabels = gpuLabels;
+        }
+
+        return rig;
+    }
+
     private static DepthRig NewRig(SceneRig rig)
     {
         var d = new DepthRig(rig, Size, Size, zFormat: 3, stencil: true);
@@ -68,14 +80,22 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
 
     // (a) The stencil pass's plane is still owed to guest memory when the write lands: it goes out before the write, so
     // the write's bytes are what guest memory holds after the next sync point, and the pass's stencil everywhere else.
+    // gpuLabels false: the command processor's store is not encoded on the GPU but stored by the CPU when the submission
+    // completes (MetalCommandStream.RecordCommandProcessorWrite's completion path: GPU labels off, an ordered write while
+    // earlier host labels are owed, no window, no staging), the path the frame-overlap probe and SHARPEMU_METAL_V2_GPU_LABELS=0
+    // take.
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void AWriteIntoAPlaneAStencilPassStillOwesIsWhatGuestMemoryKeeps(bool compute, bool laterSubmission)
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    public void AWriteIntoAPlaneAStencilPassStillOwesIsWhatGuestMemoryKeeps(bool compute, bool laterSubmission, bool gpuLabels)
     {
-        using var rig = CreateRig();
+        using var rig = CreateRig(gpuLabels);
         if (rig is null) return;
         var cache = rig.Host.ImageCache;
         var d = NewRig(rig);
@@ -117,12 +137,15 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
     // (b) A stencil test after the write reads the write's bytes: the plane in the texture went stale with the write.
     // The pass is in the same submission as the write, in an earlier one, or already published at a sync point.
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public void AStencilTestAfterAWriteIntoThePlaneReadsTheWrite(int passBefore)
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    public void AStencilTestAfterAWriteIntoThePlaneReadsTheWrite(int passBefore, bool gpuLabels)
     {
-        using var rig = CreateRig();
+        using var rig = CreateRig(gpuLabels);
         if (rig is null) return;
         var d = NewRig(rig);
         if (passBefore == 0)
@@ -153,10 +176,12 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
 
     // The pending stencil cannot be published before the write (its writeback records nothing): it is dropped, counted,
     // and no writeback puts it over the write later.
-    [Fact]
-    public void AWriteIntoAPlaneWhosePublishRecordsNothingDropsThePendingStencil()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWriteIntoAPlaneWhosePublishRecordsNothingDropsThePendingStencil(bool gpuLabels)
     {
-        using var rig = CreateRig();
+        using var rig = CreateRig(gpuLabels);
         if (rig is null) return;
         var cache = rig.Host.ImageCache;
         var d = NewRig(rig);
@@ -183,10 +208,12 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
 
     // (c) Nothing owed: the pass's stencil already went out at a sync point. The write is not published over, no
     // writeback is counted for it, and a depth-only bind after it does not put the older stencil back.
-    [Fact]
-    public void AWriteIntoAPlaneNothingOwesIsLeftAlone()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWriteIntoAPlaneNothingOwesIsLeftAlone(bool gpuLabels)
     {
-        using var rig = CreateRig();
+        using var rig = CreateRig(gpuLabels);
         if (rig is null) return;
         var cache = rig.Host.ImageCache;
         var d = NewRig(rig);
@@ -212,5 +239,53 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         Assert.Equal(0L, cache.TakeStencilPlaneWritePublishes());
         Assert.Equal(0L, cache.TakeStencilPlaneWritesUnordered());
         Assert.Equal(1L, cache.TakeStencilPlanesOverwritten());
+    }
+
+    // A posted word copy into a plane, taken as a host store on an idle GPU (MetalRenderHost.PostedWordCopy.cs): while the
+    // depth image owes the plane the store is refused (left to its dispatch, which publishes first) and no byte changes;
+    // once nothing is owed it is stored, and a stencil test after it reads the stored bytes.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void APostedWordCopyIntoAPlaneIsStoredOnlyWhenNothingIsOwedAndIsReadByTheNextStencilTest(bool owed)
+    {
+        var saved = MetalRenderHost.PostedWordCopyHostStore;
+        MetalRenderHost.PostedWordCopyHostStore = true;
+        try
+        {
+            using var rig = CreateRig();
+            if (rig is null) return;
+            var d = NewRig(rig);
+            var word = Written * 0x0101_0101u;
+            var source = rig.Memory.Upload<uint>([word, word, word, word]);
+            var pass = new ScenePm4();
+            FillStencil(d, pass, Passed);
+            rig.Submit(pass);
+            if (!owed)
+            {
+                _ = rig.Read<float>(d.Depth, 1);
+            }
+
+            rig.Drain();
+            var stored = ((IRenderHost)rig.Host).TryPostWordCopy(d.Stencil, source, 4, 4);
+            var raw = rig.Memory.ReadRaw(d.Stencil, 16);
+            var stencil = d.QueueStencilReadback();
+            rig.Submit(d.Pm4);
+            var values = stencil();
+            var bytes = rig.Read(d.Stencil, PlaneBytes);
+            Assert.Empty(rig.Fatals);
+            var expected = stored ? 16 : 0;
+            Assert.Equal(expected, raw.Count(Written));
+            var histogram = string.Join(' ', values.GroupBy(value => value).Select(group => $"{group.Key:X2}x{group.Count()}"));
+            Assert.True(values.Count(value => value == Written) == expected, histogram);
+            Assert.Equal(Texels - expected, values.Count(value => value == Passed));
+            Assert.Equal(expected, bytes.AsSpan(0, 16).Count(Written));
+            Assert.Equal(Texels - expected, bytes.AsSpan(0, Texels).Count(Passed));
+            Assert.Equal(!owed, stored);
+        }
+        finally
+        {
+            MetalRenderHost.PostedWordCopyHostStore = saved;
+        }
     }
 }

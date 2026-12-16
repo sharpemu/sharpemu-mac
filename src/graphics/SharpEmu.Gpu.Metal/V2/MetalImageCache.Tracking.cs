@@ -518,9 +518,14 @@ internal sealed partial class MetalImageCache
 
         StagedRanges?.OnHostWrite(address, size);
         var backed = _guestMemory.IsBacked(address, size);
+        var planes = MayHaveStencilPlane(address, size);
         using var held = _lock.Hold();
         ForgetHtileWordsLocked(address, size);
         InvalidatePreciseWrite(address, size, backed);
+        if (planes)
+        {
+            NoteStencilPlanesCpuWrittenLocked(address, size);
+        }
     }
 
     // A write of known bytes through the backing never meets the page watch, so the

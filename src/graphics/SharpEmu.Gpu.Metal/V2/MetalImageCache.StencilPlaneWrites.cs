@@ -42,6 +42,11 @@ internal sealed partial class MetalImageCache
     /// <summary>Pending stencil planes a write could not publish first (the writeback recorded nothing); dropped.</summary>
     public long TakeStencilPlaneWritePublishesFailed() => Interlocked.Exchange(ref _stencilPlaneWritePublishesFailed, 0);
 
+    private long _stencilPlaneCpuStoresOverOwed;
+
+    /// <summary>CPU stores into a plane whose depth image still owed it when they landed: that stencil is dropped.</summary>
+    public long TakeStencilPlaneCpuStoresOverOwed() => Interlocked.Exchange(ref _stencilPlaneCpuStoresOverOwed, 0);
+
     // Caller holds the lock.
     private void RebuildStencilPlaneSpansLocked()
     {
@@ -163,6 +168,46 @@ internal sealed partial class MetalImageCache
 
             MarkStencilPlaneOverwrittenLocked(depth);
         }
+    }
+
+    // A store the CPU makes into the range: a command-processor write landed by its completion (its publish was recorded
+    // with the write, PublishStencilPlanesUnderGpuWrite), a posted or host store, a guest store. Upstream's plane record is
+    // an image like any other there (InvalidateAliases -> InvalidateCpuWrite: CPU-dirty, GPU ownership dropped), so the next
+    // stencil bind uploads the plane: here the plane goes stale. A plane still owed at that point (a stencil pass recorded
+    // after the write, before its completion; a guest store whose publish fell back) loses that stencil, as upstream's
+    // record does; counted. Caller holds the lock.
+    private void NoteStencilPlanesCpuWrittenLocked(ulong address, ulong size)
+    {
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (_slots.TryGet(ownerIdentifier) is not { } depth || !depth.Description.HasStencil ||
+                !GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, address, size))
+            {
+                continue;
+            }
+
+            if (OwesStencilPlane(depth))
+            {
+                Interlocked.Increment(ref _stencilPlaneCpuStoresOverOwed);
+            }
+
+            MarkStencilPlaneOverwrittenLocked(depth);
+        }
+    }
+
+    // Whether a depth image owes guest memory the stencil of a plane over the range. Caller holds the lock.
+    private bool OwesStencilPlaneInRangeLocked(ulong address, ulong size)
+    {
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (_slots.TryGet(ownerIdentifier) is { } depth && depth.Description.HasStencil && OwesStencilPlane(depth) &&
+                GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, address, size))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // The texture holds stencil the guest wrote over since; a depth plane still owed stays owed.

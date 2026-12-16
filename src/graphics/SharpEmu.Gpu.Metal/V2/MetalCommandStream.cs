@@ -1595,6 +1595,10 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         Interlocked.Increment(ref _hostCommandProcessorWrites);
+        // A stencil plane a pass still owes guest memory goes out now: its writeback is recorded ahead of this completion,
+        // which runs once the GPU is past it, so the store lands over the published stencil; the store then marks the
+        // plane stale (InvalidateMemory, MetalImageCache.StencilPlaneWrites.cs).
+        _imageCache.PublishStencilPlanesUnderGpuWrite(address, (ulong)source.Length);
         var bytes = owned is not null && owned.Length == source.Length ? owned : source.ToArray();
         var landedKind = CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null;
         var lazy = RidesNextCommit(clock: false);
@@ -2755,7 +2759,10 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // measured at 9.5 fps against 24. The GPU writing the label where its packet sits
     // says the same thing and costs neither, which is why it is the default.
     // SHARPEMU_FRAME_OVERLAP_PROBE=1 forces host-landed labels: the probe publishes what completions land.
-    private static readonly bool GpuTimedLabels =
+    // Settable so tests run the completion-landed path without the environment variable.
+    internal bool GpuTimedLabels { get; set; } = GpuTimedLabelsDefault;
+
+    private static readonly bool GpuTimedLabelsDefault =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_GPU_LABELS") != "0" &&
         !SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapProbe.Enabled;
 

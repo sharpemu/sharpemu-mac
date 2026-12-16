@@ -2436,24 +2436,36 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public bool MayOwn(ulong address, ulong size) =>
         IsValidRange(address, size) && _pageOwners.MayHaveOwners(address, size);
 
+    // A depth image that owes guest memory the stencil a pass wrote owns its plane's bytes too (the page index holds the
+    // depth plane only): a host store or fill there must not land before that stencil is published.
     /// <summary>True while a GPU-modified image owns bytes in the range.</summary>
     public bool HasGpuModifiedImageBytes(ulong address, ulong size)
     {
-        if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size))
+        if (!IsValidRange(address, size))
+        {
+            return false;
+        }
+
+        var pages = _pageOwners.MayHaveOwners(address, size);
+        var planes = MayHaveStencilPlane(address, size);
+        if (!pages && !planes)
         {
             return false;
         }
 
         using var held = _lock.Hold();
-        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
+        if (pages)
         {
-            if (_slots.TryGet(imageIdentifier) is { } image && image.GpuOverlaps(address, size))
+            foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
             {
-                return true;
+                if (_slots.TryGet(imageIdentifier) is { } image && image.GpuOverlaps(address, size))
+                {
+                    return true;
+                }
             }
         }
 
-        return false;
+        return planes && OwesStencilPlaneInRangeLocked(address, size);
     }
 
     /// <summary>
