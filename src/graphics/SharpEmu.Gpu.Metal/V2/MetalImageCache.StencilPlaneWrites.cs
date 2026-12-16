@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 
 namespace SharpEmu.Gpu.Metal.V2;
@@ -193,6 +194,52 @@ internal sealed partial class MetalImageCache
 
             MarkStencilPlaneOverwrittenLocked(depth);
         }
+    }
+
+    // A bind that uses stencil claims its plane. Upstream has one record per plane, which AssociateStencilRange
+    // re-associates with whichever depth image binds it, so only the last binder's stencil is ever owed and the next bind
+    // sees it. Metal keeps the plane in each depth texture: another depth image whose plane covers the same bytes and that
+    // still holds it claimed (it bound with stencil after this image last did) publishes what it owes now, ahead of this
+    // bind and of any later write, and goes stale (it reloads at its own next stencil bind); this image then reloads its
+    // plane from guest memory (SynchronizeStencilPlanes, StencilPlaneStale). So two images never owe the same bytes, and
+    // a writeback cannot put an older pass's stencil over a newer one's. Caller holds the lock.
+    private void ClaimSharedStencilPlaneLocked(ResourceSlotIdentifier imageIdentifier, MetalCachedImage image)
+    {
+        if (Volatile.Read(ref _stencilPlaneSpans).Length < 2)
+        {
+            return;
+        }
+
+        var stencil = image.Description.Stencil;
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (ownerIdentifier == imageIdentifier || _slots.TryGet(ownerIdentifier) is not { } other ||
+                !other.Description.HasStencil || other.StencilPlaneStale || other.StencilPlaneUnclaimed ||
+                !GuestRangeOverlap.Bytes(other.Description.Stencil.Address, other.Description.Stencil.Size, stencil.Address, stencil.Size))
+            {
+                continue;
+            }
+
+            if (other.IsGpuModified && WriteBackToGuest(other, MetalWritebackCause.ImageOverlap) != MetalWritebackOutcome.Failed)
+            {
+                _stencilPlanePublishes++;
+            }
+
+            other.StencilPlaneStale = true;
+            image.StencilPlaneStale = true;
+            _sharedStencilPlaneClaims++;
+        }
+    }
+
+    private long _sharedStencilPlaneClaims;
+
+    /// <summary>Stencil binds that took a plane over from another depth image over the same bytes (both reload it).</summary>
+    public long TakeSharedStencilPlaneClaims()
+    {
+        using var held = _lock.Hold();
+        var claims = _sharedStencilPlaneClaims;
+        _sharedStencilPlaneClaims = 0;
+        return claims;
     }
 
     // Whether a depth image owes guest memory the stencil of a plane over the range. Caller holds the lock.

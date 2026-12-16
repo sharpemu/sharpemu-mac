@@ -1112,6 +1112,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         image.StencilPlaneUnclaimed = false;
+        ClaimSharedStencilPlaneLocked(imageIdentifier, image);
 
         // A depth image binds: an image that wrote its stencil bytes since hands them over,
         // on the device when it can (the depth plane stays as the texture holds it), and

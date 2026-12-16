@@ -30,13 +30,19 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         stream.Packet(ScenePm4.OpWriteData, [1u << 8, (uint)address, (uint)(address >> 32), .. words]);
 
     // A stencil pass: every texel's stencil becomes `value`, nothing else is written.
-    private static void FillStencil(DepthRig d, ScenePm4 pm4, byte value)
+    private static void FillStencil(DepthRig d, ScenePm4 pm4, byte value) => FillStencil(d, pm4, value, d.Depth);
+
+    // The same pass through another depth image at `depth` whose stencil plane is d's.
+    private static void FillStencil(DepthRig d, ScenePm4 pm4, byte value, ulong depth)
     {
-        var state = d.State().DepthControl(false, false, CompareFunc.Always, stencil: true, stencilFunc: CompareFunc.Always);
+        var state = DepthState(d, depth).DepthControl(false, false, CompareFunc.Always, stencil: true, stencilFunc: CompareFunc.Always);
         DepthSceneTests.SetStencil(state, new StencilFace(0, 3, 3, Ref: value));
         state.Context[Cx.CbTargetMask] = 0;
         d.Rig.DrawMesh(pm4, state, d.Full(0.5f, 0, 0, 0));
     }
+
+    private static SceneState DepthState(DepthRig d, ulong depth) =>
+        new SceneState(Size, Size).ColorTarget(0, d.Color, Size, Size).DepthTarget(depth, Size, Size, d.ZFormat, d.Stencil);
 
     // The write into the plane's first 16 bytes: a WRITE_DATA packet, or a compute shader's buffer atomic (64 threads add
     // one each to the plane's first word, which a written storage binding over the plane names).
@@ -239,6 +245,66 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         Assert.Equal(0L, cache.TakeStencilPlaneWritePublishes());
         Assert.Equal(0L, cache.TakeStencilPlaneWritesUnordered());
         Assert.Equal(1L, cache.TakeStencilPlanesOverwritten());
+    }
+
+    // Two depth images whose stencil planes are the same bytes (upstream: one plane record, AssociateStencilRange
+    // re-associates it with the depth image that binds it, so only the newest pass's stencil is ever owed). Each runs a
+    // stencil pass, the second one last; then a write covers part of the plane. The bytes the write does not cover are the
+    // newer pass's, whichever of the two images the cache lists first.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TwoDepthImagesOverOnePlaneLeaveTheNewerPassesStencilAroundAWrite(bool otherFirst)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var d = NewRig(rig);
+        var other = rig.Memory.Allocate(0x100000, 0x10000);
+        var (first, second) = otherFirst ? (other, d.Depth) : (d.Depth, other);
+        const byte Newer = 0x22;
+        FillStencil(d, d.Pm4, Passed, first);
+        FillStencil(d, d.Pm4, Newer, second);
+        WriteIntoPlane(rig, d.Pm4, d.Stencil, compute: false);
+        rig.Submit(d.Pm4);
+
+        _ = rig.Read<float>(d.Depth, 1);
+        _ = rig.Read<float>(other, 1);
+        var bytes = rig.Read(d.Stencil, PlaneBytes);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(16, bytes.AsSpan(0, 16).Count(Written));
+        Assert.Equal(Texels - 16, bytes.AsSpan(16, Texels - 16).Count(Newer));
+    }
+
+    // The older pass's image binds its plane again after the other image's pass: a stencil test there reads the newer
+    // stencil (upstream refreshes the re-associated plane record), whether that pass was published at a sync point or not.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADepthImageReadsTheStencilAnotherImageWroteIntoTheSamePlane(bool syncBetween)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var d = NewRig(rig);
+        var other = rig.Memory.Allocate(0x100000, 0x10000);
+        const byte Newer = 0x22;
+        var first = new ScenePm4();
+        FillStencil(d, first, Passed);
+        rig.Submit(first);
+        if (syncBetween)
+        {
+            _ = rig.Read<float>(d.Depth, 1);
+        }
+
+        var pm4 = new ScenePm4();
+        FillStencil(d, pm4, Newer, other);
+        rig.Submit(pm4);
+        var stencil = d.QueueStencilReadback();
+        rig.Submit(d.Pm4);
+
+        var values = stencil();
+        Assert.Empty(rig.Fatals);
+        var histogram = string.Join(' ', values.GroupBy(value => value).Select(group => $"{group.Key:X2}x{group.Count()}"));
+        Assert.True(values.Count(value => value == Newer) == Texels, histogram);
     }
 
     // A posted word copy into a plane, taken as a host store on an idle GPU (MetalRenderHost.PostedWordCopy.cs): while the
