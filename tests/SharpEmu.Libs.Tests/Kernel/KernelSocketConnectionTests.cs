@@ -343,15 +343,11 @@ public sealed class KernelSocketConnectionTests
 
     private static async Task RunIsolatedWorker(string testName)
     {
-        var processPath = Environment.ProcessPath;
-        var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ??
-            (Path.GetFileNameWithoutExtension(processPath) == "dotnet" ? processPath : "dotnet");
-        // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta.
-        // The child is a whole `dotnet test` start-up; on a loaded CI runner that alone can
-        // take tens of seconds. A deadlock in the connect path never finishes at all.
-        var result = await Cpu.SpawnedProcess.RunAsync(dotnet!,
-            ["test", typeof(KernelSocketConnectionTests).Assembly.Location, "--filter",
-                $"FullyQualifiedName={typeof(KernelSocketConnectionTests).FullName}.{testName}"],
+        // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta. The child is
+        // `dotnet exec` of this assembly running the one method (IsolatedTestWorker); on a loaded CI
+        // runner the start-up alone can take seconds. A deadlock in the connect path never finishes at all.
+        var result = await Cpu.SpawnedProcess.RunAsync(IsolatedTestWorker.ResolveDotnetHost(),
+            IsolatedTestWorker.Arguments(typeof(KernelSocketConnectionTests), testName),
             new Dictionary<string, string?> { [WorkerVariable] = "1" }, TimeSpan.FromSeconds(300));
         Assert.True(result.Completed, $"The isolated connection test stalled.\n{result.Output}");
         Assert.True(result.ExitCode == 0, result.Output);

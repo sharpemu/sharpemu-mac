@@ -8,6 +8,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <IsPackable>false</IsPackable>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- IsolatedTestWorker.Main runs one test in a process of its own (`dotnet exec` of this assembly);
+         the test host never calls an entry point, so the SDK's empty generated one is not needed. -->
+    <OutputType>Exe</OutputType>
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
 
   <ItemGroup>
