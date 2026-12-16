@@ -213,8 +213,13 @@ internal sealed partial class MetalRenderHost
 
         var writes = DepthAttachmentWrites(in depth, request.View.BaseLayer);
         var writesDepth = writes && DepthPlaneWrites(in depth, request.View.BaseLayer);
+        // The stencil plane is claimed only by a bind that tests or writes stencil (upstream DepthTargetUse).
+        var state = depth.Target.State;
+        var usesStencil = state.StencilTestEnabled || state.StencilClearEnabled ||
+            (state.AttachmentWriteAspects(resolution.Format) & GpuImageAspect.StencilBit) != 0;
         var texture = _imageCache.AcquireDepthTargetView(
-            imageIdentifier, request with { Role = ImageRole.DepthTarget }, writes, writesDepth, deferRefresh: true);
+            imageIdentifier, request with { Role = ImageRole.DepthTarget }, writes, writesDepth, deferRefresh: true,
+            usesStencil: usesStencil);
         var layer = request.View.BaseLayer;
         if (resolution.HasHtile && resolution.DepthClearEnabled)
         {

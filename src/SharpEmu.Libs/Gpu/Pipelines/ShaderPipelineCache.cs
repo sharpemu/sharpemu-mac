@@ -1816,7 +1816,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             // targets, and every resolution hands back a request of several hundred bytes.
             Span<uint> boundSlots = stackalloc uint[(int)ContextRegisters.ColorTargetCount];
             Span<GpuExtent2D> boundExtents = stackalloc GpuExtent2D[(int)ContextRegisters.ColorTargetCount];
-            var boundCount = ResolveBoundSlots(context, boundSlots, boundExtents);
+            Span<ColorComponentMap> proxyMappings = stackalloc ColorComponentMap[(int)ContextRegisters.ColorTargetCount];
+            var boundCount = ResolveBoundSlots(context, boundSlots, boundExtents, proxyMappings, out var proxySlots);
             boundSlots = boundSlots[..boundCount];
             boundExtents = boundExtents[..boundCount];
             dropUnwritten = depthBound ||
@@ -1825,7 +1826,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             Span<byte> outputModes = stackalloc byte[PixelInputInfo.TargetCount];
             Span<ColorComponentMap> outputMappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
             pixelOutputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null,
-                boundSlots, outputModes, outputMappings);
+                boundSlots, outputModes, outputMappings, proxyMappings, proxySlots);
             pixelInfo = PixelStageInputResolver.Resolve(_context, pixelSource.Registered, shaderInterface, outputModes, outputMappings, inputCount,
                 depthAspectBound, stencilAspectBound, _pixelInputArrays, semantics: InputSemantics(pixelSource.Registered),
                 stencilBound: stencilAspectBound && shaderInterface.DepthShaderControl.StencilRefExportEnable &&
@@ -2109,7 +2110,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // attachments alike (RenderExecutor.DropUnwrittenColorTargets): unwrittenExportMasks is the
     // pixel program's export mask then, null otherwise.
     private Gen5PixelOutputBinding[] ResolveBoundTargets(ContextRegisters context, ReadOnlySpan<ColorComponentMap> targetExportMapping,
-        uint? unwrittenExportMasks, ReadOnlySpan<uint> boundSlots, Span<byte> outputModes, Span<ColorComponentMap> outputMappings)
+        uint? unwrittenExportMasks, ReadOnlySpan<uint> boundSlots, Span<byte> outputModes, Span<ColorComponentMap> outputMappings,
+        ReadOnlySpan<ColorComponentMap> proxyMappings, uint proxySlots)
     {
         var outputs = _boundOutputs;
         outputs.Clear();
@@ -2127,6 +2129,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             if (!_host.TryResolveColorOutput((uint)words.Layout, (uint)words.NumberType, (uint)words.Order, out var kind, out var mapping))
             {
                 throw GpuFatal.Fatal($"The color target format has no pixel output kind: slot={slot} layout={(uint)words.Layout} numberType={(uint)words.NumberType} order={(uint)words.Order}.");
+            }
+
+            // A packed proxy attachment takes the export in its own channel order (PackedColorTarget.TrySelect).
+            if ((proxySlots & (1u << (int)slot)) != 0)
+            {
+                mapping = new Gen5ColorComponentMapping(proxyMappings[(int)slot].Packed);
             }
 
             // A bound slot that no export reaches keeps its contents: its color write mask is zero.
@@ -2368,10 +2376,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     // The slots with a color target, and their extents, before any are dropped as unwritten.
-    // Each target is resolved here and nowhere else in the lookup.
-    private static int ResolveBoundSlots(ContextRegisters context, Span<uint> slots, Span<GpuExtent2D> extents)
+    // Each target is resolved here and nowhere else in the lookup. A target the host cannot render in its own format
+    // takes a packed proxy, or is left unbound, exactly as the attachments do (PackedColorTarget.TrySelect, upstream's
+    // ResolveBoundTargets; RenderExecutor.TryResolveColorTarget): proxySlots marks the slots whose export mapping is the
+    // proxy's (proxyMappings).
+    private int ResolveBoundSlots(ContextRegisters context, Span<uint> slots, Span<GpuExtent2D> extents,
+        Span<ColorComponentMap> proxyMappings, out uint proxySlots)
     {
         var count = 0;
+        proxySlots = 0;
         for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
         {
             if (slot != 0 && (context.RenderTargetMaskForSlot(slot) == 0 || context.ColorTargets[slot].BaseAddress == 0))
@@ -2379,9 +2392,16 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 continue;
             }
 
-            if (ColorTargetResolver.Resolve(context, slot, 0, ignoreTargetMask: false, out _) is not { } resolution)
+            if (ColorTargetResolver.Resolve(context, slot, 0, ignoreTargetMask: false, out _) is not { } resolution ||
+                !PackedColorTarget.TrySelect(ref resolution, _host.ColorTargetFormatSupport))
             {
                 continue;
+            }
+
+            if (resolution.Proxy.HasValue)
+            {
+                proxySlots |= 1u << (int)slot;
+                proxyMappings[(int)slot] = resolution.ExportMapping;
             }
 
             slots[count] = slot;
