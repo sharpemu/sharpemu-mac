@@ -226,7 +226,9 @@ public sealed partial class MetalImageTransferTests(ITestOutputHelper output)
                 for (var column = 0; column < width; column++)
                 {
                     uint value = values[layer, row, column];
-                    Assert.Equal(BitConverter.SingleToUInt32Bits(value * (1.0f / 65535.0f)),
+                    // code / 65535 rounded once (DepthWidenToFloat32IsCorrectlyRoundedForEveryCode), not the
+                    // product with the float reciprocal, which is 1 ulp off for 512 codes.
+                    Assert.Equal(BitConverter.SingleToUInt32Bits((float)(value / 65535.0)),
                         BitConverter.ToUInt32(wideBytes, layer * 2048 + row * 160 + column * 4));
                     Assert.Equal(value, BitConverter.ToUInt16(narrowBytes, layer * 1024 + row * 80 + column * 2));
                 }

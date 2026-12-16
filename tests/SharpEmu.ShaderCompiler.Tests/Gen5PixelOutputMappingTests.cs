@@ -198,8 +198,8 @@ public sealed class Gen5PixelOutputMappingTests
     // 16-bit values (an engine packs integer bits into a UNORM16 target this way).
     [Theory]
     [InlineData(Gen5ColorExportFormat.Fp16Abgr, 62u, "(float)as_type<half2>(v1)[1]")]
-    [InlineData(Gen5ColorExportFormat.Unorm16Abgr, 61u, "(float(as_type<ushort2>(v1)[1]) * (1.0f / 65535.0f))")]
-    [InlineData(Gen5ColorExportFormat.Snorm16Abgr, 60u, "max(float(as_type<short2>(v1)[1]) * (1.0f / 32767.0f), -1.0f)")]
+    [InlineData(Gen5ColorExportFormat.Unorm16Abgr, 61u, "as_type<float>(sharpemu_norm_decode_magnitude(uint(as_type<ushort2>(v1)[1]), 16u))")]
+    [InlineData(Gen5ColorExportFormat.Snorm16Abgr, 60u, "as_type<float>(sharpemu_norm_decode_magnitude(min(uint(abs(int(as_type<short2>(v1)[1]))), 32767u), 15u) | (int(as_type<short2>(v1)[1]) < 0 ? 0x80000000u : 0u))")]
     public void CompressedFloatExportUnpacksItsDeclaredFormat(Gen5ColorExportFormat format, uint unpack, string metalComponent)
     {
         var request = CompressedPixelRequest(Gen5PixelOutputKind.Float, 15, format);

@@ -321,6 +321,7 @@ internal static class StaticStageInputs
                 IsWave64 = statePrimitive.IsWave64,
                 Passthrough = statePrimitive.Passthrough,
                 AmplifiedVerticesOut = statePrimitive.AmplifiedVerticesOut,
+                ExportRingItemSize = shaderInterface.ExportRingItemSize & 0x7FFFu,
             }
             : null;
         var options = new StageCompileOptions

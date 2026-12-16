@@ -88,6 +88,32 @@ public sealed class Gen5MslPixelExportFormatTests(ITestOutputHelper output)
         }
     }
 
+    // A compressed UNORM16/SNORM16 export decodes each code at guest precision: code / 65535 (snorm: / 32767, -32768 and
+    // -32767 both -1) rounded once (upstream 3b5896ee4 LoadPackedNormExportComponent, SpirvNormalized.DecodeMagnitude),
+    // bit for bit on a float target. Codes 257 and 513 are among those the float reciprocal gets 1 ulp wrong.
+    [Theory]
+    [InlineData(Gen5ColorExportFormat.Unorm16Abgr, 0x01050101u, 0x80000003u)]
+    [InlineData(Gen5ColorExportFormat.Unorm16Abgr, 0xFFFFAAABu, 0x0000FEFFu)]
+    [InlineData(Gen5ColorExportFormat.Snorm16Abgr, 0xFDFF0201u, 0x80018000u)]
+    [InlineData(Gen5ColorExportFormat.Snorm16Abgr, 0x7FFF0601u, 0x0000FFFFu)]
+    public void NormalizedCompressedExportsDecodeAtGuestPrecision(Gen5ColorExportFormat format, uint x, uint y)
+    {
+        var texel = Render(Program([x, y, 0, 0], 0xF, Compressed),
+            [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float) { ExportFormat = format }],
+            MetalNative.Rgba32FloatPixelFormat);
+        if (texel is null) return;
+
+        uint[] codes = [x & 0xFFFF, x >> 16, y & 0xFFFF, y >> 16];
+        for (var component = 0; component < 4; component++)
+        {
+            var expected = format == Gen5ColorExportFormat.Unorm16Abgr
+                ? (float)(codes[component] / 65535.0)
+                : (float)Math.Max((short)codes[component] / 32767.0, -1.0);
+            Assert.True(F(expected) == texel[component],
+                $"code 0x{codes[component]:X4}: 0x{texel[component]:X8}, expected 0x{F(expected):X8}");
+        }
+    }
+
     [Theory]
     [InlineData(Gen5ColorExportFormat.Uint16Abgr, Gen5PixelOutputKind.Uint, 0x00020001u, 0xFFFF0003u, new uint[] { 1, 2, 3, 0xFFFF })]
     [InlineData(Gen5ColorExportFormat.Sint16Abgr, Gen5PixelOutputKind.Sint, 0xFFFE0005u, 0x80007FFFu,

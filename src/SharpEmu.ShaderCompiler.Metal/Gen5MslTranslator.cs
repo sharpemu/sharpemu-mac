@@ -24,7 +24,9 @@ internal enum Gen5MslPreludes
     ScalarConstants = 1 << 8,
     DecodedFormatLoads = 1 << 9,
     FormatFetch = 1 << 10,
-    All = (1 << 11) - 1,
+    // The exact normalized conversions (norm_prelude.msl) without the format tables; the format prelude carries them.
+    NormalizedConversions = 1 << 11,
+    All = (1 << 12) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -34,6 +36,10 @@ public static partial class Gen5MslTranslator
     /// Every helper block a module with <paramref name="preludes"/> carries, in emission
     /// order, without the per-request resource struct (no prelude refers to it).
     /// </summary>
+    /// <summary>The exact normalized conversions (Templates/norm_prelude.msl: sharpemu_norm_decode_magnitude,
+    /// sharpemu_norm_encode, upstream SpirvNormalized) for host kernels that convert guest UNORM/SNORM data.</summary>
+    public static string NormalizedConversionPrelude => MslTemplates.Render("norm_prelude");
+
     internal static string RenderModulePreludes(Gen5MslPreludes preludes) =>
         RenderModulePreludes(preludes, Gen5MslCodegenOptions.FromEnvironment);
 
@@ -1457,12 +1463,24 @@ public static partial class Gen5MslTranslator
         // threads' stores and atomics have no effect and their outputs are
         // dropped, so only a guest ballot of the entry mask can tell. A program
         // with memory atomics leaves them out (PixelExecExcludesHelpers).
+        // UNORM16/SNORM16 colour exports (HalfExportValue) and packed 16-bit UNORM storage images (PackPacked16Texel)
+        // convert with the exact helpers.
+        private bool UsesNormalizedConversions =>
+            (_stage == Gen5MslStage.Pixel && _request.PixelOutputs.Any(static binding =>
+                binding.ExportFormat is Gen5ColorExportFormat.Unorm16Abgr or Gen5ColorExportFormat.Snorm16Abgr)) ||
+            _request.Resources.Info.Images.Any(static image => GuestImageFormat.IsPacked16Unorm(image.ConversionFormat));
+
         private Gen5MslPreludes ModulePreludes()
         {
             var preludes = Gen5MslPreludes.None;
             if (_usesFormatLoads)
             {
                 preludes |= Gen5MslPreludes.FormatLoads;
+            }
+
+            if (UsesNormalizedConversions)
+            {
+                preludes |= Gen5MslPreludes.NormalizedConversions;
             }
 
             if (HasRealWaveLanes)
@@ -1524,6 +1542,10 @@ public static partial class Gen5MslTranslator
             if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch)) != 0)
             {
                 EmitFormatLoadPrelude(source);
+            }
+            else if ((preludes & Gen5MslPreludes.NormalizedConversions) != 0)
+            {
+                source.AppendLine(MslTemplates.Render("norm_prelude"));
             }
 
             EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0);
@@ -1649,6 +1671,7 @@ public static partial class Gen5MslTranslator
 
             source.AppendLine(MslTemplates.Render(
                 "format_prelude",
+                ("norm_prelude", MslTemplates.Render("norm_prelude")),
                 ("format_table", table.ToString()),
                 ("layout_table", layoutTable.ToString())));
         }

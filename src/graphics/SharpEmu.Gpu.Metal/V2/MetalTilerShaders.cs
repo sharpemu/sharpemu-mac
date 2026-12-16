@@ -5,6 +5,7 @@ using System.Numerics;
 using System.Text;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.ShaderCompiler.Metal;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -804,6 +805,7 @@ internal static partial class MetalTilerShaders
         }
 
         var source = new StringBuilder(Preamble);
+        source.Append(Gen5MslTranslator.NormalizedConversionPrelude).Append('\n');
         source.Append("constant uint kElementBytes [[function_constant(0)]];\n\n");
         AppendOffsetFunction(source, TileBlockKind.Depth64KB, 2);
         AppendOffsetFunction(source, TileBlockKind.Depth64KB, 4);
@@ -837,7 +839,8 @@ internal static partial class MetalTilerShaders
                           $"(sx >> {Log2(narrow.BlockWidth)}u);\n");
             source.Append($"        uint tiled = args.destinationBase + block * {narrow.BlockSize}u + " +
                           "tiled_offset_2(sx, sy, args.surfaceZ);\n");
-            source.Append($"        uint encoded = uint(round(clamp({read}, 0.0f, 1.0f) * 65535.0f));\n");
+            // The exact product rounded once, ties to even, NaN and negatives 0 (upstream SpirvNormalized.Encode).
+            source.Append($"        uint encoded = sharpemu_norm_encode(as_type<uint>({read}), 16u, false);\n");
             source.Append("        uint shift = (tiled & 3u) * 8u;\n");
             source.Append("        to = tiled & ~3u;\n");
             source.Append("        value |= (encoded & 0xffffu) << shift;\n");
@@ -860,8 +863,11 @@ internal static partial class MetalTilerShaders
     public static string CreateConversionLibrary()
     {
         var source = new StringBuilder(Preamble);
+        source.Append(Gen5MslTranslator.NormalizedConversionPrelude).Append('\n');
         source.Append("""
-            // Widens 16-bit depth to 24-bit fixed point or 32-bit float, one dword per element.
+            // Widens 16-bit depth to 24-bit fixed point or 32-bit float, one dword per element: float32 is code / 65535
+            // rounded once (upstream SpirvNormalized.DecodeMagnitude; Metal's multiply by the reciprocal is 1 ulp off
+            // for 512 codes).
             // pitchBytes is the source row stride, sliceBytes the target row stride.
             static inline void widen(device const uint* source, device uint* target,
                 constant TileArgs& args, uint2 gid, bool float32)
@@ -869,23 +875,25 @@ internal static partial class MetalTilerShaders
                 uint from = args.sourceBase + gid.y * args.pitchBytes + gid.x * 2u;
                 uint value = (source[from >> 2] >> ((from & 2u) * 8u)) & 0xffffu;
                 uint encoded = float32
-                    ? as_type<uint>(float(value) * (1.0f / 65535.0f))
+                    ? sharpemu_norm_decode_magnitude(value, 16u)
                     : value * 256u + (value + 128u) / 257u;
                 uint to = args.destinationBase + gid.y * args.sliceBytes + gid.x * 4u;
                 target[to >> 2] = encoded;
             }
 
-            // Narrows 24-bit fixed point or 32-bit float depth to 16 bits with a masked write.
+            // Narrows 24-bit fixed point or 32-bit float depth to 16 bits with a masked write, at guest precision:
+            // float32 rounds the exact product once, ties to even (upstream SpirvNormalized.Encode); 24-bit fixed point
+            // is round(v * 65535 / 16777215) = round(v * 257 / 65793) in integers (upstream d06586e7f).
             static inline void narrow(device const uint* source, device atomic_uint* target,
                 constant TileArgs& args, uint2 gid, bool float32)
             {
                 uint from = args.sourceBase + gid.y * args.pitchBytes + gid.x * 4u;
                 uint to = args.destinationBase + gid.y * args.sliceBytes + gid.x * 2u;
                 uint raw = source[from >> 2];
-                float normalized = float32
-                    ? clamp(as_type<float>(raw), 0.0f, 1.0f)
-                    : float(raw & 0x00ffffffu) * (1.0f / 16777215.0f);
-                uint decoded = uint(round(normalized * 65535.0f));
+                uint fixed24 = raw & 0x00ffffffu;
+                uint decoded = float32
+                    ? sharpemu_norm_encode(raw, 16u, false)
+                    : (fixed24 / 65793u) * 257u + ((fixed24 % 65793u) * 257u + 32896u) / 65793u;
                 uint shift = (to & 2u) * 8u;
                 device atomic_uint* cell = target + (to >> 2);
                 atomic_fetch_and_explicit(cell, ~(0xffffu << shift), memory_order_relaxed);

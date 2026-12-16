@@ -464,7 +464,9 @@ internal static class Gen5NggFixtures
     /// index (x = 0.8 * index - 0.8, y = 1.6 * (index &amp; 1) - 0.8), and a primitive decodes
     /// its three local vertices from v0/v1 the way the guest does (bits 2-15 of each 16-bit
     /// field) before exporting them.</summary>
-    public static Gen5ShaderProgram Wave64Triangles()
+    /// <param name="ringItemShift">log2 of VGT_ESGS_RING_ITEMSIZE: the guest divides each GS vertex offset by
+    /// the ring item size it programmed (2 for the default 4 dwords).</param>
+    public static Gen5ShaderProgram Wave64Triangles(uint ringItemShift = 2)
     {
         var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
@@ -498,13 +500,15 @@ internal static class Gen5NggFixtures
             [Vector(15), Vector(20), Vector(20), Vector(21)], [],
             new Gen5ExportControl(Gen5NggExports.FirstParameterTarget, 0xF, false, false, false));
 
-        // i0 = bfe(v0, 2, 14), i1 = v0 >> 18, i2 = bfe(v1, 2, 14), packed one per 10-bit field.
-        Add("VLshrrevB32", Gen5ShaderEncoding.Vop2, [Inline(2), Vector(Gen5NggExports.GsVertexOffset01Register)], [Vector(30)]);
-        Add("VAndB32", Gen5ShaderEncoding.Vop2, [Literal(0x3FFF), Vector(30)], [Vector(30)]);
-        Add("VLshrrevB32", Gen5ShaderEncoding.Vop2, [Literal(18), Vector(Gen5NggExports.GsVertexOffset01Register)], [Vector(31)]);
+        // i0 = bfe(v0, k, 16-k), i1 = v0 >> (16+k), i2 = bfe(v1, k, 16-k), k = ringItemShift, packed one per
+        // 10-bit field.
+        var fieldMask = 0xFFFFu >> (int)ringItemShift;
+        Add("VLshrrevB32", Gen5ShaderEncoding.Vop2, [Inline(ringItemShift), Vector(Gen5NggExports.GsVertexOffset01Register)], [Vector(30)]);
+        Add("VAndB32", Gen5ShaderEncoding.Vop2, [Literal(fieldMask), Vector(30)], [Vector(30)]);
+        Add("VLshrrevB32", Gen5ShaderEncoding.Vop2, [Literal(16 + ringItemShift), Vector(Gen5NggExports.GsVertexOffset01Register)], [Vector(31)]);
         Add("VLshlrevB32", Gen5ShaderEncoding.Vop2, [Literal(Gen5NggExports.PrimitiveIndexStride), Vector(31)], [Vector(31)]);
-        Add("VLshrrevB32", Gen5ShaderEncoding.Vop2, [Inline(2), Vector(Gen5NggExports.GsVertexOffset23Register)], [Vector(32)]);
-        Add("VAndB32", Gen5ShaderEncoding.Vop2, [Literal(0x3FFF), Vector(32)], [Vector(32)]);
+        Add("VLshrrevB32", Gen5ShaderEncoding.Vop2, [Inline(ringItemShift), Vector(Gen5NggExports.GsVertexOffset23Register)], [Vector(32)]);
+        Add("VAndB32", Gen5ShaderEncoding.Vop2, [Literal(fieldMask), Vector(32)], [Vector(32)]);
         Add("VLshlrevB32", Gen5ShaderEncoding.Vop2, [Literal(2 * Gen5NggExports.PrimitiveIndexStride), Vector(32)], [Vector(32)]);
         Add("VOrB32", Gen5ShaderEncoding.Vop2, [Vector(31), Vector(30)], [Vector(22)]);
         Add("VOrB32", Gen5ShaderEncoding.Vop2, [Vector(32), Vector(22)], [Vector(22)]);

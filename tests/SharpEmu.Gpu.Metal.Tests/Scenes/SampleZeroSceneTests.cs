@@ -10,7 +10,9 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// Upstream ad3cecef7 (B2-3/B4-7, Horizon Zero Dawn Remastered): when PA_SC_AA_CONFIG declares more samples than the host
 /// rasterizes (EQAA), a pixel program reading PERSP_SAMPLE barycentrics must see them at sample 0's programmed location
 /// (PA_SC_AA_SAMPLE_LOCS, PixelSampleZero.Offset), not at the pixel centre. The shared engine hands the state to the
-/// translator as ShaderCompileRequest.PixelSampleZeroState; the Metal translator reads no such field.
+/// translator as ShaderCompileRequest.PixelSampleZeroState, which the Metal translator moves the sample-rate inputs with
+/// (Gen5MslTranslator.SampleZero, fb68c2ad9). Committed as failing (f4e98c36f) before that translator change was merged;
+/// passes on the device since.
 /// </summary>
 public sealed class SampleZeroSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {

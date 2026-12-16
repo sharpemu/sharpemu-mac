@@ -141,15 +141,21 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
     // the GS half assembles 64 strip or list vertices into one input primitive per subgroup.
     [Theory]
     [InlineData("narrow wave64", true, Gen5MslMeshInputTopology.TriangleList, 36u)]
+    // VGT_ESGS_RING_ITEMSIZE 8 and 16: the GS vertex offsets are vertex indices in ring item units (upstream
+    // Gen5SpirvTranslator.Mesh ScaleOffset), so a guest dividing by its own item size finds triangle 10's corners.
+    [InlineData("narrow wave64", true, Gen5MslMeshInputTopology.TriangleList, 36u, 3u)]
+    [InlineData("narrow wave64", true, Gen5MslMeshInputTopology.TriangleList, 36u, 4u)]
     [InlineData("gs half", false, Gen5MslMeshInputTopology.TriangleStrip, 64u)]
     [InlineData("gs half", false, Gen5MslMeshInputTopology.TriangleList, 64u)]
     public void AnIndirectDrawWithGpuWrittenArgumentsRendersLikeTheCpuDraw(
-        string program, bool indexed, Gen5MslMeshInputTopology input, uint count)
+        string program, bool indexed, Gen5MslMeshInputTopology input, uint count, uint ringItemShift = 2)
     {
         if (SkipWithoutMetalDevice("the indirect mesh draw")) return;
 
         var shader = program == "narrow wave64"
-            ? Gen5NggFixtures.CompileOrThrow(Gen5NggFixtures.Wave64Triangles(), Gen5NggFixtures.Wave64StageInfo)
+            ? Gen5NggFixtures.CompileOrThrow(
+                Gen5NggFixtures.Wave64Triangles(ringItemShift),
+                Gen5NggFixtures.Wave64StageInfo with { ExportRingItemSize = 1u << (int)ringItemShift })
             : Gen5NggFixtures.CompileOrThrow(
                 Gen5NggFixtures.CullingTriangle(), Gen5NggFixtures.StageInfo with { GeometryVerticesOut = 3 });
         var mesh = shader.MeshInfo!;

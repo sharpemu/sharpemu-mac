@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using System.Text;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
@@ -295,6 +296,18 @@ public static partial class Gen5MslTranslator
             ? "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
             : "threadgroup_barrier(mem_flags::mem_threadgroup);";
 
+        // VGT_ESGS_RING_ITEMSIZE: the GS vertex offsets are vertex indices in units of the ring item size
+        // (upstream Gen5SpirvTranslator.Mesh ScaleOffset). The default 4 keeps the historical shift text.
+        private uint RingItemSize => (_request.PrimitiveShader ?? default).ExportRingItemSize;
+
+        // A vertex index as a GS vertex offset, before the 16-bit field mask.
+        private string RingOffset(string index) => RingItemSize switch
+        {
+            4u => $"({index} << 2u)",
+            var size when BitOperations.IsPow2(size) => $"({index} << {BitOperations.Log2(size)}u)",
+            var size => $"({index} * {size}u)",
+        };
+
         private Gen5MslMeshInfo Mesh => _meshInfo ??
             throw new InvalidOperationException("the mesh interface is only built for the mesh stage");
 
@@ -480,6 +493,12 @@ public static partial class Gen5MslTranslator
             source.AppendLine("    bool sharpemu_mesh_wait = false;");
             source.AppendLine("    uint sharpemu_mesh_round = 0u;");
             source.AppendLine($"    {MeshVertexStructName} sharpemu_out = {{}};");
+            if (_writesPointSize)
+            {
+                // A vertex that skips its point-size export draws a 1.0 point, not a zero-size one
+                // (upstream Gen5SpirvTranslator.Mesh declares the output with the initial value 1.0).
+                source.AppendLine("    sharpemu_out.sharpemu_point_size = 1.0f;");
+            }
 
             // A primitive no lane exported stays culled; a degenerate index triple is how
             // Metal expresses that, since a mesh primitive cannot be dropped in place.
@@ -775,9 +794,9 @@ public static partial class Gen5MslTranslator
             if (mesh.HasGeometryHalf)
             {
                 // A GS half's offsets name the ES vertices of the lane's input primitive, in
-                // the draw's topology, each as the subgroup-local vertex index shifted left by
-                // two: the guest extracts bits 2-15 of each half and scales by its own ES
-                // stride. An odd strip triangle swaps its first two vertices to keep winding.
+                // the draw's topology, each as the subgroup-local vertex index times the ESGS
+                // ring item size (RingOffset), the units the guest divides by. An odd strip
+                // triangle swaps its first two vertices to keep winding.
                 var list = (uint)Gen5MslMeshInputTopology.TriangleList;
                 var point = (uint)Gen5MslMeshInputTopology.PointList;
                 var strip = (uint)Gen5MslMeshInputTopology.TriangleStrip;
@@ -795,10 +814,10 @@ public static partial class Gen5MslTranslator
                 source.AppendLine("        sharpemu_gs_v1 = sharpemu_gs_swap;");
                 source.AppendLine("    }");
                 source.AppendLine(
-                    $"    v[{Gen5NggExports.GsVertexOffset01Register}] = ((sharpemu_gs_v0 << 2u) & 0xFFFFu) |");
-                source.AppendLine("        (((sharpemu_gs_v1 << 2u) & 0xFFFFu) << 16u);");
+                    $"    v[{Gen5NggExports.GsVertexOffset01Register}] = ({RingOffset("sharpemu_gs_v0")} & 0xFFFFu) |");
+                source.AppendLine($"        (({RingOffset("sharpemu_gs_v1")} & 0xFFFFu) << 16u);");
                 source.AppendLine(
-                    $"    v[{Gen5NggExports.GsVertexOffset23Register}] = (sharpemu_gs_v2 << 2u) & 0xFFFFu;");
+                    $"    v[{Gen5NggExports.GsVertexOffset23Register}] = {RingOffset("sharpemu_gs_v2")} & 0xFFFFu;");
             }
             else if (mesh.Amplified)
             {
@@ -808,9 +827,9 @@ public static partial class Gen5MslTranslator
             }
             else
             {
-                // Each primitive owns vertices local_prim * N .. +N-1. The guest decodes a vertex
-                // as bits 2-15 of each 16-bit field (v0 = vertices 0/1, v1 = vertex 2), so the
-                // local index is shifted left by two, as in the GS half above.
+                // Each primitive owns vertices local_prim * N .. +N-1. Each 16-bit field holds a
+                // vertex index in ring item size units (v0 = vertices 0/1, v1 = vertex 2), as in
+                // the GS half above.
                 var perPrimitive = Math.Max(mesh.VerticesPerPrimitive, 1u);
                 source.AppendLine(
                     $"    const uint sharpemu_mesh_prim_base = sharpemu_tg_index * {perPrimitive}u;");
@@ -842,18 +861,20 @@ public static partial class Gen5MslTranslator
                 {
                     source.AppendLine(
                         $"    v[{Gen5NggExports.GsVertexOffset01Register}] = sharpemu_meshlets_on");
+                    source.AppendLine(RingItemSize == 4u
+                        ? "        ? (((sharpemu_mesh_prim_packed & 0xFFu) << 2u) | (((sharpemu_mesh_prim_packed >> 8u) & 0xFFu) << 18u))"
+                        : $"        ? (({RingOffset("(sharpemu_mesh_prim_packed & 0xFFu)")} & 0xFFFFu) | (({RingOffset("((sharpemu_mesh_prim_packed >> 8u) & 0xFFu)")} & 0xFFFFu) << 16u))");
                     source.AppendLine(
-                        "        ? (((sharpemu_mesh_prim_packed & 0xFFu) << 2u) | (((sharpemu_mesh_prim_packed >> 8u) & 0xFFu) << 18u))");
+                        $"        : (({RingOffset("sharpemu_mesh_prim_base")} & 0xFFFFu) |");
                     source.AppendLine(
-                        "        : (((sharpemu_mesh_prim_base << 2u) & 0xFFFFu) |");
-                    source.AppendLine(
-                        "           ((((sharpemu_mesh_prim_base + 1u) << 2u) & 0xFFFFu) << 16u));");
+                        $"           (({RingOffset("(sharpemu_mesh_prim_base + 1u)")} & 0xFFFFu) << 16u));");
                     source.AppendLine(
                         $"    v[{Gen5NggExports.GsVertexOffset23Register}] = sharpemu_meshlets_on");
+                    source.AppendLine(RingItemSize == 4u
+                        ? "        ? (((sharpemu_mesh_prim_packed >> 16u) & 0xFFu) << 2u)"
+                        : $"        ? ({RingOffset("((sharpemu_mesh_prim_packed >> 16u) & 0xFFu)")} & 0xFFFFu)");
                     source.AppendLine(
-                        "        ? (((sharpemu_mesh_prim_packed >> 16u) & 0xFFu) << 2u)");
-                    source.AppendLine(
-                        "        : (((sharpemu_mesh_prim_base + 2u) << 2u) & 0xFFFFu);");
+                        $"        : ({RingOffset("(sharpemu_mesh_prim_base + 2u)")} & 0xFFFFu);");
                 }
             }
             source.AppendLine($"    v[{Gen5NggExports.GsPrimitiveIdRegister}] = sharpemu_mesh_prim_slot;");
