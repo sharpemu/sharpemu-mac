@@ -143,6 +143,100 @@ public sealed class StreamedTextureSceneTests(ITestOutputHelper output) : SceneT
         }
     }
 
+    /// <summary>
+    /// The same chain named by a T# in a bindless heap record (BindlessHeapSceneTests' waterfall program: the record is found
+    /// through the table V# by a per-lane key and sampled at lod 0). With level 0's pages unmapped, a record whose view starts
+    /// at level 1 samples level 1 with no fatal and the cache takes a resident-levels request; once the pages are mapped and
+    /// level 0 is streamed in, a record rewritten to start at level 0 reads level 0.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AHeapRecordTextureWhoseLevelZeroIsUnmappedSamplesItsResidentLevelsAndPicksLevelZeroUpOnceMapped(bool baseLevelAllocation)
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        Assert.True(rig.Host.SupportsBindlessHeap);
+        var builders = SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.PartialMipChains;
+        var allocation = SharpEmu.Gpu.Metal.V2.MetalImageCache.BaseLevelAllocation;
+        SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.PartialMipChains = true;
+        SharpEmu.Gpu.Metal.V2.MetalImageCache.BaseLevelAllocation = baseLevelAllocation;
+        try
+        {
+            HeapScene(rig);
+        }
+        finally
+        {
+            SharpEmu.Gpu.Metal.V2.MetalImageCache.BaseLevelAllocation = allocation;
+            SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.PartialMipChains = builders;
+        }
+    }
+
+    private static void HeapScene(SceneRig rig)
+    {
+        const int lanes = BindlessHeapSceneTests.Lanes;
+        const int records = 4;
+        var (offsets, total) = Layout();
+        var chain = rig.Memory.Origin + 0x100000;
+        var holeStart = (chain + offsets[0] + PageBytes - 1) & ~(PageBytes - 1);
+        var holeEnd = (chain + total + PageBytes - 1) & ~(PageBytes - 1);
+        rig.Memory.Write(chain, ChainBytes([0xFFDEADBE, .. LevelColours[1..]]));
+        rig.UnmapRange(holeStart, holeEnd - holeStart);
+        Assert.False(rig.Memory.CanRead(holeStart, 1));
+
+        var block = rig.Memory.Allocate(0x100);
+        var table = rig.Memory.Allocate(records * BindlessHeapSceneTests.RecordBytes);
+        var output = rig.Memory.Allocate(BindlessHeapSceneTests.KeyOffset + (lanes * 4));
+        void SetRecords(uint baseLevel)
+        {
+            for (var record = 0; record < records; record++)
+            {
+                var texture = Descriptors.Texture(chain, Rgba8, Side, Side, type: BindlessHeapSceneTests.Type2DArray, baseLevel: baseLevel,
+                    lastLevel: Levels - 1, maxMip: Levels - 1);
+                rig.WriteGuest(table + ((ulong)record * BindlessHeapSceneTests.RecordBytes), MemoryMarshal.AsBytes(texture.AsSpan()));
+            }
+        }
+
+        SetRecords(baseLevel: 1);
+        rig.Memory.Write<uint>(block + 0x10, [Descriptors.Lo(table), Descriptors.Hi(table) & 0xFFFF, records * BindlessHeapSceneTests.RecordBytes, 0x00038FAC]);
+        rig.Memory.Write<uint>(block + 0x20,
+            [Descriptors.Lo(output), Descriptors.Hi(output) & 0xFFFF, BindlessHeapSceneTests.KeyOffset + (lanes * 4), 0x00038FAC]);
+        rig.Memory.Write<uint>(block + 0x30, Descriptors.Sampler(mipFilter: 1));
+        var keys = Enumerable.Range(0, lanes).Select(lane => (uint)(lane % records) << 4).ToArray();
+
+        // The first dispatch marks the records it reads, a later one reads their textures (BindlessHeapSceneTests).
+        float[][] Pass()
+        {
+            float[][] result = [];
+            for (var pass = 0; pass < 2; pass++)
+            {
+                rig.Memory.Write<uint>(output, new uint[lanes * 4]);
+                rig.Memory.Write<uint>(output + BindlessHeapSceneTests.KeyOffset, keys);
+                rig.Submit(rig.Dispatch(new ScenePm4(), BindlessHeapSceneTests.Program, [Descriptors.Lo(block), Descriptors.Hi(block)], 1,
+                    threadsX: lanes));
+                var words = rig.Read<float>(output, lanes * 4);
+                result = Enumerable.Range(0, lanes).Select(lane => words.AsSpan(lane * 4, 4).ToArray()).ToArray();
+            }
+
+            return result;
+        }
+
+        var requests = rig.Host.ImageCache.ResidentLevelCounters.Requests;
+        var unmapped = Pass();
+        Assert.Empty(rig.Fatals);
+        for (var lane = 0; lane < lanes; lane++)
+            AssertColour(LevelColours[1], unmapped[lane], $"unmapped level 0: lane {lane}");
+        Assert.True(rig.Host.ImageCache.ResidentLevelCounters.Requests > requests, "the cache did not take a resident-levels request");
+
+        rig.MapRange(holeStart, holeEnd - holeStart);
+        rig.WriteGuest(chain, ChainBytes(LevelColours));
+        SetRecords(baseLevel: 0);
+        var mapped = Pass();
+        Assert.Empty(rig.Fatals);
+        for (var lane = 0; lane < lanes; lane++)
+            AssertColour(LevelColours[0], mapped[lane], $"mapped: lane {lane}");
+    }
+
     private static void Scene(SceneRig rig, bool baseLevelAllocation)
     {
         var (offsets, total) = Layout();
