@@ -274,6 +274,92 @@ internal static partial class MetalNative
         }
     }
 
+    // The argument buffer of one execution: every buffer field points at the one data buffer.
+    private static byte[] FillArguments(
+        Gen5MslArgumentLayout layout,
+        ulong address,
+        uint dataLength,
+        ulong stepReportAddress,
+        ulong pairLocksAddress,
+        nint texture = 0,
+        nint sampler = 0,
+        IReadOnlyList<DeviceTable>? tables = null,
+        IReadOnlyList<DeviceTable>? bindlessTables = null,
+        Func<DescriptorBindingKind, nint>? textureOfClass = null,
+        (DeviceTable Elements, DeviceTable Feedback)? heap = null,
+        DeviceTable? callFaults = null,
+        Func<int, bool>? nullBuffer = null,
+        Func<int, nint>? samplerOfElement = null,
+        Func<DescriptorBindingKind, int, nint>? textureOfElement = null)
+    {
+        var arguments = new byte[Math.Max(layout.ByteSize, 8)];
+        foreach (var field in layout.Fields)
+        {
+            for (var element = 0; element < field.Count; element++)
+            {
+                switch (field.FieldKind)
+                {
+                    case MslArgumentFieldKind.BufferPointers:
+                        // A null V# binds as the host binds it: no address and (below) a length of 0.
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
+                            nullBuffer?.Invoke(element) == true ? 0ul : address);
+                        break;
+                    case MslArgumentFieldKind.Textures:
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
+                            SendULong(textureOfElement?.Invoke(field.Kind, element) ?? textureOfClass?.Invoke(field.Kind) ?? texture,
+                                Selector("gpuResourceID")));
+                        break;
+                    case MslArgumentFieldKind.BindlessImageTables:
+                        // One device handle table per slot, in slot order.
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
+                            SendULong(bindlessTables![element].Buffer, Selector("gpuAddress")));
+                        break;
+                    case MslArgumentFieldKind.Samplers:
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
+                            SendULong(samplerOfElement?.Invoke(element) ?? sampler, Selector("gpuResourceID")));
+                        break;
+                    case MslArgumentFieldKind.BindlessHeapElements:
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), SendULong(heap!.Value.Elements.Buffer, Selector("gpuAddress")));
+                        break;
+                    case MslArgumentFieldKind.BindlessHeapFeedback:
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), SendULong(heap!.Value.Feedback.Buffer, Selector("gpuAddress")));
+                        break;
+                    case MslArgumentFieldKind.BufferByteCounts:
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 4)),
+                            nullBuffer?.Invoke(element) == true ? 0u : dataLength);
+                        break;
+                    case MslArgumentFieldKind.StepReport:
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), stepReportAddress);
+                        break;
+                    case MslArgumentFieldKind.PairLocks:
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), pairLocksAddress);
+                        break;
+                    case MslArgumentFieldKind.CallFaults:
+                        // The call fault report of a linked program, or none (the shader skips the report).
+                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset),
+                            callFaults is { } faults ? SendULong(faults.Buffer, Selector("gpuAddress")) : 0ul);
+                        break;
+                    case MslArgumentFieldKind.Pointer:
+                        // A read-only table the host fills before the encode: the user
+                        // data words, the flattened resource table, the address ranges.
+                        // Zero-filled here, which is what an untouched one holds, unless
+                        // the caller supplies the binding's table.
+                        BitConverter.TryWriteBytes(
+                            arguments.AsSpan((int)field.ByteOffset),
+                            FindTable(tables, field.Kind) is { } table ? SendULong(table.Buffer, Selector("gpuAddress")) : SharedTableAddress());
+                        break;
+                    case MslArgumentFieldKind.Word:
+                        BitConverter.TryWriteBytes(
+                            arguments.AsSpan((int)field.ByteOffset),
+                            FindTable(tables, field.Kind) is { } counted ? counted.Count : SharedTableDwords);
+                        break;
+                }
+            }
+        }
+
+        return arguments;
+    }
+
     private static bool ExecuteWithArgumentBuffer(
         nint library,
         string entryPoint,
@@ -325,70 +411,9 @@ internal static partial class MetalNative
         }
 
         var pairLocksAddress = SendULong(pairLocks, Selector("gpuAddress"));
-        var arguments = new byte[Math.Max(layout.ByteSize, 8)];
-        foreach (var field in layout.Fields)
-        {
-            for (var element = 0; element < field.Count; element++)
-            {
-                switch (field.FieldKind)
-                {
-                    case MslArgumentFieldKind.BufferPointers:
-                        // A null V# binds as the host binds it: no address and (below) a length of 0.
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
-                            nullBuffer?.Invoke(element) == true ? 0ul : address);
-                        break;
-                    case MslArgumentFieldKind.Textures:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
-                            SendULong(textureOfElement?.Invoke(field.Kind, element) ?? textureOfClass?.Invoke(field.Kind) ?? texture,
-                                Selector("gpuResourceID")));
-                        break;
-                    case MslArgumentFieldKind.BindlessImageTables:
-                        // One device handle table per slot, in slot order.
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
-                            SendULong(bindlessTables![element].Buffer, Selector("gpuAddress")));
-                        break;
-                    case MslArgumentFieldKind.Samplers:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
-                            SendULong(samplerOfElement?.Invoke(element) ?? sampler, Selector("gpuResourceID")));
-                        break;
-                    case MslArgumentFieldKind.BindlessHeapElements:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), SendULong(heap!.Value.Elements.Buffer, Selector("gpuAddress")));
-                        break;
-                    case MslArgumentFieldKind.BindlessHeapFeedback:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), SendULong(heap!.Value.Feedback.Buffer, Selector("gpuAddress")));
-                        break;
-                    case MslArgumentFieldKind.BufferByteCounts:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 4)),
-                            nullBuffer?.Invoke(element) == true ? 0u : (uint)bufferContents.Length);
-                        break;
-                    case MslArgumentFieldKind.StepReport:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), stepReportAddress);
-                        break;
-                    case MslArgumentFieldKind.PairLocks:
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), pairLocksAddress);
-                        break;
-                    case MslArgumentFieldKind.CallFaults:
-                        // The call fault report of a linked program, or none (the shader skips the report).
-                        BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset),
-                            callFaults is { } faults ? SendULong(faults.Buffer, Selector("gpuAddress")) : 0ul);
-                        break;
-                    case MslArgumentFieldKind.Pointer:
-                        // A read-only table the host fills before the encode: the user
-                        // data words, the flattened resource table, the address ranges.
-                        // Zero-filled here, which is what an untouched one holds, unless
-                        // the caller supplies the binding's table.
-                        BitConverter.TryWriteBytes(
-                            arguments.AsSpan((int)field.ByteOffset),
-                            FindTable(tables, field.Kind) is { } table ? SendULong(table.Buffer, Selector("gpuAddress")) : SharedTableAddress());
-                        break;
-                    case MslArgumentFieldKind.Word:
-                        BitConverter.TryWriteBytes(
-                            arguments.AsSpan((int)field.ByteOffset),
-                            FindTable(tables, field.Kind) is { } counted ? counted.Count : SharedTableDwords);
-                        break;
-                }
-            }
-        }
+        var arguments = FillArguments(layout, address, (uint)bufferContents.Length, stepReportAddress, pairLocksAddress,
+            texture, sampler, tables, bindlessTables, textureOfClass, heap, callFaults, nullBuffer, samplerOfElement,
+            textureOfElement);
 
         var argumentBuffer = Made(made, SharedBuffer(arguments));
         var pushBuffer = Made(made, SharedBuffer(pushData.Length == 0 ? new byte[4] : pushData));

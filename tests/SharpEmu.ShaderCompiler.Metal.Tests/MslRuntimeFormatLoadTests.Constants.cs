@@ -182,23 +182,25 @@ public sealed partial class MslRuntimeFormatLoadTests
                 // Only the constant can give the right answer: the shader data holds another
                 // format and swizzle.
                 var wrong = (((format + 37) & 0x7F) << 12) | (swizzle ^ 0x249);
-                foreach (var offset in offsets)
+                // Every offset is its own dispatch, one command buffer per kernel (TryExecuteEachWithArgumentBuffer).
+                var right = offsets.Select(offset => Push(layout, word3, offset)).ToArray();
+                Assert.True(MetalNative.TryExecuteEachWithArgumentBuffer(runtimeLibrary, runtime.EntryPoint, data, right,
+                    runtime.ArgumentLayout!, 1, out var expected, out var runtimeRunError), runtimeRunError);
+                // No values: the run-time path, exactly today's. Made through
+                // newFunctionWithName:constantValues: with none: a plain newFunctionWithName:
+                // function of a source with function constants cannot build a pipeline
+                // (Metal validation: "Use newFunctionWithName:constantValues:").
+                Assert.True(MetalNative.TryExecuteEachWithArgumentBuffer(constantLibrary, constant.EntryPoint, data, right,
+                    constant.ArgumentLayout!, 1, out var unspecialized, out var plainError, constants: []), plainError);
+                Assert.True(MetalNative.TryExecuteEachWithArgumentBuffer(constantLibrary, constant.EntryPoint, data,
+                    offsets.Select(offset => Push(layout, wrong, offset)).ToArray(), constant.ArgumentLayout!, 1,
+                    out var actual, out var specializedError, constants: [(word3Index, word3)]), specializedError);
+                for (var index = 0; index < offsets.Length; index++)
                 {
-                    var right = Push(layout, word3, offset);
-                    Assert.True(MetalNative.TryExecuteWithArgumentBuffer(runtimeLibrary, runtime.EntryPoint, data, right,
-                        runtime.ArgumentLayout!, 1, out var expected, out _, out var runtimeRunError), runtimeRunError);
-                    // No values: the run-time path, exactly today's. Made through
-                    // newFunctionWithName:constantValues: with none: a plain newFunctionWithName:
-                    // function of a source with function constants cannot build a pipeline
-                    // (Metal validation: "Use newFunctionWithName:constantValues:").
-                    Assert.True(MetalNative.TryExecuteWithArgumentBuffer(constantLibrary, constant.EntryPoint, data, right,
-                        constant.ArgumentLayout!, 1, out var unspecialized, out _, out var plainError, constants: []), plainError);
-                    Assert.True(expected.AsSpan().SequenceEqual(unspecialized),
+                    var offset = offsets[index];
+                    Assert.True(expected[index].AsSpan().SequenceEqual(unspecialized[index]),
                         $"unspecialized components={components} format={format} swizzle=0x{swizzle:X} offset={offset}");
-                    Assert.True(MetalNative.TryExecuteWithArgumentBuffer(constantLibrary, constant.EntryPoint, data,
-                        Push(layout, wrong, offset), constant.ArgumentLayout!, 1, out var actual, out _, out var specializedError,
-                        constants: [(word3Index, word3)]), specializedError);
-                    Assert.True(expected.AsSpan().SequenceEqual(actual),
+                    Assert.True(expected[index].AsSpan().SequenceEqual(actual[index]),
                         $"specialized components={components} format={format} swizzle=0x{swizzle:X} offset={offset}");
                 }
 

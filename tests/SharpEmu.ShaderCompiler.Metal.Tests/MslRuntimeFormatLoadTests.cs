@@ -61,6 +61,54 @@ public sealed partial class MslRuntimeFormatLoadTests(ITestOutputHelper output)
         return push;
     }
 
+    // Executions per command buffer. Every case is still its own dispatch with its own buffers.
+    private const int CasesPerBatch = 1024;
+
+    // Each case run through both kernels, in batches (MetalNative.TryExecuteEachWithArgumentBuffer):
+    // the case, the first kernel's result, the second's.
+    private static IEnumerable<(T Case, byte[] Expected, byte[] Actual)> ExecuteBoth<T>(
+        T[] cases, Func<T, byte[]> push, byte[] data,
+        (nint Library, Gen5MslShader Shader) first, (nint Library, Gen5MslShader Shader) second)
+    {
+        for (var start = 0; start < cases.Length; start += CasesPerBatch)
+        {
+            var batch = cases.AsSpan(start, Math.Min(CasesPerBatch, cases.Length - start)).ToArray();
+            var pushes = batch.Select(push).ToArray();
+            Assert.True(MetalNative.TryExecuteEachWithArgumentBuffer(first.Library, first.Shader.EntryPoint, data, pushes,
+                first.Shader.ArgumentLayout!, 1, out var expected, out var firstError), firstError);
+            Assert.True(MetalNative.TryExecuteEachWithArgumentBuffer(second.Library, second.Shader.EntryPoint, data, pushes,
+                second.Shader.ArgumentLayout!, 1, out var actual, out var secondError), secondError);
+            for (var index = 0; index < batch.Length; index++)
+                yield return (batch[index], expected[index], actual[index]);
+        }
+    }
+
+    // A batch is that many single executions: each dispatch reads its own push data and writes its own
+    // copy of the data buffer, whatever ran before it in the command buffer.
+    [Fact]
+    public void EachExecutionOfABatchIsItsOwnSingleExecution()
+    {
+        var (shader, layout) = Compile(Fixture(4), false);
+        if (!RequireDevice()) return;
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
+        var data = Enumerable.Range(0, BufferBytes).Select(i => (byte)(i * 37 + 11)).ToArray();
+        var pushes = (from format in new uint[] { 20, 63, 74, 77, 14 }
+                      from offset in new uint[] { 0, 33, 113, 124, 200 }
+                      select Push(layout, (format << 12) | 0xFAC, offset)).ToArray();
+        Assert.True(MetalNative.TryExecuteEachWithArgumentBuffer(library, shader.EntryPoint, data, pushes,
+            shader.ArgumentLayout!, 1, out var batched, out var batchError), batchError);
+        Assert.Equal(pushes.Length, batched.Length);
+        for (var index = 0; index < pushes.Length; index++)
+        {
+            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, data, pushes[index],
+                shader.ArgumentLayout!, 1, out var single, out var singleError), singleError);
+            Assert.True(single.AsSpan().SequenceEqual(batched[index]), $"execution {index}");
+        }
+
+        // The cases write different results, so a batch that gave every dispatch one push could not pass.
+        Assert.True(batched.Select(Convert.ToHexString).Distinct().Count() > pushes.Length / 2);
+    }
+
     private bool RequireDevice()
     {
         if (MetalNative.IsAvailable) return true;
@@ -92,14 +140,10 @@ public sealed partial class MslRuntimeFormatLoadTests(ITestOutputHelper output)
                     from swizzle in new uint[] { 0xFAC, 0x977, 0x204, 0xFFF }
                     from offset in new uint[] { 33, 112, 113, 124 }
                     select (format, swizzle, offset));
-        foreach (var (format, swizzle, offset) in cases)
+        var data = Enumerable.Range(0, BufferBytes).Select(i => (byte)(i * 37 + 11)).ToArray();
+        foreach (var ((format, swizzle, offset), expected, actual) in ExecuteBoth(cases.ToArray(),
+                     c => Push(layout, (c.Item1 << 12) | c.Item2, c.Item3), data, (slowLibrary, slow), (fastLibrary, fast)))
         {
-            var data = Enumerable.Range(0, BufferBytes).Select(i => (byte)(i * 37 + 11)).ToArray();
-            var push = Push(layout, (format << 12) | swizzle, offset);
-            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(slowLibrary, slow.EntryPoint, data, push,
-                slow.ArgumentLayout!, 1, out var expected, out var slowRunError), slowRunError);
-            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(fastLibrary, fast.EntryPoint, data, push,
-                fast.ArgumentLayout!, 1, out var actual, out var fastRunError), fastRunError);
             Assert.True(expected.AsSpan().SequenceEqual(actual),
                 $"components={components} glc={glc} format={format} swizzle=0x{swizzle:X} offset={offset}");
             // Independent reference for all optimized formats, including missing components.
@@ -146,13 +190,9 @@ public sealed partial class MslRuntimeFormatLoadTests(ITestOutputHelper output)
                     from offset in new uint[] { 0, 33, 113, 122, 124, 127 }
                     select (format, swizzle, offset);
         var data = Enumerable.Range(0, BufferBytes).Select(i => (byte)(i * 37 + 11)).ToArray();
-        foreach (var (format, swizzle, offset) in cases)
+        foreach (var ((format, swizzle, offset), expected, actual) in ExecuteBoth(cases.ToArray(),
+                     c => Push(layout, (c.format << 12) | c.swizzle, c.offset), data, (inlineLibrary, inline), (calledLibrary, called)))
         {
-            var push = Push(layout, (format << 12) | swizzle, offset);
-            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(inlineLibrary, inline.EntryPoint, data, push,
-                inline.ArgumentLayout!, 1, out var expected, out var inlineRunError), inlineRunError);
-            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(calledLibrary, called.EntryPoint, data, push,
-                called.ArgumentLayout!, 1, out var actual, out var calledRunError), calledRunError);
             Assert.True(expected.AsSpan().SequenceEqual(actual),
                 $"components={components} format={format} swizzle=0x{swizzle:X} offset={offset}");
         }
@@ -188,13 +228,9 @@ public sealed partial class MslRuntimeFormatLoadTests(ITestOutputHelper output)
                     from offset in new uint[] { 0, 1, 2, 33, 64, 113, 120, 122, 124, 126, 127, 128, 200 }
                     select (format, swizzle, offset);
         var data = Enumerable.Range(0, BufferBytes).Select(i => (byte)(i * 37 + 11)).ToArray();
-        foreach (var (format, swizzle, offset) in cases)
+        foreach (var ((format, swizzle, offset), expected, actual) in ExecuteBoth(cases.ToArray(),
+                     c => Push(layout, (c.format << 12) | c.swizzle, c.offset), data, (inlineLibrary, inline), (fetchedLibrary, fetched)))
         {
-            var push = Push(layout, (format << 12) | swizzle, offset);
-            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(inlineLibrary, inline.EntryPoint, data, push,
-                inline.ArgumentLayout!, 1, out var expected, out var inlineRunError), inlineRunError);
-            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(fetchedLibrary, fetched.EntryPoint, data, push,
-                fetched.ArgumentLayout!, 1, out var actual, out var fetchedRunError), fetchedRunError);
             Assert.True(expected.AsSpan().SequenceEqual(actual),
                 $"components={components} format={format} swizzle=0x{swizzle:X} offset={offset}");
         }
