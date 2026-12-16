@@ -53,6 +53,9 @@ internal sealed class SplitInput
     internal long SettingsSent;
     internal long SettingsRefused;
 
+    /// <summary>Motion and controller records that arrived after <see cref="Stop"/> and were dropped.</summary>
+    internal long LateRecords;
+
     /// <summary>Whether this side counts the mouse as held (tests).</summary>
     internal bool Captured
     {
@@ -161,7 +164,18 @@ internal sealed class SplitInput
             return;
         }
 
-        MouseLook.AddMotion(countsX, countsY, timestamp);
+        // Under the lock Stop takes: once Stop has returned no record reaches MouseLook.
+        lock (_gate)
+        {
+            if (_stopped)
+            {
+                Interlocked.Increment(ref LateRecords);
+                return;
+            }
+
+            MouseLook.AddMotion(countsX, countsY, timestamp);
+        }
+
         Interlocked.Increment(ref MotionTaken);
     }
 
@@ -222,7 +236,18 @@ internal sealed class SplitInput
             return;
         }
 
-        LiveInputSettings.SetActiveController(guid, name);
+        // A notice after Stop belongs to no session: the controller settings stay as the next session finds them.
+        lock (_gate)
+        {
+            if (_stopped)
+            {
+                Interlocked.Increment(ref LateRecords);
+                return;
+            }
+
+            LiveInputSettings.SetActiveController(guid, name);
+        }
+
         Interlocked.Increment(ref ControllerTaken);
     }
 

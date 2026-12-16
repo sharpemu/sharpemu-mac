@@ -173,6 +173,33 @@ public sealed class SplitInputTests
         Assert.Equal(0, split.Session.Input.MotionRejected);
     }
 
+    [MacOSFact]
+    public void RecordsArrivingAfterStopReachNeitherMouseLookNorTheControllerSettings()
+    {
+        using var split = new InProcessSplit();
+        var sink = split.Host.InputWindowSink;
+        var input = split.Session.Input;
+        try
+        {
+            input.Start();
+            input.Stop();
+
+            sink.AddMotion(3, -1, Stopwatch.GetTimestamp());
+            Wait.Until(() => input.MotionTaken + Interlocked.Read(ref input.LateRecords) == 1, "the motion record");
+            Assert.Equal(0, input.MotionTaken);
+
+            LiveInputSettings.SetActiveController("4743000000000000000000000000ab01", "DualSense");
+            sink.Poll(0);
+            Wait.Until(() => input.ControllerTaken + Interlocked.Read(ref input.LateRecords) == 2, "the controller notice");
+            Assert.Equal(0, input.ControllerTaken);
+        }
+        finally
+        {
+            LiveInputSettings.SetActiveController(null, null);
+            LiveInputSettings.Apply(new InputSettings(), sendToLauncher: false);
+        }
+    }
+
     private static Thread StartThread(Action action)
     {
         var thread = new Thread(() => action()) { IsBackground = true };
