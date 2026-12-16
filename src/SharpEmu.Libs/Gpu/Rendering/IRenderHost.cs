@@ -503,7 +503,9 @@ public interface IRenderHost
     // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback.
     IIndirectDispatchArguments? PrepareIndirectDispatchArguments(ulong argumentsAddress) => null;
 
-    internal IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>
+    // The three group-count words the command processor fetched for an indirect dispatch whose own shader then overwrote
+    // its record (ResolvedDispatch.FetchedArguments): the dispatch runs these counts, not what the record holds when it runs.
+    IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>
         throw new NotSupportedException("The render host cannot bind fetched indirect arguments.");
 
     // Records the command from prepared arguments without acquiring more guest resources; the group counts are

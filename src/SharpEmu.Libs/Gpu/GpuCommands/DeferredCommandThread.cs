@@ -299,6 +299,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         Enqueue(item);
     }
 
+    // Every queued item runs before this returns (ICommandStreamHost.SettleDeferredWork on the Metal host).
+    public void RunQueued() => Run(static () => { });
+
     public void Run(Action action)
     {
         var item = new Item { Kind = Kind.Call, Action = action, Sync = true, GateKind = ParallelProgramPrefetch.GateItemKind.Wait };
@@ -586,6 +589,10 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             return true;
         }
     }
+
+    // Whether a queued fill or copy still has to write bytes in this range (what WaitForPendingRange waits for), without
+    // waiting. The producer thread.
+    public bool HoldsPendingRange(ulong address, ulong size) => _pendingRangeCount != 0 && OverlapsPendingRange(address, size);
 
     // Runs every queued item when one of them is a fill or copy into this range.
     public void WaitForPendingRange(ulong address, ulong size)

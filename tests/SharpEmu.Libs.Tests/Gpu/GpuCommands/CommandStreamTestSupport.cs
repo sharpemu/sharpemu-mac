@@ -35,6 +35,9 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost, ICommandS
     public IndirectArgumentWrites? ArgumentWrites { get; set; }
     IndirectArgumentWrites? ICommandStreamHost.IndirectArgumentWrites => ArgumentWrites;
     bool ICommandStreamHost.TryReadIndirectBacking(ulong address, Span<byte> destination) => GuestMemory.TryRead(address, destination);
+    // ICommandStreamHost.SettleDeferredWork: runs the work the test holds "deferred" and says whether there was any.
+    public Func<bool>? SettleDeferred { get; set; }
+    bool ICommandStreamHost.SettleDeferredWork() => SettleDeferred?.Invoke() == true;
 
     public Func<int, ulong>? ReadOcclusionSamples { get; set; }
 

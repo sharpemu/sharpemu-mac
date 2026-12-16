@@ -96,7 +96,7 @@ internal sealed partial class MetalRenderHost
 
         var culture = System.Globalization.CultureInfo.InvariantCulture;
         var (runs, runWaitMs, spaceWaitMs, items) = thread.TakeCounters();
-        return $"runs={runs} run_wait_ms={runWaitMs.ToString("F1", culture)} space_wait_ms={spaceWaitMs.ToString("F1", culture)} items={items} sites=({TakeSyncSites()}) fill_reads={Interlocked.Exchange(ref _queuedFillReads, 0)} fill_image_refusals={Interlocked.Exchange(ref _queuedFillImageRefusals, 0)}{thread.TakeItemSites()}";
+        return $"runs={runs} run_wait_ms={runWaitMs.ToString("F1", culture)} space_wait_ms={spaceWaitMs.ToString("F1", culture)} items={items} sites=({TakeSyncSites()}) fill_reads={Interlocked.Exchange(ref _queuedFillReads, 0)} fill_image_refusals={Interlocked.Exchange(ref _queuedFillImageRefusals, 0)} indirect_settle_waits={TakeIndirectSettleWaits()}{thread.TakeItemSites()}";
     }
 
     private int _idleCommitQueued;

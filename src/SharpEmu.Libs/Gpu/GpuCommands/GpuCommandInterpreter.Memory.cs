@@ -129,6 +129,8 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        // A deferred write still ends the indirect records it reaches now, in packet order, as WriteBytes does.
+        _host.IndirectArgumentWrites?.Invalidate(destination, (ulong)source.Length);
         var first = source.Length >= sizeof(ulong)
             ? BinaryPrimitives.ReadUInt64LittleEndian(source)
             : source.Length >= sizeof(uint) ? BinaryPrimitives.ReadUInt32LittleEndian(source) : 0UL;

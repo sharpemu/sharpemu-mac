@@ -19,7 +19,7 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
     // MetalBindlessImageTests' waterfall (wave64): per lane, the key (<< 4) at +0x14000 + lane * 4 of the V# at block + 0x20,
     // s_buffer_load_dwordx8 of the T# at key * 32 through the table V# at block + 0x10, image_sample_l at
     // (0.5, 0.5, layer 1, lod 0) dim:2D_ARRAY with the S# at block + 0x30, the texel stored at lane * 16.
-    private static readonly uint[] Program =
+    internal static readonly uint[] Program =
     [
         0xF4080200, 0xFA000010, 0xF4080600, 0xFA000020, 0xF4080700, 0xFA000030, 0xBF8CC07F, 0x34020082,
         0x4A0202FF, 0x00014000, 0x34060084, 0xE0301000, 0x80060201, 0xBF8C3F70, 0x2C160484, 0x7E0802F0,
@@ -68,11 +68,11 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         return patched;
     }
 
-    private const int Lanes = 64;
-    private const uint KeyOffset = 0x14000;
-    private const uint RecordBytes = 32;
+    internal const int Lanes = 64;
+    internal const uint KeyOffset = 0x14000;
+    internal const uint RecordBytes = 32;
     private const uint Rgba8 = 56;
-    private const uint Type2DArray = 13;
+    internal const uint Type2DArray = 13;
     // Far enough apart that no texture's range (a linear layer is padded) reaches the next one.
     private const int TextureBytes = 0x10000;
 
