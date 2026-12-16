@@ -270,6 +270,39 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
         Assert.Equal(bulkReads, rig.Host.HeapRunReads + rig.Host.HeapRunFallbacks > 0);
     }
 
+    // A record the CPU rewrites before a submission is compared at the first draw of that submission that names its view
+    // (the heap memory epoch advanced), not after up to 16 submissions; with the epoch off the next pass reads the old
+    // texture.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARecordRewrittenBeforeASubmissionIsReadByItsFirstDispatch(bool epoch)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.HeapEpochEnabled = epoch;
+        const int textures = 4;
+        var heap = Build(rig, textures, records: 8, tableRecords: 8);
+        var keys = Enumerable.Range(0, Lanes).Select(lane => lane % 4).ToArray();
+        _ = Pass(rig, heap, keys);
+        var first = Pass(rig, heap, keys);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            AssertTexel(first[lane], Expected(keys[lane] % textures), $"lane {lane} key {keys[lane]}");
+        }
+
+        var revalidations = rig.Host.HeapEpochRevalidations;
+        WriteRecord(rig, heap, 1, 3);
+        var next = Pass(rig, heap, keys);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            var texture = keys[lane] == 1 && epoch ? 3 : keys[lane] % textures;
+            AssertTexel(next[lane], Expected(texture), $"epoch={epoch} lane {lane} key {keys[lane]}");
+        }
+
+        Assert.Equal(epoch, rig.Host.HeapEpochRevalidations > revalidations);
+    }
+
     [Fact]
     public void AHeapThatGrowsPastItsRunKeepsTheElementsItHad()
     {

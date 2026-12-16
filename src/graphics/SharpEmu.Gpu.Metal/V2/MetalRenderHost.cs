@@ -1487,6 +1487,11 @@ internal sealed partial class MetalRenderHost :
             NoteLabelStagedReadsWrite(address, size);
         }
 
+        if (origin is MetalGpuWriteOrigin.Fill or MetalGpuWriteOrigin.Copy or MetalGpuWriteOrigin.EndOfPipeLabel)
+        {
+            NoteHeapStreamWrite(address, size);
+        }
+
         if (SharpEmu.HLE.GpuWriteRing.Enabled)
         {
             // Producer strings by reference: the transfer's label, or the draw/dispatch's kind and label.

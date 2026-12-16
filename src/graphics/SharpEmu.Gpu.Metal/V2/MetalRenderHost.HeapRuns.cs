@@ -150,6 +150,7 @@ internal sealed partial class MetalRenderHost
     private void RevalidateHeapRegionInRuns(HeapRegionEntries entries, ulong serial)
     {
         entries.ValidatedSerial = serial;
+        entries.ValidatedEpoch = _heapMemoryEpoch;
         // Every entry of a view's list holds that view's region while the view keeps it.
         if (entries.Order.Find(static entry => entry.Region is not null)?.Region is not { } region)
         {
