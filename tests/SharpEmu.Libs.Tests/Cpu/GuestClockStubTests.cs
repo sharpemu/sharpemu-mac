@@ -56,10 +56,27 @@ public sealed unsafe class GuestClockStubTests : IDisposable
         var stub = Build(DirectExecutionBackend.GuestFastPathStub.ClockGettime);
         foreach (var clockId in new ulong[] { 4, 5, 7, 8, 11, 12 })
         {
-            var timespec = stackalloc long[2];
+            AssertMonotonicStubMatchesManaged(stub, clockId);
+        }
+    }
+
+    // The stub's monotonic answer lies between two managed reads around it. A guest clock hold that
+    // another test (a shader compile scope) takes meanwhile sends the call to the export, which the
+    // hold tests (GuestClockStubHoldTests) cover; such a sample is taken again.
+    internal static void AssertMonotonicStubMatchesManaged(nint stub, ulong clockId)
+    {
+        var timespec = stackalloc long[2];
+        for (var attempt = 0; ; attempt++)
+        {
+            var generation = GuestClockHold.Generation;
             KernelRuntimeCompatExports.ReadMonotonicSinceStart(out var beforeSeconds, out var beforeNanos);
             var result = ((delegate* unmanaged<ulong, long*, ulong>)stub)(clockId, timespec);
             KernelRuntimeCompatExports.ReadMonotonicSinceStart(out var afterSeconds, out var afterNanos);
+            if (attempt < 100 && (GuestClockHold.Generation != generation || GuestClockHold.Paused))
+            {
+                Thread.Sleep(1);
+                continue;
+            }
 
             Assert.Equal(0UL, result);
             var before = beforeSeconds * 1_000_000_000L + beforeNanos;
@@ -67,6 +84,26 @@ public sealed unsafe class GuestClockStubTests : IDisposable
             var actual = timespec[0] * 1_000_000_000L + timespec[1];
             Assert.InRange(timespec[1], 0, 999_999_999);
             Assert.InRange(actual, before, after);
+            return;
+        }
+    }
+
+    internal static void AssertProcessTimeStubMatchesManaged(nint stub)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var generation = GuestClockHold.Generation;
+            var before = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
+            var actual = ((delegate* unmanaged<ulong>)stub)();
+            var after = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
+            if (attempt < 100 && (GuestClockHold.Generation != generation || GuestClockHold.Paused))
+            {
+                Thread.Sleep(1);
+                continue;
+            }
+
+            Assert.InRange(actual, before, after);
+            return;
         }
     }
 
@@ -175,11 +212,7 @@ public sealed unsafe class GuestClockStubTests : IDisposable
         }
 
         var stub = Build(DirectExecutionBackend.GuestFastPathStub.ProcessTimeMicroseconds);
-        var before = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
-        var actual = ((delegate* unmanaged<ulong>)stub)();
-        var after = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
-
-        Assert.InRange(actual, before, after);
+        AssertProcessTimeStubMatchesManaged(stub);
     }
 
     [Fact]
@@ -193,13 +226,16 @@ public sealed unsafe class GuestClockStubTests : IDisposable
 
     // Emits the stub at +0x200 of an executable page and a fallback trampoline at +0x100 that
     // returns a recognisable value.
-    private nint Build(DirectExecutionBackend.GuestFastPathStub kind)
+    private nint Build(DirectExecutionBackend.GuestFastPathStub kind) => Build(_page, kind);
+
+    internal static nint Build(byte* _page, DirectExecutionBackend.GuestFastPathStub kind)
     {
         var libSystem = NativeLibrary.Load("/usr/lib/libSystem.B.dylib");
         var targets = new DirectExecutionBackend.ClockStubTargets(
             NativeLibrary.GetExport(libSystem, "mach_absolute_time"),
             KernelRuntimeCompatExports.ProcessStartCounter,
-            NativeLibrary.GetExport(libSystem, "clock_gettime"));
+            NativeLibrary.GetExport(libSystem, "clock_gettime"),
+            GuestClockHold.NativeState);
 
         // mov rax, imm64 / ret
         _page[0x100] = 0x48;
@@ -207,7 +243,8 @@ public sealed unsafe class GuestClockStubTests : IDisposable
         *(ulong*)(_page + 0x102) = FallbackSentinel;
         _page[0x10A] = 0xC3;
         var code = DirectExecutionBackend.EmitGuestClockStub(kind, targets, (nint)(_page + 0x100));
-        Assert.True(code.Count < 0x200);
+        // The backend allocates 256 bytes per stub and installs none that does not fit.
+        Assert.True(code.Count <= 256, $"{kind} stub is {code.Count} bytes");
         for (var i = 0; i < code.Count; i++)
         {
             _page[0x200 + i] = code[i];

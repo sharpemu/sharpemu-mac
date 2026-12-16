@@ -58,9 +58,11 @@ public sealed unsafe partial class DirectExecutionBackend
 	/// <summary>
 	/// What a clock stub calls and subtracts: the host's monotonic counter (the same
 	/// <c>mach_absolute_time</c> the managed Stopwatch reads, which makes the stub's answer
-	/// exactly the managed export's), the process start in that counter, and the host realtime clock.
+	/// exactly the managed export's), the process start in that counter, the host realtime clock, and
+	/// the guest clock hold's published state (<see cref="GuestClockHold.NativeState"/>): the monotonic
+	/// and process-time stubs subtract the time the guest clock was held, as the managed clocks do.
 	/// </summary>
-	internal readonly record struct ClockStubTargets(nint MachAbsoluteTime, long ProcessStartCounter, nint ClockGettime);
+	internal readonly record struct ClockStubTargets(nint MachAbsoluteTime, long ProcessStartCounter, nint ClockGettime, nint ClockHoldState);
 
 	// SHARPEMU_HLE_FAST_CLOCK=0 keeps the clock reads on the managed exports.
 	private static readonly bool ClockStubsEnabled =
@@ -230,7 +232,8 @@ public sealed unsafe partial class DirectExecutionBackend
 			return null;
 		}
 
-		return new ClockStubTargets(counter, SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.ProcessStartCounter, clockGettime);
+		return new ClockStubTargets(counter, SharpEmu.Libs.Kernel.KernelRuntimeCompatExports.ProcessStartCounter, clockGettime,
+			GuestClockHold.NativeState);
 	}
 
 	internal static GuestFastPathStub ClassifyGuestFastPathStub(string nid) => nid switch
@@ -300,7 +303,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		var code = kind is GuestFastPathStub.ClockGettime or GuestFastPathStub.GetTimeOfDay or GuestFastPathStub.ProcessTimeMicroseconds
 			? EmitGuestClockStub(kind, _clockStubTargets!.Value, fallbackTrampoline)
 			: EmitGuestFastPathStub(kind, _fastPathBlockTlsIndex, fallbackTrampoline);
-		var stubAllocationSize = 192u;
+		var stubAllocationSize = 256u;
 		if (code.Count > stubAllocationSize)
 		{
 			return false;
@@ -498,11 +501,36 @@ public sealed unsafe partial class DirectExecutionBackend
 			}
 		}
 
-		// call mach_absolute_time, leaving the nanoseconds since process start in RAX.
-		void EmitElapsedNanoseconds()
+		void EmitJump(List<int> fixups)
 		{
+			Emit(0xE9, 0, 0, 0, 0);                                          // jmp rel32
+			fixups.Add(code.Count - 4);
+		}
+
+		// The guest clock's nanoseconds since process start in RAX, read the way
+		// GuestClockHold.GuestStopwatchTicks reads them: the host counter minus the time the guest
+		// clock was held, all under the hold's sequence. The caller has reserved [rsp] (8 bytes) and
+		// aligned the stack for the call. While a hold is on, or while one begins or ends (odd or
+		// changed sequence), the managed clock returns the frozen hold start minus the earlier holds:
+		// the stub leaves that to the export (a branch to frameFixups, with the frame still on), so the
+		// two never disagree. A negative result (holds that began before the process start counter)
+		// is also the export's (a branch to slowPathFixups once the caller dropped its frame).
+		void EmitGuestElapsedNanoseconds(List<int> frameFixups)
+		{
+			Emit(0x49, 0xBA); EmitImm64(targets.ClockHoldState);             // mov r10, imm64 (hold state)
+			Emit(0x49, 0x8B, 0x42, (byte)GuestClockHold.NativeSequenceOffset); // mov rax, [r10+seq]
+			Emit(0xA8, 0x01);                                                // test al, 1
+			EmitBranch(0x75, frameFixups);                                   // jnz slow (a hold begins or ends)
+			Emit(0x49, 0x83, 0x7A, (byte)GuestClockHold.NativePausedOffset, 0x00); // cmp qword [r10+paused], 0
+			EmitBranch(0x75, frameFixups);                                   // jne slow (held)
+			Emit(0x48, 0x89, 0x04, 0x24);                                    // mov [rsp], rax (sequence)
 			Emit(0x48, 0xB8); EmitImm64(targets.MachAbsoluteTime);           // mov rax, imm64
 			Emit(0xFF, 0xD0);                                                // call rax
+			Emit(0x49, 0xBA); EmitImm64(targets.ClockHoldState);             // mov r10, imm64 (call clobbered it)
+			Emit(0x49, 0x2B, 0x42, (byte)GuestClockHold.NativeHeldStopwatchOffset); // sub rax, [r10+held]
+			Emit(0x48, 0x8B, 0x0C, 0x24);                                    // mov rcx, [rsp]
+			Emit(0x49, 0x3B, 0x4A, (byte)GuestClockHold.NativeSequenceOffset); // cmp rcx, [r10+seq]
+			EmitBranch(0x75, frameFixups);                                   // jne slow (a hold began or ended meanwhile)
 			Emit(0x48, 0xB9); EmitImm64(targets.ProcessStartCounter);        // mov rcx, imm64
 			Emit(0x48, 0x29, 0xC8);                                          // sub rax, rcx
 		}
@@ -530,16 +558,29 @@ public sealed unsafe partial class DirectExecutionBackend
 				Emit(0xB8, 0xB0, 0x19, 0x00, 0x00);                          // mov eax, 0x19B0 (monotonic ids 4 5 7 8 11 12)
 				Emit(0x0F, 0xA3, 0xF8);                                      // bt eax, edi
 				EmitBranch(0x73, realtimeFixups);                            // jnc not-monotonic
-				Emit(0x56);                                                  // push rsi (keeps the stack 16-aligned for the call)
-				EmitElapsedNanoseconds();
+				var monotonicFrameFixups = new List<int>();
+				// The arguments are kept for the export: the call clobbers rdi and rsi.
+				Emit(0x56);                                                  // push rsi
+				Emit(0x57);                                                  // push rdi
+				Emit(0x48, 0x83, 0xEC, 0x08);                                // sub rsp, 8 (sequence slot; 16-aligned for the call)
+				EmitGuestElapsedNanoseconds(monotonicFrameFixups);
+				Emit(0x48, 0x83, 0xC4, 0x08);                                // add rsp, 8
+				Emit(0x5F);                                                  // pop rdi
+				Emit(0x5E);                                                  // pop rsi
+				Emit(0x48, 0x85, 0xC0);                                      // test rax, rax
+				EmitBranch(0x78, slowPathFixups);                            // js slow
 				Emit(0x31, 0xD2);                                            // xor edx, edx
 				Emit(0xB9, 0x00, 0xCA, 0x9A, 0x3B);                          // mov ecx, 1000000000
 				Emit(0x48, 0xF7, 0xF1);                                      // div rcx -> rax = seconds, rdx = nanoseconds
-				Emit(0x5E);                                                  // pop rsi
 				Emit(0x48, 0x89, 0x06);                                      // mov [rsi], rax
 				Emit(0x48, 0x89, 0x56, 0x08);                                // mov [rsi+8], rdx
 				Emit(0x31, 0xC0);                                            // xor eax, eax
 				Emit(0xC3);                                                  // ret
+				Patch(monotonicFrameFixups);
+				Emit(0x48, 0x83, 0xC4, 0x08);                                // add rsp, 8
+				Emit(0x5F);                                                  // pop rdi
+				Emit(0x5E);                                                  // pop rsi
+				EmitJump(slowPathFixups);                                    // jmp slow
 				Patch(realtimeFixups);
 				Emit(0xB8, 0x01, 0x06, 0x00, 0x00);                          // mov eax, 0x601 (realtime ids 0 9 10)
 				Emit(0x0F, 0xA3, 0xF8);                                      // bt eax, edi
@@ -585,14 +626,19 @@ public sealed unsafe partial class DirectExecutionBackend
 
 			case GuestFastPathStub.ProcessTimeMicroseconds:
 			{
-				Emit(0x48, 0x83, 0xEC, 0x08);                                // sub rsp, 8 (16-align for the call)
-				EmitElapsedNanoseconds();
+				var processFrameFixups = new List<int>();
+				Emit(0x48, 0x83, 0xEC, 0x08);                                // sub rsp, 8 (sequence slot; 16-aligned for the call)
+				EmitGuestElapsedNanoseconds(processFrameFixups);
+				Emit(0x48, 0x83, 0xC4, 0x08);                                // add rsp, 8
+				Emit(0x48, 0x85, 0xC0);                                      // test rax, rax
+				EmitBranch(0x78, slowPathFixups);                            // js slow (the export clamps to 0)
 				Emit(0x31, 0xD2);                                            // xor edx, edx
 				Emit(0xB9, 0xE8, 0x03, 0x00, 0x00);                          // mov ecx, 1000
 				Emit(0x48, 0xF7, 0xF1);                                      // div rcx
-				Emit(0x48, 0x83, 0xC4, 0x08);                                // add rsp, 8
 				Emit(0xC3);                                                  // ret
-				// Nothing to decline: the stub answers every call, but the fallback keeps the layout uniform.
+				Patch(processFrameFixups);
+				Emit(0x48, 0x83, 0xC4, 0x08);                                // add rsp, 8
+				EmitJump(slowPathFixups);                                    // jmp slow (held, or a hold began or ended)
 				break;
 			}
 

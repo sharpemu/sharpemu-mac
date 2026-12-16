@@ -3,8 +3,8 @@
 
 namespace SharpEmu.Libs.Kernel;
 
-// macOS keeps [0x10_0000_0000, 0x70_0000_0000) for graphics memory, which is the first
-// 0x60_0000_0000 bytes of the PS5 app map area. Direct execution uses guest addresses as host
+// macOS keeps [0xF_C000_0000, 0x70_0000_0000) for graphics memory, which covers the first
+// 0x60_0000_0000 bytes of the PS5 app map area and the 1 GiB below it. Direct execution uses guest addresses as host
 // addresses, so nothing can live there: kernel-chosen placements search around the window on
 // every macOS, and from macOS 27 on, where the host refuses even fixed mappings in it, a guest
 // that maps at a fixed address inside the window is served above it instead.
@@ -21,10 +21,17 @@ namespace SharpEmu.Libs.Kernel;
 // refused, with ENOMEM, the error of an occupied fixed range, before it touches any state.
 internal static class GuestVaHole
 {
-    public const ulong Start = 0x10_0000_0000UL;
+    // The host's guard as measured on macOS 27, for x64 (Rosetta) and arm64 processes alike: mach_vm_region
+    // reports two no-access entries, [0xF_C000_0000, 0x10_0000_0000) and [0x10_0000_0000, 0x70_0000_0000), a
+    // fixed mach_vm_allocate in either fails with KERN_NO_SPACE and an mmap hint there is moved, while
+    // 0xF_BFFF_0000 and 0x70_0000_0000 map exactly.
+    public const ulong Start = 0xF_C000_0000UL;
     public const ulong End = 0x70_0000_0000UL;
 
-    // Where the window's first byte moves to; SHARPEMU_VA_HOLE_BASE overrides it (hexadecimal).
+    // Where the PS5 user area's first byte (0x10_0000_0000) moves to; SHARPEMU_VA_HOLE_BASE overrides it
+    // (hexadecimal). The shift is anchored there rather than at Start because the load-time patcher moves the
+    // user-area arena bases it recognises by it: 0x10_0000_0000 -> 0x80_0000_0000, 0xF_C000_0000 -> 0x7F_C000_0000.
+    private const ulong UserAreaStart = 0x10_0000_0000UL;
     private const ulong DefaultRelocatedBase = 0x80_0000_0000UL;
 
     private static int _blockedFixedRequests;
@@ -54,7 +61,7 @@ internal static class GuestVaHole
                 text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? text[2..] : text, 16);
         }
 
-        return unchecked(relocatedBase - Start);
+        return unchecked(relocatedBase - UserAreaStart);
     }
 
     // SHARPEMU_VA_HOLE_VIRTUAL=1 (experimental): the host keeps a fixed request there as a view record

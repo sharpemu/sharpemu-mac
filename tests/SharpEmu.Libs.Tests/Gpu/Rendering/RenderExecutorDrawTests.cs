@@ -28,10 +28,11 @@ public sealed class RenderExecutorDrawTests : IDisposable
     private readonly InputsCheckingPrefetch _prefetch;
 
     // The shared engine's native color-clear metadata (ImageRequestBuilders.NativeColorClearMetadata, on by default) is
-    // process-wide, and the test assembly composes the Metal backend, whose factory turns it off
-    // (MetalGpuBackend.ConfigureSharedGpuCode) the first time any test, in any collection, reaches the backend's host (a
-    // shader compile, a VideoOut flip). These tests describe the engine with its default: after that point a pending CMASK
-    // clear lost its metadata, ColorMetadataModes(mode 2) acquired nothing, and the test failed in some full runs only.
+    // process-wide, and on macOS the test assembly applies the Metal backend's shared settings before any test runs
+    // (FakeCpuMemory module initializer, MetalGpuBackend.ConfigureSharedGpuCode), which turn it off, as macOS ships.
+    // These tests describe the engine with its default, so they pin it: without it a pending CMASK clear has no
+    // metadata and ColorMetadataModes(mode 2) acquires nothing. (Before the settings were applied up front, the
+    // backend's lazy factory flipped it under these tests at a random point, and the test failed in some full runs only.)
     private readonly bool _nativeColorClearMetadata = ImageRequestBuilders.NativeColorClearMetadata;
 
     public RenderExecutorDrawTests()
