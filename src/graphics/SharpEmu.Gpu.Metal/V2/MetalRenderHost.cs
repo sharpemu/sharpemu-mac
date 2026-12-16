@@ -1373,8 +1373,10 @@ internal sealed partial class MetalRenderHost :
         // The buffer the wait was for, so the report can say what the GPU spent on it.
         var buffer = InFlightBufferFor(serial, out var commitTime);
         ReportWait(serial, started, started, buffer, commitTime, in profile, reason, partial: true);
-        _guestMemory.NoteCompleted(serial);
+        // What the GPU really completed, not the serial asked for: a cancelled wait returns
+        // before the GPU got there, and what the unfinished submissions use must stay.
         var completed = CompletedSerial;
+        _guestMemory.NoteCompleted(completed);
         _gpuWrites.Retire(completed);
         RetirePendingCopies(completed);
         _cpOverlay.Retire(completed);

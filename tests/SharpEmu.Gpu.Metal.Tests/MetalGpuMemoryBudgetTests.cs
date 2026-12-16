@@ -198,6 +198,43 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         }
     }
 
+    // The bound waits for the oldest submission holding memory. A cancelled wait returns before
+    // the GPU got there; it used to mark the asked serial completed anyway, so every round of the
+    // bound released the oldest submission's windows and the loop ran until it had released
+    // everything it held, with the GPU having finished nothing.
+    [Fact]
+    public void ACancelledBoundWaitReleasesNothingTheGpuHasNotFinished()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        host.DeferredMemoryBudgetBytes = 32 * Mb;
+        var gate = rig.HoldQueue();
+        Assert.True(host.IsRecording);
+        var memory = host.GuestMemory;
+        var releasedBefore = memory.WindowCounts.Released;
+        // The recording blocks in the bound at its second re-cut; the cancel lets it go.
+        var recording = Task.Run(() => Recut(host, 6));
+        Assert.False(recording.Wait(300), "The bound did not wait for the held GPU.");
+        host.Completions.CancelWaits();
+        try
+        {
+            Assert.True(recording.Wait(2000), "The recording did not leave the bound once its waits were cancelled.");
+            output.WriteLine($"completed={host.Completions.CompletedHint} released={memory.WindowCounts.Released - releasedBefore} " +
+                $"held_mb={host.DeferredReleaseBytes.Bytes / Mb} waits={host.DeferredBoundWaits}");
+            Assert.Equal(releasedBefore, memory.WindowCounts.Released);
+            Assert.True(host.DeferredReleaseBytes.Bytes > 32 * Mb);
+        }
+        finally
+        {
+            host.Completions.ResumeWaits();
+            MetalV2Native.SendVoidValue64(gate, SelSetSignaledValue, 1);
+        }
+
+        host.FlushAndWaitForGpu();
+        Assert.True(memory.WindowCounts.Released > releasedBefore);
+    }
+
     // A GPU that never finishes: the teardown gives up after its bound, says so, and leaves what
     // the GPU may still use alive instead of freeing it under it.
     [Fact]

@@ -191,12 +191,18 @@ internal sealed partial class MetalRenderHost
                     "SHARPEMU_METAL_V2_INFLIGHT_MB sets the budget (0 turns the bound off).");
             }
 
+            if (_completions.WaitsCancelled)
+            {
+                // The worker is stopping: a wait would return at once and release nothing.
+                return;
+            }
+
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             WaitForCommittedSerial(oldest, MetalWaitReason.Other);
             Interlocked.Add(ref _deferredBoundWaitTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             Interlocked.Increment(ref _deferredBoundWaits);
             var (next, nextOldest) = DeferredReleaseBytes;
-            if (nextOldest == oldest && next >= held)
+            if (_completions.WaitsCancelled || (nextOldest == oldest && next >= held))
             {
                 // The wait returned without the GPU reaching it (the worker is stopping).
                 return;
