@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 using Xunit.Abstractions;
@@ -416,6 +417,38 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         {
             MetalRenderHost.PostedWordCopyHostStore = saved;
         }
+    }
+
+    // An end-of-pipe label (RELEASE_MEM) into a plane the depth image still owes: the stencil goes out ahead of the label
+    // (MetalCommandStream's label copy, the CPU store at completion with GPU labels off), so guest memory keeps the label
+    // and the pass's stencil around it, and the next stencil test reads both.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnEndOfPipeLabelIntoAnOwedPlaneLandsAfterThePassesStencil(bool gpuLabels)
+    {
+        using var rig = CreateRig(gpuLabels);
+        if (rig is null) return;
+        var d = NewRig(rig);
+        var pass = new ScenePm4();
+        FillStencil(d, pass, Passed);
+        rig.Submit(pass);
+        rig.Drain();
+
+        rig.Host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write32, 1, d.Stencil, Written * 0x0101_0101u));
+        rig.Host.FlushAndWaitForGpu();
+        rig.Drain();
+        var stencil = d.QueueStencilReadback();
+        rig.Submit(d.Pm4);
+        var values = stencil();
+        _ = rig.Read<float>(d.Depth, 1);
+        var bytes = rig.Read(d.Stencil, PlaneBytes);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(4, bytes.AsSpan(0, 4).Count(Written));
+        Assert.Equal(Texels - 4, bytes.AsSpan(4, Texels - 4).Count(Passed));
+        var histogram = string.Join(' ', values.GroupBy(value => value).Select(group => $"{group.Key:X2}x{group.Count()}"));
+        Assert.True(values.Count(value => value == Written) == 4, histogram);
+        Assert.True(values.Count(value => value == Passed) == Texels - 4, histogram);
     }
 
     // A synchronized read of a plane the depth image still owes, with nothing read from the depth plane first: the read

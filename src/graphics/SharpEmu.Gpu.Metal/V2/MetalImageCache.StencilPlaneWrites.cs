@@ -196,6 +196,21 @@ internal sealed partial class MetalImageCache
         }
     }
 
+    /// <summary>
+    /// A store the CPU made into the range outside <see cref="InvalidateMemory"/> (an end-of-pipe label landed at its
+    /// completion, which published the plane when it was recorded): a stencil plane under it goes stale.
+    /// </summary>
+    public void NoteStencilPlaneStore(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size) || !MayHaveStencilPlane(address, size))
+        {
+            return;
+        }
+
+        using var held = _lock.Hold();
+        NoteStencilPlanesCpuWrittenLocked(address, size);
+    }
+
     // A bind that uses stencil claims its plane. Upstream has one record per plane, which AssociateStencilRange
     // re-associates with whichever depth image binds it, so only the last binder's stencil is ever owed and the next bind
     // sees it. Metal keeps the plane in each depth texture: another depth image whose plane covers the same bytes and that

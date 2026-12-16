@@ -892,6 +892,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // Recorded ahead of the label, so its bytes land before the guest is told the
         // work is done.
         _imageCache.PublishLinearGpuWrites();
+        // A label into a stencil plane its depth image still owes: the stencil goes out first, ahead of the label however
+        // it lands (an encoded copy, or the CPU store at completion below), and the plane goes stale
+        // (MetalImageCache.StencilPlaneWrites.cs). Off a plane this is one lock-free span test.
+        if (EndOfPipeLabelBytes(write.Kind) is var planeLabelBytes and not 0 && DefersEndOfPipeLabel(write.Kind) &&
+            write.Destination != 0 && (ulong)planeLabelBytes <= ulong.MaxValue - write.Destination)
+        {
+            _imageCache.PublishStencilPlanesUnderGpuWrite(write.Destination, (ulong)planeLabelBytes);
+        }
+
         var label = write;
         var eventId = write.EventId;
         var contextId = write.ContextId;
@@ -2661,6 +2670,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
                 $"An end-of-pipe label cannot be written to guest memory: " +
                 $"address=0x{write.Destination:X16} bytes={bytes}.");
         }
+
+        // The label is in guest memory now: a stencil plane under it reloads at its next bind.
+        _imageCache.NoteStencilPlaneStore(write.Destination, (ulong)bytes);
 
         if (CommandProcessorWriteHistory.Enabled)
         {
