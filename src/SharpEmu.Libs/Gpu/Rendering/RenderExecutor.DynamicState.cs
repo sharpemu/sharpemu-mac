@@ -149,9 +149,12 @@ public sealed partial class RenderExecutor
 
         var blend = ResolveBlendConstants(context.BlendColor, constantSources, submitId, packetAddress);
         // The depth block holds every fragment depth inside the viewport's own bounds, unless the guest turns that off.
+        // The bounds are the guest's PA_SC_VPORT_ZMIN/ZMAX (upstream), not the host transform's range, which
+        // HostViewportTransform keeps inside [0, 1] and, when the program maps the depth, sets to the clamp range itself.
         var unclamped = context.DepthRenderOverride.DisableViewportClamp;
-        var depthClampMin = unclamped ? -float.MaxValue : MathF.Min(viewport.MinDepth, viewport.MaxDepth);
-        var depthClampMax = unclamped ? float.MaxValue : MathF.Max(viewport.MinDepth, viewport.MaxDepth);
+        ref readonly var guestViewport = ref viewportRegisters.Primary;
+        var depthClampMin = unclamped ? -float.MaxValue : MathF.Min(guestViewport.MinDepth, guestViewport.MaxDepth);
+        var depthClampMax = unclamped ? float.MaxValue : MathF.Max(guestViewport.MinDepth, guestViewport.MaxDepth);
         var dynamicState = new DynamicDrawState(
             viewport.X,
             viewport.Y,
