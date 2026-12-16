@@ -8506,14 +8506,15 @@ public static partial class KernelMemoryCompatExports
             }
 
             var size = isDirectory ? 65536L : ((FileInfo)info).Length;
+            var creationTime = info.CreationTimeUtc;
             return TryWriteKernelStat(
                 ctx,
                 statAddress,
-                isDirectory ? KernelStatModeDirectory : KernelStatModeRegular,
+                GuestFileModes.Apply(hostPath, isDirectory ? KernelStatModeDirectory : KernelStatModeRegular, creationTime),
                 size,
                 info.LastAccessTimeUtc,
                 info.LastWriteTimeUtc,
-                info.CreationTimeUtc,
+                creationTime,
                 hostPath);
         }
         catch (UnauthorizedAccessException)
