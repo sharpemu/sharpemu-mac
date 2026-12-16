@@ -22,6 +22,7 @@ public static class NetCtlExports
 {
     private const int MaxCallbacks = 8;
     internal const int NetCtlErrorCallbackMax = unchecked((int)0x80412103);
+    internal const int NetCtlErrorIdNotFound = unchecked((int)0x80412104);
     internal const int NetCtlErrorInvalidId = unchecked((int)0x80412105);
     internal const int NetCtlErrorInvalidCode = unchecked((int)0x80412106);
     internal const int NetCtlErrorInvalidAddress = unchecked((int)0x80412107);
@@ -308,9 +309,14 @@ public static class NetCtlExports
             return ctx.SetReturn(NetCtlErrorInvalidId, typeof(long));
         }
 
-        // Unregistering a free slot succeeds: the one reference that covers it does the same.
+        // A free slot is ID_NOT_FOUND (upstream c55d1208f; the SDK names 0x80412104 for it).
         lock (Gate)
         {
+            if (table[callbackId] == default)
+            {
+                return ctx.SetReturn(NetCtlErrorIdNotFound, typeof(long));
+            }
+
             table[callbackId] = default;
         }
 
