@@ -41,9 +41,6 @@ internal interface IMetalImageCacheOwner
     {
     }
 
-    // Whether any such store is still to land: the one read a bind pays while none is.
-    bool HasPendingCompletionStores => false;
-
     // Whether a GPU write recorded ahead of now and held to an encoder boundary or the commit - a command-processor copy,
     // a guest fill the open pass holds - lands in these guest bytes (MetalImageCache.OrderWindowViewAfterHeldWrites).
     // With nothing held this is a count read.

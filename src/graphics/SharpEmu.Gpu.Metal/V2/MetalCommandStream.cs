@@ -1619,7 +1619,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var landedKind = CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null;
         var lazy = RidesNextCommit(clock: false);
         Interlocked.Increment(ref _owedHostLabels);
-        Interlocked.Increment(ref _pendingCompletionStores);
+        Interlocked.Increment(ref _imageCache.PendingCompletionStores);
         var storeSerial = QueueCompletion(() =>
         {
             try
@@ -1640,7 +1640,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             finally
             {
                 store.Landed = true;
-                Interlocked.Decrement(ref _pendingCompletionStores);
+                Interlocked.Decrement(ref _imageCache.PendingCompletionStores);
                 Interlocked.Decrement(ref _owedHostLabels);
             }
         }, lazy ? (address, bytes.Length) : null, probeRange: (address, bytes.Length));
@@ -1650,8 +1650,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             lock (_completionStores)
             {
                 // Landed ones go here too, so stores no reader waits for do not pile up.
-                _completionStores.RemoveAll(static store => store.Landed);
                 _completionStores.Add(store);
+                PruneCompletionStoresLocked();
             }
         }
     }
@@ -1670,8 +1670,32 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     private readonly List<CompletionStore> _completionStores = [];
-    // Stores queued and not landed yet: the one read a reader pays while none is pending.
-    private int _pendingCompletionStores;
+    // Stores queued and not landed yet are counted in MetalImageCache.PendingCompletionStores, a field both the cache's
+    // image acquires and the host's buffer readers read directly: the one read a reader pays while none is pending.
+
+    // The hull of the stores in _completionStores, written under its lock on the worker (the one thread that adds stores
+    // and that readers' waits run on, RunTagged) and read without it: a reader outside it takes no lock and scans nothing.
+    private ulong _completionStoreLow = ulong.MaxValue;
+    private ulong _completionStoreHigh;
+
+    private bool CompletionStoresMayOverlap(ulong address, ulong size) =>
+        address < Volatile.Read(ref _completionStoreHigh) && address + size > Volatile.Read(ref _completionStoreLow);
+
+    // Caller holds the _completionStores lock: drops the landed stores and measures the hull of the rest.
+    private void PruneCompletionStoresLocked()
+    {
+        _completionStores.RemoveAll(static store => store.Landed);
+        var low = ulong.MaxValue;
+        ulong high = 0;
+        foreach (var store in _completionStores)
+        {
+            low = Math.Min(low, store.Address);
+            high = Math.Max(high, store.Address + store.Size);
+        }
+
+        Volatile.Write(ref _completionStoreLow, low);
+        Volatile.Write(ref _completionStoreHigh, high);
+    }
     private long _completionStoreWaits;
     private long _completionStoreOrderFailures;
 
@@ -1690,14 +1714,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <summary>Test seam: runs on the worker before a reader waits for a completion-landed command-processor store.</summary>
     internal Action? CompletionStoreWaitForTest { get; set; }
 
-    bool IMetalImageCacheOwner.HasPendingCompletionStores => Volatile.Read(ref _pendingCompletionStores) != 0;
-
     // Before a record-time reader of guest bytes: an image reload, a buffer binding, a copy source, indirect arguments.
     // With no completion-landed store pending this is the one read.
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     private void OrderAfterCompletionStores(ulong address, ulong size)
     {
-        if (Volatile.Read(ref _pendingCompletionStores) != 0)
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) != 0)
         {
             ((IMetalImageCacheOwner)this).LandCompletionStores(address, size);
         }
@@ -1710,7 +1732,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // work has run when this returns. The reader then records into a later submission, which the GPU runs after the store.
     void IMetalImageCacheOwner.LandCompletionStores(ulong address, ulong size)
     {
-        if (Volatile.Read(ref _pendingCompletionStores) == 0)
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) == 0)
         {
             return;
         }
@@ -1721,10 +1743,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             return;
         }
 
+        if (!CompletionStoresMayOverlap(address, size))
+        {
+            return;
+        }
+
         ulong serial = 0;
         lock (_completionStores)
         {
-            _completionStores.RemoveAll(static store => store.Landed);
+            PruneCompletionStoresLocked();
             foreach (var store in _completionStores)
             {
                 if (store.Serial > serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
@@ -1767,7 +1794,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // store is in guest memory, so a store the completion has already passed was landed before this upload read.
     private void NoteUploadOverCompletionStores(ulong address, ulong size)
     {
-        if (Volatile.Read(ref _pendingCompletionStores) == 0)
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) == 0 || !CompletionStoresMayOverlap(address, size))
         {
             return;
         }
