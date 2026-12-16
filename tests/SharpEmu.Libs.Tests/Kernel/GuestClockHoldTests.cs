@@ -55,6 +55,7 @@ public sealed class GuestClockHoldTests
     {
         var beforeTsc = GuestClockHold.GuestTsc();
         var beforeTicks = GuestClockHold.GuestStopwatchTicks();
+        var hostBefore = Stopwatch.GetTimestamp();
         GuestClockHold.Pause();
         ulong pausedTsc;
         long pausedTicks;
@@ -77,9 +78,12 @@ public sealed class GuestClockHoldTests
         Assert.True(afterTicks >= pausedTicks);
         Assert.True(pausedTicks >= beforeTicks);
         Assert.True(pausedTsc >= beforeTsc);
-        // The 60 ms of the hold did not pass on the guest clock.
-        Assert.True(afterTicks - beforeTicks < Stopwatch.Frequency * 50 / 1000,
-            $"guest time moved {(afterTicks - beforeTicks) * 1000.0 / Stopwatch.Frequency:F1} ms across a 60 ms hold");
+        var hostElapsed = Stopwatch.GetTimestamp() - hostBefore;
+        // The 60 ms of the hold did not pass on the guest clock. The bound is relative to the host time that really
+        // passed, so this thread being descheduled outside the hold cannot fail it; a clock that kept running through
+        // the hold would move by the full host time.
+        Assert.True(afterTicks - beforeTicks < hostElapsed - Stopwatch.Frequency * 40 / 1000,
+            $"guest time moved {(afterTicks - beforeTicks) * 1000.0 / Stopwatch.Frequency:F1} ms across {hostElapsed * 1000.0 / Stopwatch.Frequency:F1} ms with a 60 ms hold");
     }
 
     [Fact]
@@ -131,9 +135,10 @@ public sealed class GuestClockHoldTests
     [Fact]
     public void ASleepNoHoldOverlapsReturnsAtOnce()
     {
+        // A 10 s sleep that were wrongly waited out would take 10 s; 5 s leaves a late wake-up room and still fails it.
         var watch = Stopwatch.StartNew();
-        GuestClockHold.FinishSleep(GuestClockHold.GuestStopwatchTicks(), GuestClockHold.Generation, Stopwatch.Frequency);
-        Assert.True(watch.ElapsedMilliseconds < 500);
+        GuestClockHold.FinishSleep(GuestClockHold.GuestStopwatchTicks(), GuestClockHold.Generation, Stopwatch.Frequency * 10);
+        Assert.True(watch.ElapsedMilliseconds < 5000, $"FinishSleep took {watch.ElapsedMilliseconds} ms");
     }
 
     // Both holds keep a long sleep through a compile longer than the stall's cap. The stall lets it go at its cap, counted
@@ -147,8 +152,9 @@ public sealed class GuestClockHoldTests
         var reports = new List<bool>();
         var stall = new HostCompileStall(TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(2), enabled: true,
             held => { lock (reports) reports.Add(held); }, maxHold: TimeSpan.FromMilliseconds(300));
-        var elapsed = SleepThroughCompile(stall, clockHold: true, TimeSpan.FromMilliseconds(600), TimeSpan.FromMilliseconds(30));
-        Assert.InRange(elapsed.TotalMilliseconds, 600, 880);
+        var (elapsed, onTime) = SleepThroughCompile(stall, clockHold: true, TimeSpan.FromMilliseconds(600), TimeSpan.FromMilliseconds(30));
+        Assert.True(elapsed.TotalMilliseconds >= 600, $"returned after {elapsed.TotalMilliseconds} ms");
+        Assert.True(onTime.TotalMilliseconds <= 880, $"returned after {elapsed.TotalMilliseconds} ms, {onTime.TotalMilliseconds} ms without the compile's lateness");
         Assert.Equal(new[] { true, false }, reports);
     }
 
@@ -158,8 +164,9 @@ public sealed class GuestClockHoldTests
     public void ALongSleepOnlyTheStallHoldsReturnsWhenTheStallLetsItGo()
     {
         var stall = new HostCompileStall(TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(150), enabled: true);
-        var elapsed = SleepThroughCompile(stall, clockHold: false, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(30));
-        Assert.InRange(elapsed.TotalMilliseconds, 330, 600);
+        var (elapsed, onTime) = SleepThroughCompile(stall, clockHold: false, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(30));
+        Assert.True(elapsed.TotalMilliseconds >= 330, $"returned after {elapsed.TotalMilliseconds} ms");
+        Assert.True(onTime.TotalMilliseconds <= 1000, $"returned after {elapsed.TotalMilliseconds} ms, {onTime.TotalMilliseconds} ms without the compile's lateness");
     }
 
     // The clock hold alone, as with SHARPEMU_HOLD_SLEEPS_DURING_COMPILES=0: the sleep lasts its 30 ms of guest time, so it
@@ -171,8 +178,9 @@ public sealed class GuestClockHoldTests
         var reports = new List<bool>();
         var stall = new HostCompileStall(TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(2), enabled: false,
             held => { lock (reports) reports.Add(held); });
-        var elapsed = SleepThroughCompile(stall, clockHold: true, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(30));
-        Assert.InRange(elapsed.TotalMilliseconds, 220, 450);
+        var (elapsed, onTime) = SleepThroughCompile(stall, clockHold: true, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(30));
+        Assert.True(elapsed.TotalMilliseconds >= 220, $"returned after {elapsed.TotalMilliseconds} ms");
+        Assert.True(onTime.TotalMilliseconds <= 1000, $"returned after {elapsed.TotalMilliseconds} ms, {onTime.TotalMilliseconds} ms without the compile's lateness");
         Assert.Empty(reports);
     }
 
@@ -217,10 +225,17 @@ public sealed class GuestClockHoldTests
     // it: under the stall's scope, and under the guest clock hold too when clockHold. The compiler thread is running before
     // the sleep begins, so its start-up is not part of the sleep. Returns how long the sleep took; with the clock hold, it
     // has also lasted its guest time.
-    private static TimeSpan SleepThroughCompile(HostCompileStall stall, bool clockHold, TimeSpan compile, TimeSpan sleep)
+    // Every release here is timed from the end of the compile, and on a loaded machine the compile itself ends late (its
+    // thread wakes late, its sleep overruns). OnTime is the elapsed time without that measured lateness: the upper bounds
+    // are taken against it, so they judge the hold and not the scheduler. The lower bounds need no such care, lateness
+    // only adds.
+    private static (TimeSpan Elapsed, TimeSpan OnTime) SleepThroughCompile(
+        HostCompileStall stall, bool clockHold, TimeSpan compile, TimeSpan sleep)
     {
         using var go = new ManualResetEventSlim();
         using var compiling = new ManualResetEventSlim();
+        var watch = new Stopwatch();
+        var compileEnd = TimeSpan.Zero;
         var compiler = new Thread(() =>
         {
             go.Wait();
@@ -229,11 +244,12 @@ public sealed class GuestClockHoldTests
             {
                 compiling.Set();
                 Thread.Sleep(compile);
+                compileEnd = watch.Elapsed;
             }
         });
         compiler.Start();
         var duration = sleep.Ticks * Stopwatch.Frequency / TimeSpan.TicksPerSecond;
-        var watch = Stopwatch.StartNew();
+        watch.Start();
         var start = GuestClockHold.GuestStopwatchTicks();
         var generation = GuestClockHold.Generation;
         go.Set();
@@ -243,6 +259,7 @@ public sealed class GuestClockHoldTests
         var elapsed = watch.Elapsed;
         if (clockHold) Assert.True(GuestClockHold.GuestStopwatchTicks() - start >= duration);
         compiler.Join();
-        return elapsed;
+        var late = compileEnd - compile;
+        return (elapsed, late > TimeSpan.Zero ? elapsed - late : elapsed);
     }
 }

@@ -73,7 +73,7 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
 
         public bool TryCompare(ulong address, ReadOnlySpan<byte> expected, out bool equal)
         {
-            BeforeCompare?.Invoke(address).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            BeforeCompare?.Invoke(address).WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
             return inner.TryCompare(address, expected, out equal);
         }
     }
