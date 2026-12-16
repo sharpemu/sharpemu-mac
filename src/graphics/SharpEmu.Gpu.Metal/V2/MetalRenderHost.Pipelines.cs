@@ -135,6 +135,10 @@ internal sealed partial class MetalRenderHost
         // time a rectangle-list pipeline uses it.
         public uint? RectangleFlatLocations;
 
+        // Whether this pixel program reads a flat, per-vertex or barycentric input (Gen5MslPixelVertexOrder), read from its
+        // source the first time a last-provoking pipeline uses it.
+        public bool? ReadsVertexOrder;
+
         // The point form a point pipeline draws through (Gen5MslPointSize), built the first time one uses this
         // vertex program, with its archive and source keys.
         public nint PointLibrary;
@@ -402,6 +406,22 @@ internal sealed partial class MetalRenderHost
         {
             return pixelModule.RectangleFlatLocations ??=
                 Gen5MslRectangleList.FlatLocations(pixelModule.Compiled.AcquireShader());
+        }
+    }
+
+    // Whether the pixel program's result can follow the order of a primitive's vertices (none without a pixel program),
+    // which decides whether a last-provoking pipeline's draws are rewritten (PrimitiveRewriteOf).
+    private static bool PixelReadsVertexOrder(MetalShaderModule? pixelModule)
+    {
+        if (pixelModule is null)
+        {
+            return false;
+        }
+
+        lock (pixelModule)
+        {
+            return pixelModule.ReadsVertexOrder ??=
+                Gen5MslPixelVertexOrder.ReadsVertexOrder(pixelModule.Compiled.AcquireShader());
         }
     }
 
@@ -1107,7 +1127,8 @@ internal sealed partial class MetalRenderHost
             Winding = parameters.FrontFaceClockwise ? Mtl.WindingClockwise : Mtl.WindingCounterClockwise,
             DepthClipMode = parameters.DepthClipEnable ? Mtl.DepthClipModeClip : Mtl.DepthClipModeClamp,
             FillMode = FillModeOf(parameters.PolygonMode),
-            Rewrite = PrimitiveRewriteOf(parameters, mesh is not null || compiled.RectangleStates is not null),
+            Rewrite = PrimitiveRewriteOf(parameters, mesh is not null || compiled.RectangleStates is not null,
+                PipelineStaticParameters.ProvokingVertexLastOf(parameters) && PixelReadsVertexOrder(pixelModule)),
             PointForm = UsesPointForm(description, vertexModule, mesh, rectangleList),
             Topology = parameters.Topology,
             StaticParameters = parameters,

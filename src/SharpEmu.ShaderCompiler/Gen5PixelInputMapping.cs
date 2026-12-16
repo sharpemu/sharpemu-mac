@@ -72,6 +72,49 @@ public static class Gen5PixelInputMapping
     }
 
     /// <summary>
+    /// Whether what a pixel program computes can depend on which vertex of its primitive comes first: it reads an input
+    /// slot that is flat (SPI_PS_INPUT_CNTL.FLAT_SHADE, a packed or f16 slot, a slot read through V_INTERP_MOV, which a
+    /// translator declares flat when it reads only P0) or per vertex (a custom-interpolated slot, V_INTERP_MOV P10/P20,
+    /// an f16 interpolation or modified I/J, whose vertex values and barycentrics follow the vertex order). A program
+    /// that reads only plain V_INTERP_P1/P2 slots interpolates the same value in any vertex order. A superset of the
+    /// slots the Metal translator declares flat or per vertex (Gen5MslTranslator.ClassifyPixelInputs, NeedsVertexValues).
+    /// </summary>
+    public static bool ReadsVertexOrder(Gen5ShaderProgram program, ReadOnlySpan<uint> controls, uint customInterpolationMask)
+    {
+        var packed = program.HalfInterpolationAttributes != 0 ? PackedLocations(program, controls) : 0u;
+        var instructions = program.Instructions;
+        for (var index = 0; index < instructions.Count; index++)
+        {
+            var instruction = instructions[index];
+            if (instruction.Control is not Gen5InterpolationControl control)
+            {
+                continue;
+            }
+
+            // An attribute past the 32 slots has no control word; treat it as order-dependent rather than guess.
+            if (control.Attribute >= 32u)
+            {
+                return true;
+            }
+
+            var attribute = (int)control.Attribute;
+            var slot = attribute < controls.Length ? controls[attribute] : (uint)attribute;
+            if ((slot & FlatShadeBit) != 0 || (customInterpolationMask & (1u << attribute)) != 0 ||
+                (packed & (1u << (int)(slot & 0x1Fu))) != 0 ||
+                instruction.Opcode == "VInterpMovF32" || IsHalfInterpolation(instruction.Opcode) ||
+                control.Modifiers is { } modifiers && ((modifiers.AbsoluteMask | modifiers.NegateMask) & 0x6u) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // SPI_PS_INPUT_CNTL_n.FLAT_SHADE.
+    private const uint FlatShadeBit = 1u << 10;
+
+    /// <summary>
     /// The parameter exports (SPI_PS_INPUT_CNTL.OFFSET, one bit each) whose three vertex
     /// values a pixel program reads: an input slot it reads with V_INTERP_MOV P10/P20, an
     /// f16 interpolation or modified I/J needs every vertex of the primitive, unlike one it

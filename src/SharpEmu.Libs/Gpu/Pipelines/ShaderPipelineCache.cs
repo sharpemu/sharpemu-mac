@@ -1846,6 +1846,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             pixelInfo.FloatMode = pixel.Resource1.FloatMode;
             pixelInfo.Dx10Clamp = pixel.Resource1.Dx10Clamp;
             pixelInfo.GuestWave32 = (shaderInterface.PixelInputControl & (1u << 15)) != 0;
+            // Only a last-provoking draw asks (RenderExecutor.RoutesForVertexOrderRewrite); the others keep the default.
+            if (context.RasterMode.ProvokingVertexLast)
+            {
+                pixelInfo.ReadsVertexOrder = Gen5PixelInputMapping.ReadsVertexOrder(pixelProgram,
+                    pixelInfo.InterpolatorSettings.AsSpan(0, (int)pixelInfo.InputCount), pixelInfo.CustomInterpolationMask);
+            }
         }
 
         // A ShaderStage.Mesh draw replaces the vertex stage outright; the primitive-shader

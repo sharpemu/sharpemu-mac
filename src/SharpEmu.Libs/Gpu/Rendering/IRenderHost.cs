@@ -187,11 +187,18 @@ public interface IRenderHost
 
     bool SupportsLastProvokingVertex => false;
 
-    // The host draws last-provoking-vertex and polygon-mode draws by rewriting their vertex order on the CPU as it records
-    // them (Metal: MetalPrimitiveRewrite), so such a draw has to reach it with its counts and its indices known: the
-    // executor reads an indirect draw's arguments and an indexed draw's indices itself, in stream order
-    // (RenderExecutor.RewritesVertexOrderOnCpu).
+    // The host draws last-provoking-vertex draws whose pixel program reads a flat or per-vertex input, and point
+    // polygon-mode draws, by rewriting their vertex order on the CPU as it records them (Metal: MetalPrimitiveRewrite), so
+    // such a draw has to reach it with its counts and its indices known: the executor reads an indirect draw's arguments
+    // itself, and an indexed draw's indices when GPU work may still write them, in stream order
+    // (RenderExecutor.RoutesForVertexOrderRewrite).
     bool RewritesVertexOrderOnCpu => false;
+
+    // A draw routed for that rewrite reads [address, address + size) on the CPU: an indirect record (indirect: true), read
+    // whatever this returns, or an index range, which the executor copies in stream order only when this returns true.
+    // True when recorded GPU work may still write the range, so the read waits for it (on Metal a queue drain). The host
+    // counts both (rewrite_cpu_reads, rewrite_cpu_waits on Metal's PERF line).
+    bool NoteVertexOrderRead(ulong address, ulong size, bool indirect) => true;
 
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
     bool SupportsShaderStencilExport => false;

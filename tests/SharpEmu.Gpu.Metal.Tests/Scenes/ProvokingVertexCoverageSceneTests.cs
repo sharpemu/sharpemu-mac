@@ -9,7 +9,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// <summary>
 /// Last-provoking-vertex draws the host's CPU rewrite (MetalPrimitiveRewrite) used to miss: indirect draws whose record a
 /// compute dispatch of the same submission writes, an indexed draw whose indices it writes, triangle fans and lines. The
-/// executor reads such a draw's counts and indices in stream order (RenderExecutor.RewritesVertexOrderOnCpu), so each
+/// executor reads such a draw's counts and indices in stream order (RenderExecutor.RoutesForVertexOrderRewrite), so each
 /// draws with the guest's last vertex as its flat value. A flat interpolant (SPI_PS_INPUT_CNTL.FLAT_SHADE) shows it.
 /// </summary>
 public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) : SceneTestBase(output)
@@ -75,6 +75,162 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
         rig.Submit(pm4);
         var pixels = rig.ReadImage<uint>(target, Size, Size);
         return (At(pixels, 8, 16), At(pixels, 24, 16));
+    }
+
+    // The executor routes a last-provoking draw to its CPU read (RenderExecutor.RoutesForVertexOrderRewrite) only when the
+    // rewrite can change it, judged from the pixel program earlier draws with the same pixel registers resolved; the first
+    // such draw is routed because its program is not known yet. Each scene is therefore submitted twice, and the second
+    // submission is the one measured: (rewrite CPU reads, rewrite CPU waits) the host counted during it, and its pixels.
+    private static (long Reads, long Waits, uint Left, uint Right) DrawTwice(SceneRig rig, bool last, bool flat, bool depthOnly,
+        Action<SceneRig, ScenePm4> draw, Func<SceneRig, ScenePm4, ulong>? before = null)
+    {
+        var target = rig.ColorTarget(Size, Size);
+        var depth = rig.Memory.Allocate(0x100000, 0x10000);
+        (long, long) Submit()
+        {
+            var pm4 = new ScenePm4();
+            before?.Invoke(rig, pm4);
+            var state = depthOnly
+                ? new SceneState(Size, Size).DepthTarget(depth, Size, Size, zFormat: 3).DepthControl(test: true, write: true, CompareFunc.Always)
+                : new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
+            state.Context[Cx.PaSuScModeCntl] = last ? ProvokingVertexLast : 0;
+            state.Context[Cx.SpiPsInputCntl0] = flat ? FlatShade : 0;
+            state.Uconfig[Uc.VgtPrimitiveType] = Prim.TriangleList;
+            state.VertexShader(rig.Program(ScenePrograms.FetchVertex), rig.UploadMesh(List));
+            if (!depthOnly)
+            {
+                state.PixelShader(rig.Program(ScenePrograms.InterpolatedColor));
+            }
+
+            state.Emit(pm4);
+            pm4.NumInstances(1);
+            draw(rig, pm4);
+            var reads = rig.Host.RewriteCpuReads;
+            var waits = rig.Host.RewriteCpuWaits;
+            rig.Submit(pm4);
+            return (rig.Host.RewriteCpuReads - reads, rig.Host.RewriteCpuWaits - waits);
+        }
+
+        Submit();
+        var (measuredReads, measuredWaits) = Submit();
+        if (depthOnly)
+        {
+            return (measuredReads, measuredWaits, 0, 0);
+        }
+
+        var pixels = rig.ReadImage<uint>(target, Size, Size);
+        return (measuredReads, measuredWaits, At(pixels, 8, 16), At(pixels, 24, 16));
+    }
+
+    // A last-provoking indirect draw whose record a dispatch of the same submission writes, with a pixel program that
+    // interpolates its input smoothly, or with no pixel program at all (depth only): the rotation changes nothing drawn, so
+    // the draw keeps its record on the GPU (no CPU read, no queue drain). Before the routing looked at the pixel program,
+    // each such draw read its record on the CPU and drained the queue. The smooth image is the same in both modes.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ALastProvokingIndirectDrawWithoutAFlatInputKeepsItsRecordOnTheGpu(bool indexed, bool depthOnly)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        (long Reads, long Waits, uint Left, uint Right) Scene(bool last)
+        {
+            ulong record = 0;
+            return DrawTwice(rig, last, flat: false, depthOnly,
+                (r, pm4) =>
+                {
+                    if (!indexed)
+                    {
+                        pm4.DrawIndirect(record);
+                        return;
+                    }
+
+                    var indices = r.Memory.Upload<ushort>(new ushort[] { 0, 1, 2, 3, 4, 5 }, 16);
+                    pm4.IndexType(0).Packet(ScenePm4.OpIndexBase, (uint)indices, (uint)(indices >> 32))
+                        .Packet(ScenePm4.OpIndexBufferSize, 6u);
+                    pm4.DrawIndexIndirect(record);
+                },
+                (r, pm4) => record = WrittenByDispatch(r, pm4, indexed ? [6, 1, 0, 0, 0] : [6, 1, 0, 0]));
+        }
+
+        var last = Scene(last: true);
+        Assert.Equal(0, last.Reads);
+        Assert.Equal(0, last.Waits);
+        // The host does not rewrite a pipeline whose pixel program reads no flat input (or that has none) either, so the
+        // draw reaching it with its record on the GPU is not an unrewritten draw.
+        Assert.Equal(0, rig.Host.RewrittenDraws);
+        Assert.Equal(0, rig.Host.UnrewrittenDraws);
+        if (!depthOnly)
+        {
+            var first = Scene(last: false);
+            Assert.NotEqual(0u, last.Left);
+            Assert.Equal(first.Left, last.Left);
+            Assert.Equal(first.Right, last.Right);
+        }
+    }
+
+    // The same indirect draw with a flat input, after an earlier draw resolved its pixel program (the routing then knows
+    // the program reads the provoking vertex): still read on the CPU in stream order, waiting for the dispatch, and drawn
+    // with the last vertex.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALastProvokingIndirectDrawWithAFlatInputIsStillReadOnTheCpuOnceItsProgramIsKnown(bool indexed)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        ulong record = 0;
+        var (reads, waits, left, right) = DrawTwice(rig, last: true, flat: true, depthOnly: false,
+            (r, pm4) =>
+            {
+                if (!indexed)
+                {
+                    pm4.DrawIndirect(record);
+                    return;
+                }
+
+                var indices = r.Memory.Upload<ushort>(new ushort[] { 0, 1, 2, 3, 4, 5 }, 16);
+                pm4.IndexType(0).Packet(ScenePm4.OpIndexBase, (uint)indices, (uint)(indices >> 32))
+                    .Packet(ScenePm4.OpIndexBufferSize, 6u);
+                pm4.DrawIndexIndirect(record);
+            },
+            (r, pm4) => record = WrittenByDispatch(r, pm4, indexed ? [6, 1, 0, 0, 0] : [6, 1, 0, 0]));
+        Assert.Equal(Blue, left);
+        Assert.Equal(Green, right);
+        Assert.True(reads >= 1, $"reads={reads}");
+        Assert.True(waits >= 1, $"waits={waits}");
+        Assert.True(rig.Host.RewrittenDraws >= 2, $"rewritten={rig.Host.RewrittenDraws}");
+        Assert.Equal(0, rig.Host.UnrewrittenDraws);
+    }
+
+    // A direct last-provoking indexed draw with a flat input: indices the CPU uploaded are left in guest memory for the host
+    // to read once (no executor copy); indices a dispatch of the same submission writes are copied in stream order, which
+    // waits for the dispatch. Both draw the last vertex.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADirectIndexedDrawCopiesItsIndicesOnlyWhenGpuWorkWritesThem(bool gpuWritten)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        ulong indices = 0;
+        var (reads, waits, left, right) = DrawTwice(rig, last: true, flat: true, depthOnly: false,
+            (r, pm4) =>
+            {
+                if (!gpuWritten)
+                {
+                    indices = r.Memory.Upload<uint>(new uint[] { 0, 1, 2, 3, 4, 5 }, 16);
+                }
+
+                pm4.IndexType(1).DrawIndexed(indices, 6, 6);
+            },
+            gpuWritten ? (r, pm4) => indices = WrittenByDispatch(r, pm4, [0, 1, 2, 3, 4, 5]) : null);
+        Assert.Equal(Blue, left);
+        Assert.Equal(Green, right);
+        Assert.Equal(gpuWritten ? 1 : 0, reads);
+        Assert.Equal(gpuWritten ? 1 : 0, waits);
     }
 
     // DRAW_INDIRECT whose record {6, 1, 0, 0} a dispatch earlier in the submission writes: the record is GPU work's when the
