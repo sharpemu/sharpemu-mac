@@ -295,6 +295,8 @@ internal sealed class MetalGpuWriteRanges
                     candidate.Start = Math.Min(candidate.Start, address);
                     candidate.End = Math.Max(candidate.End, end);
                     CountRecordBuckets(candidate.Start, candidate.End, 1);
+                    // The widened record can reach past the span MayCover answers from.
+                    WidenBounds(candidate.Start, candidate.End);
                 }
 
                 candidate.Sequence = sequence;
@@ -318,16 +320,7 @@ internal sealed class MetalGpuWriteRanges
             _records[_count++] = new Record { Start = address, End = end, Serial = serial, Sequence = sequence, Origin = origin };
             CountRecordBuckets(address, end, 1);
             _recordsByOrigin[(int)origin]++;
-            if (address < _boundsStart)
-            {
-                _boundsStart = address;
-            }
-
-            if (end > _boundsEnd)
-            {
-                _boundsEnd = end;
-            }
-
+            WidenBounds(address, end);
             return sequence;
         }
         finally
@@ -479,9 +472,15 @@ internal sealed class MetalGpuWriteRanges
             Origin = MetalGpuWriteOrigin.EndOfPipeLabel,
         };
         CountLabelPages(address, end, 1);
-        if (address < _boundsStart)
+        WidenBounds(address, end);
+    }
+
+    // Every live record and label lies inside [_boundsStart, _boundsEnd): whatever adds or widens one widens these.
+    private void WidenBounds(ulong start, ulong end)
+    {
+        if (start < _boundsStart)
         {
-            _boundsStart = address;
+            _boundsStart = start;
         }
 
         if (end > _boundsEnd)

@@ -251,6 +251,29 @@ public sealed class MetalGpuWriteRangesTests
         Assert.True(ranges.MayCover(0xDEAD_0000, 0x10));
     }
 
+    // A dispatch's V# store and its raw-pointer store (a 16 MiB device-address range from the pointer, below the V#) are
+    // noted in one bind, so the newer note widens the V# record downwards. The bounds kept the V# record's own span, and a
+    // CPU read of the raw-pointer bytes (a last-provoking draw's indices) was answered "nothing pending" before any walk.
+    [Fact]
+    public void ARecordWidenedBySameSubmissionWriteStillPassesTheCheapCoverTest()
+    {
+        var ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x10_0800, 0x100, serial: 5);
+        ranges.Note(0x10_0000, 0x100_0000, serial: 5, MetalGpuWriteOrigin.DeviceAddress);
+        Assert.Equal(1, ranges.Count);
+
+        // Below the first record and past it, both only inside the widened one.
+        Assert.Equal(5UL, ranges.PendingSerial(0x10_0400, 0x18, completed: 0));
+        Assert.True(ranges.MayCover(0x10_0400, 0x18));
+        Assert.True(ranges.MayCover(0x80_0000, 0x10));
+        Assert.True(ranges.MayCover(0x10F_FFF0, 0x10));
+        Assert.False(ranges.MayCover(0x110_0000, 0x10));
+        Assert.False(ranges.MayCover(0x0F_FFF0, 0x10));
+
+        ranges.Retire(completed: 5);
+        Assert.False(ranges.MayCover(0x10_0400, 0x18));
+    }
+
     [Fact]
     public void FoldingKeepsTheCheapCoverTestHonest()
     {
@@ -530,6 +553,8 @@ public sealed class MetalGpuWriteRangesTests
                 Assert.True(ranges.TryPendingSerialSnapshot(address, size, completed, out var snapshot));
                 Assert.Equal(expected, snapshot);
                 Assert.Equal(expected, ranges.PendingSerial(address, size, completed));
+                // The cheap test the host asks first must never rule out a range a live record covers.
+                Assert.True(expected == 0 || ranges.MayCover(address, size));
             }
         }
     }
