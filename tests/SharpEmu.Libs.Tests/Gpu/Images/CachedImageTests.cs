@@ -501,10 +501,12 @@ public sealed class CachedImageTests : IClassFixture<HeadlessVulkanFixture>
         bool completed;
         lock (image.Views)
         {
-            lookup = Task.Run(() => image.GetOrCreateView(request));
-            completed = SpinWait.SpinUntil(() => lookup.IsCompleted, TimeSpan.FromSeconds(2));
+            // A dedicated thread and a long ceiling: a busy pool must not read as "the lookup waited for the gate".
+            lookup = Task.Factory.StartNew(() => image.GetOrCreateView(request),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            completed = SpinWait.SpinUntil(() => lookup.IsCompleted, TimeSpan.FromSeconds(20));
         }
-        Assert.Equal(expected, await lookup.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(expected, await lookup.WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.True(completed);
     }
 

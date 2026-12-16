@@ -46,9 +46,9 @@ public sealed class ImageQueryResultsTests
             });
         Assert.Equal(0, allocated);
         Assert.Equal((ulong)(count * (count - 1) / 2) * 1000, sum);
-        sum = 0;
         allocated = AllocationMeasurementCollection.Measure(() =>
         {
+            sum = 0;
             for (var iteration = 0; iteration < 1000; iteration++) sum += Sum(count);
         });
         Assert.Equal(0, allocated);

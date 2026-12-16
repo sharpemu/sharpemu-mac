@@ -94,6 +94,26 @@ internal sealed class ScenePm4
 
     public ScenePm4 DispatchDirect(uint x, uint y, uint z, uint initiator = 1u) => Packet(OpDispatchDirect, x, y, z, initiator);
 
+    /// <summary>SET_BASE index 1: the base the indirect packets that follow add their offset to (compute arguments, or draw arguments).</summary>
+    public ScenePm4 SetIndirectBase(ulong address, bool compute) =>
+        Raw(Header(4, OpSetBase) | (compute ? 2u : 0u), 1u, (uint)address, (uint)(address >> 32));
+
+    /// <summary>DISPATCH_INDIRECT through SET_BASE: the record at the base plus <paramref name="offset"/> holds the three group counts.</summary>
+    public ScenePm4 DispatchIndirect(ulong recordAddress, uint initiator = 1u) =>
+        SetIndirectBase(recordAddress, compute: true).Packet(OpDispatchIndirect, 0u, initiator);
+
+    /// <summary>DISPATCH_INDIRECT with the record's address inline (the packet form without a base).</summary>
+    public ScenePm4 DispatchIndirectInline(ulong recordAddress, uint initiator = 1u) =>
+        Packet(OpDispatchIndirect, (uint)recordAddress, (uint)(recordAddress >> 32), initiator);
+
+    /// <summary>DRAW_INDIRECT through SET_BASE: the record holds {vertex count, instance count, first vertex, first instance}.</summary>
+    public ScenePm4 DrawIndirect(ulong recordAddress, uint initiator = 2u) =>
+        SetIndirectBase(recordAddress, compute: false).Packet(OpDrawIndirect, 0u, 0u, 0u, initiator);
+
+    /// <summary>DRAW_INDEX_INDIRECT through SET_BASE: the record holds {index count, instance count, first index, base vertex, first instance}.</summary>
+    public ScenePm4 DrawIndexIndirect(ulong recordAddress, uint initiator = 2u) =>
+        SetIndirectBase(recordAddress, compute: false).Packet(OpDrawIndexIndirect, 0u, 0u, 0u, initiator);
+
     public ScenePm4 Raw(params uint[] words)
     {
         _words.AddRange(words);

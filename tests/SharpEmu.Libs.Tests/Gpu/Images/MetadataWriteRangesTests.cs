@@ -69,6 +69,7 @@ public sealed class MetadataWriteRangesTests
         var hits = 0;
         void Read()
         {
+            hits = 0;
             for (var iteration = 0; iteration < 1000; iteration++)
             {
                 ranges.Include(101, 2);
@@ -77,7 +78,6 @@ public sealed class MetadataWriteRangesTests
             }
         }
         Read();
-        hits = 0;
         Assert.Equal(0, AllocationMeasurementCollection.Measure(Read));
         Assert.Equal(1000, hits);
     }

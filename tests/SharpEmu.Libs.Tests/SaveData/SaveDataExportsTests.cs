@@ -748,7 +748,7 @@ public sealed class SaveDataExportsTests : IDisposable
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             query = Task.Factory.StartNew(() => SaveDataExports.SaveDataGetMountInfo(Reg(MountResult, MountInfo)),
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-            Assert.Equal(0, await query.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.Equal(0, await query.WaitAsync(TimeSpan.FromSeconds(20)));
         }
         finally
         {

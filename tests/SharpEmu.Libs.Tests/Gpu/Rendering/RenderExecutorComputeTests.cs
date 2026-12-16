@@ -155,11 +155,7 @@ public sealed class RenderExecutorComputeTests : IDisposable
         _pipelines.PendingComputeCompletion = completion.Task;
         var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x1235, Bindings = new BindingLayout { CallTargetCount = 1 } };
         _pipelines.Compute = ComputeProgram(Stage(program));
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(50);
-            completion.SetResult();
-        });
+        new Thread(() => { Thread.Sleep(50); completion.SetResult(); }) { IsBackground = true }.Start();
         _executor.Dispatch(5, Banks(), 4, 2, 1, 0x41);
         AssertDispatched(4, 2, 1);
     }
@@ -213,18 +209,15 @@ public sealed class RenderExecutorComputeTests : IDisposable
     public void LinkedProgram_KnownSlowButReadyWithinTheShortBound_IsDispatched()
     {
         // A module created from stored data is ready within the short bound: the dispatch runs and nothing is recorded.
-        _executor.LinkedCompileWait = System.Diagnostics.Stopwatch.Frequency * 5;
-        _executor.KnownSlowLinkedCompileWait = System.Diagnostics.Stopwatch.Frequency * 2;
+        // Wide bounds and a dedicated thread: the module is ready after 20 ms, however late a busy runner starts the thread.
+        _executor.LinkedCompileWait = System.Diagnostics.Stopwatch.Frequency * 30;
+        _executor.KnownSlowLinkedCompileWait = System.Diagnostics.Stopwatch.Frequency * 20;
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _pipelines.PendingComputeCompletion = completion.Task;
         var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x1238, Bindings = new BindingLayout { CallTargetCount = 1 } };
         _pipelines.SlowLinkedPrograms.Add(program.Hash);
         _pipelines.Compute = ComputeProgram(Stage(program));
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(20);
-            completion.SetResult();
-        });
+        new Thread(() => { Thread.Sleep(20); completion.SetResult(); }) { IsBackground = true }.Start();
         _executor.Dispatch(5, Banks(), 4, 2, 1, 0x41);
         AssertDispatched(4, 2, 1);
         Assert.Empty(_pipelines.RecordedLinkedCompiles);

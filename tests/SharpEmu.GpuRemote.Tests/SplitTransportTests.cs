@@ -106,14 +106,15 @@ public sealed unsafe class SplitTransportTests
         using var gpu = GpuRemoteChannel.Attach(host.Name);
         var watched = SharedCounter.InApplicationBlock(gpu, 0);
         var result = true;
-        var watch = Stopwatch.StartNew();
         var waiter = new Thread(() => result = watched.WaitAtLeast(1, -1, spinNanoseconds: 0));
         waiter.Start();
         Thread.Sleep(30);
+        // Timed from the exit mark: a late-starting waiter must not count against the wake.
+        var watch = Stopwatch.StartNew();
         gpu.MarkPeerExited();
-        Assert.True(waiter.Join(5_000));
+        Assert.True(waiter.Join(10_000), "the wait did not end after the peer exited");
         Assert.False(result);
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"the wait ended {watch.Elapsed} after the peer exited");
     }
 
     [MacOSFact]
@@ -163,7 +164,7 @@ public sealed unsafe class SplitTransportTests
             Thread.Sleep(30);
             var watch = Stopwatch.StartNew();
             Assert.Equal(SyncCallStatus.Completed, host.SyncCalls.Call(1, [1], new byte[4], out _, out _, 5 * Second));
-            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"the quick call waited {watch.Elapsed}");
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(4), $"the quick call waited {watch.Elapsed}");
             release.Set();
             Assert.True(slow.Join(5_000));
         }

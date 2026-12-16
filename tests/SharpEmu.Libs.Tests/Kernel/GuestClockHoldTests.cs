@@ -55,6 +55,7 @@ public sealed class GuestClockHoldTests
     {
         var beforeTsc = GuestClockHold.GuestTsc();
         var beforeTicks = GuestClockHold.GuestStopwatchTicks();
+        var hostBefore = Stopwatch.GetTimestamp();
         GuestClockHold.Pause();
         ulong pausedTsc;
         long pausedTicks;
@@ -77,9 +78,12 @@ public sealed class GuestClockHoldTests
         Assert.True(afterTicks >= pausedTicks);
         Assert.True(pausedTicks >= beforeTicks);
         Assert.True(pausedTsc >= beforeTsc);
-        // The 60 ms of the hold did not pass on the guest clock.
-        Assert.True(afterTicks - beforeTicks < Stopwatch.Frequency * 50 / 1000,
-            $"guest time moved {(afterTicks - beforeTicks) * 1000.0 / Stopwatch.Frequency:F1} ms across a 60 ms hold");
+        var hostElapsed = Stopwatch.GetTimestamp() - hostBefore;
+        // The 60 ms of the hold did not pass on the guest clock. The bound is relative to the host time that really
+        // passed, so this thread being descheduled outside the hold cannot fail it; a clock that kept running through
+        // the hold would move by the full host time.
+        Assert.True(afterTicks - beforeTicks < hostElapsed - Stopwatch.Frequency * 40 / 1000,
+            $"guest time moved {(afterTicks - beforeTicks) * 1000.0 / Stopwatch.Frequency:F1} ms across {hostElapsed * 1000.0 / Stopwatch.Frequency:F1} ms with a 60 ms hold");
     }
 
     [Fact]
@@ -131,9 +135,10 @@ public sealed class GuestClockHoldTests
     [Fact]
     public void ASleepNoHoldOverlapsReturnsAtOnce()
     {
+        // A 10 s sleep that were wrongly waited out would take 10 s; 5 s leaves a late wake-up room and still fails it.
         var watch = Stopwatch.StartNew();
-        GuestClockHold.FinishSleep(GuestClockHold.GuestStopwatchTicks(), GuestClockHold.Generation, Stopwatch.Frequency);
-        Assert.True(watch.ElapsedMilliseconds < 500);
+        GuestClockHold.FinishSleep(GuestClockHold.GuestStopwatchTicks(), GuestClockHold.Generation, Stopwatch.Frequency * 10);
+        Assert.True(watch.ElapsedMilliseconds < 5000, $"FinishSleep took {watch.ElapsedMilliseconds} ms");
     }
 
     // Both holds keep a long sleep through a compile longer than the stall's cap. The stall lets it go at its cap, counted

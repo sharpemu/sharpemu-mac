@@ -180,6 +180,76 @@ public sealed class IndirectArgumentWindowTests
 
     // A count-indirect multi-draw appends records in ascending address order. Doubling the workload from
     // 1,000 to 2,000 records must cost less than three times the allocation and stay below 400 bytes per record.
+    // A host that records draws and dispatches behind the command thread (Metal: RenderExecutor.DeferredArguments). The
+    // packet's own deferred work keeps its record from the recording thread (TakeKeeper, BeforeDeferredWrite); a packet that
+    // fetches the held record again first has the host run the work queued since (SettleDeferredWork), so a writer queued
+    // in between ends the kept operand, as upstream's synchronous BeforeShaderWrite would have before the packet.
+    [Fact]
+    public void DeferredWorkKeepsItsOwnRecordAndAFetchAgainSettlesTheWorkQueuedBeforeIt()
+    {
+        var host = new RecordingCommandStreamHost();
+        var window = new IndirectArgumentWindow(host);
+        byte[] cpu = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        Assert.True(host.GuestMemory.TryWrite(Region, cpu));
+        var queued = new Queue<Action>();
+        var settles = 0;
+        host.SettleDeferred = () =>
+        {
+            if (queued.Count == 0) return false;
+            settles++;
+            while (queued.TryDequeue(out var work)) work();
+            return true;
+        };
+
+        // The first packet registers the record and takes it as the keeper of its deferred dispatch.
+        Assert.Null(window.Fetch(Region, 12));
+        window.Executing = (Region, 12);
+        var keeper = window.TakeKeeper();
+        window.Executing = default;
+        Assert.NotNull(keeper);
+        var generation = window.Generation;
+        queued.Enqueue(() =>
+        {
+            // Recorded later: the dispatch's own write over the record keeps the bytes the CPU wrote.
+            Assert.True(window.BeforeDeferredWrite(Region, 12, keeper, generation));
+            IndirectArgumentWindow.ReleaseKeeper(keeper!);
+        });
+
+        // A second packet over the record runs the queued keeper first and reads what it kept.
+        Assert.Equal(cpu, window.Fetch(Region, 12));
+        Assert.Equal(1, settles);
+        // Nothing queued: no wait, the kept operand still serves.
+        Assert.Equal(cpu, window.Fetch(Region, 12));
+        Assert.Equal(1, settles);
+
+        // Another writer queued between ends it when the next packet settles it.
+        queued.Enqueue(() => Assert.True(window.BeforeDeferredWrite(Region, 4, keeper: null, generation)));
+        Assert.Null(window.Fetch(Region, 12));
+        Assert.Equal(2, settles);
+        Assert.False(window.HasSaved(Region, 12));
+    }
+
+    // A deferred keeper recorded after a synchronisation point keeps nothing: the record it took is gone, and a record of
+    // the new generation at the same place that its write reaches is ended (read when its packet executes).
+    [Fact]
+    public void ADeferredKeeperRecordedAfterAClearKeepsNothing()
+    {
+        var host = new RecordingCommandStreamHost();
+        var window = new IndirectArgumentWindow(host);
+        Assert.True(host.GuestMemory.TryWrite(Region, [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]));
+        Assert.Null(window.Fetch(Region, 12));
+        window.Executing = (Region, 12);
+        var keeper = window.TakeKeeper();
+        window.Executing = default;
+        var generation = window.Generation;
+        window.Clear();
+        Assert.Null(window.Fetch(Region, 12));
+        Assert.True(window.BeforeDeferredWrite(Region, 12, keeper, generation));
+        IndirectArgumentWindow.ReleaseKeeper(keeper!);
+        Assert.False(window.HasSaved(Region, 12));
+        Assert.False(window.Overlaps(Region, 12));
+    }
+
     [Fact]
     public void ALongWindowPublishesInLinearTime()
     {

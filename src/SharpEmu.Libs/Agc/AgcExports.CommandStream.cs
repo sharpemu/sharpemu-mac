@@ -310,6 +310,8 @@ public static partial class AgcExports
             public ParallelProgramPrefetch.Job? Job;
             // An indexed draw run's indirect offsets (TryDrawIndexedRun), or null for one draw.
             public uint[]? IndirectOffsets;
+            // Its packet's indirect-argument window (RenderExecutor.DeferredArguments).
+            public RenderExecutor.DeferredArgumentWindow Arguments;
         }
 
         // Only the interpreter/render thread's local queue owns reusable wrappers. A sink
@@ -337,6 +339,7 @@ public static partial class AgcExports
             draw.IndexSnapshot = state.CurrentIndexSnapshot;
             draw.Job = job;
             draw.IndirectOffsets = null;
+            draw.Arguments = default;
             return draw;
         }
 
@@ -355,6 +358,7 @@ public static partial class AgcExports
             draw.IndexSnapshot = null;
             draw.Job = null;
             draw.IndirectOffsets = null;
+            draw.Arguments = default;
             _spareLocalDraws.Push(draw);
         }
 
@@ -370,6 +374,9 @@ public static partial class AgcExports
         {
             // The resolution of its program ahead of it, when the host prefetches dispatches.
             public ParallelProgramPrefetch.Job? Job { get; init; }
+
+            // Its packet's indirect-argument window (RenderExecutor.DeferredArguments).
+            public RenderExecutor.DeferredArgumentWindow Arguments { get; init; }
         }
 
         private sealed record ResolvedDrawWork(ResolvedDraw Record) : DeferredWork;
@@ -523,6 +530,7 @@ public static partial class AgcExports
                         _parallel.Current = draw.Job;
                     }
 
+                    var arguments = EnterArgumentWindow(draw.Arguments);
                     try
                     {
                         RunExecutorDraw(draw.SubmitId, draw.State, draw.Banks, draw.Indexed, draw.IndexedArguments, draw.AutoArguments,
@@ -530,6 +538,7 @@ public static partial class AgcExports
                     }
                     finally
                     {
+                        LeaveArgumentWindow(arguments, draw.Arguments);
                         _executing = executing;
                         if (_parallel is not null)
                         {
@@ -549,6 +558,7 @@ public static partial class AgcExports
                         _parallel.Current = dispatch.Job;
                     }
 
+                    var arguments = EnterArgumentWindow(dispatch.Arguments);
                     try
                     {
                         ExecuteDispatch(_executor!, dispatch.SubmitId, dispatch.Banks, dispatch.GroupsX, dispatch.GroupsY, dispatch.GroupsZ,
@@ -556,6 +566,7 @@ public static partial class AgcExports
                     }
                     finally
                     {
+                        LeaveArgumentWindow(arguments, dispatch.Arguments);
                         _executing = executing;
                         if (_parallel is not null)
                         {
@@ -610,6 +621,35 @@ public static partial class AgcExports
         private readonly Queue<DeferredWork> _pendingDraws = new();
 
         public bool HasPendingDraws => _pendingDraws.Count != 0;
+
+        // The window the deferred work's packet saw (RenderExecutor.DeferredArguments) while the executor records it; the
+        // record it may keep (Keeper) is released once it has been recorded, whatever the outcome.
+        private RenderExecutor.DeferredArgumentWindow? EnterArgumentWindow(in RenderExecutor.DeferredArgumentWindow arguments)
+        {
+            var previous = _executor!.DeferredArguments;
+            _executor.DeferredArguments = arguments;
+            return previous;
+        }
+
+        private void LeaveArgumentWindow(RenderExecutor.DeferredArgumentWindow? previous, in RenderExecutor.DeferredArgumentWindow arguments)
+        {
+            _executor!.DeferredArguments = previous;
+            if (arguments.Keeper is { } keeper) IndirectArgumentWindow.ReleaseKeeper(keeper);
+        }
+
+        // Captured on the interpreting thread when a draw or dispatch is deferred: the window of the packet's queue now,
+        // and the operand an indirect dispatch's packet fetched. The command thread changes the executor's window at each
+        // submission, so the work must not read it where it is recorded.
+        private RenderExecutor.DeferredArgumentWindow CaptureArgumentWindow(ulong indirectArgumentsAddress, bool mayKeep)
+        {
+            if (IndirectArguments is not { } window) return default;
+            return new(window, window.Generation, mayKeep ? window.TakeKeeper() : null,
+                indirectArgumentsAddress != 0 ? window.DispatchOperand : null);
+        }
+
+        // Whether a dispatch or draw the executor recorded behind this thread still has to write these bytes
+        // (RenderExecutor.PendingWrites, marked when the record is made and released when it has been recorded).
+        public bool HasPendingRecordedWrite(ulong address, ulong size) => _executor?.PendingWrites.HasPending(address, size) == true;
 
         public int PendingDrawCount => _pendingDraws.Count;
 
@@ -716,6 +756,7 @@ public static partial class AgcExports
                     _parallel.Current = pending.Job;
                 }
 
+                var arguments = EnterArgumentWindow(pending.Arguments);
                 try
                 {
                     RunExecutorDraw(pending.SubmitId, state, pending.Banks, pending.Indexed, pending.IndexedArguments, pending.AutoArguments,
@@ -723,6 +764,7 @@ public static partial class AgcExports
                 }
                 finally
                 {
+                    LeaveArgumentWindow(arguments, pending.Arguments);
                     _current = current;
                     if (_parallel is not null)
                     {
@@ -851,6 +893,9 @@ public static partial class AgcExports
                     producing ? Sink!.Gate : 0, indexed,
                     indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData));
             pending.IndirectOffsets = offsets;
+            // An indirect draw's packet fetched its record for itself (IndirectArgumentWindow.Executing): the draw's own
+            // writes over it keep the operand that packet fetched, as an indirect dispatch's do.
+            pending.Arguments = CaptureArgumentWindow(0, mayKeep: offsets is null);
             if (producing)
             {
                 Sink!.EnqueueDeferred(pending, isDraw: true);
@@ -1105,8 +1150,13 @@ public static partial class AgcExports
                         ? parallel.SubmitCompute(snapshot, _dispatchesCrossDispatches ? sink.DispatchGate : sink.Gate,
                             dispatchInitiator & ~RenderExecutor.DispatchMayOverlapBit, endX, endY, endZ, indirectArgumentsAddress != 0)
                         : null;
+                    // The work carries its packet's window: an indirect dispatch whose record the window holds keeps the
+                    // operand its packet fetched when its own shader overwrites the record (IndirectArgumentWindow
+                    // .BeforeDeferredWrite), recorded in stream order behind the work before it, without waiting here. A
+                    // later packet that fetches that record again waits for it (IndirectArgumentWindow.Fetch).
                     sink.EnqueueDeferredDispatch(
-                        new PendingDispatch(submitId, state, snapshot, endX, endY, endZ, dispatchInitiator, indirectArgumentsAddress) { Job = job },
+                        new PendingDispatch(submitId, state, snapshot, endX, endY, endZ, dispatchInitiator, indirectArgumentsAddress)
+                            { Job = job, Arguments = CaptureArgumentWindow(indirectArgumentsAddress, mayKeep: indirectArgumentsAddress != 0) },
                         hasJob: job is not null);
                     return;
                 }

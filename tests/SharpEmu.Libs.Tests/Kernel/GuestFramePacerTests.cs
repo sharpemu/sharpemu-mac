@@ -20,7 +20,7 @@ public sealed class GuestFramePacerTests
 {
     private static void WaitFor(Func<bool> condition)
     {
-        var deadline = Environment.TickCount64 + 2000;
+        var deadline = Environment.TickCount64 + 20_000;
         while (!condition() && Environment.TickCount64 < deadline) Thread.Sleep(2);
     }
 

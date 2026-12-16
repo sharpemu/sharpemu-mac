@@ -34,8 +34,12 @@ internal sealed unsafe class SceneMemory : IGuestBackedSpace, ICpuMemory, IDispo
     private const ulong DefaultSize = 64 * 1024 * 1024;
     public static readonly ulong Size =
         (ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_SCENE_MEMORY_MB"), out var megabytes) && megabytes > 64 ? megabytes * 1024 * 1024 : DefaultSize);
-    private readonly void* _block = Size > DefaultSize ? Map(Size) : NativeMemory.AlignedAlloc((nuint)Size, 16384);
-    private ulong _next = Base;
+    private readonly void* _block;
+    private ulong _next;
+    // Sub-ranges a scene unmapped (sorted, disjoint, page aligned). Empty for every scene that never unmaps: the shared block
+    // behaves as before.
+    private readonly object _holesGate = new();
+    private (ulong Start, ulong End)[] _holes = [];
 
     [DllImport("libSystem.dylib", EntryPoint = "mmap")]
     private static extern nint mmap(nint address, nuint length, int protection, int flags, int descriptor, long offset);
@@ -50,22 +54,105 @@ internal sealed unsafe class SceneMemory : IGuestBackedSpace, ICpuMemory, IDispo
         return block == -1 ? throw new InvalidOperationException($"Scene memory of 0x{size:X} bytes could not be mapped.") : (void*)block;
     }
 
-    public SceneMemory()
+    /// <summary>The scene block every scene shares a registration of: <see cref="Base"/>, <see cref="Size"/> bytes.</summary>
+    public SceneMemory() : this(Base, Size)
     {
-        if (Size <= DefaultSize) NativeMemory.Clear(_block, (nuint)Size);
     }
+
+    /// <summary>A block of its own at <paramref name="origin"/> (a scene that registers, maps and unmaps it itself; see SceneRig).</summary>
+    public SceneMemory(ulong origin, ulong length)
+    {
+        Origin = origin;
+        Length = length;
+        _next = origin;
+        _block = length > DefaultSize ? Map(length) : NativeMemory.AlignedAlloc((nuint)length, 16384);
+        if (length <= DefaultSize) NativeMemory.Clear(_block, (nuint)length);
+    }
+
+    /// <summary>First guest address of this block.</summary>
+    public ulong Origin { get; }
+
+    /// <summary>Bytes of this block.</summary>
+    public ulong Length { get; }
 
     public void Dispose()
     {
-        if (Size > DefaultSize) munmap((nint)_block, (nuint)Size);
+        if (Length > DefaultSize) munmap((nint)_block, (nuint)Length);
         else NativeMemory.AlignedFree(_block);
+    }
+
+    /// <summary>
+    /// Unmaps a sub-range: it reads, writes and answers IsBackedRange as unmapped until <see cref="MapRange"/>. The bytes stay
+    /// in the block, so a scene can poison a range before it unmaps it and see whether anything reads it.
+    /// </summary>
+    public void UnmapRange(ulong address, ulong size) => ChangeHoles(address, size, unmap: true);
+
+    /// <summary>Maps a sub-range again, with the bytes it held when it was unmapped.</summary>
+    public void MapRange(ulong address, ulong size) => ChangeHoles(address, size, unmap: false);
+
+    /// <summary>The unmapped sub-ranges now, as [start, end).</summary>
+    public (ulong Start, ulong End)[] UnmappedRanges
+    {
+        get
+        {
+            lock (_holesGate) return [.. _holes];
+        }
+    }
+
+    /// <summary>The mapped sub-ranges of the block now, as [start, end).</summary>
+    public List<(ulong Start, ulong End)> MappedRanges()
+    {
+        var mapped = new List<(ulong, ulong)>();
+        var cursor = Origin;
+        foreach (var (start, end) in UnmappedRanges)
+        {
+            if (start > cursor) mapped.Add((cursor, start));
+            cursor = end;
+        }
+
+        if (cursor < Origin + Length) mapped.Add((cursor, Origin + Length));
+        return mapped;
+    }
+
+    private void ChangeHoles(ulong address, ulong size, bool unmap)
+    {
+        if (size == 0 || address < Origin || address - Origin + size > Length)
+            throw new ArgumentOutOfRangeException(nameof(address), $"0x{address:X16}+0x{size:X} is outside the block.");
+        var end = address + size;
+        lock (_holesGate)
+        {
+            var next = new List<(ulong Start, ulong End)>();
+            foreach (var (start, holeEnd) in _holes)
+            {
+                // Take the part of the range out of every hole; unmapping adds it back below.
+                if (holeEnd <= address || start >= end)
+                {
+                    next.Add((start, holeEnd));
+                    continue;
+                }
+
+                if (start < address) next.Add((start, address));
+                if (holeEnd > end) next.Add((end, holeEnd));
+            }
+
+            if (unmap) next.Add((address, end));
+            next.Sort();
+            var merged = new List<(ulong Start, ulong End)>();
+            foreach (var hole in next)
+            {
+                if (merged.Count > 0 && merged[^1].End >= hole.Start) merged[^1] = (merged[^1].Start, Math.Max(merged[^1].End, hole.End));
+                else merged.Add(hole);
+            }
+
+            Volatile.Write(ref _holes, [.. merged]);
+        }
     }
 
     /// <summary>Hands out guest memory from a bump allocator.</summary>
     public ulong Allocate(ulong size, ulong alignment = 256)
     {
         var address = (_next + alignment - 1) & ~(alignment - 1);
-        if (address + size > Base + Size)
+        if (address + size > Origin + Length)
         {
             throw new InvalidOperationException($"Scene memory is exhausted: size=0x{size:X}.");
         }
@@ -120,7 +207,19 @@ internal sealed unsafe class SceneMemory : IGuestBackedSpace, ICpuMemory, IDispo
         return bytes;
     }
 
-    private static bool Contains(ulong address, ulong length) => address >= Base && address - Base + length <= Size;
+    private bool Contains(ulong address, ulong length)
+    {
+        if (address < Origin || address - Origin + length > Length) return false;
+        var holes = Volatile.Read(ref _holes);
+        if (holes.Length == 0) return true;
+        var end = address + Math.Max(length, 1);
+        foreach (var (start, holeEnd) in holes)
+        {
+            if (address < holeEnd && start < end) return false;
+        }
+
+        return true;
+    }
 
     public bool TryHoldRange(ulong address, ulong size) => false;
     public bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address) { address = 0; return false; }
@@ -129,11 +228,11 @@ internal sealed unsafe class SceneMemory : IGuestBackedSpace, ICpuMemory, IDispo
     public bool TryClearBacking(ulong offset, ulong size) => false;
     public bool IsBackedView(ulong address) => Contains(address, 1);
     public bool IsBackedRange(ulong address, ulong size) => Contains(address, size);
-    public (ulong Base, ulong Size) BackingAliasRange => ((ulong)_block, Size);
+    public (ulong Base, ulong Size) BackingAliasRange => ((ulong)_block, Length);
 
     public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)
     {
-        alias = Contains(address, size) ? (ulong)_block + (address - Base) : 0;
+        alias = Contains(address, size) ? (ulong)_block + (address - Origin) : 0;
         return alias != 0;
     }
 
@@ -144,14 +243,14 @@ internal sealed unsafe class SceneMemory : IGuestBackedSpace, ICpuMemory, IDispo
     public bool TryRead(ulong virtualAddress, Span<byte> destination)
     {
         if (!Contains(virtualAddress, (ulong)destination.Length)) return false;
-        new ReadOnlySpan<byte>((byte*)_block + (virtualAddress - Base), destination.Length).CopyTo(destination);
+        new ReadOnlySpan<byte>((byte*)_block + (virtualAddress - Origin), destination.Length).CopyTo(destination);
         return true;
     }
 
     public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
     {
         if (!Contains(virtualAddress, (ulong)source.Length)) return false;
-        source.CopyTo(new Span<byte>((byte*)_block + (virtualAddress - Base), source.Length));
+        source.CopyTo(new Span<byte>((byte*)_block + (virtualAddress - Origin), source.Length));
         return true;
     }
 
