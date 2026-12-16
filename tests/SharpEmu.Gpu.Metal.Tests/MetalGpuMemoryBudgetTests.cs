@@ -1,0 +1,338 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace SharpEmu.Gpu.Metal.Tests;
+
+/// <summary>
+/// GPU memory under a GPU that falls behind or fails: memory held for unfinished submissions
+/// stays under its budget (the worker waits instead), a submission that fails out of memory
+/// still lands its labels and counts as done, and the PERF line's account names what the
+/// device holds. Device work is behind the exclusive device gate.
+/// </summary>
+public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
+{
+    private const ulong GuestBase = 0x2_0000_0000;
+    private const ulong Granule = MetalGuestMemory.DefaultGranuleBytes;
+    private const ulong BackingSize = 3 * Granule;
+    private const ulong Label = GuestBase + 0x1000;
+    private const ulong Mb = 1024 * 1024;
+
+    private static readonly nint SelNewSharedEvent = MetalNative.Selector("newSharedEvent");
+    private static readonly nint SelCommandBuffer = MetalNative.Selector("commandBuffer");
+    private static readonly nint SelEncodeWait = MetalNative.Selector("encodeWaitForEvent:value:");
+    private static readonly nint SelSetSignaledValue = MetalNative.Selector("setSignaledValue:");
+    private static readonly nint SelCommit = MetalNative.Selector("commit");
+    private static readonly nint SelRelease = MetalNative.Selector("release");
+
+    // Each submission resolves a range across one granule edge, the other edge each time, so the
+    // next one re-cuts the windows and retires what the last one used: 64-96 MiB a submission.
+    // The GPU is held behind a gate, so none of it may be released until the gate opens.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MemoryHeldForUnfinishedSubmissionsStaysUnderTheBudget(bool bounded)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        // Under one re-cut's worth (64-96 MiB): the second re-cut already waits.
+        const ulong budget = 32 * Mb;
+        host.DeferredMemoryBudgetBytes = bounded ? budget : 0;
+        var gate = rig.HoldQueue();
+        var opened = Stopwatch.StartNew();
+        using var release = new Timer(_ => MetalV2Native.SendVoidValue64(gate, SelSetSignaledValue, 1), null, 500, Timeout.Infinite);
+        ulong heldPeak = 0;
+        long firstBlockedMs = -1;
+        for (var step = 0; step < 10; step++)
+        {
+            var before = opened.ElapsedMilliseconds;
+            Assert.True(host.IsRecording);
+            if (firstBlockedMs < 0 && opened.ElapsedMilliseconds - before > 200)
+            {
+                firstBlockedMs = opened.ElapsedMilliseconds;
+            }
+
+            heldPeak = Math.Max(heldPeak, host.DeferredReleaseBytes.Bytes);
+            var edge = GuestBase + ((ulong)(step % 2) + 1) * Granule;
+            var memory = host.GuestMemory;
+            Assert.True(memory.Resolve(edge - 0x8000, 0x8000).IsValid);
+            Assert.True(memory.Resolve(edge, 0x8000).IsValid);
+            Assert.True(memory.Resolve(edge - 0x8000, 0x10000).IsValid);
+            host.FlushCommandBuffer();
+        }
+
+        output.WriteLine($"bounded={bounded} held_peak_mb={heldPeak / Mb} waits={host.DeferredBoundWaits} " +
+            $"first_blocked_ms={firstBlockedMs} {host.TakeGpuMemoryAccount()}");
+        host.FlushAndWaitForGpu();
+        if (bounded)
+        {
+            // One submission's own re-cut can be over the budget: it waits for nobody.
+            Assert.True(heldPeak <= budget + 3 * Granule, $"held {heldPeak / Mb} MiB against {budget / Mb} MiB");
+            Assert.True(host.DeferredBoundWaits > 0);
+            // The worker waited for the gated GPU rather than going on recording.
+            Assert.True(firstBlockedMs >= 400, $"first blocked at {firstBlockedMs} ms");
+        }
+        else
+        {
+            Assert.True(heldPeak > budget, $"held {heldPeak / Mb} MiB");
+            Assert.Equal(0L, host.DeferredBoundWaits);
+            Assert.Equal(-1L, firstBlockedMs);
+        }
+
+        // Everything the GPU finished goes at the next submission.
+        Assert.True(host.IsRecording);
+        Assert.Equal(0UL, host.DeferredReleaseBytes.Bytes);
+    }
+
+    // A command buffer the GPU discards (out of memory) never signals its serial and copies none
+    // of its labels. It is the newest one here, so nothing signals past it either: the host's
+    // wait for it used to never return, and its label never landed.
+    [Fact]
+    public void AnOutOfMemorySubmissionLandsItsLabelsAndTheHostKeepsGoing()
+    {
+        if (!RequireDevice()) return;
+        var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        ulong failed = 0;
+        var inject = true;
+        host.SubmissionFailureInjection = serial =>
+        {
+            if (!inject) return 0;
+            inject = false;
+            failed = serial;
+            return MetalCompletionQueue.OutOfMemoryErrorCode;
+        };
+
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label, 0x1234));
+        var wait = Task.Run(host.FlushAndWaitForGpu);
+        Assert.True(wait.Wait(5000), "The wait for a failed submission did not return.");
+        WaitForCompletions(host);
+        Assert.NotEqual(0UL, failed);
+        Assert.True(host.CompletedSerial >= failed);
+        Assert.Equal(1L, host.OutOfMemoryFailures);
+        Assert.Equal(1L, host.Completions.FailedSubmissions);
+        Assert.True(host.ReplayedLabels >= 1, "The failed submission's label was not written by the host.");
+        Assert.Equal(0x1234UL, rig.Backing.Read64(Label));
+
+        // Later submissions run on the GPU as before.
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label, 0x5678));
+        host.FlushAndWaitForGpu();
+        WaitForCompletions(host);
+        Assert.Equal(0x5678UL, rig.Backing.Read64(Label));
+        Assert.Equal(1L, host.OutOfMemoryFailures);
+        Assert.True(host.IsRecording);
+        Assert.Equal(0UL, host.DeferredReleaseBytes.Bytes);
+
+        var disposed = Stopwatch.StartNew();
+        rig.Dispose();
+        Assert.True(disposed.ElapsedMilliseconds < 2000, $"dispose took {disposed.ElapsedMilliseconds} ms");
+    }
+
+    // The presenter cancels the waits while it joins the worker: a worker inside a wait for a
+    // serial nothing signals returns at once instead of outliving the join.
+    [Fact]
+    public void ACancelledWaitReturnsAtOnceAndWaitsBlockAgainAfterResume()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var completions = rig.Host.Completions;
+        var target = completions.SignaledValue + 1000;
+        var wait = Task.Run(() => completions.WaitFor(target));
+        Assert.False(wait.Wait(100));
+        completions.CancelWaits();
+        Assert.True(wait.Wait(1000), "A cancelled wait did not return.");
+        completions.ResumeWaits();
+        Assert.False(completions.WaitForSignalled(target, 50));
+    }
+
+    // The account names every class the host holds: what the device reports and what the
+    // classes add up to differ only by the host's fixed tables and driver-internal objects.
+    [Fact]
+    public void TheAccountAddsUpToTheDevicesAllocation()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        // What earlier tests in this process left with the device (freed as their GPU work ends).
+        var baseline = host.TakeGpuMemoryAccount().Untracked;
+        Assert.True(host.IsRecording);
+        var memory = host.GuestMemory;
+        // Windows over every granule, a re-cut leaving retired ones, and ring staging.
+        for (var granule = 0UL; granule < 3; granule++)
+        {
+            Assert.True(memory.Resolve(GuestBase + (granule * Granule) + 0x1000, 0x1000).IsValid);
+        }
+
+        var edge = GuestBase + Granule;
+        Assert.True(memory.Resolve(edge - 0x8000, 0x10000).IsValid);
+        host.FlushCommandBuffer();
+        Assert.True(host.IsRecording);
+        var account = host.TakeGpuMemoryAccount();
+        output.WriteLine(account.ToString());
+        output.WriteLine($"windows={memory.WindowCounts} retired={memory.RetiredWindowCounts} layout={memory.WindowLayoutCounts}");
+        Assert.True(account.Windows >= 3 * Granule);
+        Assert.True(account.WindowsRetired > 0);
+        Assert.True(account.Rings > 0);
+        // Measured alone: untracked_mb=0 (device 128 = windows 96 + ring 32).
+        Assert.True(Math.Abs(account.Untracked - baseline) <= (long)(16 * Mb),
+            $"untracked {account.Untracked / (long)Mb} MiB against {baseline / (long)Mb} MiB before");
+        host.FlushAndWaitForGpu();
+    }
+
+    private static void WaitForCompletions(MetalRenderHost host)
+    {
+        var deadline = Environment.TickCount64 + 10_000;
+        while (host.Completions.PendingCount != 0)
+        {
+            Assert.True(Environment.TickCount64 < deadline, "The completions did not drain.");
+            Thread.Sleep(1);
+        }
+    }
+
+    private sealed class Rig : IDisposable
+    {
+        private readonly nint _device;
+        private readonly nint _queue;
+        private readonly AddressSpace _space = new();
+        private readonly PageGuard _pages;
+        private readonly List<nint> _gates = [];
+        private bool _disposed;
+
+        public Rig(nint device)
+        {
+            _device = device;
+            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _pages = new PageGuard(_space);
+            Host = new MetalRenderHost(device, _queue, Backing, Backing, _pages, new MetalGpuWorkerRelay(static () => { }));
+        }
+
+        public Backing Backing { get; } = new();
+
+        public MetalRenderHost Host { get; }
+
+        // A command buffer at the head of the host's queue that waits on an event: nothing the
+        // host commits after it runs until the event is signalled to one.
+        public nint HoldQueue()
+        {
+            var gate = MetalNative.Send(_device, SelNewSharedEvent);
+            var buffer = MetalNative.Send(_queue, SelCommandBuffer);
+            MetalV2Native.SendEventValue(buffer, SelEncodeWait, gate, 1);
+            MetalNative.SendVoid(buffer, SelCommit);
+            _gates.Add(gate);
+            return gate;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (var gate in _gates)
+            {
+                MetalV2Native.SendVoidValue64(gate, SelSetSignaledValue, 1);
+            }
+
+            Host.ImageCache.StopWatching();
+            Host.Dispose();
+            _pages.Dispose();
+            Backing.Dispose();
+            foreach (var gate in _gates)
+            {
+                MetalNative.SendVoid(gate, SelRelease);
+            }
+
+            MetalNative.SendVoid(_queue, SelRelease);
+        }
+    }
+
+    private sealed class AddressSpace : IGuestAddressSpace
+    {
+        public ulong ProtectionPageSize => 4096;
+        public bool TryProtect(ulong address, ulong size, GuestPageProtection protection) => true;
+        public ulong AllocateAt(ulong desiredAddress, ulong size, bool executable = true, bool allowAlternative = true) => throw new NotSupportedException();
+        public bool TryBackFixedRange(ulong address, ulong size, bool executable) => throw new NotSupportedException();
+        public bool TryAllocateAtOrAbove(ulong desiredAddress, ulong size, bool executable, ulong alignment, out ulong actualAddress) => throw new NotSupportedException();
+        public bool TryEnsureRangeCommitted(ulong address, ulong size) => throw new NotSupportedException();
+        public bool TryAllocateGuestMemory(ulong size, ulong alignment, out ulong address) => throw new NotSupportedException();
+        public bool TryFreeGuestMemory(ulong address) => throw new NotSupportedException();
+    }
+
+    private sealed class Backing : IGuestBackedSpace, ICpuMemory, IDisposable
+    {
+        private readonly void* _block = NativeMemory.AlignedAlloc((nuint)BackingSize, 16384);
+
+        public Backing() => NativeMemory.Clear(_block, (nuint)BackingSize);
+
+        public void Dispose() => NativeMemory.AlignedFree(_block);
+
+        private static bool Contains(ulong address, ulong length) =>
+            address >= GuestBase && address - GuestBase + length <= BackingSize;
+
+        public ulong Read64(ulong address)
+        {
+            Span<byte> bytes = stackalloc byte[8];
+            Assert.True(TryRead(address, bytes));
+            return BinaryPrimitives.ReadUInt64LittleEndian(bytes);
+        }
+
+        public bool TryHoldRange(ulong address, ulong size) => false;
+        public bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address) { address = 0; return false; }
+        public bool TryMapBacked(ulong address, ulong size, ulong backingOffset, GuestPageProtection protection, out HostViewFailure failure) { failure = HostViewFailure.None; return false; }
+        public bool TryUnmapBacked(ulong address, ulong size) => false;
+        public bool TryClearBacking(ulong offset, ulong size) => false;
+        public bool IsBackedView(ulong address) => Contains(address, 1);
+        public bool IsBackedRange(ulong address, ulong size) => Contains(address, size);
+        public (ulong Base, ulong Size) BackingAliasRange => ((ulong)_block, BackingSize);
+
+        public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)
+        {
+            alias = Contains(address, size) ? (ulong)_block + (address - GuestBase) : 0;
+            return alias != 0;
+        }
+
+        public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data) => TryWrite(address, data);
+        public bool TryReadBacking(ulong address, Span<byte> data) => TryRead(address, data);
+
+        public bool TryRead(ulong virtualAddress, Span<byte> destination)
+        {
+            if (!Contains(virtualAddress, (ulong)destination.Length)) return false;
+            new ReadOnlySpan<byte>((byte*)_block + (virtualAddress - GuestBase), destination.Length).CopyTo(destination);
+            return true;
+        }
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
+        {
+            if (!Contains(virtualAddress, (ulong)source.Length)) return false;
+            source.CopyTo(new Span<byte>((byte*)_block + (virtualAddress - GuestBase), source.Length));
+            return true;
+        }
+
+        public bool CanRead(ulong address, ulong size) => Contains(address, size);
+    }
+
+    private bool RequireDevice()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            output.WriteLine("GPU memory budgets run on the device only behind the exclusive device gate.");
+            return false;
+        }
+
+        Assert.True(OperatingSystem.IsMacOS());
+        Assert.NotEqual(0, Device.Value);
+        return true;
+    }
+
+    private static readonly Lazy<nint> Device = new(MetalNative.MTLCreateSystemDefaultDevice);
+}
