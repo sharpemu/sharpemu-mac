@@ -95,10 +95,8 @@ public sealed class MacLauncherPortTests
             return;
         }
 
-        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("/bin/sleep", "5")
-        {
-            UseShellExecute = false,
-        })!;
+        // Fork-free: this test host may be x64 under Rosetta.
+        using var child = SharpEmu.GpuRemote.HostChildProcess.Start(new SharpEmu.GpuRemote.HostChildProcessStartInfo("/bin/sleep", ["5"]));
         try
         {
             Assert.Contains(child.Id, MacOverlayWindows.ChildProcessIds(Environment.ProcessId));
@@ -106,7 +104,6 @@ public sealed class MacLauncherPortTests
         finally
         {
             child.Kill();
-            child.WaitForExit();
         }
     }
 

@@ -346,33 +346,14 @@ public sealed class KernelSocketConnectionTests
         var processPath = Environment.ProcessPath;
         var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ??
             (Path.GetFileNameWithoutExtension(processPath) == "dotnet" ? processPath : "dotnet");
-        var start = new ProcessStartInfo(dotnet!)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        start.ArgumentList.Add("test");
-        start.ArgumentList.Add(typeof(KernelSocketConnectionTests).Assembly.Location);
-        start.ArgumentList.Add("--filter");
-        start.ArgumentList.Add($"FullyQualifiedName={typeof(KernelSocketConnectionTests).FullName}.{testName}");
-        start.Environment[WorkerVariable] = "1";
-        using var process = Process.Start(start)!;
-        var output = process.StandardOutput.ReadToEndAsync();
-        var errors = process.StandardError.ReadToEndAsync();
-        try
-        {
-            // The child is a whole `dotnet test` start-up; on a loaded CI runner that alone can
-            // take tens of seconds. A deadlock in the connect path never finishes at all.
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(300));
-        }
-        catch (TimeoutException)
-        {
-            process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync();
-            Assert.Fail($"The isolated connection test stalled.\n{await output}\n{await errors}");
-        }
-        Assert.True(process.ExitCode == 0, $"{await output}\n{await errors}");
+        // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta.
+        // The child is a whole `dotnet test` start-up; on a loaded CI runner that alone can
+        // take tens of seconds. A deadlock in the connect path never finishes at all.
+        var result = await Cpu.SpawnedProcess.RunAsync(dotnet!,
+            ["test", typeof(KernelSocketConnectionTests).Assembly.Location, "--filter",
+                $"FullyQualifiedName={typeof(KernelSocketConnectionTests).FullName}.{testName}"],
+            new Dictionary<string, string?> { [WorkerVariable] = "1" }, TimeSpan.FromSeconds(300));
+        Assert.True(result.Completed, $"The isolated connection test stalled.\n{result.Output}");
+        Assert.True(result.ExitCode == 0, result.Output);
     }
 }

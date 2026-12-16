@@ -8,6 +8,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using SharpEmu.GpuRemote;
 using Xunit;
 
 namespace SharpEmu.Application.Tests;
@@ -213,25 +214,68 @@ public sealed class UpdaterBundleTests : IDisposable
 
         var installed = CreateBundle(Path.Combine(_root, "Applications"), "1");
         var archive = PackBundle(CreateBundle(Path.Combine(_root, "build"), "2"));
-        ProcessStartInfo? started = null;
+        HostChildProcessStartInfo? started = null;
 
         await MacAppBundleUpdater.StageAndStartHelperAsync(installed, 0,
             destination => { File.Copy(archive, destination); return Task.CompletedTask; },
             start =>
             {
                 started = start;
-                File.WriteAllText(Path.Combine(start.WorkingDirectory, MacAppBundleUpdater.ReadyFileName), "1");
-                return Process.Start("/usr/bin/true");
+                File.WriteAllText(Path.Combine(start.WorkingDirectory!, MacAppBundleUpdater.ReadyFileName), "1");
+                return HostChildProcess.Start(new HostChildProcessStartInfo("/usr/bin/true"));
             },
             Path.Combine(_root, "update-error.log"), MacAppBundleUpdater.RealVolumeProbe.Instance,
             MacAppBundleUpdater.CodesignVerifier.Instance, CancellationToken.None);
 
-        var staging = started!.WorkingDirectory;
+        var staging = started!.WorkingDirectory!;
         Assert.Equal(Path.GetDirectoryName(installed), Path.GetDirectoryName(staging));
         Assert.Equal("2", Version(Path.Combine(staging, "new", "SharpEmu.app")));
         Assert.Equal(Path.Combine(staging, "helper", "SharpEmu.app", "Contents", "MacOS", "SharpEmu"), started.FileName);
-        Assert.Equal(["--sharpemu-apply-update", "bundle"], started.ArgumentList.Take(2));
+        Assert.Equal(["--sharpemu-apply-update", "bundle"], started.Arguments.Take(2));
+        Assert.False(started.OwnProcessGroup); // as Process.Start: the helper stays in the GUI's process group
         Assert.False(File.Exists(Path.Combine(staging, "update.zip")));
+    }
+
+    [Fact]
+    public void RunToolReturnsTheExitCodeAndKeepsStdoutAndStderrApart()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var (exit, output, error) = MacAppBundleUpdater.RunTool("/bin/sh", "-c", "echo out; echo err >&2; exit 3");
+        Assert.Equal(3, exit);
+        Assert.Equal("out\n", output);
+        Assert.Equal("err\n", error);
+        Assert.Throws<System.ComponentModel.Win32Exception>(() => MacAppBundleUpdater.RunTool("/nonexistent/tool"));
+    }
+
+    [Fact]
+    public void RunToolKillsAToolThatRunsPastItsTimeout()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var marker = Path.Combine(_root, "tool.pid");
+        Directory.CreateDirectory(_root);
+        var timeout = MacAppBundleUpdater.ToolTimeout;
+        MacAppBundleUpdater.ToolTimeout = TimeSpan.FromSeconds(10); // room for /bin/sh to start under Rosetta on a loaded machine
+        try
+        {
+            Assert.Throws<TimeoutException>(() =>
+                MacAppBundleUpdater.RunTool("/bin/sh", "-c", $"echo $$ > '{marker}'; exec /bin/sleep 60"));
+        }
+        finally
+        {
+            MacAppBundleUpdater.ToolTimeout = timeout;
+        }
+
+        // Killed and reaped: the pid is gone (a zombie would still be found).
+        var pid = int.Parse(File.ReadAllText(marker).Trim(), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Throws<ArgumentException>(() => Process.GetProcessById(pid));
     }
 
     [Fact]
@@ -254,7 +298,7 @@ public sealed class UpdaterBundleTests : IDisposable
                 destination => { File.Copy(archive, destination); return Task.CompletedTask; },
                 _ =>
                 {
-                    var helper = Process.Start("/bin/sleep", "30")!;
+                    var helper = HostChildProcess.Start(new HostChildProcessStartInfo("/bin/sleep", ["30"]));
                     helperPid = helper.Id;
                     return helper;
                 },

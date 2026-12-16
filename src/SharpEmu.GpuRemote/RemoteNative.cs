@@ -19,7 +19,10 @@ namespace SharpEmu.GpuRemote;
 /// </remarks>
 internal static unsafe class RemoteNative
 {
+    public const int O_RDONLY = 0x0000;
+    public const int O_WRONLY = 0x0001;
     public const int O_RDWR = 0x0002;
+    public const int O_TRUNC = 0x0400;
     public const int O_CREAT = 0x0200;
     public const int O_EXCL = 0x0800;
     public const int PROT_READ = 0x01;
@@ -37,7 +40,12 @@ internal static unsafe class RemoteNative
     public const int SIGTERM = 15;
     public const int SIGSTOP = 17;
     public const int WNOHANG = 1;
+    public const int NSIG = 32;
+    public const int SIG_BLOCK = 1;
+    public const nint SIG_DFL = 0;
+    public const nint SIG_IGN = 1;
 
+    public const short POSIX_SPAWN_SETPGROUP = 0x0002;
     public const short POSIX_SPAWN_SETSIGDEF = 0x0004;
     public const short POSIX_SPAWN_SETSIGMASK = 0x0008;
     public const short POSIX_SPAWN_CLOEXEC_DEFAULT = 0x4000;
@@ -282,4 +290,35 @@ internal static unsafe class RemoteNative
 
     [DllImport("libc")]
     public static extern int posix_spawn_file_actions_addinherit_np(nint* actions, int descriptor);
+
+    [DllImport("libc")]
+    public static extern int posix_spawnp(int* pid, byte* file, nint* fileActions, nint* attributes, byte** argv, byte** envp);
+
+    [DllImport("libc")]
+    public static extern int posix_spawnattr_setpgroup(nint* attributes, int processGroup);
+
+    [DllImport("libc")]
+    public static extern int posix_spawn_file_actions_addopen(nint* actions, int descriptor, byte* path, int flags, ushort mode);
+
+    [DllImport("libc")]
+    public static extern int posix_spawn_file_actions_adddup2(nint* actions, int descriptor, int newDescriptor);
+
+    [DllImport("libc")]
+    public static extern int posix_spawn_file_actions_addchdir_np(nint* actions, byte* path);
+
+    /// <summary>macOS <c>struct sigaction</c> as sigaction(2) reports it: handler, mask, flags.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SigAction
+    {
+        public nint Handler;
+        public uint Mask;
+        public int Flags;
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    public static extern int sigaction(int signal, SigAction* action, SigAction* previous);
+
+    // Returns the error number instead of setting errno.
+    [DllImport("libc")]
+    public static extern int pthread_sigmask(int how, uint* set, uint* previous);
 }

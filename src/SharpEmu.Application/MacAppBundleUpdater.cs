@@ -5,7 +5,9 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.ComponentModel;
 using System.Text.RegularExpressions;
+using SharpEmu.GpuRemote;
 using SharpEmu.Logging;
 
 namespace SharpEmu.Application;
@@ -196,7 +198,7 @@ public static class MacAppBundleUpdater
             bundle,
             update.Size * 6, // zip + unpacked bundle + a full copy for the helper where clonefile is unavailable
             archive => Updater.DownloadVerifiedAsync(update, archive, progress, cancellationToken),
-            start => Process.Start(start),
+            HostChildProcess.Start,
             SharpEmuPaths.UserPath("update-error.log"),
             RealVolumeProbe.Instance,
             CodesignVerifier.Instance,
@@ -212,7 +214,7 @@ public static class MacAppBundleUpdater
         string bundle,
         long requiredBytes,
         Func<string, Task> download,
-        Func<ProcessStartInfo, Process?> startHelper,
+        Func<HostChildProcessStartInfo, HostChildProcess> startHelper,
         string errorLog,
         IMacVolumeProbe probe,
         IBundleSignatureVerifier verifier,
@@ -227,7 +229,7 @@ public static class MacAppBundleUpdater
         RemoveStaleStaging(parent, Path.GetFileName(bundle));
         var staging = Path.Combine(parent, $".{Path.GetFileName(bundle)}{StagingMarker}{Guid.NewGuid():N}");
         var started = false;
-        Process? helper = null;
+        HostChildProcess? helper = null;
         try
         {
             Directory.CreateDirectory(staging);
@@ -247,14 +249,16 @@ public static class MacAppBundleUpdater
                     "The installed bundle has no Contents/MacOS/SharpEmu to run the update helper from.");
             }
 
-            var start = new ProcessStartInfo(helperExecutable) { UseShellExecute = false, WorkingDirectory = staging };
-            foreach (var argument in HelperArguments(Environment.ProcessId, staging, bundle, errorLog))
+            // posix_spawn on macOS (HostChildProcess): the GUI may be the x86-64 process, where a fork under Rosetta
+            // makes a GC stall likelier. Same process group, stdio and working directory as Process.Start gave.
+            var start = new HostChildProcessStartInfo(helperExecutable,
+                HelperArguments(Environment.ProcessId, staging, bundle, errorLog))
             {
-                start.ArgumentList.Add(argument);
-            }
+                WorkingDirectory = staging,
+                OwnProcessGroup = false,
+            };
 
-            helper = startHelper(start)
-                ?? throw new UpdateRefusedException(UpdateRefusal.HelperFailed, "The update helper could not be started.");
+            helper = startHelper(start);
             var ready = Path.Combine(staging, ReadyFileName);
             var deadline = DateTime.UtcNow + HelperReadyTimeout;
             while (!File.Exists(ready))
@@ -280,11 +284,11 @@ public static class MacAppBundleUpdater
                 {
                     if (helper is { HasExited: false })
                     {
-                        helper.Kill(); // never leave a helper that could still swap after the staging is gone
-                        helper.WaitForExit(5000);
+                        helper.Kill(); // never leave a helper that could still swap after the staging is gone; reaps it
+                        helper.WaitForExit(TimeSpan.FromSeconds(5));
                     }
                 }
-                catch (InvalidOperationException)
+                catch (Exception exception) when (exception is InvalidOperationException or Win32Exception)
                 {
                 }
 
@@ -832,8 +836,33 @@ public static class MacAppBundleUpdater
         }
     }
 
+    /// <summary>How long <see cref="RunTool"/> lets a tool run; tests shorten it.</summary>
+    public static TimeSpan ToolTimeout { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// Runs <paramref name="file"/> to completion (<see cref="ToolTimeout"/> at most) and returns its exit code, stdout and stderr. On
+    /// macOS through <see cref="HostChildProcess"/> (posix_spawn): the update helper is the x86-64 binary, where a
+    /// fork under Rosetta makes a GC stall likelier, and a stall mid-swap could leave a half-installed app.
+    /// </summary>
     public static (int ExitCode, string Output, string Error) RunTool(string file, params string[] arguments)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            using var child = HostChildProcess.Start(new HostChildProcessStartInfo(file, arguments)
+            {
+                CaptureOutput = true,
+                SeparateStandardError = true,
+                OwnProcessGroup = false,
+            });
+            if (!child.WaitForExit(ToolTimeout))
+            {
+                child.Kill();
+                throw new TimeoutException($"{file} did not finish within {ToolTimeout.TotalMinutes:0} minutes.");
+            }
+
+            return (child.ExitCode, child.ReadOutput(), child.ReadError());
+        }
+
         var start = new ProcessStartInfo(file)
         {
             UseShellExecute = false,
@@ -848,10 +877,10 @@ public static class MacAppBundleUpdater
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"{file} could not be started.");
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(TimeSpan.FromMinutes(5)))
+        if (!process.WaitForExit(ToolTimeout))
         {
             process.Kill();
-            throw new TimeoutException($"{file} did not finish within 5 minutes.");
+            throw new TimeoutException($"{file} did not finish within {ToolTimeout.TotalMinutes:0} minutes.");
         }
 
         return (process.ExitCode, output.Result, error.Result);

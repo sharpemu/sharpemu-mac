@@ -154,19 +154,10 @@ internal static class NamedGpuHost
 
     private static bool AdHocSign(string path)
     {
-        using var process = Process.Start(new ProcessStartInfo("/usr/bin/codesign", ["--force", "--sign", "-", path])
-        {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-        if (process is null)
-        {
-            return false;
-        }
-
-        process.StandardOutput.ReadToEnd();
-        process.StandardError.ReadToEnd();
-        return process.WaitForExit(10_000) && process.ExitCode == 0;
+        // Not Process.Start: this runs in the x86-64 emulator, where a fork under Rosetta can deadlock against the GC.
+        var result = HostChildProcess.Run(
+            new HostChildProcessStartInfo("/usr/bin/codesign", ["--force", "--sign", "-", path]) { CaptureOutput = true },
+            TimeSpan.FromSeconds(10));
+        return result.Completed && result.ExitCode == 0;
     }
 }
