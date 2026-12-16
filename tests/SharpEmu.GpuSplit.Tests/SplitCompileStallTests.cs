@@ -39,10 +39,11 @@ public sealed class SplitCompileStallTests
             // A wait counts once it lasted the minimum (a pipeline loaded from the cache holds nothing).
             Thread.Sleep(MinimumWait + TimeSpan.FromMilliseconds(30));
 
-            // A short sleep is left alone even now.
+            // A short sleep is left alone even now. Held, it would block this thread, the one that ends the wait, until
+            // the stall's five-second cap; the bound is far from both so a loaded machine's late wake-up does not fail it.
             var shortSleep = Stopwatch.StartNew();
             guestStall.HoldLongSleep(TimeSpan.FromMilliseconds(10));
-            Assert.True(shortSleep.Elapsed < TimeSpan.FromMilliseconds(50));
+            Assert.True(shortSleep.Elapsed < TimeSpan.FromMilliseconds(300), $"the short sleep took {shortSleep.Elapsed.TotalMilliseconds} ms");
 
             sleeper = new Thread(() =>
             {
@@ -50,16 +51,18 @@ public sealed class SplitCompileStallTests
                 Volatile.Write(ref returned, Stopwatch.GetTimestamp());
             }) { IsBackground = true };
             sleeper.Start();
+            // The sleeper thread may start late on a loaded machine: the 250 ms count from when it is held.
+            Assert.True(SpinWait.SpinUntil(() => guestStall.IsHolding, TimeSpan.FromSeconds(5)), "the long sleep was never held");
             Thread.Sleep(TimeSpan.FromMilliseconds(250));
             Assert.Equal(0, Volatile.Read(ref returned));
-            Assert.True(guestStall.IsHolding);
+            Assert.True(guestStall.IsHolding, "the long sleep is not held 250 ms into the wait");
             ended = Stopwatch.GetTimestamp();
         }
 
         var state = guestSide.Read();
         Assert.Equal(0, state.Active);
-        Assert.True(state.LastEnd >= ended);
-        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
+        Assert.True(state.LastEnd >= ended, "the published end is before the wait ended");
+        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)), "the held sleep did not return");
         var held = Stopwatch.GetElapsedTime(ended, Volatile.Read(ref returned));
         Assert.InRange(held, Grace - TimeSpan.FromMilliseconds(20), Grace + TimeSpan.FromMilliseconds(200));
         Assert.False(guestStall.IsHolding);
