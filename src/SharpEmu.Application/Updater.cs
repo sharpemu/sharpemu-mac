@@ -171,9 +171,7 @@ public static class Updater
         var currentDate = GetCommitDateAsync(currentSha, cancellationToken);
         await Task.WhenAll(releases, nightlies, currentDate);
 
-        var newest = (await releases).Concat(await nightlies)
-            .Where(entry => !IsInstalled(entry, currentSha) && entry.Date > currentDate.Result)
-            .MaxBy(entry => entry.Date);
+        var newest = SelectNewestEntry(await releases, await nightlies, currentSha, currentDate.Result);
         if (newest is null)
         {
             return null;
@@ -182,6 +180,16 @@ public static class Updater
         var comparison = await CompareAsync(currentSha, newest.Sha, cancellationToken);
         return comparison.Status == "ahead" ? newest : null;
     }
+
+    /// <summary>The entry committed after the running build, newest first by commit date; null when none is newer.</summary>
+    public static UpdateEntry? SelectNewestEntry(
+        IEnumerable<UpdateEntry> releases,
+        IEnumerable<UpdateEntry> nightlies,
+        string currentSha,
+        DateTimeOffset currentDate) =>
+        releases.Concat(nightlies)
+            .Where(entry => !IsInstalled(entry, currentSha) && entry.Date > currentDate)
+            .MaxBy(entry => entry.Date);
 
     public static async Task DownloadAndRestartAsync(
         UpdateInfo update,
