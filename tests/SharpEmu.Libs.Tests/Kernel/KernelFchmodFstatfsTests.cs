@@ -151,6 +151,54 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         }
     }
 
+    // Mounts nest: the deepest mount holding the file decides, as it does for the guest path the file was opened by.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void AMountInsideAnotherMountsFolderFollowsItsOwnReadOnlyFlag(bool outerReadOnly, bool innerReadOnly)
+    {
+        var innerMount = _mountPoint + "-inner";
+        var innerRoot = Path.Combine(_hostRoot, "inner");
+        Directory.CreateDirectory(innerRoot);
+        var innerFile = Path.Combine(innerRoot, "SAVE.DAT");
+        File.WriteAllBytes(innerFile, [1]);
+        var outerFile = CreateFile("DATA.BIN");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, outerReadOnly);
+        KernelMemoryCompatExports.RegisterGuestPathMount(innerMount, innerRoot, innerReadOnly);
+        try
+        {
+            Assert.Equal(innerReadOnly, KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(innerFile));
+            Assert.Equal(innerReadOnly, KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(innerRoot));
+            Assert.Equal(outerReadOnly, KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(outerFile));
+            Assert.Equal(innerReadOnly, KernelMemoryCompatExports.IsReadOnlyGuestMutationPath($"{innerMount}/SAVE.DAT"));
+
+            _memory.WriteCString(PathAddress, $"{innerMount}/SAVE.DAT");
+            _context[CpuRegister.Rdi] = PathAddress;
+            _context[CpuRegister.Rsi] = innerReadOnly ? 0x0UL : 0x2UL;
+            Assert.Equal(0, KernelExports.KernelOpen(_context));
+            var fd = unchecked((int)_context[CpuRegister.Rax]);
+            Assert.Equal(innerReadOnly ? 1UL : 0UL, StatfsFlags(fd) & 1);
+            Assert.Equal(innerReadOnly ? -1 : 0, Fchmod(fd, 0x1A4));
+            Assert.Equal(0, Close(fd));
+        }
+        finally
+        {
+            _ = KernelMemoryCompatExports.UnregisterGuestPathMount(innerMount);
+        }
+    }
+
+    [Fact]
+    public void AReadOnlyMountIsFoundThroughAnotherSpellingOfItsFolderWhereTheVolumeFoldsCase()
+    {
+        var file = CreateFile("DATA.BIN");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, readOnly: true);
+        var respelled = Path.Combine(
+            Path.GetDirectoryName(_hostRoot)!, Path.GetFileName(_hostRoot).ToUpperInvariant(), "DATA.BIN");
+
+        Assert.True(KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(file));
+        Assert.Equal(File.Exists(respelled), KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(respelled));
+    }
+
     private string CreateFile(string name)
     {
         var path = Path.Combine(_hostRoot, name);

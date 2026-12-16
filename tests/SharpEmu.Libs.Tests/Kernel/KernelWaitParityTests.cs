@@ -43,7 +43,8 @@ public sealed class KernelWaitParityTests
         var previousScheduler = GuestThreadExecution.Scheduler;
         using var backend = new DirectExecutionBackend(new ModuleManager());
         var gate = typeof(DirectExecutionBackend).GetField("_guestThreadGate", PrivateInstance)!.GetValue(backend)!;
-        var queueGate = typeof(Equeue).GetField("_eventQueueGate", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        // The monitor the host fallback parks on: upstream's _eventQueueGate, the fork's per-queue gate.
+        var queueGate = Equeue.QueueProbeForTest(handle)!.Value.Gate;
         using var entering = new ManualResetEventSlim();
         using var publish = new ManualResetEventSlim();
         using var publishing = new ManualResetEventSlim();
@@ -101,7 +102,8 @@ public sealed class KernelWaitParityTests
                 publish.Set();
                 Assert.True(publishing.Wait(2000));
                 Assert.True(SpinWait.SpinUntil(() => publisher.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 2000));
-                hostReceivedBeforeReservation = hostThread.Join(display ? 15 : 50);
+                // Upstream waits 15 ms for a display publication, which it expects not to reach the host here.
+                hostReceivedBeforeReservation = hostThread.Join(50);
             }
             Assert.True(publisher.Join(2000));
             Assert.True(published);
@@ -113,8 +115,11 @@ public sealed class KernelWaitParityTests
             Assert.True(ctx.TryReadUInt64(Base + 0x280, out var cooperativeId));
             Assert.Equal(new ulong[] { 0x40, 0x41 }, new[] { hostId, cooperativeId }.Order());
             if (Stopwatch.GetElapsedTime(enteredAt, publishedAt) >= TimeSpan.FromMilliseconds(80)) return false;
-            Assert.Equal(!display, hostReceivedBeforeReservation);
-            Assert.Equal(display ? (0x41UL, 0x40UL) : (0x40UL, 0x41UL), (hostId, cooperativeId));
+            // Upstream wakes the scheduler before host waiters for a display publication (WakeEventQueue), so there
+            // the cooperative waiter reserves 0x40 first. The fork pulses host waiters under the queue lock for every
+            // publication, display included, so a busy scheduler never delays them (see port-kwait.md).
+            Assert.True(hostReceivedBeforeReservation);
+            Assert.Equal((0x40UL, 0x41UL), (hostId, cooperativeId));
             return true;
         }
         finally

@@ -51,6 +51,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	{
 		_mutexStubsReady = false;
 		_threadStubsReady = false;
+		ConfigureAgcNativeWriterRecord();
 		// The stubs find the calling thread's fast-path block through a TLS slot: read from the thread block's slot
 		// array, or from the gs-indexed key array the fast-path stubs in DirectExecutionBackend.FastPath.cs read.
 		var capabilities = ExecutionPlatform.Capabilities;

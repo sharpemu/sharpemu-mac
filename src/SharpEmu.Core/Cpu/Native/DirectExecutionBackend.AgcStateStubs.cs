@@ -22,7 +22,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	/// outside the user range, a count outside 1..ShRegistersStubMaxRegisters and a buffer without room for every
 	/// packet and its reserve. It returns the first packet's address.
 	/// </summary>
-	internal static List<byte> EmitGuestAgcShRegistersStub(nint fallbackTrampoline)
+	internal static List<byte> EmitGuestAgcShRegistersStub(nint fallbackTrampoline, AgcNativeWriterRecord? writerRecord = null)
 	{
 		const int CursorUpOffset = 0x10;
 		const int CursorDownOffset = 0x18;
@@ -120,6 +120,9 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.cmp(rcx, rdx);
 		a.jb(run);
 		a.mov(__qword_ptr[rdi + CursorUpOffset], r8);
+		// The writer record (AgcExports.NativeWriters.cs) after the cursor store, the last store into the buffer.
+		// It changes R10, R11 and the flags only; RDX still ends the snapshot.
+		EmitAgcNativeWriterRecord(a, writerRecord);
 		a.mov(rsp, rdx);
 		a.ret();
 
