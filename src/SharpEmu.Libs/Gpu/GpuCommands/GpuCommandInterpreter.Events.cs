@@ -316,6 +316,9 @@ public sealed partial class GpuCommandInterpreter
             {
                 // A display wait ends the indirect-argument window, as WaitForFlip does.
                 IndirectArguments?.Clear();
+                // It orders the queue's earlier work too, so the next dispatch does not run beside the one before it
+                // (DispatchOverlap.Keeps passes every plain NOP; this one is told apart by its payload).
+                _dispatchMayOverlap = false;
                 // Retried waits keep the GPU release order from their first visit.
                 if (_displayWaitExecution != _execution || _displayWaitAddress != packet.PacketAddress)
                 {
