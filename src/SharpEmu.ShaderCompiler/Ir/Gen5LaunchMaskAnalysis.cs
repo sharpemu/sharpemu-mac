@@ -99,7 +99,9 @@ public static class Gen5LaunchMaskAnalysis
     {
         output = 0;
         var opcode = instruction.Opcode;
-        if (opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64" || opcode.StartsWith("SMovreld", StringComparison.Ordinal))
+        // Relative moves (S_MOVRELD_*, S_MOVRELSD_2_B32, as Gen5ExecFullAnalysis) write a register picked at run time, EXEC
+        // included; the destination they list is only the base.
+        if (opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64" || opcode.StartsWith("SMovrel", StringComparison.Ordinal))
         {
             return false;
         }
