@@ -104,9 +104,9 @@ public sealed partial class GpuCommandInterpreter
         if ((payload[6] & 0xffffff00) == 0x08000000 && payload[0] == 0x06200504 &&
             payload[1] is 0x02010000 or 0x42010000)
         {
-            var id = VideoOut.VideoOutExports.FindAgcFlip(payload[6], Address(payload[2], payload[3]));
+            var id = VideoOut.VideoOutBackendServices.FindAgcFlip(payload[6], Address(payload[2], payload[3]));
             if (id != 0 && !TryReserveFlipSlot()) return 7;
-            if (id == 0 || !VideoOut.VideoOutExports.ReleaseAgcFlip(id, out var flip))
+            if (id == 0 || !VideoOut.VideoOutBackendServices.ReleaseAgcFlip(id, out var flip))
             {
                 ReleaseMemoryFromNativeFields(payload);
                 return 7;
@@ -123,7 +123,7 @@ public sealed partial class GpuCommandInterpreter
             }
             catch
             {
-                VideoOut.VideoOutExports.CancelFlip(id);
+                VideoOut.VideoOutBackendServices.CancelFlip(id);
                 throw;
             }
             return 7;
@@ -324,10 +324,10 @@ public sealed partial class GpuCommandInterpreter
                 {
                     _displayWaitExecution = _execution;
                     _displayWaitAddress = packet.PacketAddress;
-                    _displayWaitOrder = VideoOut.VideoOutExports.CurrentEopOrder;
+                    _displayWaitOrder = VideoOut.VideoOutBackendServices.CurrentEopOrder;
                 }
                 _host.Flush();
-                if (VideoOut.VideoOutExports.IsAgcBufferSafe((int)payload[1], (int)payload[2],
+                if (VideoOut.VideoOutBackendServices.IsAgcBufferSafe((int)payload[1], (int)payload[2],
                     Address(payload[3], payload[4]), _displayWaitOrder)) _displayWaitAddress = 0;
                 else Suspend();
                 return packet.Length - 1;

@@ -345,7 +345,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 PendingWritebacks = PendingWritebackPages.Enabled ? new PendingWritebackPages(_state) : null,
             };
             _memory = new GuestGpuMemory(_space);
-            _bridge = new RemoteVideoOutBridge(this, titleId, start.HdrRequested != 0);
+            _bridge = new RemoteVideoOutBridge(this, titleId, start.HdrRequested != 0, _state.AgcBuffers);
             if (_options.InstallGlobals)
             {
                 GuestGpuMemoryHook.Attach(_memory);
@@ -365,6 +365,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 HostVideoHost.DisplayRefreshRateChanged += SendDisplayRefreshRate;
                 // The GPU worker's compile waits hold the guest process's long sleeps (SplitSharedState).
                 HostCompileStall.Shared.Publisher = _state;
+                // The guest clock holds made here (compile waits, the frame pacer) hold the guest process's clock.
+                _forwardGuestClock = ForwardGuestClock;
+                GuestClockHold.Forward = _forwardGuestClock;
                 _globalsInstalled = true;
             }
 
@@ -948,6 +951,15 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     /// <summary>Text typed into the window, for the guest process's system dialog.</summary>
     internal void SendTypedText(string text) => SendNotice(GpuSplitNotice.TypedText, text);
 
+    private Action<bool>? _forwardGuestClock;
+
+    /// <summary>
+    /// <see cref="GuestClockHold.Forward"/> here: an outer pause or resume of this process's guest clock, as a notice the
+    /// guest process applies to its own clock in the order sent (from any thread, the ring thread included: a record).
+    /// </summary>
+    internal void ForwardGuestClock(bool held) =>
+        SendNotice(held ? GpuSplitNotice.GuestClockHeld : GpuSplitNotice.GuestClockReleased);
+
     internal void SendNotice(GpuSplitNotice kind, string? text = null)
     {
         var notice = new VideoOutNoticeMessage { Kind = (uint)kind };
@@ -1190,6 +1202,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             if (ReferenceEquals(HostCompileStall.Shared.Publisher, _state))
             {
                 HostCompileStall.Shared.Publisher = null;
+            }
+
+            if (_forwardGuestClock is not null && ReferenceEquals(GuestClockHold.Forward, _forwardGuestClock))
+            {
+                GuestClockHold.Forward = null;
             }
 
             EndOfPipeEvents.Redirect = null;

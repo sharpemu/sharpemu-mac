@@ -52,6 +52,52 @@ public sealed class DeferredCommandThreadTests
         Assert.False(producer.IsAlive);
     }
 
+    // The guest frame pacer reads these (GuestFramePacer, Metal): interpreting and waiting on the consumer produce the
+    // frame; a stream with nothing queued does not, nor a stopped one.
+    [Fact]
+    public void TheProducerSaysWhetherItIsProducingAFrame()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        using var completed = new ManualResetEventSlim();
+        bool interpreting = false, waitingOnConsumer = false;
+        var stateInRun = -1;
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            interpreting = producer.Producing && !producer.Blocked;
+            producer.Run(() =>
+            {
+                stateInRun = producer.ProducerState;
+                waitingOnConsumer = producer.Producing;
+            });
+            completed.Set();
+        }, () => { }));
+        Assert.False(producer.Producing);
+        producer.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                producer.RunBatch(long.MaxValue, 64, () => { });
+                return completed.IsSet;
+            }, TimeSpan.FromSeconds(10)));
+            producer.ThrowIfFailed();
+            Assert.True(interpreting);
+            Assert.Equal(DeferredCommandThread.ProducerRunWait, stateInRun);
+            Assert.True(waitingOnConsumer);
+            Assert.True(SpinWait.SpinUntil(() => !producer.Producing, TimeSpan.FromSeconds(10)), "an empty stream stops producing");
+            Assert.False(producer.Blocked);
+        }
+        finally
+        {
+            producer.Stop(() => producer.RunBatch(long.MaxValue, 64, () => { }));
+        }
+
+        Assert.Equal(DeferredCommandThread.ProducerIdleState, producer.ProducerState);
+        Assert.False(producer.Producing);
+    }
+
     // A barrier or pass end only orders GPU commands: it runs in stream order like any other
     // item, but the draws after it do not wait for it to resolve their programs.
     [Fact]

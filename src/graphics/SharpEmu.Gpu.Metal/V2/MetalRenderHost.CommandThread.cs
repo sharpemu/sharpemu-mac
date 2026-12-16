@@ -65,6 +65,7 @@ internal sealed partial class MetalRenderHost
             _commandThread.Start();
             if (CommandThreadQosEnabled)
                 Console.Error.WriteLine($"[METAL-V2][QOS] command_stream requested=UserInteractive applied={_commandThread.HasHostQos}.");
+            StartFramePacer(_commandThread);
         }
 
         var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 100;
@@ -186,9 +187,44 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        thread.Stop(() => thread.RunBatch(long.MaxValue, int.MaxValue, _betweenCommandItems ?? (() => { })));
+        try
+        {
+            thread.Stop(() => thread.RunBatch(long.MaxValue, int.MaxValue, _betweenCommandItems ?? (() => { })));
+        }
+        finally
+        {
+            // The pacer's hold ends with the stream that produced the frame (GuestFramePacer.Dispose resumes the clock),
+            // even when the stream failed.
+            Interlocked.Exchange(ref _framePacer, null)?.Dispose();
+        }
+
         CancelUncapturedFlips("the command thread stopped");
     }
+
+    // SHARPEMU_MIN_GUEST_FPS (upstream's GuestFramePacer, default 4): the guest clock holds while a frame overruns its budget
+    // and the stream (or the GPU work the blocked stream waits on) is still producing it. Under the GPU process the hold
+    // reaches the guest process's clock through GuestClockHold.Forward (split protocol 19).
+    private SharpEmu.Libs.VideoOut.GuestFramePacer? _framePacer;
+
+    /// <summary>Whether the frame pacer runs (tests).</summary>
+    internal bool FramePacerRunning => Volatile.Read(ref _framePacer) is not null;
+
+    private void StartFramePacer(DeferredCommandThread producer)
+    {
+        if (SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps <= 0 || _framePacer is not null)
+        {
+            return;
+        }
+
+        _framePacer = new SharpEmu.Libs.VideoOut.GuestFramePacer(() => producer.Producing,
+            SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps,
+            () => producer.Blocked && GpuWorkOutstanding());
+        Console.Error.WriteLine(FormattableString.Invariant(
+            $"[LOADER][INFO] Guest frame pacer: the guest clock holds once a frame takes longer than {1000 / SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps:F0} ms (SHARPEMU_MIN_GUEST_FPS={SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps})"));
+    }
+
+    // Committed GPU work not finished yet (read on the pacer's thread: the shared event and the published serial only).
+    private bool GpuWorkOutstanding() => !_disposed && SignaledSerial() < Volatile.Read(ref _submittedSerial);
 
     // Host work for the worker, queued behind the work before it when called on the command thread.
     private bool PostToWorker(Action action,

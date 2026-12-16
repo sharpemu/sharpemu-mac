@@ -55,6 +55,7 @@ public sealed class SplitGpuSession : IDisposable
 
     private readonly GpuRemoteChannel _channel;
     private readonly SplitSharedState _state;
+    private bool _agcBuffersPublished;
     private readonly GuestGpuMemory _memory;
     private readonly GuestViewTable _viewTable;
     private readonly ISplitGuestSide _guest;
@@ -238,6 +239,9 @@ public sealed class SplitGpuSession : IDisposable
 
         _memory.AttachGpuQueue(Relay, null);
         _memory.AttachSpanObserver(ImageStore);
+        // The GPU process's display waits read the buffers' holds there; published before any stream is submitted.
+        _guest.PublishAgcBufferState(_state.AgcBuffers);
+        _agcBuffersPublished = true;
         OverlayLayerSender.Start();
         if (installGlobals)
         {
@@ -539,6 +543,13 @@ public sealed class SplitGpuSession : IDisposable
             case GpuRemoteMessage.VideoOutNotice:
             {
                 var message = GpuSplitWire.Read<VideoOutNoticeMessage>(payload);
+                if ((GpuSplitNotice)message.Kind is GpuSplitNotice.GuestClockHeld or GpuSplitNotice.GuestClockReleased)
+                {
+                    // Applied here, on the reader, at once: the guest reads its clock on every thread meanwhile.
+                    HoldGuestClock((GpuSplitNotice)message.Kind == GpuSplitNotice.GuestClockHeld);
+                    break;
+                }
+
                 var text = GpuSplitWire.TextAfter<VideoOutNoticeMessage>(payload, (int)message.TextLength);
                 Post(() => _guest.Notice((GpuSplitNotice)message.Kind, text));
                 break;
@@ -791,6 +802,26 @@ public sealed class SplitGpuSession : IDisposable
                 case GpuRemoteReverseOpcode.IsHdrOutputRequested:
                     return Value(response, _guest.IsHdrOutputRequested ? 1 : 0);
 
+                case GpuRemoteReverseOpcode.FindAgcFlip:
+                {
+                    var call = GpuSplitWire.Read<FindAgcFlipRequest>(request);
+                    return Value(response, (long)_guest.FindAgcFlip(call.Context, call.Label));
+                }
+
+                case GpuRemoteReverseOpcode.ReleaseAgcFlip:
+                {
+                    var released = _guest.ReleaseAgcFlip(GpuSplitWire.Read<FlipIdRequest>(request).RequestId, out var flip);
+                    return GpuSplitWire.Write(response, new ReleaseAgcFlipResponse
+                    {
+                        Released = released ? 1u : 0u,
+                        HdrRequested = _guest.IsHdrOutputRequested ? 1u : 0u,
+                        Handle = flip.Handle,
+                        BufferIndex = flip.Index,
+                        FlipMode = flip.Mode,
+                        FlipArgument = flip.Arg,
+                    });
+                }
+
                 case GpuRemoteReverseOpcode.TriggerInterrupt:
                 {
                     var call = GpuSplitWire.Read<InterruptMessage>(request);
@@ -869,8 +900,63 @@ public sealed class SplitGpuSession : IDisposable
             OffchipParameter = TessellationRings.OffchipParameter,
         });
 
+    // The GPU process's guest clock hold, mirrored on this process's clock: one pause while it lasts, given back when the
+    // GPU process ends it, the session ends or the GPU process is lost.
+    private readonly object _clockHoldGate = new();
+    private bool _clockHeld;
+    // Set when the session detaches: a hold notice the reader takes after that (still in the ring, or sent while the GPU
+    // process winds down) must not pause this process's clock for good.
+    private bool _clockHoldClosed;
+
+    internal void HoldGuestClock(bool held)
+    {
+        lock (_clockHoldGate)
+        {
+            if (_clockHoldClosed || _clockHeld == held)
+            {
+                return;
+            }
+
+            _clockHeld = held;
+            _guest.HoldGuestClock(held);
+        }
+    }
+
+    /// <summary>Whether the GPU process holds this process's guest clock now (tests).</summary>
+    internal bool GuestClockHeld
+    {
+        get
+        {
+            lock (_clockHoldGate)
+            {
+                return _clockHeld;
+            }
+        }
+    }
+
+    private void CloseGuestClockHold()
+    {
+        lock (_clockHoldGate)
+        {
+            if (_clockHeld)
+            {
+                _clockHeld = false;
+                _guest.HoldGuestClock(false);
+            }
+
+            _clockHoldClosed = true;
+        }
+    }
+
     private void Detach()
     {
+        CloseGuestClockHold();
+        if (_agcBuffersPublished)
+        {
+            _agcBuffersPublished = false;
+            _guest.PublishAgcBufferState(null);
+        }
+
         _memory.AttachSpanObserver(null);
         _memory.AttachGpuQueue(null, null);
         _memory.AttachStores(null, null);

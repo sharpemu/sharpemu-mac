@@ -69,6 +69,15 @@ public enum GpuSplitNotice : uint
     /// every change (<c>HostVideoHost.PublishDisplayRefreshRate</c>).
     /// </summary>
     DisplayRefreshRate = 6,
+
+    /// <summary>
+    /// The GPU process's guest clock hold began (a compile wait, the frame pacer; <c>GuestClockHold.Forward</c>): the guest
+    /// process holds its clock until <see cref="GuestClockReleased"/>. Sent at each outer pause, in order (protocol 19).
+    /// </summary>
+    GuestClockHeld = 7,
+
+    /// <summary>The GPU process's guest clock hold ended (protocol 19).</summary>
+    GuestClockReleased = 8,
 }
 
 /// <summary>Bits of <see cref="SplitStartMessage.ConsoleFlags"/>.</summary>
@@ -164,6 +173,10 @@ public struct VideoOptionsWire
     public int OverlayEnabled;
     public int OverlayCorner;
     public int OverlayMode;
+
+    /// <summary>The frame limit (<c>--fps-limit</c>, 0 none; protocol 18).</summary>
+    public int FpsLimit;
+    public int Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -730,6 +743,30 @@ public struct ReleaseNoBufferRequest
     public int BufferIndex;
     public int Reserved;
     public ulong RequestId;
+}
+
+/// <summary>B → A: a native release-memory packet's interrupt context and destination (<see cref="GpuRemoteReverseOpcode.FindAgcFlip"/>).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FindAgcFlipRequest
+{
+    public uint Context;
+    public uint Reserved;
+    public ulong Label;
+}
+
+/// <summary>A → B: the recorded flip <see cref="GpuRemoteReverseOpcode.ReleaseAgcFlip"/> released (<see cref="Released"/> 1), or none (0).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct ReleaseAgcFlipResponse
+{
+    public uint Released;
+
+    /// <summary>A's <c>IsHdrOutputRequested</c>: the guest reserved the flip itself, so B learns its HDR flag here.</summary>
+    public uint HdrRequested;
+    public int Handle;
+    public int BufferIndex;
+    public int FlipMode;
+    public int Reserved;
+    public long FlipArgument;
 }
 
 [StructLayout(LayoutKind.Sequential)]

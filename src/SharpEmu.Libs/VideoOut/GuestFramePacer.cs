@@ -17,7 +17,7 @@ namespace SharpEmu.Libs.VideoOut;
 // (gpuProducing) is producing as well: that frame waits on the emulated GPU, not on the guest, and the GPU finishes its work
 // whatever the guest clock does. Without that, GPU-bound frames ran the clock for every second the stream waited on the
 // GPU's labels: under one frame per guest second.
-internal sealed class GuestFramePacer : IDisposable
+public sealed class GuestFramePacer : IDisposable
 {
     public static double MinGuestFps { get; } =
         Environment.GetEnvironmentVariable("SHARPEMU_MIN_GUEST_FPS") == "0" ? 0 : 4;

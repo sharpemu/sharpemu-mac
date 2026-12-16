@@ -211,8 +211,8 @@ public sealed unsafe class SplitTransportTests
     public void SplitPayloadsKeepTheirSizesOnEveryArchitecture()
     {
         // Explicit fields only: a size change here is a protocol change (bump the version).
-        Assert.Equal(48, sizeof(VideoOptionsWire));
-        Assert.Equal(88, sizeof(SplitStartMessage));
+        Assert.Equal(56, sizeof(VideoOptionsWire));
+        Assert.Equal(96, sizeof(SplitStartMessage));
         Assert.Equal(16, sizeof(PssrCaptureRequest));
         Assert.Equal(40, sizeof(SubmitCommandStreamMessage));
         Assert.Equal(16, sizeof(SubmitCommandBytesMessage));
@@ -227,6 +227,11 @@ public sealed unsafe class SplitTransportTests
         // Protocol 16: the descriptor snapshots' fixed parts (their tables follow the record).
         Assert.Equal(48, sizeof(ShaderHeaderMessage));
         Assert.Equal(64, sizeof(FusedProgramMessage));
+        // Protocol 17: native AGC flips (FindAgcFlip, ReleaseAgcFlip reverse calls).
+        Assert.Equal(16, sizeof(FindAgcFlipRequest));
+        Assert.Equal(32, sizeof(ReleaseAgcFlipResponse));
+        Assert.Equal(14u, (uint)GpuRemoteReverseOpcode.FindAgcFlip);
+        Assert.Equal(15u, (uint)GpuRemoteReverseOpcode.ReleaseAgcFlip);
         Assert.True(sizeof(InputMessage) < 512);
     }
 

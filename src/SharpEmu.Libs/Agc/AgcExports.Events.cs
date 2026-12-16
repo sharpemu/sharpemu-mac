@@ -248,11 +248,10 @@ public static partial class AgcExports
 
     // The flip as the library records it: a release-memory whose context names a flip reserved here
     // (VideoOutExports.ReserveAgcFlip), which the interpreter releases at its stream position, with the display buffer's
-    // label. A backend without that path (IGuestGpuBackend.RecordsNativeAgcFlips false: Metal, whose host has no
-    // PrepareRecordedGpuFlip, and the two-process split, whose GPU process holds none of this process's flip state)
-    // gets the emulator's one-packet NOP flip instead (EmitCustomFlipPacket), which the Metal host takes through its
-    // posted flips (TryPostPublicationFlip). SHARPEMU_AGC_NATIVE_FLIP=1 or =0 forces either form. Chosen once, at the
-    // first recorded flip, and logged.
+    // label. Metal and the two-process split take it (Metal's PrepareRecordedGpuFlip; the split carries the flip state
+    // across, protocol 17). A backend without that path (IGuestGpuBackend.RecordsNativeAgcFlips false) gets the
+    // emulator's one-packet NOP flip instead (EmitCustomFlipPacket). SHARPEMU_AGC_NATIVE_FLIP=1 or =0 forces either
+    // form. Chosen once, at the first recorded flip, and logged.
     private static int _flipPacketForm; // 0 not chosen yet, 1 native, 2 NOP
 
     private static bool NativeAgcFlipPackets

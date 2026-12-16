@@ -27,8 +27,13 @@ public static class GpuRemoteProtocol
     /// (a graphics submission's root buffer as it was at submit).
     /// 15: <see cref="SplitStartMessage.ArenaAddress"/> (the guest allocator arena moves when its address is taken).
     /// 16: <see cref="ShaderHeaderMessage"/> and <see cref="FusedProgramMessage"/> carry the descriptor snapshots the
-    /// guest process captured at registration, so the GPU process never reads a descriptor the guest has reused.</remarks>
-    public const uint Version = 16;
+    /// guest process captured at registration, so the GPU process never reads a descriptor the guest has reused.
+    /// 17: native AGC flips: <see cref="GpuRemoteReverseOpcode.FindAgcFlip"/>, <see cref="GpuRemoteReverseOpcode.ReleaseAgcFlip"/>
+    /// and the display buffers' holds in the application block (read by the GPU process's display waits).
+    /// 18: <see cref="VideoOptionsWire.FpsLimit"/> (the frame limit reaches the GPU process's copy of the options).
+    /// 19: <see cref="GpuSplitNotice.GuestClockHeld"/> and <see cref="GpuSplitNotice.GuestClockReleased"/> (the GPU process's
+    /// guest clock holds stand the guest process's clock still).</remarks>
+    public const uint Version = 19;
 
 }
 
@@ -216,6 +221,18 @@ public enum GpuRemoteReverseOpcode : uint
     /// A counts the buffer as flipped from this call on.
     /// </summary>
     AllocateFlipId = 13,
+
+    /// <summary>
+    /// <see cref="FindAgcFlipRequest"/> → <see cref="ValueResponse"/> (a flip id, zero for none): the recorded
+    /// end-of-pipe flip (<c>sceAgcDcbSetFlip</c>) a native release-memory packet names.
+    /// </summary>
+    FindAgcFlip = 14,
+
+    /// <summary>
+    /// <see cref="FlipIdRequest"/> → <see cref="ReleaseAgcFlipResponse"/>: the command stream released that recorded
+    /// flip at its position; A gives it the next release order (published in the application block) before answering.
+    /// </summary>
+    ReleaseAgcFlip = 15,
 }
 
 /// <summary>Handshake record, sent each way.</summary>

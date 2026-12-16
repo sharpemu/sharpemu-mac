@@ -535,6 +535,7 @@ public static partial class VideoOutExports
                 }
                 if (_ports.Remove(handle, out var port) && port.Labels != 0)
                     port.LabelAllocator!.TryFreeGuestMemory(port.Labels);
+                _agcBufferState?.ClosePort(handle);
                 Monitor.PulseAll(_stateGate);
             }
         });

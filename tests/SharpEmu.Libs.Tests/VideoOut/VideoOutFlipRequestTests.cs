@@ -40,7 +40,61 @@ public sealed class VideoOutFlipRequestTests : IDisposable
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    public void AgcWaitTracksOlderReleasesAndTheFlipKeepsItsRecordedRequest(int nextBuffer)
+    public void AgcWaitTracksOlderReleasesAndTheFlipKeepsItsRecordedRequest(int nextBuffer) =>
+        RunAgcWaitSequence(nextBuffer, check: null);
+
+    // The two-process split's GPU process answers the same waits from the holds the guest process publishes
+    // (AgcBufferStateTable): after every step of the sequence above the table agrees with the flip requests for every
+    // buffer and every pair of thresholds around the live ids and release orders.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public unsafe void ThePublishedBufferStateAnswersEveryAgcWaitAsTheFlipRequestsDo(int nextBuffer)
+    {
+        var memory = System.Runtime.InteropServices.NativeMemory.AlignedAlloc(AgcBufferStateTable.Bytes, 64);
+        try
+        {
+            System.Runtime.InteropServices.NativeMemory.Clear(memory, AgcBufferStateTable.Bytes);
+            var table = new AgcBufferStateTable(memory);
+            VideoOutExports.AttachAgcBufferState(table);
+            var checks = 0;
+            RunAgcWaitSequence(nextBuffer, () =>
+            {
+                checks++;
+                var nextId = VideoOutExports.NextFlipRequestId;
+                var order = VideoOutExports.CurrentEopOrder;
+                Assert.Equal(order, table.CurrentEopOrder);
+                ulong[] befores = [0, 1, nextId > 2 ? nextId - 2 : 0, nextId - 1, nextId, nextId + 1, ulong.MaxValue];
+                ulong[] orders = [0, 1, order > 0 ? order - 1 : 0, order, order + 1, ulong.MaxValue];
+                for (var index = 0; index < 16; index++)
+                {
+                    foreach (var before in befores)
+                    {
+                        foreach (var at in orders)
+                        {
+                            Assert.True(VideoOutExports.IsAgcBufferSafe(_handle, index, before, at) ==
+                                table.IsBufferSafe(_handle, index, before, at),
+                                $"step {checks}: buffer {index} before={before} order={at}");
+                        }
+                    }
+                }
+            });
+            Assert.True(checks >= 10);
+            _context[CpuRegister.Rdi] = unchecked((ulong)_handle);
+            _ = VideoOutExports.VideoOutClose(_context);
+            for (var index = 0; index < 16; index++)
+            {
+                Assert.True(table.IsBufferSafe(_handle, index, ulong.MaxValue, ulong.MaxValue));
+            }
+        }
+        finally
+        {
+            VideoOutExports.AttachAgcBufferState(null);
+            System.Runtime.InteropServices.NativeMemory.AlignedFree(memory);
+        }
+    }
+
+    private void RunAgcWaitSequence(int nextBuffer, Action? check)
     {
         // Register two slots without starting a window. Packet recording and playback use the guest entry points.
         var ports = (System.Collections.IDictionary)typeof(VideoOutExports).GetField("_ports",
@@ -86,42 +140,61 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         var wait = new StreamRunner();
         var first = VideoOutExports.NextFlipRequestId - 1;
         Assert.Equal(SubmissionProgress.Complete, wait.Run(firstWait)); // A reservation without a release never holds it.
+        check?.Invoke();
         Assert.Equal(0xc0064900u, flip[10]);
         Assert.Equal(SubmissionProgress.Complete, stream.Run(flip));
+        check?.Invoke();
         Assert.Equal(first, Assert.Single(stream.Host.EndOfPipeWrites).FlipRequestId);
         var label = flip[13] | ((ulong)flip[14] << 32);
         Assert.True(_context.TryReadUInt64(label, out var busy));
         Assert.Equal(1ul, busy);
         Assert.Equal(SubmissionProgress.Blocked, wait.Run(Record(false)));
+        check?.Invoke();
         var later = Record(true, nextBuffer);
         Assert.Equal(SubmissionProgress.Complete, stream.Run(later));
+        check?.Invoke();
         VideoOutExports.CompleteFlip(first);
+        check?.Invoke();
         Assert.Equal(SubmissionProgress.Blocked, wait.Run()); // Completion alone does not release the surface.
+        check?.Invoke();
         VideoOutExports.MarkFlipPresented(first);
+        check?.Invoke();
         Assert.Equal(SubmissionProgress.Complete, wait.Run()); // This wait only saw the first release.
+        check?.Invoke();
         Assert.True(_context.TryReadUInt64(label, out busy));
         Assert.Equal(nextBuffer == 0 ? 1ul : 0ul, busy);
         Assert.Equal(SubmissionProgress.Blocked, wait.Run(Record(false, nextBuffer)));
+        check?.Invoke();
         var latest = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
         VideoOutExports.CompleteFlip(latest);
+        check?.Invoke();
         Assert.Equal(SubmissionProgress.Blocked, wait.Run());
+        check?.Invoke();
         VideoOutExports.MarkFlipPresented(latest);
+        check?.Invoke();
         Assert.Equal(SubmissionProgress.Complete, wait.Run());
+        check?.Invoke();
         Assert.Equal(SubmissionProgress.Complete, wait.Run(Record(false, -2)));
+        check?.Invoke();
         var blankPacket = Record(true, -1);
         stream.Host.FlipSlot = false;
         Assert.Equal(SubmissionProgress.Blocked, stream.Run(blankPacket));
+        check?.Invoke();
         stream.Host.FlipSlot = true;
         Assert.Equal(SubmissionProgress.Complete, stream.Run());
+        check?.Invoke();
         var blank = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
         var accepted = stream.Host.EndOfPipeWrites.Count;
         stream.Host.FlipSlot = false;
         Assert.Equal(SubmissionProgress.Complete, stream.Run(blankPacket));
+        check?.Invoke();
         var replay = Assert.Single(stream.Host.EndOfPipeWrites.Skip(accepted));
         Assert.Equal(EndOfPipeWriteKind.InterruptOnly, replay.Kind);
         Assert.Equal(blankPacket[17] & 0xff, replay.ContextId);
         VideoOutExports.CompleteFlip(blank);
+        check?.Invoke();
         VideoOutExports.MarkFlipPresented(blank);
+        check?.Invoke();
         Assert.True(_context.TryReadUInt64(label, out busy));
         Assert.Equal(0ul, busy);
     }
@@ -908,5 +981,37 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         VideoOutExports.CompleteFlipOnGpu(request);
         Assert.NotEqual(long.MaxValue, VideoOutExports.NextFlipPresentTimestamp(request, Stopwatch.GetTimestamp()));
         VideoOutExports.MarkFlipPresented(request);
+    }
+
+    // The writer is the guest process's managed code: the scheduler or a GC may stop it inside a write for far longer
+    // than a spin. The GPU process's reader waits that out, and refuses only a write that never ends.
+    [Fact]
+    public unsafe void AnAgcStateReaderWaitsOutAStalledWriteAndRefusesOneThatNeverEnds()
+    {
+        var memory = (long*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)AgcBufferStateTable.Bytes, 8);
+        try
+        {
+            System.Runtime.InteropServices.NativeMemory.Clear(memory, (nuint)AgcBufferStateTable.Bytes);
+            var table = new AgcBufferStateTable(memory);
+            table.PublishEopOrder(5);
+            var sequence = Volatile.Read(ref memory[0]);
+            Volatile.Write(ref memory[0], sequence + 1);
+            var finisher = Task.Run(() =>
+            {
+                Thread.Sleep(200);
+                Volatile.Write(ref memory[0], sequence + 2);
+            });
+            Assert.Equal(5UL, table.CurrentEopOrder);
+            finisher.Wait();
+
+            var stuck = new AgcBufferStateTable(memory, giveUpMilliseconds: 50);
+            Volatile.Write(ref memory[0], sequence + 3);
+            Assert.Throws<InvalidOperationException>(() => stuck.CurrentEopOrder);
+            Assert.Throws<InvalidOperationException>(() => stuck.IsBufferSafe(1, 0, 0, 0));
+        }
+        finally
+        {
+            System.Runtime.InteropServices.NativeMemory.AlignedFree(memory);
+        }
     }
 }

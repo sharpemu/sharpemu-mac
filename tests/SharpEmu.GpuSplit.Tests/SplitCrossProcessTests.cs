@@ -97,6 +97,13 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
             Assert.True(reservation > allocation, string.Join(" | ", calls));
             Assert.Contains($"allocated={allocatedId} held_done=False posted=0 posted_request={allocatedId} released_done=True", report);
             Assert.Contains((GpuSplitFlipEvent.Presented, 77UL), side.FlipEvents);
+            // Protocol 17, a native AGC flip: the native host finds and releases the recorded flip in A, and its display
+            // waits read the hold A published through its own mapping of the region.
+            Assert.Contains("agc_safe_before=True agc_found=341 agc_released=True:1/2/3/4660 agc_order=5 agc_held=True agc_older_safe=True", report);
+            Assert.Contains("find-agc 0x08000055 0x7000", side.Calls);
+            Assert.Contains("release-agc 341", side.Calls);
+            // Protocol 19: the native host's clock hold held this process's clock once, and gave it back.
+            Assert.Equal([true, false], side.ClockHolds);
             Assert.Contains((9, 3u), side.Interrupts);
             Wait.Until(() => side.Inputs.Any(keys => keys.Contains(42)), "the probe's key");
 
@@ -142,6 +149,7 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
 
         Assert.True(process.HasExited);
         Assert.Equal(GpuProcessClient.ExitClean, process.ExitCode);
+        Assert.Equal([true, false], side.AgcStates);
     }
 
     private static long PssrCapture(SplitGpuSession session, GpuSplitPssrCapture kind, uint contextId, int frames = 0)

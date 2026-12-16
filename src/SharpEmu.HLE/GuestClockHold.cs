@@ -45,6 +45,17 @@ public static unsafe class GuestClockHold
 
     internal static readonly nint NativeState = AllocateNativeState();
 
+    private static Action<bool>? _forward;
+
+    // The two-process split's GPU process sets it: its holds (compile waits, the frame pacer) stand still the clock of the
+    // guest process, which runs the guest. Told of each outer pause (true) and resume (false) of this process's clock, in
+    // order, under the gate (SplitGpuHost sends them on; the guest process pauses its own clock for them).
+    public static Action<bool>? Forward
+    {
+        get => Volatile.Read(ref _forward);
+        set => Volatile.Write(ref _forward, value);
+    }
+
     private static nint AllocateNativeState()
     {
         var state = NativeMemory.AlignedAlloc(NativeStateSize, NativeStateSize);
@@ -107,6 +118,7 @@ public static unsafe class GuestClockHold
             Volatile.Write(ref _paused, 1);
             Interlocked.Increment(ref _sequence);
             PublishNativeState();
+            Volatile.Read(ref _forward)?.Invoke(true);
         }
     }
 
@@ -129,6 +141,7 @@ public static unsafe class GuestClockHold
             Volatile.Write(ref _generation, unchecked(_generation + 1));
             Interlocked.Increment(ref _sequence);
             PublishNativeState();
+            Volatile.Read(ref _forward)?.Invoke(false);
 
             if (nowStopwatch >= _nextTrim)
             {

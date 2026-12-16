@@ -16,7 +16,8 @@ namespace SharpEmu.GpuSplit;
 /// <remarks>
 /// <para>Answered here: the title id (fixed before guest code runs, sent with the start) and
 /// whether the guest flips HDR, which only a flip reservation changes - B's copy follows every
-/// export flip (<see cref="GpuRemoteMessage.FlipRequest"/>) and every GPU flip it reserves.</para>
+/// export flip (<see cref="GpuRemoteMessage.FlipRequest"/>), every GPU flip it reserves and every
+/// recorded flip it releases (<see cref="ReleaseAgcFlip"/>).</para>
 ///
 /// <para>Steps of a flip (presented, discarded, done on the GPU) are calls too, so the guest's
 /// state has moved before the presenter asks its next question about the flip. From the ring
@@ -24,11 +25,17 @@ namespace SharpEmu.GpuSplit;
 /// records, and the GPU name as a notice. A call the guest cannot answer (it exited) gets the
 /// answer that lets the GPU side carry on: a flip that may present, a buffer slot that is free.</para>
 ///
+/// <para>The AGC display waits (<see cref="IsAgcBufferSafe"/>, <see cref="CurrentEopOrder"/>) are polled; they read
+/// the holds A publishes in the application block (<see cref="AgcBufferStateTable"/>) instead of calling. The recorded
+/// flip a native release-memory packet names is found and released by calls: the release must reach A, and be
+/// published there, before the stream goes on.</para>
+///
 /// <para>Fast-path TODO: <see cref="CanPresentFlip"/> and <see cref="NextFlipPresentTimestamp"/>
 /// cost a round trip per presenter pass; the flip pacing state could be mirrored instead.</para>
 /// </remarks>
 [SupportedOSPlatform("macos")]
-internal sealed class RemoteVideoOutBridge(SplitGpuHost host, string titleId, bool hdrRequested) : IVideoOutBackendBridge
+internal sealed class RemoteVideoOutBridge(SplitGpuHost host, string titleId, bool hdrRequested, AgcBufferStateTable agcBuffers)
+    : IVideoOutBackendBridge
 {
     private const int FailedResult = unchecked((int)0x8029_00FF);
 
@@ -87,13 +94,46 @@ internal sealed class RemoteVideoOutBridge(SplitGpuHost host, string titleId, bo
 
     public void NotifyPresentationWindowClosed() => host.SendNotice(GpuSplitNotice.PresentationWindowClosed);
 
-    // Only a flip that names no buffer (-1) is released here; every other flip answers false without
-    // the guest's help, so it is not worth a round trip.
+    // Only a flip that names no buffer (-1, or -2 from a recorded flip) is released here; every other flip answers
+    // false without the guest's help, so it is not worth a round trip.
     public bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) =>
-        bufferIndex == -1 &&
+        bufferIndex is -1 or -2 &&
         host.CallGuest(GpuRemoteReverseOpcode.ReleaseNoBufferFlip, new ReleaseNoBufferRequest { BufferIndex = bufferIndex, RequestId = requestId },
             out ValueResponse answer) &&
         answer.Value != 0;
+
+    public ulong FindAgcFlip(uint context, ulong label) =>
+        host.CallGuest(GpuRemoteReverseOpcode.FindAgcFlip, new FindAgcFlipRequest { Context = context, Label = label },
+            out ValueResponse answer)
+            ? (ulong)answer.Value
+            : 0;
+
+    // A guest that cannot answer (it exited) released nothing: the packet writes its label only.
+    public bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info)
+    {
+        if (!host.CallGuest(GpuRemoteReverseOpcode.ReleaseAgcFlip, new FlipIdRequest { RequestId = requestId },
+                out ReleaseAgcFlipResponse answer))
+        {
+            info = default;
+            return false;
+        }
+
+        // The guest reserved this flip itself (sceAgcDcbSetFlip), so its HDR flag changed there.
+        _hdrRequested = answer.HdrRequested != 0;
+        if (answer.Released == 0)
+        {
+            info = default;
+            return false;
+        }
+
+        info = new VideoOutExports.FlipRequestInfo(answer.Handle, answer.BufferIndex, answer.FlipMode, answer.FlipArgument);
+        return true;
+    }
+
+    public ulong CurrentEopOrder => agcBuffers.CurrentEopOrder;
+
+    public bool IsAgcBufferSafe(int handle, int index, ulong before, ulong order) =>
+        agcBuffers.IsBufferSafe(handle, index, before, order);
 
     public void ReportPresentedFrame() => host.SendNotice(GpuSplitNotice.ReportPresentedFrame);
 

@@ -127,6 +127,43 @@ public static class VideoOutBackendServices
             VideoOutExports.NotifyPresentationWindowClosed();
     }
 
+    /// <summary>
+    /// The id of the recorded end-of-pipe flip (<c>sceAgcDcbSetFlip</c>'s reservation) a native release-memory packet
+    /// releases: its interrupt context and display-buffer label; zero when the packet names none.
+    /// </summary>
+    public static ulong FindAgcFlip(uint context, ulong label) =>
+        Bridge is { } bridge ? bridge.FindAgcFlip(context, label) : VideoOutExports.FindAgcFlip(context, label);
+
+    /// <summary>
+    /// The stream released the recorded flip at its position: it takes the next release order and from now on holds
+    /// its buffer for display waits ordered after it. False when it was cancelled or released already.
+    /// </summary>
+    public static bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info)
+    {
+        if (Bridge is { } bridge)
+            return bridge.ReleaseAgcFlip(requestId, out info);
+        return VideoOutExports.ReleaseAgcFlip(requestId, out info);
+    }
+
+    /// <summary>The release order of the last recorded flip the stream released.</summary>
+    public static ulong CurrentEopOrder => Bridge is { } bridge ? bridge.CurrentEopOrder : VideoOutExports.CurrentEopOrder;
+
+    /// <summary>
+    /// Whether a display wait may go on: no pending flip of the buffer older than <paramref name="before"/> (a request
+    /// id) or released by the stream at or before <paramref name="order"/> still needs it.
+    /// </summary>
+    public static bool IsAgcBufferSafe(int handle, int index, ulong before, ulong order) =>
+        Bridge is { } bridge
+            ? bridge.IsAgcBufferSafe(handle, index, before, order)
+            : VideoOutExports.IsAgcBufferSafe(handle, index, before, order);
+
+    /// <summary>
+    /// Guest process of the split: publishes the display buffers' holds and the release order into
+    /// <paramref name="table"/> (read in place by the GPU process's <see cref="IsAgcBufferSafe"/>) and keeps it current;
+    /// null stops publishing.
+    /// </summary>
+    public static void PublishAgcBufferState(AgcBufferStateTable? table) => VideoOutExports.AttachAgcBufferState(table);
+
     public static bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) =>
         Bridge is { } bridge ? bridge.ReleaseNoBufferFlip(bufferIndex, requestId) : VideoOutExports.ReleaseNoBufferFlip(bufferIndex, requestId);
 
@@ -247,6 +284,15 @@ public interface IVideoOutBackendBridge
     void NotifyPresentationWindowClosed();
 
     bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId);
+
+    ulong FindAgcFlip(uint context, ulong label);
+
+    bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info);
+
+    // Polled by display waits: answered without a round trip (AgcBufferStateTable).
+    ulong CurrentEopOrder { get; }
+
+    bool IsAgcBufferSafe(int handle, int index, ulong before, ulong order);
 
     void ReportPresentedFrame();
 
