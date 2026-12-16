@@ -1592,6 +1592,9 @@ internal sealed partial class MetalRenderHost :
     private readonly Dictionary<string, int> _waitOrigins = new(StringComparer.Ordinal);
     private ulong _unboundedProducer;
 
+    /// <summary>Test probe: held overlay entries (owed command-processor stores memory does not hold yet).</summary>
+    internal int HeldOverlayEntriesForTest => _cpOverlay.HeldCount;
+
     /// <summary>
     /// Recorded work stores into guest memory without a known destination. Only the
     /// paths that genuinely cannot name their range use this: it makes every later
@@ -1599,6 +1602,11 @@ internal sealed partial class MetalRenderHost :
     /// </summary>
     public void NoteUnboundedGuestMemoryWrite()
     {
+        // A command-processor store owed before this write lands first: the write may cover its bytes and must end up on
+        // top, and the overlay keeps a held entry through the clear below, which would otherwise answer the store's bytes
+        // over the shader's. The bind's caller has landed them before the preparation (LandOwedStoresBeforePreparation),
+        // so there this is the one read of the pending count.
+        LandAllCompletionStores();
         // The store may reach DCC metadata without re-arming a claim there.
         _imageCache.ForgetAllStandingDccClaims();
         SupersedeAllKernelCopyChecks();

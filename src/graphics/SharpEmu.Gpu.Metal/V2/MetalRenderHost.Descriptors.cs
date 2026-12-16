@@ -1024,8 +1024,15 @@ internal sealed partial class MetalRenderHost
         {
             if (stage.Program is { } program &&
                 (program.Bindings?.UsesBindlessHeap == true || program.CallRecordCallees.Count != 0 ||
-                 stage.Resources is { Heaps.Length: > 0 }))
+                 stage.Resources is { Heaps.Length: > 0 } ||
+                 (program.Resources is { } stageResources && stage.Resources is { } stageSnapshot &&
+                  StoresWithoutAKnownRange(stageResources.Info.WritesDeviceAddresses, stageSnapshot.DeviceAddressRanges,
+                      _deviceRangeIsMapped ??= DeviceRangeIsMapped))))
             {
+                // A stage whose device-address stores have no known range is recorded as an unbounded writer
+                // (BindDeviceAddressRanges -> NoteUnboundedGuestMemoryWrite): every store owed before it lands first,
+                // so the shader's bytes end up on top of each, and none is still held in the overlay when the unbounded
+                // write clears it.
                 LandAllCompletionStores();
                 return;
             }
@@ -1447,6 +1454,32 @@ internal sealed partial class MetalRenderHost
             ? (start, length) : (0, 0);
     }
 
+    // Whether BindDeviceAddressRanges records the stage as an unbounded writer: a handle nothing evaluated, or a program
+    // that stores through the page table with no written range the bind declares (planned, not empty, mapped). Asked
+    // before the preparation (LandOwedStoresBeforePreparation); a call record's ranges are not known then, but a stage
+    // with call records lands every owed store anyway.
+    internal static bool StoresWithoutAKnownRange(
+        bool writesDeviceAddresses, ReadOnlySpan<DeviceAddressRange> ranges, Func<ulong, bool> isMapped)
+    {
+        var declared = false;
+        foreach (var range in ranges)
+        {
+            if (!range.Planned)
+            {
+                return true;
+            }
+
+            declared |= range.Written && range.Size != 0 && isMapped(range.Base);
+        }
+
+        return writesDeviceAddresses && !declared;
+    }
+
+    private Func<ulong, bool>? _deviceRangeIsMapped;
+
+    // A pointer to an unmapped page resolves to null in the shader, which drops the access.
+    private bool DeviceRangeIsMapped(ulong address) => address != 0 && _memory.CanRead(address, 1);
+
     private void BindDeviceAddressRanges(
         MetalStageBindings stage, ShaderResourceInfo info, ResourceSnapshot snapshot)
     {
@@ -1505,7 +1538,7 @@ internal sealed partial class MetalRenderHost
 
             // A pointer to an unmapped page resolves to null in the shader, which drops
             // the access; there is nothing to publish, invalidate or wait for.
-            if (range.Base == 0 || !_memory.CanRead(range.Base, 1))
+            if (!DeviceRangeIsMapped(range.Base))
             {
                 continue;
             }
