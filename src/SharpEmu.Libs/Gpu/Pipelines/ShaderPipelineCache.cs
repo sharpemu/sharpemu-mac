@@ -2163,6 +2163,19 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             outputModes[1] = DualSourceOutputMode;
         }
 
+        // Alpha to mask takes MRT0's alpha, which the host's alpha to coverage reads from location 0: a draw without a
+        // color target (a depth-only cutout) keeps that export as an output no attachment receives (upstream ae261989d).
+        if (outputs.Count == 0 && context.ShaderInterface.AlphaToMask)
+        {
+            outputModes[0] = (byte)(((uint)Gen5PixelOutputKind.Float + 1) | (1u << 4));
+            outputMappings[0] = ColorComponentMap.Identity;
+            outputs.Add(new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)
+            {
+                ExportTarget = 0,
+                ExportFormat = ExportFormatOf(context.ShaderInterface, 0),
+            });
+        }
+
         if (System.Runtime.InteropServices.CollectionsMarshal.AsSpan(outputs).SequenceEqual(_lastBoundOutputs))
         {
             return _lastBoundOutputs;
@@ -3815,17 +3828,23 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     // DB_ALPHA_TO_MASK turns the alpha of MRT0's export into sample coverage unless the pixel
-    // program opts out (DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE). The host takes the alpha of
-    // its first color output, so that output has to be the one export 0 feeds; otherwise the
-    // draw runs without alpha to coverage (documented deviation, warned once).
+    // program opts out (DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE): ShaderInterface.AlphaToMask. The host takes the alpha
+    // of its first color output (location 0). Without color targets the program keeps MRT0's export there
+    // (ResolveBoundTargets); with targets the first one has to be the one export 0 feeds, otherwise the draw runs
+    // without alpha to coverage (documented deviation, warned once).
     private static bool AlphaToCoverageEnabled(ReadOnlySpan<ColorTargetState> colors, ContextRegisters context, bool pixelActive)
     {
-        if (!pixelActive || (context.AlphaToMask & 1u) == 0 || context.ShaderInterface.DepthShaderControl.AlphaToMaskDisable)
+        if (!pixelActive || !context.ShaderInterface.AlphaToMask)
         {
             return false;
         }
 
-        if (colors.Length == 0 || PixelExportRouting.ExportForSlot(context.ShaderInterface, colors[0].Slot) != 0)
+        if (colors.Length == 0)
+        {
+            return true;
+        }
+
+        if (PixelExportRouting.ExportForSlot(context.ShaderInterface, colors[0].Slot) != 0)
         {
             ShaderCompilerWarnings.WarnOnce(
                 "alpha-to-coverage-without-mrt0",
