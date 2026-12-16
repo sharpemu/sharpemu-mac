@@ -114,6 +114,9 @@ internal sealed class SplitSystemUi : IPresenterFrameCapture, ISystemMenuHost, I
     /// <summary>The menu's thread has detached the menu and answered the last capture (tests).</summary>
     internal readonly ManualResetEventSlim Finished = new(false);
 
+    /// <summary>Runs after each menu poll on the menu's thread (the session's input half: the menu opening frees the mouse).</summary>
+    internal Action? PollHook { get; set; }
+
     /// <summary>Starts the menu's thread and attaches B's window to the menu; captures go through this from now on.</summary>
     public void Start()
     {
@@ -132,6 +135,7 @@ internal sealed class SplitSystemUi : IPresenterFrameCapture, ISystemMenuHost, I
             try
             {
                 _target.Poll(System.Diagnostics.Stopwatch.GetTimestamp());
+                PollHook?.Invoke();
             }
             catch (Exception exception)
             {

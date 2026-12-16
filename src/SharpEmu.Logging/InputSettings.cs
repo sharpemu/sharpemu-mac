@@ -104,6 +104,38 @@ public sealed class InputSettings
         }
     }
 
+    /// <summary>
+    /// Parses settings another process sent: unlike <see cref="Parse"/>, text that is not settings is refused (false, with
+    /// the reason) instead of turning into the defaults.
+    /// </summary>
+    public static bool TryParse(string? json, out InputSettings settings, out string error)
+    {
+        settings = new InputSettings();
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            error = "the settings are empty";
+            return false;
+        }
+
+        try
+        {
+            if (JsonSerializer.Deserialize<InputSettings>(json) is not { } parsed)
+            {
+                error = "the settings are null";
+                return false;
+            }
+
+            settings = parsed.Normalize();
+            error = string.Empty;
+            return true;
+        }
+        catch (Exception exception) when (exception is JsonException or NotSupportedException or ArgumentException or InvalidOperationException)
+        {
+            error = exception.Message;
+            return false;
+        }
+    }
+
     public string? ToEnvironment() => IsDefault ? null : Serialize();
 
     public string Serialize() => JsonSerializer.Serialize(this, SerializerOptions);

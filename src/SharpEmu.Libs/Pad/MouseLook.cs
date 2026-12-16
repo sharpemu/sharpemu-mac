@@ -100,7 +100,7 @@ public static class MouseLook
         if (settings.ImmersiveMouse)
         {
             Log.Info(
-                $"Immersive keyboard and mouse: the mouse moves the right stick at {settings.MouseSensitivity} % sensitivity while the game window has focus; open the system menu (F3) or switch windows to free the cursor.");
+                $"Immersive keyboard and mouse: the mouse moves the right stick at {settings.MouseSensitivity} % sensitivity while the game window has focus; open the system menu ({SharpEmu.Libs.SystemUi.SystemUiKeys.MenuKeyName}) or switch windows to free the cursor.");
         }
     }
 

@@ -80,6 +80,7 @@ internal static class SplitConvert
         SecondTouchX = state.Touch.Second.X,
         SecondTouchY = state.Touch.Second.Y,
         BatteryPercent = state.BatteryPercent,
+        InputProfile = state.InputProfile,
     };
 
     public static HostGamepadState FromWire(in GamepadStateWire wire) => new(
@@ -108,7 +109,8 @@ internal static class SplitConvert
         new HostTouchState(
             new HostTouchPoint(wire.FirstTouchActive != 0, (byte)wire.FirstTouchId, wire.FirstTouchX, wire.FirstTouchY),
             new HostTouchPoint(wire.SecondTouchActive != 0, (byte)wire.SecondTouchId, wire.SecondTouchX, wire.SecondTouchY)),
-        (byte)wire.BatteryPercent);
+        (byte)wire.BatteryPercent,
+        wire.InputProfile);
 
     public static DisplayBufferResponse ToWire(in VideoOutExports.DisplayBufferInfo info) => new()
     {

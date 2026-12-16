@@ -12,6 +12,7 @@ public static class LiveInputSettings
     private static int _version;
     private static IGameInputSettingsChannel? _channel;
     private static bool _channelOpened;
+    private static readonly object ChannelGate = new();
     private static long _nextChannelCheck;
     private static ActiveController? _activeController;
 
@@ -29,9 +30,56 @@ public static class LiveInputSettings
         KeyboardLayout.Configure(settings);
         MouseLook.Configure(settings);
         Interlocked.Increment(ref _version);
-        if (sendToLauncher && _channel is { } channel)
+        if (!sendToLauncher)
+        {
+            return;
+        }
+
+        if (HasLauncherChannel && _channel is { } channel)
         {
             channel.SendToLauncher(settings);
+        }
+        else
+        {
+            // No launcher to carry the change (a CLI launch): the split's GPU process, which reads the pad, is told
+            // directly. With a launcher the change reaches it through the launcher's channel instead.
+            PeerForwarder?.Invoke(settings);
+        }
+    }
+
+    /// <summary>
+    /// Set by the split's guest process: a change made here (the in-game menu) for the GPU process when no launcher
+    /// channel carries it.
+    /// </summary>
+    public static Action<InputSettings>? PeerForwarder { get; set; }
+
+    /// <summary>Whether the launcher handed this process a live settings channel (opened on first use).</summary>
+    public static bool HasLauncherChannel
+    {
+        get
+        {
+            EnsureChannel();
+            return _channel is not null;
+        }
+    }
+
+    // The menu thread (Apply), the window or split input thread (Poll) and the split's session can all ask first: the
+    // channel is opened once, under the gate.
+    private static void EnsureChannel()
+    {
+        if (Volatile.Read(ref _channelOpened))
+        {
+            return;
+        }
+
+        lock (ChannelGate)
+        {
+            if (!_channelOpened)
+            {
+                // Whichever channel the launcher handed this process (InputSettingsChannels); none when started without one.
+                _channel = InputSettingsChannels.OpenForGame();
+                Volatile.Write(ref _channelOpened, true);
+            }
         }
     }
 
@@ -43,12 +91,7 @@ public static class LiveInputSettings
         }
 
         _nextChannelCheck = now + ChannelCheckTicks;
-        if (!_channelOpened)
-        {
-            // Whichever channel the launcher handed this process (InputSettingsChannels); none when started without one.
-            _channelOpened = true;
-            _channel = InputSettingsChannels.OpenForGame();
-        }
+        EnsureChannel();
 
         if (_channel is { } channel && channel.TryReceiveFromLauncher(out var settings) && settings is not null)
         {
@@ -58,8 +101,11 @@ public static class LiveInputSettings
 
     internal static void Attach(IGameInputSettingsChannel? channel)
     {
-        _channel = channel;
-        _channelOpened = true;
+        lock (ChannelGate)
+        {
+            _channel = channel;
+            Volatile.Write(ref _channelOpened, true);
+        }
     }
 
     public static void SetActiveController(string? guid, string? name)

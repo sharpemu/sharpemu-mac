@@ -37,8 +37,11 @@ public static class GpuRemoteProtocol
     /// <see cref="GpuRemoteMessage.PausedFrame"/>, <see cref="GpuRemoteMessage.CapturedFrame"/>,
     /// <see cref="GpuRemoteMessage.SystemMenuPointer"/>, the notices <see cref="GpuSplitNotice.ToggleSystemMenu"/> to
     /// <see cref="GpuSplitNotice.HostDisplayScale"/>, and <see cref="OverlayLayerMessage.Order"/> /
-    /// <see cref="OverlayLayerMessage.HorizontalOffset"/> with layers keyed by their stable id.</remarks>
-    public const uint Version = 20;
+    /// <see cref="OverlayLayerMessage.HorizontalOffset"/> with layers keyed by their stable id.
+    /// 21: immersive keyboard and mouse and controller settings (upstream #1244): <see cref="GpuRemoteMessage.MouseMotion"/>,
+    /// <see cref="GpuRemoteMessage.InputSettings"/>, <see cref="GpuSplitControl.MouseCapture"/>,
+    /// <see cref="GpuSplitNotice.ActiveController"/> and <see cref="GamepadStateWire.InputProfile"/>.</remarks>
+    public const uint Version = 21;
 
 }
 
@@ -153,6 +156,15 @@ public enum GpuRemoteMessage : uint
 
     /// <summary>B → A: <see cref="SystemMenuPointerMessage"/>, a pointer event in B's window while the menu is open.</summary>
     SystemMenuPointer = 33,
+
+    // Protocol 21: immersive keyboard and mouse, controller settings.
+
+    /// <summary>B → A: <see cref="MouseMotionMessage"/>, relative mouse motion while B's window holds the cursor.</summary>
+    MouseMotion = 34,
+
+    /// <summary>A → B: <see cref="InputSettingsMessage"/>, then the JSON: a settings change made in A's in-game menu
+    /// when no launcher channel carries it (a CLI launch).</summary>
+    InputSettings = 35,
 }
 
 /// <summary>Opcodes of the A → B synchronous call table.</summary>

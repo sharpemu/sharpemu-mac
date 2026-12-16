@@ -15,6 +15,9 @@ public sealed class GpuHostEnvironmentTests
     [Theory]
     [InlineData("SHARPEMU_DRAW_REPLAY")]
     [InlineData("SHARPEMU_DISPATCH_REPLAY")]
+    // The pad is read in the GPU process: it needs the launch's input settings and the launcher's live channel file.
+    [InlineData("SHARPEMU_INPUT")]
+    [InlineData("SHARPEMU_INPUT_CHANNEL_FILE")]
     public void TheGpuHostIsStartedWithTheReplaySwitch(string name)
     {
         var saved = Environment.GetEnvironmentVariable(name);
