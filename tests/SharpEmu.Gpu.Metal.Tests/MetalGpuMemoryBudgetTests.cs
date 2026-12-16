@@ -157,6 +157,95 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         Assert.False(completions.WaitForSignalled(target, 50));
     }
 
+    // The presenter cancels the worker's waits while it joins it, and the worker's teardown runs
+    // inside that join. The teardown used to find its wait cancelled too: it returned at once,
+    // released every retired window, view and idle-looking ring up to the newest serial and shut
+    // the image cache down while the GPU had finished nothing. It waits for the GPU for real now.
+    [Fact]
+    public void TheWorkersTeardownWaitsForTheGpuEvenWithItsWaitsCancelled()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        host.DeferredMemoryBudgetBytes = 0;
+        var gate = rig.HoldQueue();
+        Recut(host, 6);
+        var memory = host.GuestMemory;
+        var releasedBefore = memory.WindowCounts.Released;
+        var heldBefore = host.DeferredReleaseBytes.Bytes;
+        var ringsBefore = memory.RingBytes;
+        Assert.True(heldBefore > 0);
+        host.Completions.CancelWaits();
+        try
+        {
+            var drain = Task.Run(() => host.DrainForShutdown(10_000));
+            Assert.False(drain.Wait(400), "The teardown returned while the GPU was held behind the gate.");
+            output.WriteLine($"held: completed={host.Completions.CompletedHint} released={memory.WindowCounts.Released} " +
+                $"held_mb={host.DeferredReleaseBytes.Bytes / Mb} ring_mb={memory.RingBytes / Mb}");
+            Assert.Equal(releasedBefore, memory.WindowCounts.Released);
+            Assert.Equal(heldBefore, host.DeferredReleaseBytes.Bytes);
+            Assert.Equal(ringsBefore, memory.RingBytes);
+
+            MetalV2Native.SendVoidValue64(gate, SelSetSignaledValue, 1);
+            Assert.True(drain.Wait(10_000), "The teardown did not return once the GPU finished.");
+            Assert.True(drain.Result);
+            Assert.Equal(0UL, host.DeferredReleaseBytes.Bytes);
+            Assert.True(memory.WindowCounts.Released > releasedBefore);
+        }
+        finally
+        {
+            host.Completions.ResumeWaits();
+        }
+    }
+
+    // A GPU that never finishes: the teardown gives up after its bound, says so, and leaves what
+    // the GPU may still use alive instead of freeing it under it.
+    [Fact]
+    public void ATeardownTheGpuNeverFinishesLeaksInsteadOfFreeing()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        host.DeferredMemoryBudgetBytes = 0;
+        _ = rig.HoldQueue();
+        Recut(host, 4);
+        var memory = host.GuestMemory;
+        var releasedBefore = memory.WindowCounts.Released;
+        var heldBefore = host.DeferredReleaseBytes.Bytes;
+        Assert.True(heldBefore > 0);
+        host.Completions.CancelWaits();
+        try
+        {
+            var timer = Stopwatch.StartNew();
+            Assert.False(host.DrainForShutdown(300));
+            Assert.True(timer.ElapsedMilliseconds is >= 250 and < 3000, $"teardown took {timer.ElapsedMilliseconds} ms");
+            Assert.Equal(releasedBefore, memory.WindowCounts.Released);
+            Assert.Equal(heldBefore, host.DeferredReleaseBytes.Bytes);
+        }
+        finally
+        {
+            host.Completions.ResumeWaits();
+        }
+    }
+
+    // Each submission resolves a range across one granule edge, the other edge each time, so the
+    // next one re-cuts the windows and retires what the last one used.
+    private static void Recut(MetalRenderHost host, int submissions)
+    {
+        var memory = host.GuestMemory;
+        for (var step = 0; step < submissions; step++)
+        {
+            Assert.True(host.IsRecording);
+            var edge = GuestBase + ((ulong)(step % 2) + 1) * Granule;
+            Assert.True(memory.Resolve(edge - 0x8000, 0x8000).IsValid);
+            Assert.True(memory.Resolve(edge, 0x8000).IsValid);
+            Assert.True(memory.Resolve(edge - 0x8000, 0x10000).IsValid);
+            host.FlushCommandBuffer();
+        }
+
+        Assert.True(host.IsRecording);
+    }
+
     // The account names every class the host holds: what the device reports and what the
     // classes add up to differ only by the host's fixed tables and driver-internal objects.
     [Fact]

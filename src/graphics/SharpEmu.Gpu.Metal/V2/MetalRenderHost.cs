@@ -1284,12 +1284,59 @@ internal sealed partial class MetalRenderHost :
 
         var profile = _completions.WaitFor(serial);
         ReportWait(serial, started, committedAt, waited, _previousCommitTime, in profile, reason, partial: false);
-        _guestMemory.NoteCompleted(serial);
-        _gpuWrites.Clear(serial);
-        RetirePendingCopies(serial);
-        _cpOverlay.Retire(serial);
-        _labelOverlay.Retire(serial);
+        // What the GPU really completed, not what was asked: a wait the presenter cancelled, or
+        // one a teardown ran out of time on, returns before the GPU got there, and what the
+        // unfinished submissions use must not go.
+        var completed = CompletedSerial;
+        if (completed >= serial)
+        {
+            _guestMemory.NoteCompleted(serial);
+            _gpuWrites.Clear(serial);
+            RetirePendingCopies(serial);
+            _cpOverlay.Retire(serial);
+            _labelOverlay.Retire(serial);
+        }
+        else
+        {
+            _guestMemory.NoteCompleted(completed);
+            _gpuWrites.Retire(completed);
+            RetirePendingCopies(completed);
+            _cpOverlay.Retire(completed);
+            _labelOverlay.Retire(completed);
+        }
+
         InvalidateWordLines();
+    }
+
+    /// <summary>
+    /// The worker's teardown: commits what is open and waits for the GPU to finish everything,
+    /// then shuts the image cache down. The presenter cancels the waits to make the worker see
+    /// the stop; inside this they wait for real, all of them together for at most
+    /// <paramref name="timeoutMilliseconds"/>. A GPU that never finishes is reported, and what
+    /// it may still use (the image cache, retired windows, views, rings) is left alive rather
+    /// than freed under it. Returns whether the GPU finished.
+    /// </summary>
+    internal bool DrainForShutdown(int timeoutMilliseconds)
+    {
+        ImageCache.StopWatching();
+        using var teardown = _completions.BeginTeardown(timeoutMilliseconds);
+        FlushAndWaitForGpu();
+        var committed = _previousSerial;
+        if (CompletedSerial >= committed)
+        {
+            ImageCache.Shutdown();
+            // The image cache's write-backs wait too; a deadline they ran into is told below.
+            if (CompletedSerial >= _previousSerial)
+            {
+                return true;
+            }
+        }
+
+        Console.Error.WriteLine(
+            $"[METAL-V2][ERROR] The GPU did not finish within {timeoutMilliseconds} ms of the worker's stop: " +
+            $"committed={_previousSerial} completed={CompletedSerial} pending={_completions.PendingCount}. " +
+            "What it may still use is left alive (leaked), not freed under it.");
+        return false;
     }
 
     /// <summary>

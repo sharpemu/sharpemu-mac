@@ -373,8 +373,44 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
     }
 
-    /// <summary>Waits block again: the host's own teardown waits for the GPU after the worker stopped.</summary>
+    /// <summary>Waits block again once the worker has stopped.</summary>
     public void ResumeWaits() => _waitsCancelled = false;
+
+    // Zero outside a teardown; otherwise the timestamp past which every wait returns.
+    private long _teardownDeadline;
+
+    /// <summary>
+    /// True when a wait has to return before the GPU got there: the presenter cancelled the
+    /// waits to make the worker notice the stop, or the worker's teardown ran out of time.
+    /// Inside a teardown a cancellation does not count: its waits are for the GPU to finish
+    /// with what the teardown is about to free.
+    /// </summary>
+    public bool WaitsCancelled
+    {
+        get
+        {
+            var deadline = Volatile.Read(ref _teardownDeadline);
+            return deadline != 0 ? System.Diagnostics.Stopwatch.GetTimestamp() >= deadline : _waitsCancelled;
+        }
+    }
+
+    /// <summary>
+    /// The worker's teardown begins: until it is disposed, waits ignore <see cref="CancelWaits"/>
+    /// and all of them together end at <paramref name="timeoutMilliseconds"/>. Disposing restores
+    /// the ordinary waits.
+    /// </summary>
+    public TeardownScope BeginTeardown(int timeoutMilliseconds)
+    {
+        var deadline = System.Diagnostics.Stopwatch.GetTimestamp() +
+            (System.Diagnostics.Stopwatch.Frequency * Math.Max(1, timeoutMilliseconds) / 1000);
+        Volatile.Write(ref _teardownDeadline, deadline);
+        return new TeardownScope(this);
+    }
+
+    public readonly struct TeardownScope(MetalCompletionQueue queue) : IDisposable
+    {
+        public void Dispose() => Volatile.Write(ref queue._teardownDeadline, 0);
+    }
 
     private void WakeWaiters()
     {
@@ -567,7 +603,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         // same test here the wait becomes a hot spin that never ends: the worker
         // then misses its five-second shutdown deadline.
         var complainAfter = started + (System.Diagnostics.Stopwatch.Frequency * StallSeconds);
-        while (ReachedValue < serial && !_stopping && !_waitsCancelled)
+        while (ReachedValue < serial && !_stopping && !WaitsCancelled)
         {
             WaitForSignal(serial);
             if (System.Diagnostics.Stopwatch.GetTimestamp() < complainAfter)
@@ -590,7 +626,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         var signalled = System.Diagnostics.Stopwatch.GetTimestamp();
         lock (_gate)
         {
-            while (!_stopping && !_waitsCancelled && HasWorkAtOrBefore(serial))
+            while (!_stopping && !WaitsCancelled && HasWorkAtOrBefore(serial))
             {
                 Monitor.Wait(_gate, 2);
             }
@@ -761,7 +797,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             {
                 // Inside the lock the handler cannot pulse between the test and the
                 // wait, so a completion is never missed.
-                if (ReachedValue >= target || _stopping || _waitsCancelled)
+                if (ReachedValue >= target || _stopping || WaitsCancelled)
                 {
                     return;
                 }
@@ -829,7 +865,7 @@ internal sealed class MetalCompletionQueue : IDisposable
 
         var frequency = System.Diagnostics.Stopwatch.Frequency;
         var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + frequency * timeoutMilliseconds / 1000;
-        while (!_stopping && !_waitsCancelled)
+        while (!_stopping && !WaitsCancelled)
         {
             lock (_wakeGate)
             {
@@ -860,7 +896,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private void PollForSignal(ulong target, long started, long spinDeadline, long pollDeadline)
     {
         _ = started;
-        while (ReachedValue < target && !_waitsCancelled)
+        while (ReachedValue < target && !WaitsCancelled)
         {
             var now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (now < spinDeadline)
