@@ -207,7 +207,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         for (var pass = 0; pass < 5; pass++)
         {
             var feedbackWords = new uint[BindlessHeap.FeedbackWords];
-            classes.CopyTo(feedbackWords, (int)BindlessHeap.MarkWords);
+            classes.CopyTo(feedbackWords, (int)BindlessHeap.ClassWordBase);
             var feedback = MetalNative.CreateHeapFeedback(feedbackWords);
             var keys = Enumerable.Range(0, Lanes).Select(lane => Key(pass, lane)).ToArray();
             var data = new byte[KeyOffset + Lanes * 4];
@@ -263,8 +263,13 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         const string Mark = "atomic_fetch_or_explicit(&sharpemu_resources.heap_feedback[";
         Assert.True(Gen5MslTranslator.TryCompileProgram(Request(Sample, bindlessHeap: true, out _), out var single, out var error), error);
         Assert.True(Gen5MslTranslator.TryCompileProgram(Request(DoubleSample(), bindlessHeap: true, out _), out var twice, out error), error);
-        Assert.Equal(1, Count(single!.Source, Mark));
-        Assert.Equal(1, Count(twice!.Source, Mark));
+        // A read past the view also ORs the request flag (ReportHeapRecordRequest), once per record index as the mark.
+        const string RequestMax = "atomic_fetch_max_explicit(&sharpemu_resources.heap_feedback[";
+        var requests = Gen5MslTranslator.HeapRequestsEnabled ? 1 : 0;
+        Assert.Equal(requests, Count(single!.Source, RequestMax));
+        Assert.Equal(requests, Count(twice!.Source, RequestMax));
+        Assert.Equal(1 + requests, Count(single.Source, Mark));
+        Assert.Equal(1 + requests, Count(twice.Source, Mark));
         Assert.Equal(2 * Count(single.Source, ".sample("), Count(twice.Source, ".sample("));
     }
 
@@ -299,6 +304,13 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
             }
 
             AssertMarks(feedback, slot, keys.Select(ElementOf), pass);
+            // A key past the view raises the view's request word (indexed by its first element) to the records it needs,
+            // and sets the request flag; reads inside the view leave both zero (upstream 458c18e18).
+            var past = keys.Where(key => key >= Entries).ToArray();
+            var requested = Gen5MslTranslator.HeapRequestsEnabled && past.Length != 0;
+            Assert.Equal(requested ? (uint)past.Max() + 1 : 0u, feedback[BindlessHeap.ImageRequestWordBase + First]);
+            Assert.Equal(requested ? 1u : 0u, feedback[BindlessHeap.RequestFlagWord]);
+            Assert.Equal(0u, feedback[BindlessHeap.SamplerRequestWordBase + First]);
         }
     }
 

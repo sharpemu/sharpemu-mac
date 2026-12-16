@@ -14,7 +14,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// draws read the view, a rewritten record gets its new texture once the view is compared again, and a heap that grows
 /// past its run keeps the elements it had.
 /// </summary>
-public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     // MetalBindlessImageTests' waterfall (wave64): per lane, the key (<< 4) at +0x14000 + lane * 4 of the V# at block + 0x20,
     // s_buffer_load_dwordx8 of the T# at key * 32 through the table V# at block + 0x10, image_sample_l at
@@ -303,11 +303,16 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
         Assert.Equal(epoch, rig.Host.HeapEpochRevalidations > revalidations);
     }
 
-    [Fact]
-    public void AHeapThatGrowsPastItsRunKeepsTheElementsItHad()
+    // With the record scan (MetalRenderHost.HeapScan.cs) the records the grown view gained count as written and read their
+    // textures at once; without it they read null until their marks come back.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AHeapThatGrowsPastItsRunKeepsTheElementsItHad(bool scan)
     {
         using var rig = CreateRig();
         if (rig is null) return;
+        rig.Host.HeapScanEnabled = scan;
         const int textures = 8;
         var heap = Build(rig, textures, records: 8, tableRecords: 32);
         var oldKeys = Enumerable.Range(0, Lanes).Select(lane => lane % 8).ToArray();
@@ -324,8 +329,9 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
         var grown = Pass(rig, heap, keys);
         for (var lane = 0; lane < Lanes; lane++)
         {
-            // The records the old run held read at once; the new ones read null until their marks come back.
-            AssertTexel(grown[lane], keys[lane] < 8 ? Expected(keys[lane] % textures) : Zero, $"grown pass lane {lane} key {keys[lane]}");
+            // The records the old run held read at once; the new ones read null until their marks come back, unless the
+            // scan resolved them as written.
+            AssertTexel(grown[lane], keys[lane] < 8 || scan ? Expected(keys[lane] % textures) : Zero, $"scan={scan} grown pass lane {lane} key {keys[lane]}");
         }
 
         var later = Pass(rig, heap, keys);

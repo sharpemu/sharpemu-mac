@@ -2996,6 +2996,8 @@ internal sealed partial class MetalRenderHost :
             // calls no link resolved at all.
             $"call_marks={TakeMarkedCalls()} unlinked_calls={UnlinkedCalls} " +
             $"leave_out=[{FormatLeaveOutCounters()}] " +
+            // Heap records marked, resolved and why the rest read null; the record scan; views grown on demand.
+            $"{TakeHeapReport()} " +
             // Pipelines specialized for a draw's buffer words, and the draws on them (FormatBufferWordCounters).
             $"buffer_words=[{FormatBufferWordCounters()}] " +
             $"buffer_words_compute=[{FormatBufferWordComputeCounters()}] " +
