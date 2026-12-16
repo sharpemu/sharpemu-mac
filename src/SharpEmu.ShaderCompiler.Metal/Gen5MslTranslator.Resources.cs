@@ -869,7 +869,7 @@ public static partial class Gen5MslTranslator
         // The range check of a MUBUF/MTBUF access through a V# in scalar registers (RDNA2 ISA
         // 8.1.5, Table 35), per element of payload bytes at unswizzled offset o (the VGPR
         // offset plus the instruction offset, no SGPR offset), by the OOB_SELECT of word 3
-        // bits 28-29:
+        // bits 28-29 of an RDNA V# (a split GCN V# has MTYPE there: GcnDeviceBufferRangeCheck):
         //   0: index < NUM_RECORDS and o < stride (o + payload <= stride when formatted)
         //   1: index < NUM_RECORDS
         //   2: NUM_RECORDS != 0
@@ -952,6 +952,37 @@ public static partial class Gen5MslTranslator
                     $"({payload} <= {rawRecords} && {at} <= {rawRecords} - {payload}))";
                 return $"({formatValid} && ({mode} == 0u ? ({indexInRange} && {structured}) : {mode} == 1u ? {indexInRange} : " +
                     $"{mode} == 2u ? {records} != 0u : ({scalarInRange} && {raw})))";
+            };
+        }
+
+        // The range check of a MUBUF/MTBUF access through a split (GCN) V# in scalar registers. Word 3 bits 27-29 of
+        // a GCN V# are MTYPE, a cache policy, not RDNA's OOB_SELECT, so they never select a mode: as upstream's device
+        // path (Gen5SpirvTranslator.LoadDeviceBufferDescriptor and IsDeviceBufferByteRangeInRange), an access is in
+        // range when its bytes at soffset + offset + index * stride end within stride == 0 ? NUM_RECORDS :
+        // NUM_RECORDS * stride bytes, the byte size the host gives a bound GCN V# (BufferDescriptorWords.Footprint).
+        // The format field says only whether a formatted or typed access is bound (DATA_FORMAT INVALID is not); a raw
+        // access ignores it, as GCN normalization reads DATA_FORMAT 0 as an untyped byte buffer.
+        private Func<string, string, string> GcnDeviceBufferRangeCheck(
+            Dictionary<string, string> unswizzledOffsets,
+            string descriptorWord3,
+            string size,
+            string stride,
+            string soffset,
+            string index,
+            bool formatted)
+        {
+            var formatValid = formatted ? Temp("bool", $"(({descriptorWord3} >> 12u) & 0x7Fu) != 0u") : null;
+            var element = Temp("uint", $"{soffset} + {index} * {stride}");
+            return (byteOffset, bytes) =>
+            {
+                if (!unswizzledOffsets.TryGetValue(byteOffset, out var offset))
+                {
+                    throw new InvalidOperationException($"device buffer offset {byteOffset} was not placed by its access");
+                }
+
+                var at = $"(ulong)(uint)({element} + {offset})";
+                var fits = $"((ulong){bytes} <= {size} && {at} <= {size} - (ulong){bytes})";
+                return formatValid is null ? fits : $"({formatValid} && {fits})";
             };
         }
 
@@ -1157,15 +1188,24 @@ public static partial class Gen5MslTranslator
                     unswizzledOffsets[placed] = $"({placedAddress.Base} + {distance})";
                     return placed;
                 });
-            _deviceBufferFits = DeviceBufferOutOfRangeCheck(
-                unswizzledOffsets,
-                descriptorWord3,
-                descriptor.Stride,
-                records,
-                soffset,
-                recordIndex,
-                swizzled,
-                isFormatLoad || isFormatStore);
+            _deviceBufferFits = control.SplitDescriptorFormat
+                ? GcnDeviceBufferRangeCheck(
+                    unswizzledOffsets,
+                    descriptorWord3,
+                    descriptor.Size,
+                    descriptor.Stride,
+                    soffset,
+                    recordIndex,
+                    isFormatLoad || isFormatStore)
+                : DeviceBufferOutOfRangeCheck(
+                    unswizzledOffsets,
+                    descriptorWord3,
+                    descriptor.Stride,
+                    records,
+                    soffset,
+                    recordIndex,
+                    swizzled,
+                    isFormatLoad || isFormatStore);
 
             if (control.Tfe)
             {
