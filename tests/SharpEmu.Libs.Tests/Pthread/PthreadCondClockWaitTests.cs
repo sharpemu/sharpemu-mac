@@ -297,7 +297,10 @@ public sealed class PthreadCondClockWaitTests
             var state = GetConditionState(cond);
             var registration = Assert.Single((IEnumerable)state.GetType().GetProperty("WaiterQueue")!.GetValue(state)!);
             Assert.NotNull(registration);
-            var timer = Assert.IsType<GuestTimer>(registration.GetType().GetProperty("TimeoutTimer")!.GetValue(registration));
+            // The fork arms condition timeouts on Threading.GuestTimerService (precise mach deadlines), not
+            // upstream's Kernel.GuestTimer.
+            var timeoutTimer = registration.GetType().GetProperty("TimeoutTimer")!;
+            var timer = Assert.IsType<SharpEmu.Libs.Threading.GuestTimer>(timeoutTimer.GetValue(registration));
             var gate = state.GetType().GetProperty("SyncRoot")!.GetValue(state)!;
             var parked = registration.GetType().GetProperty("TimeoutParked")!;
 
@@ -318,8 +321,11 @@ public sealed class PthreadCondClockWaitTests
             Assert.False((bool)parked.GetValue(registration)!);
             ctx[CpuRegister.Rdi] = cond;
             Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadCondDestroy(ctx));
-            // An already cancelled timer cannot be armed again.
-            Assert.False(timer.Change(-1));
+            // An already cancelled timer cannot be armed again. Upstream: Change fails on the disposed timer. The fork's
+            // timer is no longer pending and the waiter has dropped it, so its callback and a clock release's re-arm
+            // (TimeoutCondWaiter, OnClockResumed) both find no timer.
+            Assert.False(SharpEmu.Libs.Threading.GuestTimerService.Shared.Cancel(timer));
+            Assert.Null(timeoutTimer.GetValue(registration));
             Assert.False(waiter.TryWake());
             var previousOwner = GuestThreadExecution.EnterGuestThread(0x706);
             try
