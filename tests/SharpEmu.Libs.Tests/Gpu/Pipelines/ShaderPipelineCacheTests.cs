@@ -91,6 +91,27 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Check(3, false, true);
     }
 
+    // VGT_ESGS_RING_ITEMSIZE belongs to the program key of an NGG export draw only (upstream MeshDrawPlanner: null
+    // unless IsNggExportPrimitiveShader); another primitive-shader draw carries the default 4 and shares the key of
+    // ring item size 4 whatever the register holds.
+    [Theory]
+    [InlineData(0x2010u, true)]  // PRIMGEN_EN | ES_EN = real: NGG export
+    [InlineData(0x2000u, false)] // PRIMGEN_EN alone
+    public void TheEsgsRingItemSizeKeysOnlyAnNggExportDraw(uint stages, bool keyed)
+    {
+        Gen5NggStageInfo? Info(uint ringItemSize) => ShaderPipelineCache.PrimitiveShaderStageInfo(
+            true, new VertexStageRegisters(), new ShaderInterfaceRegisters { ExportRingItemSize = 0x8000 | ringItemSize }, stages);
+        var wide = Info(8);
+        Assert.NotNull(wide);
+        Assert.Equal(keyed ? 8u : Gen5NggStageInfo.DefaultExportRingItemSize, wide.Value.ExportRingItemSize);
+
+        var wideKey = new List<uint>();
+        var defaultKey = new List<uint>();
+        StageStaticKey.Build(new VertexInputInfo(), 0, wide, wideKey);
+        StageStaticKey.Build(new VertexInputInfo(), 0, Info(4), defaultKey);
+        Assert.Equal(keyed, !wideKey.SequenceEqual(defaultKey));
+    }
+
     [Fact]
     public void IeeeModeChangesEveryStageKey()
     {

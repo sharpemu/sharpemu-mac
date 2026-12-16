@@ -57,6 +57,64 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
         Assert.Throws<ArgumentException>(() => Gen5MslRectangleList.BuildSource(pixel));
     }
 
+    // Upstream's RectangleGeometryShader gives a flat output (a location the fragment module decorates Flat) the
+    // guest rectangle's v0 at all four corners; every other output keeps its own corner's value and the generated
+    // corner's v1 + v2 - v0.
+    [Fact]
+    public void AFlatLocationTakesTheFirstGuestVertexAtEveryCornerAndIsNotExtended()
+    {
+        var shader = Compile(VertexIdRectangles());
+        var smooth = Gen5MslRectangleList.BuildSource(shader);
+        var flat = Gen5MslRectangleList.BuildSource(shader, flatLocations: 1u);
+
+        Assert.Contains("o3.param0 = sharpemu_rect_corner(", smooth);
+        Assert.DoesNotContain("corner.param0 = guest[0].param0;", smooth);
+        Assert.Contains("corner.param0 = guest[0].param0;", flat);
+        Assert.DoesNotContain("o3.param0 = sharpemu_rect_corner(", flat);
+        Assert.Contains("o3.sharpemu_position = sharpemu_rect_corner(", flat);
+        Assert.DoesNotContain("corner.sharpemu_position = guest[0]", flat);
+
+        // A flat location the vertex program does not export changes nothing.
+        Assert.Equal(smooth, Gen5MslRectangleList.BuildSource(shader, flatLocations: 1u << 5));
+        AssertCompiles(flat);
+    }
+
+    // The flat locations come from the pixel program's own interface: FLAT_SHADE on input 0 (param 0), input 1
+    // smooth (param 3), so only location 0 is flat.
+    [Fact]
+    public void FlatLocationsAreThePixelInputsDeclaredFlat()
+    {
+        uint[] words =
+        [
+            0xBEFC0300, // s_mov_b32 m0, s0
+            Gen5MslPixelInputTests.Interp(2, 0, 0, 0, 0),
+            Gen5MslPixelInputTests.Interp(2, 1, 0, 0, 1),
+            Gen5MslPixelInputTests.Interp(3, 0, 1, 0, 0),
+            Gen5MslPixelInputTests.Interp(3, 1, 1, 0, 1),
+            .. Gen5MslPixelInputTests.ExportAndEnd(2, 3, 2, 3),
+        ];
+        var pixel = Gen5MslPixelInputTests.Compile(words, Gen5MslPixelInputTests.PerspCenter, cntl: [0x400u, 3u]);
+        Assert.Equal(1u, Gen5MslRectangleList.FlatLocations(pixel));
+
+        var smooth = Gen5MslPixelInputTests.Compile(words, Gen5MslPixelInputTests.PerspCenter, cntl: [0u, 3u]);
+        Assert.Equal(0u, Gen5MslRectangleList.FlatLocations(smooth));
+
+        var flatParam = Gen5MslPixelInputTests.Compile(words, Gen5MslPixelInputTests.PerspCenter, cntl: [0u, 3u | 0x400u]);
+        Assert.Equal(1u << 3, Gen5MslRectangleList.FlatLocations(flatParam));
+        Assert.Throws<ArgumentException>(() => Gen5MslRectangleList.FlatLocations(Compile(VertexIdRectangles())));
+    }
+
+    private void AssertCompiles(string source)
+    {
+        if (!MetalNative.IsAvailable)
+        {
+            output.WriteLine("No Metal device on this host; the runtime compile is skipped.");
+            return;
+        }
+
+        Assert.True(MetalNative.TryCompileLibrary(source, out _, out var error), $"Metal rejected the rectangle form: {error}");
+    }
+
     // ---- device ----
 
     // One rectangle is the left half; two are both halves. A triangle-list draw of the same

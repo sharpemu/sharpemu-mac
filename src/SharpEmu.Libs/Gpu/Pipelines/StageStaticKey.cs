@@ -79,7 +79,8 @@ public static class StageStaticKey
             key.Add(Bit(descriptor.AddThreadId));
         }
 
-        // The GS vertex offsets scale with the ESGS ring item size; the keys of programs at the default 4 are unchanged.
+        // The GS vertex offsets of an NGG export draw scale with the ESGS ring item size (any other primitive shader
+        // carries the default 4, ShaderPipelineCache.PrimitiveShaderStageInfo); the keys of programs at 4 are unchanged.
         if (primitiveShader is { ExportRingItemSize: not 4u } ringNgg)
         {
             key.Add(ringNgg.ExportRingItemSize);

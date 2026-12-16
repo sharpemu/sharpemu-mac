@@ -321,7 +321,9 @@ internal static class StaticStageInputs
                 IsWave64 = statePrimitive.IsWave64,
                 Passthrough = statePrimitive.Passthrough,
                 AmplifiedVerticesOut = statePrimitive.AmplifiedVerticesOut,
-                ExportRingItemSize = shaderInterface.ExportRingItemSize & 0x7FFFu,
+                // Stage-dependent like the three above: the register's value for an NGG export draw, else the default
+                // (ShaderPipelineCache.PrimitiveShaderStageInfo).
+                ExportRingItemSize = statePrimitive.ExportRingItemSize,
             }
             : null;
         var options = new StageCompileOptions

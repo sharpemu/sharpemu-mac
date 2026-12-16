@@ -217,6 +217,10 @@ public interface ICommandStreamHost
     // Accept the complete run or leave every packet for the normal draw handler.
     bool TryDrawIndexedRun(ulong submitId, in DrawIndexedArguments first, ReadOnlySpan<uint> offsets) => false;
 
+    // The render host rewrites the vertex order of last-provoking-vertex and polygon-mode draws on the CPU
+    // (IRenderHost.RewritesVertexOrderOnCpu): such draws need their counts, so they never form an indexed draw run.
+    bool RewritesVertexOrderOnCpu => false;
+
     // Reads on this thread now serve a draw at this stream position: a range earlier work may still
     // write refuses with SerialResolveRequiredException, every other read lands in the log.
     void BeginWorkerResolve(long sequence, ResolveReadLog reads)

@@ -421,6 +421,12 @@ public sealed class PixelInputInfo
     public byte[] TargetExportFormats { get => _targetExportFormats ??= new byte[TargetCount]; init => _targetExportFormats = value; }
     private byte[]? _targetExportFormats;
     public bool IeeeMode { get; set; }
+    // Whether the program reads an input whose value follows the order of the primitive's vertices: a flat, per-vertex or
+    // barycentric one (Gen5PixelInputMapping.ReadsVertexOrder). Set by the resolver for last-provoking draws; true (the
+    // safe answer: the host's last-provoking rewrite may change the draw) where it was not worked out.
+    // Internal: not part of the prewarm record schema (ShaderPrewarmList.SchemaText reads public properties) or of a
+    // resolution's compared fields; the resolve memo keys already carry the provoking-vertex mode (KeptGraphicsFlags).
+    internal bool ReadsVertexOrder { get; set; } = true;
     public uint FloatMode { get; set; } = SharpEmu.ShaderCompiler.ShaderCompileRequest.DefaultFloatMode;
     public bool Dx10Clamp { get; set; } = true;
     public uint ScratchDwords { get; init; }

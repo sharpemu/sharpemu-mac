@@ -125,15 +125,19 @@ public sealed partial class RenderExecutor
         using var meshTrace = MeshDrawTrace.Begin(submitId, banks.Shader.Vertex.ExportAddress, banks.Context.ShaderStages);
         try
         {
-            if (arguments.IndirectArgumentsAddress != 0 &&
-                (TracesIndirectArguments(banks) ||
-                 (UsesMeshExecution(banks)
-                    ? !CanDrawMeshIndirectOnGpu(banks, in arguments)
-                    : !CanDrawIndirectOnGpu(banks, in arguments) || TriangulatesFans(banks.UserConfig))))
+            if (arguments.IndirectArgumentsAddress != 0)
             {
-                NoteCpuIndirectArguments(banks, in arguments);
-                DrawIndexedWithCpuArguments(submitId, banks, in arguments);
-                return;
+                var cpu = TracesIndirectArguments(banks) ||
+                    (UsesMeshExecution(banks)
+                        ? !CanDrawMeshIndirectOnGpu(banks, in arguments)
+                        : !CanDrawIndirectOnGpu(banks, in arguments) || TriangulatesFans(banks.UserConfig));
+                var vertexOrder = !cpu && RoutesForVertexOrderRewrite(banks);
+                if (cpu || vertexOrder)
+                {
+                    NoteCpuIndirectArguments(banks, in arguments);
+                    DrawIndexedWithCpuArguments(submitId, banks, in arguments, vertexOrder);
+                    return;
+                }
             }
 
             DrawIndexedCore(submitId, banks, in arguments);
@@ -249,10 +253,12 @@ public sealed partial class RenderExecutor
         }
     }
 
-    // Reads the indirect arguments now and draws from them, as the interpreter would have.
-    private void DrawIndexedWithCpuArguments(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments)
+    // Reads the indirect arguments now and draws from them, as the interpreter would have. forVertexOrder: read for the
+    // host's vertex-order rewrite (NoteCpuArgumentsRead).
+    private void DrawIndexedWithCpuArguments(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments,
+        bool forVertexOrder = false)
     {
-        if (!TryReadCpuArguments(banks, submitId, in arguments, out var resolved))
+        if (!TryReadCpuArguments(banks, submitId, in arguments, out var resolved, forVertexOrder))
         {
             throw _host.Fatal($"The indirect draw arguments are unreadable: address=0x{arguments.IndirectArgumentsAddress:X16}.");
         }
@@ -287,10 +293,11 @@ public sealed partial class RenderExecutor
     }
 
     // The draw the indirect arguments in guest memory describe.
-    private bool TryReadCpuArguments(RegisterBanks banks, ulong submitId, in DrawIndexedArguments arguments, out DrawIndexedArguments resolved)
+    private bool TryReadCpuArguments(RegisterBanks banks, ulong submitId, in DrawIndexedArguments arguments, out DrawIndexedArguments resolved,
+        bool forVertexOrder = false)
     {
         Span<byte> bytes = stackalloc byte[(int)IndexedIndirectArgumentsSize];
-        _host.NoteIndirectArgumentsReadOnCpu(arguments.IndirectArgumentsAddress, IndexedIndirectArgumentsSize);
+        NoteCpuArgumentsRead(arguments.IndirectArgumentsAddress, IndexedIndirectArgumentsSize, forVertexOrder);
         if (!_host.TryReadGuest(arguments.IndirectArgumentsAddress, bytes))
         {
             resolved = default;
@@ -493,7 +500,8 @@ public sealed partial class RenderExecutor
                 ? banks.Context.PrimitiveResetIndex & IndexMask((GuestIndexType)arguments.IndexTypeAndSize)
                 : (uint?)null;
             var vertices = ReadGuestIndicesScratch(arguments.IndexAddress, arguments.IndexCount, (GuestIndexType)arguments.IndexTypeAndSize);
-            var list = TriangulateFansScratch((GuestPrimitiveType)userConfig.PrimitiveType, vertices, restartIndex);
+            var list = TriangulateFansScratch((GuestPrimitiveType)userConfig.PrimitiveType, vertices, restartIndex,
+                banks.Context.RasterMode.ProvokingVertexLast);
             if (list.Length == 0)
             {
                 Record(record);
@@ -521,12 +529,6 @@ public sealed partial class RenderExecutor
             }
         }
 
-        var indexSource = new IndexSource(
-            true,
-            arguments.IndexAddress,
-            expandedIndices is null ? null : RecordIndexData(expandedIndices, expandedLength),
-            expandedIndices is null ? indexSize : (ulong)expandedLength,
-            indexType);
         ref var state = ref record.State;
         state.SetDrawOffsets(arguments.StartInstanceUserData, arguments.BaseVertexUserData);
         if (!TryResolveDrawTargets(banks, in draw, ref state, record))
@@ -574,6 +576,44 @@ public sealed partial class RenderExecutor
             DrawIndexedWithCpuArguments(submitId, banks, in arguments);
             return;
         }
+
+        // The draw's programs are resolved, so whether the host rewrites its vertex order is known exactly here, and nothing
+        // that cannot be undone has been recorded for it yet.
+        if (ResolvedDrawRoutesForVertexOrderRewrite(banks, in state))
+        {
+            if (arguments.IndirectArgumentsAddress != 0)
+            {
+                // DrawIndexed left the draw's record on the GPU on a remembered answer that no longer holds (the code at the
+                // pixel program's address changed without moving the registrations, PixelReadsVertexOrder): it starts again
+                // with its record read on the CPU, as a routed draw. The interpreter keeps last-provoking and polygon-mode
+                // draws out of indexed draw runs (GpuCommandInterpreter.TryDrawIndexedRun), so a run never gets here.
+                if (offsets is not null)
+                {
+                    throw _host.Fatal("An indexed draw run needs its vertex order rewritten on the CPU.");
+                }
+
+                LearnPixelVertexOrder(banks, in state);
+                Record(record);
+                DrawIndexedWithCpuArguments(submitId, banks, in arguments, forVertexOrder: true);
+                return;
+            }
+
+            if (expandedIndices is null && _host.NoteVertexOrderRead(arguments.IndexAddress, indexSize, indirect: false))
+            {
+                // The host rewrites these indices as it records the draw, and recorded GPU work may still write them: read
+                // here, in stream order, they are the ones GPU work before the draw wrote (the read waits for it). Indices no
+                // GPU work writes are left in guest memory, where the host reads them once.
+                expandedLength = checked((int)indexSize);
+                expandedIndices = ReadIndexBytes(arguments.IndexAddress, expandedLength, "rewrite", arguments.IndexCount);
+            }
+        }
+
+        var indexSource = new IndexSource(
+            true,
+            arguments.IndexAddress,
+            expandedIndices is null ? null : RecordIndexData(expandedIndices, expandedLength),
+            expandedIndices is null ? indexSize : (ulong)expandedLength,
+            indexType);
         if (!ApplyProgramAdaptations(banks, in draw, ref state, new TargetlessDrawArguments(submitId, true, arguments, default), record))
         {
             TraceDisposition("adapted");
@@ -708,12 +748,16 @@ public sealed partial class RenderExecutor
         using var meshTrace = MeshDrawTrace.Begin(submitId, banks.Shader.Vertex.ExportAddress, banks.Context.ShaderStages);
         try
         {
-            if (arguments.IndirectArgumentsAddress != 0 &&
-                (TracesIndirectArguments(banks) ||
-                 !CanDrawAutoIndirectOnGpu(banks, in arguments) || TriangulatesFans(banks.UserConfig)))
+            if (arguments.IndirectArgumentsAddress != 0)
             {
-                DrawAutoWithCpuArguments(submitId, banks, in arguments);
-                return;
+                var cpu = TracesIndirectArguments(banks) || !CanDrawAutoIndirectOnGpu(banks, in arguments) ||
+                    TriangulatesFans(banks.UserConfig);
+                var vertexOrder = !cpu && RoutesForVertexOrderRewrite(banks);
+                if (cpu || vertexOrder)
+                {
+                    DrawAutoWithCpuArguments(submitId, banks, in arguments, vertexOrder);
+                    return;
+                }
             }
 
             DrawAutoCore(submitId, banks, in arguments);
@@ -779,11 +823,12 @@ public sealed partial class RenderExecutor
         return _host.ClampMappedSize(argumentsAddress, AutoIndirectArgumentsSize) == AutoIndirectArgumentsSize;
     }
 
-    // Reads the indirect arguments now and draws from them, as the interpreter would have.
-    private void DrawAutoWithCpuArguments(ulong submitId, RegisterBanks banks, in DrawAutoArguments arguments)
+    // Reads the indirect arguments now and draws from them, as the interpreter would have. forVertexOrder: read for the
+    // host's vertex-order rewrite (NoteCpuArgumentsRead).
+    private void DrawAutoWithCpuArguments(ulong submitId, RegisterBanks banks, in DrawAutoArguments arguments, bool forVertexOrder = false)
     {
         Span<byte> bytes = stackalloc byte[(int)AutoIndirectArgumentsSize];
-        _host.NoteIndirectArgumentsReadOnCpu(arguments.IndirectArgumentsAddress, AutoIndirectArgumentsSize);
+        NoteCpuArgumentsRead(arguments.IndirectArgumentsAddress, AutoIndirectArgumentsSize, forVertexOrder);
         if (!_host.TryReadGuest(arguments.IndirectArgumentsAddress, bytes))
         {
             throw _host.Fatal($"The indirect draw arguments are unreadable: address=0x{arguments.IndirectArgumentsAddress:X16}.");
@@ -962,6 +1007,15 @@ public sealed partial class RenderExecutor
             return;
         }
 
+        if (arguments.IndirectArgumentsAddress != 0 && ResolvedDrawRoutesForVertexOrderRewrite(banks, in state))
+        {
+            // As in DrawIndexedCore: left on the GPU on a remembered answer that no longer holds; read on the CPU instead.
+            LearnPixelVertexOrder(banks, in state);
+            Record(record);
+            DrawAutoWithCpuArguments(submitId, banks, in arguments, forVertexOrder: true);
+            return;
+        }
+
         var vertexInput = state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
         var rectangleList = topology == GpuPrimitiveTopology.PatchList;
@@ -1007,7 +1061,8 @@ public sealed partial class RenderExecutor
             }
 
             var vertices = SequentialVerticesScratch(arguments.VertexCount);
-            var list = TriangulateFansScratch((GuestPrimitiveType)userConfig.PrimitiveType, vertices, restartIndex: null);
+            var list = TriangulateFansScratch((GuestPrimitiveType)userConfig.PrimitiveType, vertices, restartIndex: null,
+                banks.Context.RasterMode.ProvokingVertexLast);
             if (list.Length == 0)
             {
                 record.ResetBindings = true;
@@ -1046,6 +1101,7 @@ public sealed partial class RenderExecutor
         var vertexInput = state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
         var pixelProgram = state.PixelActive ? pixelInput.Stage.Program : null;
+        LearnPixelVertexOrder(banks, in state);
         var writeStages = GpuPipelineStage.None;
         if (HasBufferWrites(vertexInput.Stage))
         {
@@ -1094,6 +1150,162 @@ public sealed partial class RenderExecutor
         record.SetAutoDebug = setAutoDebug;
         record.MustExecute = _drawMustExecute;
         record.ResetBindings = true;
+    }
+
+    // A draw whose vertex order the host rewrites on the CPU (IRenderHost.RewritesVertexOrderOnCpu) needs its counts and,
+    // when GPU work may still write them, its indices where it is recorded: an indirect one reads its arguments here
+    // (DrawIndexedWithCpuArguments / DrawAutoWithCpuArguments, which wait for GPU work still writing them), and an indexed
+    // one carries its indices as host data read in stream order when the host reports a pending GPU write over them
+    // (IRenderHost.NoteVertexOrderRead). Only draws whose image the rewrite can change take that path
+    // (VertexOrderRewriteChangesDraw); the rest keep their counts and indices on the GPU, as before the rewrite existed.
+    // Before the draw's programs are resolved (an indirect draw's routing) the pixel program's answer is the one remembered
+    // for its address and input registers (PixelReadsVertexOrder); once they are resolved it is the draw's own
+    // (ResolvedDrawRoutesForVertexOrderRewrite), which restarts an indirect draw the remembered answer left on the GPU.
+    private bool RoutesForVertexOrderRewrite(RegisterBanks banks) => RoutesForVertexOrderRewrite(banks, resolved: false, false);
+
+    private bool ResolvedDrawRoutesForVertexOrderRewrite(RegisterBanks banks, in DrawState state) =>
+        RoutesForVertexOrderRewrite(banks, resolved: true, ResolvedPixelReadsVertexOrder(in state));
+
+    // The resolver worked the answer out from the decoded program and the draw's SPI_PS_INPUT_CNTL words
+    // (PixelInputInfo.ReadsVertexOrder; true where it did not). No active pixel stage: nothing reads the order.
+    private static bool ResolvedPixelReadsVertexOrder(in DrawState state) =>
+        state.PixelActive && state.Programs.PixelInput.Stage.Program is not null && state.Programs.PixelInput.ReadsVertexOrder;
+
+    private bool RoutesForVertexOrderRewrite(RegisterBanks banks, bool resolved, bool resolvedPixelReadsVertexOrder)
+    {
+        var mode = banks.Context.RasterMode;
+        if (!_host.RewritesVertexOrderOnCpu || (!mode.ProvokingVertexLast && mode.PolygonMode == 0))
+        {
+            return false;
+        }
+
+        var mesh = UsesMeshExecution(banks);
+        var tessellated = Pipelines.ShaderPipelineCache.IsMergedTessellationMask(banks.Context.ShaderStages) ||
+            IsEmulatedTessellation(banks, out _, out _);
+        if (mesh || tessellated || !ResolveTopology(banks.UserConfig, out var topology))
+        {
+            return false;
+        }
+
+        return VertexOrderRewriteChangesDraw(in mode, (GuestPrimitiveType)banks.UserConfig.PrimitiveType, topology,
+            mesh, tessellated,
+            !mode.ProvokingVertexLast ? false : resolved ? resolvedPixelReadsVertexOrder : PixelReadsVertexOrder(banks));
+    }
+
+    // Whether the host's rewrite (MetalRenderHost.PrimitiveRewriteOf) can change what a draw draws: point polygon mode
+    // (each triangle's vertices drawn as points) always; the last provoking vertex only through a pixel program that reads
+    // a flat, per-vertex or barycentric input (pixelReadsVertexOrder; null: not known yet, which routes). Point lists have
+    // one vertex per primitive, rectangle lists are cornered by the host, mesh pipelines are ordered by the shared recorder
+    // (MeshIndexAssembly) and tessellated draws return before any rewrite (DrawTessellated, DrawTessellation*), so none is
+    // rewritten; wireframe (line) and fill polygon modes are drawn by the rasterizer.
+    internal static bool VertexOrderRewriteChangesDraw(in RasterModeRegisters mode, GuestPrimitiveType primitive,
+        GpuPrimitiveTopology topology, bool mesh, bool tessellated, bool? pixelReadsVertexOrder)
+    {
+        if (mesh || tessellated ||
+            primitive is GuestPrimitiveType.None or GuestPrimitiveType.PointList || IsRectangleList((uint)primitive))
+        {
+            return false;
+        }
+
+        if (Pipelines.ShaderPipelineCache.ResolvePolygonMode(in mode, topology, rectangleList: false) == GpuPolygonMode.Point)
+        {
+            return true;
+        }
+
+        return mode.ProvokingVertexLast && pixelReadsVertexOrder != false;
+    }
+
+    // An indirect record read on the CPU is reported to the host once, under the reason it was read for: for the
+    // vertex-order rewrite (IRenderHost.NoteVertexOrderRead, Metal's rewrite_cpu_reads/rewrite_cpu_waits), otherwise as an
+    // indirect draw the GPU cannot take (NoteIndirectArgumentsReadOnCpu, indirect_cpu/indirect_cpu_waits). Each asks the
+    // host whether GPU work still writes the record (on Metal a drain check and a range query).
+    private void NoteCpuArgumentsRead(ulong address, ulong size, bool forVertexOrder)
+    {
+        if (forVertexOrder)
+        {
+            _host.NoteVertexOrderRead(address, size, indirect: true);
+        }
+        else
+        {
+            _host.NoteIndirectArgumentsReadOnCpu(address, size);
+        }
+    }
+
+    // Whether the pixel program this draw runs reads a flat, per-vertex or barycentric input
+    // (PixelInputInfo.ReadsVertexOrder, Gen5PixelInputMapping.ReadsVertexOrder), from the programs earlier draws with the
+    // same pixel program address and input registers resolved (LearnPixelVertexOrder): an indirect draw's routing is decided
+    // before its own programs are resolved. No pixel program: false. Not seen yet, or shader headers were registered since
+    // (a registration can change the program at an address or its custom interpolation): null, which routes the draw.
+    // The answer is a hint: code read raw at an address (no header) can change without a registration, so a false answer
+    // can be stale. The draw's resolved answer decides in the end (ResolvedDrawRoutesForVertexOrderRewrite): a draw left on
+    // the GPU whose program does read the order starts again on the CPU path, so the stale answer costs a second resolve,
+    // not a wrong image. A stale true answer costs a CPU read of the record.
+    private bool? PixelReadsVertexOrder(RegisterBanks banks)
+    {
+        if (banks.Shader.Pixel.Address == 0)
+        {
+            return false;
+        }
+
+        if (_pipelines.ProgramState.Registrations != _pixelVertexOrderRegistrations)
+        {
+            return null;
+        }
+
+        return _pixelVertexOrder.TryGetValue(PixelVertexOrderKeyOf(banks), out var reads) ? reads : null;
+    }
+
+    // Remembers whether this draw's pixel program reads the vertex order, for later draws with the same key. A key that
+    // has been true once stays true (a draw that turns the same pixel program on, PixelStageWritesMemory, routes the rest
+    // instead of restarting). Only header registrations clear what is remembered: the program cache's other stamps (content
+    // epoch, device data, vertex tables) do not change a pixel program's inputs, and a stale answer is caught at resolution.
+    private void LearnPixelVertexOrder(RegisterBanks banks, in DrawState state)
+    {
+        if (!_host.RewritesVertexOrderOnCpu || !banks.Context.RasterMode.ProvokingVertexLast || banks.Shader.Pixel.Address == 0)
+        {
+            return;
+        }
+
+        var registrations = _pipelines.ProgramState.Registrations;
+        if (registrations != _pixelVertexOrderRegistrations)
+        {
+            _pixelVertexOrder.Clear();
+            _pixelVertexOrderRegistrations = registrations;
+        }
+
+        var reads = ResolvedPixelReadsVertexOrder(in state);
+        var key = PixelVertexOrderKeyOf(banks);
+        if (reads || !_pixelVertexOrder.ContainsKey(key))
+        {
+            if (_pixelVertexOrder.Count >= MaxPixelVertexOrderEntries)
+            {
+                _pixelVertexOrder.Clear();
+            }
+
+            _pixelVertexOrder[key] = reads;
+        }
+    }
+
+    private const int MaxPixelVertexOrderEntries = 4096;
+    private readonly Dictionary<PixelVertexOrderKey, bool> _pixelVertexOrder = new();
+    private long _pixelVertexOrderRegistrations;
+
+    // What the answer depends on besides the program cache's state: the pixel program's address, SPI_PS_IN_CONTROL (the
+    // input count), which SPI_PS_INPUT_CNTL_n words are written and their values (FLAT_SHADE, the parameter each input
+    // reads), and whether the registers give the draw a pixel stage at all (HasActivePixelShader).
+    private readonly record struct PixelVertexOrderKey(ulong Address, uint InputControl, uint Written, ulong Settings, bool Active);
+
+    private PixelVertexOrderKey PixelVertexOrderKeyOf(RegisterBanks banks)
+    {
+        var shaderInterface = banks.Context.ShaderInterface;
+        var settings = 14695981039346656037ul;
+        foreach (var word in shaderInterface.PixelInterpolatorSettings)
+        {
+            settings = (settings ^ word) * 1099511628211ul;
+        }
+
+        return new PixelVertexOrderKey(banks.Shader.Pixel.Address, shaderInterface.PixelInputControl,
+            shaderInterface.PixelInterpolatorWritten, settings, HasActivePixelShader(banks, _host.SupportsShaderStencilExport));
     }
 
     // Triangle fans, polygons and legacy quad lists, which a host without fans draws as

@@ -3592,6 +3592,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     public bool ResolvesIndirectDrawOnGpu => true;
 
+    // MetalRenderHost rewrites last-provoking and point polygon-mode draws on the CPU (IRenderHost.RewritesVertexOrderOnCpu).
+    bool ICommandStreamHost.RewritesVertexOrderOnCpu => true;
+
     public void OnQueueReset(int queueId)
     {
         // The translation state belongs to the interpreting thread.

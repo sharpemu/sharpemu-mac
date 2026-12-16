@@ -124,7 +124,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             IsWave64 = VgtShaderStages.IsGeometryWave64(shaderStages),
             Passthrough = VgtShaderStages.IsPrimitivePassthrough(shaderStages),
             AmplifiedVerticesOut = VgtShaderStages.AmplifiedVerticesOut(shaderStages, shaderInterface),
-            ExportRingItemSize = shaderInterface.ExportRingItemSize & 0x7FFFu,
+            // VGT_ESGS_RING_ITEMSIZE scales the GS vertex offsets of an NGG export draw only; any other primitive
+            // shader keeps the default 4, as upstream (MeshDrawPlanner: null unless IsNggExportPrimitiveShader), so it
+            // stays out of the program key (StageStaticKey) and compiles no extra variant.
+            ExportRingItemSize = RenderExecutor.IsNggExportPrimitiveShader(shaderStages)
+                ? shaderInterface.ExportRingItemSize & 0x7FFFu
+                : Gen5NggStageInfo.DefaultExportRingItemSize,
         };
     }
 
@@ -1841,6 +1846,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             pixelInfo.FloatMode = pixel.Resource1.FloatMode;
             pixelInfo.Dx10Clamp = pixel.Resource1.Dx10Clamp;
             pixelInfo.GuestWave32 = (shaderInterface.PixelInputControl & (1u << 15)) != 0;
+            // Only a last-provoking draw asks (RenderExecutor.RoutesForVertexOrderRewrite); the others keep the default.
+            if (context.RasterMode.ProvokingVertexLast)
+            {
+                pixelInfo.ReadsVertexOrder = Gen5PixelInputMapping.ReadsVertexOrder(pixelProgram,
+                    pixelInfo.InterpolatorSettings.AsSpan(0, (int)pixelInfo.InputCount), pixelInfo.CustomInterpolationMask);
+            }
         }
 
         // A ShaderStage.Mesh draw replaces the vertex stage outright; the primitive-shader

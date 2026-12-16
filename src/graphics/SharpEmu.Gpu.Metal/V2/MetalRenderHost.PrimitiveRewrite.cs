@@ -39,8 +39,15 @@ internal sealed partial class MetalRenderHost
     internal long RewrittenDraws => Interlocked.Read(ref _rewrittenDraws);
 
     /// <summary>
-    /// Draws that needed a rewrite and drew in Metal's own vertex order: indirect draws (their counts are on the GPU),
-    /// mesh and rectangle pipelines, and index buffers recorded GPU work may still write.
+    /// Draws that needed a rewrite and drew in Metal's own vertex order. Unreachable: the executor decides from the draw's
+    /// resolved pixel program (RenderExecutor.ResolvedDrawRoutesForVertexOrderRewrite, a superset of this host's
+    /// Gen5MslPixelVertexOrder) whether a draw needs one, and hands such a draw its indirect arguments read on the CPU and,
+    /// when GPU work may still write them, its indices as host data read in stream order. An indirect draw that its
+    /// remembered pixel answer left on the GPU (RenderExecutor.PixelReadsVertexOrder, stale when code read raw at the
+    /// address changed) is started again on the CPU path once its program is resolved, before anything of it is recorded.
+    /// So an indirect draw or a guest index range recorded GPU work may still write does not get here with such a pipeline.
+    /// Kept, with its warning, so a path that breaks that is seen. Mesh pipelines (ordered by the shared recorder,
+    /// MeshIndexAssembly) and rectangle lists (corners made by the host) are not rewritten and not counted.
     /// </summary>
     internal long UnrewrittenDraws => Interlocked.Read(ref _unrewrittenDraws);
 
@@ -50,10 +57,55 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     bool SharpEmu.Libs.Gpu.Rendering.IRenderHost.SupportsLastProvokingVertex => true;
 
+    /// <summary>The rewrite reads counts and indices on the CPU as the draw is encoded (RenderExecutor.RoutesForVertexOrderRewrite).</summary>
+    bool SharpEmu.Libs.Gpu.Rendering.IRenderHost.RewritesVertexOrderOnCpu => true;
+
+    private long _rewriteCpuReads;
+    private long _rewriteCpuWaits;
+    private long _rewriteCpuReadsTotal;
+    private long _rewriteCpuWaitsTotal;
+
+    /// <summary>CPU reads of counts or indices the executor made for the rewrite (indirect records, GPU-written index
+    /// ranges), since the host was made. An indirect record read for the rewrite is counted here only, not in
+    /// indirect_cpu/indirect_cpu_waits (RenderExecutor.NoteCpuArgumentsRead).</summary>
+    internal long RewriteCpuReads => Interlocked.Read(ref _rewriteCpuReadsTotal);
+
+    /// <summary>Of those, the reads of bytes recorded GPU work still wrote: each waited for it (a flush and a queue drain,
+    /// which also ends the open render pass).</summary>
+    internal long RewriteCpuWaits => Interlocked.Read(ref _rewriteCpuWaitsTotal);
+
+    bool SharpEmu.Libs.Gpu.Rendering.IRenderHost.NoteVertexOrderRead(ulong address, ulong size, bool indirect)
+    {
+        var pending = HasPendingGpuWrite(address, size);
+        if (indirect || pending)
+        {
+            Interlocked.Increment(ref _rewriteCpuReads);
+            Interlocked.Increment(ref _rewriteCpuReadsTotal);
+        }
+
+        if (pending)
+        {
+            Interlocked.Increment(ref _rewriteCpuWaits);
+            Interlocked.Increment(ref _rewriteCpuWaitsTotal);
+        }
+
+        return pending;
+    }
+
+    /// <summary>The rewrite counters of the PERF line: reads and waits reported and reset, unrewritten draws since start
+    /// (0 unless a path misses the executor's routing).</summary>
+    internal string TakeRewriteCounters() =>
+        $"rewrite_cpu_reads={Interlocked.Exchange(ref _rewriteCpuReads, 0)} " +
+        $"rewrite_cpu_waits={Interlocked.Exchange(ref _rewriteCpuWaits, 0)} " +
+        $"unrewritten_draws={UnrewrittenDraws}";
+
     // The rewrite a pipeline's draws take. Point polygon mode draws each triangle's vertices as points (the pipeline's
     // vertex function is then the point form, which writes [[point_size]]: UsesPointForm); last provoking vertex rotates
-    // each primitive. A point has one vertex, so point mode needs no provoking-vertex rotation as well.
-    private static byte PrimitiveRewriteOf(PipelineStaticParameters parameters, bool meshOrRectangles)
+    // each primitive. A point has one vertex, so point mode needs no provoking-vertex rotation as well. The rotation only
+    // shows through a pixel program that reads a flat, per-vertex or barycentric input (pixelReadsVertexOrder,
+    // Gen5MslPixelVertexOrder): without one (no pixel program, a depth-only or shadow draw, smooth inputs only) the draw is
+    // drawn as it is, so the executor leaves its counts and indices on the GPU (RenderExecutor.RoutesForVertexOrderRewrite).
+    internal static byte PrimitiveRewriteOf(PipelineStaticParameters parameters, bool meshOrRectangles, bool pixelReadsVertexOrder)
     {
         if (parameters.PolygonMode == GpuPolygonMode.Point)
         {
@@ -86,7 +138,7 @@ internal sealed partial class MetalRenderHost
 
         // A mesh pipeline's vertices are already put in last-provoking order by the shared recorder
         // (MeshIndexAssembly.ExpandTriangles), and a rectangle list's corners are generated by the host.
-        if (PipelineStaticParameters.ProvokingVertexLastOf(parameters) && !meshOrRectangles)
+        if (PipelineStaticParameters.ProvokingVertexLastOf(parameters) && !meshOrRectangles && pixelReadsVertexOrder)
         {
             return MetalPrimitiveRewrite.LastProvoking;
         }
@@ -124,13 +176,15 @@ internal sealed partial class MetalRenderHost
         Interlocked.Increment(ref _unrewrittenDraws);
         MetalV2Diagnostics.WarnOnce(
             "primitive-rewrite-indirect",
-            $"An indirect draw of topology {entry.Topology} needs its vertex order rewritten (rewrite {entry.Rewrite}) and its " +
-            "counts are in GPU memory: it draws with Metal's own order (counted in unrewritten_draws).");
+            $"An indirect draw of topology {entry.Topology} needs its vertex order rewritten (rewrite {entry.Rewrite}) but reached " +
+            "the host with its counts in GPU memory, which RenderExecutor.RoutesForVertexOrderRewrite should have prevented: " +
+            "it draws with Metal's own order (counted in unrewritten_draws).");
     }
 
     // A direct draw of a rewriting pipeline: count vertices (or indices from firstIndexOrVertex of the bound index buffer).
-    // The indices are read on the CPU as the draw is encoded, so an index range recorded GPU work may still write is
-    // refused (counted, drawn unrewritten by the caller): false.
+    // The indices are read on the CPU as the draw is encoded. The executor hands such a draw its indices as host data read
+    // in stream order when GPU work may still write them (RoutesForVertexOrderRewrite), so a guest index range recorded GPU work may still write does not reach
+    // here; one that did would be refused (counted, drawn unrewritten by the caller): false.
     private unsafe bool DrawRewritten(MetalPipelineEntry entry, bool indexed, uint count, uint instanceCount, uint firstIndexOrVertex,
         int baseVertex, uint firstInstance)
     {
@@ -153,7 +207,8 @@ internal sealed partial class MetalRenderHost
                 MetalV2Diagnostics.WarnOnce(
                     "primitive-rewrite-gpu-indices",
                     $"A draw needing its vertex order rewritten (rewrite {entry.Rewrite}) reads indices at 0x{address:X16} " +
-                    "that recorded GPU work may still write: it draws with Metal's own order (counted in unrewritten_draws).");
+                    "that recorded GPU work may still write, which RenderExecutor.RoutesForVertexOrderRewrite should have prevented: " +
+                    "it draws with Metal's own order (counted in unrewritten_draws).");
                 return false;
             }
         }

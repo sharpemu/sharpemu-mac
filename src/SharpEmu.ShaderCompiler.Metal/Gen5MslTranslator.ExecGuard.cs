@@ -82,7 +82,7 @@ public static partial class Gen5MslTranslator
             // Only pure ALU destination writes participate. Memory, exports and
             // mask updates retain their guards even when their result is dead.
             if (_options.UnobservedAluWrites && _options.ExecGuardElision && _request.EnableExecGuardElision &&
-                !PixelExecExcludesHelpers && UnobservedWritesApply() &&
+                !PixelExecExcludesHelpers && !LaunchesWithExecMask && UnobservedWritesApply() &&
                 instruction.Encoding is (Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or
                     Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vop3p) &&
                 instruction.Control is not (Gen5DppControl or Gen5Dpp8Control))
@@ -120,11 +120,16 @@ public static partial class Gen5MslTranslator
         private bool? _pixelExecExcludesHelpers;
 
         // The lanes the entry EXEC ballots: every running thread, or only the covered ones (PixelExecExcludesHelpers).
-        private string EntryLaneCondition => PixelExecExcludesHelpers ? "!simd_is_helper_thread()" : "true";
+        // A compute thread outside the dispatch is in its simdgroup at entry (it leaves at the program's first
+        // statement) but the hardware never launched it, so it has no EXEC bit.
+        private string EntryLaneCondition =>
+            _stage == Gen5MslStage.Compute ? "active" :
+            PixelExecExcludesHelpers ? "!simd_is_helper_thread()" : "true";
 
         private bool IsExecKnownFull(uint pc)
         {
-            if (!_options.ExecGuardElision || !_request.EnableExecGuardElision || PixelExecExcludesHelpers)
+            if (!_options.ExecGuardElision || !_request.EnableExecGuardElision || PixelExecExcludesHelpers ||
+                LaunchesWithExecMask)
             {
                 return false;
             }
@@ -148,7 +153,7 @@ public static partial class Gen5MslTranslator
         private bool IsUnobservedAluInstruction(Gen5ShaderInstruction instruction)
         {
             if (!_options.LaneExactUnobservedWrites || !_options.ExecGuardElision || !_request.EnableExecGuardElision ||
-                PixelExecExcludesHelpers ||
+                PixelExecExcludesHelpers || LaunchesWithExecMask ||
                 !(_stage is Gen5MslStage.Compute or Gen5MslStage.Pixel or Gen5MslStage.Vertex ||
                     (_stage == Gen5MslStage.Mesh && _waveLaneCount == 32 && Mesh.ThreadsPerThreadgroup <= 32)) ||
                 IsExecKnownFull(instruction.Pc) || !IsLaneLocalAlu(instruction))
