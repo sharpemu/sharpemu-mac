@@ -291,6 +291,9 @@ public sealed class SaveDataMountValidationTests : IDisposable
         param.Clear();
         BinaryPrimitives.WriteInt32LittleEndian(param, UserA);
         BinaryPrimitives.WriteUInt64LittleEndian(param[0x08..], DirNamePtr);
+        // SceSaveDataConvert: +0x10 destination dirName* (null: in place), +0x18 blocks (upstream 3b5896ee4 reads
+        // the full struct and rejects blocks outside 48..16384).
+        BinaryPrimitives.WriteUInt64LittleEndian(param[0x18..], 48);
         Assert.True(_memory.TryWrite(ConvertParam, param));
     }
 
