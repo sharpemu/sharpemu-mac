@@ -120,7 +120,11 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         var request = Request(Sample, bindlessHeap: true, out var snapshot);
         Assert.True(request.UsesBindlessHeap);
         Assert.Single(request.HeapImageByMemoryIndex);
-        Assert.Equal([new BindlessHeapDescriptor(false, TableAddress, Entries * 32, 0)], snapshot.Heaps);
+        // Demand names the program's view (upstream 3b5896ee4, #1210): never 0 for a planned view, compared apart as
+        // upstream's BindlessHeapTests do.
+        Assert.Equal([new BindlessHeapDescriptor(false, TableAddress, Entries * 32, 0)],
+            snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
+        Assert.NotEqual(0ul, snapshot.Heaps[0].Demand);
 
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var layout = shader.ArgumentLayout!;

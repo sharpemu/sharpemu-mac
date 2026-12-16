@@ -140,11 +140,24 @@ public sealed class MetalImagePackedExecutionTests(ITestOutputHelper output)
     [Fact]
     public void PackedLoadOfAnUnsampledFormatFailsMaterialization()
     {
-        // 8 SNORM is not a sampled format here.
+        // 8 SSCALED is not a sampled format.
         var exception = Record.Exception(() => Gen5ImageFixtures.TryCompile(
-            "ImageLoadPck", Gen5ImageFixtures.ImageType2D, out _, out _, unifiedFormat: 2u, dmask: 1));
+            "ImageLoadPck", Gen5ImageFixtures.ImageType2D, out _, out _, unifiedFormat: 4u, dmask: 1));
         Assert.NotNull(exception);
         Assert.Contains("descriptor materialization failed", exception.Message);
+    }
+
+    /// <summary>
+    /// 8 SNORM is a sampled format since upstream 3b5896ee4 (#1210), so a _PCK access to it materializes; its sampled
+    /// view maps codes -128 and -127 to the same -1.0, which no shader arithmetic undoes, and the translator refuses
+    /// the access instead of returning wrong bits.
+    /// </summary>
+    [Fact]
+    public void PackedLoadOfASnormViewIsRefusedByTheTranslator()
+    {
+        Assert.False(Gen5ImageFixtures.TryCompile(
+            "ImageLoadPck", Gen5ImageFixtures.ImageType2D, out _, out var error, unifiedFormat: 2u, dmask: 1));
+        Assert.Contains("cannot be undone exactly", error);
     }
 
     /// <summary>

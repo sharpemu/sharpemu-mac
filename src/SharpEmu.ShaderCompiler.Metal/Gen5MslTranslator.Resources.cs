@@ -2312,7 +2312,8 @@ public static partial class Gen5MslTranslator
                     candidateElements.Add((candidate, (uint)candidateElement));
                 }
 
-                selector = SelectIndirectCandidate(imageInfo, keyMemoryIndex, (uint)candidateElements.Count);
+                selector = SelectIndirectCandidate(imageInfo, IndirectCandidateKey(memoryIndex, keyMemoryIndex, image),
+                    (uint)candidateElements.Count);
                 elements = candidateElements;
                 return true;
             }
@@ -2698,9 +2699,33 @@ public static partial class Gen5MslTranslator
 
         // Searches the sorted key mapping of an indirect table for the captured key; the
         // result is the candidate-local index, candidate 0 when the key is absent or out of range.
-        private string SelectIndirectCandidate(ImageResource imageInfo, int keyMemoryIndex, uint candidateCount)
+        // The key an indirect access looks its candidate up by. A first-lane descriptor that selects between two table
+        // entries (ShaderCompileRequest.AlternateImageSlots, ResourceTracker.FirstLaneImages) has no captured key: the
+        // access compares its eight live descriptor SGPRs with the alternate entry's unmodified table words and takes
+        // key 1 (the alternate candidate) when all match, 0 (the primary) otherwise, as upstream's SPIR-V does. Any
+        // other access reads the key its key load captured, or 0 (candidate 0) without one.
+        private string IndirectCandidateKey(int memoryIndex, int keyMemoryIndex, Gen5ImageControl image)
         {
-            var key = _indirectKeyScratch.TryGetValue(keyMemoryIndex, out var scratch) ? scratch : "0u";
+            if (_request.AlternateImageSlots.TryGetValue(memoryIndex, out var slots))
+            {
+                var matches = slots.Select((slot, word) =>
+                    $"{ScalarExpression(image.ScalarResource + (uint)word)} == {LoadFlattenedWord($"{slot}u")}");
+                return Temp("uint", $"({string.Join(" && ", matches)}) ? 1u : 0u");
+            }
+
+            return _indirectKeyScratch.TryGetValue(keyMemoryIndex, out var scratch) ? scratch : "0u";
+        }
+
+        private string SelectIndirectCandidate(ImageResource imageInfo, string key, uint candidateCount)
+        {
+            if ((imageInfo.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
+            {
+                // An indexed sampled table (ResourceMaterializer.IndexSampledTables): the flattened-table word at the
+                // pointer slot holds where this draw's key map starts, and the map's length varies per draw.
+                var pointer = imageInfo.IndirectMappingOffset & ~DescriptorConstants.IndirectMapPointer;
+                return SearchImageKey(Temp("uint", LoadFlattenedWord($"{pointer}u")), key, candidateCount);
+            }
+
             var mapping = imageInfo.IndirectMappingOffset;
             var count = Temp("uint", LoadFlattenedWord($"{mapping}u"));
             var low = Temp("uint", "0u");
@@ -2723,6 +2748,28 @@ public static partial class Gen5MslTranslator
             // The mapping holds candidate-local indices: the root's candidate list in order.
             var mapped = Temp("uint", LoadFlattenedWord(mappedSlot));
             return Temp("uint", $"{found} && {mapped} < {candidateCount}u ? {mapped} : 0u");
+        }
+
+        // Lower bound in a sorted list of key/candidate pairs at a map the draw places (upstream SearchImageKey): word
+        // `mapping` holds the pair count, the pairs follow. A key with no pair, or a candidate past the list, is
+        // candidate 0 (the missing-key view). The search halves a range the table bounds, so it ends.
+        private string SearchImageKey(string mapping, string key, uint capacity)
+        {
+            var count = Temp("uint", LoadFlattenedWord(mapping));
+            var low = Temp("uint", "0u");
+            var high = Temp("uint", count);
+            Line($"while ({low} < {high})");
+            Line("{");
+            _indent++;
+            var middle = Temp("uint", $"{low} + (({high} - {low}) >> 1u)");
+            var probe = Temp("uint", LoadFlattenedWord($"{mapping} + 1u + ({middle} << 1u)"));
+            Line($"if ({probe} < {key}) {{ {low} = {middle} + 1u; }} else {{ {high} = {middle}; }}");
+            _indent--;
+            Line("}");
+            var inside = Temp("bool", $"{low} < {count}");
+            var pair = Temp("uint", $"{mapping} + 1u + (({inside} ? {low} : 0u) << 1u)");
+            var slot = Temp("uint", LoadFlattenedWord($"{pair} + 1u"));
+            return Temp("uint", $"{inside} && {LoadFlattenedWord(pair)} == {key} && {slot} < {capacity}u ? {slot} : 0u");
         }
 
         // ---- global data share ----

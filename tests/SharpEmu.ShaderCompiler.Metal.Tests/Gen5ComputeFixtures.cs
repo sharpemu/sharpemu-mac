@@ -888,7 +888,7 @@ internal static class Gen5ComputeFixtures
         uint meshPerVertexParameterMask = 0, IReadOnlyList<uint>? vertexInterpolants = null,
         Gen5TessellationLaunch? tessellation = null, bool pixelEarlyDepth = false, bool supportsDrawParameters = false,
         int baseVertexUserData = -1, int startInstanceUserData = -1, bool? graphicsPartialSubgroupLanes = null,
-        bool subgroupArithmetic = false, uint packedParameterMask = 0)
+        bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, userDataBase, UserDataCount,
             excludedUserDataRegisters: excludedUserDataRegisters);
@@ -898,6 +898,7 @@ internal static class Gen5ComputeFixtures
             var snapshot = new ResourceSnapshot();
             if (!ResourceMaterializer.Materialize(plan, runtimeInputs, ref snapshot, ref specialization, out var failure))
                 throw new InvalidOperationException($"Fixture resource resolution failed: {failure}");
+            materializedSnapshot?.Invoke(snapshot);
         }
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(

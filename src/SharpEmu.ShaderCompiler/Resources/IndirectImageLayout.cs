@@ -14,7 +14,11 @@ internal static class IndirectImageLayout
             var root = images[first].IndirectRoot;
             var end = first + 1;
             while (end < images.Count && images[end].IndirectRoot == root) end++;
-            if (root < baseCount && images[(int)root].IndirectRoot == root && NeedsOrdering(images, first, end))
+            // The fork's V#-described tables (BindlessTable, read through a device handle table) pick their variant by
+            // the handle table's variant index (BindlessImageTable.VariantImages), not by a key map: their run keeps
+            // its order, and their root's IndirectMappingOffset names no key map to rewrite.
+            if (root < baseCount && images[(int)root].IndirectRoot == root && !IsBindlessRun(images, first, end) &&
+                NeedsOrdering(images, first, end))
             {
                 var order = Enumerable.Range(first, end - first).OrderBy(i => images[i].Dimension)
                     .ThenBy(i => images[i].EmulatedCompareFunction).ToArray();
@@ -39,6 +43,13 @@ internal static class IndirectImageLayout
             }
             first = end;
         }
+    }
+
+    private static bool IsBindlessRun(List<ImageSpecialization> images, int first, int end)
+    {
+        for (var i = first; i < end; i++)
+            if (images[i].BindlessTable != 0) return true;
+        return false;
     }
 
     private static bool NeedsOrdering(List<ImageSpecialization> images, int first, int end)

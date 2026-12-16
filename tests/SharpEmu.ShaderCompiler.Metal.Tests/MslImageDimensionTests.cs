@@ -229,6 +229,41 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         Assert.Contains("float2(", shader.Source);
     }
 
+    // Twin of upstream Gen5ImageTests.CubeSampleWithGradients_RebasesOnlyTheFaceCoordinates: a cube SAMPLE_D addresses
+    // the face as a 2D-array layer, so only the two face coordinates are rebased (the -1 body bias of every cube
+    // sample) and the gradients are 2D.
+    [Fact]
+    public void CubeGradientSample_RebasesTheFaceCoordinatesAndUsesGradient2d()
+    {
+        var shader = Gen5ImageFixtures.CompileOrThrow("ImageSampleD", Gen5ImageFixtures.ImageTypeCube,
+            stage: SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel);
+        var line = Assert.Single(Lines(shader.Source, ".sample("));
+        Assert.Contains("gradient2d(", line);
+        Assert.DoesNotContain("gradientcube(", shader.Source);
+        Assert.Contains(") - 1.0f", shader.Source);
+        Assert.Contains(">> 3u) << 1u)", shader.Source);
+    }
+
+    // The _CL clamp: with an explicit LOD (a compute stage has no derivatives) the clamp raises the LOD itself, as
+    // upstream's SPIR-V takes FMax(lod, minLod) and drops the MinLod operand; with implicit derivatives it is the
+    // sample's min_lod_clamp.
+    [Theory]
+    [InlineData("ImageSampleCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Compute, false)]
+    [InlineData("ImageSampleCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, true)]
+    [InlineData("ImageSampleDCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Compute, true)]
+    public void AClampWithAnExplicitLodRaisesTheLevelInsteadOfClampingTheSample(string opcode,
+        SharpEmu.ShaderCompiler.Resources.ShaderStage stage, bool samplerClamp)
+    {
+        var shader = Gen5ImageFixtures.CompileOrThrow(opcode, Gen5ImageFixtures.ImageType2D, stage: stage);
+        var line = Assert.Single(Lines(shader.Source, ".sample("));
+        Assert.Equal(samplerClamp, line.Contains("min_lod_clamp(", StringComparison.Ordinal));
+        if (!samplerClamp)
+        {
+            Assert.Contains("level(", line);
+            Assert.Contains("max(", shader.Source);
+        }
+    }
+
     // A volume sample needs gradient3d, not gradient2d.
     [Fact]
     public void VolumeGradientSample_UsesGradient3d()

@@ -240,7 +240,8 @@ internal static partial class MetalNative
         (DeviceTable Elements, DeviceTable Feedback)? heap = null,
         DeviceTable? callFaults = null,
         Func<int, bool>? nullBuffer = null,
-        Func<int, nint>? samplerOfElement = null)
+        Func<int, nint>? samplerOfElement = null,
+        Func<DescriptorBindingKind, int, nint>? textureOfElement = null)
     {
         result = [];
         stepCapHits = 0;
@@ -283,7 +284,8 @@ internal static partial class MetalNative
                         break;
                     case MslArgumentFieldKind.Textures:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
-                            SendULong(textureOfClass?.Invoke(field.Kind) ?? texture, Selector("gpuResourceID")));
+                            SendULong(textureOfElement?.Invoke(field.Kind, element) ?? textureOfClass?.Invoke(field.Kind) ?? texture,
+                                Selector("gpuResourceID")));
                         break;
                     case MslArgumentFieldKind.BindlessImageTables:
                         // One device handle table per slot, in slot order.
@@ -357,6 +359,10 @@ internal static partial class MetalNative
                     .. textureOfClass is null ? Array.Empty<nint>() : layout.Fields
                         .Where(static field => field.FieldKind == MslArgumentFieldKind.Textures)
                         .Select(field => textureOfClass(field.Kind)).Where(static bound => bound != 0).Distinct(),
+                    .. textureOfElement is null ? Array.Empty<nint>() : layout.Fields
+                        .Where(static field => field.FieldKind == MslArgumentFieldKind.Textures)
+                        .SelectMany(field => Enumerable.Range(0, (int)field.Count).Select(element => textureOfElement(field.Kind, element)))
+                        .Where(static bound => bound != 0).Distinct(),
                 ],
                 threadsPerThreadgroup,
                 buffer,
