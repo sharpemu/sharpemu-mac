@@ -110,6 +110,42 @@ internal static partial class MetalV2Presenter
 
     public static bool IsStarted => Volatile.Read(ref _host) is not null;
 
+    internal enum FlipHostAction
+    {
+        Use,
+        Create,
+        Refuse,
+    }
+
+    /// <summary>
+    /// What a video-out flip does about the render host. The host and its worker used to be created only by the first
+    /// GPU submission, so a title that flips CPU-drawn frames before submitting any GPU work (a splash or loading screen,
+    /// the gpuflip synthetic guest) had every flip refused: A marked them presented and nothing reached the window. Once
+    /// the window is started, a flip creates the host as a submission does. With no window, after the window closed, or
+    /// once the session is shutting down, a flip still refuses rather than starting a worker that nothing would stop.
+    /// </summary>
+    internal static FlipHostAction DecideFlipHost(bool hostExists, bool windowStarted, bool closed, bool shutdownRequested) =>
+        hostExists ? FlipHostAction.Use
+        : windowStarted && !closed && !shutdownRequested ? FlipHostAction.Create
+        : FlipHostAction.Refuse;
+
+    /// <summary>The render host a flip queues on (see <see cref="DecideFlipHost"/>), or null when the flip is refused.</summary>
+    public static MetalRenderHost? HostForFlip()
+    {
+        lock (_gate)
+        {
+            switch (DecideFlipHost(_host is not null, _windowStarted, _closed, HostSessionControl.IsShutdownRequested))
+            {
+                case FlipHostAction.Use:
+                    return _host;
+                case FlipHostAction.Refuse:
+                    return null;
+            }
+        }
+
+        return EnsureHost();
+    }
+
     // MTLGPUFamily.Metal3, the family that has the mesh stage.
     private const nint GpuFamilyMetal3 = 5001;
 
