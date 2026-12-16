@@ -31,6 +31,10 @@ internal sealed partial class MetalRenderHost
         public nint Winding;
         public nint DepthClipMode;
         public nint FillMode;
+
+        // The draw's vertex order rewrite (MetalPrimitiveRewrite) and the guest topology it rewrites.
+        public byte Rewrite;
+        public GpuPrimitiveTopology Topology;
         public MtlSize ThreadsPerThreadgroup;
         public bool CullsEverything;
         public PipelineStaticParameters? StaticParameters;
@@ -988,6 +992,8 @@ internal sealed partial class MetalRenderHost
             Winding = parameters.FrontFaceClockwise ? Mtl.WindingClockwise : Mtl.WindingCounterClockwise,
             DepthClipMode = parameters.DepthClipEnable ? Mtl.DepthClipModeClip : Mtl.DepthClipModeClamp,
             FillMode = FillModeOf(parameters.PolygonMode),
+            Rewrite = PrimitiveRewriteOf(parameters, mesh is not null || compiled.RectangleStates is not null),
+            Topology = parameters.Topology,
             StaticParameters = parameters,
             HasDepth = depthFormatOf(description) != MtlFormat.Invalid,
             HasStencil = description.Rendering.StencilFormat != GpuFormat.Undefined,

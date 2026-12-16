@@ -1972,6 +1972,14 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        if (RewritesDraw(entry) &&
+            DrawRewritten(entry, indexed: false, vertexCount, instanceCount, firstVertex, 0, firstInstance))
+        {
+            CountDraw(started);
+            ProfileWork(entry, "draw-rewritten", WorkShape.Vertices(vertexCount, instanceCount));
+            return;
+        }
+
         var passes = FacePassCount(entry);
         for (var pass = 0; pass < passes; pass++)
         {
@@ -2029,6 +2037,14 @@ internal sealed partial class MetalRenderHost
             DrawRectangles(entry, indexCount, instanceCount, firstInstance, indexed: true, 0, firstIndex, vertexOffset);
             CountDraw(started);
             ProfileWork(entry, "draw-indexed-rectangles", WorkShape.Indices(indexCount, instanceCount));
+            return;
+        }
+
+        if (RewritesDraw(entry) &&
+            DrawRewritten(entry, indexed: true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance))
+        {
+            CountDraw(started);
+            ProfileWork(entry, "draw-indexed-rewritten", WorkShape.Indices(indexCount, instanceCount));
             return;
         }
 
@@ -2091,6 +2107,11 @@ internal sealed partial class MetalRenderHost
             CountDraw(started);
             ProfileWork(entry, "draw-rectangles-indirect", "indirect");
             return;
+        }
+
+        if (RewritesDraw(entry))
+        {
+            NoteUnrewrittenIndirectDraw(entry);
         }
 
         var passes = FacePassCount(entry);
@@ -2219,6 +2240,11 @@ internal sealed partial class MetalRenderHost
             CountDraw(started);
             ProfileWork(entry, "draw-indexed-rect-indirect", "indirect");
             return;
+        }
+
+        if (RewritesDraw(entry))
+        {
+            NoteUnrewrittenIndirectDraw(entry);
         }
 
         if (MetalV2Diagnostics.ForcedIndirectInstances(entry.VertexHash) is { } forced && TryForceIndirectDraw(entry, forced))
