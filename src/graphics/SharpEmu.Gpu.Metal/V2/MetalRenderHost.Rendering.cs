@@ -602,6 +602,7 @@ internal sealed partial class MetalRenderHost
             state.ColorAttachmentCount != _renderingState.ColorAttachmentCount ||
             state.Width != _renderingState.Width || state.Height != _renderingState.Height ||
             state.Layers != _renderingState.Layers || state.Samples != _renderingState.Samples ||
+            state.SubstitutedColorSamples != _renderingState.SubstitutedColorSamples ||
             _attachmentCount != _passAttachmentCount)
         {
             return false;
@@ -662,7 +663,8 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            var discard = hasNext
+            // A mixed-sample pass's attachments are temporaries the pass's end still reads.
+            var discard = MixedColorActive ? false : hasNext
                 ? NextPassClearsColorAttachment(in next, index)
                 : index < MaxColorAttachments && NotedClearCoversAttachment(
                     _passTextures[index],
@@ -988,13 +990,15 @@ internal sealed partial class MetalRenderHost
 
         // A draw into the set a union pass was opened for, before any into the larger set,
         // continues it as it would have continued that set's own pass (MetalRenderHost.UnionPass.cs).
-        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && scratchMask == 0 &&
+        // A pass drawn through mixed-sample colour temporaries (MetalRenderHost.MixedSampleColor.cs) is never joined.
+        var mixedColor = state.SubstitutedColorSamples != 0 || (_renderingActive && _renderingState.SubstitutedColorSamples != 0);
+        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && scratchMask == 0 && !mixedColor &&
             _passScratchMask == 0 && !_imageCache.HasDeferredRefreshes && ContinueUnionPass(in state, upcoming))
         {
             return;
         }
 
-        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 &&
+        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && !mixedColor &&
             scratchMask == 0 && _passScratchMask == 0 &&
             !_imageCache.HasDeferredRefreshes && (TryJoinDepthOnly(in state, upcoming) || TryJoinColorSubset(in state, upcoming)))
         {
@@ -1052,7 +1056,10 @@ internal sealed partial class MetalRenderHost
         // A pass whose set was last followed by a larger one opens with the larger one
         // (MetalRenderHost.UnionPass.cs); the draw is drawn with a variant that leaves the extra
         // attachments alone, and the arrays describe them while the pass is made.
-        var union = PlanUnionPass(in state, upcoming, scratchMask, launch is not null, out var unionState, out var unionVariant);
+        RenderingState unionState = default;
+        MetalPipelineEntry? unionVariant = null;
+        var union = state.SubstitutedColorSamples != 0 ? null
+            : PlanUnionPass(in state, upcoming, scratchMask, launch is not null, out unionState, out unionVariant);
         var ownAttachments = (int)state.ColorAttachmentCount;
         var opening = state;
         if (union is not null)
@@ -1080,6 +1087,11 @@ internal sealed partial class MetalRenderHost
                 attachedDepth.HasDepth && attachedDepth.DepthClear, attachedDepth.HasStencil && attachedDepth.StencilClear,
                 ref depthLevel, ref depthSlice)
             : 0;
+        if (opening.SubstitutedColorSamples != 0)
+        {
+            BeginMixedColor(commandBuffer, in opening);
+        }
+
         var descriptor = MetalNative.Send(
             MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
             MetalNative.Selector("init"));
@@ -1140,6 +1152,16 @@ internal sealed partial class MetalRenderHost
                         slot,
                         SelSetClearColor,
                         attachment.IsClear ? ClearColorOf(in attachment) : _overrideClearColor[index]);
+                }
+
+                if (MixedColorActive)
+                {
+                    // Drawn into the temporary, which holds the real texel (cleared first) in every sample.
+                    MetalNative.SendVoid(slot, SelSetTexture, _mixedColorTemporary[index]);
+                    MetalV2Native.SendVoidValue(slot, SelSetLevel, 0);
+                    MetalV2Native.SendVoidValue(slot, SelSetSlice, 0);
+                    MetalV2Native.SendVoidValue(slot, SelSetDepthPlane, 0);
+                    MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionLoad);
                 }
             }
 
@@ -1395,6 +1417,7 @@ internal sealed partial class MetalRenderHost
             PassProfileClose();
         }
 
+        FinishMixedColor();
         FinishMixedDepth();
         FinishUnionPass();
         _renderingActive = false;

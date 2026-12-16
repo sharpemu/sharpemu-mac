@@ -22,7 +22,7 @@ internal sealed partial class MetalImageTransfer
             target.BytesPerBlock != source.BytesPerBlock || target.Samples != 1 || source.Samples != 1)
             return false;
         if (source.Data.Address == target.Data.Address && source.Data.Size == target.Data.Size &&
-            SameTransferGrid(source, target) && source.TileMode == target.TileMode && source.Pitch == target.Pitch)
+            SameTransferGrid(source, target) && source.SameTiling(in target) && source.Pitch == target.Pitch)
             return true;
         var from = PlanFor(source);
         var to = PlanFor(target);
@@ -72,7 +72,7 @@ internal sealed partial class MetalImageTransfer
         // targets: do not add shader-write/view usage just to make a transfer cheaper.
         if (!source.Swap && !target.Swap && source.ElementBytes == target.ElementBytes &&
             SameTransferGrid(sourceDescription, targetDescription) &&
-            sourceDescription.TileMode == targetDescription.TileMode &&
+            sourceDescription.SameTiling(in targetDescription) &&
             sourceDescription.Pitch == targetDescription.Pitch &&
             sourceDescription.MipLayout[0].Equals(targetDescription.MipLayout[0]))
         {

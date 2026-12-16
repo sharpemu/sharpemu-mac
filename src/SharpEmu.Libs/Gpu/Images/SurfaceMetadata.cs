@@ -62,14 +62,15 @@ public sealed class SurfaceMetadata
         }
     }
 
-    internal uint StaleMask => _staleMask;
+    // Public, as SliceCount: the Metal image cache (src/graphics/SharpEmu.Gpu.Metal, MetalImageCache.Htile.cs) keeps them too.
+    public uint StaleMask => _staleMask;
 
-    internal void MarkSliceStale(uint slice)
+    public void MarkSliceStale(uint slice)
     {
         if (slice < 32) _staleMask |= 1u << (int)slice;
     }
 
-    internal void ClearStale(uint mask) => _staleMask &= ~mask;
+    public void ClearStale(uint mask) => _staleMask &= ~mask;
 
     public uint FillValue = 0xffffffff;
     public ulong FillSize;
