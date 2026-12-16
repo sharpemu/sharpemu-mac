@@ -75,6 +75,9 @@ internal sealed class MetalCompileThread
     public bool Join(TimeSpan timeout) =>
         _native?.Join((int)timeout.TotalMilliseconds) ?? _managed?.Join(timeout) ?? true;
 
+    /// <summary>Waits up to <paramref name="timeout"/> for the body to return; reports the thread if it has not.</summary>
+    public bool JoinOrReport(TimeSpan timeout) => IsCurrentThread || HostThreadLifetime.JoinOrReport(_name, Join, timeout);
+
     public void Join()
     {
         if (_native is not null)
@@ -94,6 +97,8 @@ internal sealed class MetalCompileThread
 
     private void Run()
     {
+        // Counted while it runs, so a test sees whether its owner ended it.
+        using var scope = HostThreadLifetime.Enter(_name);
         ReportClass();
         _body();
     }

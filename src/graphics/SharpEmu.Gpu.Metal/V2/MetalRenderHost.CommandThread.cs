@@ -179,13 +179,33 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    /// <summary>
+    /// The worker's shutdown of the stream (MetalV2Presenter.Shutdown, and Dispose for a host nobody shut down):
+    /// no new submissions, the queued ones discarded, then the command thread ended with the items it already
+    /// handed over run (StopCommandThread).
+    /// </summary>
+    internal void ShutdownCommandStream()
+    {
+        if (_commandStream is { } stream)
+        {
+            stream.StopAccepting();
+            stream.DiscardAll();
+        }
+
+        StopCommandThread();
+    }
+
+    private bool _commandThreadStopped;
+
     /// <summary>Ends the command thread, running its items until it has.</summary>
     internal void StopCommandThread()
     {
-        if (_commandThread is not { } thread)
+        if (_commandThread is not { } thread || _commandThreadStopped)
         {
             return;
         }
+
+        _commandThreadStopped = true;
 
         try
         {

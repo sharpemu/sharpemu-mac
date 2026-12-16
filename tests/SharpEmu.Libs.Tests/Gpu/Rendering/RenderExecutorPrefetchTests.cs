@@ -29,6 +29,22 @@ public sealed class RenderExecutorPrefetchTests : IDisposable
         public bool IsStillCurrent(object assumptions) => ReferenceEquals(this, assumptions) && current;
     }
 
+    // The render host releases what the resolvers read right after it disposes the prefetch (MetalRenderHost.Dispose):
+    // Dispose returns once they have ended, not merely told to. A second Dispose is harmless.
+    [Fact]
+    public void DisposeReturnsOnceTheResolverThreadsHaveEnded()
+    {
+        var prefetch = new ParallelProgramPrefetch(_executor, _host, new ConcurrentHost(true));
+        prefetch.Current = prefetch.Submit(Banks(PrimitiveTriangleStrip).Snapshot(), indexed: false);
+        prefetch.WaitIdle();
+        Assert.False(prefetch.ResolversEnded);
+
+        prefetch.Dispose();
+
+        Assert.True(prefetch.ResolversEnded);
+        prefetch.Dispose();
+    }
+
     [Theory]
     [InlineData(false, false, true, true)]
     [InlineData(true, true, true, true)]

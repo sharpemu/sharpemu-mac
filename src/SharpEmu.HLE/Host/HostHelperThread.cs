@@ -22,11 +22,15 @@ public sealed class HostHelperThread
     private readonly HostQosThread? _native;
     private readonly Thread? _managed;
 
-    private HostHelperThread(HostQosThread? native, Thread? managed)
+    private HostHelperThread(string name, HostQosThread? native, Thread? managed)
     {
+        Name = name;
         _native = native;
         _managed = managed;
     }
+
+    /// <summary>The name it was started with.</summary>
+    public string Name { get; }
 
     /// <summary>Whether the thread runs at the class it asked for.</summary>
     public bool HasQos => _native is not null;
@@ -37,17 +41,22 @@ public sealed class HostHelperThread
     public bool Join(TimeSpan timeout) =>
         _native?.Join((int)Math.Min(timeout.TotalMilliseconds, int.MaxValue)) ?? _managed!.Join(timeout);
 
+    /// <summary>Waits up to <paramref name="timeout"/> for the body to return; reports the thread if it has not.</summary>
+    public bool JoinOrReport(TimeSpan timeout) => IsCurrentThread || HostThreadLifetime.JoinOrReport(Name, Join, timeout);
+
     public static HostHelperThread Start(string name, int stackBytes, Action body,
         HostThreadQos qos = HostThreadQos.UserInteractive)
     {
         ArgumentNullException.ThrowIfNull(body);
+        // Counted while it runs (HostThreadLifetime), so a test sees whether its owner ended it.
+        body = HostThreadLifetime.Tracked(name, body);
         if (QosEnabled && HostQosThread.TryStart(name, qos, stackBytes, body, out _) is { } native)
         {
-            return new HostHelperThread(native, null);
+            return new HostHelperThread(name, native, null);
         }
 
         var managed = new Thread(() => body(), stackBytes) { IsBackground = true, Name = name };
         managed.Start();
-        return new HostHelperThread(null, managed);
+        return new HostHelperThread(name, null, managed);
     }
 }

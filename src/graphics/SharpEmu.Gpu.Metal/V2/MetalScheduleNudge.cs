@@ -28,12 +28,14 @@ internal sealed class MetalScheduleNudge : IDisposable
     private readonly BlockingCollection<nint> _buffers = new(new ConcurrentQueue<nint>());
     private readonly Thread _thread;
 
+    internal const string ThreadName = "SharpEmu Metal v2 schedule nudge";
+
     public MetalScheduleNudge()
     {
-        _thread = new Thread(Run)
+        _thread = new Thread(SharpEmu.HLE.Host.HostThreadLifetime.Tracked(ThreadName, Run).Invoke)
         {
             IsBackground = true,
-            Name = "SharpEmu Metal v2 schedule nudge",
+            Name = ThreadName,
         };
         _thread.Start();
     }
@@ -73,6 +75,6 @@ internal sealed class MetalScheduleNudge : IDisposable
     public void Dispose()
     {
         _buffers.CompleteAdding();
-        _ = _thread.Join(TimeSpan.FromSeconds(1));
+        _ = SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(ThreadName, _thread.Join, TimeSpan.FromSeconds(1));
     }
 }

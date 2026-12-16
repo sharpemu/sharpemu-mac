@@ -530,9 +530,7 @@ internal static partial class MetalV2Presenter
         using var pool = MetalAutoreleasePool.Enter();
         try
         {
-            host.CommandStream.StopAccepting();
-            host.CommandStream.DiscardAll();
-            host.StopCommandThread();
+            host.ShutdownCommandStream();
         }
         catch (Exception exception)
         {
