@@ -172,6 +172,8 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
             host.Completions.RecordFinished(failed.Value, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory");
         };
 
+        // A later submission with work of its own: an empty flush would wait for the failed one.
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label + 0x100, 0x5678));
         host.FlushAndWaitForGpu();
         for (var poll = 0; poll < 4 && !recorded; poll++) host.PollGpuCompletions();
         Assert.True(recorded, "The seam never ran with the failed serial passed.");
@@ -193,6 +195,7 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         var failed = InjectOneFailure(host);
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label, 0x1234));
         host.FlushCommandBuffer();
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label + 0x100, 0x5678));
         host.FlushAndWaitForGpu();
         for (var poll = 0; poll < 4; poll++) host.PollGpuCompletions();
         Assert.Equal(0UL, rig.Backing.Read64(Label));
