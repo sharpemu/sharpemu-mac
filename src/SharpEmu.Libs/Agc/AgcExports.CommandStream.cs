@@ -524,13 +524,13 @@ public static partial class AgcExports
                     using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DeferredDrawTranslation);
                     var executing = _executing;
                     _executing = draw.State;
-                    var arguments = EnterArgumentWindow(draw.Arguments);
                     RecordKnownColorTargets(draw.State, draw.Banks);
                     if (_parallel is not null)
                     {
                         _parallel.Current = draw.Job;
                     }
 
+                    var arguments = EnterArgumentWindow(draw.Arguments);
                     try
                     {
                         RunExecutorDraw(draw.SubmitId, draw.State, draw.Banks, draw.Indexed, draw.IndexedArguments, draw.AutoArguments,
@@ -553,12 +553,12 @@ public static partial class AgcExports
                     using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DeferredDispatchTranslation);
                     var executing = _executing;
                     _executing = dispatch.State;
-                    var arguments = EnterArgumentWindow(dispatch.Arguments);
                     if (_parallel is not null)
                     {
                         _parallel.Current = dispatch.Job;
                     }
 
+                    var arguments = EnterArgumentWindow(dispatch.Arguments);
                     try
                     {
                         ExecuteDispatch(_executor!, dispatch.SubmitId, dispatch.Banks, dispatch.GroupsX, dispatch.GroupsY, dispatch.GroupsZ,
@@ -751,12 +751,12 @@ public static partial class AgcExports
                 _current = state;
                 state.CurrentVertexSnapshot = pending.VertexSnapshot;
                 state.CurrentIndexSnapshot = pending.IndexSnapshot;
-                var arguments = EnterArgumentWindow(pending.Arguments);
                 if (_parallel is not null)
                 {
                     _parallel.Current = pending.Job;
                 }
 
+                var arguments = EnterArgumentWindow(pending.Arguments);
                 try
                 {
                     RunExecutorDraw(pending.SubmitId, state, pending.Banks, pending.Indexed, pending.IndexedArguments, pending.AutoArguments,
