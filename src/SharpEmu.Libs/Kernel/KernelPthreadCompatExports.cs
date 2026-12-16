@@ -976,7 +976,11 @@ public static class KernelPthreadCompatExports
 
         // A CLOCK_MONOTONIC abstime is on the guest clock, which a GuestClockHold stops; CLOCK_REALTIME keeps
         // its host deadline (KernelWaitDeadline.Absolute returns no guest deadline for it).
-        var guestDeadline = KernelWaitDeadline.Absolute(clockId, seconds, nanoseconds, out _);
+        // A negative tv_sec is a time already past: KernelWaitDeadline.Absolute reads tv_sec as unsigned, which would
+        // turn it into a guest deadline that never comes once a hold overlapped the wait.
+        var guestDeadline = seconds < 0
+            ? KernelWaitDeadline.Absolute(clockId, 0, 0, out _)
+            : KernelWaitDeadline.Absolute(clockId, seconds, nanoseconds, out _);
         KernelRuntimeCompatExports.GetClockTime(clockId, out var nowSeconds, out var nowNanoseconds);
         var deadline = GuestTime.DeadlineFromRelativeNanoseconds(seconds - nowSeconds, nanoseconds - nowNanoseconds);
         return PthreadCondWaitCore(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], deadline, posixErrors: true, guestDeadline);
@@ -2621,7 +2625,7 @@ public static class KernelPthreadCompatExports
                         if (remaining <= 0)
                         {
                             // Past the host deadline: a wait a GuestClockHold overlapped waits for the guest
-                            // time still owed, re-checked at least every millisecond while the clock is held.
+                            // time still owed, re-checked after that long (at most a slice) while the clock is held.
                             remaining = waiter.Deadline.OverlappedHold ? waiter.Deadline.RemainingTicks : 0;
                             if (remaining <= 0)
                             {

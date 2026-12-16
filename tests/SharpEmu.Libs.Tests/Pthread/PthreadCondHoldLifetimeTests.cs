@@ -151,6 +151,53 @@ public sealed class PthreadCondHoldLifetimeTests
         }
     }
 
+    [Fact]
+    public async Task MonotonicAbstimeWithANegativeSecondTimesOutDuringAHold()
+    {
+        const ulong address = 0x4_0100_0000;
+        const ulong cond = address + 0x200, mutex = address + 0x300, deadline = address + 0x400;
+        var memory = new FakeCpuMemory(address, 0x4000);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        Init(ctx, cond, mutex);
+        GuestClockHold.Pause();
+        try
+        {
+            // A host-thread wait: the hold overlaps it from the start, and a time already past owes no guest time.
+            var waiting = Task.Run(() =>
+            {
+                var waitCtx = new CpuContext(memory, Generation.Gen5);
+                var thread = GuestThreadExecution.EnterGuestThread(0x745);
+                try
+                {
+                    waitCtx[CpuRegister.Rdi] = mutex;
+                    Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadMutexLock(waitCtx));
+                    Assert.True(waitCtx.TryWriteUInt64(deadline, unchecked((ulong)-1L)));
+                    Assert.True(waitCtx.TryWriteUInt64(deadline + 8, 0));
+                    waitCtx[CpuRegister.Rdi] = cond;
+                    waitCtx[CpuRegister.Rsi] = mutex;
+                    waitCtx[CpuRegister.Rdx] = deadline;
+                    var result = KernelPthreadCompatExports.PosixPthreadCondTimedwait(waitCtx);
+                    waitCtx[CpuRegister.Rdi] = mutex;
+                    Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadMutexUnlock(waitCtx));
+                    return result;
+                }
+                finally
+                {
+                    GuestThreadExecution.RestoreGuestThread(thread);
+                }
+            });
+            Assert.Equal(60, await waiting.WaitAsync(Limit));
+        }
+        finally
+        {
+            GuestClockHold.Resume();
+            ctx[CpuRegister.Rdi] = cond;
+            KernelPthreadCompatExports.PosixPthreadCondDestroy(ctx);
+            ctx[CpuRegister.Rdi] = mutex;
+            KernelPthreadCompatExports.PosixPthreadMutexDestroy(ctx);
+        }
+    }
+
     [Theory]
     [InlineData(long.MaxValue / 2, 250, 250)]
     [InlineData(long.MaxValue, 250, 250)]

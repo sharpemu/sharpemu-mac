@@ -18,7 +18,9 @@ internal interface IEqueueTimerScheduler
 {
     /// <summary>
     /// Runs <paramref name="callback"/> once at or after
-    /// <paramref name="dueTimestamp"/>; disposing the result cancels it.
+    /// <paramref name="dueTimestamp"/>; disposing the result cancels it. Never runs
+    /// the callback inline, even for a past deadline: the HR timer re-arm schedules
+    /// under _eventQueueGate, which must stay a leaf lock.
     /// </summary>
     IDisposable Schedule(long dueTimestamp, Action<object?> callback, object? state);
 }
