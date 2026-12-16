@@ -124,6 +124,8 @@ internal sealed class SplitInputWindow : IInputWindowSink
     internal long SettingsApplied;
     internal long SettingsRejected;
     internal long CaptureRejected;
+    internal long CaptureWantedTaken;
+    internal long CaptureReleasedTaken;
 
     // B's MouseLook is not read by anything: the guest process owns the pad. Its settings are applied there.
     public void Attach()
@@ -285,6 +287,7 @@ internal sealed class SplitInputWindow : IInputWindowSink
         }
 
         _gameWants = width == 1;
+        Interlocked.Increment(ref width == 1 ? ref CaptureWantedTaken : ref CaptureReleasedTaken);
     }
 
     /// <summary>

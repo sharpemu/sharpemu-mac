@@ -97,15 +97,20 @@ public sealed class SplitInputTests
     }
 
     [MacOSFact]
-    public void AWishWaitingOnAFullRingHoldsNoOtherCallerAndTheNewestWishArrivesLast()
+    public void AWishWaitingOnAFullRingHoldsNoOtherCallerReachesBAndTheNewestWishArrivesLast()
     {
         using var split = new InProcessSplit();
         var input = split.Session.Input;
+        var sink = split.Host.InputWindowSink;
         try
         {
             LiveInputSettings.Apply(Settings(immersiveMouse: false), sendToLauncher: false);
             HostWindowInput.SetFocused(true);
             input.Start();
+            // Start sends the first wish (released); count from after it.
+            Fence(split);
+            var wanted = Interlocked.Read(ref sink.CaptureWantedTaken);
+            var released = Interlocked.Read(ref sink.CaptureReleasedTaken);
 
             Thread first;
             // Holding the ring writer's gate is what a full ring looks like to a writer: its write waits.
@@ -115,24 +120,27 @@ public sealed class SplitInputTests
                 first = StartThread(input.Poll);
                 Wait.Until(() => IsWaiting(first), "the wish's write waiting on the ring");
 
-                // The menu thread's next poll, the capture state and Stop's lock are not held up by that write.
-                LiveInputSettings.Apply(Settings(immersiveMouse: false), sendToLauncher: false);
+                // The menu thread's next polls, the capture state and Stop's lock are not held up by that write. The
+                // wishes made meanwhile (off, on, off) are superseded by the newest, which the writer sends next.
                 var second = StartThread(() =>
                 {
-                    input.Poll();
-                    _ = input.Captured;
+                    foreach (var immersive in new[] { false, true, false })
+                    {
+                        LiveInputSettings.Apply(Settings(immersiveMouse: immersive), sendToLauncher: false);
+                        input.Poll();
+                        _ = input.Captured;
+                    }
                 });
-                Wait.Until(() => !second.IsAlive, "a second poll while the first write waits");
+                Wait.Until(() => !second.IsAlive, "more polls while the first write waits");
             }
 
             first.Join();
-            // B reads its ring in order: once a later record is applied, every wish before it was too.
-            var applied = Interlocked.Read(ref split.Host.InputWindowSink.SettingsApplied);
-            input.SendSettings(LiveInputSettings.Current);
-            Wait.Until(
-                () => Interlocked.Read(ref split.Host.InputWindowSink.SettingsApplied) == applied + 1,
-                "a record after the wishes");
-            Assert.False(split.Host.InputWindowSink.GameWantsCapture);
+            Fence(split);
+            // The wish taken for the waiting write reached B (one "wanted"), then the newest (one "released"); the
+            // wishes made while it waited were not written one by one.
+            Assert.Equal(wanted + 1, Interlocked.Read(ref sink.CaptureWantedTaken));
+            Assert.Equal(released + 1, Interlocked.Read(ref sink.CaptureReleasedTaken));
+            Assert.False(sink.GameWantsCapture);
         }
         finally
         {
@@ -198,6 +206,15 @@ public sealed class SplitInputTests
             LiveInputSettings.SetActiveController(null, null);
             LiveInputSettings.Apply(new InputSettings(), sendToLauncher: false);
         }
+    }
+
+    // B reads its ring in order: once a settings record written after them is applied, every record before it was too.
+    private static void Fence(InProcessSplit split)
+    {
+        var sink = split.Host.InputWindowSink;
+        var applied = Interlocked.Read(ref sink.SettingsApplied);
+        split.Session.Input.SendSettings(LiveInputSettings.Current);
+        Wait.Until(() => Interlocked.Read(ref sink.SettingsApplied) == applied + 1, "a record after the earlier ones");
     }
 
     private static Thread StartThread(Action action)

@@ -91,8 +91,9 @@ internal sealed class SplitInput
     /// The wish is written after <c>_gate</c> is released: a full ring holds its writer for up to
     /// <see cref="SplitWriter.TimeoutNanoseconds"/>, and Stop, the capture state and the other thread's poll must not
     /// wait for that. One caller at a time writes (<c>_sending</c>), taking the newest wish under the lock before each
-    /// write; a caller that finds a write in progress leaves its wish to that writer, which sends it next. So the wishes
-    /// reach B in the order they were made and the last one B reads is the newest.
+    /// write; a caller that finds a write in progress leaves its wish to that writer, which sends it next. So a wish taken
+    /// for a write reaches B, wishes made while that write waits are superseded by the newest of them (only a change from
+    /// the last wish sent is written), and the last one B reads is the newest.
     /// </remarks>
     public void Poll()
     {
