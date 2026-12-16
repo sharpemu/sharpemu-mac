@@ -3069,6 +3069,11 @@ internal sealed partial class MetalRenderHost :
             // Descriptors the binary archive refused since the start (each logged once as
             // "could not be archived"): a field Metal validates there but not at creation.
             $"archive_refused={MetalBinaryArchive.AddsRefused} " +
+            // Segment writes the archiver failed whole, by how they were saved, and what was not.
+            $"segments_rewritten_fresh={MetalBinaryArchive.CurrentSegmentRecovery.RewrittenFresh} " +
+            $"segments_written_in_pieces={MetalBinaryArchive.CurrentSegmentRecovery.WrittenInPieces} " +
+            $"segments_lost={MetalBinaryArchive.CurrentSegmentRecovery.SegmentsLost} " +
+            $"pipelines_lost={MetalBinaryArchive.CurrentSegmentRecovery.PipelinesLost} " +
             // Draws left out while their pipeline compiled, pipelines the worker waited for
             // (a miss it compiled itself, or a draw that could not be left out), and compiles
             // queued or running on the compiler threads now.
