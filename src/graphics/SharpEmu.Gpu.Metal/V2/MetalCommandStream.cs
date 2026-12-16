@@ -1302,15 +1302,17 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// after it, not only the ones before it. A store the command processor makes and a
     /// later draw then reads on the GPU - a WRITE_DATA into a buffer a shader reads - is
     /// read before the bytes land, and a shader store to those bytes is overwritten by them.
-    /// The render-pass deferral has always accepted this for draws: nothing checks the
-    /// copy's destination against what the pass binds. A compute encoder stays open over
+    /// So a draw or dispatch that binds a copy's bytes - a buffer, indirect arguments, a
+    /// texture over the guest window - ends the open encoder first (OrderAfterDeferredCopies,
+    /// MetalImageCache.OrderWindowViewAfterHeldWrites). A compute encoder stays open over
     /// copies too, because the encoder split it avoids is the frame's largest GPU cost, but
     /// a dispatch that binds a copy's bytes ends it first (OrderAfterDeferredCopies): a
     /// compute queue writes a table and dispatches over it at once, and GTA V's bounds
     /// pass atomically updates the bytes its WRITE_DATA has just initialised. What reads the
     /// bytes at parse time is not affected (MetalPendingWriteOverlay), nor is an image made
     /// from them: the write invalidates it, and the upload that replaces it is a transfer,
-    /// which ends the encoder and lands the copies first.
+    /// which ends the encoder and lands the copies first (a window view, which has no upload,
+    /// lands them at its bind).
     /// SHARPEMU_METAL_V2_DEFER_COMPUTE_COPIES=0 ends the compute encoder for every copy again.
     /// </remarks>
     private ulong EncodeOrderedCopy(
@@ -2670,17 +2672,19 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     /// <summary>
-    /// A dispatch about to bind these guest bytes runs after the command-processor writes
-    /// recorded before it: one still waiting for the open compute encoder to end would land
-    /// after the dispatch instead, so the encoder ends here and the copies are encoded at
-    /// that boundary. Draws need nothing here; beginning a pass ends the compute encoder.
+    /// A draw or dispatch about to bind these guest bytes runs after the command-processor
+    /// writes recorded before it: one still waiting for the open encoder to end - a compute
+    /// encoder, or a render pass the draw itself records into - would land after the work
+    /// instead, so the encoder ends here and the copies are encoded at that boundary.
     /// </summary>
     internal void OrderAfterDeferredCopies(ulong address, ulong size, LabelLandCause cause = LabelLandCause.Other)
     {
         // A fill the open pass holds is ordered the same way (MetalRenderHost.DeferredFills.cs).
         LandDeferredFillsOver(address, size);
         _labelTouchClass = -1;
-        if (_deferredLabelCopies.Count == 0 || (_computeEncoder == 0 && !LabelsAtCommit) ||
+        // Held for the open render pass too (SHARPEMU_METAL_V2_LABELS_AT_COMMIT=0): a draw of that pass that reads the bytes
+        // (a buffer binding, indirect arguments, a texture over the guest window) ran before the copy.
+        if (_deferredLabelCopies.Count == 0 || (_computeEncoder == 0 && _renderEncoder == 0 && !LabelsAtCommit) ||
             (size != ulong.MaxValue && !DeferredLabelCopiesTouch(address, size)))
         {
             return;
