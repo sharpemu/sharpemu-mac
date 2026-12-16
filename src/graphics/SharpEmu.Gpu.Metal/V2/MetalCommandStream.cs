@@ -2927,6 +2927,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     /// <summary>
+    /// Whether a binding over a held copy's bytes lands it first (OrderAfterDeferredCopies): held to
+    /// the commit, or held for an open compute encoder or render pass the work records into. With
+    /// no encoder open and copies held to an encoder boundary, the next encoder lands them before
+    /// any work. The read-binding memo refuses a hit exactly where this holds, so a hit never
+    /// skips a landing the full path makes.
+    /// </summary>
+    internal bool HeldCopiesOrderBeforeBinds => _computeEncoder != 0 || _renderEncoder != 0 || LabelsAtCommit;
+
+    /// <summary>
     /// A draw or dispatch about to bind these guest bytes runs after the command-processor
     /// writes recorded before it: one still waiting for the open encoder to end - a compute
     /// encoder, or a render pass the draw itself records into - would land after the work
@@ -2939,7 +2948,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         _labelTouchClass = -1;
         // Held for the open render pass too (SHARPEMU_METAL_V2_LABELS_AT_COMMIT=0): a draw of that pass that reads the bytes
         // (a buffer binding, indirect arguments, a texture over the guest window) ran before the copy.
-        if (_deferredLabelCopies.Count == 0 || (_computeEncoder == 0 && _renderEncoder == 0 && !LabelsAtCommit) ||
+        if (_deferredLabelCopies.Count == 0 || !HeldCopiesOrderBeforeBinds ||
             (size != ulong.MaxValue && !DeferredLabelCopiesTouch(address, size)))
         {
             return;
