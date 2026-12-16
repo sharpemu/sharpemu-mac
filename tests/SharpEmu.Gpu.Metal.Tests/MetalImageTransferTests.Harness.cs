@@ -196,16 +196,19 @@ internal static class MetalTileOracle
                         elementY = y % block.BlockHeight;
                     }
 
+                    // A thin kind folds the surface layer into its block XOR; a thick kind's z bits above its block
+                    // come from the slab the transfer starts at (SurfaceZ, a whole number of blocks deep) plus its own.
                     var elementZ = (z + transfer.SurfaceZ) % block.BlockDepth;
+                    var xorZ = thin ? transfer.SurfaceZ : (z + transfer.SurfaceZ) / block.BlockDepth;
                     if (!TileGeometry.TryGetBlockOffset(block, elementX, elementY, elementZ, out var offset) ||
-                        !TileGeometry.TryGetBlockXor(block, blockX, blockY, thin ? transfer.SurfaceZ : blockZ, out var blockXor))
+                        !TileGeometry.TryGetBlockXor(block, blockX, blockY, xorZ, out var blockXor))
                     {
                         throw new InvalidOperationException(
                             $"No block offset for {transfer.Kind}/{transfer.BytesPerElement} at ({elementX},{elementY},{elementZ}).");
                     }
 
                     var blockIndex = transfer.Tail ? 0 : blockZ * columns * rows + blockY * columns + blockX;
-                    var tiledIndex = (int)(transfer.TiledOffset + blockIndex * (ulong)block.BlockSize + (offset ^ blockXor));
+                    var tiledIndex = (int)(transfer.TiledOffset + blockIndex * (ulong)block.BlockSize + (offset ^ blockXor ^ transfer.PipeBankXor));
                     var linearIndex = (int)(transfer.LinearOffset + z * sliceBytes + y * pitchBytes + x * transfer.BytesPerElement);
                     if (toTiled)
                     {
@@ -252,7 +255,11 @@ internal static class MetalTilerCases
         Blocks,
         Tail,
         Layered,
+        PipeBank,
     }
+
+    public static bool IsXorKind(TileBlockKind kind) =>
+        kind is TileBlockKind.Display4KBXor or TileBlockKind.Display64KBXor or TileBlockKind.Standard4KBXor or TileBlockKind.Standard4KB3DXor;
 
     private static uint AlignUp(uint value, uint alignment) => (value + alignment - 1) / alignment * alignment;
 
@@ -286,7 +293,8 @@ internal static class MetalTilerCases
                 transfer.Tail = true;
                 break;
             case Shape.Layered:
-                if (kind is not (TileBlockKind.RenderTarget64KB or TileBlockKind.Depth64KB or TileBlockKind.RenderTarget64KBGen5))
+                if (kind is not (TileBlockKind.RenderTarget64KB or TileBlockKind.Depth64KB or TileBlockKind.RenderTarget64KBGen5 or
+                    TileBlockKind.Display4KBXor or TileBlockKind.Display64KBXor or TileBlockKind.Standard4KBXor))
                 {
                     return null;
                 }
@@ -295,6 +303,25 @@ internal static class MetalTilerCases
                 transfer.Height = 9;
                 transfer.Depth = 1;
                 transfer.SurfaceZ = 3;
+                break;
+            case Shape.PipeBank:
+                // The XOR kinds take the image's pipe-bank XOR (a 256-byte multiple below the block size) on every
+                // element; the thin ones also on a layer, the thick one on its second slab.
+                if (!IsXorKind(kind))
+                {
+                    return null;
+                }
+
+                transfer.Width = block.BlockWidth * 2 + 1;
+                transfer.Height = block.BlockHeight + 3;
+                transfer.Depth = block.BlockDepth == 1 ? 1u : block.BlockDepth;
+                transfer.SurfaceZ = block.BlockDepth == 1 ? 5u : block.BlockDepth;
+                transfer.PipeBankXor = (0xa500u + seed * 0x300u) & (block.BlockSize - 1) & ~0xffu;
+                if (transfer.PipeBankXor == 0)
+                {
+                    transfer.PipeBankXor = block.BlockSize / 2;
+                }
+
                 break;
         }
 

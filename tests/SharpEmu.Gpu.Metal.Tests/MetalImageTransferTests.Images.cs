@@ -24,7 +24,8 @@ public sealed partial class MetalImageTransferTests
         uint height,
         uint levels,
         uint layers,
-        GuestTileMode tile)
+        GuestTileMode tile,
+        uint pipeBankXor = 0)
     {
         var transferFormat = tile is GuestTileMode.RenderTarget or GuestTileMode.Depth
             ? ImageDescription.RenderTargetTransferFormat(GuestPixelFormats.BytesPerElement(guestFormat))
@@ -42,6 +43,7 @@ public sealed partial class MetalImageTransferTests
             ? GuestPixelFormats.BlockCompressedBytes(guestFormat)
             : GuestPixelFormats.BytesPerElement(guestFormat);
         description.TileMode = tile;
+        description.PipeBankXor = pipeBankXor;
         return description;
     }
 
@@ -92,6 +94,7 @@ public sealed partial class MetalImageTransferTests
         var layout = MetalTextureLayout.Compute(transferFormat, description.Extent.Width, description.Extent.Height,
             description.Resources.Levels, description.TransferLayers, description.TileMode, description.Data.Size,
             allowDepthTile: true, volume: description.IsVolume, owner: "test");
+        layout.PipeBankXor = description.PipeBankXor;
         var copies = new List<MetalSubresourceCopy>();
         layout.BuildCopies(copies);
         var tiles = new List<MetalTileTransfer>();

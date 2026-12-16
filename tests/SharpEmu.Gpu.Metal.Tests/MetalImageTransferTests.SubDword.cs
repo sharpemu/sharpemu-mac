@@ -93,6 +93,8 @@ public sealed partial class MetalImageTransferTests
                         Width = block.BlockWidth + 3,
                         Height = block.BlockHeight + 5,
                         Depth = block.BlockDepth == 1 ? 1u : block.BlockDepth + 2,
+                        // The XOR kinds' dword groups must survive the image's pipe-bank XOR too.
+                        PipeBankXor = MetalTilerCases.IsXorKind(kind) ? 0x700u & (block.BlockSize - 1) : 0u,
                     };
                     var pitchElements = (transfer.Width + 7) / 8 * 8;
                     transfer.Pitch = aligned ? pitchElements : pitchElements + 1;

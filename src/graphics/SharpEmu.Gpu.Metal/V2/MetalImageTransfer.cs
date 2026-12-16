@@ -90,7 +90,8 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         uint BytesPerBlock,
         ulong DataSize,
         ulong StencilSize,
-        bool Bgra16);
+        bool Bgra16,
+        uint PipeBankXor);
 
     private sealed class TransferPlan
     {
@@ -1751,7 +1752,8 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             description.BytesPerBlock,
             description.Data.Size,
             description.Stencil.Size,
-            description.Bgra16);
+            description.Bgra16,
+            description.PipeBankXor);
         if (_plans.TryGetValue(key, out var plan))
         {
             return plan;
@@ -1800,6 +1802,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             allowDepthTile: true,
             volume: description.IsVolume,
             owner: "image transfer");
+        plan.Layout.PipeBankXor = description.PipeBankXor;
         plan.Layout.BuildCopies(plan.Copies);
         if (plan.Tiled)
         {

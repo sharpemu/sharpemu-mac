@@ -206,7 +206,7 @@ internal sealed partial class MetalImageTransfer
                 a.Width == b.Width && a.Height == b.Height && a.Depth == b.Depth && a.Pitch == b.Pitch &&
                 a.TailX == b.TailX && a.TailY == b.TailY && a.Tail == b.Tail &&
                 a.TiledWidth == b.TiledWidth && a.TiledHeight == b.TiledHeight &&
-                a.SurfaceZ == b.SurfaceZ && a.BaseY == b.BaseY &&
+                a.SurfaceZ == b.SurfaceZ && a.BaseY == b.BaseY && a.PipeBankXor == b.PipeBankXor &&
                 // TryLayerStride put every layer at its first layer's offset plus whole strides.
                 sourcePlan.Tiles[0].TiledOffset == targetPlan.Tiles[0].TiledOffset;
         }

@@ -28,6 +28,9 @@ internal struct MetalTileTransfer
     public uint TiledWidth;
     public uint TiledHeight;
     public uint SurfaceZ;
+
+    // The image's pipe-bank XOR, folded into every element's in-block offset (ImageDescription.SplitPipeBankXor).
+    public uint PipeBankXor;
     public uint Level;
     public uint Slice;
 
@@ -71,6 +74,7 @@ internal sealed class MetalTextureLayout
     public uint Pitch;
     public ulong SliceStride;
     public ulong SourceSliceStride;
+    public uint PipeBankXor;
     public TiledSurfaceLayout Surface = new();
 
     public readonly MetalTransferMipLayout[] Mips = new MetalTransferMipLayout[TiledSurfaceLayout.MaxLevels];
@@ -360,6 +364,7 @@ internal sealed class MetalTextureLayout
                         BytesPerElement = block.BytesPerElement,
                         LinearOffset = region.BufferOffset,
                         TiledOffset = (ulong)(depthSlice / block.BlockDepth) * surface.BlockSliceSize + mip.Offset,
+                        PipeBankXor = PipeBankXor,
                         Level = level,
                         Slice = depthSlice,
                     };
@@ -374,7 +379,11 @@ internal sealed class MetalTextureLayout
                     transfer.Width = Math.Max((region.Width + texture.TexelWidth - 1) / texture.TexelWidth, 1);
                     transfer.Height = Math.Max((logicalHeight + texture.TexelHeight - 1) / texture.TexelHeight, 1);
                     transfer.Depth = copyDepth;
-                    transfer.SurfaceZ = block.BlockDepth == 1 ? region.OriginZ : 0;
+                    // The thick XOR kind folds the z bits above its block into the in-block offset, so its
+                    // kernel needs the slab's first slice (upstream TextureTransferLayout does the same).
+                    transfer.SurfaceZ = block.BlockDepth == 1 ? region.OriginZ
+                        : block.Kind == TileBlockKind.Standard4KB3DXor ? depthSlice
+                        : 0;
                     transfer.Pitch = Math.Max((pitch + texture.TexelWidth - 1) / texture.TexelWidth, 1);
                     transfer.TailX = tail ? mip.TailX : 0;
                     transfer.TailY = tail ? mip.TailY : 0;
@@ -406,6 +415,7 @@ internal sealed class MetalTextureLayout
                         Kind = block.Kind,
                         BytesPerElement = block.BytesPerElement,
                         LinearOffset = region.BufferOffset,
+                        PipeBankXor = PipeBankXor,
                         Level = level,
                         Slice = depthSlice,
                     };
@@ -426,6 +436,7 @@ internal sealed class MetalTextureLayout
                     transfer.Height = Math.Max((logicalHeight + texture.TexelHeight - 1) / texture.TexelHeight, 1);
                     transfer.Depth = 1;
                     transfer.SurfaceZ = block.Kind is TileBlockKind.RenderTarget64KB or TileBlockKind.RenderTarget64KBGen5 or TileBlockKind.Depth64KB
+                        or TileBlockKind.Display4KBXor or TileBlockKind.Display64KBXor or TileBlockKind.Standard4KBXor
                         ? region.Slice
                         : 0;
                     transfer.Pitch = Math.Max((pitch + texture.TexelWidth - 1) / texture.TexelWidth, 1);

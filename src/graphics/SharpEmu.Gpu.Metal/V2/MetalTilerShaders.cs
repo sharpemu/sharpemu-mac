@@ -27,10 +27,10 @@ internal enum MetalTileDirection
 // library per element size would be a hundred compiles instead.
 internal static partial class MetalTilerShaders
 {
-    // The 14 dwords every block-copy kernel reads, and the subset the conversions use:
-    // the 13 the Vulkan tiler shares, and then baseY for a transfer cut down to a run of
-    // block rows.
-    public const int ArgumentCount = 14;
+    // The 15 dwords every block-copy kernel reads, and the subset the conversions use:
+    // the 13 the Vulkan tiler shares, then baseY for a transfer cut down to a run of
+    // block rows, then the image's pipe-bank XOR (the Vulkan tiler's 14th dword).
+    public const int ArgumentCount = 15;
 
     public const int ArgumentBytes = ArgumentCount * sizeof(uint);
 
@@ -159,6 +159,45 @@ internal static partial class MetalTilerShaders
         _ => [X(4, 0x410), X(5, 0x340), X(6, 0x800), X(11, 0xa000), Y(5, 0xf20), Y(6, 0x080), Y(10, 0x1000), Y(11, 0x4000)],
     };
 
+    // The XOR-swizzled 4 KiB and 64 KiB kinds (TLOU Part I's 0x15/0x16/0x1a and the thick 4 KiB volume), term for term
+    // the Vulkan TilerShaders tables. Keep in lockstep with TileGeometry's Display4KBXorOffset, Display64KBXorOffset,
+    // Standard4KBXorOffset and Standard4KB3DXorOffset: the parity tests compare the two element by element.
+    private static Term[] Display4KBXorTerms(uint bytes) => bytes switch
+    {
+        1 => [X(0, 0x007), X(3, 0x040), X(1, 0x100), X(5, 0x200), X(4, 0x400), X(6, 0x800), Y(3, 0x020), Y(4, 0x190), Y(2, 0x208), Y(5, 0xc00)],
+        2 => [X(1, 0x10e), X(5, 0x200), X(4, 0x480), X(6, 0x800), Y(4, 0x070), Y(5, 0x100), Y(3, 0x200), Y(6, 0xc00)],
+        4 => [X(2, 0x10c), X(6, 0x200), X(5, 0x480), X(7, 0x800), Y(4, 0x070), Y(5, 0x100), Y(3, 0x200), Y(6, 0xc00)],
+        8 => [X(3, 0x008), X(4, 0x060), X(2, 0x100), X(6, 0x200), X(5, 0x400), X(7, 0x800), Y(6, 0x180), Y(4, 0x210), Y(7, 0xc00)],
+        _ => [X(4, 0x010), X(5, 0x040), X(3, 0x100), X(7, 0x200), X(6, 0x400), X(8, 0x800), Y(5, 0x020), Y(6, 0x180), Y(4, 0x200), Y(7, 0xc00)],
+    };
+
+    private static Term[] Standard4KBXorTerms(uint bytes) => bytes switch
+    {
+        1 => [X(0, 0x00f), X(1, 0x100), X(5, 0x200), X(4, 0x400), X(6, 0x800), Y(4, 0x1f0), Y(2, 0x200), Y(5, 0xc00)],
+        2 => [X(1, 0x10e), X(5, 0x200), X(4, 0x480), X(6, 0x800), Y(4, 0x070), Y(5, 0x100), Y(3, 0x200), Y(6, 0xc00)],
+        4 => [X(2, 0x10c), X(6, 0x200), X(5, 0x480), X(7, 0x800), Y(4, 0x070), Y(5, 0x100), Y(3, 0x200), Y(6, 0xc00)],
+        8 => [X(3, 0x008), X(2, 0x100), X(6, 0x200), X(5, 0x4c0), X(7, 0x800), Y(6, 0x100), Y(4, 0x230), Y(7, 0xc00)],
+        _ => [X(3, 0x100), X(7, 0x200), X(6, 0x4c0), X(8, 0x800), Y(6, 0x100), Y(4, 0x230), Y(7, 0xc00)],
+    };
+
+    private static Term[] Standard4KB3DXorTerms(uint bytes) => bytes switch
+    {
+        1 => [X(0, 0x003), X(2, 0x100), X(4, 0x040), X(5, 0x400), X(6, 0x200), X(7, 0x800), Y(3, 0x008), Y(4, 0x220), Y(6, 0x500), Y(8, 0x800), Z(2, 0x104), Z(3, 0x010), Z(4, 0x200), Z(5, 0x080), Z(7, 0xc00)],
+        2 => [X(1, 0x002), X(3, 0x100), X(5, 0x040), X(6, 0x400), X(7, 0x200), X(8, 0x800), Y(3, 0x008), Y(4, 0x220), Y(6, 0x500), Y(8, 0x800), Z(2, 0x104), Z(3, 0x010), Z(4, 0x200), Z(5, 0x080), Z(7, 0xc00)],
+        4 => [X(2, 0x004), X(3, 0x100), X(5, 0x040), X(6, 0x400), X(7, 0x200), X(8, 0x800), Y(3, 0x008), Y(4, 0x220), Y(6, 0x500), Y(8, 0x800), Z(3, 0x100), Z(4, 0x010), Z(5, 0x200), Z(6, 0x080), Z(8, 0xc00)],
+        8 => [X(3, 0x108), X(5, 0x040), X(6, 0x400), X(7, 0x200), X(8, 0x800), Y(5, 0x220), Y(7, 0x500), Y(9, 0x800), Z(3, 0x100), Z(4, 0x010), Z(5, 0x200), Z(6, 0x080), Z(8, 0xc00)],
+        _ => [X(4, 0x100), X(6, 0x040), X(7, 0x400), X(8, 0x200), X(9, 0x800), Y(5, 0x220), Y(7, 0x500), Y(9, 0x800), Z(3, 0x100), Z(4, 0x010), Z(5, 0x200), Z(6, 0x080), Z(8, 0xc00)],
+    };
+
+    private static Term[] Display64KBXorTerms(uint bytes) => bytes switch
+    {
+        1 => [X(0, 0x0007), X(3, 0x0040), X(1, 0x0100), X(5, 0x0200), X(4, 0x0400), X(6, 0x0800), X(7, 0x2000), X(8, 0x8000), Y(3, 0x0020), Y(4, 0x0190), Y(2, 0x0208), Y(5, 0x0c00), Y(6, 0x1000), Y(7, 0x4000)],
+        2 => [X(1, 0x010e), X(5, 0x0200), X(4, 0x0480), X(6, 0x0800), X(7, 0x2000), X(8, 0x8000), Y(4, 0x0070), Y(5, 0x0100), Y(3, 0x0200), Y(6, 0x0c00), Y(7, 0x1000), Y(8, 0x4000)],
+        4 => [X(2, 0x010c), X(6, 0x0200), X(5, 0x0480), X(7, 0x0800), X(8, 0x2000), X(9, 0x8000), Y(4, 0x0070), Y(5, 0x0100), Y(3, 0x0200), Y(6, 0x0c00), Y(7, 0x1000), Y(8, 0x4000)],
+        8 => [X(3, 0x0008), X(4, 0x0060), X(2, 0x0100), X(6, 0x0200), X(5, 0x0400), X(7, 0x0800), X(8, 0x2000), X(9, 0x8000), Y(6, 0x0180), Y(4, 0x0210), Y(7, 0x0c00), Y(8, 0x1000), Y(9, 0x4000)],
+        _ => [X(4, 0x0010), X(5, 0x0040), X(3, 0x0100), X(7, 0x0200), X(6, 0x0400), X(8, 0x0800), X(9, 0x2000), X(10, 0x8000), Y(5, 0x0020), Y(6, 0x0180), Y(4, 0x0200), Y(7, 0x0c00), Y(8, 0x1000), Y(9, 0x4000)],
+    };
+
     private static Term[] DepthTerms(uint bytes) => bytes switch
     {
         1 => [X(0, 1), X(1, 0x004), X(2, 0x010), X(3, 0x040), X(5, 0x300), X(4, 0x400), X(6, 0x800), X(7, 0x2000), X(8, 0x8000), Y(1, 0x002), Y(2, 0x008), Y(3, 0x0a0), Y(5, 0xf00), Y(6, 0x1000), Y(7, 0x4000)],
@@ -279,6 +318,14 @@ internal static partial class MetalTilerShaders
                 return $"({XorTerms(Gen5RenderTargetTerms(bytes))} ^ {ZSpread})";
             case TileBlockKind.Depth64KB:
                 return $"({ZSpread} ^ {XorTerms(DepthTerms(bytes))})";
+            case TileBlockKind.Display4KBXor:
+                return $"({XorTerms(Display4KBXorTerms(bytes))} ^ {ZSpread})";
+            case TileBlockKind.Display64KBXor:
+                return $"({XorTerms(Display64KBXorTerms(bytes))} ^ {ZSpread})";
+            case TileBlockKind.Standard4KBXor:
+                return $"({XorTerms(Standard4KBXorTerms(bytes))} ^ {ZSpread})";
+            case TileBlockKind.Standard4KB3DXor:
+                return XorTerms(Standard4KB3DXorTerms(bytes));
             default:
                 throw GpuFatal.Fatal($"The tiler has no block offset for this kind: kind={(uint)kind}.");
         }
@@ -291,7 +338,7 @@ internal static partial class MetalTilerShaders
     // of tiled bytes for every element size; thick kinds take 8x8x4 for the same reason.
     public static (uint X, uint Y, uint Z) Threadgroup(TileBlockKind kind) => kind switch
     {
-        TileBlockKind.Standard4KB3D or TileBlockKind.Standard64KB3D or TileBlockKind.Prt64KB3D => (8, 8, 4),
+        TileBlockKind.Standard4KB3D or TileBlockKind.Standard4KB3DXor or TileBlockKind.Standard64KB3D or TileBlockKind.Prt64KB3D => (8, 8, 4),
         _ => (16, 16, 1),
     };
 
@@ -433,7 +480,9 @@ internal static partial class MetalTilerShaders
         // and then baseY: the surface row this transfer's first row really is. A
         // transfer restricted to a run of block rows addresses its own rows from zero
         // on both sides, but the block offset swizzle folds in y bits above the block,
-        // so it has to be told where the run sits in the surface.
+        // so it has to be told where the run sits in the surface. pipeBankXor is the
+        // image's own XOR (the low address bits of an XOR tile mode's base), folded
+        // into every element's in-block offset like the Vulkan tiler's 14th dword.
         struct TileArgs
         {
             uint sourceBase;
@@ -450,6 +499,7 @@ internal static partial class MetalTilerShaders
             uint tailY;
             uint tail;
             uint baseY;
+            uint pipeBankXor;
         };
 
         """;
@@ -491,7 +541,7 @@ internal static partial class MetalTilerShaders
         source.Append("        uint sz = gid.z + args.surfaceZ;\n");
         source.Append($"        uint block = tail ? 0u : ((gid.z >> {depthShift}u) * args.blocksPerSlice + " +
                       $"(gid.y >> {heightShift}u) * args.blocksPerRow + (gid.x >> {widthShift}u));\n");
-        source.Append($"        uint tiled = block * {block.BlockSize}u + tiled_offset_{bytes}(sx, sy, sz);\n");
+        source.Append($"        uint tiled = block * {block.BlockSize}u + (tiled_offset_{bytes}(sx, sy, sz) ^ args.pipeBankXor);\n");
         source.Append($"        uint linear = gid.z * args.sliceBytes + gid.y * args.pitchBytes + gid.x * {bytes}u;\n");
         source.Append($"        uint from = args.sourceBase + {(detile ? "tiled" : "linear")};\n");
         source.Append($"        uint to = args.destinationBase + {(detile ? "linear" : "tiled")};\n");
@@ -572,7 +622,7 @@ internal static partial class MetalTilerShaders
         source.Append("                            uint sx = bx + i;\n");
         source.Append("                            if (sx >= args.width)\n                            {\n                                break;\n                            }\n\n");
         source.Append($"                            uint tiled = args.{(detile ? "sourceBase" : "destinationBase")} + blockBase + " +
-                      $"tiled_offset_{bytes}(sx, sy, sz);\n");
+                      $"(tiled_offset_{bytes}(sx, sy, sz) ^ args.pipeBankXor);\n");
         source.Append($"                            uint linear = args.{(detile ? "destinationBase" : "sourceBase")} + " +
                       $"gid.z * args.sliceBytes + ly * args.pitchBytes + sx * {bytes}u;\n");
         source.Append($"                            uint from = {(detile ? "tiled" : "linear")};\n");
@@ -695,7 +745,7 @@ internal static partial class MetalTilerShaders
             source.Append($"    if (kElementBytes == {bytes}u)\n    {{\n");
             source.Append($"        uint block = tail ? 0u : (gid.y >> {Log2(block.BlockHeight)}u) * args.blocksPerRow + " +
                           $"(gid.x >> {Log2(block.BlockWidth)}u);\n");
-            source.Append($"        uint tiled = block * {block.BlockSize}u + tiled_offset_{bytes}(sx, sy, args.surfaceZ);\n");
+            source.Append($"        uint tiled = block * {block.BlockSize}u + (tiled_offset_{bytes}(sx, sy, args.surfaceZ) ^ args.pipeBankXor);\n");
             var words = bytes / 4;
             if (detile && bytes < 4)
             {
