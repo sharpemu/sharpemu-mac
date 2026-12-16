@@ -40,7 +40,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		return AgcExports.TryGetPacketStubSpec(nid, out _) || AgcExports.TryGetVariablePacketStub(nid, out _);
 	}
 
-	internal static List<byte> EmitGuestAgcStub(string nid, nint fallbackTrampoline) =>
+	internal static List<byte> EmitGuestAgcStub(string nid, nint fallbackTrampoline, AgcNativeWriterRecord? writerRecord = null) =>
 		AgcExports.TryGetPayloadAddressStub(nid)
 			? EmitGuestAgcPayloadAddressStub(fallbackTrampoline)
 			: AgcExports.TryGetPrimStateStub(nid)
@@ -49,10 +49,10 @@ public sealed unsafe partial class DirectExecutionBackend
 			? EmitGuestAgcRegIndirectPatchStub(patchSpec, fallbackTrampoline)
 			: AgcExports.TryGetVariablePacketStub(nid, out var variableKind)
 			? variableKind == AgcVariablePacketStub.ShRegisters
-				? EmitGuestAgcShRegistersStub(fallbackTrampoline)
-				: EmitGuestAgcVariablePacketStub(variableKind, fallbackTrampoline)
+				? EmitGuestAgcShRegistersStub(fallbackTrampoline, writerRecord)
+				: EmitGuestAgcVariablePacketStub(variableKind, fallbackTrampoline, writerRecord)
 			: AgcExports.TryGetPacketStubSpec(nid, out var packetSpec)
-			? EmitGuestAgcPacketStub(packetSpec, fallbackTrampoline)
+			? EmitGuestAgcPacketStub(packetSpec, fallbackTrampoline, writerRecord)
 			: throw new InvalidOperationException("The import has no AGC stub: " + nid);
 
 	/// <summary>
@@ -80,7 +80,8 @@ public sealed unsafe partial class DirectExecutionBackend
 	/// resolved from the fault address, which the managed write hooks exist to emulate. Only RAX, R10,
 	/// R11 and the flags change, all caller-saved.
 	/// </summary>
-	internal static List<byte> EmitGuestAgcPacketStub(SharpEmu.Libs.Agc.AgcPacketStubSpec spec, nint fallbackTrampoline)
+	internal static List<byte> EmitGuestAgcPacketStub(SharpEmu.Libs.Agc.AgcPacketStubSpec spec, nint fallbackTrampoline,
+		AgcNativeWriterRecord? writerRecord = null)
 	{
 		const int CursorUpOffset = 0x10;
 		const int CursorDownOffset = 0x18;
@@ -305,6 +306,7 @@ public sealed unsafe partial class DirectExecutionBackend
 			Emit(0x48, 0x83, 0xC0, checked((byte)(spec.ReturnDwordOffset * sizeof(uint))));     // add rax, offset*4
 		}
 
+		AppendAgcNativeWriterRecord(code, writerRecord);
 		Emit(0xC3);
 
 		foreach (var fixup in slowPathFixups)
@@ -338,7 +340,8 @@ public sealed unsafe partial class DirectExecutionBackend
 	/// written, so a decline leaves the buffer untouched.</item>
 	/// </list>
 	/// </summary>
-	internal static List<byte> EmitGuestAgcVariablePacketStub(SharpEmu.Libs.Agc.AgcVariablePacketStub kind, nint fallbackTrampoline)
+	internal static List<byte> EmitGuestAgcVariablePacketStub(SharpEmu.Libs.Agc.AgcVariablePacketStub kind, nint fallbackTrampoline,
+		AgcNativeWriterRecord? writerRecord = null)
 	{
 		const int CursorUpOffset = 0x10;
 		const int CursorDownOffset = 0x18;
@@ -518,6 +521,7 @@ public sealed unsafe partial class DirectExecutionBackend
 			Emit(0x48, 0x83, 0xC0, 0x08);                             // add rax, 8               the SET_SH_REG packet, after the marker
 		}
 
+		AppendAgcNativeWriterRecord(code, writerRecord);
 		Emit(0xC3);
 
 		foreach (var fixup in slowPathFixups)

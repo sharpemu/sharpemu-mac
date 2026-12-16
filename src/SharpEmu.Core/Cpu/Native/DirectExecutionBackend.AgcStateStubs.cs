@@ -10,7 +10,7 @@ namespace SharpEmu.Core.Cpu.Native;
 
 public sealed unsafe partial class DirectExecutionBackend
 {
-	internal static List<byte> EmitGuestAgcShRegistersStub(nint fallbackTrampoline)
+	internal static List<byte> EmitGuestAgcShRegistersStub(nint fallbackTrampoline, AgcNativeWriterRecord? writerRecord = null)
 	{
 		const int SortFrameBytes = AgcExports.ShRegistersStubMaxSortedRegisters * 8;
 		var a = new Assembler(64);
@@ -56,7 +56,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.jmp(outer);
 		a.Label(ref sorted);
 		a.mov(rcx, rsp);
-		EmitShRegistersBody(a, slowFrame, frameBytes: SortFrameBytes, checkSourceOverlap: false);
+		EmitShRegistersBody(a, slowFrame, frameBytes: SortFrameBytes, checkSourceOverlap: false, writerRecord);
 
 		a.Label(ref ascending);
 		a.mov(r8d, __dword_ptr[rsi]);
@@ -72,7 +72,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.jmp(verify);
 		a.Label(ref verified);
 		a.mov(rcx, rsi);
-		EmitShRegistersBody(a, slow, frameBytes: 0, checkSourceOverlap: true);
+		EmitShRegistersBody(a, slow, frameBytes: 0, checkSourceOverlap: true, writerRecord);
 
 		a.Label(ref slowFrame);
 		a.add(rsp, SortFrameBytes);
@@ -81,7 +81,8 @@ public sealed unsafe partial class DirectExecutionBackend
 		return AssembleGuestStub(a);
 	}
 
-	private static void EmitShRegistersBody(Assembler a, Label decline, int frameBytes, bool checkSourceOverlap)
+	private static void EmitShRegistersBody(Assembler a, Label decline, int frameBytes, bool checkSourceOverlap,
+		AgcNativeWriterRecord? writerRecord)
 	{
 		const int CursorUpOffset = 0x10;
 		const int CursorDownOffset = 0x18;
@@ -168,6 +169,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.cmp(rcx, rdx);
 		a.jb(run);
 		a.mov(__qword_ptr[rdi + CursorUpOffset], r8);
+		EmitAgcNativeWriterRecord(a, writerRecord);
 		if (frameBytes != 0)
 		{
 			a.add(rsp, frameBytes);

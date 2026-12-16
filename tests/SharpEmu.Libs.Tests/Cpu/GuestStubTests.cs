@@ -51,7 +51,7 @@ public sealed unsafe class GuestStubTests
             return;
         }
 
-        using var harness = new GuestStubHarness(DirectExecutionBackend.EmitGuestAgcShRegistersStub);
+        using var harness = new GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback));
         var manager = CreateManager();
         var random = new System.Random(0x5A5A);
         var managedBlock = (byte*)NativeMemory.AlignedAlloc(RegisterBlockBytes, 0x1000);
