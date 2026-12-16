@@ -307,6 +307,67 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         Assert.True(values.Count(value => value == Newer) == Texels, histogram);
     }
 
+    // The guest unmaps the plane while the depth image still owes it (upstream drops the plane's record at Unregister):
+    // whatever is mapped there next is not overwritten by the old stencil when the depth image is written back.
+    [Fact]
+    public void AnUnmappedPlaneIsNotWrittenBackIntoTheMemoryMappedThereNext()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var cache = rig.Host.ImageCache;
+        var d = NewRig(rig);
+        FillStencil(d, d.Pm4, Passed);
+        // A depth draw too: the depth image still owes its depth plane after the unmap, so a writeback follows.
+        rig.DrawMesh(d.Pm4, d.State().DepthControl(true, true, CompareFunc.Always), d.Full(0.25f, 0, 0, 1));
+        rig.Submit(d.Pm4);
+
+        const byte Remapped = 0x33;
+        ((SharpEmu.HLE.GpuMemory.IGuestImageStore)cache).Unregister(d.Stencil, PlaneBytes);
+        var remapped = new byte[PlaneBytes];
+        Array.Fill(remapped, Remapped);
+        rig.Memory.Write(d.Stencil, remapped);
+
+        var depthValues = rig.Read<float>(d.Depth, Texels);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(0.25f, depthValues[0]);
+        Assert.Equal(PlaneBytes, rig.Memory.ReadRaw(d.Stencil, PlaneBytes).Count(Remapped));
+    }
+
+    // A managed guest store into a plane the depth image still owes (upstream: the plane's record is watched like any
+    // image, and a CPU write makes it CPU-dirty, so the next stencil bind uploads it): the pass's stencil reaches guest memory
+    // before the store lands (as every GPU-written image does, MetalImageCache.CpuStores.cs), the store's bytes are what a
+    // stencil test reads next, and no writeback puts the pass's stencil back over them.
+    [Fact]
+    public void AGuestStoreIntoAPlaneKeepsTheStoreAndThePassesStencilAroundIt()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var store = (SharpEmu.HLE.GpuMemory.IGuestImageStore)rig.Host.ImageCache;
+        rig.Host.ImageCache.StorePublishTakeTimeoutMilliseconds = 2000;
+        var d = NewRig(rig);
+        var pass = new ScenePm4();
+        FillStencil(d, pass, Passed);
+        rig.Submit(pass);
+
+        store.MarkPreciseCpuWrite(d.Stencil, 16);
+        var written = new byte[16];
+        Array.Fill(written, Written);
+        rig.Memory.Write(d.Stencil, written);
+        store.MarkCpuWriteLanded(d.Stencil, 16);
+
+        var stencil = d.QueueStencilReadback();
+        rig.Submit(d.Pm4);
+        var values = stencil();
+        _ = rig.Read<float>(d.Depth, 1);
+        var bytes = rig.Memory.ReadRaw(d.Stencil, PlaneBytes);
+        Assert.Empty(rig.Fatals);
+        var histogram = string.Join(' ', values.GroupBy(value => value).Select(group => $"{group.Key:X2}x{group.Count()}"));
+        Assert.True(values.Count(value => value == Written) == 16, histogram);
+        Assert.Equal(Texels - 16, values.Count(value => value == Passed));
+        Assert.Equal(16, bytes.AsSpan(0, 16).Count(Written));
+        Assert.Equal(Texels - 16, bytes.AsSpan(16, Texels - 16).Count(Passed));
+    }
+
     // A posted word copy into a plane, taken as a host store on an idle GPU (MetalRenderHost.PostedWordCopy.cs): while the
     // depth image owes the plane the store is refused (left to its dispatch, which publishes first) and no byte changes;
     // once nothing is owed it is stored, and a stencil test after it reads the stored bytes.

@@ -1340,12 +1340,10 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             // A staged label read over the same window bytes through another guest address is filled again.
             NoteLabelStagedReadsCopy(in copy);
-            if (origin != MetalGpuWriteOrigin.EndOfPipeLabel)
-            {
-                // A stencil plane a pass still owes guest memory goes out ahead of the store, which it would otherwise
-                // land over (MetalImageCache.StencilPlaneWrites.cs).
-                _imageCache.PublishStencilPlanesUnderGpuWrite(copy.GuestAddress, (ulong)copy.Bytes);
-            }
+            // A stencil plane a pass still owes guest memory goes out ahead of the store, which it would otherwise land
+            // over (MetalImageCache.StencilPlaneWrites.cs); an end-of-pipe label (RELEASE_MEM) into a plane too. Off a
+            // plane this is one lock-free span test.
+            _imageCache.PublishStencilPlanesUnderGpuWrite(copy.GuestAddress, (ulong)copy.Bytes);
         }
 
         // A copy whose source later work in the same encoder may still change (the GDS a

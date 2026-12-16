@@ -382,7 +382,9 @@ internal sealed partial class MetalImageCache
         // A cached staged copy over the page is stale from here; the store may land once its watch is gone.
         var stagedHit = StagedRanges?.OnCpuWrite(address, size) ?? false;
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
-        if (!mayOwn && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
+        // A depth image's stencil plane is not in the page index (MetalImageCache.StencilPlaneWrites.cs).
+        var planes = MayHaveStencilPlane(address, size);
+        if (!mayOwn && !planes && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
         {
             return stagedHit | fenced;
         }
@@ -392,11 +394,16 @@ internal sealed partial class MetalImageCache
         bool hit;
         using (_lock.Hold())
         {
-            if (mayOwn && publish)
+            if ((mayOwn || planes) && publish)
             {
                 // A GPU-written image's bytes reach guest memory before the store lands over them
                 // (MetalImageCache.CpuStores.cs).
                 fallback = PublishBeforeCpuStoreLocked(address, size, managedWrite: false, exact: false);
+            }
+
+            if (planes)
+            {
+                NoteStencilPlanesCpuWrittenLocked(address, size);
             }
 
             var metadataHit = OnMetadataCpuWriteLocked(address, size);
@@ -455,7 +462,8 @@ internal sealed partial class MetalImageCache
         }
 
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
-        if (!mayOwn && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
+        var planes = MayHaveStencilPlane(address, size);
+        if (!mayOwn && !planes && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
         {
             return stagedHit;
         }
@@ -466,11 +474,17 @@ internal sealed partial class MetalImageCache
         bool hit;
         using (_lock.Hold())
         {
-            if (mayOwn)
+            if (mayOwn || planes)
             {
                 // The write has not landed yet: the GPU's bytes go under it first, for the
-                // images it invalidates (every one on its pages, unless it is backed).
+                // images it invalidates (every one on its pages, unless it is backed), and for a
+                // stencil plane a depth image still owes.
                 fallback = PublishBeforeCpuStoreLocked(address, size, managedWrite: true, exact: backed);
+            }
+
+            if (planes)
+            {
+                NoteStencilPlanesCpuWrittenLocked(address, size);
             }
 
             var metadataHit = OnMetadataCpuWriteLocked(address, size);
@@ -628,6 +642,12 @@ internal sealed partial class MetalImageCache
             // The pages are gone; there is nowhere to write the contents back to.
             image.ClearGpuModified();
             ReleaseImage(imageIdentifier, MetalImageReleaseCause.Unmapped);
+        }
+
+        // The page index holds depth planes only; a stencil plane in the range is dropped through its depth image.
+        if (MayHaveStencilPlane(address, size))
+        {
+            ForgetStencilPlanesLocked(address, size);
         }
     }
 

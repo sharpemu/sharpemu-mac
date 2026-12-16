@@ -300,7 +300,8 @@ internal sealed partial class MetalImageCache
             }
         }
 
-        return false;
+        // A stencil plane is not in the page index: its depth image owes it (MetalImageCache.StencilPlaneWrites.cs).
+        return MayHaveStencilPlane(address, size) && OwesStencilPlaneInRangeLocked(address, size);
     }
 
     // A free request filled with the GPU-written images over the range, at most a request's
@@ -342,6 +343,20 @@ internal sealed partial class MetalImageCache
                         $"stencil=0x{image.Description.Stencil.Address:X}+0x{image.Description.Stencil.Size:X} " +
                         $"{image.Description.PixelFormat} {image.Description.Extent.Width}x{image.Description.Extent.Height} " +
                         $"stale={image.StencilPlaneStale}");
+                }
+            }
+        }
+
+        if (count < MaxImagesPerStoreRequest && MayHaveStencilPlane(address, size))
+        {
+            foreach (var ownerIdentifier in _stencilOwners)
+            {
+                if (count < MaxImagesPerStoreRequest && _slots.TryGet(ownerIdentifier) is { } depth &&
+                    depth.Description.HasStencil && OwesStencilPlane(depth) &&
+                    GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, address, size) &&
+                    Array.IndexOf(request.Images, ownerIdentifier, 0, count) < 0)
+                {
+                    request.Images[count++] = ownerIdentifier;
                 }
             }
         }

@@ -242,6 +242,22 @@ internal sealed partial class MetalImageCache
         return claims;
     }
 
+    // The guest unmapped the range. Upstream's Unregister drops the plane's record there with its GPU ownership, unpublished;
+    // the depth image's own record stays. Here the plane goes stale: no writeback carries it into whatever is mapped there
+    // next, and the next stencil bind reloads it from that memory. A depth plane outside the range is still owed. Caller
+    // holds the lock.
+    private void ForgetStencilPlanesLocked(ulong address, ulong size)
+    {
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (_slots.TryGet(ownerIdentifier) is { } depth && depth.Description.HasStencil &&
+                GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, address, size))
+            {
+                depth.StencilPlaneStale = true;
+            }
+        }
+    }
+
     // Whether a depth image owes guest memory the stencil of a plane over the range. Caller holds the lock.
     private bool OwesStencilPlaneInRangeLocked(ulong address, ulong size)
     {
