@@ -658,7 +658,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         var drained = _translation is { HasPendingDraws: true };
         DrainDraws();
-        var collected = _imageCache.Collect();
+        // Before the collection, which may release one of them.
+        var published = _imageCache.PublishSmallLinearGpuWrites() != 0;
+        var collected = _imageCache.Collect() || published;
         _translation?.Prefetch?.NoteCollect(effect: drained || collected);
     }
 

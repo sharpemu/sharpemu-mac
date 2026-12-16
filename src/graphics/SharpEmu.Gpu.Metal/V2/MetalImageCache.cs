@@ -4123,6 +4123,47 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         _unpublishedLinearWrites.Clear();
     }
 
+    // Upstream 4c7d4b550 "[GPU] Keep small linear image readbacks current" (SmallLinearReadbackBytes): a linear image of
+    // at most 256 bytes is a word or a small block the guest CPU polls (a counter, a constants block a shader filled),
+    // and it may poll it with no end-of-pipe label in between, so it is published at the end of every guest
+    // submission too, as upstream reads such an image back on every collection pass after the submission.
+    internal const ulong SmallLinearPublishBytes = 256;
+
+    private readonly List<MetalCachedImage> _smallLinearPublishScratch = [];
+
+    /// <summary>
+    /// Writes back the small linear images (<see cref="SmallLinearPublishBytes"/> or less) the GPU wrote since the last
+    /// publication; the command stream runs it after every completed guest submission. Larger linear images keep
+    /// waiting for an end-of-pipe write (<see cref="PublishLinearGpuWrites"/>) or a host read.
+    /// </summary>
+    public int PublishSmallLinearGpuWrites()
+    {
+        using var held = _lock.Hold();
+        if (_unpublishedLinearWrites.Count == 0)
+        {
+            return 0;
+        }
+
+        var small = _smallLinearPublishScratch;
+        foreach (var image in _unpublishedLinearWrites)
+        {
+            if (image.Description.Data.Size <= SmallLinearPublishBytes)
+            {
+                small.Add(image);
+            }
+        }
+
+        foreach (var image in small)
+        {
+            _unpublishedLinearWrites.Remove(image);
+            WriteBackToGuest(image, MetalWritebackCause.HostRead);
+        }
+
+        var published = small.Count;
+        small.Clear();
+        return published;
+    }
+
     /// <summary>Writes every GPU-modified image back, then lets the CPU read guest memory.</summary>
     public void FlushAllGpuWrites()
     {
