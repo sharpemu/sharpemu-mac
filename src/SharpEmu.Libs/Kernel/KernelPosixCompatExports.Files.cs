@@ -15,7 +15,8 @@ public static partial class KernelPosixCompatExports
     private const ulong MountReadOnly = 0x1;
     private const uint FileReadOnlyVolume = 0x80000;
     private const int OwnerWriteBit = 0x80;
-    private const int HostPermissionMask = 0x1FF;
+    private const int HostOwnerMask = 0x1C0;
+    private const int HostGroupOtherMask = 0x3F;
     private const int HostOwnerReadWrite = 0x180;
     private const int HostOwnerSearch = 0x40;
     private static int _directoryModeReported;
@@ -58,8 +59,14 @@ public static partial class KernelPosixCompatExports
             if (!OperatingSystem.IsWindows())
             {
                 // The host file keeps the owner's read and write access (and search on a directory) so the emulator
-                // can still open it, and never takes setuid, setgid or the sticky bit from a guest.
-                var hostMode = (mode & HostPermissionMask) | HostOwnerReadWrite | (isDirectory ? HostOwnerSearch : 0);
+                // can still open it, and never takes setuid, setgid or the sticky bit from a guest. The guest's group
+                // and other bits only narrow what the host file already grants: a guest 0777 must not make a host
+                // file world-writable, and stat reports the guest's bits from GuestFileModes anyway. The ceiling is
+                // the host file's bits now, not the ones it had before the guest's first chmod, so a guest 0600 then
+                // 0644 stays at owner-only on the host; that keeps no state and gives the same answer after a restart.
+                var hostGroupOther = (int)File.GetUnixFileMode(hostPath) & HostGroupOtherMask;
+                var hostMode = (mode & HostOwnerMask) | HostOwnerReadWrite | (isDirectory ? HostOwnerSearch : 0)
+                    | (mode & hostGroupOther);
                 File.SetUnixFileMode(hostPath, (UnixFileMode)hostMode);
                 if (hostMode != mode)
                 {

@@ -84,6 +84,7 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         }
 
         var hostPath = CreateFile("SAVE.DAT");
+        File.SetUnixFileMode(hostPath, (UnixFileMode)0x1A4);
         KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
         var fd = Open("SAVE.DAT", 0x2);
 
@@ -91,6 +92,8 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
 
         var host = File.GetUnixFileMode(hostPath);
         Assert.False(host.HasFlag(UnixFileMode.SetUser) || host.HasFlag(UnixFileMode.SetGroup) || host.HasFlag(UnixFileMode.StickyBit));
+        // Group and other keep the host's r--; the guest's write and execute bits never reach them.
+        Assert.Equal(0x1E4, (int)host);
         Assert.Equal(0xFFF, StatMode(fd) & 0xFFF);
         Assert.Equal(0, Close(fd));
     }
@@ -373,6 +376,7 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         }
 
         var hostPath = CreateFile("SAVE.DAT");
+        File.SetUnixFileMode(hostPath, (UnixFileMode)0x1A4);
         Directory.CreateDirectory(Path.Combine(_hostRoot, "DIR"));
         KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
 
@@ -388,12 +392,54 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         Assert.Equal(0UL, _context[CpuRegister.Rax]);
         var host = File.GetUnixFileMode(hostPath);
         Assert.False(host.HasFlag(UnixFileMode.SetUser) || host.HasFlag(UnixFileMode.SetGroup) || host.HasFlag(UnixFileMode.StickyBit));
+        Assert.Equal(0x24, (int)host & 0x3F);
         Assert.Equal(0xFFF, StatModeOf("SAVE.DAT"));
 
         // A directory keeps the owner's search bit on the host.
         Assert.Equal(0, Chmod("DIR", 0));
         Assert.Equal(0x1C0, (int)File.GetUnixFileMode(Path.Combine(_hostRoot, "DIR")) & 0x1C0);
         Assert.Equal(0, StatModeOf("DIR"));
+    }
+
+    [Fact]
+    public void AGuestChmodOnlyNarrowsTheHostFilesGroupAndOtherBits()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var hostPath = CreateFile("SAVE.DAT");
+        File.SetUnixFileMode(hostPath, (UnixFileMode)0x1A4);
+        var directory = Path.Combine(_hostRoot, "DIR");
+        Directory.CreateDirectory(directory);
+        File.SetUnixFileMode(directory, (UnixFileMode)0x1ED);
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot);
+
+        // 0777 on a 0644 file: group and other stay r--, nothing becomes writable by others.
+        Assert.Equal(0, Chmod("SAVE.DAT", 0x1FF));
+        Assert.Equal(0x1E4, (int)File.GetUnixFileMode(hostPath));
+        Assert.Equal(0x1FF, StatModeOf("SAVE.DAT"));
+
+        // 0600 narrows group and other to nothing.
+        Assert.Equal(0, Chmod("SAVE.DAT", 0x180));
+        Assert.Equal(0x180, (int)File.GetUnixFileMode(hostPath));
+        Assert.Equal(0x180, StatModeOf("SAVE.DAT"));
+
+        // A later 0644 does not widen them back: the ceiling is what the host file grants now.
+        Assert.Equal(0, Chmod("SAVE.DAT", 0x1A4));
+        Assert.Equal(0x180, (int)File.GetUnixFileMode(hostPath));
+        Assert.Equal(0x1A4, StatModeOf("SAVE.DAT"));
+
+        // fchmod goes through the same rule.
+        var fd = Open("SAVE.DAT", 0x2);
+        Assert.Equal(0, Fchmod(fd, 0x1FF));
+        Assert.Equal(0x1C0, (int)File.GetUnixFileMode(hostPath));
+        Assert.Equal(0, Close(fd));
+
+        // A 0755 directory given 0777 keeps r-x for group and other.
+        Assert.Equal(0, Chmod("DIR", 0x1FF));
+        Assert.Equal(0x1ED, (int)File.GetUnixFileMode(directory));
     }
 
     [Fact]
