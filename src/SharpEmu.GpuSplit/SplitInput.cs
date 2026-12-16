@@ -1,0 +1,254 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Diagnostics;
+using System.Text;
+using SharpEmu.GpuRemote;
+using SharpEmu.Libs.Pad;
+
+namespace SharpEmu.GpuSplit;
+
+/// <summary>
+/// Process A's half of immersive keyboard and mouse and the controller settings (protocol 21). <see cref="MouseLook"/>,
+/// the system menu and the system dialogs live here with the guest, the window in the GPU process: each poll tells B
+/// whether the game side wants the cursor held (<see cref="GpuSplitControl.MouseCapture"/>) and runs upstream's capture
+/// rule on this side too, with the focus B reports, so <see cref="MouseLook"/> counts as captured exactly while B holds
+/// the cursor. B's motion is added with its own event times; B's controller reaches <see cref="LiveInputSettings"/> for
+/// the menu's dead-zone controls; a menu change with no launcher channel goes to B. Every record is checked before use;
+/// a bad one is refused, counted and reported.
+/// </summary>
+internal sealed class SplitInput
+{
+    /// <summary>The longest controller name B sends, in UTF-8 bytes.</summary>
+    internal const int MaxControllerNameBytes = 256;
+
+    /// <summary>The longest controller GUID accepted (GameController and SDL identities are 32 hex digits).</summary>
+    internal const int MaxControllerGuidLength = 64;
+
+    /// <summary>B's motion stamped further ahead of this process's clock than this is refused (the clocks are one).</summary>
+    private static readonly long MaxFutureTicks = Stopwatch.Frequency;
+
+    private readonly SplitWriter _writer;
+    private readonly Action<string> _report;
+    private readonly MouseCaptureController _capture;
+    private readonly object _gate = new();
+    private int _sentWants = -1;
+    private bool _started;
+    private bool _stopped;
+
+    public SplitInput(SplitWriter writer, Action<string> report)
+    {
+        _writer = writer;
+        _report = report;
+        // No cursor here: B holds it. This side's capture is what MouseLook reads; B releases the mouse buttons.
+        _capture = new MouseCaptureController(() => true, () => { }, MouseLook.SetCaptured, static (_, _) => { });
+    }
+
+    internal long MotionTaken;
+    internal long MotionRejected;
+    internal long ControllerTaken;
+    internal long ControllerRejected;
+    internal long SettingsSent;
+    internal long SettingsRefused;
+
+    /// <summary>Whether this side counts the mouse as held (tests).</summary>
+    internal bool Captured
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _capture.Captured;
+            }
+        }
+    }
+
+    /// <summary>The session started: the launch's mouse settings apply here, where the guest reads them.</summary>
+    public void Start()
+    {
+        var settings = LiveInputSettings.Current;
+        MouseLook.Configure(settings);
+        MouseLook.Announce(settings);
+        LiveInputSettings.PeerForwarder = SendSettings;
+        lock (_gate)
+        {
+            _started = true;
+        }
+
+        Poll();
+    }
+
+    /// <summary>
+    /// The menu thread's poll (and each input record): the game side's wish to B when it changed, then upstream's rule
+    /// with B's focus.
+    /// </summary>
+    public void Poll()
+    {
+        var wants = InputWindow.GameWantsCapture();
+        lock (_gate)
+        {
+            if (!_started || _stopped)
+            {
+                return;
+            }
+
+            var value = wants ? 1 : 0;
+            if (_sentWants != value)
+            {
+                _sentWants = value;
+                _ = _writer.Write(GpuRemoteMessage.Control, new ControlMessage
+                {
+                    Kind = (uint)GpuSplitControl.MouseCapture,
+                    Width = (uint)value,
+                });
+            }
+
+            _capture.Update(wants, HostWindowInput.Focused);
+        }
+    }
+
+    /// <summary>A <see cref="GpuRemoteMessage.MouseMotion"/> record, on the inbound thread.</summary>
+    public void TakeMotion(ReadOnlySpan<byte> payload)
+    {
+        if (!TryReadMotion(payload, Stopwatch.GetTimestamp(), out var countsX, out var countsY, out var timestamp, out var error))
+        {
+            Interlocked.Increment(ref MotionRejected);
+            _report($"Mouse motion from the GPU process was refused: {error}.");
+            return;
+        }
+
+        MouseLook.AddMotion(countsX, countsY, timestamp);
+        Interlocked.Increment(ref MotionTaken);
+    }
+
+    internal static bool TryReadMotion(
+        ReadOnlySpan<byte> payload, long now, out float countsX, out float countsY, out long timestamp, out string error)
+    {
+        countsX = 0;
+        countsY = 0;
+        timestamp = 0;
+        if (payload.Length != System.Runtime.CompilerServices.Unsafe.SizeOf<MouseMotionMessage>())
+        {
+            error = $"the record has {payload.Length} bytes, not {System.Runtime.CompilerServices.Unsafe.SizeOf<MouseMotionMessage>()}";
+            return false;
+        }
+
+        var message = GpuSplitWire.Read<MouseMotionMessage>(payload);
+        if (!float.IsFinite(message.CountsX) || !float.IsFinite(message.CountsY) ||
+            Math.Abs(message.CountsX) > MouseMotionMessage.MaxCounts || Math.Abs(message.CountsY) > MouseMotionMessage.MaxCounts)
+        {
+            error = $"its counts ({message.CountsX}, {message.CountsY}) are not finite or exceed {MouseMotionMessage.MaxCounts}";
+            return false;
+        }
+
+        if (message.EventCount == 0)
+        {
+            error = "it sums no events";
+            return false;
+        }
+
+        if (message.TimestampNanoseconds <= 0)
+        {
+            error = $"its time {message.TimestampNanoseconds} ns is not on the uptime clock";
+            return false;
+        }
+
+        var ticks = SplitClock.FromNanoseconds(message.TimestampNanoseconds);
+        if (ticks - now > MaxFutureTicks)
+        {
+            error = $"its time is {(ticks - now) / (double)Stopwatch.Frequency:F3} s ahead of this process's clock";
+            return false;
+        }
+
+        countsX = message.CountsX;
+        countsY = message.CountsY;
+        // B's events can be a hair ahead of this read of the same clock; MouseStick wants no future.
+        timestamp = Math.Min(ticks, now);
+        error = string.Empty;
+        return true;
+    }
+
+    /// <summary>A <see cref="GpuSplitNotice.ActiveController"/> notice: <c>guid\tname</c>, empty for none.</summary>
+    public void TakeActiveController(string text)
+    {
+        if (!TryParseController(text, out var guid, out var name, out var error))
+        {
+            Interlocked.Increment(ref ControllerRejected);
+            _report($"The GPU process's controller notice was refused: {error}.");
+            return;
+        }
+
+        LiveInputSettings.SetActiveController(guid, name);
+        Interlocked.Increment(ref ControllerTaken);
+    }
+
+    internal static bool TryParseController(string text, out string? guid, out string? name, out string error)
+    {
+        guid = null;
+        name = null;
+        if (text.Length == 0)
+        {
+            error = string.Empty;
+            return true;
+        }
+
+        var tab = text.IndexOf('\t');
+        if (tab <= 0 || text.IndexOf('\t', tab + 1) >= 0)
+        {
+            error = "it is not one GUID and one name separated by a tab";
+            return false;
+        }
+
+        var id = text[..tab];
+        var label = text[(tab + 1)..];
+        if (id.Length > MaxControllerGuidLength || !id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'))
+        {
+            error = $"its GUID is not up to {MaxControllerGuidLength} ASCII letters, digits and dashes";
+            return false;
+        }
+
+        if (Encoding.UTF8.GetByteCount(label) > MaxControllerNameBytes || label.Any(char.IsControl))
+        {
+            error = $"its name is longer than {MaxControllerNameBytes} bytes or holds control characters";
+            return false;
+        }
+
+        guid = id;
+        name = label;
+        error = string.Empty;
+        return true;
+    }
+
+    /// <summary><see cref="LiveInputSettings.PeerForwarder"/>: a menu change with no launcher channel, to B.</summary>
+    internal void SendSettings(InputSettings settings)
+    {
+        var json = Encoding.UTF8.GetBytes(settings.Serialize());
+        if (json.Length > InputSettingsMessage.MaxBytes)
+        {
+            Interlocked.Increment(ref SettingsRefused);
+            _report($"The input settings ({json.Length} bytes) exceed the {InputSettingsMessage.MaxBytes}-byte record; the GPU process keeps its settings.");
+            return;
+        }
+
+        var header = new InputSettingsMessage { Length = (uint)json.Length };
+        if (_writer.Write(GpuRemoteMessage.InputSettings, in header, json))
+        {
+            Interlocked.Increment(ref SettingsSent);
+        }
+    }
+
+    /// <summary>The session ended or B is lost: the mouse counts as free and nothing more goes to B.</summary>
+    public void Stop()
+    {
+        lock (_gate)
+        {
+            _stopped = true;
+            _capture.Close();
+        }
+
+        if (LiveInputSettings.PeerForwarder == SendSettings)
+        {
+            LiveInputSettings.PeerForwarder = null;
+        }
+    }
+}

@@ -193,6 +193,18 @@ public static class HostWindowInput
     // its release in between both reach it.
     internal static Action? Changed;
 
+    /// <summary>Whether the window has focus (in the split's guest process: as the GPU process last reported it).</summary>
+    public static bool Focused
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _focused;
+            }
+        }
+    }
+
     public static void SetFocused(bool focused)
     {
         bool changed;

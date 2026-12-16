@@ -155,7 +155,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         _options = options;
         GuestOverlayLayers = new RemoteOverlayLayers(Report);
         SystemUiWindowSink = new SplitSystemUiWindow(_writer, Report);
+        InputWindowSink = new SplitInputWindow(_writer, Report);
     }
+
+    /// <summary>The window's immersive mouse and controller sink here (protocol 21).</summary>
+    internal SplitInputWindow InputWindowSink { get; }
 
     /// <summary>The window's system UI sink here: its keys and state go to the guest process's menu (protocol 20).</summary>
     internal SplitSystemUiWindow SystemUiWindowSink { get; }
@@ -279,7 +283,20 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             }
 
             case GpuRemoteMessage.Control:
-                RunControl(backend, GpuSplitWire.Read<ControlMessage>(payload));
+            {
+                var control = GpuSplitWire.Read<ControlMessage>(payload);
+                if ((GpuSplitControl)control.Kind == GpuSplitControl.MouseCapture)
+                {
+                    InputWindowSink.TakeCapture(control.Width);
+                    break;
+                }
+
+                RunControl(backend, control);
+                break;
+            }
+
+            case GpuRemoteMessage.InputSettings:
+                InputWindowSink.TakeSettings(payload);
                 break;
 
             case GpuRemoteMessage.HostFrame:
@@ -375,6 +392,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 HostWindowInput.TextForwarder = SendTypedText;
                 // The window's menu and screenshot keys, pointer and state go to the guest process's system menu.
                 SystemUiWindow.Sink = SystemUiWindowSink;
+                // The window's mouse capture follows the guest process's wish; its motion and controller go there.
+                InputWindow.Sink = InputWindowSink;
                 // The console model the guest process runs, for what the backend decides by it (PSSR, its capture).
                 ConsoleHardware.Configure(pro);
                 // The window here reads the screen's refresh rate; the video-out exports there answer from it.
@@ -1185,6 +1204,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     public void Stop()
     {
         _stopping = true;
+        // Nothing holds the cursor for a guest process that is gone.
+        InputWindowSink.PeerLost();
         _writer.Close();
         lock (_barrierGate)
         {
@@ -1218,6 +1239,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             if (ReferenceEquals(SystemUiWindow.Sink, SystemUiWindowSink))
             {
                 SystemUiWindow.Sink = null!;
+            }
+
+            if (ReferenceEquals(InputWindow.Sink, InputWindowSink))
+            {
+                InputWindow.Sink = null!;
             }
 
             HostVideoHost.DisplayRefreshRateChanged -= SendDisplayRefreshRate;

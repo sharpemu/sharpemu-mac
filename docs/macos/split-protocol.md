@@ -31,7 +31,7 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 20; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 21; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
@@ -86,6 +86,17 @@ overlay layer record grows by `Order` and `HorizontalOffset` (56 bytes), its `Id
 its index), and `Visible` 2 moves a layer B holds without its pixels (a banner sliding). A revision-19 peer is refused;
 both processes must use revision 20.
 
+Revision 21 adds immersive keyboard and mouse and the controller settings (upstream #1244). The pad is read in B (its
+window owns `MacGameControllerGamepad`, which applies the bindings, dead zones and touch-pad halves); `MouseLook`, the
+system menu, the system dialogs and the pad state the guest reads are A's (`SplitInput`); the window's half is
+`SplitInputWindow`, the window's `InputWindow.Sink`. `GamepadStateWire` grows by `InputProfile` (the keyboard profile
+B's bindings chose) and three reserved bytes. New records after `SystemMenuPointer`: `MouseMotion` (34) B → A and
+`InputSettings` (35) A → B; control `MouseCapture` (6) A → B; notice `ActiveController` (14) B → A. A runs upstream's
+capture rule (immersive mouse on, no menu or dialog taking input, B's window focused) so `MouseLook` counts the mouse as
+held only while B can hold it; B holds the cursor while A wants it, its window has focus, and neither the menu nor the
+performance overlay's edit mode needs the cursor. No new calls. A revision-20 peer is refused; both processes must use
+revision 21.
+
 ### Start
 
 | Record | Fields | Semantics |
@@ -105,13 +116,14 @@ fused program.
 | `CpuWrite` | address, size | A managed write that has landed, only for ranges the GPU-interest summary marks. B calls its stores' `MarkCpuWriteLanded` in ring order, before any later submission. |
 | `ShaderHeader` | codeAddress, headerAddress, code size, scratch dwords, input-semantics count, direct-resource count, flags (has user data, user data readable, has direct offsets), table lengths + the 0x60 header bytes, input-semantic dwords, direct-resource offsets (u16) | Mirrors `AgcExports._shaderHeadersByCode` into B (lookups stay local in B) with A's `ShaderDescriptorSnapshot` (`AgcBackendServices.MirrorShaderSnapshot`): B never captures a descriptor from guest memory. A sends the snapshot its table holds when the registration is reported; a later registration of the same code sends its own. Encoded by `SplitConvert.ToWire`, a length mismatch is refused (`InvalidDataException`). |
 | `FusedProgram` | entry, entryHeader, continuation, continuationHeader (zeros: unregistered), original entry address, entry and continuation sizes, continuation scratch dwords, flags (scratch present, SH registers present), register count + the entry's SH register pairs | Mirrors `Gen5ShaderTranslator`'s fused-program registry, which B's command streams read, keyed by B's address space, with the `FusedProgramDescriptor` the registering call captured. An unregistration carries no descriptor. |
-| `Control` | EnsureStarted(w,h), HideSplashScreen, RequestClose, CountShaderCompilation, TextInput(on) | One-way calls of `IGuestGpuBackend`. RequestClose also requests B's session shutdown. TextInput follows A's `SystemDialogInput.WantsText` (the IME keyboard is up): B's window then turns key presses into typed text. |
+| `Control` | EnsureStarted(w,h), HideSplashScreen, RequestClose, CountShaderCompilation, TextInput(on), MouseCapture(on) | One-way calls of `IGuestGpuBackend`. RequestClose also requests B's session shutdown. TextInput follows A's `SystemDialogInput.WantsText` (the IME keyboard is up): B's window then turns key presses into typed text. MouseCapture (protocol 21): width 1 while A's game side wants the cursor held (`MouseLook.Enabled`, no `SystemDialogInput.MenuActive` or `Capturing`), 0 when it stops; at the start and on every change; any other width is refused, counted and reported and the cursor is not held. |
 | `HostFrame` | width, height, total, offset + piece | `Submit` of a CPU frame (splash, video), in pieces of 256 KiB written back to back. |
 | `OverlayLayer` | id, visible, revision, surface size, place, size, total, offset + piece | An in-game overlay layer (IME keyboard, save data list) A painted for B's drawable (`SplitOverlayLayerSender`), in pieces of 256 KiB written back to back; visible 0 hides it. B's presenter draws it over every frame (`RemoteOverlayLayers` is its `OverlayLayerOutput.Source`). |
 | `GamepadOutput` | rumble, trigger rumble, adaptive triggers, lightbar | To the pad, which lives with B's window. |
 | `VideoOptions` | window options | Options configured after the start. |
 | `SystemUiRequest` | kind, serial | Protocol 20. `CaptureFrame` (serial names the request; B asks its presenter once however often A asks), `CancelCapture`, `ClearPausedFrame` (the menu closed: B presents guest frames again), `ToggleFullscreen` and `TogglePerformanceOverlay` (run on B's window thread at its next poll: AppKit). |
 | `PausedFrame` | width, height, HDR, total, offset + piece | Protocol 20. The menu's dimmed backdrop, in 256 KiB pieces; B shows it (`PresenterFrameCapture.ShowPausedFrame`) once every piece arrived, and B's window counts the menu as open while it shows. |
+| `InputSettings` | length + UTF-8 JSON | Protocol 21. A change made in A's in-game menu (`LiveInputSettings.Apply(.., sendToLauncher: true)`) when A has no launcher channel (a CLI launch); with a launcher the change goes A → launcher → channel file → B instead. At most 64 KiB; the length must match the record, the bytes must be strict UTF-8 and parse as `InputSettings` (`InputSettings.TryParse`); anything else is refused, counted and reported, and nothing applies. B applies it without sending it on. |
 | `FrameBoundary` | ticket | The ordering half of a split `SubmitDone` (`BeginSubmitDone`): B queues the boundary behind the submissions before it and keeps its wait for `WaitFrameBoundary`. A sends it under its submission gate and waits after releasing it. |
 
 ### A -> B, synchronous (`SyncCalls`)
@@ -147,6 +159,8 @@ many, so they come after A's earlier records.
 | `VideoOutNotice` 9-13 | kind, text | Protocol 20, queued to A's menu thread. `ToggleSystemMenu` (the menu key, F6 on macOS) and `TakeScreenshot` (F5) from B's window; `FullscreenState` and `PerformanceOverlayState` ("1"/"0", at the start and on every change, read at each window poll); `HostDisplayScale` (invariant decimal: the window's `backingScaleFactor`, at the start and on every change; A sets `OverlayStyle.HostDisplayScale`, which sizes banners and hints). |
 | `CapturedFrame` | width, height, HDR, SDR white level, total, offset, serial + piece | Protocol 20. B's capture of the next presented frame (guest frame only, no overlays), in 64 KiB pieces sent from a pool thread (B's window thread never waits on the ring); total 0: the capture failed. A delivers it to the waiting callbacks only when the serial is A's latest request (a late frame for a cancelled request is dropped). When the session ends or B is lost A answers a waiting capture with no frame and the menu closes, releasing the guest pause and its clock hold. |
 | `SystemMenuPointer` | action, x, y, window width, height | Protocol 20. Pointer moves, clicks and wheel steps in B's window while the menu is open, in content-view points (top-left origin) with the view's size, for `SystemMenu.Pointer` in A. |
+| `MouseMotion` | counts x, y, uptime ns, event count | Protocol 21. Relative motion (`-[NSEvent deltaX/deltaY]`, y down) while B holds the cursor, summed over at most 4 ms per record (no displacement is lost; a clamped remainder goes in the next record), stamped with the newest event's time on the uptime clock both processes' `Stopwatch` reads. A refuses non-finite counts, more than 1,000,000 counts, zero events, a time not on the uptime clock or more than 1 s ahead, and adds the rest to `MouseLook` with the event's time (never in the future). |
+| `VideoOutNotice` 14 | kind, text | Protocol 21. `ActiveController`: `guid\tname` of the controller B reads (`LiveInputSettings.Controller`), empty for none; at the start and on every change. A sets its `LiveInputSettings.Controller`, which the in-game menu's dead-zone controls use. A refuses a GUID that is not up to 64 ASCII letters, digits and dashes, or a name over 256 bytes or with control characters (B replaces them with spaces and cuts the name). |
 
 A's inbound thread applies protections itself and hands everything else to an event thread, in order, so a slow event
 (an event-queue lock, the video-out lock) never holds up a protection.

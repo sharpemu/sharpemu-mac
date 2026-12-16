@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Xunit;
 
 namespace SharpEmu.GpuRemote.Tests;
@@ -228,6 +229,16 @@ public sealed unsafe class SplitTransportTests
         Assert.Equal(32, sizeof(FramePieceMessage));
         Assert.Equal(24, sizeof(SystemMenuPointerMessage));
         Assert.Equal(8, sizeof(OverlaySurfaceMessage));
+        // Protocol 21: immersive keyboard and mouse, controller settings; the pad state carries the keyboard profile.
+        Assert.Equal(24, sizeof(MouseMotionMessage));
+        Assert.Equal(8, sizeof(InputSettingsMessage));
+        Assert.Equal(34u, (uint)GpuRemoteMessage.MouseMotion);
+        Assert.Equal(35u, (uint)GpuRemoteMessage.InputSettings);
+        Assert.Equal(6u, (uint)GpuSplitControl.MouseCapture);
+        Assert.Equal(14u, (uint)GpuSplitNotice.ActiveController);
+        Assert.Equal(Marshal.OffsetOf<GamepadStateWire>(nameof(GamepadStateWire.BatteryPercent)) + 4,
+            Marshal.OffsetOf<GamepadStateWire>(nameof(GamepadStateWire.InputProfile)));
+        Assert.Equal(0, sizeof(GamepadStateWire) % 4);
         // Protocol 16: the descriptor snapshots' fixed parts (their tables follow the record).
         Assert.Equal(48, sizeof(ShaderHeaderMessage));
         Assert.Equal(64, sizeof(FusedProgramMessage));

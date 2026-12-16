@@ -24,6 +24,13 @@ public enum GpuSplitControl : uint
 
     /// <summary>Width 1 while a system dialog in A takes typed text, 0 when it stops (<c>SystemDialogInput.WantsText</c>).</summary>
     TextInput = 5,
+
+    /// <summary>
+    /// Protocol 21. Width 1 while A's game side wants the mouse held (immersive mouse on, no system menu or dialog taking
+    /// input), 0 when it stops; at the start and on every change. Any other width is refused. B holds the cursor while
+    /// this is on and its window has focus.
+    /// </summary>
+    MouseCapture = 6,
 }
 
 /// <summary>The steps of a flip that B reports to A's video-out state (<see cref="GpuRemoteMessage.FlipEvent"/>).</summary>
@@ -95,6 +102,12 @@ public enum GpuSplitNotice : uint
 
     /// <summary>The backing scale of B's window's screen (invariant decimal); at the start and on every change.</summary>
     HostDisplayScale = 13,
+
+    /// <summary>
+    /// Protocol 21. The controller B reads (<c>LiveInputSettings.Controller</c>): <c>guid\tname</c>, empty for none; at
+    /// the start and on every change. A's in-game menu shows that controller's dead-zone controls.
+    /// </summary>
+    ActiveController = 14,
 }
 
 /// <summary>Kinds of <see cref="SystemUiRequestMessage"/> (protocol 20).</summary>
@@ -510,6 +523,41 @@ public struct SystemMenuPointerMessage
     public uint Reserved;
 }
 
+/// <summary>
+/// B → A <see cref="GpuRemoteMessage.MouseMotion"/> (protocol 21): relative mouse motion while B holds the cursor, the
+/// events since the last record summed (no displacement is lost), stamped with the newest event's time.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MouseMotionMessage
+{
+    /// <summary>The most mouse counts one record may carry on either axis; more is refused as corrupt.</summary>
+    public const float MaxCounts = 1_000_000f;
+
+    public float CountsX;
+    public float CountsY;
+
+    /// <summary>The newest summed event's time on the host's uptime clock (<c>CLOCK_UPTIME_RAW</c>), in nanoseconds.</summary>
+    public long TimestampNanoseconds;
+
+    /// <summary>How many window events were summed (at least 1).</summary>
+    public uint EventCount;
+    public uint Reserved;
+}
+
+/// <summary>
+/// A → B <see cref="GpuRemoteMessage.InputSettings"/> (protocol 21), followed by <see cref="Length"/> bytes of UTF-8 JSON
+/// (<c>InputSettings.Serialize</c>).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct InputSettingsMessage
+{
+    /// <summary>The most JSON bytes one record may carry (the launcher channel's slot size).</summary>
+    public const int MaxBytes = 64 * 1024;
+
+    public uint Length;
+    public uint Reserved;
+}
+
 [StructLayout(LayoutKind.Sequential)]
 public struct OverlaySurfaceMessage
 {
@@ -635,6 +683,11 @@ public struct GamepadStateWire
     public float SecondTouchX;
     public float SecondTouchY;
     public uint BatteryPercent;
+
+    /// <summary>Protocol 21: the keyboard profile index B's bindings chose (<c>HostGamepadState.InputProfile</c>).</summary>
+    public byte InputProfile;
+    public byte Reserved0;
+    public ushort Reserved1;
 }
 
 [StructLayout(LayoutKind.Sequential)]

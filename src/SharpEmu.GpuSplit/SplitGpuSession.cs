@@ -95,7 +95,11 @@ public sealed class SplitGpuSession : IDisposable
         Backend = new RemoteGpuBackend(this);
         OverlayLayerSender = new SplitOverlayLayerSender(Writer, () => IsAlive);
         SystemUi = new SplitSystemUi(Writer, SystemMenuTarget.Instance, Report);
+        Input = new SplitInput(Writer, Report);
     }
+
+    /// <summary>Immersive mouse and controller settings to and from the GPU process's window (protocol 21).</summary>
+    internal SplitInput Input { get; }
 
     /// <summary>The pause menu's and screenshots' way to the GPU process's window and presenter (protocol 20).</summary>
     internal SplitSystemUi SystemUi { get; private set; }
@@ -294,7 +298,10 @@ public sealed class SplitGpuSession : IDisposable
         // The PSSR capture is kept there, with the images; the guest's requests and questions go there.
         PsmlExports.CaptureRelay = new PssrCaptureRelay(this);
         // The pause menu runs here, on its own thread; captures and the paused frame cross to the presenter.
+        SystemUi.PollHook = Input.Poll;
         SystemUi.Start();
+        // MouseLook is read here: the launch's mouse settings, the capture wish to B, menu changes to B without a launcher.
+        Input.Start();
         _globalsInstalled = true;
     }
 
@@ -560,6 +567,12 @@ public sealed class SplitGpuSession : IDisposable
                 }
 
                 var text = GpuSplitWire.TextAfter<VideoOutNoticeMessage>(payload, (int)message.TextLength);
+                if ((GpuSplitNotice)message.Kind == GpuSplitNotice.ActiveController)
+                {
+                    Input.TakeActiveController(text);
+                    break;
+                }
+
                 if (SplitSystemUi.IsSystemUiNotice((GpuSplitNotice)message.Kind))
                 {
                     // Queued to the menu's own thread (fields only, here).
@@ -581,6 +594,10 @@ public sealed class SplitGpuSession : IDisposable
 
             case GpuRemoteMessage.Input:
                 TakeInput(payload);
+                break;
+
+            case GpuRemoteMessage.MouseMotion:
+                Input.TakeMotion(payload);
                 break;
 
             case GpuRemoteMessage.OverlaySurface:
@@ -610,7 +627,12 @@ public sealed class SplitGpuSession : IDisposable
             : Encoding.UTF8.GetString(new ReadOnlySpan<byte>(message.Name, (int)Math.Min(message.NameLength, InputMessage.MaxNameBytes)));
         var focused = message.Focused != 0;
         var gamepad = SplitConvert.FromWire(message.Gamepad);
-        Post(() => _guest.Input(focused, keys, gamepad, name));
+        Post(() =>
+        {
+            _guest.Input(focused, keys, gamepad, name);
+            // The focus B reported is half of upstream's capture rule: applied at once, not at the next poll.
+            Input.Poll();
+        });
     }
 
     // On the inbound thread, in request order. The GPU host asks for memory it mirrors from this
@@ -976,6 +998,7 @@ public sealed class SplitGpuSession : IDisposable
     {
         // The menu closes first: its guest pause and clock hold must not outlive the GPU process that showed it.
         SystemUi.Dispose();
+        Input.Stop();
         CloseGuestClockHold();
         if (_agcBuffersPublished)
         {
