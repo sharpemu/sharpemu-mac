@@ -321,6 +321,11 @@ public static partial class Gen5MslTranslator
                     _meshInfo = _meshInfo with { ThreadgroupMemoryBytes = MeshHotLdsWords * sizeof(uint) };
             }
 
+            if (_stage == Gen5MslStage.Compute)
+            {
+                NoteOversizeLds(request, request.LocalDataShareDwords);
+            }
+
             _computeLdsDwords = options.DispatchThreadgroupMemory
                 ? ComputeLdsDwordCount(request)
                 : LdsDwordCount;
