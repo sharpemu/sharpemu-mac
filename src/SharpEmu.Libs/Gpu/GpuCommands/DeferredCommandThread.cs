@@ -299,7 +299,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         Enqueue(item);
     }
 
-    // AgcExports.IDeferredWorkSink.RunQueued: every queued item runs before this returns.
+    // Every queued item runs before this returns (ICommandStreamHost.SettleDeferredWork on the Metal host).
     public void RunQueued() => Run(static () => { });
 
     public void Run(Action action)

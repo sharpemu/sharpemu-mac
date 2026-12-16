@@ -21,6 +21,9 @@ internal sealed class IndirectArgumentWindow(ICommandStreamHost host)
         public byte[]? Bytes;
         public byte[]? Backing;
         public volatile bool Invalidated;
+        // Deferred draws and dispatches whose packet fetched this record for itself and that are not recorded yet
+        // (TakeKeeper): one of them may still keep its operand.
+        public int PendingKeepers;
 
         public bool Overlaps(ulong start, ulong length) =>
             Address >= start ? Address - start < length : start - Address < (uint)Size;
@@ -86,7 +89,89 @@ internal sealed class IndirectArgumentWindow(ICommandStreamHost host)
     {
         var items = Records(_published, out int count);
         int index = count == 0 ? -1 : Find(items, count, address, size);
-        if (index >= 0 && !items[index].Invalidated) host.SettleDeferredWork();
+        if (index >= 0 && MaySettle(items[index])) host.SettleDeferredWork();
+    }
+
+    // Only a held record that keeps an operand, or whose own work may still keep one, depends on the work deferred since
+    // its fetch: one that keeps none is read when its packet executes whatever comes between. The keeper count is read
+    // first: a keeper sets Bytes before it is released.
+    private static bool MaySettle(Read read) =>
+        !read.Invalidated && (Volatile.Read(ref read.PendingKeepers) != 0 || read.Bytes is not null);
+
+    // A deferred draw or dispatch whose packet fetched the held record Executing names for itself, and that its host records
+    // later (RenderExecutor.DeferredArguments): its own writes over that record keep the operand (BeforeDeferredWrite).
+    // The interpreting thread takes it at the packet; the recording thread releases it once the work has been recorded.
+    public Read? TakeKeeper()
+    {
+        var (address, size) = Executing;
+        if (size == 0) return null;
+        var items = Records(_published, out int count);
+        int index = count == 0 ? -1 : Find(items, count, address, size);
+        if (index < 0 || items[index].Invalidated) return null;
+        Interlocked.Increment(ref items[index].PendingKeepers);
+        return items[index];
+    }
+
+    public static void ReleaseKeeper(Read keeper) => Interlocked.Decrement(ref keeper.PendingKeepers);
+
+    // BeforeShaderWrite for work recorded behind the interpreting thread, safe beside it: the write ends every held record
+    // it reaches (as Invalidate) except the keeper's own, which keeps the bytes it holds now, before the work's GPU store,
+    // when no GPU work may still write them (PreserveReads); later first fetches in the generation read the range when
+    // they execute (NoteWrite). Work from an earlier generation keeps nothing.
+    public bool BeforeDeferredWrite(ulong address, ulong size, Read? keeper, long generation)
+    {
+        NoteWrite(address, size, generation);
+        if (size == 0 || !Overlaps(address, size)) return false;
+        byte[]? kept = null;
+        byte[]? backing = null;
+        if (keeper is { Invalidated: false, Bytes: null } && keeper.Overlaps(address, size) && generation == Generation &&
+            !host.HasGpuWrittenIndirectArguments(keeper.Address, (uint)keeper.Size))
+        {
+            // Read outside the index lock: an operand read can wait for other threads.
+            var bytes = new byte[keeper.Size];
+            if (host.TryReadGuestOperand(keeper.Address, bytes))
+            {
+                kept = bytes;
+                Span<byte> current = stackalloc byte[keeper.Size];
+                if (host.TryReadIndirectBacking(keeper.Address, current) && current.SequenceEqual(bytes)) backing = bytes;
+            }
+        }
+
+        bool overlaps = false;
+        lock (_reads)
+        {
+            long sequence = Interlocked.Increment(ref _markSequence);
+            try
+            {
+                var reads = Records(_published, out var count);
+                for (int i = FirstOverlap(reads, count, address, size); i < count; i++)
+                {
+                    var read = reads[i];
+                    if (read.Address >= address && read.Address - address >= size) break;
+                    if (read.Invalidated || !read.Overlaps(address, size)) continue;
+                    overlaps = true;
+                    if (!ReferenceEquals(read, keeper) || generation != _generation)
+                    {
+                        read.Invalidated = true;
+                        continue;
+                    }
+                    if (read.Bytes is not null) continue;
+                    if (kept is null)
+                    {
+                        read.Invalidated = true;
+                        continue;
+                    }
+                    read.Backing = backing;
+                    read.Bytes = kept;
+                    MayHaveSavedReads = true;
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _markSequence, unchecked(sequence + 1));
+            }
+        }
+        return overlaps;
     }
 
     public bool HasSaved(ulong address, int size)
@@ -103,7 +188,7 @@ internal sealed class IndirectArgumentWindow(ICommandStreamHost host)
         int index = count == 0 ? -1 : Find(items, count, address, size);
         // Work the host still holds unrecorded comes before this packet: run it first, so its writes keep this record's
         // operand (its own dispatch or draw) or end it (any other writer) as they would have in stream order.
-        if (index >= 0 && !items[index].Invalidated && host.SettleDeferredWork())
+        if (index >= 0 && MaySettle(items[index]) && host.SettleDeferredWork())
         {
             previous = _published;
             items = Records(previous, out count);

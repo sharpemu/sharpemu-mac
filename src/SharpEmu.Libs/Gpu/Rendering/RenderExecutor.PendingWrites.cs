@@ -14,21 +14,24 @@ public sealed partial class RenderExecutor
     internal GpuCommands.IndirectArgumentWindow? IndirectArguments { get; set; }
     private readonly List<PendingMark> _argumentWriteRanges = new();
 
-    // Set while this executor records work behind the thread that owns IndirectArguments (a host that defers whole draws and
-    // dispatches to its render thread: CommandStreamTranslation.RunDeferred, DrainPendingDraws). That work is an earlier
-    // writer than the packets the owner has fetched since, never the executing packet itself: its writes end the records
-    // they reach (Invalidate) and the operands fetched later in the generation (NoteWrite), through the window's
-    // thread-safe calls, instead of preserving anything (BeforeShaderWrite belongs to the owner, in stream order).
-    internal bool IndirectArgumentsElsewhere { get; set; }
+    // The indirect-argument window of a draw or dispatch this executor records behind the thread that interprets its stream
+    // (a host that defers whole draws and dispatches: CommandStreamTranslation.RunDeferred, DrainPendingDraws), as its
+    // packet saw it: the window of the packet's queue (IndirectArguments belongs to the interpreting thread, which moves it
+    // to another queue at each submission) and its generation, the record the packet fetched for itself while the window
+    // held it (Keeper: the work's own writes over it keep its operand) and the operand the packet fetched (Operand).
+    internal readonly record struct DeferredArgumentWindow(GpuCommands.IndirectArgumentWindow? Window, long Generation,
+        GpuCommands.IndirectArgumentWindow.Read? Keeper, byte[]? Operand);
 
-    private long NoteDeferredWrites(GpuCommands.IndirectArgumentWindow window)
+    // Set around the recording of deferred work; null while records are made on the interpreting thread.
+    internal DeferredArgumentWindow? DeferredArguments { get; set; }
+
+    // The window's thread-safe counterpart of PreserveIndirectReads for deferred work.
+    private long NoteDeferredWrites(in DeferredArgumentWindow deferred, out bool overlaps)
     {
-        var generation = window.Generation;
-        foreach (var mark in _argumentWriteRanges)
-        {
-            window.Invalidate(mark.Address, mark.Size);
-            window.NoteWrite(mark.Address, mark.Size, generation);
-        }
+        overlaps = false;
+        if (deferred.Window is { } window)
+            foreach (var mark in _argumentWriteRanges)
+                overlaps |= window.BeforeDeferredWrite(mark.Address, mark.Size, deferred.Keeper, deferred.Generation);
 
         var sequence = _recorder.NextSequence();
         if (sequence != 0)
@@ -53,12 +56,18 @@ public sealed partial class RenderExecutor
 
     private void Record(ResolvedDraw record)
     {
-        if (IndirectArguments is not null)
+        if (DeferredArguments is { } deferred)
+        {
+            _argumentWriteRanges.Clear();
+            MarkPendingWrites(record, _argumentWriteRanges);
+            record.Sequence = NoteDeferredWrites(deferred, out _);
+        }
+        else if (IndirectArguments is not null)
         {
             // A previous record can fail during collection, preservation or sequence allocation.
             _argumentWriteRanges.Clear();
             MarkPendingWrites(record, _argumentWriteRanges);
-            record.Sequence = IndirectArgumentsElsewhere ? NoteDeferredWrites(IndirectArguments) : PreserveIndirectReads(out _);
+            record.Sequence = PreserveIndirectReads(out _);
         }
         else
         {
@@ -70,13 +79,22 @@ public sealed partial class RenderExecutor
 
     private void Record(ResolvedDispatch record)
     {
-        if (!record.Skipped && IndirectArguments is { } window)
+        if (!record.Skipped && DeferredArguments is { } deferred)
         {
-            if (record.IndirectArgumentsAddress != 0 && !IndirectArgumentsElsewhere)
+            // The packet's fetch settled every earlier writer of a held record first (IndirectArgumentWindow.Fetch).
+            if (record.IndirectArgumentsAddress != 0)
+                record.FetchedArguments = deferred.Operand;
+            _argumentWriteRanges.Clear();
+            CollectDispatchWrites(record, _argumentWriteRanges);
+            record.Sequence = NoteDeferredWrites(deferred, out record.WritesFetchedArguments);
+        }
+        else if (!record.Skipped && IndirectArguments is { } window)
+        {
+            if (record.IndirectArgumentsAddress != 0)
                 record.FetchedArguments = window.DispatchOperand;
             _argumentWriteRanges.Clear();
             CollectDispatchWrites(record, _argumentWriteRanges);
-            record.Sequence = IndirectArgumentsElsewhere ? NoteDeferredWrites(window) : PreserveIndirectReads(out record.WritesFetchedArguments);
+            record.Sequence = PreserveIndirectReads(out record.WritesFetchedArguments);
         }
         else
         {
