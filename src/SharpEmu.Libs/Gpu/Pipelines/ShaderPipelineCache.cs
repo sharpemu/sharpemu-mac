@@ -124,7 +124,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             IsWave64 = VgtShaderStages.IsGeometryWave64(shaderStages),
             Passthrough = VgtShaderStages.IsPrimitivePassthrough(shaderStages),
             AmplifiedVerticesOut = VgtShaderStages.AmplifiedVerticesOut(shaderStages, shaderInterface),
-            ExportRingItemSize = shaderInterface.ExportRingItemSize & 0x7FFFu,
+            // VGT_ESGS_RING_ITEMSIZE scales the GS vertex offsets of an NGG export draw only; any other primitive
+            // shader keeps the default 4, as upstream (MeshDrawPlanner: null unless IsNggExportPrimitiveShader), so it
+            // stays out of the program key (StageStaticKey) and compiles no extra variant.
+            ExportRingItemSize = RenderExecutor.IsNggExportPrimitiveShader(shaderStages)
+                ? shaderInterface.ExportRingItemSize & 0x7FFFu
+                : Gen5NggStageInfo.DefaultExportRingItemSize,
         };
     }
 

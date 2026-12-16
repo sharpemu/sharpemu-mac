@@ -298,7 +298,8 @@ public static partial class Gen5MslTranslator
 
         // VGT_ESGS_RING_ITEMSIZE: the GS vertex offsets are vertex indices in units of the ring item size
         // (upstream Gen5SpirvTranslator.Mesh ScaleOffset). The default 4 keeps the historical shift text.
-        private uint RingItemSize => (_request.PrimitiveShader ?? default).ExportRingItemSize;
+        private uint RingItemSize =>
+            _request.PrimitiveShader?.ExportRingItemSize ?? Gen5NggStageInfo.DefaultExportRingItemSize;
 
         // A vertex index as a GS vertex offset, before the 16-bit field mask.
         private string RingOffset(string index) => RingItemSize switch

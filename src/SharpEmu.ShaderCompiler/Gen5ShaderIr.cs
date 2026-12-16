@@ -282,7 +282,10 @@ public readonly record struct Gen5NggStageInfo(
     /// <summary>VGT_ESGS_RING_ITEMSIZE (low 15 bits): the dwords one ES vertex takes in the ES->GS ring. The GS
     /// vertex offsets the geometry engine hands a GS half (v0/v1) are vertex indices in units of this size
     /// (upstream Gen5SpirvTranslator.Mesh, MeshShaderConfiguration.ExportRingItemSize). 4 when unset.</summary>
-    public uint ExportRingItemSize { get; init; } = 4;
+    public uint ExportRingItemSize { get; init; } = DefaultExportRingItemSize;
+
+    /// <summary>The ring item size of a stage that does not set one (and of <c>default</c>, whose field reads 0).</summary>
+    public const uint DefaultExportRingItemSize = 4;
 
     /// <summary>The most primitives one amplified subgroup emits
     /// (GE_NGG_SUBGRP_CNTL.PRIM_AMP_FACTOR).</summary>
