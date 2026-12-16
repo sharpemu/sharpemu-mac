@@ -195,6 +195,13 @@ internal static class MacEventClock
         var age = Math.Max(0, uptimeNow - eventSeconds);
         return ticksNow - (long)(age * frequency);
     }
+
+    /// <summary>
+    /// Whether a motion event belongs to the current hold: stamped at or after it began. An unknown hold time (NaN uptime)
+    /// or event time takes the event.
+    /// </summary>
+    internal static bool IsAfterHold(double eventSeconds, double heldSinceSeconds) =>
+        !double.IsFinite(eventSeconds) || double.IsNaN(heldSinceSeconds) || eventSeconds >= heldSinceSeconds;
 }
 
 /// <summary>

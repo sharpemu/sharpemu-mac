@@ -100,6 +100,7 @@ public sealed class MacHostWindow : IMetalHostWindow
     private nint _processInfo;
     private double _eventUptime;
     private long _eventTicks;
+    private double _heldSinceUptime = double.PositiveInfinity;
 
     private nint _application;
     private nint _window;
@@ -963,7 +964,8 @@ public sealed class MacHostWindow : IMetalHostWindow
             case EventOtherMouseDragged:
             {
                 MacInputEvents.ReadMotion(nsEvent, out var deltaX, out var deltaY, out var seconds);
-                if (deltaX != 0 || deltaY != 0)
+                // Motion queued before the hold (and the warp to the centre) belongs to the free cursor.
+                if ((deltaX != 0 || deltaY != 0) && MacEventClock.IsAfterHold(seconds, _heldSinceUptime))
                 {
                     var timestamp = MacEventClock.ToStopwatch(seconds, _eventUptime, _eventTicks, Stopwatch.Frequency);
                     InputWindow.Sink.AddMotion((float)deltaX, (float)deltaY, timestamp);
@@ -1011,6 +1013,7 @@ public sealed class MacHostWindow : IMetalHostWindow
         }
 
         held &= MacCursorHold.CGAssociateMouseAndMouseCursorPosition(0) == 0;
+        _heldSinceUptime = SystemUptime();
         _cursorHideDeadline = 0;
         SetCursorVisible(false);
         return held;

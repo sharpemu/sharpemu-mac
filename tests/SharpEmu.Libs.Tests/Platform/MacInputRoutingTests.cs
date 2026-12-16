@@ -139,6 +139,18 @@ public sealed partial class MacInputRoutingTests
     }
 
     [Fact]
+    public void MotionQueuedBeforeTheHoldIsNotMouseLook()
+    {
+        Assert.False(MacEventClock.IsAfterHold(99.9, 100.0));
+        Assert.True(MacEventClock.IsAfterHold(100.0, 100.0));
+        Assert.True(MacEventClock.IsAfterHold(100.1, 100.0));
+        Assert.True(MacEventClock.IsAfterHold(double.NaN, 100.0));
+        Assert.True(MacEventClock.IsAfterHold(99.0, double.NaN));
+        // No hold yet (the window starts at +infinity): nothing counts.
+        Assert.False(MacEventClock.IsAfterHold(1e9, double.PositiveInfinity));
+    }
+
+    [Fact]
     public void TheHeldCursorGoesToTheContentCentreInQuartzCoordinates()
     {
         // A 800x600 content view under a 28-point title bar, window bottom-left at (100, 200) on a 1080-point screen.
