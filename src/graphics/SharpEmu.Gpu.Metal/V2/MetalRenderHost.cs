@@ -849,7 +849,9 @@ internal sealed partial class MetalRenderHost :
             DsTrace.Emit(DsEv.MCOMMIT, serial, (ulong)cause, _pendingLabelWrites,
                 SharpEmu.Libs.Gpu.GpuCommands.CommandStreamQueue.DsCurrentSubmissionId);
         }
-        if (_pendingLabelWrites != 0 && ScheduleLabelSubmissions &&
+        // A discarded buffer (the failure injection) is never committed: waiting until it is
+        // scheduled would park the nudge thread for good, and the host's dispose with it.
+        if (discarded == 0 && _pendingLabelWrites != 0 && ScheduleLabelSubmissions &&
             System.Diagnostics.Stopwatch.GetTimestamp() - _lastCommitTimestamp > QuietQueueTicks)
         {
             // A queue that commits a hundred buffers in two seconds waits hundreds of
