@@ -34,6 +34,10 @@ public static partial class Gen5MslTranslator
     /// Every helper block a module with <paramref name="preludes"/> carries, in emission
     /// order, without the per-request resource struct (no prelude refers to it).
     /// </summary>
+    /// <summary>The exact normalized conversions (Templates/norm_prelude.msl: sharpemu_norm_decode_magnitude,
+    /// sharpemu_norm_encode, upstream SpirvNormalized) for host kernels that convert guest UNORM/SNORM data.</summary>
+    public static string NormalizedConversionPrelude => MslTemplates.Render("norm_prelude");
+
     internal static string RenderModulePreludes(Gen5MslPreludes preludes) =>
         RenderModulePreludes(preludes, Gen5MslCodegenOptions.FromEnvironment);
 
