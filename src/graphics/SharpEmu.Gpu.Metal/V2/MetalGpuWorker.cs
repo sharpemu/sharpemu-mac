@@ -606,6 +606,21 @@ internal sealed class MetalCompletionQueue : IDisposable
 
     private volatile bool _runningReleasedWork;
 
+    /// <summary>
+    /// The newest serial through which every completion work queued here has run: one below the lowest serial still
+    /// pending (its work queued or running), or <paramref name="reached"/> when none is. A worker that writes what a
+    /// serial's completion work would (a failed submission's label replays) bounds itself by this, so it never writes
+    /// ahead of an earlier serial's work still on the completion thread.
+    /// </summary>
+    public ulong CompletionWorkRanThrough(ulong reached)
+    {
+        lock (_gate)
+        {
+            var lowest = MinimumPendingSerial();
+            return lowest == ulong.MaxValue || lowest > reached ? reached : lowest - 1;
+        }
+    }
+
     // The command buffer of serial finished with an error and will never signal it (RecordFinished, the one caller): it
     // counts as reached once every serial before it signalled or failed, and then its completion work and every earlier
     // serial's runs, in serial order on the completion thread, as if the event had passed it. The stores, labels and

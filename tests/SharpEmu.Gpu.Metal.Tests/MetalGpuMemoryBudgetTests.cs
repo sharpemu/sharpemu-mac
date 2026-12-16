@@ -252,6 +252,76 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
     }
 
     // The first commit from now on is discarded; the test records its outcome itself.
+    // A failed submission S2 that owes no store carries a GPU-timed end-of-pipe label: a GPU copy the GPU discarded, so the
+    // host replays its staged bytes. The earlier submission S1 is still running its completion work (held by the test).
+    // The replay is written once, by S2's own label completion on the completion thread: after S1's work ends, not while
+    // it runs (the worker's step after the failure, which takes it and runs the recovery, writes nothing then), and
+    // before any later worker step.
+    [Fact]
+    public void AFailedSubmissionsReplayedLabelIsWrittenOnceByItsCompletionAfterTheEarlierSerialsWork()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        var queue = host.Completions;
+        const ulong Earlier = Label + 0x200;
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Earlier, 0x1111));
+        host.FlushCommandBuffer();
+        var earlier = host.SubmissionSerial - 1;
+        using var earlierRunning = new ManualResetEventSlim();
+        using var releaseEarlier = new ManualResetEventSlim();
+        var labelAtEndOfEarlierWork = ulong.MaxValue;
+        queue.Enqueue(earlier, () =>
+        {
+            earlierRunning.Set();
+            releaseEarlier.Wait(10_000);
+            labelAtEndOfEarlierWork = rig.Backing.Read64(Label);
+        });
+        ulong whileEarlierRuns, afterFailedWork;
+        long replayedWhileEarlierRuns, replayedAfterFailedWork;
+        StrongBox<ulong> failed;
+        try
+        {
+            Assert.True(earlierRunning.Wait(5000), "S1's completion work did not start");
+            failed = InjectOneFailure(host);
+            host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, Label, 0x1234));
+            host.FlushCommandBuffer();
+            host.SubmissionFailureInjection = null;
+            Assert.True(failed.Value > earlier, $"failed={failed.Value} earlier={earlier}");
+            Task.Run(() => queue.RecordFinished(failed.Value, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory")).Wait();
+            // The worker's step the failure wakes (FailureRecorded): it takes the failure and settles what it may.
+            host.PollGpuCompletions();
+            whileEarlierRuns = rig.Backing.Read64(Label);
+            replayedWhileEarlierRuns = host.ReplayedLabels;
+            releaseEarlier.Set();
+            Assert.True(Task.Run(() => queue.WaitFor(failed.Value)).Wait(10_000), "the failed submission's completion work did not run");
+            // No worker step between: only the completion thread can have written the replay.
+            afterFailedWork = rig.Backing.Read64(Label);
+            replayedAfterFailedWork = host.ReplayedLabels;
+        }
+        finally
+        {
+            releaseEarlier.Set();
+            host.SubmissionFailureInjection = null;
+        }
+
+        host.FlushAndWaitForGpu();
+        for (var poll = 0; poll < 3; poll++) host.PollGpuCompletions();
+        output.WriteLine(
+            $"earlier={earlier} failed={failed.Value} whileEarlierRuns=0x{whileEarlierRuns:X} atEndOfEarlierWork=0x{labelAtEndOfEarlierWork:X} " +
+            $"afterFailedWork=0x{afterFailedWork:X} replayed: whileEarlierRuns={replayedWhileEarlierRuns} " +
+            $"afterFailedWork={replayedAfterFailedWork} total={host.ReplayedLabels}");
+        Assert.True(whileEarlierRuns == 0 && replayedWhileEarlierRuns == 0,
+            $"the failed submission's label was written while S1's completion work still ran: 0x{whileEarlierRuns:X}");
+        Assert.True(labelAtEndOfEarlierWork == 0, $"the label was written before S1's completion work ended: 0x{labelAtEndOfEarlierWork:X}");
+        Assert.True(afterFailedWork == 0x1234, $"the failed submission's own completion work did not write its label: 0x{afterFailedWork:X}");
+        Assert.Equal(1L, replayedAfterFailedWork);
+        Assert.Equal(1L, host.ReplayedLabels);
+        Assert.Equal(0x1234UL, rig.Backing.Read64(Label));
+        Assert.Equal(0x1111UL, rig.Backing.Read64(Earlier));
+        Assert.Equal(1L, host.OutOfMemoryFailures);
+    }
+
     private static StrongBox<ulong> InjectOneFailure(MetalRenderHost host)
     {
         var failed = new StrongBox<ulong>();

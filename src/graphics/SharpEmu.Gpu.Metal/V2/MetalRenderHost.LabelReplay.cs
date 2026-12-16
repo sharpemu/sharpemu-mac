@@ -62,9 +62,12 @@ internal sealed partial class MetalRenderHost
     // stores dropped as if it had finished, so the guest waited on them forever.
     // The outcome is the one per-serial state the handler sets in a single step: a serial reads
     // pending until then, so it is never neither waiting for its handler nor failed.
+    // The worker settles only through the serial whose completion work has all run (CompletionWorkRanThrough): a failed
+    // serial's labels are written by its own label completion, after every earlier serial's interrupts, flips and stores,
+    // and the worker writes only what that left (its handler had not run yet) or drops a completed one's.
     private void SettleLabelReplaysThrough(ulong completed)
     {
-        var settledThrough = SettleKnownLabelReplaysThrough(completed);
+        var settledThrough = SettleKnownLabelReplaysThrough(_completions.CompletionWorkRanThrough(completed));
         // Every serial below the first unsettled replay is settled: its outcome is no longer needed.
         _completions.ForgetSettledThrough(settledThrough);
     }
