@@ -642,7 +642,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // role names the use for the alias trace: rt, rt-overwrite, rt-load, depth, depth-read, storage, texture, other.
     private void SynchronizeAliases(
         ResourceSlotIdentifier imageIdentifier, bool takesGpuOwnership, bool keepsDepthPlane = false,
-        string role = "other")
+        string role = "other", bool claimsStencil = true)
     {
         var image = _slots[imageIdentifier];
         _aliasSyncRole = role;
@@ -654,7 +654,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             NoteGpuWrittenImageLocked(image);
         }
 
-        SynchronizeStencilPlanes(imageIdentifier, image, takesGpuOwnership);
+        SynchronizeStencilPlanes(imageIdentifier, image, takesGpuOwnership, claimsStencil);
         if (ImageDescription.IsEmptyRange(image.Description.Data) || !_pageOwners.MayHaveOwners(address, size))
         {
             return;
@@ -1008,7 +1008,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// Caller holds the lock.
     /// </summary>
     private void SynchronizeStencilPlanes(
-        ResourceSlotIdentifier imageIdentifier, MetalCachedImage image, bool takesGpuOwnership)
+        ResourceSlotIdentifier imageIdentifier, MetalCachedImage image, bool takesGpuOwnership, bool claimsStencil = true)
     {
         if (!StencilPlaneSyncEnabled || _stencilOwners.Count == 0 ||
             ImageDescription.IsEmptyRange(image.Description.Data))
@@ -1093,6 +1093,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return;
         }
 
+        if (!claimsStencil)
+        {
+            LeaveStencilPlaneToGuest(imageIdentifier, image);
+            return;
+        }
+
         // A depth image binds: an image that wrote its stencil bytes since hands them over,
         // on the device when it can (the depth plane stays as the texture holds it), and
         // otherwise by publishing them while the depth image reloads both planes from guest
@@ -1169,6 +1175,43 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.MarkCpuDirty(MetalImageDirtyCause.AliasWrite);
         }
     }
+
+    // Upstream's DepthTargetUse (GuestImageCache.AcquireDepthTargetCore): the DB reads the stencil plane only with the
+    // stencil test enabled and writes it only on a stencil write or clear, so a depth bind that does neither leaves that
+    // memory to the guest, which can keep other data there (a colour texture). Such a bind takes no image's bytes over
+    // and claims no GPU ownership of the plane: when another image over the plane holds bytes guest memory does not, the
+    // depth image's stencil is marked stale (its writeback leaves the plane alone, and the next bind that uses stencil
+    // takes the bytes over as above). Caller holds the lock.
+    private void LeaveStencilPlaneToGuest(ResourceSlotIdentifier imageIdentifier, MetalCachedImage image)
+    {
+        var stencil = image.Description.Stencil;
+        foreach (var otherIdentifier in FindImagesInRange(stencil.Address, stencil.Size, pageOverlap: false))
+        {
+            if (otherIdentifier == imageIdentifier || _slots.TryGet(otherIdentifier) is not { } other ||
+                !other.Overlaps(stencil.Address, stencil.Size) || image.Overlaps(other.Description.Data.Address, other.Description.Data.Size))
+            {
+                continue;
+            }
+
+            if (other.IsGpuModified && !image.StencilPlaneStale)
+            {
+                image.StencilPlaneStale = true;
+                _stencilPlanesLeft++;
+            }
+        }
+    }
+
+    private long _stencilPlanesLeft;
+
+    /// <summary>
+    /// SHARPEMU_METAL_V2_STENCIL_USE=0 makes every depth bind of a surface with stencil claim its plane again, as before
+    /// the port of upstream's DepthTargetUse. Tests switch it.
+    /// </summary>
+    internal static bool StencilUseClaims { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_STENCIL_USE") != "0";
+
+    /// <summary>Depth binds that used no stencil and left a plane another image holds to it (LeaveStencilPlaneToGuest).</summary>
+    public long TakeStencilPlanesLeft() => Interlocked.Exchange(ref _stencilPlanesLeft, 0);
 
     // SHARPEMU_METAL_V2_TRACE_STENCIL_PLANE=<hex address>: every hand-over decision into the depth image whose
     // stencil plane starts there.
@@ -1964,12 +2007,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// stays what it was, and so does every alias that holds a copy of it.
     /// </param>
     /// <param name="deferRefresh">As for <see cref="AcquireColorTargetView"/>.</param>
+    /// <param name="usesStencil">
+    /// False when the pass neither tests nor writes stencil: the stencil plane stays the guest's memory
+    /// (LeaveStencilPlaneToGuest, upstream DepthTargetUse).
+    /// </param>
     public nint AcquireDepthTargetView(
         ResourceSlotIdentifier imageIdentifier,
         in ImageRequest request,
         bool writes = true,
         bool writesDepth = true,
-        bool deferRefresh = false)
+        bool deferRefresh = false,
+        bool usesStencil = true)
     {
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
@@ -2002,8 +2050,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
+        // A bind that neither tests nor writes stencil leaves the plane to the guest (LeaveStencilPlaneToGuest); one that
+        // moves the plane has already published the old one and reloads the new one below either way.
         SynchronizeAliases(
-            imageIdentifier, takesGpuOwnership: writes, keepsDepthPlane: stencilOnly, role: writes ? "depth" : "depth-read");
+            imageIdentifier, takesGpuOwnership: writes, keepsDepthPlane: stencilOnly, role: writes ? "depth" : "depth-read",
+            claimsStencil: usesStencil || stencilMoved || !StencilUseClaims);
         // Only a target the pass writes can be one it clears. The refresh reads the
         // stencil plane from where the image has it, so a request that moves the plane
         // refreshes now, before the description changes.
