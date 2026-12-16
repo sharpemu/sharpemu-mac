@@ -13,7 +13,8 @@ internal sealed class SystemMenuHintLayer : OverlayBannerLayer
 
     private const float GlyphScale = 0.9f;
     private const float Gap = 12;
-    private static readonly OverlayPrompt KeyboardPrompt = new(OverlayButton.Confirm, string.Empty, "F3");
+    // The key named is the one the window routes (F6 on macOS, F3 elsewhere).
+    private static OverlayPrompt KeyboardPrompt => new(OverlayButton.Confirm, string.Empty, SystemUiKeys.MenuKeyName);
     private static readonly OverlayPrompt[] ControllerPrompts =
     [
         new(OverlayButton.L1, string.Empty, string.Empty),

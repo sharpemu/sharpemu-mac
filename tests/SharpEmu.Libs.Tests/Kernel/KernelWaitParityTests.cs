@@ -305,15 +305,14 @@ public sealed class KernelWaitParityTests
         var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
         var queue = CreateQueue(ctx);
         var gate = typeof(Equeue).GetField("_eventQueueGate", fields)!.GetValue(null)!;
-        var timers = (IDictionary)typeof(Equeue).GetField("_hrTimers", fields)!.GetValue(null)!;
         var parked = typeof(Equeue).GetField("_parkedHrTimers", fields)!;
         var held = true;
         GuestClockHold.Pause();
         try
         {
             ArmTimer(ctx, queue, id, (ulong)nanoseconds);
-            object timer;
-            lock (gate) timer = timers[(queue, id)]!;
+            // The fork keeps an HR timer as a knote of its queue (no _hrTimers table); its arm is what parks.
+            var timer = Equeue.HrTimerArmForTest(queue, id)!;
             bool IsParked()
             {
                 lock (gate) return parked.GetValue(null) is IEnumerable arms && arms.Cast<object>().Contains(timer);
@@ -370,7 +369,6 @@ public sealed class KernelWaitParityTests
         var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
         var queue = CreateQueue(ctx);
         var gate = typeof(Equeue).GetField("_eventQueueGate", fields)!.GetValue(null)!;
-        var timers = (IDictionary)typeof(Equeue).GetField("_hrTimers", fields)!.GetValue(null)!;
         var parked = typeof(Equeue).GetField("_parkedHrTimers", fields)!;
         GuestClockHold.Pause();
         try
@@ -379,8 +377,11 @@ public sealed class KernelWaitParityTests
             ArmTimer(ctx, queue, laterId, 500_000_000);
             bool IsParked(int id)
             {
+                // The fork keeps an HR timer as a knote of its queue (no _hrTimers table). The arm is looked up
+                // first: the queue's gate is taken before _eventQueueGate, never inside it.
+                var timer = Equeue.HrTimerArmForTest(queue, id);
                 lock (gate)
-                    return timers[(queue, id)] is { } timer && parked.GetValue(null) is IEnumerable arms &&
+                    return timer is not null && parked.GetValue(null) is IEnumerable arms &&
                         arms.Cast<object>().Contains(timer);
             }
             Assert.True(SpinWait.SpinUntil(() => IsParked(dueId) && IsParked(laterId), 3000));

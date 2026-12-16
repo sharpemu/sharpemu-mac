@@ -1,0 +1,81 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using Xunit;
+using Xunit.Abstractions;
+
+namespace SharpEmu.Gpu.Metal.Tests.Scenes;
+
+/// <summary>
+/// Upstream ad3cecef7 (B2-3/B4-7, Horizon Zero Dawn Remastered): when PA_SC_AA_CONFIG declares more samples than the host
+/// rasterizes (EQAA), a pixel program reading PERSP_SAMPLE barycentrics must see them at sample 0's programmed location
+/// (PA_SC_AA_SAMPLE_LOCS, PixelSampleZero.Offset), not at the pixel centre. The shared engine hands the state to the
+/// translator as ShaderCompileRequest.PixelSampleZeroState; the Metal translator reads no such field.
+/// </summary>
+public sealed class SampleZeroSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+{
+    private const uint Size = 16;
+    private const uint PerspectiveSample = 1u; // SPI_PS_INPUT_ENA.PERSP_SAMPLE_ENA
+
+    // A red ramp across the target: red is 0 at the left edge and 1 at the right edge.
+    private static SceneVertex[] RedRamp() =>
+    [
+        SceneVertex.At(-1, -1, 0.5f, 0, 0, 0), SceneVertex.At(1, -1, 0.5f, 1, 0, 0), SceneVertex.At(-1, 1, 0.5f, 0, 0, 0),
+        SceneVertex.At(-1, 1, 0.5f, 0, 0, 0), SceneVertex.At(1, -1, 0.5f, 1, 0, 0), SceneVertex.At(1, 1, 0.5f, 1, 0, 0),
+    ];
+
+    private byte[] Draw(bool declareFourSamples)
+    {
+        using var rig = CreateRig()!;
+        var target = rig.ColorTarget(Size, Size);
+        var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
+        state.Context[Cx.SpiPsInputEna] = PerspectiveSample;
+        state.Context[Cx.SpiPsInputAddr] = PerspectiveSample;
+        if (declareFourSamples)
+        {
+            // 4 samples declared, one rasterized; sample 0 sits a quarter pixel to the right (X = 4/16, Y = 0) in every quad position.
+            state.Context[Cx.PaScAaConfig] = 2u | (2u << 4);
+            foreach (var word in new[] { 0, 4, 8, 12 })
+            {
+                state.Context[0x2FEu + (uint)word] = 0x04;
+            }
+        }
+
+        rig.Submit(rig.DrawMesh(new ScenePm4(), state, RedRamp()));
+        Assert.Empty(rig.Fatals);
+        return rig.ReadImage(target, Size, Size);
+    }
+
+    [Fact]
+    public void WithoutDeclaredExtraSamplesSampleBarycentricsAreAtThePixelCentre()
+    {
+        if (CreateRig() is not { } probe) return;
+        probe.Dispose();
+        var pixels = Draw(declareFourSamples: false);
+        for (var x = 1; x < Size - 1; x += 3)
+        {
+            var expected = (x + 0.5f) / Size * 255f;
+            Assert.InRange(pixels[((8 * (int)Size) + x) * 4], expected - 1.6f, expected + 1.6f);
+        }
+    }
+
+    [Fact]
+    public void WhenTheGuestDeclaresMoreSamplesThanAreRasterizedSampleBarycentricsAreAtSampleZero()
+    {
+        if (CreateRig() is not { } probe) return;
+        probe.Dispose();
+        var pixels = Draw(declareFourSamples: true);
+        var errors = new List<string>();
+        for (var x = 1; x < Size - 1; x += 3)
+        {
+            var expected = (x + 0.75f) / Size * 255f;
+            var red = pixels[((8 * (int)Size) + x) * 4];
+            if (MathF.Abs(red - expected) > 1.6f)
+            {
+                errors.Add($"x={x}: red {red}, sample 0 gives {expected:F1}, the pixel centre {(x + 0.5f) / Size * 255f:F1}");
+            }
+        }
+
+        Assert.True(errors.Count == 0, string.Join(" | ", errors));
+    }
+}

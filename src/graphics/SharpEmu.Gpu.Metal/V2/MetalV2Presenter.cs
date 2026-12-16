@@ -590,6 +590,8 @@ internal static partial class MetalV2Presenter
                 _presentSampler =CreateLinearSampler(_device);
                 InitializeHdrOutput(window);
                 SyncDrawableSize();
+                // The system menu and screenshots read frames back and pause on a still frame through this presenter.
+                PresenterFrameCapture.Service = FrameCaptureService.Instance;
             }
             finally
             {
@@ -610,6 +612,7 @@ internal static partial class MetalV2Presenter
         }
         finally
         {
+            ReleaseSystemUiResources();
             ReleasePerfOverlayResources();
             ReleaseOverlayLayerResources();
             Volatile.Write(ref _hostWindow, null);
@@ -689,6 +692,7 @@ internal static partial class MetalV2Presenter
         try
         {
             var window = Volatile.Read(ref _hostWindow);
+            PollFrameReadback();
             if (window is null || window.IsMinimized)
             {
                 Thread.Sleep(8);
@@ -705,6 +709,13 @@ internal static partial class MetalV2Presenter
             AdoptPendingFrame();
             UploadPendingHostFrame();
             UpdateOutputColor(window);
+            if (Volatile.Read(ref _pausedFrame) is { } paused)
+            {
+                PresentPausedFrame(window, paused);
+                return;
+            }
+
+            LeavePausedPresentation();
             // The GPU worker promotes frames too, when it publishes one and when it asks
             // for a flip slot, and a promotion releases the frame it replaces. So the
             // presented frame is read under the gate and held until the encoder has bound
@@ -734,6 +745,8 @@ internal static partial class MetalV2Presenter
 
             try
             {
+                UpdateGpuCapture(presentedSequence);
+                var captureWanted = CaptureWanted();
                 var texture = presented != 0 ? presented : _hostFrameTexture;
                 var width = presented != 0 ? presentedWidth : _hostFrameWidth;
                 var height = presented != 0 ? presentedHeight : _hostFrameHeight;
@@ -760,7 +773,8 @@ internal static partial class MetalV2Presenter
                 // The performance panel refreshes on its own clock, so it also counts as animated.
                 if (ReusePresentedFrame &&
                     !PresentationCache.NeedsPresent(
-                        in stamp, (presented == 0 && !movie) || PerfOverlayNeedsPresent() || OverlayLayersNeedPresent()))
+                        in stamp,
+                        (presented == 0 && !movie) || PerfOverlayNeedsPresent() || OverlayLayersNeedPresent() || captureWanted))
                 {
                     ReportPresentationStatistics(presented: false);
                     // nextDrawable normally paces this loop; skipping it must not spin.
@@ -799,6 +813,13 @@ internal static partial class MetalV2Presenter
                 EncodeOverlayLayers(encoder);
                 EncodePerfOverlay(encoder, window.ContentsScale);
                 MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+                if (captureWanted)
+                {
+                    // The same frame without the overlays, after the drawable's pass and before the commit below.
+                    StartFrameReadback(commandBuffer, texture, width, height, !movie && presented != 0 && presentedHdr,
+                        fill: false);
+                }
+
                 MetalNative.SendVoid(commandBuffer, MetalNative.Selector("presentDrawable:"), drawable);
                 MetalMemoryTelemetry.Commits.Add();
                 MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
@@ -896,6 +917,13 @@ internal static partial class MetalV2Presenter
         }
         while (Volatile.Read(ref _host) is { } host)
         {
+            if (PresentationPaused)
+            {
+                // Nothing is promoted while paused; resuming signals the pacer (ShowPausedFrame).
+                _flipPacerSignal.WaitOne(50);
+                continue;
+            }
+
             var wakeAt = long.MaxValue;
             var waitingForGpu = false;
             // This thread has no pool: what the promotion and the event read autorelease is
@@ -1009,7 +1037,8 @@ internal static partial class MetalV2Presenter
     // reach the display (vblank, flip rate and flip mode).
     private static bool TryPromotePendingLocked()
     {
-        if (!_pendingFrames.TryPeek(out var frame))
+        // While the system menu shows its paused frame no guest frame reaches the display: the flips wait, unmarked.
+        if (Volatile.Read(ref _pausedFrame) is not null || !_pendingFrames.TryPeek(out var frame))
         {
             return false;
         }
@@ -1141,9 +1170,12 @@ internal static partial class MetalV2Presenter
     internal static bool NeedsLinearEncode(ulong pixelFormat, bool hdr) =>
         !hdr && pixelFormat is MtlFormat.Rgba16Float or MtlFormat.Rgba32Float;
 
-    private static void EncodePresent(nint encoder, nint texture, uint frameWidth, uint frameHeight, bool isHdr)
+    // sdrTarget: the target is a BGRA8 capture texture, whatever the layer is (the HDR pipeline writes extended-range
+    // floats). fill: stretch over the whole target, as a paused frame (already composed at a drawable's size) is.
+    private static void EncodePresent(
+        nint encoder, nint texture, uint frameWidth, uint frameHeight, bool isHdr, bool sdrTarget = false, bool fill = false)
     {
-        if (_layerHdrActive)
+        if (_layerHdrActive && !sdrTarget)
         {
             EncodeHdrPresentState(encoder, _hdrPresentPipeline, isHdr, _edrCurrentHeadroom);
         }
@@ -1160,7 +1192,7 @@ internal static partial class MetalV2Presenter
         var scaleY = _drawableHeight / frameHeight;
         var viewportWidth = _drawableWidth;
         var viewportHeight = _drawableHeight;
-        if (_videoOptions.ScalingMode != HostScalingMode.Stretch)
+        if (!fill && _videoOptions.ScalingMode != HostScalingMode.Stretch)
         {
             var scale = _videoOptions.ScalingMode == HostScalingMode.Cover
                 ? Math.Max(scaleX, scaleY)

@@ -122,7 +122,10 @@ public static unsafe class GuestClockHold
         }
     }
 
-    internal static event Action? Resumed;
+    // Raised after each outer resume, outside the gate, on the releasing thread (in the two-process split, the guest
+    // process's reader of the GPU process's notices). Handlers must not block: timed kernel waits whose timeout came due
+    // during the hold queue their re-arm from here. Public because the kernel (SharpEmu.Libs) has no friend access.
+    public static event Action? Resumed;
 
     public static void Resume()
     {

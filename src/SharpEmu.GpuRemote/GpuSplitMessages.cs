@@ -78,6 +78,40 @@ public enum GpuSplitNotice : uint
 
     /// <summary>The GPU process's guest clock hold ended (protocol 19).</summary>
     GuestClockReleased = 8,
+
+    // Protocol 20: the system UI. B's window routes its keys and state to the menu, which runs in A.
+
+    /// <summary>The system menu key (<c>SystemUiKeys.MenuKeyName</c>) went down in B's window.</summary>
+    ToggleSystemMenu = 9,
+
+    /// <summary>The screenshot key went down in B's window.</summary>
+    TakeScreenshot = 10,
+
+    /// <summary>B's window entered (text "1") or left ("0") fullscreen; sent at the start and on every change.</summary>
+    FullscreenState = 11,
+
+    /// <summary>B's performance overlay was turned on ("1") or off ("0"); at the start and on every change.</summary>
+    PerformanceOverlayState = 12,
+
+    /// <summary>The backing scale of B's window's screen (invariant decimal); at the start and on every change.</summary>
+    HostDisplayScale = 13,
+}
+
+/// <summary>Kinds of <see cref="SystemUiRequestMessage"/> (protocol 20).</summary>
+public enum GpuSplitSystemUiRequest : uint
+{
+    /// <summary>Capture the next presented frame; <see cref="SystemUiRequestMessage.Serial"/> names the request.</summary>
+    CaptureFrame = 1,
+
+    /// <summary>No capture is wanted any more.</summary>
+    CancelCapture = 2,
+
+    /// <summary>The menu closed: present the guest's frames again.</summary>
+    ClearPausedFrame = 3,
+
+    ToggleFullscreen = 4,
+
+    TogglePerformanceOverlay = 5,
 }
 
 /// <summary>Bits of <see cref="SplitStartMessage.ConsoleFlags"/>.</summary>
@@ -395,6 +429,85 @@ public struct OverlayLayerMessage
 
     /// <summary>Where this record's piece goes in the layer.</summary>
     public uint Offset;
+
+    /// <summary>The layer's draw order (<c>OverlayLayer.Order</c>); B draws by it, then by id (protocol 20).</summary>
+    public int Order;
+
+    /// <summary>How far right of <see cref="Left"/> the layer is drawn (a banner sliding; protocol 20).</summary>
+    public int HorizontalOffset;
+}
+
+/// <summary>Values of <see cref="OverlayLayerMessage.Visible"/>.</summary>
+public static class OverlayLayerVisibility
+{
+    public const uint Hidden = 0;
+    public const uint Painted = 1;
+
+    /// <summary>The layer B holds only moved: no pixels follow, B takes the new offset (protocol 20).</summary>
+    public const uint Moved = 2;
+}
+
+/// <summary>A → B <see cref="GpuRemoteMessage.SystemUiRequest"/> (protocol 20).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SystemUiRequestMessage
+{
+    /// <summary><see cref="GpuSplitSystemUiRequest"/>.</summary>
+    public uint Kind;
+    public uint Reserved;
+    public ulong Serial;
+}
+
+/// <summary>
+/// The header of each piece of a frame crossing the split: <see cref="GpuRemoteMessage.PausedFrame"/> (A → B) and
+/// <see cref="GpuRemoteMessage.CapturedFrame"/> (B → A). BGRA8 rows, <see cref="Width"/> * 4 bytes each (protocol 20).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FramePieceMessage
+{
+    /// <summary>The widest or tallest frame either side accepts.</summary>
+    public const uint MaxSide = 16384;
+
+    /// <summary>The largest frame either side assembles (an 8K frame is about 133 MB).</summary>
+    public const uint MaxTotalBytes = 160u * 1024 * 1024;
+
+    /// <summary>
+    /// Whether the header names a frame a receiver may allocate: both sides 1..<see cref="MaxSide"/>, its bytes exactly
+    /// Width * Height * 4 and at most <see cref="MaxTotalBytes"/>. Checked before the frame's buffer is allocated.
+    /// </summary>
+    public static bool IsValidFrame(in FramePieceMessage header) =>
+        header.Width is > 0 and <= MaxSide && header.Height is > 0 and <= MaxSide &&
+        header.TotalBytes <= MaxTotalBytes && (ulong)header.Width * header.Height * 4 == header.TotalBytes;
+
+    public uint Width;
+    public uint Height;
+
+    /// <summary>1: the pixels are PQ code values of an HDR presentation.</summary>
+    public uint IsHdr;
+
+    /// <summary>The SDR white level of an HDR capture, in units of 80 nits.</summary>
+    public float SdrWhiteLevel;
+
+    /// <summary>Bytes of the whole frame (Width * Height * 4); 0 on a captured frame: the capture failed.</summary>
+    public uint TotalBytes;
+
+    /// <summary>Where this record's piece goes in the frame.</summary>
+    public uint Offset;
+
+    /// <summary>A captured frame: the serial of the capture request B answered.</summary>
+    public ulong Serial;
+}
+
+/// <summary>B → A <see cref="GpuRemoteMessage.SystemMenuPointer"/>: content-view points, top-left origin (protocol 20).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SystemMenuPointerMessage
+{
+    /// <summary><c>SystemMenuPointer</c>: Move, Click, WheelUp, WheelDown.</summary>
+    public uint Action;
+    public float X;
+    public float Y;
+    public float WindowWidth;
+    public float WindowHeight;
+    public uint Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential)]
