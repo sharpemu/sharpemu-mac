@@ -493,6 +493,12 @@ public static partial class Gen5MslTranslator
             source.AppendLine("    bool sharpemu_mesh_wait = false;");
             source.AppendLine("    uint sharpemu_mesh_round = 0u;");
             source.AppendLine($"    {MeshVertexStructName} sharpemu_out = {{}};");
+            if (_writesPointSize)
+            {
+                // A vertex that skips its point-size export draws a 1.0 point, not a zero-size one
+                // (upstream Gen5SpirvTranslator.Mesh declares the output with the initial value 1.0).
+                source.AppendLine("    sharpemu_out.sharpemu_point_size = 1.0f;");
+            }
 
             // A primitive no lane exported stays culled; a degenerate index triple is how
             // Metal expresses that, since a mesh primitive cannot be dropped in place.

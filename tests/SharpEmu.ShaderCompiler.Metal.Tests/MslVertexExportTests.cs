@@ -140,6 +140,37 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         AssertCompiles(shader);
     }
 
+    // A mesh vertex whose lane skips the point-size export draws a 1.0 point, not a zero-size one (upstream
+    // Gen5MeshShaderTests.MeshPointSizeStartsAtOne: the PointSize output starts at 1.0). Programs that write no point
+    // size keep their source unchanged.
+    [Fact]
+    public void MeshPointSizeStartsAtOne()
+    {
+        var points = Gen5NggFixtures.StageInfo with { OutputPrimitiveType = Gen5NggExports.OutputPrimitivePointList };
+        var shader = Gen5NggFixtures.CompileOrThrow(MeshWithPos1(Bits(4.0f), enableMask: 0x1), points, positionExportControl:
+            MiscVector | UseVertexPointSize);
+        Assert.Contains("topology::point", shader.Source);
+        const string init = "    sharpemu_out.sharpemu_point_size = 1.0f;";
+        var start = shader.Source.IndexOf(init, StringComparison.Ordinal);
+        Assert.True(start >= 0, shader.Source);
+        var declared = shader.Source.IndexOf("Gen5MeshVertex sharpemu_out = {};", StringComparison.Ordinal);
+        Assert.InRange(declared, 0, start);
+        var written = shader.Source.IndexOf("sharpemu_out.sharpemu_point_size = as_type<float>(", StringComparison.Ordinal);
+        Assert.True(written > start, "the export must overwrite the initial 1.0, not precede it");
+        AssertCompiles(shader);
+
+        var noPointSize = Gen5NggFixtures.CompileOrThrow(MeshWithPos1(layer: 1u), positionExportControl:
+            MiscVector | UseVertexLayer);
+        Assert.DoesNotContain("sharpemu_point_size", noPointSize.Source);
+
+        // A triangle mesh that exports a point size compiles (Metal refuses [[point_size]] outside topology::point)
+        // and drops the size, which only point primitives use.
+        var triangles = Gen5NggFixtures.CompileOrThrow(MeshWithPos1(Bits(4.0f), enableMask: 0x1), positionExportControl:
+            MiscVector | UseVertexPointSize);
+        Assert.DoesNotContain("sharpemu_point_size", triangles.Source);
+        AssertCompiles(triangles);
+    }
+
     // ---- point form (Gen5MslPointSize) ----
 
     [Fact]
@@ -464,7 +495,7 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
 
     /// <summary>The NGG culling triangle with a POS1 export of <paramref name="layer"/> in z
     /// (the misc vector's layer/viewport component) ahead of its end.</summary>
-    private static Gen5ShaderProgram MeshWithPos1(uint layer)
+    private static Gen5ShaderProgram MeshWithPos1(uint layer, uint enableMask = 0x4)
     {
         var program = Gen5NggFixtures.CullingTriangle();
         var instructions = program.Instructions.Take(program.Instructions.Count - 1).ToList();
@@ -475,7 +506,7 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         instructions.Add(new Gen5ShaderInstruction(
             pc + 4, Gen5ShaderEncoding.Exp, "Exp", [0u],
             [Vector(40), Vector(40), Vector(40), Vector(40)], [],
-            new Gen5ExportControl(Gen5NggExports.FirstPositionTarget + 1, 0x4, false, false, false)));
+            new Gen5ExportControl(Gen5NggExports.FirstPositionTarget + 1, enableMask, false, false, false)));
         instructions.Add(end with { Pc = pc + 8 });
         return new Gen5ShaderProgram(program.Address, instructions);
     }
