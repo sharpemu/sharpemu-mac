@@ -1631,7 +1631,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
                         $"A command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
                 }
 
-                _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length);
+                _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length, store.ReadEarly);
                 if (landedKind is not null && CommandProcessorWriteHistory.Enabled)
                 {
                     CommandProcessorWriteHistory.Record(-1, address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
@@ -1664,6 +1664,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         public readonly ulong Size = size;
         public ulong Serial;
         public volatile bool Landed;
+        // Set (non-zero) under the cache lock by an image upload that read the bytes before the store landed; the
+        // completion then makes the images over them stale again (MetalImageCache.NoteCompletionLandedStore).
+        public readonly System.Runtime.CompilerServices.StrongBox<int> ReadEarly = new();
     }
 
     private readonly List<CompletionStore> _completionStores = [];
@@ -1755,23 +1758,51 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
     }
 
-    // An image upload under the cache lock reads these bytes: it cannot wait there (the completion takes the lock), so a
-    // completion-landed store still owed over them is an order that was not kept. The binds wait before the lock
-    // (MetalImageCache.LandCompletionStoresUnder), so this is reached only by an upload no bind led to.
+    // An image upload under the cache lock reads these bytes: it cannot wait there (the completion takes the lock). The
+    // binds, transfers, flips and resolves wait before the lock (MetalImageCache.LandCompletionStoresUnder), so this is
+    // reached by an upload none of them covered: an alias refreshed for another image's acquire, a kernel copy's source,
+    // an HTile slice. The upload takes the bytes from before the store, so each store still owed over them is marked,
+    // and its completion makes the images over its bytes stale again (MetalImageCache.NoteCompletionLandedStore): the
+    // next use reloads the store. The mark is set under the cache lock, which the completion reads it under after the
+    // store is in guest memory, so a store the completion has already passed was landed before this upload read.
     private void NoteUploadOverCompletionStores(ulong address, ulong size)
     {
-        if (Volatile.Read(ref _pendingCompletionStores) == 0 ||
-            UnlandedCompletionStore(address, size, ulong.MaxValue) is not { } unlanded)
+        if (Volatile.Read(ref _pendingCompletionStores) == 0)
         {
             return;
         }
 
-        Interlocked.Increment(ref _completionStoreOrderFailures);
-        Console.Error.WriteLine(
-            $"[METAL-V2][ERROR] An image upload read guest bytes before the command-processor store into them landed: " +
-            $"read=0x{address:X16}+0x{size:X} store=0x{unlanded.Address:X16}+0x{unlanded.Size:X} serial={unlanded.Serial} " +
+        CompletionStore? first = null;
+        lock (_completionStores)
+        {
+            foreach (var store in _completionStores)
+            {
+                if (!store.Landed && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                {
+                    Interlocked.Exchange(ref store.ReadEarly.Value, 1);
+                    first ??= store;
+                }
+            }
+        }
+
+        if (first is null)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _completionStoreEarlyReads);
+        MetalV2Diagnostics.WarnOnce(
+            "completion-store-early-read",
+            $"An image upload read guest bytes before the command-processor store into them landed; the images over " +
+            $"the store are made stale again when it lands (TakeCompletionStoreEarlyReads counts these): " +
+            $"read=0x{address:X16}+0x{size:X} store=0x{first.Address:X16}+0x{first.Size:X} serial={first.Serial} " +
             $"completed={CompletedSerial}.");
     }
+
+    private long _completionStoreEarlyReads;
+
+    /// <summary>Image uploads that read the bytes of a completion-landed store before it landed (repaired at landing).</summary>
+    public long TakeCompletionStoreEarlyReads() => Interlocked.Exchange(ref _completionStoreEarlyReads, 0);
 
     private CompletionStore? UnlandedCompletionStore(ulong address, ulong size, ulong serial)
     {

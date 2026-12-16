@@ -2296,6 +2296,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     public void MarkGpuWritten(ResourceSlotIdentifier imageIdentifier)
     {
+        LandCompletionStoresUnder(imageIdentifier);
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { } image)
         {
@@ -2330,6 +2331,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return;
         }
 
+        // The promotion copies the guest bytes into an owned texture.
+        LandCompletionStoresUnder(in image.Description);
         using var held = _lock.Hold();
         PromoteLinearView(image);
         EnsureSparseBacked(image);
@@ -2337,6 +2340,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     public void RefreshImage(ResourceSlotIdentifier imageIdentifier, string? readRole = null)
     {
+        LandCompletionStoresUnder(imageIdentifier);
         using var held = _lock.Hold();
         DrainDeferredRefreshesLocked();
         if (_slots.TryGet(imageIdentifier) is { } image)
@@ -2440,6 +2444,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         using var held = _lock.Hold();
+        InvalidateImagesUnderGpuWriteLocked(address, size);
+    }
+
+    // The images over a GPU or command-processor write: a window view's memos stop holding; an owned image keeps the
+    // texture's other bytes where it can and goes stale over the written ones, or gives the texture up to guest memory
+    // and goes stale over them. Caller holds the lock.
+    private void InvalidateImagesUnderGpuWriteLocked(ulong address, ulong size)
+    {
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true))
         {
             if (_slots.TryGet(imageIdentifier) is not { } image || !image.Overlaps(address, size))

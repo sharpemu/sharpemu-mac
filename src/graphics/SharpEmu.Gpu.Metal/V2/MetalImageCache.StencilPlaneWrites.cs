@@ -92,6 +92,16 @@ internal sealed partial class MetalImageCache
     // the store, so it waits for that completion here, outside the lock the completion's InvalidateMemory takes. Upstream
     // makes the store on the CPU at the packet, before the bind (GpuCommandInterpreter.WriteBytes); a GPU-copied store is
     // ordered by the stream and LandHeldCopies instead.
+    // The same before a transfer, a flip or a resolve that refreshes the image by its identifier, outside the lock: a
+    // copy source or destination, a display surface, the target of a resolve or a depth copy.
+    private void LandCompletionStoresUnder(ResourceSlotIdentifier imageIdentifier)
+    {
+        if (_owner.HasPendingCompletionStores && TryGetImage(imageIdentifier, out var image))
+        {
+            LandCompletionStoresUnder(in image.Description);
+        }
+    }
+
     private void LandCompletionStoresUnder(in ImageDescription description)
     {
         if (!_owner.HasPendingCompletionStores)

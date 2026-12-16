@@ -548,8 +548,17 @@ internal sealed partial class MetalImageCache
     /// and stencil planes under them go stale, as for any host store, but no image is refreshed from guest memory again.
     /// The record-time note left each image as a GPU-copied store does (the written bytes dirty, the texture's other
     /// bytes kept), and a refresh now would drop what the GPU rendered into the rest of it and never published.
+    /// <para>
+    /// The exception is a store an image upload under the lock read before it landed (<paramref name="readEarly"/> set
+    /// by the host's NoteUploadOverCompletionStores, under this lock): an alias refreshed for an acquire of another
+    /// image, a kernel copy's source, an HTile slice - an upload no wait covered, which cannot wait under the lock. That
+    /// image took the bytes from before the store and is clean over them, so it would keep them until the guest next
+    /// wrote them. The record-time note is made again for the store's bytes, as the store has landed now: what an upload
+    /// reads next is the store. Every later reader that binds the image waits for this completion first, so no GPU
+    /// write into the bytes recorded after the early upload can be overwritten by the reload.
+    /// </para>
     /// </summary>
-    public void NoteCompletionLandedStore(ulong address, ulong size)
+    public void NoteCompletionLandedStore(ulong address, ulong size, System.Runtime.CompilerServices.StrongBox<int>? readEarly = null)
     {
         if (!IsValidRange(address, size))
         {
@@ -564,7 +573,18 @@ internal sealed partial class MetalImageCache
         {
             NoteStencilPlanesCpuWrittenLocked(address, size);
         }
+
+        if (readEarly is not null && Volatile.Read(ref readEarly.Value) != 0 && _pageOwners.MayHaveOwners(address, size))
+        {
+            InvalidateImagesUnderGpuWriteLocked(address, size);
+            Interlocked.Increment(ref _completionStoresRepaired);
+        }
     }
+
+    private long _completionStoresRepaired;
+
+    /// <summary>Completion-landed stores an upload read early whose images were made stale again when they landed.</summary>
+    public long TakeCompletionStoresRepaired() => Interlocked.Exchange(ref _completionStoresRepaired, 0);
 
     // A write of known bytes through the backing never meets the page watch, so the
     // watch can stay and keeps catching the guest's own stores to the rest of the image:
