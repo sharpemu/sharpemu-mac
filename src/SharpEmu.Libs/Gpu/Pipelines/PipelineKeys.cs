@@ -100,7 +100,11 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
 
     public bool NegativeOneToOne { get => GetBool(NegativeOneToOneOffset); set => SetBool(NegativeOneToOneOffset, value); }
     public bool DepthClipEnable { get => GetBool(DepthClipEnableOffset); set => SetBool(DepthClipEnableOffset, value); }
-    public bool ProvokingVertexLast { get => GetBool(ProvokingVertexLastOffset); set => SetBool(ProvokingVertexLastOffset, value); }
+    internal bool ProvokingVertexLast { get => GetBool(ProvokingVertexLastOffset); set => SetBool(ProvokingVertexLastOffset, value); }
+
+    // For a host outside this assembly (Metal rewrites the draw's vertex order). A method, not a property: the prewarm
+    // schema fingerprints list this type's properties, and the value is already recorded in Bytes.
+    public static bool ProvokingVertexLastOf(PipelineStaticParameters parameters) => parameters.ProvokingVertexLast;
     public GpuPrimitiveTopology Topology { get => (GpuPrimitiveTopology)GetUInt(TopologyOffset); set => SetUInt(TopologyOffset, (uint)value); }
     public bool PrimitiveRestartEnable { get => GetBool(PrimitiveRestartOffset); set => SetBool(PrimitiveRestartOffset, value); }
     // The sample count sits in the low byte of its word; the color attachments' count, when mixed with a larger depth
