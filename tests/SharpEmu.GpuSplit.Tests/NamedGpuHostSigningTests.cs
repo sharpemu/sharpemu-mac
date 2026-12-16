@@ -23,9 +23,9 @@ public sealed class NamedGpuHostSigningTests
             File.Copy("/usr/bin/true", copy);
             Assert.True(AdHocSign(copy), "codesign refused a copy of /usr/bin/true");
 
-            var notAnExecutable = Path.Combine(directory.FullName, "not-macho");
-            File.WriteAllText(notAnExecutable, "plain text");
-            Assert.False(AdHocSign(notAnExecutable), "codesign's failure exit was not reported");
+            // codesign signs any file it can open (a plain file gets its signature in extended attributes);
+            // one that is not there makes it exit non-zero.
+            Assert.False(AdHocSign(Path.Combine(directory.FullName, "missing")), "codesign's failure exit was not reported");
         }
         finally
         {
