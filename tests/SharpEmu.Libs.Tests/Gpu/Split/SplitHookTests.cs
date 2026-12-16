@@ -345,6 +345,18 @@ public sealed class SplitHookTests : IDisposable
 
         public bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) => false;
 
+        public ulong FindAgcFlip(uint context, ulong label) => 0;
+
+        public bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info)
+        {
+            info = default;
+            return false;
+        }
+
+        public ulong CurrentEopOrder => 0;
+
+        public bool IsAgcBufferSafe(int handle, int index, ulong before, ulong order) => true;
+
         public void ReportPresentedFrame() => Calls.Add("frame");
 
         public void SetSelectedGpuName(string gpuName) => Calls.Add($"gpu-name {gpuName}");

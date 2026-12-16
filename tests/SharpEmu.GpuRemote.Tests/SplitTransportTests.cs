@@ -227,6 +227,11 @@ public sealed unsafe class SplitTransportTests
         // Protocol 16: the descriptor snapshots' fixed parts (their tables follow the record).
         Assert.Equal(48, sizeof(ShaderHeaderMessage));
         Assert.Equal(64, sizeof(FusedProgramMessage));
+        // Protocol 17: native AGC flips (FindAgcFlip, ReleaseAgcFlip reverse calls).
+        Assert.Equal(16, sizeof(FindAgcFlipRequest));
+        Assert.Equal(32, sizeof(ReleaseAgcFlipResponse));
+        Assert.Equal(14u, (uint)GpuRemoteReverseOpcode.FindAgcFlip);
+        Assert.Equal(15u, (uint)GpuRemoteReverseOpcode.ReleaseAgcFlip);
         Assert.True(sizeof(InputMessage) < 512);
     }
 

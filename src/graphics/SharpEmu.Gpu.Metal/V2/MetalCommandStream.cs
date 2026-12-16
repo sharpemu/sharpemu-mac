@@ -3161,6 +3161,33 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     public bool IsFlipDone(int handle, int index) => VideoOutBackendServices.IsFlipDone(handle, index);
 
+    // A recorded end-of-pipe flip (sceAgcDcbSetFlip) reached its place in the stream: video-out reserved it as a
+    // GPU-queued flip and the interpreter released it (VideoOutBackendServices.ReleaseAgcFlip). Captured like any GPU
+    // flip, with its mode and argument, under the request it already has: posted to the worker with
+    // SHARPEMU_METAL_V2_ASYNC_FLIP (the parser goes on), at once otherwise. Upstream's Vulkan presenter does the same.
+    public void PrepareRecordedGpuFlip(int queueId, int handle, int index, ulong requestId, int mode, long argument)
+    {
+        if (requestId == 0)
+        {
+            throw Fatal($"A recorded GPU flip has no request: handle={handle} index={index} mode={mode} arg={argument}.");
+        }
+
+        if (OnCommandThread)
+        {
+            if (AsyncFlip)
+            {
+                _ = PostFlipCapture(handle, index, mode, argument, recordedId: requestId);
+                return;
+            }
+
+            RunTagged(() => PrepareRecordedGpuFlip(queueId, handle, index, requestId, mode, argument));
+            return;
+        }
+
+        DrainDraws();
+        CaptureFlip(handle, index, requestId, mode, argument, gpuQueued: true);
+    }
+
     public void PrepareCpuFlip(int handle, int index, ulong requestId)
     {
         if (RunOnWorker(() => PrepareCpuFlip(handle, index, requestId)))

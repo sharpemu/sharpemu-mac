@@ -42,6 +42,13 @@ internal interface ISplitGuestSide
 
     bool IsFlipPresentationPending(ulong requestId);
 
+    ulong FindAgcFlip(uint context, ulong label);
+
+    bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info);
+
+    /// <summary>Publishes the AGC display buffers' holds into <paramref name="table"/> (null: stop).</summary>
+    void PublishAgcBufferState(AgcBufferStateTable? table);
+
     bool IsHdrOutputRequested { get; }
 
     string GetWindowTitle();
@@ -154,6 +161,13 @@ internal sealed class GuestProcessSide : ISplitGuestSide
     public bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) => VideoOutBackendServices.ReleaseNoBufferFlip(bufferIndex, requestId);
 
     public bool IsFlipPresentationPending(ulong requestId) => VideoOutBackendServices.IsFlipPresentationPending(requestId);
+
+    public ulong FindAgcFlip(uint context, ulong label) => VideoOutBackendServices.FindAgcFlip(context, label);
+
+    public bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info) =>
+        VideoOutBackendServices.ReleaseAgcFlip(requestId, out info);
+
+    public void PublishAgcBufferState(AgcBufferStateTable? table) => VideoOutBackendServices.PublishAgcBufferState(table);
 
     public bool IsHdrOutputRequested => VideoOutBackendServices.IsHdrOutputRequested;
 

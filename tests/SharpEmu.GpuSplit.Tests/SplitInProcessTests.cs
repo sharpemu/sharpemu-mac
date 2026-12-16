@@ -335,7 +335,7 @@ public sealed unsafe class SplitInProcessTests
     {
         using var split = new InProcessSplit();
         var bridge = split.Host.VideoOut!;
-        var other = new RemoteVideoOutBridge(split.Host, "other-session", false);
+        var other = new RemoteVideoOutBridge(split.Host, "other-session", false, split.Session.SharedState.AgcBuffers);
         Exception? failure = null;
         var caller = new Thread(() =>
         {
@@ -666,21 +666,70 @@ public sealed unsafe class SplitInProcessTests
         Assert.False(Gen5ShaderTranslator.TryGetFusedProgramDescriptor(space, 0xF00D_8000, out _));
     }
 
-    // The GPU process holds none of the guest process's VideoOut flip state, so a native AGC flip reserved in A would be
-    // looked up in B's empty copy and dropped: the split backend asks for the NOP flip packet unless the switch forces it.
+    // The flip state crosses the split (protocol 17), so the split backend takes the native AGC flip packet like
+    // upstream's backends; SHARPEMU_AGC_NATIVE_FLIP=0 keeps the NOP flip packet.
     [MacOSFact]
-    public void TheSplitBackendRecordsTheNopFlipPacketUnlessForced()
+    public void TheSplitBackendRecordsTheNativeFlipPacketUnlessSwitchedOff()
     {
         using var split = new InProcessSplit();
         var backend = split.Session.Backend;
-        Assert.False(backend.RecordsNativeAgcFlips);
-        Assert.False(AgcBackendServices.SelectFlipPackets(null, backend).Native);
-        Assert.False(AgcBackendServices.SelectFlipPackets("", backend).Native);
+        Assert.True(backend.RecordsNativeAgcFlips);
+        Assert.True(AgcBackendServices.SelectFlipPackets(null, backend).Native);
+        Assert.True(AgcBackendServices.SelectFlipPackets("", backend).Native);
         Assert.True(AgcBackendServices.SelectFlipPackets("1", backend).Native);
         Assert.False(AgcBackendServices.SelectFlipPackets("0", backend).Native);
-        Assert.Contains("does not take native flips", AgcBackendServices.SelectFlipPackets(null, backend).Reason);
+        Assert.Contains("takes native flips", AgcBackendServices.SelectFlipPackets(null, backend).Reason);
         // Without a backend (the shared engine's own tests) the interpreter takes the native packet itself.
         Assert.True(AgcBackendServices.SelectFlipPackets(null, null).Native);
+    }
+
+    // Native AGC flips across the split (protocol 17): the GPU process's interpreter finds and releases the recorded
+    // flip in the guest process by calls, and its polled display waits read the holds the guest process publishes in
+    // the shared block (A's mapping written, B's read), with no call per poll.
+    [MacOSFact]
+    public void NativeAgcFlipStateCrossesAndDisplayWaitsReadThePublishedHolds()
+    {
+        var guest = default(RecordingGuestSide);
+        using (var split = new InProcessSplit())
+        {
+            guest = split.GuestSide;
+            var bridge = split.Host.VideoOut!;
+            Assert.NotNull(guest.AgcBuffers);
+            Assert.True(bridge.IsAgcBufferSafe(1, 2, ulong.MaxValue, ulong.MaxValue));
+            Assert.Equal(0ul, bridge.CurrentEopOrder);
+
+            Assert.Equal(0ul, bridge.FindAgcFlip(0x08000055u, RecordingGuestSide.RecordedFlipLabel + 8));
+            Assert.Equal(RecordingGuestSide.RecordedFlipId, bridge.FindAgcFlip(0x08000055u, RecordingGuestSide.RecordedFlipLabel));
+            var callsBefore = guest.Calls.Count;
+            // The guest reserved the flip itself: its HDR flag comes back with the release.
+            guest.Hdr = !bridge.IsHdrOutputRequested;
+            Assert.True(bridge.ReleaseAgcFlip(RecordingGuestSide.RecordedFlipId, out var flip));
+            Assert.Equal(guest.Hdr, bridge.IsHdrOutputRequested);
+            Assert.Equal(new VideoOutExports.FlipRequestInfo(1, 2, 3, 0x1234), flip);
+            Assert.False(bridge.ReleaseAgcFlip(RecordingGuestSide.RecordedFlipId, out var again));
+            Assert.Equal(default, again);
+
+            // The release was published before its call returned.
+            Assert.Equal(RecordingGuestSide.RecordedFlipOrder, bridge.CurrentEopOrder);
+            Assert.False(bridge.IsAgcBufferSafe(1, 2, 0, RecordingGuestSide.RecordedFlipOrder));
+            Assert.False(bridge.IsAgcBufferSafe(1, 2, 0, ulong.MaxValue));
+            Assert.True(bridge.IsAgcBufferSafe(1, 2, ulong.MaxValue, RecordingGuestSide.RecordedFlipOrder - 1));
+            Assert.True(bridge.IsAgcBufferSafe(1, 3, 0, ulong.MaxValue));
+            Assert.True(bridge.IsAgcBufferSafe(2, 2, 0, ulong.MaxValue));
+            Assert.True(bridge.IsAgcBufferSafe(1, -1, 0, ulong.MaxValue));
+            // Polls are not calls.
+            Assert.Equal(callsBefore + 2, guest.Calls.Count);
+
+            // A unreleased-flip hold (an older request id) answers by the request threshold.
+            guest.AgcBuffers!.PublishBuffer(1, 3, 0, 40);
+            Assert.False(bridge.IsAgcBufferSafe(1, 3, 41, 0));
+            Assert.True(bridge.IsAgcBufferSafe(1, 3, 40, 0));
+            guest.AgcBuffers.ClosePort(1);
+            Assert.True(bridge.IsAgcBufferSafe(1, 2, 0, ulong.MaxValue));
+            Assert.True(bridge.IsAgcBufferSafe(1, 3, 41, 0));
+        }
+
+        Assert.Equal([true, false], guest!.AgcStates);
     }
 
     [Fact]

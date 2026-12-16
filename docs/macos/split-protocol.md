@@ -51,6 +51,11 @@ registered the shader (below). The guest owns a shader's descriptors only for th
 on its stack), so B must not read them from guest memory later. Both records grow and gain variable-length tails, so a
 revision-15 peer is refused on attach and in the hello exchange; both processes must use revision 16.
 
+Revision 17 carries native AGC flips (upstream #1210, `sceAgcDcbSetFlip`'s release-memory packet): the reverse calls
+`FindAgcFlip` and `ReleaseAgcFlip`, and the AGC display buffers' holds in the application block (below), which B's
+display waits read. A revision-16 peer is refused on attach and in the hello exchange; both processes must use
+revision 17.
+
 ### Start
 
 | Record | Fields | Semantics |
@@ -132,6 +137,16 @@ reservation naming an id A does not hold (cancelled by `CancelOutstandingFlips`,
 B's worker cancels the flip. Completions (`FlipEvent`) are unchanged: the worker queues the flip's end-of-pipe work
 after the capture, so they still reach A in GPU completion order.
 
+`FindAgcFlip` and `ReleaseAgcFlip` (protocol 17) are the command thread's too. `sceAgcDcbSetFlip` reserves its flip in
+A (`VideoOutExports.ReserveAgcFlip`, a GPU-queued flip whose packet carries the id's low byte in its interrupt context
+and the buffer's label address). When B's interpreter reaches the packet it asks A for the flip the context and label
+name (`FindAgcFlip`, zero: no flip, the packet is an ordinary release-memory), waits for a flip slot, and releases it
+(`ReleaseAgcFlip`: A gives it the next release order and publishes the hold before it answers, with the flip's buffer,
+mode and argument). B then captures it under that request (`MetalRenderHost.PrepareRecordedGpuFlip`; posted to the
+worker with `SHARPEMU_METAL_V2_ASYNC_FLIP`) and records its end-of-pipe completion, which reaches A as the other flips'
+`FlipEvent`s do. The display waits (`sceAgcDcbWaitUntilSafeForRendering`'s pad packet, polled while it suspends) make no
+call: they read `CurrentEopOrder` and the buffer's hold from the application block.
+
 ### The rule that keeps the threads apart
 
 B's ring thread never calls into A: a guest thread holding the video-out lock may be blocked writing into a full A -> B
@@ -177,6 +192,13 @@ bridge refuses (and reports) a call from the ring thread.
   The held and released `[KERNEL][INFO][COMPILE_HOLD]` lines and `HostCompileStall.Shared.IsHolding` are A's, so the
   launcher's banner follows A's log unchanged. `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES=0` (inherited by B) turns both
   halves off.
+- **AGC display buffers** (offset 512, `AgcBufferStateTable`, 1072 bytes; protocol 17): a sequence word, the last
+  release order a recorded flip took, then four port slots (the video-out handle, then per display buffer the smallest
+  release order of a pending recorded flip the stream released and the smallest id of a pending unrecorded or
+  unreserved flip, zero for none). That answers `IsAgcBufferSafe(handle, index, before, order)` for any thresholds
+  exactly as A's flip requests do. One writer (A, under its video-out lock, on every change of a pending flip's state,
+  before the call that changed it returns); B's reads retry while the sequence is odd or changed. A port slot is freed
+  when the port closes; a zeroed slot holds nothing (every buffer safe, as for a port that does not exist).
 
 ## Teardown and failure
 

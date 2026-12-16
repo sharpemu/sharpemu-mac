@@ -47,6 +47,11 @@ namespace SharpEmu.GpuSplit;
 /// with a sequence word around each write, odd while it writes; A retries a read that saw it
 /// change. The timestamps are Stopwatch timestamps, which both processes read from one clock.</para>
 ///
+/// <para><b>AGC display buffers.</b> A publishes, under its video-out lock, what every AGC display wait asks
+/// (<see cref="Libs.VideoOut.AgcBufferStateTable"/> at <see cref="AgcBufferStateOffset"/>): B's command stream polls
+/// the wait, and a round trip per poll is what this avoids. A changes it before the call that changed it returns, so
+/// a wait B polls after a flip step it called sees the step.</para>
+///
 /// <para>Layout: the counter at 0 (<see cref="SharedCounter.BlockSize"/> bytes), the pending
 /// summary's live word at <see cref="PendingLiveOffset"/>, the compile-stall state at
 /// <see cref="CompileStallOffset"/> (sequence, waits in progress, joined start, last end: four
@@ -60,8 +65,11 @@ public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStal
     public const int PageShift = 12;
     public const int PendingLiveOffset = SharedCounter.BlockSize;
     public const int CompileStallOffset = 256;
+    public const int AgcBufferStateOffset = 512;
     private const int MaxCompileStallReadSpins = 10_000;
     public const int SummaryOffset = 4096;
+    // Does not compile when the AGC buffer table runs into the interest summary.
+    private const uint AgcBufferStateRoom = (uint)(SummaryOffset - AgcBufferStateOffset - Libs.VideoOut.AgcBufferStateTable.Bytes);
     public const int SummaryWords = (int)(TrackerLayout.SpaceBytes >> PageShift >> 6);
     public const int PendingOffset = SummaryOffset + SummaryWords * sizeof(ulong);
     public const int Bytes = PendingOffset + SummaryWords * sizeof(ulong);
@@ -85,7 +93,11 @@ public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStal
         _pending = (ulong*)(channel.Application + PendingOffset);
         _pendingLive = (long*)(channel.Application + PendingLiveOffset);
         _compileStall = (long*)(channel.Application + CompileStallOffset);
+        AgcBuffers = new Libs.VideoOut.AgcBufferStateTable(channel.Application + AgcBufferStateOffset);
     }
+
+    /// <summary>The AGC display buffers' holds: written by A's video-out state, read by B's display waits.</summary>
+    public Libs.VideoOut.AgcBufferStateTable AgcBuffers { get; }
 
     /// <summary>The layout of a region that holds this state.</summary>
     public static GpuRemoteLayout Layout { get; } = new() { ApplicationBytes = Bytes };

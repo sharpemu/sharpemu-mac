@@ -732,6 +732,30 @@ public struct ReleaseNoBufferRequest
     public ulong RequestId;
 }
 
+/// <summary>B → A: a native release-memory packet's interrupt context and destination (<see cref="GpuRemoteReverseOpcode.FindAgcFlip"/>).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FindAgcFlipRequest
+{
+    public uint Context;
+    public uint Reserved;
+    public ulong Label;
+}
+
+/// <summary>A → B: the recorded flip <see cref="GpuRemoteReverseOpcode.ReleaseAgcFlip"/> released (<see cref="Released"/> 1), or none (0).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct ReleaseAgcFlipResponse
+{
+    public uint Released;
+
+    /// <summary>A's <c>IsHdrOutputRequested</c>: the guest reserved the flip itself, so B learns its HDR flag here.</summary>
+    public uint HdrRequested;
+    public int Handle;
+    public int BufferIndex;
+    public int FlipMode;
+    public int Reserved;
+    public long FlipArgument;
+}
+
 [StructLayout(LayoutKind.Sequential)]
 public struct ValueResponse
 {

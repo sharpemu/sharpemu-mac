@@ -283,6 +283,42 @@ internal sealed class RecordingGuestSide : ISplitGuestSide
         return true;
     }
 
+    // Native AGC flips: one recorded flip, id 0x155 (context 0x08000055, label 0x7000) on handle 1 buffer 2, mode 3,
+    // argument 0x1234. Its release takes order 5 and holds the buffer, published as video-out publishes it.
+    public const ulong RecordedFlipId = 0x155;
+    public const ulong RecordedFlipLabel = 0x7000;
+    public const ulong RecordedFlipOrder = 5;
+    private int _recordedReleased;
+
+    public AgcBufferStateTable? AgcBuffers { get; private set; }
+
+    // Each PublishAgcBufferState: true when a table was handed over, false when publishing stopped.
+    public ConcurrentQueue<bool> AgcStates { get; } = new();
+
+    public ulong FindAgcFlip(uint context, ulong label)
+    {
+        Calls.Enqueue($"find-agc 0x{context:X8} 0x{label:X}");
+        return context == (0x08000000u | (uint)(RecordedFlipId & 255)) && label == RecordedFlipLabel &&
+            Volatile.Read(ref _recordedReleased) == 0 ? RecordedFlipId : 0;
+    }
+
+    public bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info)
+    {
+        Calls.Enqueue($"release-agc {requestId}");
+        info = default;
+        if (requestId != RecordedFlipId || Interlocked.Exchange(ref _recordedReleased, 1) != 0) return false;
+        AgcBuffers?.PublishEopOrder(RecordedFlipOrder);
+        AgcBuffers?.PublishBuffer(1, 2, RecordedFlipOrder, 0);
+        info = new VideoOutExports.FlipRequestInfo(1, 2, 3, 0x1234);
+        return true;
+    }
+
+    public void PublishAgcBufferState(AgcBufferStateTable? table)
+    {
+        AgcStates.Enqueue(table is not null);
+        AgcBuffers = table;
+    }
+
     public bool IsHdrOutputRequested => Hdr;
 
     public string GetWindowTitle() => "SharpEmu · test window";

@@ -139,6 +139,18 @@ public sealed class MetalPostedFlipLeakTests(ITestOutputHelper output) : SceneTe
         public void NoteFlipRecorded(ulong requestId) { }
         public void NotifyPresentationWindowClosed() { }
         public bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) => bufferIndex == -1;
+
+        public ulong FindAgcFlip(uint context, ulong label) => 0;
+
+        public bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info)
+        {
+            info = default;
+            return false;
+        }
+
+        public ulong CurrentEopOrder => 0;
+
+        public bool IsAgcBufferSafe(int handle, int index, ulong before, ulong order) => true;
         public void ReportPresentedFrame() { }
         public void SetSelectedGpuName(string gpuName) { }
         public void TraceGpuFlip(int handle, int bufferIndex, int flipMode, long flipArg, ulong address, ulong requestId) { }

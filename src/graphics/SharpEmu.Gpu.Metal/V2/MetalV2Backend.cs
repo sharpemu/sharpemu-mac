@@ -29,11 +29,10 @@ internal sealed class MetalV2Backend : IGuestGpuBackend
 
     public string BackendName => "Metal v2";
 
-    // The native AGC flip reaches MetalCommandStream through ICommandStreamHost.PrepareRecordedGpuFlip, which Metal does
-    // not implement: the default captures it as a CPU flip (mode and argument dropped) outside the posted flips
-    // (TryPostPublicationFlip). Until that port (B6-2) the guest records the NOP flip packet Metal takes through its posted
-    // flips; SHARPEMU_AGC_NATIVE_FLIP=1 forces the native packet.
-    public bool RecordsNativeAgcFlips => false;
+    // The native AGC flip (sceAgcDcbSetFlip's release-memory packet, upstream #1210) reaches the host through
+    // ICommandStreamHost.PrepareRecordedGpuFlip, captured under the request video-out reserved, posted to the worker like
+    // every GPU flip (MetalCommandStream.cs). SHARPEMU_AGC_NATIVE_FLIP=0 records the NOP flip packet instead.
+    public bool RecordsNativeAgcFlips => true;
 
     // Linked shader calls lower to MSL (Gen5MslTranslator.ShaderCalls.cs); SHARPEMU_METAL_SHADER_CALLS=0 compiles callers alone.
     public bool LinkedShaderCallsSupported => MetalRenderHost.ShaderCallsEnabled;

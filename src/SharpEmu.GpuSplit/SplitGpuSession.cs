@@ -55,6 +55,7 @@ public sealed class SplitGpuSession : IDisposable
 
     private readonly GpuRemoteChannel _channel;
     private readonly SplitSharedState _state;
+    private bool _agcBuffersPublished;
     private readonly GuestGpuMemory _memory;
     private readonly GuestViewTable _viewTable;
     private readonly ISplitGuestSide _guest;
@@ -238,6 +239,9 @@ public sealed class SplitGpuSession : IDisposable
 
         _memory.AttachGpuQueue(Relay, null);
         _memory.AttachSpanObserver(ImageStore);
+        // The GPU process's display waits read the buffers' holds there; published before any stream is submitted.
+        _guest.PublishAgcBufferState(_state.AgcBuffers);
+        _agcBuffersPublished = true;
         OverlayLayerSender.Start();
         if (installGlobals)
         {
@@ -791,6 +795,26 @@ public sealed class SplitGpuSession : IDisposable
                 case GpuRemoteReverseOpcode.IsHdrOutputRequested:
                     return Value(response, _guest.IsHdrOutputRequested ? 1 : 0);
 
+                case GpuRemoteReverseOpcode.FindAgcFlip:
+                {
+                    var call = GpuSplitWire.Read<FindAgcFlipRequest>(request);
+                    return Value(response, (long)_guest.FindAgcFlip(call.Context, call.Label));
+                }
+
+                case GpuRemoteReverseOpcode.ReleaseAgcFlip:
+                {
+                    var released = _guest.ReleaseAgcFlip(GpuSplitWire.Read<FlipIdRequest>(request).RequestId, out var flip);
+                    return GpuSplitWire.Write(response, new ReleaseAgcFlipResponse
+                    {
+                        Released = released ? 1u : 0u,
+                        HdrRequested = _guest.IsHdrOutputRequested ? 1u : 0u,
+                        Handle = flip.Handle,
+                        BufferIndex = flip.Index,
+                        FlipMode = flip.Mode,
+                        FlipArgument = flip.Arg,
+                    });
+                }
+
                 case GpuRemoteReverseOpcode.TriggerInterrupt:
                 {
                     var call = GpuSplitWire.Read<InterruptMessage>(request);
@@ -871,6 +895,12 @@ public sealed class SplitGpuSession : IDisposable
 
     private void Detach()
     {
+        if (_agcBuffersPublished)
+        {
+            _agcBuffersPublished = false;
+            _guest.PublishAgcBufferState(null);
+        }
+
         _memory.AttachSpanObserver(null);
         _memory.AttachGpuQueue(null, null);
         _memory.AttachStores(null, null);

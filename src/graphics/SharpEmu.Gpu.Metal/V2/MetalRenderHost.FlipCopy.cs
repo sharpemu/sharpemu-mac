@@ -197,10 +197,12 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    // Command thread.
-    private ulong PostFlipCapture(int handle, int index, int flipMode, long flipArgument)
+    // Command thread. A recorded flip (recordedId nonzero: sceAgcDcbSetFlip reserved it in video-out, and the stream
+    // released it at this position, PrepareRecordedGpuFlip) is captured under that reservation; any other flip takes
+    // its id here and is reserved under it on the worker.
+    private ulong PostFlipCapture(int handle, int index, int flipMode, long flipArgument, ulong recordedId = 0)
     {
-        var request = VideoOutBackendServices.AllocateGpuFlipId(handle, index);
+        var request = recordedId != 0 ? recordedId : VideoOutBackendServices.AllocateGpuFlipId(handle, index);
         if (request == 0)
         {
             throw Fatal($"The GPU flip id allocation returned zero: handle={handle} index={index} mode={flipMode} arg={flipArgument}.");
@@ -215,7 +217,8 @@ internal sealed partial class MetalRenderHost
 
         try
         {
-            _commandThread!.Post(() => CaptureReservedFlip(handle, index, flipMode, flipArgument, request, sequence));
+            var recorded = recordedId != 0;
+            _commandThread!.Post(() => CaptureReservedFlip(handle, index, flipMode, flipArgument, request, sequence, recorded));
         }
         catch
         {
@@ -233,23 +236,28 @@ internal sealed partial class MetalRenderHost
         return request;
     }
 
-    // Worker, at the flip's place in the stream: what PrepareFlip does on the worker, under the parsed id.
-    private void CaptureReservedFlip(int handle, int index, int flipMode, long flipArgument, ulong request, long sequence)
+    // Worker, at the flip's place in the stream: what PrepareFlip does on the worker, under the parsed id (a recorded
+    // flip is reserved already, as a GPU-queued flip).
+    private void CaptureReservedFlip(int handle, int index, int flipMode, long flipArgument, ulong request, long sequence,
+        bool recorded)
     {
         try
         {
             DrainDraws();
-            var result = VideoOutBackendServices.TryReserveFlipRequest(
-                handle, index, flipMode, flipArgument, gpuQueued: true, out var reserved, request);
-            if (result != 0)
+            if (!recorded)
             {
-                throw Fatal(
-                    $"Could not submit the GPU flip: result=0x{result:X8} handle={handle} index={index} mode={flipMode} arg={flipArgument} request={request}.");
-            }
+                var result = VideoOutBackendServices.TryReserveFlipRequest(
+                    handle, index, flipMode, flipArgument, gpuQueued: true, out var reserved, request);
+                if (result != 0)
+                {
+                    throw Fatal(
+                        $"Could not submit the GPU flip: result=0x{result:X8} handle={handle} index={index} mode={flipMode} arg={flipArgument} request={request}.");
+                }
 
-            if (reserved != request)
-            {
-                throw Fatal($"The GPU flip was reserved under request {reserved}, not its parsed id {request}.");
+                if (reserved != request)
+                {
+                    throw Fatal($"The GPU flip was reserved under request {reserved}, not its parsed id {request}.");
+                }
             }
 
             CaptureFlip(handle, index, request, flipMode, flipArgument, gpuQueued: true);

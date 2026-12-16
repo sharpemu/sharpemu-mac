@@ -127,6 +127,14 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
             var posted = VideoOutBackendServices.TryReserveFlipRequest(1, 1, 1, (long)submissionId + 1, gpuQueued: true,
                 out var postedRequest, allocated);
             var releasedDone = VideoOutBackendServices.IsFlipDone(1, 1);
+            // A native AGC flip (protocol 17): found and released by calls, the display waits answered from the holds
+            // the guest process publishes in the shared block.
+            var agcSafeBefore = VideoOutBackendServices.IsAgcBufferSafe(1, 2, ulong.MaxValue, ulong.MaxValue);
+            var agcFound = VideoOutBackendServices.FindAgcFlip(0x08000055u, 0x7000);
+            var agcReleased = VideoOutBackendServices.ReleaseAgcFlip(agcFound, out var agcFlip);
+            var agcOrder = VideoOutBackendServices.CurrentEopOrder;
+            var agcHeld = !VideoOutBackendServices.IsAgcBufferSafe(1, 2, 0, agcOrder);
+            var agcOlderSafe = VideoOutBackendServices.IsAgcBufferSafe(1, 2, 0, agcOrder - 1);
             var present = VideoOutBackendServices.CanPresentFlip(request, 5);
             var next = VideoOutBackendServices.NextFlipPresentTimestamp(request, 5);
             var buffer = VideoOutBackendServices.TryGetDisplayBufferInfo(1, 0, out var info);
@@ -141,7 +149,9 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
                 $"probe result={result} request={request} done={done} present={present} next={next} " +
                 $"buffer={buffer}:0x{info.Address:X} events={events} title={title} read=0x{read:X} " +
                 $"pro={ConsoleHardware.IsPro} capture={PsmlExports.CaptureEnabled} " +
-                $"allocated={allocated} held_done={heldDone} posted={posted} posted_request={postedRequest} released_done={releasedDone}"));
+                $"allocated={allocated} held_done={heldDone} posted={posted} posted_request={postedRequest} released_done={releasedDone} " +
+                $"agc_safe_before={agcSafeBefore} agc_found={agcFound} agc_released={agcReleased}:{agcFlip.Handle}/{agcFlip.Index}/" +
+                $"{agcFlip.Mode}/{agcFlip.Arg} agc_order={agcOrder} agc_held={agcHeld} agc_older_safe={agcOlderSafe}"));
             Thread.Sleep(StallAfterReportMilliseconds);
         }
         catch (Exception exception)
