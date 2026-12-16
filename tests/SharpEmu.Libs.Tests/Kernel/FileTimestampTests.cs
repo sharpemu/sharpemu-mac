@@ -283,11 +283,14 @@ public sealed class FileTimestampTests
     [Fact]
     public void TimeOutsideTheHostRangeIsRefusedNotClamped()
     {
-        var range = HostFileTimes.Current;
-        if (range is not { } hostRange)
+        if (!OperatingSystem.IsMacOS())
         {
             return;
         }
+
+        // APFS is the host whose range is narrower than a timeval's; it must declare one.
+        Assert.NotNull(HostFileTimes.Current);
+        var hostRange = HostFileTimes.Current!.Value;
 
         var identity = Guid.NewGuid().ToString("N");
         var mountPoint = $"/utimes-range-{identity}";
