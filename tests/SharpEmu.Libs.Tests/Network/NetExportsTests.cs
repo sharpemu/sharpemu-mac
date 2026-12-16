@@ -231,7 +231,9 @@ public sealed class NetExportsTests
             Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1002, 65536)); // SO_RCVBUF
             Assert.True(host.ReceiveBufferSize >= 65536);
             Assert.Equal(0, SetOption(fd, 0xFFFF, 0x0008, 1)); // SO_KEEPALIVE
-            Assert.Equal(1, (int)host.GetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.KeepAlive)!);
+            // Darwin's getsockopt reports an enabled boolean option as its flag bit (SO_KEEPALIVE = 8), Linux and
+            // Windows as 1: enabled means nonzero.
+            Assert.NotEqual(0, (int)host.GetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.KeepAlive)!);
             Assert.Equal(0, SetOption(fd, 6, 1, 1)); // TCP_NODELAY
             Assert.True(host.NoDelay);
             Assert.Equal(0, SetOption(fd, 0xFFFF, 0x0800, 1)); // SO_NOSIGPIPE

@@ -189,7 +189,7 @@ public sealed class LocalizationTests : IDisposable
     [Fact]
     public void EmbeddedLanguages_ContainEveryEnglishUpdaterKey()
     {
-        var assembly = typeof(Localization).Assembly;
+        var assembly = typeof(LauncherLocalization).Assembly;
         var resourceNames = assembly.GetManifestResourceNames()
             .Where(name =>
                 name.StartsWith("Languages.", StringComparison.Ordinal) &&

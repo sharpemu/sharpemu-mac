@@ -257,15 +257,17 @@ public sealed class ShaderPrewarmListTests : IDisposable
     // record fields of both parents), so neither parent's lists load; upstream's values were 0x24DB2A98, 0x31C0D60D,
     // 0x31C5863B and 0x25C0DD56. The merge of upstream ae261989d changes them again (captured descriptor fields, image raw
     // format, front-face and MRTZ flag bytes, per-pixel sample, sample-zero and provoking-vertex record fields); upstream's
-    // values there are 0x02CF5B84, 0xA551E1DB, 0x4B232CD0 and 0xE97A53DF.
-    // MERGE FOLLOW-UP: the values below are the previous merge's; set them to what the merged build computes.
+    // values there are 0x02CF5B84, 0xA551E1DB, 0x4B232CD0 and 0xE97A53DF. Against the fork's previous values (0xED32237B,
+    // 0x8310BACE, 0x5190EAC3, 0x4A03CFB5) the schema text gains ImageSpecialization.RawFormat, PixelPrewarmRecord.SampleZeroState
+    // and StageCompileOptions.PixelSampleZeroState (ad3cecef7), PipelineStaticParameters.PolygonMode (458c18e18), and drops
+    // PixelInputInfo.FrontFaceAllBits, now written in the FrontFaceFlags byte (3b5896ee4).
     [Fact]
     public void TheSchemaFingerprintsKeepTheValuesOfTheRecordedLists()
     {
-        Assert.Equal(0xED32237Bu, ShaderPrewarmList.SchemaFingerprint);
-        Assert.Equal(0x8310BACEu, ShaderPrewarmList.PixelSchemaFingerprint);
-        Assert.Equal(0x5190EAC3u, ShaderPrewarmList.VertexSchemaFingerprint);
-        Assert.Equal(0x4A03CFB5u, ShaderPrewarmList.GraphicsSchemaFingerprint);
+        Assert.Equal(0x0E22C46Eu, ShaderPrewarmList.SchemaFingerprint);
+        Assert.Equal(0x5984AD2Au, ShaderPrewarmList.PixelSchemaFingerprint);
+        Assert.Equal(0xF2D4F2B1u, ShaderPrewarmList.VertexSchemaFingerprint);
+        Assert.Equal(0xFD07B939u, ShaderPrewarmList.GraphicsSchemaFingerprint);
     }
 
     private sealed class SchemaSample

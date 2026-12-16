@@ -166,6 +166,8 @@ public sealed class ShaderPipelineLookupCacheTests : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0x50), semanticCount);
         Assert.True(_memory.TryWrite(header, bytes));
         _headers[code] = header;
+        // As the create export does: the registry takes the new descriptor instead of the entry it holds.
+        ShaderHeaderRegistry.NoteRegistration();
     }
 
     private GraphicsPrograms Draw(bool pixelActive = true)
@@ -278,14 +280,19 @@ public sealed class ShaderPipelineLookupCacheTests : IDisposable
         var reads = _counting.Reads;
         Assert.Equal(0xFu, Draw().PixelInput.CustomInterpolationMask);
 
+        // The semantics are captured when the program is created (upstream capture-at-create): each rewrite of the table
+        // reaches the draws through the guest registering the program again.
         WriteWord(PixelSemantics + 2 * 4, 2);
+        ShaderHeaderRegistry.NoteRegistration();
         Assert.Equal(0xBu, Draw().PixelInput.CustomInterpolationMask);
 
         // A half-float input is not a custom interpolant.
         WriteWord(PixelSemantics + 2 * 4, 2u | CustomSemantic | (1u << 20));
+        ShaderHeaderRegistry.NoteRegistration();
         Assert.Equal(0xBu, Draw().PixelInput.CustomInterpolationMask);
 
         WriteWord(PixelSemantics + 2 * 4, 2u | CustomSemantic);
+        ShaderHeaderRegistry.NoteRegistration();
         Assert.Equal(0xFu, Draw().PixelInput.CustomInterpolationMask);
         Assert.True(_counting.Reads > reads);
     }

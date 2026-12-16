@@ -11,15 +11,17 @@ namespace SharpEmu.ShaderCompiler.Tests;
 
 // The four pixel baselines are this fork's own pixel output, which differs from upstream's only in the pixel stage's
 // binding numbers: the fork has 56 image binding classes (BindingLayout.ImageBindingCount, 1ddb576a3) where upstream has
-// 50, and a pixel stage numbers its bindings past DescriptorBindingKind.Count.
+// 50, and a pixel stage numbers its bindings past DescriptorBindingKind.Count. Regenerated after the ae261989d merge:
+// lds-readback/64 and divergent/32 changed with upstream 3b5896ee4 (which changed the same rows for every stage);
+// lds-readback/32 and image-load/64 are the fork's previous values.
 [Collection("SpirvOptimization")]
 public sealed class Gen5NonTessellationSpirvStabilityTests
 {
     [Theory]
     [InlineData("lds-readback", ShaderStage.Vertex, 64u, "A712CE3FA1B8FEA9")]
     [InlineData("lds-readback", ShaderStage.Vertex, 32u, "07442FCECCA2DDCE")]
-    [InlineData("lds-readback", ShaderStage.Pixel, 64u, "37C2F843588B63EB")]
-    [InlineData("lds-readback", ShaderStage.Pixel, 32u, "FBA897766E85B5FA")]
+    [InlineData("lds-readback", ShaderStage.Pixel, 64u, "0C610675B0D14B21")]
+    [InlineData("lds-readback", ShaderStage.Pixel, 32u, "BC221ED2362549C0")]
     [InlineData("lds-readback", ShaderStage.Compute, 64u, "3D731A1F1BC9F6A0")]
     [InlineData("lds-readback", ShaderStage.Compute, 32u, "2D0F02D45D20526C")]
     [InlineData("lds-staging-export", ShaderStage.Vertex, 64u, "BE08A4A73684E389")]
@@ -27,9 +29,9 @@ public sealed class Gen5NonTessellationSpirvStabilityTests
     [InlineData("lds-barrier", ShaderStage.Compute, 64u, "FFD7904E27D5566C")]
     [InlineData("lds-barrier", ShaderStage.Compute, 32u, "5315B95DBA904C3A")]
     [InlineData("divergent", ShaderStage.Vertex, 64u, "A374290762FE76BB")]
-    [InlineData("divergent", ShaderStage.Pixel, 32u, "2EE885E2AADD1D5B")]
+    [InlineData("divergent", ShaderStage.Pixel, 32u, "B62F0995FEA36A40")]
     [InlineData("divergent", ShaderStage.Compute, 64u, "7F942D6AEA3D8A4F")]
-    [InlineData("image-load", ShaderStage.Pixel, 64u, "D093219EBDF3135D")]
+    [InlineData("image-load", ShaderStage.Pixel, 64u, "F0BC5905CE4FE282")]
     [InlineData("image-load", ShaderStage.Compute, 32u, "C4882A0E0C6FC215")]
     public void SpirvIsUnchanged(string name, ShaderStage stage, uint waveSize, string expected)
     {

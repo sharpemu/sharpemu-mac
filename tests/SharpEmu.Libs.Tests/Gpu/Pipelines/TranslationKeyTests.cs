@@ -71,8 +71,10 @@ public sealed class TranslationKeyTests : IDisposable
         Assert.NotEqual(parent, KeyIn(translator, With(Boot, ("SHARPEMU_EXEC_GUARD_ELISION", "0")), key, request));
         Assert.NotEqual(parent, KeyIn(translator, With(Boot, ("SHARPEMU_STRUCTURED_CF", "0")), key, request));
         Assert.NotEqual(parent, KeyIn(translator, With(Boot, ("SHARPEMU_STRUCTURED_CF", "")), key, request));
-        Assert.NotEqual(parent, KeyIn([Guid.NewGuid().ToString("N"), translator[1], translator[2]], With(Boot), key, request));
-        Assert.NotEqual(parent, KeyIn([translator[0], Guid.NewGuid().ToString("N"), translator[2]], With(Boot), key, request));
+        for (var part = 0; part < translator.Length; part++)
+        {
+            Assert.NotEqual(parent, KeyIn(WithPartChanged(translator, part), With(Boot), key, request));
+        }
     }
 
     // SHARPEMU_SKIP_RT skips whole dispatches (ShaderPipelineCache) and leaves every key as unset does, so a boot that skips
@@ -133,7 +135,7 @@ public sealed class TranslationKeyTests : IDisposable
         var folder = TranslationDiskCache.FolderName(translator, "backend");
 
         Assert.Equal(folder, TranslationDiskCache.FolderName([.. translator], "backend"));
-        Assert.NotEqual(folder, TranslationDiskCache.FolderName([Guid.NewGuid().ToString("N"), translator[1], translator[2]], "backend"));
+        Assert.NotEqual(folder, TranslationDiskCache.FolderName(WithPartChanged(translator, 0), "backend"));
         Assert.NotEqual(folder, TranslationDiskCache.FolderName(translator, "another backend"));
         TranslationDiskCache.UseGameFolder(_directory, "backend", translator, With(Boot, ("SHARPEMU_EXEC_GUARD_ELISION", "0")));
         Assert.Equal(Path.Combine(_directory, folder), TranslationDiskCache.Folder);
@@ -143,6 +145,15 @@ public sealed class TranslationKeyTests : IDisposable
     {
         TranslationDiskCache.UseGameFolder(_directory, "backend", translator, variables);
         return TranslationDiskCache.Key(key, 0, new ResourceSpecialization(), 0, request);
+    }
+
+    // The translator parts with one of them replaced, as a build whose planning assembly or runtime changed would give.
+    // (The fork's Translator has no backend-translator part: the backend string passed to UseGameFolder names it.)
+    private static string[] WithPartChanged(IReadOnlyList<string> translator, int part)
+    {
+        var changed = translator.ToArray();
+        changed[part] = Guid.NewGuid().ToString("N");
+        return changed;
     }
 
     private static Func<string, string?> With(Dictionary<string, string?> variables, params (string Name, string? Value)[] changes)
