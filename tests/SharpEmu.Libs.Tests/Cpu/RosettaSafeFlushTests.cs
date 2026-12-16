@@ -49,12 +49,13 @@ public sealed class RosettaSafeFlushTests
         var off = await RunStress(0, new Dictionary<string, string?> { [RosettaSafeFlush.DisableVariable] = "0" });
         Assert.True(off.Completed, off.Output);
         Assert.Contains("bound: no", off.Output, StringComparison.Ordinal);
-        Assert.Contains(Translated ? $"{RosettaSafeFlush.DisableVariable}=0" : "not under Rosetta", off.Output,
-            StringComparison.Ordinal);
+        // The switch is checked first, so it is named on either architecture.
+        Assert.Contains($"{RosettaSafeFlush.DisableVariable}=0", off.Output, StringComparison.Ordinal);
 
         var on = await RunStress(0, new Dictionary<string, string?> { [RosettaSafeFlush.DisableVariable] = null });
         Assert.True(on.Completed, on.Output);
         Assert.Contains(Translated ? "bound: yes" : "bound: no", on.Output, StringComparison.Ordinal);
+        if (!Translated) Assert.Contains("not under Rosetta", on.Output, StringComparison.Ordinal);
     }
 
     // The regression test. Without the stub this stress froze 1 run in a few under Rosetta (see the measurement in
