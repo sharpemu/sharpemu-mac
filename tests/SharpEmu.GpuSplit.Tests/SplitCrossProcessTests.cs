@@ -102,6 +102,8 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
             Assert.Contains("agc_safe_before=True agc_found=341 agc_released=True:1/2/3/4660 agc_order=5 agc_held=True agc_older_safe=True", report);
             Assert.Contains("find-agc 0x08000055 0x7000", side.Calls);
             Assert.Contains("release-agc 341", side.Calls);
+            // Protocol 19: the native host's clock hold held this process's clock once, and gave it back.
+            Assert.Equal([true, false], side.ClockHolds);
             Assert.Contains((9, 3u), side.Interrupts);
             Wait.Until(() => side.Inputs.Any(keys => keys.Contains(42)), "the probe's key");
 

@@ -181,6 +181,25 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     public bool IsProducerThread => Environment.CurrentManagedThreadId == Volatile.Read(ref _producerThreadId);
 
+    // What the command stream thread is doing, for the guest frame pacer (upstream's CommandThread states).
+    internal const int ProducerBusy = 0;
+    internal const int ProducerIdleState = 1;
+    internal const int ProducerBlockedState = 2;
+    internal const int ProducerSpaceWait = 3;
+    internal const int ProducerRunWait = 4;
+    private volatile int _producerState = ProducerIdleState;
+
+    internal int ProducerState => _producerState;
+
+    /// <summary>
+    /// Interpreting, or waiting on the consumer for room or a synchronous call: the stream is still producing its frame
+    /// (<c>GuestFramePacer</c>).
+    /// </summary>
+    public bool Producing => _producerState is ProducerBusy or ProducerSpaceWait or ProducerRunWait;
+
+    /// <summary>Every queue waits on a label (the GPU's work, if any, is what the stream waits for).</summary>
+    public bool Blocked => _producerState == ProducerBlockedState;
+
     public long Gate => _enqueuedNonDraw;
 
     // _enqueuedNonDraw as of the last gated non-draw item that was not a dispatch, nor a collector call the resolutions
@@ -284,10 +303,27 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     {
         var item = new Item { Kind = Kind.Call, Action = action, Sync = true, GateKind = ParallelProgramPrefetch.GateItemKind.Wait };
         Interlocked.Increment(ref _syncRuns);
-        Enqueue(item);
-        var started = Stopwatch.GetTimestamp();
-        WaitFor(item);
-        Interlocked.Add(ref _syncWaitTicks, Stopwatch.GetTimestamp() - started);
+        var producer = IsProducerThread;
+        var previous = _producerState;
+        if (producer)
+        {
+            _producerState = ProducerRunWait;
+        }
+
+        try
+        {
+            Enqueue(item);
+            var started = Stopwatch.GetTimestamp();
+            WaitFor(item);
+            Interlocked.Add(ref _syncWaitTicks, Stopwatch.GetTimestamp() - started);
+        }
+        finally
+        {
+            if (producer)
+            {
+                _producerState = previous;
+            }
+        }
     }
 
     public T Run<T>(Func<T> function)
@@ -829,7 +865,25 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         if (Volatile.Read(ref _outstanding) >= MaxOutstanding)
         {
             var started = Stopwatch.GetTimestamp();
-            WaitForSpace();
+            var producer = IsProducerThread;
+            var previous = _producerState;
+            if (producer)
+            {
+                _producerState = ProducerSpaceWait;
+            }
+
+            try
+            {
+                WaitForSpace();
+            }
+            finally
+            {
+                if (producer)
+                {
+                    _producerState = previous;
+                }
+            }
+
             Interlocked.Add(ref _spaceWaitTicks, Stopwatch.GetTimestamp() - started);
         }
 
@@ -1105,20 +1159,24 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             var lastProgress = Stopwatch.GetTimestamp();
             while (!_stopping)
             {
+                _producerState = ProducerBusy;
                 var result = _queue.ProcessOne();
                 switch (result)
                 {
                     case SliceResult.NoWork:
+                        _producerState = ProducerIdleState;
                         ProducerIdle?.Invoke();
                         _ = _queue.WaitForWork(8);
                         break;
                     case SliceResult.AllBlocked:
+                        _producerState = ProducerBlockedState;
                         ProducerIdle?.Invoke();
                         WaitBlocked(ref lastProgress);
                         break;
                     case SliceResult.BlockedWithoutProgress:
                         if (!_queue.HasUnblockedPending)
                         {
+                            _producerState = ProducerBlockedState;
                             ProducerIdle?.Invoke();
                             WaitBlocked(ref lastProgress);
                         }
@@ -1134,6 +1192,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             _failure ??= exception;
             _wakeConsumer();
+        }
+        finally
+        {
+            // A stopped or failed stream produces nothing: the frame pacer must not hold the clock for it.
+            _producerState = ProducerIdleState;
         }
     }
 

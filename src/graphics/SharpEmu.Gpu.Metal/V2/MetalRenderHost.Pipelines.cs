@@ -662,7 +662,9 @@ internal sealed partial class MetalRenderHost
             }
             else if (!compiling.IsCompleted)
             {
-                // The draw or dispatch waits for this compile (long guest sleeps are held meanwhile).
+                // The draw or dispatch waits for this compile (long guest sleeps are held meanwhile). The guest clock
+                // stands still too, as upstream holds it while the stream waits for a shader program (ShaderProgramCache).
+                using var clockHold = SharpEmu.HLE.GuestClockHold.Scope.Begin();
                 using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
                 // A module still queued behind the pool's other compiles runs here and now:
@@ -731,6 +733,7 @@ internal sealed partial class MetalRenderHost
 
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         long waited;
+        using (SharpEmu.HLE.GuestClockHold.Scope.Begin())
         using (SharpEmu.HLE.HostCompileStall.Shared.Begin())
         {
             StartQueuedCompile(firstCompiling);

@@ -135,6 +135,11 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
             var agcOrder = VideoOutBackendServices.CurrentEopOrder;
             var agcHeld = !VideoOutBackendServices.IsAgcBufferSafe(1, 2, 0, agcOrder);
             var agcOlderSafe = VideoOutBackendServices.IsAgcBufferSafe(1, 2, 0, agcOrder - 1);
+            // A guest clock hold here (protocol 19): the guest process holds its own clock for it, nested ones once.
+            GuestClockHold.Pause();
+            GuestClockHold.Pause();
+            GuestClockHold.Resume();
+            GuestClockHold.Resume();
             var present = VideoOutBackendServices.CanPresentFlip(request, 5);
             var next = VideoOutBackendServices.NextFlipPresentTimestamp(request, 5);
             var buffer = VideoOutBackendServices.TryGetDisplayBufferInfo(1, 0, out var info);

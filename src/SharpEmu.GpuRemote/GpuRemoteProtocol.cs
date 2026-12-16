@@ -30,8 +30,10 @@ public static class GpuRemoteProtocol
     /// guest process captured at registration, so the GPU process never reads a descriptor the guest has reused.
     /// 17: native AGC flips: <see cref="GpuRemoteReverseOpcode.FindAgcFlip"/>, <see cref="GpuRemoteReverseOpcode.ReleaseAgcFlip"/>
     /// and the display buffers' holds in the application block (read by the GPU process's display waits).
-    /// 18: <see cref="VideoOptionsWire.FpsLimit"/> (the frame limit reaches the GPU process's copy of the options).</remarks>
-    public const uint Version = 18;
+    /// 18: <see cref="VideoOptionsWire.FpsLimit"/> (the frame limit reaches the GPU process's copy of the options).
+    /// 19: <see cref="GpuSplitNotice.GuestClockHeld"/> and <see cref="GpuSplitNotice.GuestClockReleased"/> (the GPU process's
+    /// guest clock holds stand the guest process's clock still).</remarks>
+    public const uint Version = 19;
 
 }
 

@@ -1353,7 +1353,7 @@ internal static partial class MetalV2Presenter
             $"host_hz={hostHz} seconds={window} published={published} adopt_blocked={blocked} " +
             $"flip_attempts={flips.Attempts} flip_no_buffer={flips.WithoutBuffer} " +
             $"flip_discarded={flips.Discarded} flip_published={flips.Published} " +
-            $"flip_refreshed={flips.Refreshed} {DescribeGpuMemory()}" +
+            $"flip_refreshed={flips.Refreshed} {DescribeGpuMemory()} {SharpEmu.Libs.VideoOut.GuestFramePacer.TakeReport()}" +
             (MetalV2Diagnostics.FlipCopies ? " " + MetalFlipCopyPool.TakeReport() : ""));
     }
 

@@ -61,6 +61,13 @@ carries the frame limit (`--fps-limit`, `SHARPEMU_FPS_LIMIT`). A paces flips by 
 pacer already sleeps until that time through `NextFlipPresentTimestamp`. The start record grows from 88 to 96 bytes, so
 a revision-17 peer is refused; both processes must use revision 18.
 
+Revision 19 adds the notices `GuestClockHeld` and `GuestClockReleased`. B's guest clock holds (its shader compile waits,
+`SHARPEMU_PAUSE_ON_COMPILE`, and the guest frame pacer, `SHARPEMU_MIN_GUEST_FPS`) reach A, whose clock the guest reads:
+B sends one notice at each outer pause and resume of its clock (`GuestClockHold.Forward`), in order, and A's reader holds
+A's clock (`GuestClockHold.Pause`/`Resume`) at once, not on the guest-call thread. A's hold is one pause however many B
+sends, and it is given back when B releases it, the session ends or B is lost. The TSC state B's clock keeps is not
+carried: B runs no guest code. A revision-18 peer is refused; both processes must use revision 19.
+
 ### Start
 
 | Record | Fields | Semantics |

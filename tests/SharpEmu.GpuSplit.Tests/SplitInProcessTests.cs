@@ -782,6 +782,72 @@ public sealed unsafe class SplitInProcessTests
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"calls to a dead GPU process took {watch.Elapsed}");
     }
 
+    [MacOSFact]
+    public void TheGpuSidesClockHoldsHoldTheGuestSidesClockOnce()
+    {
+        using var split = new InProcessSplit();
+        // Protocol 19: the GPU process's pause and resume notices reach the guest side in order, applied on the reader.
+        split.Host.ForwardGuestClock(true);
+        Wait.Until(() => split.Session.GuestClockHeld, "the guest side holds its clock");
+        // A repeated notice does not hold it twice.
+        split.Host.ForwardGuestClock(true);
+        split.Host.ForwardGuestClock(false);
+        Wait.Until(() => !split.Session.GuestClockHeld, "the guest side releases its clock");
+        Assert.Equal([true, false], split.GuestSide.ClockHolds);
+    }
+
+    [MacOSFact]
+    public void AClockHoldTheGpuSideNeverEndsIsGivenBackWhenTheSessionEnds()
+    {
+        using var split = new InProcessSplit();
+        split.Host.ForwardGuestClock(true);
+        Wait.Until(() => split.Session.GuestClockHeld, "the guest side holds its clock");
+        split.Session.Dispose();
+        Assert.False(split.Session.GuestClockHeld);
+        Assert.Equal([true, false], split.GuestSide.ClockHolds);
+    }
+
+    [MacOSFact]
+    public void TheClockForwardSeesEachOuterPauseAndResumeOnly()
+    {
+        var seen = new List<(bool Held, bool Paused)>();
+        // Told after the transition is published: the clock here already reads as held or running.
+        Action<bool> forward = held => seen.Add((held, SharpEmu.HLE.GuestClockHold.Paused));
+        var previous = SharpEmu.HLE.GuestClockHold.Forward;
+        SharpEmu.HLE.GuestClockHold.Forward = forward;
+        try
+        {
+            SharpEmu.HLE.GuestClockHold.Pause();
+            SharpEmu.HLE.GuestClockHold.Pause();
+            SharpEmu.HLE.GuestClockHold.Resume();
+            SharpEmu.HLE.GuestClockHold.Resume();
+        }
+        finally
+        {
+            SharpEmu.HLE.GuestClockHold.Forward = previous;
+        }
+
+        Assert.Equal([(true, true), (false, false)], seen);
+    }
+
+    [MacOSFact]
+    public void TheGuestProcessSideHoldsTheGuestClockForTheGpuSide()
+    {
+        Assert.False(SharpEmu.HLE.GuestClockHold.Paused);
+        var side = new GuestProcessSide();
+        side.HoldGuestClock(true);
+        try
+        {
+            Assert.True(SharpEmu.HLE.GuestClockHold.Paused);
+        }
+        finally
+        {
+            side.HoldGuestClock(false);
+        }
+
+        Assert.False(SharpEmu.HLE.GuestClockHold.Paused);
+    }
+
     private sealed class RecordingInputSource : IHostWindowInputSource
     {
         public List<string> Calls { get; } = new();

@@ -543,6 +543,13 @@ public sealed class SplitGpuSession : IDisposable
             case GpuRemoteMessage.VideoOutNotice:
             {
                 var message = GpuSplitWire.Read<VideoOutNoticeMessage>(payload);
+                if ((GpuSplitNotice)message.Kind is GpuSplitNotice.GuestClockHeld or GpuSplitNotice.GuestClockReleased)
+                {
+                    // Applied here, on the reader, at once: the guest reads its clock on every thread meanwhile.
+                    HoldGuestClock((GpuSplitNotice)message.Kind == GpuSplitNotice.GuestClockHeld);
+                    break;
+                }
+
                 var text = GpuSplitWire.TextAfter<VideoOutNoticeMessage>(payload, (int)message.TextLength);
                 Post(() => _guest.Notice((GpuSplitNotice)message.Kind, text));
                 break;
@@ -893,8 +900,40 @@ public sealed class SplitGpuSession : IDisposable
             OffchipParameter = TessellationRings.OffchipParameter,
         });
 
+    // The GPU process's guest clock hold, mirrored on this process's clock: one pause while it lasts, given back when the
+    // GPU process ends it, the session ends or the GPU process is lost.
+    private readonly object _clockHoldGate = new();
+    private bool _clockHeld;
+
+    private void HoldGuestClock(bool held)
+    {
+        lock (_clockHoldGate)
+        {
+            if (_clockHeld == held)
+            {
+                return;
+            }
+
+            _clockHeld = held;
+            _guest.HoldGuestClock(held);
+        }
+    }
+
+    /// <summary>Whether the GPU process holds this process's guest clock now (tests).</summary>
+    internal bool GuestClockHeld
+    {
+        get
+        {
+            lock (_clockHoldGate)
+            {
+                return _clockHeld;
+            }
+        }
+    }
+
     private void Detach()
     {
+        HoldGuestClock(false);
         if (_agcBuffersPublished)
         {
             _agcBuffersPublished = false;

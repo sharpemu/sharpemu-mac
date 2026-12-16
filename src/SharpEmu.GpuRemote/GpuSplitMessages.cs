@@ -69,6 +69,15 @@ public enum GpuSplitNotice : uint
     /// every change (<c>HostVideoHost.PublishDisplayRefreshRate</c>).
     /// </summary>
     DisplayRefreshRate = 6,
+
+    /// <summary>
+    /// The GPU process's guest clock hold began (a compile wait, the frame pacer; <c>GuestClockHold.Forward</c>): the guest
+    /// process holds its clock until <see cref="GuestClockReleased"/>. Sent at each outer pause, in order (protocol 19).
+    /// </summary>
+    GuestClockHeld = 7,
+
+    /// <summary>The GPU process's guest clock hold ended (protocol 19).</summary>
+    GuestClockReleased = 8,
 }
 
 /// <summary>Bits of <see cref="SplitStartMessage.ConsoleFlags"/>.</summary>

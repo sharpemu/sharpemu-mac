@@ -3,6 +3,7 @@
 
 using System.Globalization;
 using SharpEmu.GpuRemote;
+using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Pad;
@@ -54,6 +55,9 @@ internal interface ISplitGuestSide
     string GetWindowTitle();
 
     string GetApplicationTitleId();
+
+    /// <summary>The GPU process's guest clock hold began (true) or ended (false): hold this process's guest clock.</summary>
+    void HoldGuestClock(bool held);
 
     /// <summary>The GPU process is gone: stop the guest, saying why.</summary>
     void OnGpuProcessLost(string reason);
@@ -174,6 +178,14 @@ internal sealed class GuestProcessSide : ISplitGuestSide
     public string GetWindowTitle() => VideoOutBackendServices.GetWindowTitle();
 
     public string GetApplicationTitleId() => VideoOutBackendServices.GetApplicationTitleId();
+
+    public void HoldGuestClock(bool held)
+    {
+        if (held)
+            GuestClockHold.Pause();
+        else
+            GuestClockHold.Resume();
+    }
 
     public void OnGpuProcessLost(string reason)
     {

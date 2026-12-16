@@ -313,6 +313,11 @@ internal sealed class RecordingGuestSide : ISplitGuestSide
         return true;
     }
 
+    // Each HoldGuestClock, in order.
+    public ConcurrentQueue<bool> ClockHolds { get; } = new();
+
+    public void HoldGuestClock(bool held) => ClockHolds.Enqueue(held);
+
     public void PublishAgcBufferState(AgcBufferStateTable? table)
     {
         AgcStates.Enqueue(table is not null);
