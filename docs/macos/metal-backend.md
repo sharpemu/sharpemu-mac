@@ -166,6 +166,16 @@ Memory limits:
 Other cache behaviours (DCC metadata, depth twins, kernel fills, alias handling)
 are in the other `MetalImageCache.*.cs` files.
 
+Packed 16-bit colour targets (5_6_5, 5_5_5_1, 1_5_5_5, 4_4_4_4) are rendered
+into Metal's native packed formats (`MetalRenderHost.FormatSupport.cs`), so an
+export is rounded once to the nearest code of each field, as the hardware's
+colour block does. This differs from upstream on purpose: upstream's Vulkan
+backend draws them through an RGBA8 proxy and packs afterwards
+(`PackedColorShaders.cs`), rounding each export twice (unorm8, then
+`floor(code / 255 * max + 0.5)`), which can land one code lower or higher. The
+fork's rule is pinned on the device by
+`PackedFormatQuantizationSceneTests.ExportedValuesAreRoundedOnceToTheNearestCode`.
+
 ## PSSR super resolution
 
 A PSSR dispatch (`SuperResolutionPacket`, PM4 NOP marker 0xE5A) reaches `ICommandStreamHost.DispatchSuperResolution`
