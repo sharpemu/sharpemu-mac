@@ -175,23 +175,26 @@ public static class PixelStageInputResolver
         };
     }
 
-    // Whether the pixel function may declare [[early_fragment_tests]]: the guest tests depth before
-    // the shader AND skips the shader for a fragment that test rejects. That only changes what a
-    // shader with memory writes does (Metal already tests early for one without), and then it
-    // matters: the stores of a rejected fragment must happen exactly when the guest's do.
-    // - DEPTH_BEFORE_SHADER forces the test ahead of the shader whatever the other bits say
-    //   (Mesa RADV sets it with [earlydepthstencil] next to EXEC_ON_* = writes_memory).
+    // Whether the guest tests depth before the shader AND skips the shader for a fragment that test rejects, so the pixel
+    // function declares [[early_fragment_tests]]. That only changes what a shader with memory writes does (Metal already
+    // tests early for one without), and then it matters: the stores of a rejected fragment must happen exactly when the
+    // guest's do.
+    // - DEPTH_BEFORE_SHADER forces the test (and its depth and stencil writes) ahead of the shader whatever the other bits
+    //   say, as upstream reads it (c55d1208f, DepthBeforeShaderTests) and as Mesa RADV sets it for [earlydepthstencil]
+    //   next to EXEC_ON_* = writes_memory: a kill then only drops the fragment's colour, and an exported depth or stencil
+    //   reference comes after the test it would have fed, so the DB has nothing to take it for. The MSL translator drops
+    //   such an export (Metal rejects [[depth]] and [[stencil]] outputs beside [[early_fragment_tests]]; discard and
+    //   [[sample_mask]] compile with it).
     // - Z_ORDER 1..3 (EARLY_Z_THEN_LATE_Z, RE_Z, EARLY_Z_THEN_RE_Z) test early too, but EXEC_ON_HIER_FAIL
     //   and EXEC_ON_NOOP make the shader run for a rejected fragment, and then its stores happen:
-    //   those shaders stay on Metal's late order.
-    // - A shader that kills or exports depth, stencil or coverage is decided after it ran, and Metal
-    //   rejects depth or stencil outputs with the attribute.
+    //   those shaders stay on Metal's late order. A shader that kills or exports depth, stencil or
+    //   coverage is decided after it ran there.
     // - Without DEPTH_BEFORE_SHADER, alpha to mask must gate the depth write, and early fragment tests
     //   write depth before the shader's coverage: such a draw stays late.
     internal static bool TestsDepthBeforeShader(in DepthShaderControlRegisters control, bool alphaToMask = false) =>
-        !control.KillEnable && !control.DepthExportEnable && !control.StencilExportEnable && !control.MaskExportEnable &&
-        (control.DepthBeforeShader ||
-         (control.DepthExportOrder != 0 && !control.ExecuteOnHierFail && !control.ExecuteOnNoop && !alphaToMask));
+        control.DepthBeforeShader ||
+        (!control.KillEnable && !control.DepthExportEnable && !control.StencilExportEnable && !control.MaskExportEnable &&
+         control.DepthExportOrder != 0 && !control.ExecuteOnHierFail && !control.ExecuteOnNoop && !alphaToMask);
 }
 
 // The arrays of the last pixel input resolved. Nothing writes a resolved input's arrays, and

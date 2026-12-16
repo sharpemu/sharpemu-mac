@@ -500,11 +500,11 @@ public sealed class ShaderCompileRequest
     // fragment's coverage.
     public bool PixelSampleMaskExportEnable { get; init; }
 
-    // DB_SHADER_CONTROL.Z_ORDER asks for the depth test before the shader (EARLY_Z_THEN_LATE_Z,
-    // RE_Z, EARLY_Z_THEN_RE_Z) and the program neither kills pixels (KILL_ENABLE) nor exports
-    // depth, stencil or a sample mask, so the early test cannot disagree with the late one. The
-    // Metal backend declares [[early_fragment_tests]] for it: a fragment function that writes
-    // memory is otherwise tested after the shader.
+    // DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER, or a Z_ORDER that asks for the depth test before the shader
+    // (EARLY_Z_THEN_LATE_Z, RE_Z, EARLY_Z_THEN_RE_Z) with a program that neither kills pixels (KILL_ENABLE) nor exports
+    // depth, stencil or a sample mask (PixelStageInputResolver.TestsDepthBeforeShader). The Metal backend declares
+    // [[early_fragment_tests]] for it (a fragment function that writes memory is otherwise tested after the shader) and
+    // drops a depth or stencil export, which comes after the test it would have fed.
     public bool PixelEarlyDepth { get; init; }
     public uint PixelInputEnable { get; init; }
     // The draw's color attachments hold fewer samples than it rasterizes (mixed attachment samples), so the program shades once

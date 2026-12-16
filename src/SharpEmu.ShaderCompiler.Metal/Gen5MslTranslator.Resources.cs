@@ -342,9 +342,13 @@ public static partial class Gen5MslTranslator
                     .Where(static instruction => instruction.Control is Gen5ExportControl { Target: MrtzExportTarget })
                     .ToArray()
                 : [];
-            _pixelDepthExport = request.PixelDepthExportEnable &&
+            // DEPTH_BEFORE_SHADER tests (and writes) depth and stencil before the shader, so an exported depth or stencil
+            // reference has no test left to feed (PixelStageInputResolver.TestsDepthBeforeShader): dropped, as Metal must to
+            // declare [[early_fragment_tests]].
+            var exportsAfterTheTest = !(_stage == Gen5MslStage.Pixel && options.EarlyFragmentTests && request.PixelEarlyDepth);
+            _pixelDepthExport = exportsAfterTheTest && request.PixelDepthExportEnable &&
                 mrtzExports.Any(instruction => MrtzDepth(instruction) is not null);
-            _pixelStencilExport = request.PixelStencilExportEnable &&
+            _pixelStencilExport = exportsAfterTheTest && request.PixelStencilExportEnable &&
                 mrtzExports.Any(instruction => MrtzStencil(instruction) is not null);
             _pixelSampleMaskExport = request.PixelSampleMaskExportEnable &&
                 mrtzExports.Any(instruction => MrtzSampleMask(instruction) is not null);
