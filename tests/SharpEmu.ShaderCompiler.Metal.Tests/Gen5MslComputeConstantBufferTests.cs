@@ -129,6 +129,6 @@ public sealed class Gen5MslComputeConstantBufferTests
             return;
         }
 
-        Assert.True(MetalNative.TryCompileLibrary(source, out _, out var error), error);
+        Assert.True(MetalNative.CompilesOnDevice(source, out var error), error);
     }
 }

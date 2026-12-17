@@ -164,7 +164,7 @@ public sealed class Gen5MslDataShareAtomicTests(ITestOutputHelper output)
         Assert.Contains("thread uint sharpemu_lds", shader.Source);
         Assert.DoesNotContain("threadgroup atomic_uint*", shader.Source);
         if (!RequireDevice()) return;
-        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), $"{error}\n{shader.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), $"{error}\n{shader.Source}");
     }
 
     [Fact]
@@ -185,7 +185,7 @@ public sealed class Gen5MslDataShareAtomicTests(ITestOutputHelper output)
         Assert.Contains("    thread uint sharpemu_lds[2048];", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("sharpemu_lds[2048] = {}", shader.Source, StringComparison.Ordinal);
         if (!RequireDevice()) return;
-        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), $"{error}\n{shader.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), $"{error}\n{shader.Source}");
     }
 
     [Fact]
@@ -204,7 +204,7 @@ public sealed class Gen5MslDataShareAtomicTests(ITestOutputHelper output)
         Assert.DoesNotContain("sharpemu_lds", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("sharpemu_scratch", shader.Source, StringComparison.Ordinal);
         if (!RequireDevice()) return;
-        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), $"{error}\n{shader.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), $"{error}\n{shader.Source}");
     }
 
     [Fact]
@@ -217,8 +217,8 @@ public sealed class Gen5MslDataShareAtomicTests(ITestOutputHelper output)
             OneWordFixture("cmpst-rtn", 0x30, Initial, Operand, Compare));
         Assert.Contains("atomic_compare_exchange_weak_explicit", compareSwap.Source);
         if (!RequireDevice()) return;
-        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), $"{error}\n{shader.Source}");
-        Assert.True(MetalNative.TryCompileLibrary(compareSwap.Source, out _, out var swapError), swapError);
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), $"{error}\n{shader.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(compareSwap.Source, out var swapError), swapError);
     }
 
     [Theory]
@@ -252,7 +252,7 @@ public sealed class Gen5MslDataShareAtomicTests(ITestOutputHelper output)
         var shader = Gen5ComputeFixtures.CompileStageRequestOrThrow(words, ShaderStage.Pixel);
         Assert.Contains("thread uint sharpemu_lds", shader.Source);
         if (!RequireDevice()) return;
-        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), $"{error}\n{shader.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), $"{error}\n{shader.Source}");
     }
 
     [Theory]

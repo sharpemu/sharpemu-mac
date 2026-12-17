@@ -62,6 +62,7 @@ internal static partial class MetalNative
     {
         pixels = [];
         error = string.Empty;
+        using var scope = new ObjCScope();
 
         // The meshlet slot is always bound (the null buffer when a draw uses none), as the
         // host does; a test that does not supply cached meshlets gets an empty one.
@@ -70,8 +71,8 @@ internal static partial class MetalNative
             meshBuffers = [.. meshBuffers, (new byte[16], Gen5MslMeshInfo.MeshletBufferIndex)];
         }
 
-        var meshFunction = Send(library, Selector("newFunctionWithName:"), NsString(meshEntryPoint));
-        var fragmentFunction = Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint));
+        var meshFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(meshEntryPoint)));
+        var fragmentFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint)));
         if (meshFunction == 0 || fragmentFunction == 0)
         {
             error = $"entry points '{meshEntryPoint}'/'{fragmentEntryPoint}' not both found in the library";
@@ -85,7 +86,7 @@ internal static partial class MetalNative
             return false;
         }
 
-        var descriptor = Send(Send(descriptorClass, Selector("alloc")), Selector("init"));
+        var descriptor = scope.Own(Send(Send(descriptorClass, Selector("alloc")), Selector("init")));
         SendVoid(descriptor, Selector("setMeshFunction:"), meshFunction);
         SendVoid(descriptor, Selector("setFragmentFunction:"), fragmentFunction);
         var attachments = Send(descriptor, Selector("colorAttachments"));
@@ -94,13 +95,13 @@ internal static partial class MetalNative
         SendInteger(descriptor, Selector("setMaxTotalThreadsPerMeshThreadgroup:"), threadsPerThreadgroup);
 
         nint nsError = 0;
-        var pipeline = SendMeshPipeline(
+        var pipeline = scope.Own(SendMeshPipeline(
             Device.Value,
             Selector("newRenderPipelineStateWithMeshDescriptor:options:reflection:error:"),
             descriptor,
             0,
             0,
-            ref nsError);
+            ref nsError));
         if (pipeline == 0)
         {
             error = $"mesh pipeline creation failed: {DescribeError(nsError)}";
@@ -109,7 +110,7 @@ internal static partial class MetalNative
 
         // A volume target is one 3D texture whose depth planes are the layers; the pass
         // still needs renderTargetArrayLength set to that depth for a layered draw.
-        var target = CreateRenderTarget(width, height, layers, volume: volume);
+        var target = scope.Own(CreateRenderTarget(width, height, layers, volume: volume));
         if (target == 0)
         {
             error = "failed to create the render target";
@@ -128,13 +129,13 @@ internal static partial class MetalNative
             SendInteger(pass, Selector("setRenderTargetArrayLength:"), layers);
         }
 
-        var queue = Send(Device.Value, Selector("newCommandQueue"));
+        var queue = SharedQueue.Value;
         var commandBuffer = Send(queue, Selector("commandBuffer"));
         nint launchSlot = 0;
         nint launchFence = 0;
         if (indirect is not null)
         {
-            launchSlot = EncodeMeshLaunch(commandBuffer, indirect, out launchFence, out error);
+            launchSlot = EncodeMeshLaunch(scope, commandBuffer, indirect, out launchFence, out error);
             if (launchSlot == 0)
             {
                 return false;
@@ -164,7 +165,7 @@ internal static partial class MetalNative
         var bound = new List<(nint Buffer, uint Index, int Length)>();
         foreach (var (bytes, index) in meshBuffers)
         {
-            var buffer = SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes);
+            var buffer = scope.Own(SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes));
             if (buffer == 0)
             {
                 error = $"failed to create the mesh buffer at index {index}";
@@ -251,7 +252,8 @@ internal static partial class MetalNative
         out string error)
     {
         pixels = [];
-        var data = SharedBuffer(bufferContents.Length == 0 ? new byte[4] : bufferContents);
+        using var scope = new ObjCScope();
+        var data = scope.Own(SharedBuffer(bufferContents.Length == 0 ? new byte[4] : bufferContents));
         if (data == 0)
         {
             error = "failed to create the data buffer";
@@ -299,7 +301,8 @@ internal static partial class MetalNative
     private static nint CreateRenderTarget(uint width, uint height, uint layers = 1, nuint pixelFormat = ColorPixelFormat,
         bool volume = false)
     {
-        var descriptor = Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init"));
+        var descriptor = Send(Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init")),
+            Selector("autorelease"));
         SendInteger(descriptor, Selector("setPixelFormat:"), pixelFormat);
         // MTLTextureType3D / 2DArray / 2D
         SendInteger(descriptor, Selector("setTextureType:"), volume ? 7u : layers > 1 ? 3u : 2u);

@@ -47,12 +47,26 @@ internal static partial class MetalNative
         SendVoidUInt(options, Selector("setLanguageVersion:"), languageVersion);
         nint nsError = 0;
         library = Send(Device.Value, Selector("newLibraryWithSource:options:error:"), NsString(source), options, ref nsError);
+        SendVoid(options, Selector("release"));
         if (library == 0)
         {
             error = DescribeError(nsError);
             return false;
         }
 
+        return true;
+    }
+
+    /// <summary>Whether the OS runtime compiler accepts <paramref name="source"/> at that language version; the
+    /// library is released.</summary>
+    public static bool CompilesOnDevice(string source, nuint languageVersion, out string error)
+    {
+        if (!TryCompileLibrary(source, languageVersion, out var library, out error))
+        {
+            return false;
+        }
+
+        ReleaseLibrary(library);
         return true;
     }
 
@@ -73,17 +87,18 @@ internal static partial class MetalNative
         (nuint Source, nuint Destination)? blendFactors = null,
         uint sampleCount = 1)
     {
+        using var scope = new ObjCScope();
         texels = [];
         error = string.Empty;
-        var vertexFunction = Send(vertexLibrary, Selector("newFunctionWithName:"), NsString(vertexEntryPoint));
-        var fragmentFunction = Send(fragmentLibrary, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint));
+        var vertexFunction = scope.Own(Send(vertexLibrary, Selector("newFunctionWithName:"), NsString(vertexEntryPoint)));
+        var fragmentFunction = scope.Own(Send(fragmentLibrary, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint)));
         if (vertexFunction == 0 || fragmentFunction == 0)
         {
             error = $"entry points '{vertexEntryPoint}'/'{fragmentEntryPoint}' not both found";
             return false;
         }
 
-        var descriptor = Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init"));
+        var descriptor = scope.Own(Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init")));
         SendVoid(descriptor, Selector("setVertexFunction:"), vertexFunction);
         SendVoid(descriptor, Selector("setFragmentFunction:"), fragmentFunction);
         // A multisampled pass rasterizes sampleCount samples per pixel and resolves into the readback target.
@@ -101,21 +116,21 @@ internal static partial class MetalNative
         }
 
         nint nsError = 0;
-        var pipeline = Send(Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError);
+        var pipeline = scope.Own(Send(Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError));
         if (pipeline == 0)
         {
             error = $"render pipeline creation failed: {DescribeError(nsError)}";
             return false;
         }
 
-        var textureDescriptor = Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init"));
+        var textureDescriptor = scope.Own(Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init")));
         SendInteger(textureDescriptor, Selector("setPixelFormat:"), pixelFormat);
         SendInteger(textureDescriptor, Selector("setTextureType:"), 2); // MTLTextureType2D
         SendInteger(textureDescriptor, Selector("setWidth:"), width);
         SendInteger(textureDescriptor, Selector("setHeight:"), height);
         SendInteger(textureDescriptor, Selector("setStorageMode:"), 0); // Shared, for readback
         SendInteger(textureDescriptor, Selector("setUsage:"), 5); // RenderTarget | ShaderRead
-        var target = Send(Device.Value, Selector("newTextureWithDescriptor:"), textureDescriptor);
+        var target = scope.Own(Send(Device.Value, Selector("newTextureWithDescriptor:"), textureDescriptor));
         if (target == 0)
         {
             error = "failed to create the render target";
@@ -126,7 +141,7 @@ internal static partial class MetalNative
         var passAttachment = SendIndexed(Send(pass, Selector("colorAttachments")), Selector("objectAtIndexedSubscript:"), 0);
         if (sampleCount > 1)
         {
-            var multisampleDescriptor = Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init"));
+            var multisampleDescriptor = scope.Own(Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init")));
             SendInteger(multisampleDescriptor, Selector("setPixelFormat:"), pixelFormat);
             SendInteger(multisampleDescriptor, Selector("setTextureType:"), 4); // MTLTextureType2DMultisample
             SendInteger(multisampleDescriptor, Selector("setWidth:"), width);
@@ -134,7 +149,7 @@ internal static partial class MetalNative
             SendInteger(multisampleDescriptor, Selector("setSampleCount:"), sampleCount);
             SendInteger(multisampleDescriptor, Selector("setStorageMode:"), 2); // Private
             SendInteger(multisampleDescriptor, Selector("setUsage:"), 4); // RenderTarget
-            var multisample = Send(Device.Value, Selector("newTextureWithDescriptor:"), multisampleDescriptor);
+            var multisample = scope.Own(Send(Device.Value, Selector("newTextureWithDescriptor:"), multisampleDescriptor));
             if (multisample == 0)
             {
                 error = $"failed to create the {sampleCount}x multisample render target";
@@ -154,7 +169,7 @@ internal static partial class MetalNative
         SendInteger(passAttachment, Selector("setLoadAction:"), 2); // MTLLoadActionClear
         SendClearColor(passAttachment, Selector("setClearColor:"), default);
 
-        var queue = Send(Device.Value, Selector("newCommandQueue"));
+        var queue = SharedQueue.Value;
         var commandBuffer = Send(queue, Selector("commandBuffer"));
         var encoder = Send(commandBuffer, Selector("renderCommandEncoderWithDescriptor:"), pass);
         if (encoder == 0)

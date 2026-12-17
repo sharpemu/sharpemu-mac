@@ -47,7 +47,7 @@ internal static partial class MetalNative
     /// firstInstance), which is MTLDrawPrimitivesIndirectArguments.</summary>
     public static Action<nint> DrawAutoIndirect(uint vertexStart, uint vertexCount, uint baseInstance) => encoder =>
         SendDrawIndirect(encoder, Selector("drawPrimitives:indirectBuffer:indirectBufferOffset:"), TrianglePrimitive,
-            SharedBuffer(Words(vertexCount, 1, vertexStart, baseInstance)), 0);
+            DrawBuffer(Words(vertexCount, 1, vertexStart, baseInstance)), 0);
 
     /// <summary>The guest's indexed indirect record (indexCount, instanceCount, firstIndex,
     /// vertexOffset, firstInstance), which is MTLDrawIndexedPrimitivesIndirectArguments.</summary>
@@ -55,14 +55,18 @@ internal static partial class MetalNative
         SendDrawIndexedIndirect(encoder,
             Selector("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"),
             TrianglePrimitive, IndexTypeUInt16, IndexBuffer(indices), 0,
-            SharedBuffer(Words((uint)indices.Length, 1, 0, unchecked((uint)baseVertex), baseInstance)), 0);
+            DrawBuffer(Words((uint)indices.Length, 1, 0, unchecked((uint)baseVertex), baseInstance)), 0);
 
     private static nint IndexBuffer(ushort[] indices)
     {
         var bytes = new byte[Math.Max((indices.Length * sizeof(ushort) + 3) & ~3, 16)];
         Buffer.BlockCopy(indices, 0, bytes, 0, indices.Length * sizeof(ushort));
-        return SharedBuffer(bytes);
+        return DrawBuffer(bytes);
     }
+
+    // A draw runs inside the render call's ObjCScope: its buffers drain with that pool, after the
+    // command buffer completed (the encoder retains what it binds until then).
+    private static nint DrawBuffer(byte[] bytes) => Send(SharedBuffer(bytes), Selector("autorelease"));
 
     private static byte[] Words(params uint[] words)
     {

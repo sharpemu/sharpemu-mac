@@ -35,19 +35,20 @@ internal static partial class MetalNative
         out byte[] texels,
         out string error)
     {
+        using var scope = new ObjCScope();
         texels = [];
         error = string.Empty;
 
-        var vertexFunction = Send(library, Selector("newFunctionWithName:"), NsString(vertexEntryPoint));
-        var fragmentFunction = Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint));
+        var vertexFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(vertexEntryPoint)));
+        var fragmentFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint)));
         if (vertexFunction == 0 || fragmentFunction == 0)
         {
             error = $"entry points '{vertexEntryPoint}'/'{fragmentEntryPoint}' not both found in the library";
             return false;
         }
 
-        var descriptor = Send(
-            Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init"));
+        var descriptor = scope.Own(Send(
+            Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init")));
         SendVoid(descriptor, Selector("setVertexFunction:"), vertexFunction);
         SendVoid(descriptor, Selector("setFragmentFunction:"), fragmentFunction);
         var attachment = SendIndexed(
@@ -55,15 +56,15 @@ internal static partial class MetalNative
         SendInteger(attachment, Selector("setPixelFormat:"), pixelFormat);
 
         nint nsError = 0;
-        var pipeline = SendRenderPipeline(
-            Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError);
+        var pipeline = scope.Own(SendRenderPipeline(
+            Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError));
         if (pipeline == 0)
         {
             error = $"render pipeline creation failed: {DescribeError(nsError)}";
             return false;
         }
 
-        var target = CreateRenderTarget(width, height, pixelFormat: pixelFormat);
+        var target = scope.Own(CreateRenderTarget(width, height, pixelFormat: pixelFormat));
         if (target == 0)
         {
             error = "failed to create the render target";
@@ -78,7 +79,7 @@ internal static partial class MetalNative
         SendInteger(passAttachment, Selector("setStoreAction:"), 1); // MTLStoreActionStore
         SendClearColor(passAttachment, Selector("setClearColor:"), default);
 
-        var queue = Send(Device.Value, Selector("newCommandQueue"));
+        var queue = SharedQueue.Value;
         var commandBuffer = Send(queue, Selector("commandBuffer"));
         var encoder = Send(commandBuffer, Selector("renderCommandEncoderWithDescriptor:"), pass);
         if (encoder == 0)
@@ -91,13 +92,13 @@ internal static partial class MetalNative
         foreach (var (bytes, index) in vertexBuffers)
         {
             SendSetBuffer(encoder, Selector("setVertexBuffer:offset:atIndex:"),
-                SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes), 0, index);
+                scope.Own(SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes)), 0, index);
         }
 
         foreach (var (bytes, index) in fragmentBuffers)
         {
             SendSetBuffer(encoder, Selector("setFragmentBuffer:offset:atIndex:"),
-                SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes), 0, index);
+                scope.Own(SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes)), 0, index);
         }
 
         SendDrawPrimitives(encoder, Selector("drawPrimitives:vertexStart:vertexCount:"), 3, 0, vertexCount);

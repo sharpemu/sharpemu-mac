@@ -451,7 +451,7 @@ public sealed class MslTranslationTests
         {
             Assert.True(MetalNative.IsAvailable, "The required execution gate needs a Metal device.");
             Assert.True(
-                MetalNative.TryCompileLibrary(materialized.Source, out _, out var error),
+                MetalNative.CompilesOnDevice(materialized.Source, out var error),
                 error + materialized.Source);
         }
     }
@@ -623,7 +623,7 @@ public sealed class MslTranslationTests
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1")
         {
             Assert.True(MetalNative.IsAvailable, "The required execution gate needs a Metal device.");
-            Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), error + shader.Source);
+            Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), error + shader.Source);
         }
     }
 
@@ -1475,7 +1475,7 @@ public sealed class MslTranslationTests
         if (components == 3)
             Assert.Contains("v5 = (v5 & 0xFFFF0000u) | ", shader.Source, StringComparison.Ordinal);
         if (MetalNative.IsAvailable)
-            Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), error);
+            Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), error);
     }
 
     [Fact]
@@ -1487,7 +1487,7 @@ public sealed class MslTranslationTests
         Assert.Contains("sharpemu_format_d16_expand((v4 & 0xFFFFu), 0u)", shader.Source, StringComparison.Ordinal);
         Assert.Contains("sharpemu_format_d16_expand((v4 >> 16u), 0u)", shader.Source, StringComparison.Ordinal);
         if (MetalNative.IsAvailable)
-            Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), error);
+            Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), error);
     }
 
     private static int CountOccurrences(string text, string value)

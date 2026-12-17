@@ -41,7 +41,7 @@ public sealed class Gen5MslScalarCacheInvalidateTests(ITestOutputHelper output)
             return;
         }
 
-        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), $"{error}\n{shader.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), $"{error}\n{shader.Source}");
     }
 
     // The registers around the invalidate are untouched: s_mov, s_dcache_inv, then v_mov from the scalar and a store.

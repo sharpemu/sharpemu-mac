@@ -376,7 +376,7 @@ public sealed class Gen5MslDeviceBufferTests
         // Where a device exists, the emitted source must also be valid Metal.
         if (MetalNative.IsAvailable)
         {
-            Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out error), error);
+            Assert.True(MetalNative.CompilesOnDevice(shader.Source, out error), error);
         }
 
         return shader.Source;

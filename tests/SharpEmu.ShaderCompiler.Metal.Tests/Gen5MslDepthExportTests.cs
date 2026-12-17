@@ -77,7 +77,7 @@ public sealed class Gen5MslDepthExportTests(ITestOutputHelper output)
         Assert.Equal(expected, source.Contains(
             "sharpemu_out.sharpemu_depth = sharpemu_in.sharpemu_frag_coord.z;", StringComparison.Ordinal));
         Assert.Equal(expected, source.Contains("sharpemu_out.sharpemu_depth = ", StringComparison.Ordinal));
-        Assert.True(MetalNative.TryCompileLibrary(source, out _, out var error) || !MetalNative.IsAvailable, error);
+        Assert.True(MetalNative.CompilesOnDevice(source, out var error) || !MetalNative.IsAvailable, error);
     }
 
     [Theory]

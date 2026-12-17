@@ -76,7 +76,7 @@ public sealed class MslDrawParameterTests(ITestOutputHelper output)
         Assert.Contains("[[base_instance]]", source);
         if (MetalNative.IsAvailable)
         {
-            Assert.True(MetalNative.TryCompileLibrary(source, out _, out var error), $"Metal rejected the rectangle form: {error}\n{source}");
+            Assert.True(MetalNative.CompilesOnDevice(source, out var error), $"Metal rejected the rectangle form: {error}\n{source}");
         }
     }
 
@@ -101,7 +101,7 @@ public sealed class MslDrawParameterTests(ITestOutputHelper output)
         Assert.Contains("sharpemu_draw.first_instance + sharpemu_mesh_instance;", plain.Source);
         if (MetalNative.IsAvailable)
         {
-            Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var compileError),
+            Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var compileError),
                 $"Metal rejected the mesh stage: {compileError}");
         }
     }

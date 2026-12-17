@@ -56,7 +56,7 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
         var fixture = new Gen5ComputeFixture("no-bvh", [0x7E000280, 0xBF810000], 0, 0);
         Assert.DoesNotContain("sharpemu_bvh_", Gen5ComputeFixtures.CompileRequestOrThrow(fixture).Source, StringComparison.Ordinal);
         if (MetalNative.IsAvailable)
-            Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), error);
+            Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), error);
     }
 
     // A T# held in user-data SGPRs is read whole: all four registers are loaded, and the

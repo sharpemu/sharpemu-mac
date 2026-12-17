@@ -449,7 +449,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
         foreach (var (name, shader) in SyntheticShaders())
         {
             Assert.True(
-                MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+                MetalNative.CompilesOnDevice(shader.Source, out var error),
                 $"[{name}] Metal rejected the emitted mesh MSL: {error}\n{shader.Source}");
         }
     }
@@ -499,7 +499,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
 
         if (SkipWithoutMetalDevice("the per-vertex mesh compile")) return;
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+            MetalNative.CompilesOnDevice(shader.Source, out var error),
             $"Metal rejected the emitted mesh MSL: {error}\n{shader.Source}");
     }
 
@@ -696,7 +696,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
         {
             var shader = Gen5NggFixtures.CompileOrThrow(program, info);
             Assert.True(
-                MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+                MetalNative.CompilesOnDevice(shader.Source, out var error),
                 $"[{name}] Metal rejected the emitted mesh MSL: {error}\n{shader.Source}");
         }
     }
@@ -1076,7 +1076,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
             $"the captured primitive shader did not translate: {translateError}");
         Assert.Equal(Gen5MslStage.Mesh, shader.Stage);
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var compileError),
+            MetalNative.CompilesOnDevice(shader.Source, out var compileError),
             $"Metal rejected the captured primitive shader's MSL: {compileError}");
         output.WriteLine(
             $"Captured primitive shader translated: {program.Instructions.Count} instructions, " +

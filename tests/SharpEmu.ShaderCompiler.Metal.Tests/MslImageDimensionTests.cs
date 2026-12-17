@@ -405,7 +405,7 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         // The OS compiler is the authority on whether the member exists at the
         // language version the backend pins.
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var compileError),
+            MetalNative.CompilesOnDevice(shader.Source, out var compileError),
             $"[{opcode}] Metal rejected the emitted texture atomic: {compileError}\n{shader.Source}");
     }
 
@@ -430,7 +430,7 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         }
 
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+            MetalNative.CompilesOnDevice(shader.Source, out var error),
             $"[{Gen5ImageFixtures.TypeName(descriptorType)}] {error}\n{shader.Source}");
     }
 
@@ -546,7 +546,7 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         }
 
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+            MetalNative.CompilesOnDevice(shader.Source, out var error),
             $"[{opcode} on {Gen5ImageFixtures.TypeName(descriptorType)}] Metal rejected the emitted MSL: {error}\n{shader.Source}");
     }
 
@@ -600,7 +600,7 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         }
 
         Assert.True(
-            MetalNative.TryCompileLibrary(shader!.Source, out _, out error),
+            MetalNative.CompilesOnDevice(shader!.Source, out error),
             $"[{opcode} on {Gen5ImageFixtures.TypeName(descriptorType)}, {stage}] Metal rejected the emitted MSL: {error}\n{shader.Source}");
     }
 

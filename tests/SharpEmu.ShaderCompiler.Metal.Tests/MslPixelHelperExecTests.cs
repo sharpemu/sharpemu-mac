@@ -61,7 +61,7 @@ public sealed class MslPixelHelperExecTests
                 storeValues: [1u, 2u, 3u, 4u],
                 glc: false),
             error);
-        Assert.True(MetalNative.TryCompileLibrary(shader!.Source, out _, out var compileError) || !MetalNative.IsAvailable,
+        Assert.True(MetalNative.CompilesOnDevice(shader!.Source, out var compileError) || !MetalNative.IsAvailable,
             $"{compileError}\n{shader.Source}");
         return shader.Source;
     }

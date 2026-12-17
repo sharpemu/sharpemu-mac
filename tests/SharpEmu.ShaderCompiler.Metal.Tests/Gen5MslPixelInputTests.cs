@@ -986,8 +986,8 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         }
 
         var compiled = shader.UsesPerVertexInputs
-            ? MetalNative.TryCompileLibrary(shader.Source, Gen5MslShader.PerVertexInputsLanguageVersion, out _, out var error)
-            : MetalNative.TryCompileLibrary(shader.Source, out _, out error);
+            ? MetalNative.CompilesOnDevice(shader.Source, Gen5MslShader.PerVertexInputsLanguageVersion, out var error)
+            : MetalNative.CompilesOnDevice(shader.Source, out error);
         Assert.True(compiled, $"Metal rejected the emitted pixel MSL: {error}\n{shader.Source}");
     }
 

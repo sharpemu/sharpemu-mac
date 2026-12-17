@@ -190,7 +190,7 @@ public sealed class Gen5MslQwordAtomicTests(ITestOutputHelper output)
         var source = Gen5ComputeFixtures.CompileRequestOrThrow(fixture).Source;
         if (MetalNative.IsAvailable)
         {
-            Assert.True(MetalNative.TryCompileLibrary(source, out _, out var error), error);
+            Assert.True(MetalNative.CompilesOnDevice(source, out var error), error);
         }
 
         Assert.Contains("sharpemu_pair_try_lock(", source, StringComparison.Ordinal);

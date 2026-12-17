@@ -194,6 +194,7 @@ internal static partial class MetalNative
             NsString(source),
             options,
             ref nsError);
+        SendVoid(options, Selector("release"));
         if (library == 0)
         {
             error = DescribeError(nsError);
@@ -813,6 +814,49 @@ internal static partial class MetalNative
     // thousands of cases, and making the function and pipeline each time was most of its run time.
     // The library is retained while its pipeline is cached, so its address cannot name another one.
     private static readonly ConcurrentDictionary<(nint Library, string EntryPoint, string Constants), nint> Pipelines = new();
+
+    /// <summary>Releases a library from <see cref="TryCompileLibrary(string, out nint, out string, nuint?)"/> with the
+    /// pipelines cached for it. Every library a test compiles costs about 65 KB of native heap, and a test run compiles
+    /// thousands: a test that is done with one releases it (0 is ignored).</summary>
+    public static void ReleaseLibrary(nint library)
+    {
+        if (library == 0)
+        {
+            return;
+        }
+
+        foreach (var key in Pipelines.Keys)
+        {
+            if (key.Library == library && Pipelines.TryRemove(key, out var pipeline))
+            {
+                SendVoid(pipeline, Selector("release"));
+                SendVoid(library, Selector("release")); // the retain the cached pipeline held
+            }
+        }
+
+        SendVoid(library, Selector("release"));
+    }
+
+    /// <summary>Releases the library (and its cached pipelines) when disposed:
+    /// <c>using var lease = MetalNative.Lease(library);</c>.</summary>
+    public static LibraryLease Lease(nint library) => new(library);
+
+    internal readonly struct LibraryLease(nint library) : IDisposable
+    {
+        public void Dispose() => ReleaseLibrary(library);
+    }
+
+    /// <summary>Whether the OS runtime compiler accepts <paramref name="source"/>; the library is released.</summary>
+    public static bool CompilesOnDevice(string source, out string error, nuint? mathMode = null)
+    {
+        if (!TryCompileLibrary(source, out var library, out error, mathMode))
+        {
+            return false;
+        }
+
+        ReleaseLibrary(library);
+        return true;
+    }
 
     private static nint Pipeline(nint library, string entryPoint, IReadOnlyList<(uint Index, uint Value)>? constants, out string error)
     {

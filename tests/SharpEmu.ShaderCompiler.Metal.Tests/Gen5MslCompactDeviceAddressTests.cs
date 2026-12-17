@@ -37,7 +37,7 @@ public sealed class Gen5MslCompactDeviceAddressTests(ITestOutputHelper output)
             Assert.Contains((selected ? "__attribute__((noinline)) static " : "static inline ") + helper, shader.Source);
         Assert.Contains("static inline device uint* sharpemu_resolve_device_address(", shader.Source);
         if (MetalNative.IsAvailable)
-            Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out error), error);
+            Assert.True(MetalNative.CompilesOnDevice(shader.Source, out error), error);
     }
 
     // The guest range: two pages at GuestBase (range 0); the page after it is a hole; then two one-page ranges (1 and 2)
