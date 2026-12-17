@@ -97,6 +97,14 @@ held only while B can hold it; B holds the cursor while A wants it, its window h
 performance overlay's edit mode needs the cursor. No new calls. A revision-20 peer is refused; both processes must use
 revision 21.
 
+Revision 22 widens the guest address space both processes track from 1 TiB to 2 TiB (`TrackerLayout.SpaceBytes`). On
+macOS 27 the host keeps `[0xF_C000_0000, 0x70_0000_0000)`, so a title that reserves most of the application area in one
+piece (Unreal asks for `0xC0_0000_0000`) is placed at `0x70_0000_0000` and its frame buffers and PRT aperture lie above
+1 TiB, up to `0x15C_0000_0000` (`GuestMemoryLayout.ShiftedUserAreaEnd`). B's replica of the guest range covers
+`[0, 0x200_0000_0000)` and the two page bitmaps of the application block double (64 MiB of address space each, the block
+128 MiB, touched only where pages are watched or pending). No message changes; a revision-21 peer is refused because
+the block's layout differs.
+
 ### Start
 
 | Record | Fields | Semantics |
@@ -226,8 +234,8 @@ bridge refuses (and reports) a call from the ring thread.
 - **Protection acknowledgement** (offset 0, a `SharedCounter`): A raises it to a `ProtectRequest`'s sequence once that
   request and every one before it is applied; B waits on it. (The first contract had a `ProtectAck` ring record; a
   shared counter means B's waits never depend on A's ring writers, which may be blocked on a full ring.)
-- **GPU-interest summary** (offset 4096, 32 MiB of address space, touched only where watches are): one bit per 4 KiB
-  page below 1 TiB, set while the page carries a `PageGuard` watch in B (`IPageWatchObserver`, under the guard's block
+- **GPU-interest summary** (offset 4096, 64 MiB of address space, touched only where watches are): one bit per 4 KiB
+  page below 2 TiB (`TrackerLayout.SpaceBytes`), set while the page carries a `PageGuard` watch in B (`IPageWatchObserver`, under the guard's block
   lock; 16 words per 4 MiB block). B sets a bit before the watch's protection is requested, with a full barrier; A
   filters managed writes with it, so a write next to a watched page (command buffers sit beside the images they draw
   to) does not block. `SHARPEMU_SPLIT_STATS=1` adds `ManagedWriteInterest` (writes that hit a set bit),

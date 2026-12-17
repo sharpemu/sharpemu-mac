@@ -531,23 +531,223 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal((address, address + 0x4000), test.Query(address));
     }
 
+    // Unreal's first memory call: 768 GiB of address space anywhere, hinted at the start of the application area.
+    private const ulong WholeAreaHint = 0x10_0000_0000;
+    private const ulong WholeAreaSize = 0xC0_0000_0000;
+
+    private static int ReserveWholeArea(BackedKernelMemory test, out ulong address, CpuContext? context = null)
+    {
+        test.Host.FailReserveHoleWhen = (_, requestedSize) => requestedSize >= WholeAreaSize;
+        return ReserveWithHint(test, WholeAreaHint, WholeAreaSize, 0x200000, out address, context);
+    }
+
+    // sceKernelReserveVirtualRange without the fixed flag: the address is a hint.
+    private static int ReserveWithHint(BackedKernelMemory test, ulong hint, ulong size, ulong alignment, out ulong address,
+        CpuContext? context = null)
+    {
+        context ??= test.Context;
+        Assert.True(context.TryWriteUInt64(test.Output, hint));
+        context[CpuRegister.Rdi] = test.Output;
+        context[CpuRegister.Rsi] = size;
+        context[CpuRegister.Rdx] = 0;
+        context[CpuRegister.Rcx] = alignment;
+        var result = KernelRuntimeCompatExports.KernelReserveVirtualRange(context);
+        Assert.True(context.TryReadUInt64(test.Output, out address));
+        return result;
+    }
+
+    private static int TrySetPrtAperture(BackedKernelMemory test, ulong apertureBase, ulong size)
+    {
+        test.Context[CpuRegister.Rdi] = 0;
+        test.Context[CpuRegister.Rsi] = apertureBase;
+        test.Context[CpuRegister.Rdx] = size;
+        return KernelRuntimeCompatExports.KernelSetPrtAperture(test.Context);
+    }
+
+    // A host that blocks the window (or not), for one test; Dispose puts the real host back.
+    private sealed class HostKind : IDisposable
+    {
+        private readonly BackedKernelMemory _test;
+
+        public HostKind(BackedKernelMemory test, bool blocks, bool relocates = false)
+        {
+            _test = test;
+            GuestVaHole.SkipsSearchOverride = true;
+            GuestVaHole.BlocksFixedOverride = blocks;
+            GuestVaHole.RelocatesOverride = blocks && relocates;
+        }
+
+        public void Dispose()
+        {
+            _ = TrySetPrtAperture(_test, 0x10_0000_0000, 0);
+            GuestVaHole.SkipsSearchOverride = null;
+            GuestVaHole.BlocksFixedOverride = null;
+            GuestVaHole.RelocatesOverride = null;
+        }
+    }
+
+    private const int NoSpace = unchecked((int)0x8002000C);
+    private const ulong ConsoleAreaEnd = 0xFC_0000_0000;
+    private const ulong ExtendedAreaEnd = 0x15C_0000_0000;
+
     [Fact]
     public void ReservationTooLargeForTheSparseApertureKeepsTheGuestHint()
     {
         using var test = new BackedKernelMemory();
-        const ulong hint = 0x1000000000;
-        const ulong size = 0xC000000000;
-        test.Host.FailReserveHoleWhen = (_, requestedSize) => requestedSize >= size;
-        Assert.True(test.Context.TryWriteUInt64(test.Output, hint));
-        test.Context[CpuRegister.Rdi] = test.Output;
-        test.Context[CpuRegister.Rsi] = size;
-        test.Context[CpuRegister.Rdx] = 0;
-        test.Context[CpuRegister.Rcx] = 0x200000;
+        // A host that maps fixed anywhere in the application area.
+        using var host = new HostKind(test, blocks: false);
+        Assert.Equal(0, ReserveWholeArea(test, out var address));
+        Assert.Equal(WholeAreaHint, address);
+        Assert.Equal((WholeAreaHint, WholeAreaHint + WholeAreaSize), test.Query(WholeAreaHint));
+        Assert.Equal(ConsoleAreaEnd, KernelMemoryCompatExports.ApplicationAreaEnd);
+    }
 
-        Assert.Equal(0, KernelRuntimeCompatExports.KernelReserveVirtualRange(test.Context));
-        Assert.True(test.Context.TryReadUInt64(test.Output, out var address));
-        Assert.Equal(hint, address);
-        Assert.Equal((hint, hint + size), test.Query(hint));
+    // Where the host blocks the window the hint cannot hold the range: the title maps inside its reservation
+    // at fixed addresses it derives from the base it is given, and a mapping in the window would be served
+    // somewhere else while the title writes where it was told (A Game About Digging A Hole died on its first
+    // such write, at base + 0x20_0000_0000). The range is placed above the window and may end past the
+    // console's application area, and everything the title derives from its base is then served as asked.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReservationTooLargeForTheAreaLeftAboveTheBlockedWindowIsPlacedAboveItAndMapsWhereAsked(bool relocates)
+    {
+        using var test = new BackedKernelMemory();
+        using var host = new HostKind(test, blocks: true, relocates);
+        Assert.Equal(ExtendedAreaEnd, GuestVaHole.ExtendedAreaEnd);
+        Assert.Equal(ConsoleAreaEnd, KernelMemoryCompatExports.ApplicationAreaEnd);
+        Assert.Equal(0, ReserveWholeArea(test, out var address));
+        Assert.Equal(GuestVaHole.End, address);
+        Assert.False(GuestVaHole.Overlaps(address, WholeAreaSize));
+        Assert.True(address + WholeAreaSize <= ExtendedAreaEnd);
+        Assert.Equal((address, address + WholeAreaSize), test.Query(address));
+        Assert.Equal(ExtendedAreaEnd, KernelMemoryCompatExports.ApplicationAreaEnd);
+
+        // The title's layout: memory, then a 256 GiB PRT aperture, then 1 GiB of frame buffers.
+        Assert.Equal(0, TrySetPrtAperture(test, address + 0x7F_C000_0000, 0x40_0000_0000));
+        Assert.True(KernelRuntimeCompatExports.ContainsConfiguredPrtRange(address + 0xBF_BFFF_C000, 0x4000));
+
+        // Its first fixed mapping, and one in the frame-buffer range past the console's area.
+        test.Allocate(0, 0x8000);
+        foreach (var (offset, target) in new[] { (0UL, address + 0x20_0000_0000), (0x4000UL, address + 0xBF_C000_0000) })
+        {
+            Assert.Equal(target, test.Map(offset, 0x4000, target));
+            Assert.True(test.Memory.IsBackedRange(target, 0x4000));
+            Assert.True(test.Context.TryWriteUInt64(target, 0x1122_3344_5566_7788));
+            Assert.True(test.Context.TryReadUInt64(target, out var stored));
+            Assert.Equal(0x1122_3344_5566_7788UL, stored);
+            Assert.Equal((target, target + 0x4000), test.Query(target));
+        }
+        Assert.Equal(0, KernelMemoryCompatExports.FixedRequestsRelocatedIntoPastAreaReservation);
+    }
+
+    // A second range that size has no room left in the area: it is not put into the window either.
+    [Fact]
+    public void ASecondWholeAreaReservationIsNeverPlacedInTheBlockedWindow()
+    {
+        using var test = new BackedKernelMemory();
+        using var host = new HostKind(test, blocks: true, relocates: true);
+        Assert.Equal(0, ReserveWholeArea(test, out var first));
+        Assert.Equal(GuestVaHole.End, first);
+        // The host refuses a hold this size (FailReserveHoleWhen), so nothing else can serve it.
+        Assert.Equal(NoSpace, ReserveWholeArea(test, out _));
+        Assert.Equal((first, first + WholeAreaSize), test.Query(first));
+    }
+
+    // The area is extended for the title that needed it and for no other: without such a reservation a
+    // host that blocks the window hands out nothing past the console's end, and refuses an aperture there.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithoutSuchAReservationTheAreaEndsWhereTheConsolesDoes(bool blocks)
+    {
+        using var test = new BackedKernelMemory();
+        using var host = new HostKind(test, blocks, relocates: true);
+
+        // A hint just below the end, for more than is left there.
+        Assert.Equal(NoSpace, ReserveWithHint(test, ConsoleAreaEnd - 0x4000, 0x8000, 0x4000, out _));
+        // A range kept in the mapping table alone (64 GiB and up) stays below the end too.
+        Assert.Equal(0, ReserveWithHint(test, WholeAreaHint, 0x10_0000_0000, 0x200000, out var large));
+        Assert.True(large + 0x10_0000_0000 <= ConsoleAreaEnd);
+        Assert.False(GuestVaHole.BlocksFixed && GuestVaHole.Overlaps(large, 0x10_0000_0000));
+        // One whose hint runs into a mapping near the end: the area could hold it lower down, so it does
+        // not extend the area. The hint is a lower bound, and nothing is left above it.
+        const ulong taken = ConsoleAreaEnd - 0x10_0000_0000;
+        Assert.Equal(taken, test.Reserve(0x4000, taken));
+        test.Host.FailReserveHoleWhen = (_, requestedSize) => requestedSize >= 0x10_0000_0000;
+        Assert.Equal(NoSpace, ReserveWithHint(test, taken - 0xC_0000_0000, 0x10_0000_0000, 0x200000, out _));
+        // The aperture the title of the test above sets, which ends past the console's area.
+        Assert.NotEqual(0, TrySetPrtAperture(test, 0xEF_C000_0000, 0x40_0000_0000));
+        Assert.Equal(0, TrySetPrtAperture(test, ConsoleAreaEnd - 0x40_0000_0000, 0x40_0000_0000));
+        Assert.Equal(ConsoleAreaEnd, KernelMemoryCompatExports.ApplicationAreaEnd);
+    }
+
+    // Once the reservation took everything below the console's end, what the kernel places next goes
+    // into the rest of the extended area: never into the window, and not past the extended end.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AfterSuchAReservationKernelChosenPlacementsUseTheRestOfTheExtendedArea(bool relocates)
+    {
+        using var test = new BackedKernelMemory();
+        using var host = new HostKind(test, blocks: true, relocates);
+        Assert.Equal(0, ReserveWholeArea(test, out var whole));
+        var wholeEnd = whole + WholeAreaSize;
+
+        // A small range (held on the host) hinted where nothing is left.
+        Assert.Equal(0, ReserveWithHint(test, ConsoleAreaEnd - 0x4000, 0x8000, 0x4000, out var small));
+        Assert.True(small >= wholeEnd);
+        Assert.True(small + 0x8000 <= ExtendedAreaEnd);
+        // It adjoins the reservation, and the query reports the two reserved ranges as one.
+        Assert.Equal(small + 0x8000, test.Query(small).End);
+
+        // A second large range (mapping table alone).
+        Assert.Equal(0, ReserveWithHint(test, WholeAreaHint, 0x10_0000_0000, 0x200000, out var large));
+        Assert.True(large >= wholeEnd);
+        Assert.True(large + 0x10_0000_0000 <= ExtendedAreaEnd);
+        Assert.True(large >= small + 0x8000 || large + 0x10_0000_0000 <= small);
+
+        // And one that would end past the extended area is refused.
+        test.Host.FailReserveHoleWhen = (_, requestedSize) => requestedSize >= 0x10_0000_0000;
+        Assert.Equal(NoSpace, ReserveWithHint(test, WholeAreaHint, 0x20_0000_0000, 0x200000, out _));
+    }
+
+    // Gen4 GPU descriptors hold 40-bit addresses: such a title is refused instead of being handed a
+    // range that passes them, and is not put into the window either.
+    [Fact]
+    public void AGen4TitleIsRefusedARangeThatFitsOnlyPastTheApplicationArea()
+    {
+        using var test = new BackedKernelMemory();
+        using var host = new HostKind(test, blocks: true, relocates: true);
+        var gen4 = new CpuContext(test.Memory, Generation.Gen4);
+        Assert.Equal(NoSpace, ReserveWholeArea(test, out _, gen4));
+        Assert.Equal(ConsoleAreaEnd, KernelMemoryCompatExports.ApplicationAreaEnd);
+        foreach (var address in new[] { GuestVaHole.End, WholeAreaHint + GuestVaHole.Shift })
+        {
+            test.Context[CpuRegister.Rdi] = address;
+            test.Context[CpuRegister.Rsi] = 0;
+            test.Context[CpuRegister.Rdx] = test.Output + 0x100;
+            test.Context[CpuRegister.Rcx] = 0x48;
+            Assert.NotEqual(0, KernelMemoryCompatExports.KernelVirtualQuery(test.Context));
+        }
+    }
+
+    // The reservation covers the range the window's addresses are kept in, so a fixed request inside the
+    // window lands in it. It is served (there is nowhere else) and counted, with a warning.
+    [Fact]
+    public void AFixedRequestInTheWindowThatLandsInTheReservationIsCounted()
+    {
+        using var test = new BackedKernelMemory();
+        using var host = new HostKind(test, blocks: true, relocates: true);
+        Assert.Equal(0, ReserveWholeArea(test, out var whole));
+        test.Allocate(0, 0x8000);
+        Assert.Equal(0, KernelMemoryCompatExports.FixedRequestsRelocatedIntoPastAreaReservation);
+        Assert.Equal(0, test.MapResult(0, 0x4000, 0x30_0000_0000));
+        Assert.Equal(1, KernelMemoryCompatExports.FixedRequestsRelocatedIntoPastAreaReservation);
+        Assert.True(test.Memory.IsBackedRange(0x30_0000_0000 + GuestVaHole.Shift, 0x4000));
+        // One the title derives from its base is not such a request.
+        Assert.Equal(whole + 0x20_0000_0000, test.Map(0x4000, 0x4000, whole + 0x20_0000_0000));
+        Assert.Equal(1, KernelMemoryCompatExports.FixedRequestsRelocatedIntoPastAreaReservation);
     }
 
     [Fact]

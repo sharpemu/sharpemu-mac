@@ -4038,7 +4038,7 @@ public static partial class KernelMemoryCompatExports
         if (!ctx.TryReadUInt64(inOutAddressPointer, out var requested))
             return MemoryFault;
         if ((flags & OrbisKernelMapFixed) != 0)
-            requested = GuestVaHole.RelocateFixedRequest(requested, length);
+            requested = RelocateFixedRequest(requested, length);
         if ((flags & OrbisKernelMapFixed) != 0 &&
             (requested == 0 || !IsAligned(requested, OrbisPageSize) || requested > ulong.MaxValue - length))
             return MemoryInvalidArgument;
@@ -4177,7 +4177,7 @@ public static partial class KernelMemoryCompatExports
         if (!ctx.TryReadUInt64(pointer, out var requested))
             return MemoryFault;
         if ((flags & OrbisKernelMapFixed) != 0)
-            requested = GuestVaHole.RelocateFixedRequest(requested, length);
+            requested = RelocateFixedRequest(requested, length);
         if ((flags & OrbisKernelMapFixed) != 0 &&
             (requested == 0 || !IsAligned(requested, alignment) || requested > ulong.MaxValue - length))
             return MemoryInvalidArgument;

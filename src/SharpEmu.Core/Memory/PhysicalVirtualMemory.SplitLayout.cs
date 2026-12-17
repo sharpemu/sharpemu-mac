@@ -152,7 +152,9 @@ public sealed unsafe partial class PhysicalVirtualMemory
         var relocated = 0UL;
         if (preferred <= ulong.MaxValue - SplitBackingLayout.ArenaRelocationGap)
         {
-            relocated = FindFreeArenaRange(preferred + SplitBackingLayout.ArenaRelocationGap, bytes, limit);
+            // Never below the floor: the GPU process's replica of the guest range ends there.
+            relocated = FindFreeArenaRange(
+                Math.Max(preferred + SplitBackingLayout.ArenaRelocationGap, SplitBackingLayout.ArenaAddressFloor), bytes, limit);
         }
 
         return relocated != 0

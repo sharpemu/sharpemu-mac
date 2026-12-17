@@ -17,6 +17,26 @@ public static class GuestMemoryLayout
     // pointers to, the VideoOut buffer labels among them. Outside the guest's own address range.
     public const ulong AllocatorArenaAddress = 0x00006000_0000_0000;
     public const ulong AllocatorArenaBytes = 0x2000_0000;
+
+    // The PS5 application area, where a title's mappings and reservations live.
+    public const ulong UserAreaStart = 0x10_0000_0000;
+    public const ulong UserAreaEnd = 0xFC_0000_0000;
+
+    // macOS 27 keeps [0xF_C000_0000, 0x70_0000_0000) to itself (Libs GuestVaHole): the first
+    // 0x60_0000_0000 bytes of the application area cannot be mapped there. A title that asks the
+    // kernel for more address space than what is left below UserAreaEnd (Unreal reserves
+    // 0xC0_0000_0000 in one piece) can only be served above the window, so for such a title the
+    // area keeps the console's size and ends that much higher (Libs KernelMemoryCompatExports).
+    // Everything that covers "all guest addresses" (the address ranges held at startup, the GPU
+    // memory trackers, the GPU process's replica) reaches at least this far.
+    public const ulong HostBlockedWindowEnd = 0x70_0000_0000;
+    public const ulong ShiftedUserAreaEnd = HostBlockedWindowEnd + (UserAreaEnd - UserAreaStart);
+
+    // The one place that says which hosts those are (GuestVaHole.BlocksFixed reads it).
+    public static bool HostBlocksUserAreaStart => OperatingSystem.IsMacOSVersionAtLeast(27);
+
+    // How far the application area can reach on this host.
+    public static ulong HostUserAreaEnd => HostBlocksUserAreaStart ? ShiftedUserAreaEnd : UserAreaEnd;
 }
 
 public readonly record struct TitleMemoryBudget(ulong DirectBytes, ulong FlexibleBytes)

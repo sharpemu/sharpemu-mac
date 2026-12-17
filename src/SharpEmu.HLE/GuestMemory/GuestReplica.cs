@@ -36,10 +36,15 @@ public sealed unsafe class GuestReplica : IDisposable
     /// <summary>16 TiB: clear of the guest range and of the macOS 27 guard, inside an arm64 process's 47-bit VA.</summary>
     public const ulong DefaultBase = 0x1000_0000_0000;
 
-    /// <summary>The guest range window: all of the guest range (it ends at 0xFC_0000_0000).</summary>
+    /// <summary>
+    /// The guest range window: all of the guest range. The console's ends at 0xFC_0000_0000; on a host
+    /// that blocks the start of the application area it ends at <see cref="GuestMemoryLayout.ShiftedUserAreaEnd"/>,
+    /// and the GPU is given memory up there (a title's frame buffers), so the window is as wide as the
+    /// GPU memory trackers (<see cref="GpuMemory.TrackerLayout.SpaceBytes"/>).
+    /// </summary>
     public const ulong DefaultWindowStart = 0;
 
-    public const ulong DefaultWindowEnd = 0x100_0000_0000;
+    public const ulong DefaultWindowEnd = GpuMemory.TrackerLayout.SpaceBytes;
 
     /// <summary>
     /// The guest addresses a default replica covers: the guest range and the guest allocator arena,

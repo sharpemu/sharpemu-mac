@@ -1736,17 +1736,21 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     }
 
     public bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address)
-        => TrySelectBackingRange(searchStart, size, alignment, false, out address);
+        => TrySelectBackingRange(searchStart, size, alignment, false, GuestMemoryLayout.UserAreaEnd, out address);
 
     public bool TryHoldAvailableRange(ulong searchStart, ulong size, ulong alignment, out ulong address)
-        => TrySelectBackingRange(searchStart, size, alignment, true, out address);
+        => TrySelectBackingRange(searchStart, size, alignment, true, GuestMemoryLayout.UserAreaEnd, out address);
 
+    public bool TryHoldAvailableRangePastConsoleArea(ulong searchStart, ulong size, ulong alignment, out ulong address)
+        => TrySelectBackingRange(searchStart, size, alignment, true, GuestMemoryLayout.ShiftedUserAreaEnd, out address);
+
+    // limit: where the application area ends, the console's end or, for a title whose reservation
+    // took everything below it on a host that blocks the area's start, GuestMemoryLayout.ShiftedUserAreaEnd.
     private bool TrySelectBackingRange(ulong searchStart, ulong size, ulong alignment,
-        bool preferOwnedReservation, out ulong address)
+        bool preferOwnedReservation, ulong limit, out ulong address)
     {
         using var searchProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.ReservationAddressSearch);
         address = 0;
-        const ulong limit = 0x0000_00FC_0000_0000;
         if (size == 0 || size % GuestMemoryLayout.GuestPage != 0 || size >= limit)
         {
             return false;
