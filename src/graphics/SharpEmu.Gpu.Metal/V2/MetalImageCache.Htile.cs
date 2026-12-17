@@ -22,10 +22,16 @@ internal sealed partial class MetalImageCache
     private readonly record struct StaleHtile(ulong Address, ResourceSlotIdentifier Image, uint Slices, ulong SliceSize,
         ulong RangeSize, float DepthClear, byte StencilClear);
 
-    // The registrations with stale slices, by HTile address; the count is read without the lock as the fast path of every
-    // flush. An entry can outlive its registration: PublishStaleHtiles drops it.
+    private readonly record struct StaleHtileSpan(ulong Begin, ulong End);
+
+    // The registrations with stale slices, by HTile address. An entry can outlive its registration: PublishStaleHtiles
+    // drops it.
     private readonly Dictionary<ulong, SurfaceMetadata> _staleHtiles = new();
-    private int _staleHtileCount;
+
+    // The words of each _staleHtiles entry, replaced whole under the lock whenever an entry is added, dropped or changes its
+    // range, and tested without the lock (MayHaveStaleHtile): a flush, or a GPU or CP write (PublishUnderGpuWrite), over
+    // bytes no entry covers pays one read and a span test, however many depth targets elsewhere have stale words.
+    private StaleHtileSpan[] _staleHtileSpans = [];
     private long _htileSlicesGenerated;
     private long _htileSlicesRefused;
 
@@ -61,13 +67,18 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        var spanChanged = !_staleHtiles.TryGetValue(htileAddress, out var listed) || !ReferenceEquals(listed, found) ||
+            found.StaleRangeSize != rangeSize;
         found.StaleImage = image;
         found.StaleSliceSize = sliceSize;
         found.StaleRangeSize = rangeSize;
         found.StaleDepthClear = depthClear;
         found.StaleStencilClear = stencilClear;
         _staleHtiles[htileAddress] = found;
-        Volatile.Write(ref _staleHtileCount, _staleHtiles.Count);
+        if (spanChanged)
+        {
+            RebuildStaleHtileSpansLocked();
+        }
         if (found.StaleMask != before)
         {
             // A read binding memoised over the words found nothing to publish (MetalRenderHost.ReadBindingMemo): it takes
@@ -97,10 +108,46 @@ internal sealed partial class MetalImageCache
         return mask & through & ~((1u << (int)first) - 1);
     }
 
+    // Caller holds the lock.
+    private void RebuildStaleHtileSpansLocked()
+    {
+        var spans = new StaleHtileSpan[_staleHtiles.Count];
+        var index = 0;
+        foreach (var (htileAddress, metadata) in _staleHtiles)
+        {
+            spans[index++] = new StaleHtileSpan(htileAddress, htileAddress + metadata.StaleRangeSize);
+        }
+
+        Volatile.Write(ref _staleHtileSpans, spans);
+    }
+
+    // Lock-free: whether an entry with stale slices may cover part of the range. A false answer is exact for the entries
+    // listed when it was read; an entry is added by a depth bind on the submission thread, which is also the thread that
+    // records the GPU and CP writes asking this.
+    private bool MayHaveStaleHtile(ulong address, ulong size)
+    {
+        var spans = Volatile.Read(ref _staleHtileSpans);
+        if (spans.Length == 0 || !IsValidRange(address, size))
+        {
+            return false;
+        }
+
+        var end = address + size;
+        foreach (var span in spans)
+        {
+            if (span.Begin < end && address < span.End)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Whether stale words lie under the range.</summary>
     public bool HasStaleHtile(ulong address, ulong size)
     {
-        if (Volatile.Read(ref _staleHtileCount) == 0 || !IsValidRange(address, size))
+        if (!MayHaveStaleHtile(address, size))
         {
             return false;
         }
@@ -120,7 +167,7 @@ internal sealed partial class MetalImageCache
     /// <summary>Writes the HTile words of the stale slices over the range from the depth textures, before the range is read.</summary>
     public void PublishStaleHtiles(ulong address, ulong size)
     {
-        if (Volatile.Read(ref _staleHtileCount) == 0 || !IsValidRange(address, size))
+        if (!MayHaveStaleHtile(address, size))
         {
             return;
         }
@@ -161,7 +208,7 @@ internal sealed partial class MetalImageCache
                     _staleHtiles.Remove(htileAddress);
                 }
 
-                Volatile.Write(ref _staleHtileCount, _staleHtiles.Count);
+                RebuildStaleHtileSpansLocked();
             }
         }
 

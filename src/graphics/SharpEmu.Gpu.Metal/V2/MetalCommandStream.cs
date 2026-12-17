@@ -898,7 +898,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         if (EndOfPipeLabelBytes(write.Kind) is var planeLabelBytes and not 0 && DefersEndOfPipeLabel(write.Kind) &&
             write.Destination != 0 && (ulong)planeLabelBytes <= ulong.MaxValue - write.Destination)
         {
-            _imageCache.PublishStencilPlanesUnderGpuWrite(write.Destination, (ulong)planeLabelBytes);
+            _imageCache.PublishUnderGpuWrite(write.Destination, (ulong)planeLabelBytes);
         }
 
         var label = write;
@@ -1351,10 +1351,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             // A staged label read over the same window bytes through another guest address is filled again.
             NoteLabelStagedReadsCopy(in copy);
-            // A stencil plane a pass still owes guest memory goes out ahead of the store, which it would otherwise land
-            // over (MetalImageCache.StencilPlaneWrites.cs); an end-of-pipe label (RELEASE_MEM) into a plane too. Off a
-            // plane this is one lock-free span test.
-            _imageCache.PublishStencilPlanesUnderGpuWrite(copy.GuestAddress, (ulong)copy.Bytes);
+            // What the host still owes guest memory under the store goes out ahead of it, so it cannot land over the
+            // store later: the HTile words of rendered depth, generated now instead of at the next read
+            // (MetalImageCache.Htile.cs), and the stencil a pass wrote into a plane (MetalImageCache.StencilPlaneWrites.cs);
+            // for an end-of-pipe label (RELEASE_MEM) too. Either is recorded here, before the path below is chosen, so the
+            // store lands after it whichever way it goes: in the open compute encoder (the generation shares it or ended the
+            // encoders), held to a boundary or the commit, or in a transfer of its own. A generation reads the depth
+            // texture, so a pass still rendering it ends first, as it does for a read (FlushGpuWrites). Off a stale HTile
+            // and a plane this is two lock-free span tests.
+            _imageCache.PublishUnderGpuWrite(copy.GuestAddress, (ulong)copy.Bytes);
         }
 
         // A copy whose source later work in the same encoder may still change (the GDS a
@@ -1607,14 +1612,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // The store lands on the CPU when this submission completes, but the PS5 makes it before any later packet of the
         // stream reads its bytes (upstream stores it at the packet, GpuCommandInterpreter.WriteBytes). So it is recorded
         // for the cache as a GPU-copied store is (EncodeOrderedCopies): a stencil plane over the bytes publishes the
-        // stencil its depth image still owes (PublishStencilPlanesUnderGpuWrite), and every image over them goes stale
+        // stencil its depth image still owes and the stale HTile words under them (PublishUnderGpuWrite, recorded in this
+        // submission, so they are in memory before the store lands at its completion), and every image over them goes stale
         // over the written bytes (InvalidateMemoryFromGpu: a GPU-written image keeps the texture's other bytes where it
         // can, TryKeepGpuOwnershipOverGpuWriteLocked, and otherwise gives up what it had not published, as for a
         // GPU-copied store; a window view's memos stop holding). No colour image is written back here. Every later
         // reader of the bytes - an image reload, a buffer binding, a copy source, indirect arguments - waits for the
         // store to land first (OrderAfterCompletionStores), outside the cache lock the completion takes.
         var size = (ulong)source.Length;
-        _imageCache.PublishStencilPlanesUnderGpuWrite(address, size);
+        _imageCache.PublishUnderGpuWrite(address, size);
         _imageCache.InvalidateMemoryFromGpu(address, size);
         var bytes = owned is not null && owned.Length == source.Length ? owned : source.ToArray();
         var store = new CompletionStore(address, size, bytes, CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null);
