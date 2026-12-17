@@ -35,7 +35,7 @@ public sealed unsafe class RosettaSafeFlushRollbackTests
 
             Assert.Equal(Target, slots[0]);
             Assert.Equal(Target, slots[1]);
-            Assert.Equal("2 patched slot(s) rolled back", line);
+            Assert.Equal("2 patched slot(s) rolled back; the exit hook and fork guard stay installed", line);
         }
         finally
         {

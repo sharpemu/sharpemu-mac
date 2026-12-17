@@ -460,7 +460,16 @@ internal sealed class EmulatorProcess : IDisposable
         {
             if (exit.IsCompletedSuccessfully)
             {
-                OnExited(exit.Result);
+                // Nothing observes this task: an exception here (an Exited handler, a dispose) would vanish.
+                try
+                {
+                    OnExited(exit.Result);
+                }
+                catch (Exception exception)
+                {
+                    Log.Error($"Finishing the exit of the emulator process {child.Id} failed: {exception}");
+                }
+
                 return;
             }
 

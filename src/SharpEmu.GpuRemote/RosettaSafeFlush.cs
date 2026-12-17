@@ -50,10 +50,15 @@ namespace SharpEmu.GpuRemote;
 /// parent and child handlers release it, all native code in the same page (the child runs no managed code before
 /// <c>exec</c>). A flusher suspending a thread while another thread is inside <c>fork</c> freezes the process for
 /// good under Rosetta, with or without the stub (the suspender in <c>thread_suspend</c>, the forker in
-/// <c>fork</c>, both inside Rosetta), so no suspension overlaps a fork: a fork waits for the suspend/resume pair in
-/// progress, and a flusher waits, spinning in translated code, for the fork to return in the parent. Every
-/// <c>Process.Start</c> forks on macOS in .NET 10, and libraries may fork on their own, so this covers callers
-/// that do not go through <see cref="HostChildProcess"/> (posix_spawn runs no atfork handlers and needs none).
+/// <c>fork</c>, both inside Rosetta), so no suspension the stub makes overlaps a fork: a fork waits for the
+/// suspend/resume pair in progress, and a flusher waits, spinning in translated code, for the fork to return in the
+/// parent. Every <c>Process.Start</c> forks on macOS in .NET 10, and libraries may fork on their own, so this covers
+/// callers that do not go through <see cref="HostChildProcess"/> (posix_spawn runs no atfork handlers; spawning
+/// while the stub suspends threads was measured safe). Not covered: other <c>thread_suspend</c> callers, which
+/// are libcoreclr's Mach exception forwarding thread (<c>SEHExceptionThread</c>) and SharpEmu's stall diagnostics
+/// (<c>MacOSThreadRegisters.TryRead</c>), and a fork from a signal handler on a thread that holds the lock (a
+/// flusher, or a thread past its exit hook), which would wait for good: nothing in SharpEmu forks there, but
+/// .NET's createdump on a crash would.
 /// </para>
 /// <para>
 /// <see cref="Install"/> checks that the rebinding took effect: it runs one process-wide barrier and requires the
@@ -259,6 +264,9 @@ public static unsafe class RosettaSafeFlush
         }
 
         var tail = string.Concat(warnings.Select(warning => "; " + warning));
+        // The exit hook and the atfork handlers cannot be removed: they stay, harmless (exits and forks take a lock no
+        // flusher uses), and the line says so.
+        tail += "; the exit hook and fork guard stay installed";
         return failed.Count == 0
             ? $"{patched.Count} patched slot(s) rolled back{tail}"
             : $"PARTIAL: {failed.Count}/{patched.Count} patched slot(s) could not be rolled back and still call the " +
@@ -642,6 +650,8 @@ public static unsafe class RosettaSafeFlush
         {
             error = $"the {kind} stub page is not read+execute after mprotect (protection {protection}, " +
                 $"kern_return={kr})";
+            _ = munmap(page, PageSize);
+            NativeMemory.AlignedFree(block);
             return 0;
         }
 
