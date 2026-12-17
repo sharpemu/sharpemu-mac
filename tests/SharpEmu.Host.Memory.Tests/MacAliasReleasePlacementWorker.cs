@@ -34,6 +34,7 @@ internal static partial class MacAliasReleasePlacementWorker
                 case "held-release": HeldRelease(views, ledger); break;
                 case "churn": Churn(views, ledger); break;
                 case "nested-gate": NestedGate(views, ledger); break;
+                case "gpu-alias-source-release": GpuAliasSourceRelease(views, ledger); break;
                 default: return 82;
             }
             Console.WriteLine($"alias-placement-pass case={scenario} architecture={RuntimeInformation.ProcessArchitecture}");
@@ -91,11 +92,15 @@ internal static partial class MacAliasReleasePlacementWorker
         });
         Waiter[] all = [alloc, reserve, create, owned, shared, gpuAlias];
 
-        Thread.Sleep(500);
+        // Handshake: every placement observed inside the ledger's wait (or returned early).
+        // Alloc, reserve and owned all wait holding Darwin.Gate, so one of them is in the ledger's
+        // wait and the other two are blocked on Darwin.Gate behind it: 4 ledger waiters.
+        AwaitWaitersOrReturns(ledger, all, inLedger: 4);
         var early = all.Where(static waiter => waiter.Done).Select(waiter =>
             $"{waiter.Name} returned 0x{waiter.Address:X} ({waiter.Error?.Message})" +
             (waiter.Address - backing.AliasBase < backing.NativeAliasSize ? " inside the alias still recorded" : "")).ToArray();
         Assert.True(early.Length == 0, "while the alias release was in flight: " + string.Join("; ", early));
+        lock (HostViewRegions.Gate) Assert.Equal(4, ledger.AnonymousPlacementWaiters);
         lock (HostViewRegions.Gate)
         {
             Assert.True(ledger.IsInternalAliasAddress(backing.AliasBase));
@@ -165,11 +170,15 @@ internal static partial class MacAliasReleasePlacementWorker
         churn.Start();
         var started = Stopwatch.StartNew();
         while (Volatile.Read(ref releases) == 0 && started.Elapsed < Deadlock) Thread.Sleep(1);
-        // in_flight_samples (a placement started with a release in flight) is reported, not
-        // asserted: it is timing-dependent. held-release is the deterministic case.
-        var failures = 0; var sawInFlight = 0; const int Rounds = 500;
-        for (var round = 0; round < Rounds; round++)
+        // Overlap is required, not hoped for: run at least MinimumRounds and until at least
+        // MinimumWaits placements really waited for an in-flight release (bounded, loud).
+        var failures = 0; var sawInFlight = 0; const int MinimumRounds = 500; const long MinimumWaits = 10;
+        long waits = 0; var rounds = 0;
+        for (; rounds < MinimumRounds || waits < MinimumWaits; rounds++)
         {
+            if (started.Elapsed > TimeSpan.FromSeconds(60))
+                Assert.Fail($"churn: only {waits} placement(s) waited for an in-flight release in {rounds} rounds");
+            lock (HostViewRegions.Gate) waits = ledger.AnonymousPlacementWaits;
             lock (HostViewRegions.Gate) if (!ledger.CanMakeAnonymousPlacement()) sawInFlight++;
             foreach (var size in (ReadOnlySpan<nuint>)[4096, 16384])
             {
@@ -182,11 +191,80 @@ internal static partial class MacAliasReleasePlacementWorker
         Volatile.Write(ref stop, 1);
         if (!churn.Join(Deadlock)) Assert.Fail("churn thread deadlocked");
         if (churnError is not null) throw new InvalidOperationException("churn failed", churnError);
-        Console.WriteLine($"churn rounds={Rounds} failures={failures} releases={releases} in_flight_samples={sawInFlight} elapsed_ms={started.ElapsedMilliseconds}");
+        Console.WriteLine($"churn rounds={rounds} waits={waits} failures={failures} releases={releases} in_flight_samples={sawInFlight} elapsed_ms={started.ElapsedMilliseconds}");
         Assert.Equal(0, failures);
         Assert.True(releases > 0);
+        Assert.True(waits >= MinimumWaits);
         lock (HostViewRegions.Gate) Assert.Equal(0, ledger.AnonymousPlacementRefusals);
     }
+
+    // Handshake, not a sleep: returns once any placement has returned (the caller reports it)
+    // or `inLedger` are inside the ledger's wait and every other one is blocked (WaitSleepJoin)
+    // behind a waiter's provider lock.
+    private static void AwaitWaitersOrReturns(HostMappedCopyLedger ledger, Waiter[] all, int inLedger)
+    {
+        var started = Stopwatch.StartNew();
+        while (true)
+        {
+            if (all.Any(static waiter => waiter.Done)) return;
+            int waiting; lock (HostViewRegions.Gate) waiting = ledger.AnonymousPlacementWaiters;
+            if (waiting >= inLedger && all.All(static waiter => (waiter.Thread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0))
+                return;
+            if (started.Elapsed > Deadlock)
+                Assert.Fail($"after {Deadlock}: {waiting} placement(s) in the ledger's wait (expected {inLedger}), states: " +
+                    string.Join(", ", all.Select(static waiter => $"{waiter.Name}={waiter.Thread.ThreadState}")));
+            Thread.Sleep(1);
+        }
+    }
+
+    // The source of a GPU alias is released while the alias creation waits for another release.
+    // The creation must not remap the source's stale AliasBase: by then that range can belong to
+    // someone else (here a fixed marker mapping put there as soon as the source alias is gone).
+    private static unsafe void GpuAliasSourceRelease(IHostViewMemory views, HostMappedCopyLedger ledger)
+    {
+        Assert.True(views.TryCreateBacking(16UL << 20, out var source, out _));
+        Assert.True(source!.ChunkBytes > 0 && source.CreateGpuAlias is not null, "the GPU alias needs a chunked backing");
+        var sourceBase = source.AliasBase; var sourceSize = source.NativeAliasSize;
+        Assert.True(views.TryCreateBacking(64UL << 20, out var held, out _));
+        held!.CloseAccess();
+        lock (HostViewRegions.Gate) Assert.True(ledger.BeginBackingRelease(held));
+        Assert.Equal(0, munmap((nint)held.AliasBase, (nuint)held.NativeAliasSize));
+
+        var gpuAlias = StartWaiter("gpu-alias", () => source.CreateGpuAlias!(source)?.Base ?? 0);
+        AwaitWaitersOrReturns(ledger, [gpuAlias], inLedger: 1);
+        Assert.False(gpuAlias.Done, $"gpu-alias returned 0x{gpuAlias.Address:X} while the other release was in flight");
+
+        HostBackingReleaseResult released = default; Exception? disposeError = null;
+        var dispose = new Thread(() =>
+        {
+            try { Assert.True(source.TryDispose(TimeSpan.FromSeconds(30), out released), $"source release: {released.Status}"); }
+            catch (Exception error) { disposeError = error; }
+        }) { IsBackground = true, Name = "source-release" };
+        dispose.Start();
+        // Unguarded, the source releases at once (its Begin needs the gate the creation released in
+        // its wait); guarded, its drain waits for the creation's access pin. Give it the chance.
+        var sourceGone = dispose.Join(TimeSpan.FromSeconds(2));
+        nint marker = 0;
+        if (sourceGone)
+        {
+            // Someone else's memory now sits where the source alias was.
+            marker = mmap((nint)sourceBase, (nuint)sourceSize, 3 /* RW */, 0x1012 /* MAP_ANON|MAP_FIXED|MAP_PRIVATE */, -1, 0);
+            Assert.Equal((nint)sourceBase, marker);
+            ((byte*)marker)[0] = 0x5A;
+        }
+        lock (HostViewRegions.Gate) ledger.CompleteBackingAliasRelease(held, true);
+        if (!gpuAlias.Thread.Join(Deadlock)) Assert.Fail("gpu-alias creation deadlocked after the other release completed");
+        if (!dispose.Join(Deadlock)) Assert.Fail("source release deadlocked behind the GPU alias creation");
+        if (disposeError is not null) throw new InvalidOperationException("source release failed", disposeError);
+        Assert.Equal(HostBackingReleaseStatus.Released, released.Status);
+        if (gpuAlias.Error is not null) throw new InvalidOperationException("gpu-alias creation threw", gpuAlias.Error);
+        var aliased = gpuAlias.Address != 0 && marker != 0 ? $" (aliasing the marker: byte 0x{((byte*)gpuAlias.Address)[0]:X2})" : "";
+        Assert.True(gpuAlias.Address == 0, $"a GPU alias of a released source was created at 0x{gpuAlias.Address:X}{aliased}; source_gone_first={sourceGone}");
+        Console.WriteLine($"gpu-alias-source-release refused; source_gone_first={sourceGone}");
+    }
+
+    [LibraryImport("libSystem.B.dylib", SetLastError = true)]
+    private static partial nint mmap(nint address, nuint length, int protection, int flags, int descriptor, long offset);
 
     private sealed class Waiter
     {
@@ -225,6 +303,7 @@ public sealed class MacAliasReleasePlacementTests(ITestOutputHelper output)
     [InlineData("held-release")]
     [InlineData("churn")]
     [InlineData("nested-gate")]
+    [InlineData("gpu-alias-source-release")]
     public async Task PlacementDuringARealAliasReleaseWaitsForItsOutcome(string scenario)
     {
         var runtime = new DirectoryInfo(RuntimeEnvironment.GetRuntimeDirectory());

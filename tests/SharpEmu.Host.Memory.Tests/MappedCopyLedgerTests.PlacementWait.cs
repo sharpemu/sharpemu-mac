@@ -1,5 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
+using System.Reflection;
 using SharpEmu.HLE.Host;
 using Xunit;
 
@@ -19,13 +20,13 @@ public sealed unsafe partial class MappedCopyLedgerTests
         public AnonymousPlacementRefusal Refusal = (AnonymousPlacementRefusal)(-1);
         public bool AliasRecordedAtAdmission;
         public bool CompletedAtAdmission;
-        public PlacementWaiter(State state, Func<bool> completed)
+        public PlacementWaiter(State state, Func<bool> completed, Action<TimeSpan, int>? stillWaiting = null)
         {
             thread = new Thread(() =>
             {
                 lock (state.Gate)
                 {
-                    Admitted = state.Ledger.WaitForAnonymousPlacement(gateEnteredOnce: true, out Refusal);
+                    Admitted = state.Ledger.WaitForAnonymousPlacement(gateEnteredOnce: true, out Refusal, stillWaiting);
                     AliasRecordedAtAdmission = state.Ledger.IsInternalAliasAddress(state.Backing.AliasBase);
                     CompletedAtAdmission = completed();
                 }
@@ -33,6 +34,23 @@ public sealed unsafe partial class MappedCopyLedgerTests
             thread.Start();
         }
         public bool Join(TimeSpan timeout) => thread.Join(timeout);
+    }
+
+    // Handshake, not a sleep: under Gate, `expected` threads are inside the ledger's wait (each
+    // has released Gate there), so "has not returned" below is observed, not assumed.
+    private static void AwaitPlacementWaiters(State state, int expected)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            lock (state.Gate) if (state.Ledger.AnonymousPlacementWaiters == expected) return;
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(started) > PlacementDeadlock)
+            {
+                int now; lock (state.Gate) now = state.Ledger.AnonymousPlacementWaiters;
+                Assert.Fail($"expected {expected} placement(s) inside the wait, saw {now}: a placement did not wait for the in-flight alias release");
+            }
+            Thread.Sleep(1);
+        }
     }
 
     [Fact]
@@ -45,6 +63,7 @@ public sealed unsafe partial class MappedCopyLedgerTests
             Assert.Equal(AnonymousPlacementRefusal.None, refusal);
             Assert.True(state.Ledger.WaitForAnonymousPlacement(gateEnteredOnce: false, out refusal));
             Assert.Equal(0, state.Ledger.AnonymousPlacementRefusals);
+            Assert.Equal(0, state.Ledger.AnonymousPlacementWaits);
         }
     }
 
@@ -55,8 +74,8 @@ public sealed unsafe partial class MappedCopyLedgerTests
         lock (state.Gate) Assert.True(state.Ledger.BeginBackingRelease(state.Backing));
         var completed = false;
         var waiter = new PlacementWaiter(state, () => completed);
-        // Still pending: the waiter must not return, neither admitted nor refused.
-        Assert.False(waiter.Join(TimeSpan.FromMilliseconds(300)), "placement did not wait for the in-flight alias release");
+        AwaitPlacementWaiters(state, 1);
+        Assert.False(waiter.Join(TimeSpan.Zero), "placement returned while the alias release was in flight");
         lock (state.Gate)
         {
             Assert.False(state.Ledger.CanMakeAnonymousPlacement());
@@ -68,7 +87,12 @@ public sealed unsafe partial class MappedCopyLedgerTests
         Assert.Equal(AnonymousPlacementRefusal.None, waiter.Refusal);
         Assert.True(waiter.CompletedAtAdmission);
         Assert.False(waiter.AliasRecordedAtAdmission);
-        lock (state.Gate) Assert.Equal(0, state.Ledger.AnonymousPlacementRefusals);
+        lock (state.Gate)
+        {
+            Assert.Equal(0, state.Ledger.AnonymousPlacementRefusals);
+            Assert.Equal(1, state.Ledger.AnonymousPlacementWaits);
+            Assert.Equal(0, state.Ledger.AnonymousPlacementWaiters);
+        }
     }
 
     [Fact]
@@ -84,8 +108,11 @@ public sealed unsafe partial class MappedCopyLedgerTests
         }
         var completed = false;
         var waiter = new PlacementWaiter(state, () => completed);
+        AwaitPlacementWaiters(state, 1);
         lock (state.Gate) state.Ledger.CompleteBackingAliasRelease(state.Backing, true);
-        Assert.False(waiter.Join(TimeSpan.FromMilliseconds(300)), "placement was admitted with another alias release still in flight");
+        // Woken by the first outcome, it must go back to waiting for the second.
+        AwaitPlacementWaiters(state, 1);
+        Assert.False(waiter.Join(TimeSpan.Zero), "placement was admitted with another alias release still in flight");
         lock (state.Gate) { completed = true; state.Ledger.CompleteBackingAliasRelease(other.Backing, true); }
         if (!waiter.Join(PlacementDeadlock)) Assert.Fail("placement waiter deadlocked after both alias releases completed");
         Assert.True(waiter.Admitted);
@@ -99,7 +126,8 @@ public sealed unsafe partial class MappedCopyLedgerTests
         lock (state.Gate) Assert.True(state.Ledger.BeginBackingRelease(state.Backing));
         var completed = false;
         var waiter = new PlacementWaiter(state, () => completed);
-        Assert.False(waiter.Join(TimeSpan.FromMilliseconds(300)), "placement did not wait for the in-flight alias release");
+        AwaitPlacementWaiters(state, 1);
+        Assert.False(waiter.Join(TimeSpan.Zero), "placement returned while the alias release was in flight");
         lock (state.Gate) { completed = true; state.Ledger.CompleteBackingAliasRelease(state.Backing, false); }
         if (!waiter.Join(PlacementDeadlock)) Assert.Fail("placement waiter deadlocked after an unknown alias outcome");
         Assert.False(waiter.Admitted);
@@ -112,6 +140,41 @@ public sealed unsafe partial class MappedCopyLedgerTests
             Assert.Equal(AnonymousPlacementRefusal.UnknownAliasOutcome, refusal);
             Assert.Equal(2, state.Ledger.AnonymousPlacementRefusals);
         }
+    }
+
+    // A leaked in-flight count must be loud, not a silent hang, and must not be turned into
+    // either a refusal or an admission: the waiter reports at stalls 1, 2, 4 ... and keeps waiting.
+    [Fact]
+    public void AnAliasReleaseThatNeverCompletesIsReportedRepeatedlyWhileThePlacementKeepsWaiting()
+    {
+        using var state = new State(); state.Backing.CloseAccess();
+        typeof(HostMappedCopyLedger).GetField("stallReportInterval", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(state.Ledger, TimeSpan.FromMilliseconds(20));
+        lock (state.Gate) Assert.True(state.Ledger.BeginBackingRelease(state.Backing));
+        var reports = new List<(TimeSpan Waited, int InFlight)>();
+        var completed = false;
+        var waiter = new PlacementWaiter(state, () => completed, (waited, inFlight) => reports.Add((waited, inFlight)));
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            lock (state.Gate) if (reports.Count >= 3) break;
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(started) > PlacementDeadlock)
+                Assert.Fail($"the stalled placement reported {reports.Count} time(s) in {PlacementDeadlock}");
+            Thread.Sleep(5);
+        }
+        Assert.False(waiter.Join(TimeSpan.Zero), "a stalled placement stopped waiting without an alias outcome");
+        lock (state.Gate)
+        {
+            Assert.All(reports, report => Assert.Equal(1, report.InFlight));
+            for (var index = 1; index < reports.Count; index++) Assert.True(reports[index].Waited > reports[index - 1].Waited);
+            Assert.True(reports[0].Waited >= TimeSpan.FromMilliseconds(15), $"first report after {reports[0].Waited}");
+            Assert.Equal(0, state.Ledger.AnonymousPlacementRefusals);
+            completed = true;
+            state.Ledger.CompleteBackingAliasRelease(state.Backing, true);
+        }
+        if (!waiter.Join(PlacementDeadlock)) Assert.Fail("placement waiter deadlocked after the stalled release completed");
+        Assert.True(waiter.Admitted);
+        Assert.True(waiter.CompletedAtAdmission);
     }
 
     [Fact]

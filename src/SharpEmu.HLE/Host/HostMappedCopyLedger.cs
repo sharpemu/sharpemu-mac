@@ -42,6 +42,10 @@ public sealed unsafe partial class HostMappedCopyLedger
     private bool unknownAlias;
     private int aliasEffectsInFlight;
     private long anonymousPlacementRefusals;
+    private long anonymousPlacementWaits;
+    private int placementWaiters;
+    // Default 5 s; a test control seam (reflection) may shorten it. Not a deadline.
+    private TimeSpan stallReportInterval = TimeSpan.FromSeconds(5);
     // Bumped under Gate after each change an ordinary write identity is captured from:
     // the views, the aliases, the unknown-alias quarantine and a view's copy, access,
     // incarnation or revocation. A write samples it before its first admission and
@@ -98,9 +102,17 @@ public sealed unsafe partial class HostMappedCopyLedger
     // gateEnteredOnce: the caller entered Gate exactly once. Monitor.Wait releases every
     // recursion level, which would open an outer holder's critical section, so a nested
     // holder is refused instead of waiting. Every refusal is counted.
-    public bool WaitForAnonymousPlacement(bool gateEnteredOnce, out AnonymousPlacementRefusal refusal)
+    //
+    // The wait has no deadline: an outcome is one munmap away. It is never silent, though: each
+    // StallReportInterval without an outcome calls stillWaiting(waited, in-flight count) under
+    // Gate at waits 1, 2, 4, 8 ... and keeps waiting, so a leaked in-flight count shows up as a
+    // repeated loud report instead of a quiet hang (and is never turned into a refusal).
+    public bool WaitForAnonymousPlacement(bool gateEnteredOnce, out AnonymousPlacementRefusal refusal,
+        Action<TimeSpan, int>? stillWaiting = null)
     {
         RequireGate();
+        long stalls = 0;
+        var started = 0L;
         while (!unknownAlias && aliasEffectsInFlight != 0)
         {
             if (!gateEnteredOnce)
@@ -109,7 +121,13 @@ public sealed unsafe partial class HostMappedCopyLedger
                 anonymousPlacementRefusals++;
                 return false;
             }
-            Monitor.Wait(gate);
+            if (started == 0) { started = System.Diagnostics.Stopwatch.GetTimestamp(); anonymousPlacementWaits++; }
+            placementWaiters++;
+            bool signalled;
+            try { signalled = Monitor.Wait(gate, stallReportInterval); }
+            finally { placementWaiters--; }
+            if (!signalled && !unknownAlias && aliasEffectsInFlight != 0 && (++stalls & (stalls - 1)) == 0)
+                stillWaiting?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(started), aliasEffectsInFlight);
         }
         if (unknownAlias)
         {
@@ -123,6 +141,12 @@ public sealed unsafe partial class HostMappedCopyLedger
 
     /// <summary>Placements refused by <see cref="WaitForAnonymousPlacement"/>, read under Gate.</summary>
     public long AnonymousPlacementRefusals { get { RequireGate(); return anonymousPlacementRefusals; } }
+
+    /// <summary>Threads inside WaitForAnonymousPlacement's wait right now (read under Gate: each has released it).</summary>
+    public int AnonymousPlacementWaiters { get { RequireGate(); return placementWaiters; } }
+
+    /// <summary>Placements that had to wait for an alias outcome, read under Gate.</summary>
+    public long AnonymousPlacementWaits { get { RequireGate(); return anonymousPlacementWaits; } }
     public bool IsInternalAliasAddress(ulong address)
     {
         RequireGate();
@@ -147,7 +171,12 @@ public sealed unsafe partial class HostMappedCopyLedger
     // Setup's own cleanup may have an unknown native outcome before a backing
     // object was publishable. Do not allocate to retain this quarantine.
     public void QuarantineUnknownAlias()
-    { RequireGate(); unknownAlias = true; RevokeAll(); NoteMappingChangedLocked(); Monitor.PulseAll(gate); }
+    {
+        RequireGate();
+        unknownAlias = true; // first: a woken placement must see the refusal even if revocation throws
+        try { RevokeAll(); NoteMappingChangedLocked(); }
+        finally { Monitor.PulseAll(gate); }
+    }
 
     public View? PrepareView(HostBackingObject backing, ulong address, ulong size,
         ulong offset, HostPageProtection protection)
@@ -222,9 +251,12 @@ public sealed unsafe partial class HostMappedCopyLedger
         // sticky unknown quarantine. A replay cannot steal another alias count.
         alias.ReleaseState = 2;
         aliasEffectsInFlight--;
-        if (nativeSuccess) { aliases.Remove(backing); NoteMappingChangedLocked(); }
-        else QuarantineUnknownAlias();
-        Monitor.PulseAll(gate); // placements waiting in WaitForAnonymousPlacement
+        try
+        {
+            if (nativeSuccess) { aliases.Remove(backing); NoteMappingChangedLocked(); }
+            else QuarantineUnknownAlias();
+        }
+        finally { Monitor.PulseAll(gate); } // placements waiting in WaitForAnonymousPlacement
     }
 
     public CpuMappedCopyResult TryReadMappedCopy(HostBackingObject backing, ulong footprintAddress,
