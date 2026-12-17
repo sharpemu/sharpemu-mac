@@ -413,7 +413,7 @@ while :; do
   fi
   sleep 1
 done
-for p in "${EVIDENCE_PIDS[@]}"; do wait "$p" 2>/dev/null; done
+for p in "${EVIDENCE_PIDS[@]+"${EVIDENCE_PIDS[@]}"}"; do wait "$p" 2>/dev/null; done
 if [[ -n "$GPID" ]]; then
   shot "$OUT/shot-final.png"
   status="${status:-alive at ${SECONDS_LIMIT}s}"
