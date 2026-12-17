@@ -91,7 +91,23 @@ class GpuflipChecks(unittest.TestCase):
         text = SUMMARY.format(subs=5, flips=40, presented=40)
         self.assertEqual(MODULE.check_gpuflip(text, expect_result=False)[0], [])
         text = SUMMARY.format(subs=5, flips=40, presented=39)
-        self.assertEqual(MODULE.check_gpuflip(text, expect_result=False)[0], ["GPU host presented 39 of 40 flips"])
+        self.assertEqual(MODULE.check_gpuflip(text, expect_result=False)[0],
+                         ["GPU host accounted for 39 of 40 flips (presented 39, refused 0, discarded 0, cancelled 0)"])
+
+    def test_a_sigterm_run_accepts_a_flip_the_stop_refused_discarded_or_cancelled(self):
+        for outcome in ("flips_refused", "flips_discarded", "flips_cancelled"):
+            text = SUMMARY.format(subs=5, flips=40, presented=39).replace(f"{outcome}=0", f"{outcome}=1")
+            self.assertEqual(MODULE.check_gpuflip(text, expect_result=False)[0], [], outcome)
+
+    def test_a_clean_run_does_not_accept_a_refused_flip(self):
+        text = good_log(presented=119).replace("flips_refused=0", "flips_refused=1")
+        self.assertEqual(MODULE.check_gpuflip(text)[0], ["GPU host presented 119 of 120 flips"])
+
+    def test_a_sigterm_summary_without_an_outcome_counter_fails(self):
+        text = SUMMARY.format(subs=5, flips=40, presented=40).replace(" flips_cancelled=0", "")
+        reasons = MODULE.check_gpuflip(text, expect_result=False)[0]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("without every flip outcome counter", reasons[0])
 
 
 

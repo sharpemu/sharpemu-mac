@@ -18,7 +18,8 @@ and checks what a correct run must show:
     screen is taken.
 --sigterm-after S sends SIGTERM to the app S seconds after the guest's "@@ MARK start" line (gpuflip: inside the flip loop),
 or after launch if no such line appears; the guest result is then not required, only a prompt, crash-free exit of both
-processes and a GPU summary that accounts for every flip. Never starts while another SharpEmu or SharpEmu.GpuHost runs (waits up to --wait-idle).
+processes and a GPU summary in which every flip ended as presented, refused, discarded or cancelled (a clean run needs
+every flip presented). Never starts while another SharpEmu or SharpEmu.GpuHost runs (waits up to --wait-idle).
 Prints one "[macrun] ... ok=True|False" line and the reasons; exit status 0 only when ok.
 """
 import argparse
@@ -149,8 +150,18 @@ def check_gpuflip(text, expect_result=True, picture=False):
     if not isinstance(flips, int) or not isinstance(presented, int):
         reasons.append(f"GPU host summary without flip counters: {s}")
         return reasons, facts
-    if presented != flips:
-        reasons.append(f"GPU host presented {presented} of {flips} flips")
+    if expect_result:
+        if presented != flips:
+            reasons.append(f"GPU host presented {presented} of {flips} flips")
+    else:
+        # A stop can meet a flip on its way: the GPU process refuses, discards or cancels it and tells the guest process
+        # so. What it may not do is lose one, so every flip it was given has to end in exactly one of the four counters.
+        ended = [s.get(k) for k in ("flips_presented", "flips_refused", "flips_discarded", "flips_cancelled")]
+        if not all(isinstance(v, int) for v in ended):
+            reasons.append(f"GPU host summary without every flip outcome counter: {s}")
+        elif sum(ended) != flips:
+            reasons.append(f"GPU host accounted for {sum(ended)} of {flips} flips "
+                           f"(presented {ended[0]}, refused {ended[1]}, discarded {ended[2]}, cancelled {ended[3]})")
     if expect_result and totals and flips != totals[-1].get("frames"):
         reasons.append(f"GPU host was given {flips} flips, the guest submitted {totals[-1].get('frames')}")
     subs, done = s.get("submissions"), s.get("submissions_completed")
