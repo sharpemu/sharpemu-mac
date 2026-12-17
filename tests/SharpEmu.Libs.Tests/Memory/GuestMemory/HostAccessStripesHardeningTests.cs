@@ -175,6 +175,7 @@ public sealed class HostAccessStripesHardeningTests
                 started.Signal();
                 while (Volatile.Read(ref stop) == 0)
                 {
+                    GcSafePoint.Poll();
                     // As the backing's admission does, no entry starts once the flag is seen: only an entrant
                     // that raced the flag still backs out. Ten threads entering and backing out without this
                     // leave a three-core machine no instant at which every cell reads zero.
@@ -241,6 +242,7 @@ public sealed class HostAccessStripesHardeningTests
                 started.Signal();
                 while (Volatile.Read(ref stop) == 0)
                 {
+                    GcSafePoint.Poll();
                     if (!backing.TryEnterAliasAccess()) continue;
                     Interlocked.Increment(ref admitted);
                     if (Volatile.Read(ref zeroSeen) != 0) Interlocked.Increment(ref admittedAfterZero);

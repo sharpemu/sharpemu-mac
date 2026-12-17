@@ -46,6 +46,7 @@ public sealed class HostThreadContextCaptureTests
             while (!Volatile.Read(ref stop))
             {
                 Interlocked.Increment(ref progress);
+                GcSafePoint.Poll();
             }
         })
         { IsBackground = true };

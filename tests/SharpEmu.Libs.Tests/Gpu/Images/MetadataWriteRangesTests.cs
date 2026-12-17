@@ -97,6 +97,7 @@ public sealed class MetadataWriteRangesTests
         {
             Assert.True(ranges.Overlaps(1, 1));
             Assert.False(ranges.Overlaps(2, 1));
+            GcSafePoint.Poll();
         } while (!writer.IsCompleted);
         await writer;
         for (ulong address = 4; address < 4000; address += 4)

@@ -146,6 +146,7 @@ public sealed unsafe class GamepadBridgeMemoryTests : IDisposable
             {
                 _memory.WriteInput(useA ? a : b, useA ? "a" : "b");
                 useA = !useA;
+                GcSafePoint.Poll();
             }
         });
         writer.Start();

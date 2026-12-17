@@ -466,6 +466,7 @@ public sealed class PendingGpuWritesTests
             while (!Volatile.Read(ref stop))
             {
                 _ = pending.TryGetPending(0x5000, 4, out _);
+                GcSafePoint.Poll();
             }
         });
         reader.Start();

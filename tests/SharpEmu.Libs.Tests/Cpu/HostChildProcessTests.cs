@@ -167,7 +167,11 @@ public sealed class HostChildProcessTests
         using var stop = new CancellationTokenSource();
         var asker = Task.Run(() =>
         {
-            while (!stop.IsCancellationRequested) _ = child.HasExited;
+            while (!stop.IsCancellationRequested)
+            {
+                _ = child.HasExited;
+                GcSafePoint.Poll();
+            }
         });
         Assert.True(child.WaitForExit());
         stop.Cancel();

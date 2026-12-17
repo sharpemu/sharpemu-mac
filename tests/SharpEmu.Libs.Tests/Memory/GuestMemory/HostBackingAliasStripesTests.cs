@@ -91,6 +91,7 @@ public sealed class HostBackingAliasStripesTests
                 started.Signal();
                 while (Volatile.Read(ref stop) == 0)
                 {
+                    GcSafePoint.Poll();
                     if (!backing.TryEnterAliasAccess()) continue;
                     Interlocked.Increment(ref inFlight);
                     if (Volatile.Read(ref released) != 0) Interlocked.Increment(ref violations);

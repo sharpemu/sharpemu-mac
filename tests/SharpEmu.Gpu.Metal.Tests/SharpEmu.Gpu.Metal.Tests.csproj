@@ -38,4 +38,5 @@
     <EmbeddedResource Include="../Fixtures/R16SelectedMip/block-origins.bin" LogicalName="R16SelectedMip.block-origins.bin" />
   </ItemGroup>
   <ItemGroup><Compile Include="../Shared/AllocationMeasurement.cs" Link="Shared/AllocationMeasurement.cs" /><Using Include="SharpEmu.Tests.Shared" /></ItemGroup>
+  <ItemGroup><Compile Include="../Shared/GcSafePoint.cs" Link="Shared/GcSafePoint.cs" /></ItemGroup>
 </Project>
