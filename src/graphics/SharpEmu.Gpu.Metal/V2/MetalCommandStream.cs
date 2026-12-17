@@ -1521,7 +1521,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             using (SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(
                 SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandCpBookkeeping))
             {
-                NoteGuestMemoryWrite(copy.GuestAddress, (ulong)copy.Bytes, origin);
+                NoteHeldCopyWrite(copy.GuestAddress, (ulong)copy.Bytes, origin);
             }
 
             _pendingLabelWrites++;
@@ -2778,8 +2778,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var value = ++_labelBarrierValue;
         MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, _labelBarrierEvent, value);
         MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, _labelBarrierEvent, value);
-        // Every store encoded before this point is now published for the CPU.
-        _storesAwaitCpuBarrier = false;
+        // Every store encoded before this point is now published for the CPU (a shared event; =event is device-only).
+        if (LabelBarrierShared)
+        {
+            _storesAwaitCpuBarrier = false;
+        }
     }
 
     private void ReleaseCompletedLabelBarrierEvents()
@@ -2808,7 +2811,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandLabelEncode);
         // An occlusion dump's copy reads the prefix sum of the passes before it.
         EncodePendingOcclusionReductions();
-        if (!CpuOrderedLabels || !NeedsCpuOrderedLabels(copies, _storesAwaitCpuBarrier))
+        if (!LabelsCpuOrderedNow || !NeedsCpuOrderedLabels(copies, _storesAwaitCpuBarrier))
         {
             EncodeLabelCopySegment(commandBuffer, copies, cpuOrdered: false);
             return;

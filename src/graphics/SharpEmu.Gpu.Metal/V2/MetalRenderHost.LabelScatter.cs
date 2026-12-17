@@ -240,7 +240,7 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        if (CpuOrderedLabels && NeedsCpuOrderedLabels(copies, _storesAwaitCpuBarrier))
+        if (LabelsCpuOrderedNow && NeedsCpuOrderedLabels(copies, _storesAwaitCpuBarrier))
         {
             // A label after a store the CPU cannot see yet needs the shared event behind that store, which a dispatch in
             // the encoder cannot give (CpuOrderedLabels).

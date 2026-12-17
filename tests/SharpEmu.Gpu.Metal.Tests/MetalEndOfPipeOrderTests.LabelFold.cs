@@ -12,8 +12,9 @@ namespace SharpEmu.Gpu.Metal.Tests;
 // (MetalRenderHost.LabelScatter.cs); one the CPU must see keeps the shared event.
 public sealed unsafe partial class MetalEndOfPipeOrderTests
 {
-    // A device-only label, then a store over its bytes, then a later label the next dispatch binds: each lands inside the
-    // open compute encoder, in stream order, with no barrier.
+    // A device-only label, then a store over its bytes: the label lands inside the open compute encoder, in stream order,
+    // with no barrier. A later label the next dispatch binds follows that store (a fill, which the CPU must see first), so
+    // it is not folded: it ends the encoder and lands behind the shared event (CpuOrderedLabels).
     [Fact]
     public void DeviceOrderedHeldCopiesLandInTheOpenComputeEncoderInStreamOrder()
     {
@@ -37,14 +38,14 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         Assert.Equal(0, host.DeferredLabelCopyCount);
         Assert.Equal(folded + 1, host.LabelsFolded);
 
-        // The next dispatch binds a label recorded after the fill: it lands ahead of it, still in the encoder.
+        // The next dispatch binds a label recorded after the fill: it lands ahead of it, behind the shared event.
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write32, 1, second, 0x22));
         host.OrderAfterDeferredCopies(second, 4);
-        Assert.True(host.ComputeEncoderOpen);
+        Assert.False(host.ComputeEncoderOpen);
         Assert.Equal(0, host.DeferredLabelCopyCount);
-        Assert.Equal(folded + 2, host.LabelsFolded);
-        Assert.Equal(0L, host.TakeLabelBarriers());
-        Assert.Equal(new long[] { 0, 0, 0, 2 }, host.TakeLabelBarrierKinds());
+        Assert.Equal(folded + 1, host.LabelsFolded);
+        Assert.Equal(1L, host.TakeLabelBarriers());
+        Assert.Equal(new long[] { 1, 0, 0, 1 }, host.TakeLabelBarrierKinds());
 
         host.FlushCommandBuffer();
         WaitForGpu(host, host.LastWorkSerial);

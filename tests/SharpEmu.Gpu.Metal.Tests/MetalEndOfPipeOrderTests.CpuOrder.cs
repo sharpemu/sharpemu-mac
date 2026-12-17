@@ -126,4 +126,79 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         AssertSlot(rig, 9);
         Assert.Equal(0xC0DEUL, rig.Backing.Read64(WindowedLabel));
     }
+
+    // COPY_DATA / DMA_DATA between guest ranges and DMA fills land as transfers outside the held list (a blit, or a dispatch
+    // in the open compute encoder); a label after one is not folded and lands behind the CPU-visible event too.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ALabelAfterAGuestCopyOrFillTakesTheCpuBarrier(bool fill, bool inEncoder)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        host.CopiesShareCompute = inEncoder;
+        host.FillsShareCompute = inEncoder;
+        const ulong source = GuestBase + 0x4000;
+        Assert.True(rig.Backing.TryWrite(source, SlotWords(5)));
+        Assert.True(rig.Backing.TryWrite(Slot, new byte[16]));
+        _ = host.TakeLabelBarrierKinds();
+        if (inEncoder)
+        {
+            _ = host.EnsureComputeEncoder();
+        }
+
+        if (fill)
+        {
+            host.FillBufferInOrder(Slot, 16, 0x5A5A5A5A);
+        }
+        else
+        {
+            host.CopyBufferInOrder(Slot, source, 16);
+        }
+
+        var folded = host.LabelsFolded;
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, WindowedLabel, 6));
+        host.FlushCommandBuffer();
+        Assert.Equal(folded, host.LabelsFolded);
+        // A 16-byte fill is a held copy the CPU sees behind a shared event of its own; the label then takes another.
+        Assert.Equal(fill ? 2L : 1L, host.TakeLabelBarrierKinds()[0]);
+        WaitForGpu(host, host.LastWorkSerial);
+        WaitForCompletions(host);
+        if (fill)
+        {
+            Assert.Equal(0x5A5A5A5Au, rig.Backing.Read32(Slot + 12));
+        }
+        else
+        {
+            AssertSlot(rig, 5);
+        }
+
+        Assert.Equal(6UL, rig.Backing.Read64(WindowedLabel));
+    }
+
+    // A CPU-visible barrier publishes what came before it: the next label with no store between keeps the device event.
+    [Fact]
+    public void AfterTheCpuBarrierTheNextLabelKeepsTheDeviceOnlyEvent()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        _ = host.TakeLabelBarrierKinds();
+
+        host.RecordCommandProcessorWrite(Slot, SlotWords(2), "WRITE_DATA", causal: false);
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, WindowedLabel, 1));
+        host.FlushCommandBuffer();
+        Assert.Equal(new long[] { 1, 1, 0, 0 }, host.TakeLabelBarrierKinds());
+
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, LaterLabel, 2));
+        host.FlushCommandBuffer();
+        Assert.Equal(new long[] { 0, 1, 0, 0 }, host.TakeLabelBarrierKinds());
+        WaitForGpu(host, host.LastWorkSerial);
+        WaitForCompletions(host);
+        AssertSlot(rig, 2);
+        Assert.Equal(2UL, rig.Backing.Read64(LaterLabel));
+    }
 }

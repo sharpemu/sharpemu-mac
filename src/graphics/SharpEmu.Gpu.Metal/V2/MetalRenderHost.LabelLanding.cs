@@ -260,7 +260,13 @@ internal sealed partial class MetalRenderHost
     // such a store is encoded, cleared by EncodeEventBarrier, which publishes everything encoded before it.
     private bool _storesAwaitCpuBarrier;
 
+    // With SHARPEMU_METAL_V2_LABEL_BARRIER=0 there is no barrier to order labels behind, so nothing is planned.
+    private bool LabelsCpuOrderedNow => CpuOrderedLabels && LabelBarrierEnabled;
+
     private static bool IsLabel(in DeferredLabelCopy copy) => copy.Kind == LabelCopyKind.EndOfPipe;
+
+    // A copy into guest memory other than a label. Host-only copies (GuestAddress 0: the occlusion counter reset) are not.
+    private static bool IsStore(in DeferredLabelCopy copy) => !IsLabel(in copy) && copy.GuestAddress != 0;
 
     // Whether landing these copies in stream order behind one barrier could let a label reach the CPU before a store
     // recorded ahead of it: a label after a store of the batch, or any label while an earlier store is unpublished.
@@ -275,7 +281,7 @@ internal sealed partial class MetalRenderHost
             }
             else
             {
-                pending = true;
+                pending |= IsStore(in copy);
             }
         }
 
@@ -286,7 +292,7 @@ internal sealed partial class MetalRenderHost
     {
         foreach (ref readonly var copy in copies)
         {
-            if (!IsLabel(in copy)) return true;
+            if (IsStore(in copy)) return true;
         }
 
         return false;
@@ -315,7 +321,7 @@ internal sealed partial class MetalRenderHost
             }
             else
             {
-                pending = true;
+                pending |= IsStore(in copies[index]);
             }
         }
 
@@ -331,7 +337,7 @@ internal sealed partial class MetalRenderHost
                     continue;
                 }
 
-                pending |= !IsLabel(in copy);
+                pending |= IsStore(in copy);
                 ordered.Add(copy);
             }
 
@@ -345,7 +351,7 @@ internal sealed partial class MetalRenderHost
                     ordered.Add(copy);
                 }
 
-                pending |= !IsLabel(in copy);
+                pending |= IsStore(in copy);
             }
 
             return;
@@ -363,7 +369,7 @@ internal sealed partial class MetalRenderHost
             }
             else
             {
-                pending = true;
+                pending |= IsStore(in copy);
             }
 
             ordered.Add(copy);
