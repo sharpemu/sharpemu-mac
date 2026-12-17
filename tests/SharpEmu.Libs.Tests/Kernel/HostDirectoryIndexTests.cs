@@ -379,6 +379,43 @@ public sealed class HostDirectoryIndexTests : IDisposable
         }
     }
 
+    // The round trip above starts a second warm while the first one's thread may
+    // still be ending (it has saved its snapshot, which is all the test waits
+    // for). With one snapshot phase for the process, the first warm ended the
+    // second one's phase, the wait returned before the snapshot was read, and
+    // the deleted file was described from the live tree: Absent instead of File.
+    [Fact]
+    public void AnEarlierWarmDoesNotEndALaterWarmsSnapshotPhase()
+    {
+        var tree = CreateTree();
+        var earlier = HostDirectoryIndex.BeginSnapshotPhase();
+        var later = HostDirectoryIndex.BeginSnapshotPhase();
+
+        // The earlier warm reaches the point where it has ruled its snapshot out, walks, and ends.
+        Assert.False(HostDirectoryIndex.WarmCore(tree, snapshotPath: null, fingerprint: 0, earlier));
+        earlier.Set();
+
+        Assert.False(HostDirectoryIndex.WaitForSnapshot(TimeSpan.Zero));
+        later.Set();
+        Assert.True(HostDirectoryIndex.WaitForSnapshot(TimeSpan.Zero));
+    }
+
+    // A warm that is still running when the test hook clears the index keeps its
+    // own phase; the cleared index has none open.
+    [Fact]
+    public void ClearingTheIndexLeavesNoSnapshotPhaseOpenAndAnOlderWarmCannotReopenOrEndANewOne()
+    {
+        var stale = HostDirectoryIndex.BeginSnapshotPhase();
+        HostDirectoryIndex.ClearForTests();
+        Assert.True(HostDirectoryIndex.WaitForSnapshot(TimeSpan.Zero));
+
+        var current = HostDirectoryIndex.BeginSnapshotPhase();
+        stale.Set();
+        Assert.False(HostDirectoryIndex.WaitForSnapshot(TimeSpan.Zero));
+        current.Set();
+        Assert.True(HostDirectoryIndex.WaitForSnapshot(TimeSpan.Zero));
+    }
+
     // The id cache and the snapshot resolve their directory on two threads at
     // once during boot; both must settle on the preferred directory rather than
     // one of them falling back elsewhere.
