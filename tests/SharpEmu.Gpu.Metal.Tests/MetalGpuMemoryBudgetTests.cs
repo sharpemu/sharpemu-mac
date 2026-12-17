@@ -498,6 +498,83 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         }
     }
 
+    // The image cache's shutdown write-backs record into a fresh buffer, and a write-back's transfer
+    // commits it once it is over the staging budget (CommitIfTransientOverBudget) without waiting
+    // for it. The teardown then read the event at once, found it one serial short of that commit
+    // and reported a GPU that "did not finish within 5000 ms" (no wait at all), leaking the cache:
+    // Demon's Souls at its character creation, committed=66048 completed=66047 pending=0. The
+    // teardown commits and waits for what the write-backs left now, so only a GPU that really
+    // does not finish within the deadline is reported and leaks.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheTeardownWaitsForTheBufferTheShutdownWriteBacksCommitted(bool gpuFinishes)
+    {
+        if (!RequireDevice()) return;
+        const ulong budget = Mb;
+        using var rig = new MetalPassRig(Device.Value, Mb);
+        var host = rig.Host;
+        host.TransientCommitBytes = budget;
+        var target = rig.MakeTarget(MetalPassRig.GuestBase, GpuFormat.R8G8B8A8Unorm, 64, 64);
+        var image = host.ImageCache.GetImage(target.State.Image);
+        Assert.NotEqual(0, image.Texture);
+        host.FlushAndWaitForGpu();
+        image.MarkGpuModified();
+        _ = host.TakeTransientCommits();
+
+        // The first write-back finds the buffer it records into waiting on a gate and already over
+        // the staging budget, as a run of large write-backs leaves it: its transfer commits it.
+        var gate = MetalNative.Send(Device.Value, SelNewSharedEvent);
+        var owner = (IMetalImageCacheOwner)host;
+        var armed = true;
+        host.ImageCache.RefuseWritebackForTest = writtenBack =>
+        {
+            if (armed)
+            {
+                armed = false;
+                MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWait, gate, 1);
+                var context = owner.BeginTransfer(MetalTransferCause.Upload);
+                _ = host.StagingTiler!.Acquire(context, budget);
+            }
+
+            return false;
+        };
+
+        using var release = gpuFinishes
+            ? new Timer(_ => MetalV2Native.SendVoidValue64(gate, SelSetSignaledValue, 1), null, 400, Timeout.Infinite)
+            : null;
+        host.Completions.CancelWaits();
+        try
+        {
+            var timer = Stopwatch.StartNew();
+            var finished = host.DrainForShutdown(gpuFinishes ? 10_000 : 300);
+            var transientCommits = host.TakeTransientCommits();
+            output.WriteLine($"finished={finished} ms={timer.ElapsedMilliseconds} committed={host.CommittedSerial} " +
+                $"completed={host.CompletedSerial} transient_commits={transientCommits}");
+            // The write-back ran, and its transfer committed the gated buffer over the budget.
+            Assert.False(armed);
+            Assert.Equal(1L, transientCommits);
+            Assert.Equal(gpuFinishes, finished);
+            Assert.Equal(gpuFinishes, host.ImageCache.IsDisposed);
+            // It waited for the gated commit, finished or not, rather than answering at once.
+            Assert.True(timer.ElapsedMilliseconds >= 250, $"teardown took {timer.ElapsedMilliseconds} ms");
+            if (gpuFinishes)
+            {
+                Assert.True(host.CompletedSerial >= host.CommittedSerial);
+            }
+            else
+            {
+                Assert.True(host.CompletedSerial < host.CommittedSerial);
+            }
+        }
+        finally
+        {
+            // The gate is not released: the timer may still signal it.
+            host.Completions.ResumeWaits();
+            MetalV2Native.SendVoidValue64(gate, SelSetSignaledValue, 1);
+        }
+    }
+
     // Each submission resolves a range across one granule edge, the other edge each time, so the
     // next one re-cuts the windows and retires what the last one used.
     private static void Recut(MetalRenderHost host, int submissions)
