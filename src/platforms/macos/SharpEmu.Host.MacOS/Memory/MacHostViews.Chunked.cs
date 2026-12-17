@@ -433,10 +433,50 @@ internal sealed unsafe partial class MacHostViews
             var task = mach_task_self();
             var size = backing.NativeAliasSize;
             ulong address = 0;
-            if (mach_vm_remap(task, ref address, size, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE, task, backing.AliasBase, 0,
-                    out _, out _, VM_INHERIT_SHARE) != KERN_SUCCESS)
+            // The source alias must stay this backing's for the whole remap: an access pin makes
+            // its release drain before BeginBackingRelease (HostBackingObject.TryDisposeCore), so
+            // the alias cannot be unmapped and its range reused underneath the remap.
+            if (!backing.TryEnterAccess())
             {
                 return null;
+            }
+
+            try
+            {
+                // Both placements here are kernel-chosen: each waits out an in-flight backing alias
+                // unmap (MacMappedCopyState.WaitForAnonymousPlacementLocked). Only the reservation is
+                // made under the provider gate; the remap (~0.3 s for 18 GiB) then replaces this
+                // owned reservation outside it, as TryMapShared and TryMapReplicaView do.
+                var viewGateEnteredOnce = !Monitor.IsEntered(HostViewRegions.Gate);
+                lock (HostViewRegions.Gate)
+                {
+                    // The wait can outlast a release of this very backing that began before the pin.
+                    if (!MacMappedCopyState.WaitForAnonymousPlacementLocked(viewGateEnteredOnce) ||
+                        backing.IsClosing || backing.IsDisposed ||
+                        mach_vm_map(task, ref address, size, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE, 0, 0, 0,
+                            VM_PROT_NONE, VM_PROT_READ_WRITE, VM_INHERIT_SHARE) != KERN_SUCCESS)
+                    {
+                        return null;
+                    }
+                }
+
+                // copy=FALSE over the caller's own reservation. vm_map_remap extracts the source
+                // before it touches the target, so a refused source leaves the reservation ours.
+                var target = address;
+                var remapped = mach_vm_remap(task, ref target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task, backing.AliasBase, 0,
+                    out _, out _, VM_INHERIT_SHARE);
+                if (remapped != KERN_SUCCESS || target != address)
+                {
+                    Console.Error.WriteLine(
+                        $"[HOSTMEM][ERROR] GPU alias remap over its reservation at 0x{address:X} (0x{size:X} bytes) failed: kern_return={remapped}, target=0x{target:X}.");
+                    if (remapped == KERN_SUCCESS && target != address) mach_vm_deallocate(task, target, size);
+                    mach_vm_deallocate(task, address, size);
+                    return null;
+                }
+            }
+            finally
+            {
+                backing.ExitAccess();
             }
 
             var entrySize = GuestChunkBytes;
@@ -448,9 +488,16 @@ internal sealed unsafe partial class MacHostViews
             }
 
             ulong view = 0;
-            if (entrySize < GuestChunkBytes ||
-                mach_vm_map(task, ref view, GuestChunkBytes, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE | GuestChunkTagFlags, dummy, 0, 0,
-                    VM_PROT_READ_WRITE, VM_PROT_READ_WRITE, VM_INHERIT_SHARE) != KERN_SUCCESS)
+            bool viewMapped;
+            var viewGateHeldOnce = !Monitor.IsEntered(HostViewRegions.Gate);
+            lock (HostViewRegions.Gate)
+            {
+                viewMapped = entrySize >= GuestChunkBytes &&
+                    MacMappedCopyState.WaitForAnonymousPlacementLocked(viewGateHeldOnce) &&
+                    mach_vm_map(task, ref view, GuestChunkBytes, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE | GuestChunkTagFlags, dummy, 0, 0,
+                        VM_PROT_READ_WRITE, VM_PROT_READ_WRITE, VM_INHERIT_SHARE) == KERN_SUCCESS;
+            }
+            if (!viewMapped)
             {
                 mach_port_deallocate(task, dummy);
                 mach_vm_deallocate(task, address, size);

@@ -192,12 +192,19 @@ internal sealed unsafe partial class MacHostViews : IHostGuestMirrorMemory
     }
 
     // An inaccessible, 64 KiB-aligned reservation found from HostAliasStart up, for a fixed mapping over it.
+    // Kernel-chosen, searched up from HostAliasStart where backing aliases live: it waits out an
+    // in-flight alias unmap like every provider placement (MacMappedCopyState.WaitForAnonymousPlacementLocked).
     private static bool TryReserveAboveGuest(uint task, ulong size, out ulong address)
     {
-        address = HostAliasStart;
-        if (mach_vm_map(task, ref address, size, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE, 0, 0, 0,
-                VM_PROT_NONE, VM_PROT_READ_WRITE, VM_INHERIT_SHARE) == KERN_SUCCESS)
-            return true;
+        var viewGateEnteredOnce = !Monitor.IsEntered(HostViewRegions.Gate);
+        lock (HostViewRegions.Gate)
+        {
+            address = HostAliasStart;
+            if (MacMappedCopyState.WaitForAnonymousPlacementLocked(viewGateEnteredOnce) &&
+                mach_vm_map(task, ref address, size, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE, 0, 0, 0,
+                    VM_PROT_NONE, VM_PROT_READ_WRITE, VM_INHERIT_SHARE) == KERN_SUCCESS)
+                return true;
+        }
         address = 0;
         return false;
     }

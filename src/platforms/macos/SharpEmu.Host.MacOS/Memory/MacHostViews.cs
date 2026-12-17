@@ -189,9 +189,11 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
             return false;
         }
 
+        var viewGateEnteredOnce = !Monitor.IsEntered(HostViewRegions.Gate);
         lock (HostViewRegions.Gate)
         {
-            if (MacMappedCopyState.Ledger is { } copyLedger && !copyLedger.CanMakeAnonymousPlacement()) return false;
+            // The new alias is a hinted, kernel-chosen placement like any other.
+            if (!MacMappedCopyState.WaitForAnonymousPlacementLocked(viewGateEnteredOnce)) return false;
             MacMappedCopyState.Ledger?.PreflightBackingPublication();
             if (UseChunkedBacking)
             {

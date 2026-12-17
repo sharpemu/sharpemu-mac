@@ -227,12 +227,14 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
             }
 
             var alignedSize = AlignUp((ulong)size, PageSize);
+            var viewGateEnteredOnce = !Monitor.IsEntered(HostViewRegions.Gate);
 
             lock (Gate)
             lock (HostViewRegions.Gate)
             {
                 var ledger = MacMappedCopyState.Ledger;
-                if ((allocationType & MEM_RESERVE) != 0 && ledger is not null && !ledger.CanMakeAnonymousPlacement()) return null;
+                if ((allocationType & MEM_RESERVE) != 0 &&
+                    !MacMappedCopyState.WaitForAnonymousPlacementLocked(viewGateEnteredOnce)) return null;
                 if (address != null && (allocationType & MEM_RESERVE) != 0 &&
                     ledger is not null && !ledger.BeforeNativeEffect((ulong)address, alignedSize)) return null;
                 // The dormant controlled adapter owns full native extents.
