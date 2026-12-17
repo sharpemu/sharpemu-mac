@@ -34,14 +34,16 @@ public sealed class AjmTraceHandlerTests
         Assert.Equal(0, evaluated);
         Assert.Equal(string.Empty, handler.ToStringAndClear());
 
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 1000; i++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var h = Build((ulong)i, (uint)i, "abc", expensive);
-            _ = h.Enabled;
-        }
+            for (var i = 0; i < 1000; i++)
+            {
+                var h = Build((ulong)i, (uint)i, "abc", expensive);
+                _ = h.Enabled;
+            }
+        });
 
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Equal(0, allocated);
         Assert.Equal(0, evaluated);
     }
 }

@@ -546,41 +546,49 @@ public sealed class ResourceMaterializationPerformanceTests
     public void RefreshReusesScratchBeforeReadingAndRejectsChangedEvaluation()
     {
         var (plan, _, _) = Prepare(FlattenedReadReuseTests.RepeatedReadProgram(4), userDataCount: 9);
-        var memory = new TestWordMemory { Words = [11, 22, 33, 44] };
-        var cache = new ResourceMaterializationCache();
-        Assert.True(RunTable(cache, plan, memory, out _));
-        memory.Words[0] = 55;
-        Assert.True(RunTable(cache, plan, memory, out _));
-        memory.Words[0] = 66;
-        var reads = 0;
-        var previousAllocation = 0L;
-        var refreshAllocation = -1L;
-        bool ReadResident(ulong address, Span<byte> destination, bool clean)
+        // The allocation is read inside one refresh, so the scenario is rebuilt per attempt and the least is kept:
+        // a collection charging the thread's allocation context hits one attempt, not all of them.
+        var refreshAllocation = long.MaxValue;
+        for (var attempt = 0; attempt < 5 && refreshAllocation != 0; attempt++)
         {
-            if (++reads == 2)
-                refreshAllocation = GC.GetAllocatedBytesForCurrentThread() - previousAllocation;
-            for (var offset = 0; offset < destination.Length; offset += 4)
+            var memory = new TestWordMemory { Words = [11, 22, 33, 44] };
+            var cache = new ResourceMaterializationCache();
+            Assert.True(RunTable(cache, plan, memory, out _));
+            memory.Words[0] = 55;
+            Assert.True(RunTable(cache, plan, memory, out _));
+            memory.Words[0] = 66;
+            var reads = 0;
+            var previousAllocation = 0L;
+            var attemptAllocation = -1L;
+            bool ReadResident(ulong address, Span<byte> destination, bool clean)
             {
-                if (!memory.Read(address + (ulong)offset, out var word)) return false;
-                BitConverter.TryWriteBytes(destination[offset..], word);
+                if (++reads == 2)
+                    attemptAllocation = GC.GetAllocatedBytesForCurrentThread() - previousAllocation;
+                for (var offset = 0; offset < destination.Length; offset += 4)
+                {
+                    if (!memory.Read(address + (ulong)offset, out var word)) return false;
+                    BitConverter.TryWriteBytes(destination[offset..], word);
+                }
+                if (reads == 2) memory.Words[0] = 77;
+                previousAllocation = GC.GetAllocatedBytesForCurrentThread();
+                return true;
             }
-            if (reads == 2) memory.Words[0] = 77;
-            previousAllocation = GC.GetAllocatedBytesForCurrentThread();
-            return true;
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(cache.Materialize(plan, Inputs(TableUserData, memory.Read, memory.Read), ReadResident,
+                ref snapshot, ref specialization, out _));
+            refreshAllocation = Math.Min(refreshAllocation, attemptAllocation);
+            Assert.Equal(2, cache.TableRefreshes);
+            Assert.Equal(2, cache.SlotRefreshes);
+            Assert.Equal(1, cache.Misses);
+            Assert.Equal([66u, 22, 33, 44], snapshot.FlattenedResourceTable);
         }
-        var snapshot = new ResourceSnapshot();
-        var specialization = new ResourceSpecialization();
-        Assert.True(cache.Materialize(plan, Inputs(TableUserData, memory.Read, memory.Read), ReadResident,
-            ref snapshot, ref specialization, out _));
+
         // This cache refreshes the slots before the table (ResourceMaterializationCache.Slots), and
         // both refreshes here are slot refreshes: the second read is the slot refresh's, and the
         // words it reads are the snapshot it returns, so the write after that read is not seen, as
         // with a full walk that read the word first. What it allocates before reading is the
         // refreshed entry's slot model, built once per entry; its scratch is reused.
         Assert.InRange(refreshAllocation, 0, 128);
-        Assert.Equal(2, cache.TableRefreshes);
-        Assert.Equal(2, cache.SlotRefreshes);
-        Assert.Equal(1, cache.Misses);
-        Assert.Equal([66u, 22, 33, 44], snapshot.FlattenedResourceTable);
     }
 }

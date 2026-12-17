@@ -6,7 +6,6 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Images;
 
-[Collection(AllocationMeasurementCollection.Name)]
 public sealed class MetadataWriteRangesTests
 {
     [Fact]
@@ -78,7 +77,7 @@ public sealed class MetadataWriteRangesTests
             }
         }
         Read();
-        Assert.Equal(0, AllocationMeasurementCollection.Measure(Read));
+        Assert.Equal(0, AllocationMeasurement.LeastOnCurrentThread(Read));
         Assert.Equal(1000, hits);
     }
 

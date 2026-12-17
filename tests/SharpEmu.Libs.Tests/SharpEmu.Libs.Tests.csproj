@@ -119,4 +119,5 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <ItemGroup><Compile Include="../Shared/RosettaSafeFlushInitializer.cs" Link="Shared/RosettaSafeFlushInitializer.cs" /></ItemGroup>
   <!-- The watchdog-guarded GC stress RosettaSafeFlushTests runs as its own x86-64 process. -->
   <ItemGroup><ProjectReference Include="../SharpEmu.RosettaFlushStress/SharpEmu.RosettaFlushStress.csproj" ReferenceOutputAssembly="false" /></ItemGroup>
+  <ItemGroup><Compile Include="../Shared/AllocationMeasurement.cs" Link="Shared/AllocationMeasurement.cs" /><Using Include="SharpEmu.Tests.Shared" /></ItemGroup>
 </Project>

@@ -468,21 +468,12 @@ public sealed partial class CompiledDeviceAddressRangeTests
         for (var warm = 0; warm < 4; warm++) DeviceAddressRangePlanner.Evaluate(plan, inputs);
         var length = DeviceAddressRangePlanner.EvaluateInterpreted(plan, inputs).Length;
         Assert.Equal(4, length);
-        var start = GC.GetAllocatedBytesForCurrentThread();
-        var array = new DeviceAddressRange[length];
-        var arrayBytes = GC.GetAllocatedBytesForCurrentThread() - start;
-        GC.KeepAlive(array);
+        var arrayBytes = AllocationMeasurement.LeastOnCurrentThread(() => GC.KeepAlive(new DeviceAddressRange[length]));
         long Smallest(Func<DeviceAddressRange[]> evaluate)
         {
-            var smallest = long.MaxValue;
-            for (var attempt = 0; attempt < 5; attempt++)
-            {
-                var before = GC.GetAllocatedBytesForCurrentThread();
-                var result = evaluate();
-                smallest = Math.Min(smallest, GC.GetAllocatedBytesForCurrentThread() - before);
-                Assert.Equal(length, result.Length);
-            }
-
+            var lengthsMatch = true;
+            var smallest = AllocationMeasurement.LeastOnCurrentThread(() => lengthsMatch &= evaluate().Length == length);
+            Assert.True(lengthsMatch);
             return smallest;
         }
 

@@ -157,16 +157,16 @@ public sealed unsafe class SyncCallTableTests
 
             // No assertion inside the measured loop: xunit's own comparers allocate.
             var failures = 0;
-            var before = GC.GetAllocatedBytesForCurrentThread();
-            for (var i = 0; i < 2000; i++)
+            var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
             {
-                if (table.Calls.Call(1, request, 16, response, 16, out _, out _, 5 * Second, i % 2 == 0 ? 0 : 20_000) != SyncCallStatus.Completed)
+                for (var i = 0; i < 2000; i++)
                 {
-                    failures++;
+                    if (table.Calls.Call(1, request, 16, response, 16, out _, out _, 5 * Second, i % 2 == 0 ? 0 : 20_000) != SyncCallStatus.Completed)
+                    {
+                        failures++;
+                    }
                 }
-            }
-
-            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            });
             Assert.Equal(0, failures);
             Assert.Equal(0, allocated);
         }

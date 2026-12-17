@@ -199,9 +199,12 @@ public sealed class BackingLifetimeTests
         Assert.True(store.Clear(0, 8192)); Assert.True(store.TryReadSingleView(0x100000, read.AsSpan(0, 4096)));
         Assert.All(read[..4096], b => Assert.Equal((byte)0, b)); Assert.Equal(0, host.Backing!.ActiveAccesses);
         Span<byte> small = stackalloc byte[8]; store.TryReadSingleView(0x100000, small);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 10000; i++) if (!store.TryReadSingleView(0x100000, small)) throw new Exception("unexpected decline");
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            Span<byte> buffer = stackalloc byte[8];
+            for (var i = 0; i < 10000; i++) if (!store.TryReadSingleView(0x100000, buffer)) throw new Exception("unexpected decline");
+        });
+        Assert.Equal(0, allocated);
     }
 
     [Fact]

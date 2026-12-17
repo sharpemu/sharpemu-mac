@@ -165,23 +165,18 @@ public sealed class DirectMemoryAllocationMapTests
             Allocate(allocations, address, 1);
         // Tiered JIT recompilation can still allocate on this thread during the first measured
         // passes when the machine is busy; storage allocated by the queries would show in every pass.
-        const int passes = 5;
-        var steadyStateAllocation = long.MaxValue;
-        for (var pass = 0; pass < passes; pass++)
+        var matches = 0;
+        var steadyStateAllocation = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var matches = 0;
-            var before = GC.GetAllocatedBytesForCurrentThread();
+            matches = 0;
             for (ulong address = 0; address < 10000; address += 2)
             {
                 if (allocations.ContainsAllocatedRange(address, 1)) matches++;
                 if (allocations.TryFindAllocation(address, false, out _)) matches++;
                 if (allocations.TryFindAvailableRange(address, address + 2, 1, out _, out _)) matches++;
             }
-            var allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - before;
-            Assert.Equal(15000, matches);
-            if (pass != 0)
-                steadyStateAllocation = Math.Min(steadyStateAllocation, allocatedBytes);
-        }
+        });
+        Assert.Equal(15000, matches);
 
         Assert.Equal(0L, steadyStateAllocation);
     }

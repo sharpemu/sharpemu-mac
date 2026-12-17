@@ -197,17 +197,18 @@ public sealed unsafe partial class GuestSpaceOwnerTests
             var previous = GuestThreadExecution.EnterGuestThread(1);
             try
             {
-                var before = GC.GetAllocatedBytesForCurrentThread();
-                using var fault = faultPath ? GpuMemoryAccessProfile.MeasureFault(FaultKind.Write) : default;
                 var succeeded = true;
-                for (var iteration = 0; iteration < 100; iteration++)
-                    // Page watchers reach the host through the derived-protection
-                    // receipt path (PageGuard -> SetDerivedAccess without ordinary
-                    // enrollment). Ordinary protection prepares mapped-copy
-                    // successors and allocates by design.
-                    succeeded &= owner.SetDerivedAccess(address, Page, GuestPageProtection.Read | GuestPageProtection.Write,
-                        HostPageProtection.ReadWrite, ordinaryEnrollment: false);
-                allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+                {
+                    using var fault = faultPath ? GpuMemoryAccessProfile.MeasureFault(FaultKind.Write) : default;
+                    for (var iteration = 0; iteration < 100; iteration++)
+                        // Page watchers reach the host through the derived-protection
+                        // receipt path (PageGuard -> SetDerivedAccess without ordinary
+                        // enrollment). Ordinary protection prepares mapped-copy
+                        // successors and allocates by design.
+                        succeeded &= owner.SetDerivedAccess(address, Page, GuestPageProtection.Read | GuestPageProtection.Write,
+                            HostPageProtection.ReadWrite, ordinaryEnrollment: false);
+                });
                 Assert.True(succeeded);
             }
             finally { GuestThreadExecution.RestoreGuestThread(previous); }

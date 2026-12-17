@@ -224,19 +224,23 @@ public sealed class KernelFileSystemSemanticsTests : IDisposable
         return bytes;
     }
 
-    private static long AllocatedByReads(CpuContext ctx, int fd, ulong buffer, int reads, Action<int, int>? check = null)
-    {
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < reads; index++)
-        {
-            ctx[CpuRegister.Rdi] = unchecked((ulong)fd);
-            ctx[CpuRegister.Rsi] = buffer;
-            ctx[CpuRegister.Rdx] = LargeRead;
-            var result = KernelMemoryCompatExports.KernelReadUnderscore(ctx);
-            check?.Invoke(result, (int)ctx[CpuRegister.Rax]);
-        }
+    // Each round reads the next `reads` chunks, so a measurement of several rounds needs a file of
+    // reads * rounds chunks; `check` runs once per read, which tells the caller how far the file was read.
+    private const int MeasuredReads = 8, MeasuredRounds = 5;
 
-        return GC.GetAllocatedBytesForCurrentThread() - before;
+    private static long AllocatedByReads(CpuContext ctx, int fd, ulong buffer, int reads, Action<int, int>? check = null, int rounds = 1)
+    {
+        return AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var index = 0; index < reads; index++)
+            {
+                ctx[CpuRegister.Rdi] = unchecked((ulong)fd);
+                ctx[CpuRegister.Rsi] = buffer;
+                ctx[CpuRegister.Rdx] = LargeRead;
+                var result = KernelMemoryCompatExports.KernelReadUnderscore(ctx);
+                check?.Invoke(result, (int)ctx[CpuRegister.Rax]);
+            }
+        }, rounds);
     }
 
     // A large read used to allocate its whole length as a staging array (on the LOH past
@@ -244,17 +248,23 @@ public sealed class KernelFileSystemSemanticsTests : IDisposable
     [Fact]
     public void LargeReadsThroughAStagingBufferDoNotAllocateTheirLength()
     {
-        var content = Pattern(LargeRead * 12);
+        var content = Pattern(LargeRead * (2 + MeasuredReads * MeasuredRounds));
         File.WriteAllBytes(Host("staged.bin"), content);
         var fd = OpenOk(Guest("staged.bin"), ORdonly);
-        AllocatedByReads(_ctx, fd, Data, 2, (result, read) => Assert.Equal((0, LargeRead), (result, read)));
+        var consumed = 0;
+        void Check(int result, int read)
+        {
+            consumed++;
+            Assert.Equal((0, LargeRead), (result, read));
+        }
+        AllocatedByReads(_ctx, fd, Data, 2, Check);
 
-        var allocated = AllocatedByReads(_ctx, fd, Data, 8, (result, read) => Assert.Equal((0, LargeRead), (result, read)));
+        var allocated = AllocatedByReads(_ctx, fd, Data, MeasuredReads, Check, MeasuredRounds);
         Assert.True(allocated < LargeRead / 4, $"allocated={allocated}");
 
         var last = new byte[LargeRead];
         Assert.True(_memory.TryRead(Data, last));
-        Assert.Equal(content.AsSpan(LargeRead * 9, LargeRead).ToArray(), last);
+        Assert.Equal(content.AsSpan(LargeRead * (consumed - 1), LargeRead).ToArray(), last);
     }
 
     // Guest memory that hands the range out in place takes the read directly: same bytes,
@@ -262,25 +272,32 @@ public sealed class KernelFileSystemSemanticsTests : IDisposable
     [Fact]
     public void LargeReadsFillGuestMemoryInPlace()
     {
-        var content = Pattern(LargeRead * 12);
+        var chunks = 2 + MeasuredReads * MeasuredRounds;
+        var content = Pattern(LargeRead * chunks);
         File.WriteAllBytes(Host("inplace.bin"), content);
         var fd = OpenOk(Guest("inplace.bin"), ORdonly);
         const ulong buffer = 0x10_0000;
         var memory = new InPlaceMemory(buffer, LargeRead);
         var ctx = new CpuContext(memory, Generation.Gen5) { FsBase = Tls };
-        AllocatedByReads(ctx, fd, buffer, 2, (result, read) => Assert.Equal((0, LargeRead), (result, read)));
+        var consumed = 0;
+        void Check(int result, int read)
+        {
+            consumed++;
+            Assert.Equal((0, LargeRead), (result, read));
+        }
+        AllocatedByReads(ctx, fd, buffer, 2, Check);
 
-        var allocated = AllocatedByReads(ctx, fd, buffer, 8, (result, read) => Assert.Equal((0, LargeRead), (result, read)));
+        var allocated = AllocatedByReads(ctx, fd, buffer, MeasuredReads, Check, MeasuredRounds);
         Assert.True(allocated < LargeRead / 4, $"allocated={allocated}");
-        Assert.Equal(10, memory.InPlaceFills);
+        Assert.Equal(consumed, memory.InPlaceFills);
 
         var last = new byte[LargeRead];
         Assert.True(memory.TryRead(buffer, last));
-        Assert.Equal(content.AsSpan(LargeRead * 9, LargeRead).ToArray(), last);
+        Assert.Equal(content.AsSpan(LargeRead * (consumed - 1), LargeRead).ToArray(), last);
 
-        // The last two chunks, then end of file.
-        AllocatedByReads(ctx, fd, buffer, 1, (result, read) => Assert.Equal((0, LargeRead), (result, read)));
-        AllocatedByReads(ctx, fd, buffer, 1, (result, read) => Assert.Equal((0, LargeRead), (result, read)));
+        // The remaining chunks, then end of file.
+        for (var remaining = chunks - consumed; remaining > 0; remaining--)
+            AllocatedByReads(ctx, fd, buffer, 1, (result, read) => Assert.Equal((0, LargeRead), (result, read)));
         AllocatedByReads(ctx, fd, buffer, 1, (result, read) => Assert.Equal((0, 0), (result, read)));
     }
 

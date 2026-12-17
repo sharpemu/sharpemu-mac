@@ -37,13 +37,9 @@ public sealed class ShaderPipelineCacheAllocationTests(ITestOutputHelper output)
         banks.Shader.Vertex.ExportAddress = vertexAddress;
         banks.Shader.Pixel.Address = pixelAddress;
         var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
-        long Draw()
-        {
-            var before = GC.GetAllocatedBytesForCurrentThread();
+        long Draw() => AllocationMeasurement.LeastOnCurrentThread(() =>
             Assert.True(cache.GetGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface,
-                banks.Context, mappings, pixelActive, depthBound: false, depthAspectBound: false).Available);
-            return GC.GetAllocatedBytesForCurrentThread() - before;
-        }
+                banks.Context, mappings, pixelActive, depthBound: false, depthAspectBound: false).Available));
 
         var perDraw = Enumerable.Range(0, 4).Select(_ => Draw()).ToArray();
         output.WriteLine($"pixel_active={pixelActive} per draw (bytes): {string.Join(' ', perDraw)}");

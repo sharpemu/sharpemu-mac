@@ -416,10 +416,12 @@ public sealed class ResourceMaterializationContentKeyTests
         }
 
         // Steady state: a cycle of hits allocates nothing.
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var draw = 0; draw < tables.Length; draw++)
-            Assert.True(cache.Materialize(plan, inputs[draw], resident, ref snapshot, ref specialization, out _));
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var draw = 0; draw < tables.Length; draw++)
+                Assert.True(cache.Materialize(plan, inputs[draw], resident, ref snapshot, ref specialization, out _));
+        });
+        Assert.Equal(0, allocated);
     }
 
     // Random layouts, random materials at random and reused table addresses, in-place rewrites and

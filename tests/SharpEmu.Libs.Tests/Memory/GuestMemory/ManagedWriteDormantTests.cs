@@ -32,18 +32,15 @@ public sealed unsafe class ManagedWriteDormantTests
             Assert.True(mapping.Store.TryWritePairSingleView(mapping.Address + 128, eight, mapping.Address + 256, packet));
         }
 
-        var allocated = long.MaxValue; var allSucceeded = true;
-        for (var round = 0; round < 5 && allocated != 0; round++)
+        var allSucceeded = true;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var before = GC.GetAllocatedBytesForCurrentThread();
             for (var i = 0; i < 10000; i++)
             {
                 allSucceeded &= mapping.Store.TryWriteSingleView(mapping.Address + 64, eight);
                 allSucceeded &= mapping.Store.TryWritePairSingleView(mapping.Address + 128, eight, mapping.Address + 256, packet);
             }
-
-            allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
-        }
+        });
 
         Assert.True(allSucceeded); Assert.Equal(0, allocated);
         Assert.False(writers.IsObserved);

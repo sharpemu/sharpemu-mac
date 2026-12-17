@@ -6,7 +6,6 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Memory.GuestMemory;
 
-[Collection(AllocationMeasurementCollection.Name)]
 public sealed class ViewRecordTreeTests
 {
     [Fact]
@@ -102,7 +101,7 @@ public sealed class ViewRecordTreeTests
             tree.Remove(new ViewRecord(address, 1, 0, SharpEmu.HLE.Host.HostPageProtection.ReadWrite));
         for (ulong address = 2; address <= 10000; address += 2)
             Assert.Equal(address - 1, tree.FindAtOrBelow(address).Address);
-        var allocated = AllocationMeasurementCollection.Measure(() =>
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
             for (ulong address = 1; address < 10000; address++)
             {

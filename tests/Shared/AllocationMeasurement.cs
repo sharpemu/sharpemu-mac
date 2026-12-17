@@ -3,7 +3,7 @@
 
 using System.Runtime.ExceptionServices;
 
-namespace SharpEmu.Libs.Tests;
+namespace SharpEmu.Tests.Shared;
 
 internal static class AllocationMeasurement
 {

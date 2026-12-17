@@ -255,11 +255,16 @@ public sealed class IndirectArgumentWindowTests
     {
         static long Allocated(int records)
         {
-            var window = new IndirectArgumentWindow(new RecordingCommandStreamHost());
-            var before = GC.GetAllocatedBytesForCurrentThread();
-            for (var record = 0; record < records; record++) Assert.Null(window.Fetch(Region + (ulong)record * 20, 20));
-            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-            Assert.Equal(records, window.WorkerReads.Length);
+            // One fresh window per round, created outside the measured part.
+            const int rounds = 5;
+            var windows = Enumerable.Range(0, rounds).Select(_ => new IndirectArgumentWindow(new RecordingCommandStreamHost())).ToArray();
+            var next = 0;
+            var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+            {
+                var window = windows[next++];
+                for (var record = 0; record < records; record++) Assert.Null(window.Fetch(Region + (ulong)record * 20, 20));
+            }, rounds);
+            for (var index = 0; index < next; index++) Assert.Equal(records, windows[index].WorkerReads.Length);
             return allocated;
         }
 
@@ -314,14 +319,24 @@ public sealed class IndirectArgumentWindowTests
     public void OutOfOrderInsertsKeepWorkerMembershipAndGrowPublicationStorageLinearly()
     {
         const int records = 1024;
-        var host = new RecordingCommandStreamHost();
-        var window = new IndirectArgumentWindow(host);
-        for (int i = 0; i < 32; i++) window.Fetch(Region + (uint)(2 * i + 1) * 32, 20);
-        var captured = window.WorkerReads;
-        var saved = captured.ToArray();
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = records - 1; i >= 0; i--) window.Fetch(Region + (uint)(2 * i) * 32, 20);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // One prepared window per round; the first one is checked afterwards.
+        const int rounds = 5;
+        var prepared = Enumerable.Range(0, rounds).Select(_ =>
+        {
+            var preparedWindow = new IndirectArgumentWindow(new RecordingCommandStreamHost());
+            for (int i = 0; i < 32; i++) preparedWindow.Fetch(Region + (uint)(2 * i + 1) * 32, 20);
+            var preparedReads = preparedWindow.WorkerReads;
+            return (Window: preparedWindow, Captured: preparedReads, Saved: preparedReads.ToArray());
+        }).ToArray();
+        var window = prepared[0].Window;
+        var captured = prepared[0].Captured;
+        var saved = prepared[0].Saved;
+        var next = 0;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            var roundWindow = prepared[next++].Window;
+            for (int i = records - 1; i >= 0; i--) roundWindow.Fetch(Region + (uint)(2 * i) * 32, 20);
+        }, rounds);
         Assert.True(allocated < records * 384L, $"Allocated {allocated} bytes for {records} inserts.");
         Assert.Equal(saved, captured);
         var current = window.WorkerReads;

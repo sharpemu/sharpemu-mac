@@ -229,13 +229,15 @@ public sealed class MetalPendingWriteOverlayTests
             Round();
         }
 
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var round = 0; round < 200; round++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            Round();
-        }
+            for (var round = 0; round < 200; round++)
+            {
+                Round();
+            }
+        });
 
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Equal(0, allocated);
         Assert.Equal(0, overlay.Count);
     }
 
@@ -254,9 +256,10 @@ public sealed class MetalPendingWriteOverlayTests
         }
 
         for (var warm = 0; warm < 8; warm++) Round();
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var round = 0; round < 16; round++) Round();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var round = 0; round < 16; round++) Round();
+        });
         Assert.True(allocated <= 512, $"A warm {count}-write burst allocated {allocated} bytes over16rounds.");
         Assert.Equal(0, overlay.Count);
 

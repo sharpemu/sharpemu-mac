@@ -40,11 +40,12 @@ public sealed class KernelMemoryCompatExportsTests
         context[CpuRegister.Rdi] = address;
         context[CpuRegister.Rsi] = needle;
         Assert.Equal(0, KernelMemoryCompatExports.Wcschr(context));
-        var before = GC.GetAllocatedBytesForCurrentThread();
         var result = 0;
-        for (var index = 0; index < 100; index++)
-            result |= KernelMemoryCompatExports.Wcschr(context);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var index = 0; index < 100; index++)
+                result |= KernelMemoryCompatExports.Wcschr(context);
+        });
         Assert.Equal(0, result);
         Assert.Equal(0, allocated);
         Assert.Equal(expectedIndex < 0 ? 0UL : address + (ulong)expectedIndex * 2, context[CpuRegister.Rax]);

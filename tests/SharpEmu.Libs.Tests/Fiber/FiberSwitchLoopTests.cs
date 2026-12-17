@@ -186,11 +186,13 @@ public sealed class FiberSwitchLoopTests : IDisposable
 
         for (var i = 0; i < 2000; i++) SwitchOnce(i);
         const int count = 20000;
-        var allocated = GC.GetAllocatedBytesForCurrentThread();
-        var start = System.Diagnostics.Stopwatch.GetTimestamp();
-        for (var i = 0; i < count; i++) SwitchOnce(i);
-        var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start);
-        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        var elapsed = TimeSpan.Zero;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            for (var i = 0; i < count; i++) SwitchOnce(i);
+            elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+        });
         Console.WriteLine($"Fiber switches: bytes/call={allocated / (double)count:F1}, us/call={elapsed.TotalMicroseconds / count:F3}");
         // Previously 912 bytes per switch with tracing disabled. Keep room for
         // continuation storage, but do not format names or discarded traces.

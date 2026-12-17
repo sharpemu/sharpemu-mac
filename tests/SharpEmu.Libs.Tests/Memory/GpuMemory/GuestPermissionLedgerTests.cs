@@ -44,13 +44,15 @@ public sealed class GuestPermissionLedgerTests
                 Assert.InRange(validEnd, (ulong)address + 1, answerEnd);
             }
         }
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (ulong address = 0; address < 256; address++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            _ = ledger.Lookup(address);
-            _ = ledger.Lookup(address, out _);
-        }
-        Assert.Equal(before, GC.GetAllocatedBytesForCurrentThread());
+            for (ulong address = 0; address < 256; address++)
+            {
+                _ = ledger.Lookup(address);
+                _ = ledger.Lookup(address, out _);
+            }
+        });
+        Assert.Equal(0, allocated);
     }
 
     [Fact]

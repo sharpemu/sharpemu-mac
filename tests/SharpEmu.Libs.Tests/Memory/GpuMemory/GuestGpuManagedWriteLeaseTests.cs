@@ -109,10 +109,11 @@ public sealed class GuestGpuManagedWriteLeaseTests
             {
                 for (var warm = 0; warm < 16; warm++)
                     using (memory.BeginManagedWrite(0x20000, 8)) { }
-                var before = GC.GetAllocatedBytesForCurrentThread();
-                for (var write = 0; write < 256; write++)
-                    using (memory.BeginManagedWrite(0x20000, 8)) { }
-                return GC.GetAllocatedBytesForCurrentThread() - before;
+                return AllocationMeasurement.LeastOnCurrentThread(() =>
+                {
+                    for (var write = 0; write < 256; write++)
+                        using (memory.BeginManagedWrite(0x20000, 8)) { }
+                });
             }
             finally
             {

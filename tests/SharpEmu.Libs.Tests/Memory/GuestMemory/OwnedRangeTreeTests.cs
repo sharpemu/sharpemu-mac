@@ -6,7 +6,6 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Memory.GuestMemory;
 
-[Collection(AllocationMeasurementCollection.Name)]
 public sealed class OwnedRangeTreeTests
 {
     [Theory]
@@ -49,7 +48,7 @@ public sealed class OwnedRangeTreeTests
             tree.Remove(new OwnedRange(address, 1, RangeKind.Backed));
         for (ulong address = 2; address <= 10000; address += 2)
             Assert.Equal(address - 1, tree.FindAtOrBelow(address).Address);
-        var allocated = AllocationMeasurementCollection.Measure(() =>
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
             for (ulong address = 1; address < 10000; address++)
             {
