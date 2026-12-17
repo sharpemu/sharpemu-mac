@@ -175,6 +175,146 @@ public sealed class HostChildProcessTests
         Assert.Equal(5, child.ExitCode);
     }
 
+    private static readonly TimeSpan PipeTimeout = TimeSpan.FromSeconds(60);
+
+    // The GUI's emulator and log-stream children: stdout and stderr read line by line while the child runs, and an
+    // exit notification that needs no polling (WhenExited).
+    [Fact]
+    public async Task PipedOutputIsReadWhileTheChildRunsAndItsExitIsReported()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var gate = Path.Combine(Path.GetTempPath(), $"sharpemu-pipe-gate-{Guid.NewGuid():N}");
+        using var child = HostChildProcess.Start(new HostChildProcessStartInfo("/bin/sh",
+            ["-c", $"echo first; echo oops >&2; while [ ! -e '{gate}' ]; do sleep 0.05; done; echo last; exit 4"])
+        {
+            PipeOutput = true,
+        });
+        using var stdout = new StreamReader(child.StandardOutput!);
+        using var stderr = new StreamReader(child.StandardError!);
+        try
+        {
+            Assert.Equal("first", await stdout.ReadLineAsync().WaitAsync(PipeTimeout));
+            Assert.Equal("oops", await stderr.ReadLineAsync().WaitAsync(PipeTimeout));
+            var exit = child.WhenExited();
+            Assert.False(exit.IsCompleted);
+
+            File.WriteAllText(gate, "");
+            Assert.Equal(4, await exit.WaitAsync(PipeTimeout));
+            Assert.Equal("last", (await stdout.ReadToEndAsync().WaitAsync(PipeTimeout)).Trim());
+            Assert.Equal("", await stderr.ReadToEndAsync().WaitAsync(PipeTimeout));
+            Assert.True(child.HasExited);
+            Assert.Equal(4, child.ExitCode);
+        }
+        finally
+        {
+            child.Kill();
+            File.Delete(gate);
+        }
+    }
+
+    // The documented choice: as with Process's redirected streams, a descendant left holding the pipes keeps them
+    // from end-of-file, and the exit is reported without waiting for it.
+    [Fact]
+    public async Task TheExitIsReportedWhileADescendantStillHoldsThePipes()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var child = HostChildProcess.Start(new HostChildProcessStartInfo("/bin/sh", ["-c", "sleep 60 & echo $!; exit 3"])
+        {
+            PipeOutput = true,
+        });
+        using var stdout = new StreamReader(child.StandardOutput!);
+        child.StandardError!.Dispose();
+        var grandchild = int.Parse((await stdout.ReadLineAsync().WaitAsync(PipeTimeout))!.Trim());
+        try
+        {
+            Assert.Equal(3, await child.WhenExited().WaitAsync(PipeTimeout));
+            var rest = stdout.ReadToEndAsync();
+            await Task.Delay(300);
+            Assert.False(rest.IsCompleted, "end-of-file arrived while the descendant still held stdout");
+
+            Assert.Equal(0, kill(grandchild, 9));
+            Assert.Equal("", await rest.WaitAsync(PipeTimeout));
+        }
+        finally
+        {
+            _ = kill(grandchild, 9);
+        }
+    }
+
+    // The exit watch and the other reapers (HasExited, Kill) share one status: whichever takes it completes the watch.
+    [Fact]
+    public async Task WhenExitedCompletesForAChildAlreadyReapedOrKilledMeanwhile()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        using var quick = HostChildProcess.Start(new HostChildProcessStartInfo("/bin/sh", ["-c", "exit 6"]));
+        Assert.True(quick.WaitForExit(PipeTimeout));
+        Assert.Equal(6, await quick.WhenExited().WaitAsync(PipeTimeout));
+
+        using var sleeper = HostChildProcess.Start(new HostChildProcessStartInfo("/bin/sleep", ["60"]));
+        var exit = sleeper.WhenExited();
+        await Task.Delay(200);
+        Assert.False(exit.IsCompleted);
+        sleeper.Kill();
+        Assert.Equal(128 + 9, await exit.WaitAsync(PipeTimeout));
+        Assert.Same(exit, sleeper.WhenExited());
+        Assert.Equal(128 + 9, sleeper.ExitCode);
+    }
+
+    // Process.Start throws DirectoryNotFoundException for a missing working directory; posix_spawn's chdir action
+    // fails with ENOENT, which read as if the program were missing.
+    [Fact]
+    public void AMissingWorkingDirectoryIsReportedAsSuch()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        var missing = Path.Combine(Path.GetTempPath(), $"sharpemu-no-such-dir-{Guid.NewGuid():N}");
+        var error = Assert.Throws<DirectoryNotFoundException>(() =>
+            HostChildProcess.Start(new HostChildProcessStartInfo("/usr/bin/true") { WorkingDirectory = missing }));
+        Assert.Contains(missing, error.Message);
+
+        // A refused start with pipes closes both ends of both pipes (two descriptors each would leak otherwise; the
+        // margin is for other tests opening files meanwhile).
+        var before = Directory.GetFileSystemEntries("/dev/fd").Length;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            Assert.Throws<DirectoryNotFoundException>(() => HostChildProcess.Start(
+                new HostChildProcessStartInfo("/usr/bin/true") { WorkingDirectory = missing, PipeOutput = true }));
+        }
+
+        var grown = Directory.GetFileSystemEntries("/dev/fd").Length - before;
+        Assert.True(grown < 50, $"{grown} descriptors more after 100 refused starts with pipes");
+    }
+
+    // As Process.Start: a relative program path is resolved against this process's directory, not the child's.
+    [Fact]
+    public void ARelativeProgramPathIsThisProcesssNotTheWorkingDirectorys()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var directory = Directory.CreateTempSubdirectory("sharpemu-child-relative").FullName;
+        try
+        {
+            var relative = Path.GetRelativePath(Environment.CurrentDirectory, "/bin/sh");
+            Assert.Contains('/', relative);
+            var result = HostChildProcess.Run(new HostChildProcessStartInfo(relative, ["-c", "echo ran"])
+            {
+                CaptureOutput = true,
+                WorkingDirectory = directory,
+            }, TimeSpan.FromSeconds(60));
+            Assert.True(result.Completed);
+            Assert.Equal("ran", result.Output.Trim());
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void PipedAndCapturedOutputCannotBeCombined()
+    {
+        Assert.Throws<ArgumentException>(() => HostChildProcess.Start(
+            new HostChildProcessStartInfo("/usr/bin/true") { PipeOutput = true, CaptureOutput = true }));
+    }
+
     private static bool IsGoneSoon(int pid)
     {
         var clock = Stopwatch.StartNew();
