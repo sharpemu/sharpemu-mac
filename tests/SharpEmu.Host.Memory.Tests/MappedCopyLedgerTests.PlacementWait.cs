@@ -109,9 +109,19 @@ public sealed unsafe partial class MappedCopyLedgerTests
         var completed = false;
         var waiter = new PlacementWaiter(state, () => completed);
         AwaitPlacementWaiters(state, 1);
-        lock (state.Gate) state.Ledger.CompleteBackingAliasRelease(state.Backing, true);
-        // Woken by the first outcome, it must go back to waiting for the second.
-        AwaitPlacementWaiters(state, 1);
+        long entries;
+        lock (state.Gate) { entries = state.Ledger.AnonymousPlacementWaitEntries; state.Ledger.CompleteBackingAliasRelease(state.Backing, true); }
+        // Woken by the first outcome, it must enter the wait again for the second: observed by
+        // a new wait entry with the waiter inside the wait, not by timing.
+        var reentered = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            lock (state.Gate)
+                if (state.Ledger.AnonymousPlacementWaitEntries > entries && state.Ledger.AnonymousPlacementWaiters == 1) break;
+            if (waiter.Join(TimeSpan.Zero)) Assert.Fail("placement was admitted with another alias release still in flight");
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(reentered) > PlacementDeadlock) Assert.Fail("the woken placement never waited again");
+            Thread.Sleep(1);
+        }
         Assert.False(waiter.Join(TimeSpan.Zero), "placement was admitted with another alias release still in flight");
         lock (state.Gate) { completed = true; state.Ledger.CompleteBackingAliasRelease(other.Backing, true); }
         if (!waiter.Join(PlacementDeadlock)) Assert.Fail("placement waiter deadlocked after both alias releases completed");
@@ -173,6 +183,71 @@ public sealed unsafe partial class MappedCopyLedgerTests
             state.Ledger.CompleteBackingAliasRelease(state.Backing, true);
         }
         if (!waiter.Join(PlacementDeadlock)) Assert.Fail("placement waiter deadlocked after the stalled release completed");
+        Assert.True(waiter.Admitted);
+        Assert.True(waiter.CompletedAtAdmission);
+    }
+
+    // The stall report must not depend on how a wait slice ends: unrelated releases completing
+    // faster than the report interval (each PulseAll wakes the waiter) must not hide one that
+    // never completes.
+    [Fact]
+    public void ALeakedAliasReleaseIsReportedWhileUnrelatedReleasesKeepCompleting()
+    {
+        using var state = new State(); using var other = new State();
+        state.Backing.CloseAccess();
+        typeof(HostMappedCopyLedger).GetField("stallReportInterval", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(state.Ledger, TimeSpan.FromMilliseconds(40));
+        lock (state.Gate) Assert.True(state.Ledger.BeginBackingRelease(state.Backing)); // never completed: the leak
+        var reports = new List<(TimeSpan Waited, int InFlight)>();
+        var completed = false;
+        var waiter = new PlacementWaiter(state, () => completed, (waited, inFlight) => reports.Add((waited, inFlight)));
+        AwaitPlacementWaiters(state, 1);
+        var stop = 0; var unrelated = 0; Exception? churnError = null;
+        var churn = new Thread(() =>
+        {
+            try
+            {
+                // Fresh backing objects over the other State's pinned bytes, released one after another.
+                while (Volatile.Read(ref stop) == 0)
+                {
+                    var backing = new HostBackingObject(other.Backing.AliasBase, State.Page * 2, State.Page, _ => new(HostBackingReleaseStatus.Released));
+                    lock (state.Gate) state.Ledger.RegisterBacking(backing);
+                    backing.CloseAccess();
+                    lock (state.Gate) Assert.True(state.Ledger.BeginBackingRelease(backing));
+                    lock (state.Gate) state.Ledger.CompleteBackingAliasRelease(backing, true); // PulseAll
+                    Interlocked.Increment(ref unrelated);
+                    GcSafePoint.Poll();
+                    Thread.Sleep(2);
+                }
+            }
+            catch (Exception error) { churnError = error; }
+        }) { IsBackground = true, Name = "unrelated-releases" };
+        churn.Start();
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            while (true)
+            {
+                lock (state.Gate) if (reports.Count >= 3) break;
+                if (churnError is not null) throw new InvalidOperationException("unrelated releases failed", churnError);
+                if (System.Diagnostics.Stopwatch.GetElapsedTime(started) > PlacementDeadlock)
+                    Assert.Fail($"{reports.Count} stall report(s) in {PlacementDeadlock} while {Volatile.Read(ref unrelated)} unrelated releases completed");
+                Thread.Sleep(5);
+            }
+        }
+        finally { Volatile.Write(ref stop, 1); if (!churn.Join(PlacementDeadlock)) Assert.Fail("unrelated release thread did not stop"); }
+        Assert.Null(churnError);
+        Assert.True(Volatile.Read(ref unrelated) >= reports.Count, "the unrelated releases did not run between the reports");
+        Assert.False(waiter.Join(TimeSpan.Zero), "a placement stopped waiting while a release was still in flight");
+        lock (state.Gate)
+        {
+            Assert.All(reports, report => Assert.Equal(1, report.InFlight));
+            for (var index = 1; index < reports.Count; index++) Assert.True(reports[index].Waited > reports[index - 1].Waited);
+            Assert.Equal(0, state.Ledger.AnonymousPlacementRefusals);
+            completed = true;
+            state.Ledger.CompleteBackingAliasRelease(state.Backing, true);
+        }
+        if (!waiter.Join(PlacementDeadlock)) Assert.Fail("placement waiter deadlocked after the leaked release completed");
         Assert.True(waiter.Admitted);
         Assert.True(waiter.CompletedAtAdmission);
     }

@@ -44,6 +44,7 @@ public sealed unsafe partial class HostMappedCopyLedger
     private long anonymousPlacementRefusals;
     private long anonymousPlacementWaits;
     private int placementWaiters;
+    private long placementWaitEntries;
     // Default 5 s; a test control seam (reflection) may shorten it. Not a deadline.
     private TimeSpan stallReportInterval = TimeSpan.FromSeconds(5);
     // Bumped under Gate after each change an ordinary write identity is captured from:
@@ -103,16 +104,17 @@ public sealed unsafe partial class HostMappedCopyLedger
     // recursion level, which would open an outer holder's critical section, so a nested
     // holder is refused instead of waiting. Every refusal is counted.
     //
-    // The wait has no deadline: an outcome is one munmap away. It is never silent, though: each
-    // StallReportInterval without an outcome calls stillWaiting(waited, in-flight count) under
-    // Gate at waits 1, 2, 4, 8 ... and keeps waiting, so a leaked in-flight count shows up as a
-    // repeated loud report instead of a quiet hang (and is never turned into a refusal).
+    // The wait has no deadline: an outcome is one munmap away. It is never silent, though: once
+    // it has lasted stallReportInterval x 1, 2, 4, 8 ... with a release still pending (however
+    // often other outcomes woke it) it calls stillWaiting(waited, in-flight count) under Gate
+    // and keeps waiting, so a leaked in-flight count shows up as a repeated loud report instead
+    // of a quiet hang (and is never turned into a refusal).
     public bool WaitForAnonymousPlacement(bool gateEnteredOnce, out AnonymousPlacementRefusal refusal,
         Action<TimeSpan, int>? stillWaiting = null)
     {
         RequireGate();
-        long stalls = 0;
         var started = 0L;
+        var nextReport = stallReportInterval;
         while (!unknownAlias && aliasEffectsInFlight != 0)
         {
             if (!gateEnteredOnce)
@@ -122,12 +124,18 @@ public sealed unsafe partial class HostMappedCopyLedger
                 return false;
             }
             if (started == 0) { started = System.Diagnostics.Stopwatch.GetTimestamp(); anonymousPlacementWaits++; }
-            placementWaiters++;
-            bool signalled;
-            try { signalled = Monitor.Wait(gate, stallReportInterval); }
+            // Elapsed time since this wait began decides a report, not how a slice ended: other
+            // releases completing (each PulseAll) must not hide one that never completes.
+            var slice = nextReport - System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            placementWaiters++; placementWaitEntries++;
+            try { Monitor.Wait(gate, slice > TimeSpan.Zero ? slice : TimeSpan.Zero); }
             finally { placementWaiters--; }
-            if (!signalled && !unknownAlias && aliasEffectsInFlight != 0 && (++stalls & (stalls - 1)) == 0)
-                stillWaiting?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(started), aliasEffectsInFlight);
+            var waited = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            if (!unknownAlias && aliasEffectsInFlight != 0 && waited >= nextReport)
+            {
+                stillWaiting?.Invoke(waited, aliasEffectsInFlight);
+                while (nextReport <= waited) nextReport += nextReport; // interval x 1, 2, 4, 8 ...
+            }
         }
         if (unknownAlias)
         {
@@ -144,6 +152,9 @@ public sealed unsafe partial class HostMappedCopyLedger
 
     /// <summary>Threads inside WaitForAnonymousPlacement's wait right now (read under Gate: each has released it).</summary>
     public int AnonymousPlacementWaiters { get { RequireGate(); return placementWaiters; } }
+
+    /// <summary>Entries into that wait (a woken placement that waits again enters again), read under Gate.</summary>
+    public long AnonymousPlacementWaitEntries { get { RequireGate(); return placementWaitEntries; } }
 
     /// <summary>Placements that had to wait for an alias outcome, read under Gate.</summary>
     public long AnonymousPlacementWaits { get { RequireGate(); return anonymousPlacementWaits; } }

@@ -241,13 +241,21 @@ internal static partial class MacAliasReleasePlacementWorker
             catch (Exception error) { disposeError = error; }
         }) { IsBackground = true, Name = "source-release" };
         dispose.Start();
-        // Unguarded, the source releases at once (its Begin needs the gate the creation released in
-        // its wait); guarded, its drain waits for the creation's access pin. Give it the chance.
-        var sourceGone = dispose.Join(TimeSpan.FromSeconds(2));
+        // Handshake, not timing: the release has closed the source (bounded, loud).
+        var closing = Stopwatch.StartNew();
+        while (!source.IsClosing)
+        {
+            if (closing.Elapsed > Deadlock) Assert.Fail("the source release never closed the source");
+            Thread.Sleep(1);
+        }
+        // Guarded, the waiting creation holds an access pin, so the release is stuck in its drain
+        // until the creation returns. Unguarded (no pin), nothing holds it: it runs to the end and
+        // the source alias range is free for someone else's memory.
+        var sourceGone = source.ActiveAccesses == 0;
         nint marker = 0;
         if (sourceGone)
         {
-            // Someone else's memory now sits where the source alias was.
+            if (!dispose.Join(Deadlock)) Assert.Fail("an unpinned source release did not finish");
             marker = mmap((nint)sourceBase, (nuint)sourceSize, 3 /* RW */, 0x1012 /* MAP_ANON|MAP_FIXED|MAP_PRIVATE */, -1, 0);
             Assert.Equal((nint)sourceBase, marker);
             ((byte*)marker)[0] = 0x5A;
