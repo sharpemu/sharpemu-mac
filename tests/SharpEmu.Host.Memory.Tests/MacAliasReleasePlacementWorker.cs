@@ -55,6 +55,9 @@ internal static partial class MacAliasReleasePlacementWorker
     // alias), and start one placement of each kind. None may return until Complete.
     private static unsafe void HeldRelease(IHostViewMemory views, HostMappedCopyLedger ledger)
     {
+        // A live chunked backing to make a GPU alias of (a kernel-chosen remap) during the release.
+        Assert.True(views.TryCreateBacking(16UL << 20, out var gpuSource, out _));
+        Assert.True(gpuSource!.ChunkBytes > 0 && gpuSource.CreateGpuAlias is not null, "the GPU alias needs a chunked backing");
         Assert.True(views.TryCreateBacking(64UL << 20, out var backing, out _));
         backing!.CloseAccess();
         lock (HostViewRegions.Gate) Assert.True(ledger.BeginBackingRelease(backing));
@@ -75,11 +78,24 @@ internal static partial class MacAliasReleasePlacementWorker
             Assert.True((bool)factory.Invoke(HostMemoryAuthority.Current, args)!, "owned allocation failed");
             return (ulong)args[3]!.GetType().GetProperty("Address", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(args[3])!;
         });
-        Waiter[] all = [alloc, reserve, create, owned];
+        var shared = StartWaiter("shared-region", () =>
+        {
+            Assert.True(((IHostGuestMirrorMemory)views).TryCreateSharedRegion(page, out var region), "shared region failed");
+            return region!.Address;
+        });
+        var gpuAlias = StartWaiter("gpu-alias", () =>
+        {
+            var alias = gpuSource.CreateGpuAlias!(gpuSource);
+            Assert.True(alias is not null, "GPU alias failed");
+            return alias!.Base;
+        });
+        Waiter[] all = [alloc, reserve, create, owned, shared, gpuAlias];
 
         Thread.Sleep(500);
-        foreach (var waiter in all)
-            Assert.False(waiter.Done, $"{waiter.Name} returned 0x{waiter.Address:X} ({waiter.Error?.Message}) while the alias release was in flight");
+        var early = all.Where(static waiter => waiter.Done).Select(waiter =>
+            $"{waiter.Name} returned 0x{waiter.Address:X} ({waiter.Error?.Message})" +
+            (waiter.Address - backing.AliasBase < backing.NativeAliasSize ? " inside the alias still recorded" : "")).ToArray();
+        Assert.True(early.Length == 0, "while the alias release was in flight: " + string.Join("; ", early));
         lock (HostViewRegions.Gate)
         {
             Assert.True(ledger.IsInternalAliasAddress(backing.AliasBase));
@@ -96,7 +112,7 @@ internal static partial class MacAliasReleasePlacementWorker
         lock (HostViewRegions.Gate) Assert.Equal(0, ledger.AnonymousPlacementRefusals);
         Assert.True(HostMemory.Free((void*)alloc.Address, 0, HostMemory.MEM_RELEASE));
         Assert.True(HostMemory.Free((void*)reserve.Address, 0, HostMemory.MEM_RELEASE));
-        Console.WriteLine($"held-release alloc=0x{alloc.Address:X} reserve=0x{reserve.Address:X} backing=0x{create.Address:X} owned=0x{owned.Address:X} old_alias=0x{backing.AliasBase:X}");
+        Console.WriteLine($"held-release alloc=0x{alloc.Address:X} reserve=0x{reserve.Address:X} backing=0x{create.Address:X} owned=0x{owned.Address:X} shared=0x{shared.Address:X} gpu_alias=0x{gpuAlias.Address:X} old_alias=0x{backing.AliasBase:X}");
     }
 
     // A caller already holding the provider gate cannot wait (Monitor.Wait would open its
@@ -215,6 +231,7 @@ public sealed class MacAliasReleasePlacementTests(ITestOutputHelper output)
         var host = Path.Combine(runtime.Parent!.Parent!.Parent!.FullName, "dotnet");
         var start = new ProcessStartInfo(host) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
         start.ArgumentList.Add(typeof(MacAliasReleasePlacementTests).Assembly.Location); start.ArgumentList.Add("--mac-alias-release-placement=" + scenario);
+        start.Environment.Remove("SHARPEMU_GUEST_BACKING"); // the default chunked backing (GPU alias case)
         using var worker = Process.Start(start)!;
         var stdout = worker.StandardOutput.ReadToEndAsync(); var stderr = worker.StandardError.ReadToEndAsync();
         try

@@ -433,10 +433,18 @@ internal sealed unsafe partial class MacHostViews
             var task = mach_task_self();
             var size = backing.NativeAliasSize;
             ulong address = 0;
-            if (mach_vm_remap(task, ref address, size, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE, task, backing.AliasBase, 0,
-                    out _, out _, VM_INHERIT_SHARE) != KERN_SUCCESS)
+            // Both placements here are kernel-chosen: each waits out an in-flight backing alias
+            // unmap (MacMappedCopyState.WaitForAnonymousPlacementLocked). The remap holds the
+            // provider gate for its duration (~0.3 s for 18 GiB, once per GPU memory setup).
+            var viewGateEnteredOnce = !Monitor.IsEntered(HostViewRegions.Gate);
+            lock (HostViewRegions.Gate)
             {
-                return null;
+                if (!MacMappedCopyState.WaitForAnonymousPlacementLocked(viewGateEnteredOnce) ||
+                    mach_vm_remap(task, ref address, size, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE, task, backing.AliasBase, 0,
+                        out _, out _, VM_INHERIT_SHARE) != KERN_SUCCESS)
+                {
+                    return null;
+                }
             }
 
             var entrySize = GuestChunkBytes;
@@ -448,9 +456,15 @@ internal sealed unsafe partial class MacHostViews
             }
 
             ulong view = 0;
-            if (entrySize < GuestChunkBytes ||
-                mach_vm_map(task, ref view, GuestChunkBytes, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE | GuestChunkTagFlags, dummy, 0, 0,
-                    VM_PROT_READ_WRITE, VM_PROT_READ_WRITE, VM_INHERIT_SHARE) != KERN_SUCCESS)
+            bool viewMapped;
+            lock (HostViewRegions.Gate)
+            {
+                viewMapped = entrySize >= GuestChunkBytes &&
+                    MacMappedCopyState.WaitForAnonymousPlacementLocked(viewGateEnteredOnce) &&
+                    mach_vm_map(task, ref view, GuestChunkBytes, GuestChunkBytes - 1, VM_FLAGS_ANYWHERE | GuestChunkTagFlags, dummy, 0, 0,
+                        VM_PROT_READ_WRITE, VM_PROT_READ_WRITE, VM_INHERIT_SHARE) == KERN_SUCCESS;
+            }
+            if (!viewMapped)
             {
                 mach_port_deallocate(task, dummy);
                 mach_vm_deallocate(task, address, size);
