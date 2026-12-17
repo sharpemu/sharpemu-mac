@@ -55,22 +55,24 @@ public sealed class MipLevelLayoutsTests
         var warm = new MipLevelLayouts();
         warm.SetPrefix(values);
         warm[15] = values[15];
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var repeat = 0; repeat < 128; repeat++)
+        var individual = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var chain = new MipLevelLayouts();
-            for (var i = 0; i < values.Length; i++) chain[i] = values[i];
-            GC.KeepAlive(chain);
-        }
-        var individual = GC.GetAllocatedBytesForCurrentThread() - before;
-        before = GC.GetAllocatedBytesForCurrentThread();
-        for (var repeat = 0; repeat < 128; repeat++)
+            for (var repeat = 0; repeat < 128; repeat++)
+            {
+                var chain = new MipLevelLayouts();
+                for (var i = 0; i < values.Length; i++) chain[i] = values[i];
+                GC.KeepAlive(chain);
+            }
+        });
+        var bulk = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var chain = new MipLevelLayouts();
-            chain.SetPrefix(values);
-            GC.KeepAlive(chain);
-        }
-        var bulk = GC.GetAllocatedBytesForCurrentThread() - before;
+            for (var repeat = 0; repeat < 128; repeat++)
+            {
+                var chain = new MipLevelLayouts();
+                chain.SetPrefix(values);
+                GC.KeepAlive(chain);
+            }
+        });
         Assert.True(bulk * 6 < individual, $"Bulk={bulk}, individual={individual} bytes.");
     }
 }

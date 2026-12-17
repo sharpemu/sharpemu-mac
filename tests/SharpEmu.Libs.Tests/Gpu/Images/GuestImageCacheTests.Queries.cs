@@ -80,28 +80,8 @@ public sealed partial class GuestImageCacheTests
     }
 
     // Use a dedicated thread so test-runner work cannot enter the allocation sample.
-    private static long MeasureImageQueryAllocations(Action query)
-    {
-        long allocated = -1;
-        Exception? failure = null;
-        var thread = new Thread(() =>
-        {
-            try
-            {
-                for (var warmup = 0; warmup < 100; warmup++) query();
-                allocated = 0;
-                for (var iteration = 0; iteration < 1000; iteration++)
-                {
-                    var before = GC.GetAllocatedBytesForCurrentThread();
-                    query();
-                    allocated += GC.GetAllocatedBytesForCurrentThread() - before;
-                }
-            }
-            catch (Exception exception) { failure = exception; }
-        }) { IsBackground = true };
-        thread.Start();
-        Assert.True(thread.Join(TimeSpan.FromSeconds(30)));
-        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
-        return allocated;
-    }
+    private static long MeasureImageQueryAllocations(Action query) =>
+        AllocationMeasurement.SteadyState(
+            () => { for (var warmup = 0; warmup < 100; warmup++) query(); },
+            () => { for (var iteration = 0; iteration < 1000; iteration++) query(); });
 }

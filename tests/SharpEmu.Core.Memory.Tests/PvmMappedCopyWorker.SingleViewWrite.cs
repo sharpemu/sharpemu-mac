@@ -90,9 +90,11 @@ internal static partial class PvmMappedCopyWorker
         Assert.Equal(payload, readBack);
 
         for (var i = 0; i < 10000; i++) Assert.True(pvm.TryWrite(address + 128, payload));
-        var before = GC.GetAllocatedBytesForCurrentThread(); var allSucceeded = true;
-        for (var i = 0; i < 10000; i++) allSucceeded &= pvm.TryWrite(address + 128, payload);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allSucceeded = true;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var i = 0; i < 10000; i++) allSucceeded &= pvm.TryWrite(address + 128, payload);
+        });
         Assert.True(allSucceeded);
         Assert.Equal(0, allocated);
         Assert.Equal(0, Count(ledger, "active"));

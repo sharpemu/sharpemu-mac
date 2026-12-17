@@ -239,13 +239,11 @@ public sealed unsafe class ManagedWriteIntervalTests
         for (var i = 0; i < 10000; i++) Assert.True(state.Views.TryWriteBacking(State.Address, bytes));
         // A per-write allocation shows in every round; a one-off runtime allocation (tiering,
         // lazy runtime state) on a loaded runner lands in one round at most.
-        var allocated = long.MaxValue; var allSucceeded = true;
-        for (var round = 0; round < 5 && allocated != 0; round++)
+        var allSucceeded = true;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var before = GC.GetAllocatedBytesForCurrentThread();
             for (var i = 0; i < 10000; i++) allSucceeded &= state.Views.TryWriteBacking(State.Address, bytes);
-            allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
-        }
+        });
         Assert.True(allSucceeded); Assert.Equal(0, allocated); Assert.Equal(0, Count(ledger, "active"));
     }
 
@@ -263,13 +261,11 @@ public sealed unsafe class ManagedWriteIntervalTests
         // The least of several rounds: a collection started by a parallel test charges this thread's unused
         // allocation context to its counter, and a one-off runtime allocation (tiered recompilation) can land here
         // too (4504 bytes seen once on CI); either lands in one round, while a write path that allocates shows in all.
-        var allocated = long.MaxValue; var allSucceeded = true;
-        for (var round = 0; round < 5 && allocated != 0; round++)
+        var allSucceeded = true;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var before = GC.GetAllocatedBytesForCurrentThread();
             for (var i = 0; i < 10000; i++) allSucceeded &= state.Views.TryWriteSingleView(State.Address, bytes);
-            allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
-        }
+        });
 
         Assert.True(allSucceeded); Assert.Equal(0, allocated);
         // No admission, identity, slot, history or counter: the ledger is exactly as enrolled.
@@ -294,9 +290,11 @@ public sealed unsafe class ManagedWriteIntervalTests
         Assert.False(state.Views.TryWriteSingleView(State.Address + State.Page - 2, bytes));
         Assert.Equal(begun + 1, Count(ledger, "begun")); Assert.Equal(0, Count(ledger, "aborted"));
         for (var i = 0; i < 10000; i++) Assert.True(state.Views.TryWriteSingleView(State.Address, bytes));
-        var before = GC.GetAllocatedBytesForCurrentThread(); var allSucceeded = true;
-        for (var i = 0; i < 10000; i++) allSucceeded &= state.Views.TryWriteSingleView(State.Address, bytes);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allSucceeded = true;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var i = 0; i < 10000; i++) allSucceeded &= state.Views.TryWriteSingleView(State.Address, bytes);
+        });
         Assert.True(allSucceeded); Assert.Equal(0, allocated);
         Assert.Equal(0, Count(ledger, "active")); Assert.Equal(0, Count(ledger, "aborted"));
     }

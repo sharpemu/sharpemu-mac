@@ -203,14 +203,14 @@ public sealed class PthreadCondClockWaitTests
         using var condition = new Condition(address, 4);
         var gate = GetConditionGate(address + 0x200);
         var waiters = new List<IGuestThreadBlockWaiter>(waiterCount);
-        long beforeCallbacks = 0, firstReleaseBytes = 0, repeatedReleaseBytes = 0;
+        long beforeCallbacks = 0, firstReleaseBytes = 0, repeatedReleaseBytes = long.MaxValue;
         var releases = 0;
         void BeginSample() => beforeCallbacks = GC.GetAllocatedBytesForCurrentThread();
         void EndSample()
         {
             var bytes = GC.GetAllocatedBytesForCurrentThread() - beforeCallbacks;
             if (releases++ == 0) firstReleaseBytes = bytes;
-            else repeatedReleaseBytes += bytes;
+            else repeatedReleaseBytes = Math.Min(repeatedReleaseBytes, bytes);
         }
 
         GuestClockHold.Pause();

@@ -316,14 +316,11 @@ public sealed class CompiledCallRecordRangeTests
             CallRecordPlanner.AddRecordRanges(plan, 0, 0x1000, inputs, 0, ranges);
         }
 
-        var smallest = long.MaxValue;
-        for (var attempt = 0; attempt < 5; attempt++)
+        var smallest = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
             ranges.Clear();
-            var before = GC.GetAllocatedBytesForCurrentThread();
             CallRecordPlanner.AddRecordRanges(plan, 0, 0x1000, inputs, 0, ranges);
-            smallest = Math.Min(smallest, GC.GetAllocatedBytesForCurrentThread() - before);
-        }
+        });
 
         Assert.Equal(0, smallest);
         Assert.Equal(3, ranges.Count);

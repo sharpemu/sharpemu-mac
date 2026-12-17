@@ -759,9 +759,8 @@ public sealed partial class GuestImageCacheTests
 
         var store = address + 0x5000;
         Assert.False(harness.ImageStore.MarkCpuWrite(store + 0x800, 8));
-        var allocated = GC.GetAllocatedBytesForCurrentThread();
-        Assert.False(harness.ImageStore.MarkCpuWrite(store, 8));
-        Assert.Equal(allocated, GC.GetAllocatedBytesForCurrentThread());
+        Assert.Equal(0, AllocationMeasurement.LeastOnCurrentThread(
+            () => Assert.False(harness.ImageStore.MarkCpuWrite(store, 8))));
         harness.Write(store, Bytes(0u, 0u));
         harness.Finish();
 

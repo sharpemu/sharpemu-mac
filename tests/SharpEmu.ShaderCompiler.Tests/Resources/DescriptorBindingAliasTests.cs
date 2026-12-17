@@ -248,9 +248,7 @@ public sealed class DescriptorBindingAliasTests
         var descriptors = new uint[16][];
         for (var index = 0; index < descriptors.Length; index++) descriptors[index] = [(uint)index, 1, 2, 3, 4, 5, 6, 7];
         _ = DescriptorBindingAliases.Group(descriptors, descriptors.Length);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        _ = DescriptorBindingAliases.Group(descriptors, descriptors.Length);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() => _ = DescriptorBindingAliases.Group(descriptors, descriptors.Length));
         // Without the reuse this grew a dictionary through five sizes: several kilobytes.
         Assert.True(allocated <= 64, $"allocated {allocated} bytes");
     }

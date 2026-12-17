@@ -88,14 +88,16 @@ public sealed unsafe class NativeFaultTraceTests
             invocation = GuestImageWriteTracker.RecordNativeImageFaultEntry(10, address, 2, address, 1, 6, 0x1234);
             GuestImageWriteTracker.RecordNativeImageFaultResult(false, invocation);
             GuestImageWriteTracker.RecordNativeFaultDisposition(invocation, false, 5, 1);
-            var before = GC.GetAllocatedBytesForCurrentThread();
-            for (var i = 0; i < 100; i++)
+            var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
             {
-                invocation = GuestImageWriteTracker.RecordNativeImageFaultEntry(10, address, 2, address, 1, 6, 0x1234);
-                GuestImageWriteTracker.RecordNativeImageFaultResult(false, invocation);
-                GuestImageWriteTracker.RecordNativeFaultDisposition(invocation, false, 5, 1);
-            }
-            Assert.Equal(before, GC.GetAllocatedBytesForCurrentThread());
+                for (var i = 0; i < 100; i++)
+                {
+                    invocation = GuestImageWriteTracker.RecordNativeImageFaultEntry(10, address, 2, address, 1, 6, 0x1234);
+                    GuestImageWriteTracker.RecordNativeImageFaultResult(false, invocation);
+                    GuestImageWriteTracker.RecordNativeFaultDisposition(invocation, false, 5, 1);
+                }
+            });
+            Assert.Equal(0, allocated);
         }
         finally
         {

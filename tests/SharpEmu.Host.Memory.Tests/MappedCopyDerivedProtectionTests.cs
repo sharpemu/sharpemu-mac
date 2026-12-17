@@ -119,18 +119,15 @@ public sealed unsafe partial class MappedCopyProtectionTests
             // Least of several rounds: a one-off runtime allocation (tiered recompilation
             // on a busy machine) lands in one round only, while storage the helpers
             // allocate shows in every round.
-            var least = long.MaxValue;
-            for (var round = 0; round < 5 && least != 0; round++)
+            var least = AllocationMeasurement.LeastOnCurrentThread(() =>
             {
-                var before = GC.GetAllocatedBytesForCurrentThread();
                 for (var index = 0; index < 1000; index++)
                 {
                     if (!state.Ledger.BeginDerivedProtection(State.Address, State.Size, RW, HostPageProtection.ReadOnly, out var receipt))
                         throw new InvalidOperationException("Unexpected refusal during scalar allocation control.");
                     state.Ledger.CompleteDerivedProtection(receipt, true);
                 }
-                least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
-            }
+            });
             Assert.Equal(0, least);
         }
         // Ordinary helper invocation only, not actual signal/provider/JIT closure proof.

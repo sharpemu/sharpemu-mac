@@ -43,9 +43,10 @@ public sealed class RenderScratchPoolTests
     {
         var pool = new RenderScratchPool<uint>();
         for (var i = 0; i < 100; i++) pool.Return(pool.Rent(31));
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 1000; i++) pool.Return(pool.Rent(31));
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Equal(0, AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var i = 0; i < 1000; i++) pool.Return(pool.Rent(31));
+        }));
     }
 
     [Fact]

@@ -7,7 +7,6 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Images;
 
-[Collection(AllocationMeasurementCollection.Name)]
 public sealed class ImageQueryResultsTests
 {
     [Theory]
@@ -46,7 +45,7 @@ public sealed class ImageQueryResultsTests
             });
         Assert.Equal(0, allocated);
         Assert.Equal((ulong)(count * (count - 1) / 2) * 1000, sum);
-        allocated = AllocationMeasurementCollection.Measure(() =>
+        allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
             sum = 0;
             for (var iteration = 0; iteration < 1000; iteration++) sum += Sum(count);

@@ -22,16 +22,17 @@ public sealed class ColorTargetMemoTests
         }
 
         ulong sum = 0;
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var repeat = 0; repeat < 128; repeat++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            foreach (var words in targets)
+            for (var repeat = 0; repeat < 128; repeat++)
             {
-                var result = ImageRequestBuilders.ColorTarget(words, 0xFFFF, 0, true)!.Value;
-                sum += result.Request.Description.MipLayout[0].Size;
+                foreach (var words in targets)
+                {
+                    var result = ImageRequestBuilders.ColorTarget(words, 0xFFFF, 0, true)!.Value;
+                    sum += result.Request.Description.MipLayout[0].Size;
+                }
             }
-        }
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        });
         Assert.True(sum > 0);
         Assert.True(allocated <= 512, $"Warm equivalent targets allocated {allocated} bytes.");
     }
@@ -50,16 +51,16 @@ public sealed class ColorTargetMemoTests
         }
 
         ulong sum = 0;
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var repeat = 0; repeat < 32; repeat++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            foreach (var words in targets)
+            for (var repeat = 0; repeat < 32; repeat++)
             {
-                sum += ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description.MipLayout[0].Size;
+                foreach (var words in targets)
+                {
+                    sum += ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description.MipLayout[0].Size;
+                }
             }
-        }
-
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        });
         Assert.True(sum > 0);
         Assert.True(allocated <= 512, $"Eighteen warm targets {stride:X} bytes apart allocated {allocated} bytes.");
     }

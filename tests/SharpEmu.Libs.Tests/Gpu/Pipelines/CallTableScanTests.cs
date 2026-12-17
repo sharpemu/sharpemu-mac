@@ -389,12 +389,10 @@ public sealed class CallTableScanTests
         var functions = new ShaderFunctionCache(guest.ReadBytes);
         Read(Mode.Off, caller, access, snapshot, guest, functions, null);
         Read(Mode.On, caller, access, snapshot, guest, functions, null);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        Read(Mode.Off, caller, access, snapshot, guest, functions, null);
-        var original = GC.GetAllocatedBytesForCurrentThread() - before;
-        before = GC.GetAllocatedBytesForCurrentThread();
-        Read(Mode.On, caller, access, snapshot, guest, functions, null);
-        var scanned = GC.GetAllocatedBytesForCurrentThread() - before;
+        var original = AllocationMeasurement.LeastOnCurrentThread(
+            () => Read(Mode.Off, caller, access, snapshot, guest, functions, null));
+        var scanned = AllocationMeasurement.LeastOnCurrentThread(
+            () => Read(Mode.On, caller, access, snapshot, guest, functions, null));
         Assert.True(scanned * 4 < original, $"scanned {scanned} bytes, original {original}");
 
         var reads = new Dictionary<ulong, int>();

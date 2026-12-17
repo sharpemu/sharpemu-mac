@@ -71,9 +71,7 @@ public sealed unsafe partial class MetalDccMaterializationTests
         var request = rig.Request(ImageRole.Texture);
         rig.Cache.FindImage(ref request);
 
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        rig.Cache.FindImage(ref request);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() => rig.Cache.FindImage(ref request));
 
         Assert.Equal(0, allocated);
         Assert.Equal(0, rig.Backing.MetadataBytesRead);

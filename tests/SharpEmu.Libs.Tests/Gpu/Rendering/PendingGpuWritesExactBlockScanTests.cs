@@ -8,7 +8,6 @@ using Xunit;
 namespace SharpEmu.Libs.Tests.Gpu.Rendering;
 
 // The visited-entry counters are process-wide.
-[Collection(AllocationMeasurementCollection.Name)]
 public sealed class PendingGpuWritesExactBlockScanTests
 {
     [Fact]

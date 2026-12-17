@@ -851,10 +851,12 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         presenter.Run(() =>
         {
             Assert.True(host.ValidateWorkerReads(reads));
-            var before = GC.GetAllocatedBytesForCurrentThread();
-            for (var index = 0; index < 100; index++)
-                Assert.True(host.ValidateWorkerReads(reads));
-            Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+            var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+            {
+                for (var index = 0; index < 100; index++)
+                    Assert.True(host.ValidateWorkerReads(reads));
+            });
+            Assert.Equal(0, allocated);
             bytes[^1]++;
             Assert.True(harness.Memory.TryWrite(address, bytes));
             Assert.False(host.ValidateWorkerReads(reads));

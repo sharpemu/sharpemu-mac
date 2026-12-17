@@ -137,12 +137,14 @@ public sealed class HleDispatchTimingTests
         {
             var warm = HleDispatchTiming.Begin(0); HleDispatchTiming.NameCurrent("warm"); warm.Complete(1);
         }
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < 10000; index++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var scope = HleDispatchTiming.Begin(index); HleDispatchTiming.NameCurrent("warm"); scope.Complete(index + 1);
-        }
-        Assert.Equal(before, GC.GetAllocatedBytesForCurrentThread());
+            for (var index = 0; index < 10000; index++)
+            {
+                var scope = HleDispatchTiming.Begin(index); HleDispatchTiming.NameCurrent("warm"); scope.Complete(index + 1);
+            }
+        });
+        Assert.Equal(0, allocated);
     }
 
     [Fact]

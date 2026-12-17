@@ -247,21 +247,28 @@ public sealed unsafe class GuestViewTableTests
         using var table = NewTable(capacity: 128);
         for (var view = 0; view < Views; view++)
             table.Map(Base + (ulong)view * Stride, Block, (ulong)view * 2 * Block, HostPageProtection.ReadWrite);
-        var translator = new GuestMirrorTranslator(table.Region.Address, table.Region.Size, MirrorBase, MirrorBytes)
-        {
-            CountCacheAccesses = true,
-        };
+        // Each measured round gets its own translator, so every round starts with an empty cache and misses.
+        const int Rounds = 5;
+        var translators = new GuestMirrorTranslator[Rounds];
+        for (var round = 0; round < Rounds; round++)
+            translators[round] = new GuestMirrorTranslator(table.Region.Address, table.Region.Size, MirrorBase, MirrorBytes)
+            {
+                CountCacheAccesses = true,
+            };
 
         // The thread's first translation sets up its thread-static storage: not a miss's cost.
         _ = new GuestMirrorTranslator(table.Region.Address, table.Region.Size, MirrorBase, MirrorBytes).TryTranslate(Base, 8, out _);
         // Measure the translator only. xUnit's successful value assertions allocate too;
         // keep every result check, but run it after the allocation sample.
-        Span<bool> translated = stackalloc bool[Views];
-        Span<ulong> mirrors = stackalloc ulong[Views];
-        var allocated = GC.GetAllocatedBytesForCurrentThread();
-        for (var view = 0; view < Views; view++)
-            translated[view] = translator.TryTranslate(Base + (ulong)view * Stride + 0x40, 8, out mirrors[view]);
-        var translationBytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        var translated = new bool[Views];
+        var mirrors = new ulong[Views];
+        var used = 0;
+        var translationBytes = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            var translator = translators[used++];
+            for (var view = 0; view < Views; view++)
+                translated[view] = translator.TryTranslate(Base + (ulong)view * Stride + 0x40, 8, out mirrors[view]);
+        }, Rounds);
 
         Assert.Equal(0, translationBytes);
         for (var view = 0; view < Views; view++)
@@ -269,11 +276,15 @@ public sealed unsafe class GuestViewTableTests
             Assert.True(translated[view]);
             Assert.Equal(MirrorBase + (ulong)view * 2 * Block + 0x40, mirrors[view]);
         }
-        Assert.Equal(Views, translator.CacheMisses);
-        for (var view = 0; view < Views; view++)
-            Assert.True(translator.TryTranslate(Base + (ulong)view * Stride + 0x80, 8, out _));
-        Assert.Equal(Views, translator.CacheMisses);
-        Assert.Equal(Views, translator.CacheHits);
+        for (var round = 0; round < used; round++)
+        {
+            var translator = translators[round];
+            Assert.Equal(Views, translator.CacheMisses);
+            for (var view = 0; view < Views; view++)
+                Assert.True(translator.TryTranslate(Base + (ulong)view * Stride + 0x80, 8, out _));
+            Assert.Equal(Views, translator.CacheMisses);
+            Assert.Equal(Views, translator.CacheHits);
+        }
     }
 
     [Fact]

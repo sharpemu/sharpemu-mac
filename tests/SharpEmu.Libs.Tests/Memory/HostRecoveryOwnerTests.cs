@@ -159,15 +159,19 @@ public sealed class HostRecoveryOwnerTests
         Assert.False(closed.TryAcquireWritePin(Base, HostRecoveryAccess.Write, 1, 7, out _));
         Assert.True(owner.TryAcquireWritePin(Base, HostRecoveryAccess.Write, 1, 7, out var warm));
         Assert.True(owner.Release(warm));
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var acquired = owner.TryAcquireWritePin(Base + 1, HostRecoveryAccess.Write, 2, 7, out var pin);
-        var released = owner.Release(pin);
-        var declined = closed.TryAcquireWritePin(Base, HostRecoveryAccess.Write, 2, 7, out _);
-        var after = GC.GetAllocatedBytesForCurrentThread();
-        Assert.True(acquired);
-        Assert.True(released);
-        Assert.False(declined);
-        Assert.Equal(before, after);
+        var acquired = false;
+        var released = false;
+        var declined = true;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            acquired = owner.TryAcquireWritePin(Base + 1, HostRecoveryAccess.Write, 2, 7, out var pin);
+            released = owner.Release(pin);
+            declined = closed.TryAcquireWritePin(Base, HostRecoveryAccess.Write, 2, 7, out _);
+            Assert.True(acquired);
+            Assert.True(released);
+            Assert.False(declined);
+        });
+        Assert.Equal(0, allocated);
     }
 
     [Fact]

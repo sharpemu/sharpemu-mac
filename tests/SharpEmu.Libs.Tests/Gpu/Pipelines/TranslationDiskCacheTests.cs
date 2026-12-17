@@ -88,9 +88,9 @@ public sealed class TranslationDiskCacheTests : IDisposable
         TranslationDiskCache.Store(Key('H'), new VulkanCompiledGuestShader(payload));
         Assert.NotNull(TranslationDiskCache.TryLoad(Key('H'), _backend));
 
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var loaded = TranslationDiskCache.TryLoad(Key('H'), _backend);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        IGuestCompiledShader? loaded = null;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(
+            () => loaded = TranslationDiskCache.TryLoad(Key('H'), _backend));
 
         Assert.Equal(payload, loaded!.Payload);
         // The entry (random bytes do not compress) and the payload: about two payloads.
