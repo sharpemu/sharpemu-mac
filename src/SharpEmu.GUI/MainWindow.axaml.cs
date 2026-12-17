@@ -531,23 +531,9 @@ public partial class MainWindow : Window
         _gamepadTimer.Start();
 
 
-        GithubButton.Click += (_, _) =>
-        {
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = ProjectLinks.RepositoryUrl,
-                UseShellExecute = true
-            });
-        };
+        GithubButton.Click += (_, _) => OpenLink(ProjectLinks.RepositoryUrl);
 
-        DiscordButton.Click += (_, _) =>
-        {
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "https://discord.com/invite/zdTuUU9Uwn",
-                UseShellExecute = true
-            });
-        };
+        DiscordButton.Click += (_, _) => OpenLink("https://discord.com/invite/zdTuUU9Uwn");
 
         LatestCommitHashText.Click += (_, _) =>
         {
@@ -556,12 +542,23 @@ public partial class MainWindow : Window
                 return;
             }
 
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = ProjectLinks.CommitUrl(_latestCommitSha),
-                UseShellExecute = true
-            });
+            OpenLink(ProjectLinks.CommitUrl(_latestCommitSha));
         };
+    }
+
+    private static void OpenLink(string url)
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            _ = MacShellOpen.Open(url);
+            return;
+        }
+
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = url,
+            UseShellExecute = true
+        });
     }
 
     private void ScheduleSettingsSave()
@@ -2647,9 +2644,15 @@ public partial class MainWindow : Window
             }
             else if (Path.GetDirectoryName(game.Path) is { } directory)
             {
+                if (OperatingSystem.IsMacOS())
+                {
+                    _ = MacShellOpen.Open(directory);
+                    return;
+                }
+
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = OperatingSystem.IsMacOS() ? "open" : "xdg-open",
+                    FileName = "xdg-open",
                     Arguments = $"\"{directory}\"",
                     UseShellExecute = false,
                 });

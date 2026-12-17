@@ -334,9 +334,15 @@ public partial class MainWindow
         try
         {
             Directory.CreateDirectory(path);
+            if (OperatingSystem.IsMacOS())
+            {
+                _ = MacShellOpen.Open(path);
+                return;
+            }
+
             Process.Start(new ProcessStartInfo
             {
-                FileName = OperatingSystem.IsWindows() ? "explorer.exe" : OperatingSystem.IsMacOS() ? "open" : "xdg-open",
+                FileName = OperatingSystem.IsWindows() ? "explorer.exe" : "xdg-open",
                 Arguments = $"\"{path}\"",
                 UseShellExecute = false,
             });

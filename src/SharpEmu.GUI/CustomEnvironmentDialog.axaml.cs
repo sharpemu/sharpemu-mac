@@ -58,9 +58,16 @@ public partial class CustomEnvironmentDialog : SheetView
 
     private static void OpenDocumentation()
     {
+        var url = ProjectLinks.DocumentUrl("docs/sharpemu-gui-undocumented-env-vars.md");
+        if (OperatingSystem.IsMacOS())
+        {
+            _ = MacShellOpen.Open(url);
+            return;
+        }
+
         Process.Start(new ProcessStartInfo
         {
-            FileName = ProjectLinks.DocumentUrl("docs/sharpemu-gui-undocumented-env-vars.md"),
+            FileName = url,
             UseShellExecute = true,
         });
     }

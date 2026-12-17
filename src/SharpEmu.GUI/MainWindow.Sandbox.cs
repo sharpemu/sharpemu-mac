@@ -126,27 +126,21 @@ public partial class MainWindow
 
         try
         {
-            var startInfo = new System.Diagnostics.ProcessStartInfo(_emulatorExePath)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                WorkingDirectory = Path.GetDirectoryName(_emulatorExePath) ?? Environment.CurrentDirectory,
-            };
-            startInfo.ArgumentList.Add(SandboxCleanupArgument);
-            using var process = System.Diagnostics.Process.Start(startInfo);
-            if (process is null)
-            {
-                return 1;
-            }
-
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-            process.WaitForExit();
-            output.Write(stdout.Result);
-            output.Write(stderr.Result);
-            return process.ExitCode;
+            // macOS only (Windows cleans up in this process). posix_spawn (HostChildProcess), not Process.Start: this
+            // GUI may be the x86-64 process, where a fork under Rosetta can freeze it against the GC. Same group and
+            // working directory as Process.Start gave it.
+            using var child = SharpEmu.GpuRemote.HostChildProcess.Start(
+                new SharpEmu.GpuRemote.HostChildProcessStartInfo(_emulatorExePath, [SandboxCleanupArgument])
+                {
+                    CaptureOutput = true,
+                    SeparateStandardError = true,
+                    OwnProcessGroup = false,
+                    WorkingDirectory = Path.GetDirectoryName(_emulatorExePath) ?? Environment.CurrentDirectory,
+                });
+            child.WaitForExit();
+            output.Write(child.ReadOutput());
+            output.Write(child.ReadError());
+            return child.ExitCode;
         }
         catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {

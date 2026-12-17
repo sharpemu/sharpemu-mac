@@ -265,9 +265,15 @@ public partial class GamePatchesDialog : SheetView
         try
         {
             Directory.CreateDirectory(_repository.DirectoryPath);
+            if (OperatingSystem.IsMacOS())
+            {
+                _ = MacShellOpen.Open(_repository.DirectoryPath);
+                return;
+            }
+
             var start = new ProcessStartInfo
             {
-                FileName = OperatingSystem.IsWindows() ? "explorer.exe" : OperatingSystem.IsMacOS() ? "open" : "xdg-open",
+                FileName = OperatingSystem.IsWindows() ? "explorer.exe" : "xdg-open",
                 UseShellExecute = false,
             };
             start.ArgumentList.Add(_repository.DirectoryPath);

@@ -23,7 +23,9 @@ namespace SharpEmu.GpuRemote;
 ///
 /// <para>Hygiene: <c>POSIX_SPAWN_CLOEXEC_DEFAULT</c> closes every descriptor except stdin,
 /// stdout and stderr (the guest-memory backing descriptors of the emulator must not leak into
-/// the child), every signal starts at its default disposition and unblocked, and the child
+/// the child), every signal this process handles starts at its default disposition while an
+/// ignored one stays ignored, the child gets the calling thread's signal mask (as a
+/// Process.Start child does; HostChildProcess.SpawnUnmanaged), and the child
 /// stays in this process group so the GUI's Stop, which signals the group, takes it down too.
 /// The environment is passed through, plus a gen0 budget for the host's GC (EnvironmentBlock).</para>
 /// </remarks>

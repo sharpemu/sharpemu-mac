@@ -4,6 +4,7 @@
 using System.Collections;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 
 namespace SharpEmu.GpuRemote;
@@ -37,6 +38,13 @@ public sealed class HostChildProcessStartInfo
     /// </summary>
     public bool SeparateStandardError { get; init; }
 
+    /// <summary>
+    /// The child's stdout and stderr each go to a pipe the caller reads while it runs, from
+    /// <see cref="HostChildProcess.StandardOutput"/> and <see cref="HostChildProcess.StandardError"/>; its stdin
+    /// stays this process's, as with Process.Start without redirected input. Not with <see cref="CaptureOutput"/>.
+    /// </summary>
+    public bool PipeOutput { get; init; }
+
     /// <summary>The child's working directory; null keeps this process's.</summary>
     public string? WorkingDirectory { get; init; }
 
@@ -60,9 +68,11 @@ public sealed record HostChildProcessResult(bool Completed, int ExitCode, string
 /// <remarks>
 /// <para>.NET 10's <see cref="Process"/> starts children with <c>fork</c> + <c>execve</c> on macOS. Under Rosetta the
 /// GC's process-wide barrier (FlushProcessWriteBuffers, <c>thread_get_state</c> on every thread) can stall for
-/// good and freeze the process; <see cref="RosettaSafeFlush"/> is the fix for that. A <c>fork</c> in a busy
-/// process makes the stall more likely (dotnet/runtime#89272, #133797), so the x86-64 emulator does not fork:
-/// <c>posix_spawn</c> does not. Other systems keep <see cref="Process"/>.</para>
+/// good and freeze the process (<see cref="RosettaSafeFlush"/> replaces it), and a thread suspension that overlaps
+/// a <c>fork</c> freezes it too, with or without that replacement (dotnet/runtime#89272, #133797). RosettaSafeFlush's
+/// fork guard makes every fork wait for the suspensions it makes, but the runtime suspends threads in other
+/// places as well, so the x86-64 emulator does not fork at all where it can avoid it: <c>posix_spawn</c> does not
+/// fork, and runs no atfork handlers. Other systems keep <see cref="Process"/>.</para>
 ///
 /// <para>On macOS the child starts as Process.Start starts it: a signal this process handles is at its default, an
 /// ignored one stays ignored, and the calling thread's signal mask is kept. It gets no descriptor of this process
@@ -70,6 +80,11 @@ public sealed record HostChildProcessResult(bool Completed, int ExitCode, string
 /// goes to a file, so no descendant left holding it can keep a caller waiting. The runtime only reaps children it
 /// started itself: a child started here is reaped by <see cref="WaitForExit(TimeSpan?)"/> or
 /// <see cref="HasExited"/>, so wait for every child that is started.</para>
+///
+/// <para>With <see cref="HostChildProcessStartInfo.PipeOutput"/> the pipes behave as Process's redirected streams:
+/// they reach end-of-file once every holder of their write ends has closed them, so a descendant the child left
+/// running (outside a process group the caller kills) keeps them open after the child exited. Nothing here waits for
+/// that end-of-file: <see cref="WhenExited"/> completes when the child itself exits.</para>
 /// </remarks>
 public sealed class HostChildProcess : IDisposable
 {
@@ -86,6 +101,7 @@ public sealed class HostChildProcess : IDisposable
     private readonly object _reapLock = new();
     private int _exitCode;
     private volatile bool _reaped;
+    private TaskCompletionSource<int>? _exitWatch;
 
     private HostChildProcess(int id, string? outputPath, string? errorPath, bool ownProcessGroup)
     {
@@ -110,9 +126,24 @@ public sealed class HostChildProcess : IDisposable
 
     public int Id { get; }
 
+    /// <summary>
+    /// The read end of the child's stdout pipe with <see cref="HostChildProcessStartInfo.PipeOutput"/>, otherwise
+    /// null. The caller owns it: read it to end-of-file and dispose it; <see cref="Dispose"/> leaves it open.
+    /// </summary>
+    public Stream? StandardOutput { get; private init; }
+
+    /// <summary>As <see cref="StandardOutput"/>, for the child's stderr.</summary>
+    public Stream? StandardError { get; private init; }
+
     /// <summary>Starts the child. A start the system refuses (missing file, sandbox) throws <see cref="Win32Exception"/>.</summary>
+    /// <exception cref="DirectoryNotFoundException">The <see cref="HostChildProcessStartInfo.WorkingDirectory"/> does not exist.</exception>
     public static HostChildProcess Start(HostChildProcessStartInfo startInfo)
     {
+        if (startInfo.PipeOutput && startInfo.CaptureOutput)
+        {
+            throw new ArgumentException("PipeOutput and CaptureOutput cannot be combined.", nameof(startInfo));
+        }
+
         if (!OperatingSystem.IsMacOS())
         {
             return StartWithProcess(startInfo);
@@ -120,18 +151,103 @@ public sealed class HostChildProcess : IDisposable
 
         string? outputPath = null;
         string? errorPath = null;
+        AnonymousPipeServerStream? stdout = null;
+        AnonymousPipeServerStream? stderr = null;
         try
         {
             outputPath = startInfo.CaptureOutput ? Path.GetTempFileName() : null;
             errorPath = startInfo.CaptureOutput && startInfo.SeparateStandardError ? Path.GetTempFileName() : null;
-            var pid = Spawn(startInfo, EnvironmentBlock(startInfo.EnvironmentChanges), outputPath, errorPath);
-            return new HostChildProcess(pid, outputPath, errorPath, startInfo.OwnProcessGroup);
+            (int, int)? pipes = null;
+            if (startInfo.PipeOutput)
+            {
+                // Both ends are close-on-exec (HandleInheritability.None) and the spawn closes every descriptor it is
+                // not given (POSIX_SPAWN_CLOEXEC_DEFAULT), so no other child inherits them. It dup2s the write ends
+                // onto this child's 1 and 2, which clears the flag there alone. (macOS has no pipe2: a fork racing
+                // the pipe's creation could still inherit it, which posix_spawn never does.)
+                stdout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+                stderr = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+                pipes = ((int)stdout.ClientSafePipeHandle.DangerousGetHandle(), (int)stderr.ClientSafePipeHandle.DangerousGetHandle());
+            }
+
+            var pid = Spawn(startInfo, EnvironmentBlock(startInfo.EnvironmentChanges), outputPath, errorPath, pipes);
+            // The child holds the write ends now; ours would keep the pipes from ever reaching end-of-file.
+            stdout?.DisposeLocalCopyOfClientHandle();
+            stderr?.DisposeLocalCopyOfClientHandle();
+            return new HostChildProcess(pid, outputPath, errorPath, startInfo.OwnProcessGroup)
+            {
+                StandardOutput = stdout,
+                StandardError = stderr,
+            };
         }
         catch
         {
+            // The client handles were handed out (ClientSafePipeHandle), so Dispose alone would leave them open.
+            stdout?.DisposeLocalCopyOfClientHandle();
+            stderr?.DisposeLocalCopyOfClientHandle();
+            stdout?.Dispose();
+            stderr?.Dispose();
             if (outputPath is not null) File.Delete(outputPath);
             if (errorPath is not null) File.Delete(errorPath);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Completes with <see cref="ExitCode"/> once the child has exited, without polling: on macOS a dedicated thread
+    /// waits for the exit without taking the status (<c>waitid</c> with <c>WNOWAIT</c>), then reaps the child under
+    /// the same lock as <see cref="Kill"/> and <see cref="HasExited"/>, so neither can signal a reused pid. Faults
+    /// with <see cref="Win32Exception"/> if the system refuses the wait.
+    /// </summary>
+    public Task<int> WhenExited()
+    {
+        if (_process is { } process)
+        {
+            return process.WaitForExitAsync().ContinueWith(_ => process.ExitCode, CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
+        TaskCompletionSource<int> watch;
+        lock (_reapLock)
+        {
+            if (_exitWatch is not null) return _exitWatch.Task;
+            watch = _exitWatch = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_reaped)
+            {
+                watch.SetResult(_exitCode);
+                return watch.Task;
+            }
+        }
+
+        new Thread(WatchExit, 128 * 1024)
+        {
+            IsBackground = true,
+            Name = "HostChildProcess exit watch",
+        }.Start();
+        return watch.Task;
+    }
+
+    private unsafe void WatchExit()
+    {
+        try
+        {
+            var info = stackalloc byte[SigInfoSize];
+            while (!TryReap())
+            {
+                // WNOWAIT leaves the child a zombie, so its pid cannot be reused before TryReap takes the status.
+                // A child some other thread reaped first reports ECHILD here, and TryReap then sees it reaped.
+                if (waitid(P_PID, (uint)Id, info, WEXITED | WNOWAIT) != 0)
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    if (error != RemoteNative.EINTR && error != RemoteNative.ECHILD)
+                    {
+                        throw new Win32Exception(error, $"waitid({Id}) failed: errno {error}");
+                    }
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            _exitWatch!.TrySetException(exception);
         }
     }
 
@@ -180,7 +296,7 @@ public sealed class HostChildProcess : IDisposable
     /// <see cref="GpuProcessLauncher"/> starts the GPU host with.
     /// </summary>
     internal static int SpawnUnmanaged(HostChildProcessStartInfo startInfo, IReadOnlyList<string> environment) =>
-        Spawn(startInfo, environment, outputPath: null, errorPath: null);
+        Spawn(startInfo, environment, outputPath: null, errorPath: null, pipes: null);
 
     public bool HasExited => _process?.HasExited ?? TryReap();
 
@@ -336,7 +452,10 @@ public sealed class HostChildProcess : IDisposable
         }
     }
 
-    /// <summary>Releases the captured output. A child still running is left running, as with <see cref="Process"/>.</summary>
+    /// <summary>
+    /// Releases the captured output. A child still running is left running, as with <see cref="Process"/>; the
+    /// <see cref="StandardOutput"/> and <see cref="StandardError"/> pipes stay open for whoever reads them.
+    /// </summary>
     public void Dispose()
     {
         _process?.Dispose();
@@ -371,6 +490,7 @@ public sealed class HostChildProcess : IDisposable
                 var signal = status & 0x7F;
                 _exitCode = signal == 0 ? (status >> 8) & 0xFF : 128 + signal;
                 _reaped = true;
+                _exitWatch?.TrySetResult(_exitCode);
                 return true;
             }
 
@@ -383,6 +503,7 @@ public sealed class HostChildProcess : IDisposable
                     // is gone, its exit code is not known.
                     _exitCode = -1;
                     _reaped = true;
+                    _exitWatch?.TrySetResult(_exitCode);
                     return true;
                 }
 
@@ -406,8 +527,8 @@ public sealed class HostChildProcess : IDisposable
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardInput = startInfo.CaptureOutput,
-            RedirectStandardOutput = startInfo.CaptureOutput,
-            RedirectStandardError = startInfo.CaptureOutput,
+            RedirectStandardOutput = startInfo.CaptureOutput || startInfo.PipeOutput,
+            RedirectStandardError = startInfo.CaptureOutput || startInfo.PipeOutput,
         };
         if (startInfo.WorkingDirectory is not null) start.WorkingDirectory = startInfo.WorkingDirectory;
         foreach (var argument in startInfo.Arguments) start.ArgumentList.Add(argument);
@@ -418,7 +539,11 @@ public sealed class HostChildProcess : IDisposable
 
         var process = Process.Start(start) ?? throw new Win32Exception($"{startInfo.FileName} did not start.");
         if (startInfo.CaptureOutput) process.StandardInput.Close();
-        return new HostChildProcess(process, startInfo.CaptureOutput, startInfo.SeparateStandardError);
+        return new HostChildProcess(process, startInfo.CaptureOutput, startInfo.SeparateStandardError)
+        {
+            StandardOutput = startInfo.PipeOutput ? process.StandardOutput.BaseStream : null,
+            StandardError = startInfo.PipeOutput ? process.StandardError.BaseStream : null,
+        };
     }
 
     private static List<string> EnvironmentBlock(IReadOnlyDictionary<string, string?>? changes)
@@ -439,7 +564,7 @@ public sealed class HostChildProcess : IDisposable
     }
 
     private static unsafe int Spawn(HostChildProcessStartInfo startInfo, IReadOnlyList<string> environment, string? outputPath,
-        string? errorPath)
+        string? errorPath, (int Output, int Error)? pipes)
     {
         var allocations = new List<nint>();
         nint attributes = 0;
@@ -450,7 +575,11 @@ public sealed class HostChildProcess : IDisposable
         {
             var argv = NativeStringArray([startInfo.FileName, .. startInfo.Arguments], allocations);
             var envp = NativeStringArray(environment, allocations);
-            var file = NativeString(startInfo.FileName, allocations);
+            // A relative path is taken against this process's current directory, not (as posix_spawn would after the
+            // chdir file action) against the child's working directory. Process.Start also tried next to this
+            // executable first; no caller passes a relative path.
+            var file = NativeString(startInfo.FileName.Contains('/') ? Path.GetFullPath(startInfo.FileName) : startInfo.FileName,
+                allocations);
 
             Check(RemoteNative.posix_spawnattr_init(&attributes), "posix_spawnattr_init");
             attributesReady = true;
@@ -490,7 +619,14 @@ public sealed class HostChildProcess : IDisposable
                     "posix_spawn_file_actions_addchdir_np");
             }
 
-            if (outputPath is null)
+            if (pipes is { } pipe)
+            {
+                Check(RemoteNative.posix_spawn_file_actions_addinherit_np(&actions, 0),
+                    "posix_spawn_file_actions_addinherit_np");
+                Check(RemoteNative.posix_spawn_file_actions_adddup2(&actions, pipe.Output, 1), "posix_spawn_file_actions_adddup2");
+                Check(RemoteNative.posix_spawn_file_actions_adddup2(&actions, pipe.Error, 2), "posix_spawn_file_actions_adddup2");
+            }
+            else if (outputPath is null)
             {
                 for (var descriptor = 0; descriptor <= 2; descriptor++)
                 {
@@ -525,6 +661,14 @@ public sealed class HostChildProcess : IDisposable
                 : RemoteNative.posix_spawnp(&pid, (byte*)file, &actions, &attributes, (byte**)argv, (byte**)envp);
             if (spawnError != 0)
             {
+                // The chdir file action fails the spawn with the same ENOENT as a missing program: name the directory,
+                // with the exception Process.Start throws for it.
+                if (startInfo.WorkingDirectory is { } workingDirectory && !Directory.Exists(workingDirectory))
+                {
+                    throw new DirectoryNotFoundException(
+                        $"The working directory {workingDirectory} for {startInfo.FileName} does not exist (posix_spawn errno {spawnError}).");
+                }
+
                 throw new Win32Exception(spawnError, $"posix_spawn {startInfo.FileName} failed: errno {spawnError}");
             }
 
@@ -561,6 +705,15 @@ public sealed class HostChildProcess : IDisposable
 
         return handled;
     }
+
+    // waitid(2), macOS values: idtype_t P_PID, WEXITED, WNOWAIT, and sizeof(siginfo_t) (104, rounded up).
+    private const int P_PID = 1;
+    private const int WEXITED = 0x04;
+    private const int WNOWAIT = 0x20;
+    private const int SigInfoSize = 128;
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern unsafe int waitid(int idType, uint id, void* info, int options);
 
     private static void Check(int error, string call)
     {
