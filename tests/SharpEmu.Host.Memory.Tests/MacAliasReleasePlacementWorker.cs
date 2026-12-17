@@ -1,0 +1,241 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#if SHARPEMU_HOST_MACOS
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace SharpEmu.Host.Memory.Tests;
+
+// The real Mac provider in a fresh process: kernel-chosen placements made while a backing's
+// alias unmap is in flight (another thread releasing a backing) wait for its outcome instead
+// of failing, and none is made while the ledger still records the alias. Ordinary anonymous
+// memory and shm backings only: no signals, guest code or permission probes.
+[SupportedOSPlatform("macos")]
+internal static partial class MacAliasReleasePlacementWorker
+{
+    private static readonly TimeSpan Deadlock = TimeSpan.FromSeconds(20);
+
+    internal static int Run(string scenario)
+    {
+        if (!OperatingSystem.IsMacOS()) return 81;
+        try
+        {
+            HostMemoryAuthority.Initialize(Composition.CreateMemory);
+            var views = SharpEmu.Host.MacOS.MacOSHost.CreateViewMemory();
+            var ledger = Ledger();
+            switch (scenario)
+            {
+                case "held-release": HeldRelease(views, ledger); break;
+                case "churn": Churn(views, ledger); break;
+                case "nested-gate": NestedGate(views, ledger); break;
+                default: return 82;
+            }
+            Console.WriteLine($"alias-placement-pass case={scenario} architecture={RuntimeInformation.ProcessArchitecture}");
+            return 0;
+        }
+        catch (Exception error) { Console.Error.WriteLine(error); return 83; }
+    }
+
+    private static HostMappedCopyLedger Ledger()
+    {
+        var state = typeof(SharpEmu.Host.MacOS.MacOSHost).Assembly.GetType("SharpEmu.Host.MacOS.MacMappedCopyState", throwOnError: true)!;
+        var ledger = state.GetProperty("Ledger", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null);
+        Assert.NotNull(ledger); // the Mac view provider initialized it
+        return (HostMappedCopyLedger)ledger!;
+    }
+
+    // Deterministic: hold one real alias release between its ledger Begin and Complete, run
+    // its real munmap (the range is now free to the kernel while the ledger still records the
+    // alias), and start one placement of each kind. None may return until Complete.
+    private static unsafe void HeldRelease(IHostViewMemory views, HostMappedCopyLedger ledger)
+    {
+        Assert.True(views.TryCreateBacking(64UL << 20, out var backing, out _));
+        backing!.CloseAccess();
+        lock (HostViewRegions.Gate) Assert.True(ledger.BeginBackingRelease(backing));
+        Assert.Equal(0, munmap((nint)backing.AliasBase, (nuint)backing.NativeAliasSize)); // the provider's own step, outside Gate
+
+        var page = (nuint)Environment.SystemPageSize;
+        var alloc = StartWaiter("alloc", () => (ulong)HostMemory.Alloc(null, page, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE));
+        var reserve = StartWaiter("reserve", () => (ulong)HostMemory.Alloc(null, 4 * page, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS));
+        var create = StartWaiter("backing", () =>
+        {
+            Assert.True(views.TryCreateBacking(16UL << 20, out var created, out var failure), $"backing creation failed: {failure}");
+            return created!.AliasBase;
+        });
+        var owned = StartWaiter("owned", () =>
+        {
+            object?[] args = [1, false, 4u, null, null];
+            var factory = HostMemoryAuthority.Current.GetType().GetMethod("TryCreateOwnedAnonymousControl", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.True((bool)factory.Invoke(HostMemoryAuthority.Current, args)!, "owned allocation failed");
+            return (ulong)args[3]!.GetType().GetProperty("Address", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(args[3])!;
+        });
+        Waiter[] all = [alloc, reserve, create, owned];
+
+        Thread.Sleep(500);
+        foreach (var waiter in all)
+            Assert.False(waiter.Done, $"{waiter.Name} returned 0x{waiter.Address:X} ({waiter.Error?.Message}) while the alias release was in flight");
+        lock (HostViewRegions.Gate)
+        {
+            Assert.True(ledger.IsInternalAliasAddress(backing.AliasBase));
+            Volatile.Write(ref CompletedFlag, 1);
+            ledger.CompleteBackingAliasRelease(backing, true);
+        }
+        foreach (var waiter in all)
+        {
+            if (!waiter.Thread.Join(Deadlock)) Assert.Fail($"{waiter.Name} placement deadlocked after the alias release completed");
+            if (waiter.Error is not null) throw new InvalidOperationException($"{waiter.Name} placement failed", waiter.Error);
+            Assert.NotEqual(0ul, waiter.Address);
+            Assert.True(waiter.CompletedAtReturn, $"{waiter.Name} returned before the alias release completed");
+        }
+        lock (HostViewRegions.Gate) Assert.Equal(0, ledger.AnonymousPlacementRefusals);
+        Assert.True(HostMemory.Free((void*)alloc.Address, 0, HostMemory.MEM_RELEASE));
+        Assert.True(HostMemory.Free((void*)reserve.Address, 0, HostMemory.MEM_RELEASE));
+        Console.WriteLine($"held-release alloc=0x{alloc.Address:X} reserve=0x{reserve.Address:X} backing=0x{create.Address:X} owned=0x{owned.Address:X} old_alias=0x{backing.AliasBase:X}");
+    }
+
+    // A caller already holding the provider gate cannot wait (Monitor.Wait would open its
+    // critical section): during an in-flight release its placement is refused at once, counted
+    // and logged, never made and never hung. Afterwards the same call succeeds.
+    private static unsafe void NestedGate(IHostViewMemory views, HostMappedCopyLedger ledger)
+    {
+        Assert.True(views.TryCreateBacking(16UL << 20, out var backing, out _));
+        backing!.CloseAccess();
+        var page = (nuint)Environment.SystemPageSize;
+        lock (HostViewRegions.Gate) Assert.True(ledger.BeginBackingRelease(backing));
+        var started = Stopwatch.StartNew();
+        lock (HostViewRegions.Gate)
+        {
+            Assert.True(HostMemory.Alloc(null, page, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE) == null);
+            Assert.False(views.TryCreateBacking(16UL << 20, out _, out _));
+            Assert.Equal(2, ledger.AnonymousPlacementRefusals);
+        }
+        Assert.True(started.Elapsed < Deadlock, "a nested-gate placement waited");
+        Assert.Equal(0, munmap((nint)backing.AliasBase, (nuint)backing.NativeAliasSize));
+        lock (HostViewRegions.Gate) ledger.CompleteBackingAliasRelease(backing, true);
+        lock (HostViewRegions.Gate)
+        {
+            var address = HostMemory.Alloc(null, page, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
+            Assert.True(address != null);
+            Assert.True(HostMemory.Free(address, 0, HostMemory.MEM_RELEASE));
+            Assert.Equal(2, ledger.AnonymousPlacementRefusals);
+        }
+    }
+
+    // The shape that found it: one thread creates and releases 1 GiB backings while another
+    // makes small placements. Every placement succeeds and none lands in a recorded alias.
+    private static unsafe void Churn(IHostViewMemory views, HostMappedCopyLedger ledger)
+    {
+        var stop = 0; var releases = 0; Exception? churnError = null;
+        var churn = new Thread(() =>
+        {
+            try
+            {
+                while (Volatile.Read(ref stop) == 0)
+                {
+                    Assert.True(views.TryCreateBacking(1UL << 30, out var backing, out var failure), $"churn backing creation failed: {failure}");
+                    backing!.Dispose();
+                    Interlocked.Increment(ref releases);
+                    GcSafePoint.Poll();
+                }
+            }
+            catch (Exception error) { churnError = error; }
+        }) { IsBackground = true, Name = "alias-churn" };
+        churn.Start();
+        var started = Stopwatch.StartNew();
+        while (Volatile.Read(ref releases) == 0 && started.Elapsed < Deadlock) Thread.Sleep(1);
+        // in_flight_samples (a placement started with a release in flight) is reported, not
+        // asserted: it is timing-dependent. held-release is the deterministic case.
+        var failures = 0; var sawInFlight = 0; const int Rounds = 500;
+        for (var round = 0; round < Rounds; round++)
+        {
+            lock (HostViewRegions.Gate) if (!ledger.CanMakeAnonymousPlacement()) sawInFlight++;
+            foreach (var size in (ReadOnlySpan<nuint>)[4096, 16384])
+            {
+                var address = HostMemory.Alloc(null, size, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
+                if (address == null) { failures++; continue; }
+                lock (HostViewRegions.Gate) Assert.False(ledger.IsInternalAliasAddress((ulong)address), $"placement 0x{(ulong)address:X} is inside a recorded alias");
+                Assert.True(HostMemory.Free(address, 0, HostMemory.MEM_RELEASE));
+            }
+        }
+        Volatile.Write(ref stop, 1);
+        if (!churn.Join(Deadlock)) Assert.Fail("churn thread deadlocked");
+        if (churnError is not null) throw new InvalidOperationException("churn failed", churnError);
+        Console.WriteLine($"churn rounds={Rounds} failures={failures} releases={releases} in_flight_samples={sawInFlight} elapsed_ms={started.ElapsedMilliseconds}");
+        Assert.Equal(0, failures);
+        Assert.True(releases > 0);
+        lock (HostViewRegions.Gate) Assert.Equal(0, ledger.AnonymousPlacementRefusals);
+    }
+
+    private sealed class Waiter
+    {
+        public required string Name;
+        public required Thread Thread;
+        public volatile bool Done;
+        public ulong Address;
+        public bool CompletedAtReturn;
+        public Exception? Error;
+    }
+
+    private static int CompletedFlag;
+
+    private static Waiter StartWaiter(string name, Func<ulong> place)
+    {
+        var waiter = new Waiter { Name = name, Thread = null! };
+        waiter.Thread = new Thread(() =>
+        {
+            try { waiter.Address = place(); }
+            catch (Exception error) { waiter.Error = error; }
+            waiter.CompletedAtReturn = Volatile.Read(ref CompletedFlag) != 0;
+            waiter.Done = true;
+        }) { IsBackground = true, Name = "placement-" + name };
+        waiter.Thread.Start();
+        return waiter;
+    }
+
+    [LibraryImport("libSystem.B.dylib", SetLastError = true)]
+    private static partial int munmap(nint address, nuint length);
+}
+
+[SupportedOSPlatform("macos")]
+public sealed class MacAliasReleasePlacementTests(ITestOutputHelper output)
+{
+    [Theory]
+    [InlineData("held-release")]
+    [InlineData("churn")]
+    [InlineData("nested-gate")]
+    public async Task PlacementDuringARealAliasReleaseWaitsForItsOutcome(string scenario)
+    {
+        var runtime = new DirectoryInfo(RuntimeEnvironment.GetRuntimeDirectory());
+        var host = Path.Combine(runtime.Parent!.Parent!.Parent!.FullName, "dotnet");
+        var start = new ProcessStartInfo(host) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        start.ArgumentList.Add(typeof(MacAliasReleasePlacementTests).Assembly.Location); start.ArgumentList.Add("--mac-alias-release-placement=" + scenario);
+        using var worker = Process.Start(start)!;
+        var stdout = worker.StandardOutput.ReadToEndAsync(); var stderr = worker.StandardError.ReadToEndAsync();
+        try
+        {
+            await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90));
+            var captured = await stdout.WaitAsync(TimeSpan.FromSeconds(10)); var errors = await stderr.WaitAsync(TimeSpan.FromSeconds(10));
+            output.WriteLine(captured); if (errors.Length != 0) output.WriteLine(errors);
+            Assert.True(worker.ExitCode == 0, $"worker exit {worker.ExitCode}\n{captured}\n{errors}");
+            if (scenario == "nested-gate")
+            {
+                // Loud: the first refusal and the second (powers of two) are both logged.
+                Assert.Contains("[HOSTMEM][ERROR] Kernel-chosen host placement refused: NestedGateDuringAliasRelease (refusal 1).", errors);
+                Assert.Contains("[HOSTMEM][ERROR] Kernel-chosen host placement refused: NestedGateDuringAliasRelease (refusal 2).", errors);
+            }
+            else Assert.Empty(errors);
+            Assert.Contains("alias-placement-pass case=" + scenario, captured);
+        }
+        finally
+        {
+            if (!worker.HasExited) { worker.Kill(entireProcessTree: true); await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+        }
+    }
+}
+#endif

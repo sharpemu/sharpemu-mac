@@ -41,6 +41,7 @@ public sealed unsafe partial class HostMappedCopyLedger
     private const int MaximumReadWatches = 128;
     private bool unknownAlias;
     private int aliasEffectsInFlight;
+    private long anonymousPlacementRefusals;
     // Bumped under Gate after each change an ordinary write identity is captured from:
     // the views, the aliases, the unknown-alias quarantine and a view's copy, access,
     // incarnation or revocation. A write samples it before its first admission and
@@ -83,6 +84,45 @@ public sealed unsafe partial class HostMappedCopyLedger
     }
 
     public bool CanMakeAnonymousPlacement() { RequireGate(); return !unknownAlias && aliasEffectsInFlight == 0; }
+
+    // A backing's alias unmap runs outside Gate (BeginBackingRelease .. CompleteBackingAliasRelease).
+    // Once the kernel has released any of the alias it may hand that hole to a kernel-chosen
+    // placement while this ledger still records the alias there: QueryRaw would hide the new
+    // mapping, BeforeNativeEffect would refuse every effect on it, and after an unknown outcome
+    // the record and the quarantine stay over it for good. So a provider-tracked kernel-chosen
+    // placement (the Mac provider's Alloc MEM_RESERVE, owned allocation and backing alias) is
+    // made only with no alias outcome pending. It waits on Gate for the pending outcomes, which are
+    // one munmap each (the release callback holds no wait between Begin and Complete); only an
+    // unknown alias outcome refuses it.
+    //
+    // gateEnteredOnce: the caller entered Gate exactly once. Monitor.Wait releases every
+    // recursion level, which would open an outer holder's critical section, so a nested
+    // holder is refused instead of waiting. Every refusal is counted.
+    public bool WaitForAnonymousPlacement(bool gateEnteredOnce, out AnonymousPlacementRefusal refusal)
+    {
+        RequireGate();
+        while (!unknownAlias && aliasEffectsInFlight != 0)
+        {
+            if (!gateEnteredOnce)
+            {
+                refusal = AnonymousPlacementRefusal.NestedGateDuringAliasRelease;
+                anonymousPlacementRefusals++;
+                return false;
+            }
+            Monitor.Wait(gate);
+        }
+        if (unknownAlias)
+        {
+            refusal = AnonymousPlacementRefusal.UnknownAliasOutcome;
+            anonymousPlacementRefusals++;
+            return false;
+        }
+        refusal = AnonymousPlacementRefusal.None;
+        return true;
+    }
+
+    /// <summary>Placements refused by <see cref="WaitForAnonymousPlacement"/>, read under Gate.</summary>
+    public long AnonymousPlacementRefusals { get { RequireGate(); return anonymousPlacementRefusals; } }
     public bool IsInternalAliasAddress(ulong address)
     {
         RequireGate();
@@ -106,7 +146,8 @@ public sealed unsafe partial class HostMappedCopyLedger
 
     // Setup's own cleanup may have an unknown native outcome before a backing
     // object was publishable. Do not allocate to retain this quarantine.
-    public void QuarantineUnknownAlias() { RequireGate(); unknownAlias = true; RevokeAll(); NoteMappingChangedLocked(); }
+    public void QuarantineUnknownAlias()
+    { RequireGate(); unknownAlias = true; RevokeAll(); NoteMappingChangedLocked(); Monitor.PulseAll(gate); }
 
     public View? PrepareView(HostBackingObject backing, ulong address, ulong size,
         ulong offset, HostPageProtection protection)
@@ -183,6 +224,7 @@ public sealed unsafe partial class HostMappedCopyLedger
         aliasEffectsInFlight--;
         if (nativeSuccess) { aliases.Remove(backing); NoteMappingChangedLocked(); }
         else QuarantineUnknownAlias();
+        Monitor.PulseAll(gate); // placements waiting in WaitForAnonymousPlacement
     }
 
     public CpuMappedCopyResult TryReadMappedCopy(HostBackingObject backing, ulong footprintAddress,
@@ -451,4 +493,14 @@ public sealed unsafe partial class HostMappedCopyLedger
         HostPageProtection.ReadWriteExecute or HostPageProtection.ExecuteWriteCopy => GuestPageProtection.Read | GuestPageProtection.Write | GuestPageProtection.Execute,
         _ => GuestPageProtection.None,
     };
+}
+
+/// <summary>Why <see cref="HostMappedCopyLedger.WaitForAnonymousPlacement"/> refused a kernel-chosen placement.</summary>
+public enum AnonymousPlacementRefusal
+{
+    None,
+    /// <summary>An alias unmap had an unknown outcome; the quarantine is sticky for the process.</summary>
+    UnknownAliasOutcome,
+    /// <summary>An alias unmap is in flight and the caller holds Gate more than once, so it cannot wait.</summary>
+    NestedGateDuringAliasRelease,
 }

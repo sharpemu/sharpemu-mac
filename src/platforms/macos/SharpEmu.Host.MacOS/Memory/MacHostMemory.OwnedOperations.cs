@@ -367,11 +367,12 @@ internal sealed unsafe partial class MacHostMemory
             var pageSize = (ulong)Environment.SystemPageSize;
             if (!HostMemoryAuthority.IsInitialized || !ReferenceEquals(provider, HostMemoryAuthority.Current) ||
                 !OwnedGeometry(pages, pageSize, out var bytes) || !SupportedOwnedProtection(protection)) return false;
+            var viewGateEnteredOnce = !Monitor.IsEntered(HostViewRegions.Gate);
             lock (Gate)
             lock (HostViewRegions.Gate)
             {
-                if (NewAnonymousPlacementExcludedLocked() ||
-                    MacMappedCopyState.Ledger is { } ledger && !ledger.CanMakeAnonymousPlacement()) return false;
+                if (!MacMappedCopyState.WaitForAnonymousPlacementLocked(viewGateEnteredOnce) ||
+                    NewAnonymousPlacementExcludedLocked()) return false;
                 var owner = new OwnedAnonymousAllocation(provider, pages, pageSize, protection, reserveOnly);
                 if (Regions.Count == int.MaxValue) return false;
                 if (Regions.Capacity < Regions.Count + 1) Regions.Capacity = Regions.Count + 1;
