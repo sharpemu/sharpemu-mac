@@ -972,7 +972,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
         if (item.Failure is { } failure)
         {
-            throw new InvalidOperationException("A command stream callback failed on the render thread.", failure);
+            throw WrapFailure("A command stream callback failed on the render thread.", failure);
         }
 
         if (!item.Done)
@@ -1138,9 +1138,17 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     {
         if (_failure is { } failure)
         {
-            throw new InvalidOperationException("The command stream thread failed.", failure);
+            throw WrapFailure("The command stream thread failed.", failure);
         }
     }
+
+    // A failure handed across threads. A read the stopping GPU host refused stays an UnlandedReadException: wrapped in an
+    // InvalidOperationException it would match the filters that take that type for a rejected shader or plan
+    // (ShaderProgramCache) and let the slice go on, each later read refused again, instead of ending it.
+    internal static Exception WrapFailure(string message, Exception failure) =>
+        UnlandedReadException.IsStop(failure)
+            ? new UnlandedReadException(message, failure)
+            : new InvalidOperationException(message, failure);
 
     // Ends the thread after its current slice; the render thread keeps running its items
     // meanwhile, since the slice may wait for one. A thread still running after the bound is

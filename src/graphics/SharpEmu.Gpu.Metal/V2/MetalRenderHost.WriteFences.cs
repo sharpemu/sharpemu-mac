@@ -297,6 +297,14 @@ internal sealed partial class MetalRenderHost
                 $"completed={CompletedSerial}.");
         }
 
+        if (!Landed())
+        {
+            // The wait was cancelled (the presenter stops the worker) before the GPU got there: the bytes are not written,
+            // so this is no fence answer. The caller's serial wait owns what a cancelled wait means (it retires by what
+            // the GPU really completed); counted here as a read the fence answered, the bytes were taken as landed.
+            return false;
+        }
+
         var buffer = InFlightBufferFor(pending, out var commitTime);
         var signalled = System.Diagnostics.Stopwatch.GetTimestamp() - started;
         ReportWait(pending, started, started, buffer, commitTime, new MetalCompletionWait(signalled, 0),

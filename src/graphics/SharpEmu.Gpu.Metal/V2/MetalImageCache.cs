@@ -34,6 +34,12 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // The words of one HTile slice were generated into the submission of this serial, and its stale bit cleared
+    // (MetalImageCache.GenerateHtileSlice): a failure of that submission drops them (MetalRenderHost.Htile.cs).
+    void NoteHtileGenerationRecorded(ulong serial)
+    {
+    }
+
     // An upload is about to read these guest bytes into a texture that is then clean over them: a command-processor
     // store into them still owed is an order failure, counted (MetalRenderHost.NoteUploadOverCompletionStores).
     void NoteUploadFromGuest(ulong address, ulong size)
@@ -123,8 +129,9 @@ internal interface IMetalImageCacheOwner
     // waits for the submission being recorded and a read of anything else does not.
     void NoteGuestWrite(ulong address, ulong size);
 
-    // Finishes every recorded command buffer so the CPU sees the GPU's writes.
-    void WaitForGpu();
+    // Finishes every recorded command buffer so the CPU sees the GPU's writes. False when the wait returned before the GPU
+    // finished (the presenter cut it short to stop the worker, or the teardown ran out of time): the writes may still land.
+    bool WaitForGpu();
 
     // Blocks a thread other than the GPU worker until the submission with this serial has
     // completed, asking the worker to commit it if it is still being recorded. False when it
@@ -4620,8 +4627,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         _slots.ForEach(static (_, image) => image.Dispose());
     }
 
-    /// <summary>Flushes GPU-owned contents and drops every image.</summary>
-    public void Shutdown()
+    /// <summary>True once the cache has released its images.</summary>
+    internal bool IsDisposed => _disposed;
+
+    /// <summary>
+    /// Flushes GPU-owned contents and drops every image. The flush's write-backs wait for the
+    /// GPU; <paramref name="gpuFinished"/> is asked after them, and when it says the GPU has not
+    /// finished the images are left alive (the GPU may still use them) and this returns false.
+    /// </summary>
+    public bool Shutdown(Func<bool>? gpuFinished = null)
     {
         try
         {
@@ -4648,6 +4662,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
+        if (gpuFinished is not null && !gpuFinished())
+        {
+            return false;
+        }
+
         Dispose();
+        return true;
     }
 }

@@ -244,7 +244,7 @@ public sealed unsafe partial class MetalCompressibleTargetTests(ITestOutputHelpe
         public bool HasPendingGpuWrite(ulong address, ulong size) => false;
         public void FillGuestRange(ulong address, ulong size, uint value) { }
         public void NoteGuestWrite(ulong address, ulong size) { }
-        public void WaitForGpu() { }
+        public bool WaitForGpu() => true;
 
         public void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color)
         {

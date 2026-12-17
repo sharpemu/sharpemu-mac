@@ -6,7 +6,7 @@ using Xunit.Abstractions;
 
 namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 
-public sealed class NativeOcclusionSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+public sealed partial class NativeOcclusionSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     private const uint Size = 32;
     private const ulong Ready = 1UL << 63;

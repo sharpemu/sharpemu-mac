@@ -611,6 +611,21 @@ internal sealed class MetalMeshletCache
     /// <summary>Buffers removed from the cache and waiting for their last use to complete.</summary>
     internal int RetiredCount => _retired.Count;
 
+    /// <summary>Bytes of every meshlet buffer held: cached, retired until their last use completes, and pooled free.</summary>
+    internal ulong HeldBytes
+    {
+        get
+        {
+            var bytes = _bytes + _freeBytes;
+            foreach (var retired in _retired)
+            {
+                bytes += retired.Bytes;
+            }
+
+            return bytes;
+        }
+    }
+
     /// <summary>Builds in this window that reused a pooled buffer.</summary>
     internal long PoolHits => _poolHits;
 

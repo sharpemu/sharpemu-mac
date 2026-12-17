@@ -356,6 +356,37 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <summary>The backing alias size, which the granules cover.</summary>
     public ulong AliasBytes => _aliasSize;
 
+    // Bytes of the retired windows and views together, kept as they come and go: the in-flight
+    // bound reads it at every command buffer it opens, without either lock or a walk.
+    private long _retiredBytes;
+
+    /// <summary>Bytes the retired windows and dropped views hold until their submissions complete (the sum of both counts' bytes).</summary>
+    public ulong RetiredBytes => (ulong)Math.Max(0, Volatile.Read(ref _retiredBytes));
+
+    /// <summary>
+    /// Window buffers a move or re-cut replaced that wait for a submission to complete: their
+    /// count, the bytes they map (part of <see cref="WindowCounts"/>' mapped bytes) and the
+    /// oldest serial one waits for (zero when none waits).
+    /// </summary>
+    public (int Count, ulong Bytes, ulong OldestSerial) RetiredWindowCounts
+    {
+        get
+        {
+            lock (_windowLock)
+            {
+                ulong bytes = 0;
+                var oldest = ulong.MaxValue;
+                foreach (var (window, serial) in _retired)
+                {
+                    bytes += window.Size;
+                    oldest = Math.Min(oldest, serial);
+                }
+
+                return (_retired.Count, bytes, _retired.Count == 0 ? 0 : oldest);
+            }
+        }
+    }
+
     /// <summary>Window buffers alive now, created and released since startup, and the bytes the alive ones map.</summary>
     public (int Alive, long Created, long Released, ulong MappedBytes) WindowCounts
     {
@@ -449,6 +480,11 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             }
 
             ApplySingleCopyHolesLocked();
+            // The replaced windows the GPU is done with go here, at every submission: a stream
+            // that never waits for the GPU (Astro Bot's whole run: host_waits=0) never reached
+            // NoteCompleted, so every move or re-cut kept its old buffer, up to a GiB each,
+            // for the rest of the run.
+            ReleaseRetired();
             RetireReplaced();
         }
 
@@ -665,6 +701,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             if (window.Buffer != 0)
             {
                 _retired.Add((window, _submissionSerial));
+                Interlocked.Add(ref _retiredBytes, (long)window.Size);
             }
         }
 
@@ -682,6 +719,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
                 continue;
             }
 
+            Interlocked.Add(ref _retiredBytes, -(long)window.Size);
             ReleaseBuffer(window);
             _retired.RemoveAt(index);
         }
@@ -2151,6 +2189,11 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
                     MetalNative.SendVoid(window.Buffer, SelRelease);
                     window.Buffer = 0;
                 }
+            }
+
+            foreach (var (window, _) in _retired)
+            {
+                Interlocked.Add(ref _retiredBytes, -(long)window.Size);
             }
 
             _retired.Clear();

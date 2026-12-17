@@ -40,4 +40,87 @@ internal sealed partial class MetalRenderHost
     // itself ran. The depth surface behind that HTile is cleared to the dispatch's depth from here on.
     public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) =>
         _imageCache.NoteMaskedHtileDepthClear(address, size, depth);
+
+    // A generation clears the slice's stale bit as it is recorded, and the words land with the submission. A submission
+    // that fails (out of memory) drops them with the rest of its work: the slice keeps the guest's old words and is no
+    // longer stale, and a replayed store of the same submission over it (MetalRenderHost.LabelReplay.cs) restores the
+    // stored words only. Marking the slice stale again is not safe: the next read would generate the whole slice over the
+    // replayed store and over any later submission's store into it, which were recorded with the slice not stale (no
+    // generation under them). Regenerating it correctly needs the generation re-recorded ahead of those stores. So a
+    // failed submission's slices are counted (PERF failed_htile_slices) and reported once per host, not repaired.
+    // Both on the worker: generations are recorded by the thread that commits.
+    private ulong _htileGenerationSerial;
+    private int _htileGenerationSlices;
+
+    // Without the completion handler (SHARPEMU_METAL_V2_POLL_COMPLETIONS=1) a commit tracks nothing, so the slices of a
+    // committed serial wait here for its sampling. Worker only.
+    private readonly Dictionary<ulong, int> _untrackedHtileGenerations = [];
+    private long _droppedHtileSlices;
+    private int _droppedHtileReports;
+
+    /// <summary>HTile slices whose generated words a failed submission dropped, since startup.</summary>
+    internal long DroppedHtileSlices => Interlocked.Read(ref _droppedHtileSlices);
+
+    void IMetalImageCacheOwner.NoteHtileGenerationRecorded(ulong serial)
+    {
+        if (_htileGenerationSerial != serial)
+        {
+            _htileGenerationSerial = serial;
+            _htileGenerationSlices = 0;
+        }
+
+        _htileGenerationSlices++;
+    }
+
+    // At the commit of serial: the slices generated into it, which its tracking carries from here.
+    private int TakeHtileGenerationsOf(ulong serial)
+    {
+        var slices = _htileGenerationSerial == serial ? _htileGenerationSlices : 0;
+        if (slices == 0 && _htileGenerationSlices != 0)
+        {
+            // Generations recorded under a serial that is not the one committing: should it fail, they go uncounted.
+            MetalV2Diagnostics.WarnOnce(
+                "htile-generation-serial",
+                $"HTile generations were recorded under serial {_htileGenerationSerial} but serial {serial} commits; " +
+                $"a failure of the submission that carried them is not counted (slices={_htileGenerationSlices}).");
+        }
+
+        _htileGenerationSerial = 0;
+        _htileGenerationSlices = 0;
+        return slices;
+    }
+
+    private void KeepUntrackedHtileGenerations(ulong serial, int slices)
+    {
+        if (slices != 0)
+        {
+            _untrackedHtileGenerations[serial] = slices;
+        }
+    }
+
+    // Without the handler, as the serial is sampled (or let go unsampled): a failed one's slices are counted.
+    private void NoteUntrackedHtileGenerationsSampled(ulong serial, bool failed)
+    {
+        if (_untrackedHtileGenerations.Count != 0 && _untrackedHtileGenerations.Remove(serial, out var slices) && failed)
+        {
+            NoteDroppedHtileGenerations(serial, slices);
+        }
+    }
+
+    private void NoteDroppedHtileGenerations(ulong serial, int slices)
+    {
+        if (slices <= 0)
+        {
+            return;
+        }
+
+        Interlocked.Add(ref _droppedHtileSlices, slices);
+        if (Interlocked.Exchange(ref _droppedHtileReports, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN] A failed submission dropped the HTile words it generated: serial={serial} slices={slices}. " +
+                "Those slices keep the words the guest left and are not generated again; a store the host replays over " +
+                "them is the guest's. Later ones are counted on the PERF line (failed_htile_slices).");
+        }
+    }
 }

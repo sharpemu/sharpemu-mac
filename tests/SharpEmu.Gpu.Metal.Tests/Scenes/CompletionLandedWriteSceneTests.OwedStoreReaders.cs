@@ -347,8 +347,8 @@ public sealed partial class CompletionLandedWriteSceneTests
 
     // A reader that waits for a store whose submission failed: nothing signals that serial again until the worker - the
     // waiter - submits, so the wait lasted until shutdown. The worker now releases the failed submission's completion
-    // work to the completion queue, which lands the store. The queue's signal ceiling stands for the serial the GPU never
-    // signals.
+    // work to the completion queue, which lands the store. The buffer is one the GPU discarded (the failure injection), and
+    // the test stands in for its completion handler (RecordFinished), which releases the serial.
     [Fact]
     public void AReaderOfAStoreWhoseSubmissionFailedDoesNotWaitForever()
     {
@@ -364,25 +364,37 @@ public sealed partial class CompletionLandedWriteSceneTests
         var savedErrors = host.ErrorLines;
         host.ErrorLines = errors;
         long elapsed;
+        using var committed = new ManualResetEventSlim();
+        var readerReturned = false;
+        Task? reader = null;
         try
         {
             OpenBuffer(rig);
             var failing = host.SubmissionSerial;
-            host.Completions.SignalCeilingForTest = failing - 1;
-            host.SubmissionFailedForTest = serial => serial == failing;
+            host.SubmissionFailureInjection = serial =>
+            {
+                if (serial != failing) return 0;
+                committed.Set();
+                return MetalCompletionQueue.OutOfMemoryErrorCode;
+            };
             host.RecordCommandProcessorWrite(label, BitConverter.GetBytes(0xFA11ED01u), "WRITE_DATA");
             var started = Environment.TickCount64;
-            var reader = Task.Run(() => host.CopyGuestMemory(destination, label, 4));
-            reader.Wait(10_000);
+            reader = Task.Run(() => host.CopyGuestMemory(destination, label, 4));
+            Assert.True(committed.Wait(5000), "the failing submission was not committed");
+            Task.Run(() => host.Completions.RecordFinished(
+                failing, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory")).Wait();
+            readerReturned = reader.Wait(10_000);
             elapsed = Environment.TickCount64 - started;
-            host.Completions.SignalCeilingForTest = null;
-            Assert.True(reader.Wait(10_000), "the reader did not return once the serial was signalled");
+            Assert.True(readerReturned, "the reader did not return once the failure was recorded");
         }
         finally
         {
-            host.Completions.SignalCeilingForTest = null;
-            host.SubmissionFailedForTest = null;
-            rig.Drain();
+            host.SubmissionFailureInjection = null;
+            if (LetGoOfAStuckReader(host, reader) && readerReturned)
+            {
+                rig.Drain();
+            }
+
             host.ErrorLines = savedErrors;
         }
 
@@ -394,6 +406,91 @@ public sealed partial class CompletionLandedWriteSceneTests
         Assert.Equal(1L, stores);
         Assert.Contains("A submission that carries command-processor stores failed", errors.ToString());
         Assert.Equal(0xFA11ED01u, Words32(rig.Memory.ReadRaw(label, 4))[0]);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // The stop comes while a reader waits for a store the host lands at completion, with the completion thread holding the
+    // landing. The presenter cancels the worker's waits, and the wait returns with the store unlanded. Every record-time
+    // reader orders itself after the owed stores this way (OrderAfterCompletionStores) and then reads guest memory; the
+    // wait used to log an order failure and return as if the store had landed, so the reader read the bytes from before
+    // it (zero here). Now it is refused (UnlandedReadException): the reader never reads, and once the hold lets go the
+    // store still lands.
+    [Fact]
+    public void AReaderWaitingForAStoreLandedAtCompletionWhenTheStopComesIsRefused()
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var label = rig.Memory.Allocate(64);
+        rig.Memory.Write(label, new byte[64]);
+        rig.Drain();
+        var errors = new StringWriter();
+        var savedErrors = host.ErrorLines;
+        host.ErrorLines = errors;
+        var refusedBefore = host.UnlandedReadsRefused;
+        _ = host.TakeCompletionStoreOrderFailures();
+        using var readerWaits = new ManualResetEventSlim();
+        using var letLand = new ManualResetEventSlim();
+        var heldLanding = 0;
+        host.CompletionStoreWaitForTest = readerWaits.Set;
+        host.CompletionStoreLandingForTest = () =>
+        {
+            Interlocked.Increment(ref heldLanding);
+            letLand.Wait(20_000);
+        };
+        Exception? failure = null;
+        uint? seen = null;
+        var cancelled = false;
+        Thread? reader = null;
+        try
+        {
+            OpenBuffer(rig);
+            host.RecordCommandProcessorWrite(label, BitConverter.GetBytes(0x5A5A0001u), "WRITE_DATA");
+            reader = new Thread(() =>
+            {
+                try
+                {
+                    ((IMetalImageCacheOwner)host).LandCompletionStores(label, 4);
+                    seen = Words32(rig.Memory.ReadRaw(label, 4))[0];
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                }
+            }) { IsBackground = true, Name = "owed-store reader" };
+            reader.Start();
+            Assert.True(readerWaits.Wait(5_000), "the reader did not wait for the owed store");
+            // Blocked: the completion thread holds the store's landing.
+            Assert.False(reader.Join(300), $"the reader returned while the store's landing was held: seen={seen} failure={failure}");
+
+            host.Completions.CancelWaits();
+            cancelled = true;
+            Assert.True(reader.Join(10_000), "the reader did not return after the stop cancelled its wait");
+        }
+        finally
+        {
+            if (cancelled)
+            {
+                host.Completions.ResumeWaits();
+            }
+
+            letLand.Set();
+            host.CompletionStoreLandingForTest = null;
+            host.CompletionStoreWaitForTest = null;
+            host.ErrorLines = savedErrors;
+        }
+
+        rig.Drain();
+        var landed = Words32(rig.Memory.ReadRaw(label, 4))[0];
+        Output.WriteLine(
+            $"seen={seen:X8} failure={failure?.GetType().Name}: {failure?.Message} label=0x{landed:X8} " +
+            $"held={heldLanding} errors={errors}");
+        Assert.True(seen is null, $"the reader went on and read 0x{seen:X8}, the bytes from before the owed store");
+        Assert.IsType<SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException>(failure);
+        Assert.Equal(refusedBefore + 1, host.UnlandedReadsRefused);
+        Assert.Equal(0L, host.TakeCompletionStoreOrderFailures());
+        Assert.True(heldLanding >= 1, "the store's landing was never held");
+        Assert.Equal(0x5A5A0001u, landed);
         Assert.Empty(rig.Fatals);
     }
 

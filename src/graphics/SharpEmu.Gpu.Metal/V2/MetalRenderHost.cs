@@ -100,7 +100,6 @@ internal sealed partial class MetalRenderHost :
     // can reach. A recorded but unsubmitted command buffer cannot advance it.
     private ulong _submittedSerial;
     private long _failedSubmissions;
-    private long _reportedFailedSubmissions;
     private double _gpuBusySeconds;
     private long _gpuBusySamples;
     private ulong _submissionSerial;
@@ -208,7 +207,12 @@ internal sealed partial class MetalRenderHost :
                 new MetalStagedRangeBackend(_guestMemory, pages), MetalStagedRangeCache.ConfiguredBudgetBytes);
             _imageCache.StagedRanges = _stagedRanges;
         }
-        _completions = new MetalCompletionQueue(_sharedEvent);
+        _completions = new MetalCompletionQueue(_sharedEvent)
+        {
+            // A failure the handler records while the worker is parked: the worker acts on it now,
+            // since a guest waiting on the failed submission's label never submits again.
+            FailureRecorded = WakeForFailure,
+        };
         if (GateHoistProbe)
         {
             InitGateHoist(device);
@@ -263,7 +267,9 @@ internal sealed partial class MetalRenderHost :
                 return known;
         }
 
-        var completed = MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue);
+        // A failed submission never signals: it counts as done once those before it are.
+        var signaled = MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue);
+        var completed = _completions is { } queue ? queue.ResolveSignaled(signaled) : signaled;
         _completions?.NoteSignaled(completed);
         return completed;
     }
@@ -456,6 +462,9 @@ internal sealed partial class MetalRenderHost :
         // So are the shader modules and pipeline states past their bound (ShaderCache).
         MaybeTrimShaderCache(completed);
         RetireUploadPreludes(completed);
+        // Memory held for submissions the GPU has not finished stays under its budget: past it
+        // the worker waits for the GPU here, before recording more.
+        BoundDeferredMemory();
         // Every watch whose submission the GPU has finished is checked here, on the one
         // thread that records them, rather than from the completion handler.
         _guard?.Verify(completed);
@@ -790,12 +799,32 @@ internal sealed partial class MetalRenderHost :
         // this watch exists for was lost twice.
         _slotTrap?.Verify(CompletedSerial);
         var serial = _submissionSerial;
-        MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _openOnHoist ? _hoistEvent : _sharedEvent, serial);
-        if (_completions.WantsCompletionHandler && !_openOnHoist)
+        // Test seam: the command buffer stands for one the GPU discarded (out of memory): it is
+        // never committed, signals nothing, and its handler reports the failure.
+        var discarded = SubmissionFailureInjection?.Invoke(serial) ?? 0;
+        if (discarded == 0)
         {
-            // The handler is a global block with no state: it only wakes whoever waits
-            // on the shared event, which the signal above has already advanced.
+            MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _openOnHoist ? _hoistEvent : _sharedEvent, serial);
+        }
+
+        var htileSlices = TakeHtileGenerationsOf(serial);
+        if (discarded != 0)
+        {
+            _completions.Track(0, serial, htileSlices);
+        }
+        else if (_completions.WantsCompletionHandler)
+        {
+            // A buffer the gate-hoist probe opened on its own event carries the handler too: its
+            // status is known only from it, and a failed one's labels are written like any other's.
+            // The handler is a global block with no state: it wakes whoever waits on the shared
+            // event, which the signal above has already advanced, and reads the buffer's status,
+            // so a failed submission is known even when the in-flight ring never samples it.
+            _completions.Track(_commandBuffer, serial, htileSlices);
             MetalNative.SendVoid(_commandBuffer, SelAddCompletedHandler, MetalCompletionSignal.Block);
+        }
+        else
+        {
+            KeepUntrackedHtileGenerations(serial, htileSlices);
         }
 
         _slotTrap?.OnCommit(serial);
@@ -809,7 +838,11 @@ internal sealed partial class MetalRenderHost :
         NoteCommandBufferForTelemetry();
         MetalMemoryTelemetry.Commits.Add();
         Volatile.Write(ref _submittedSerial, serial);
-        MetalNative.SendVoid(_commandBuffer, SelCommit);
+        if (discarded == 0)
+        {
+            MetalNative.SendVoid(_commandBuffer, SelCommit);
+        }
+
         if (GateHoistProbe)
         {
             AfterGateHoistCommit(serial, cause == PassEndCause.Present);
@@ -820,7 +853,9 @@ internal sealed partial class MetalRenderHost :
             DsTrace.Emit(DsEv.MCOMMIT, serial, (ulong)cause, _pendingLabelWrites,
                 SharpEmu.Libs.Gpu.GpuCommands.CommandStreamQueue.DsCurrentSubmissionId);
         }
-        if (_pendingLabelWrites != 0 && ScheduleLabelSubmissions &&
+        // A discarded buffer (the failure injection) is never committed: waiting until it is
+        // scheduled would park the nudge thread for good, and the host's dispose with it.
+        if (discarded == 0 && _pendingLabelWrites != 0 && ScheduleLabelSubmissions &&
             System.Diagnostics.Stopwatch.GetTimestamp() - _lastCommitTimestamp > QuietQueueTicks)
         {
             // A queue that commits a hundred buffers in two seconds waits hundreds of
@@ -930,6 +965,8 @@ internal sealed partial class MetalRenderHost :
             // The oldest has not finished and the ring is full: let it go unsampled
             // rather than block the worker on it.
             var oldest = _inFlightBuffers[_inFlightHead];
+            // Never sampled: without the handler its outcome stays unknown (counted as unsampled), as do its HTile slices.
+            NoteUntrackedHtileGenerationsSampled(_inFlightSerials[_inFlightHead], failed: false);
             _inFlightHead = (_inFlightHead + 1) % MaxInFlightSubmissions;
             _inFlightCount--;
             _unsampledSubmissions++;
@@ -995,15 +1032,28 @@ internal sealed partial class MetalRenderHost :
         return seconds;
     }
 
+    // On the handler's thread: wakes the worker wherever it parks. A host without a command
+    // stream (the device tests) has no stream park to end.
+    private void WakeForFailure()
+    {
+        Volatile.Read(ref _commandStream)?.Wake();
+        WakeWorker();
+    }
+
     /// <summary>Reads and releases every submission the GPU has finished.</summary>
     private void DrainFinishedSubmissions()
     {
-        if (_inFlightCount == 0 && _notifiedCompletedSerial >= _nextSerial)
+        // Idle: nothing in flight and everything committed notified. A failure the handler
+        // recorded after that, and the labels of a submission whose handler had not run yet,
+        // still have to be settled here: the guest may wait on them without submitting again.
+        if (_inFlightCount == 0 && _notifiedCompletedSerial >= _nextSerial &&
+            _labelReplays.Count == 0 && !_completions.HasFailuresToTake)
         {
             return;
         }
 
         var completed = CompletedSerial;
+        ActOnSubmissionFailures(completed);
         if (completed > _notifiedCompletedSerial)
         {
             _notifiedCompletedSerial = completed;
@@ -1037,17 +1087,32 @@ internal sealed partial class MetalRenderHost :
             MetalNative.SendVoid(buffer, SelWaitUntilCompleted);
             status = MetalV2Native.SendValue(buffer, MetalNative.Selector("status"));
         }
-        SettleLabelReplays(serial, failed: status == CommandBufferStatusError);
+        if (_completions.WantsCompletionHandler)
+        {
+            // The handler read this buffer's status: its failure, if any, was counted, reported
+            // and its labels written by ActOnSubmissionFailures.
+            if (status == CommandBufferStatusError)
+            {
+                OcclusionAuditResolve(serial, false);
+                PassProfileResolve(serial, false, 0);
+                return;
+            }
+        }
+        else
+        {
+            SettleLabelReplays(serial, failed: status == CommandBufferStatusError);
+            NoteUntrackedHtileGenerationsSampled(serial, failed: status == CommandBufferStatusError);
+        }
+
         if (status == CommandBufferStatusError)
         {
-            Interlocked.Increment(ref _failedSubmissions);
+            // Without the handler this sampling stands in for it: the failure goes the handler's one way
+            // (MetalCompletionQueue.RecordFinished), which releases the serial's completion work and hands the
+            // failure to ActOnSubmissionFailures (counted, reported, out-of-memory recovery).
             var error = MetalNative.Send(buffer, MetalNative.Selector("error"));
-            // Each one, not the first: a GPU error discards innocent buffers along with the one
-            // that caused it, and the first to be sampled is rarely the cause.
-            if (Interlocked.Increment(ref _reportedFailedSubmissions) <= 32)
-                Console.Error.WriteLine(
-                    $"[METAL-V2][WARN] A Metal submission failed and will never signal its serial: serial={serial} " +
-                    $"completed={CompletedSerial} {MetalNative.DescribeError(error)}{DescribeEncoderStatus(error)}");
+            var code = error == 0 ? 0 : (long)MetalNative.Send(error, MetalNative.Selector("code"));
+            _completions.RecordFinished(
+                serial, code == 0 ? -1 : code, $"{MetalNative.DescribeError(error)}{DescribeEncoderStatus(error)}");
             OcclusionAuditResolve(serial, false);
             PassProfileResolve(serial, false, 0);
             return;
@@ -1223,7 +1288,14 @@ internal sealed partial class MetalRenderHost :
     /// reason is counted, because the only way to remove a host wait is to know which
     /// packet asked for it.
     /// </summary>
-    public void FlushAndWaitForGpu(MetalWaitReason reason)
+    public void FlushAndWaitForGpu(MetalWaitReason reason) => _ = FlushAndWaitForGpuLanded(reason);
+
+    /// <summary>
+    /// <see cref="FlushAndWaitForGpu(MetalWaitReason)"/>, answering whether the GPU finished the submission: false when the
+    /// wait returned before it did or before its completion work ran (the presenter cancelled the waits to stop the worker,
+    /// or the teardown ran out of time).
+    /// </summary>
+    private bool FlushAndWaitForGpuLanded(MetalWaitReason reason)
     {
         // Charged to a phase of its own, so the phase that asked (a resource walk reading
         // bytes the GPU wrote, say) does not report the GPU's time as its own work.
@@ -1246,12 +1318,57 @@ internal sealed partial class MetalRenderHost :
 
         var profile = _completions.WaitFor(serial);
         ReportWait(serial, started, committedAt, waited, _previousCommitTime, in profile, reason, partial: false);
-        _guestMemory.NoteCompleted(serial);
-        _gpuWrites.Clear(serial);
-        RetirePendingCopies(serial);
-        _cpOverlay.Retire(serial);
-        _labelOverlay.Retire(serial);
+        // What the GPU really completed, not what was asked: a wait the presenter cancelled, or
+        // one a teardown ran out of time on, returns before the GPU got there, and what the
+        // unfinished submissions use must not go.
+        var completed = CompletedSerial;
+        if (completed >= serial)
+        {
+            _guestMemory.NoteCompleted(serial);
+            _gpuWrites.Clear(serial);
+            RetirePendingCopies(serial);
+            _cpOverlay.Retire(serial);
+            _labelOverlay.Retire(serial);
+        }
+        else
+        {
+            _guestMemory.NoteCompleted(completed);
+            _gpuWrites.Retire(completed);
+            RetirePendingCopies(completed);
+            _cpOverlay.Retire(completed);
+            _labelOverlay.Retire(completed);
+        }
+
         InvalidateWordLines();
+        return completed >= serial && !profile.CutShort;
+    }
+
+    /// <summary>
+    /// The worker's teardown: commits what is open and waits for the GPU to finish everything,
+    /// then shuts the image cache down. The presenter cancels the waits to make the worker see
+    /// the stop; inside this they wait for real, all of them together for at most
+    /// <paramref name="timeoutMilliseconds"/>. A GPU that never finishes is reported, and what
+    /// it may still use (the image cache, retired windows, views, rings) is left alive rather
+    /// than freed under it. Returns whether the GPU finished.
+    /// </summary>
+    internal bool DrainForShutdown(int timeoutMilliseconds)
+    {
+        ImageCache.StopWatching();
+        using var teardown = _completions.BeginTeardown(timeoutMilliseconds);
+        FlushAndWaitForGpu();
+        var committed = _previousSerial;
+        // The image cache's write-backs wait too and commit work of their own. A deadline they
+        // ran into leaves the images alive like the rest, and is told below.
+        if (CompletedSerial >= committed && ImageCache.Shutdown(() => CompletedSerial >= _previousSerial))
+        {
+            return true;
+        }
+
+        Console.Error.WriteLine(
+            $"[METAL-V2][ERROR] The GPU did not finish within {timeoutMilliseconds} ms of the worker's stop: " +
+            $"committed={_previousSerial} completed={CompletedSerial} pending={_completions.PendingCount}. " +
+            "What it may still use is left alive (leaked), not freed under it.");
+        return false;
     }
 
     /// <summary>
@@ -1260,7 +1377,10 @@ internal sealed partial class MetalRenderHost :
     /// needs that submission and nothing else, and on a tile-based GPU committing the
     /// open pass instead would store and reload the whole framebuffer.
     /// </summary>
-    private void WaitForCommittedSerial(ulong serial, MetalWaitReason reason)
+    /// <returns>
+    /// Whether the GPU finished the serial and its completion work ran: false when the wait returned before (a stop).
+    /// </returns>
+    private bool WaitForCommittedSerial(ulong serial, MetalWaitReason reason)
     {
         if (serial > _previousSerial)
         {
@@ -1288,14 +1408,17 @@ internal sealed partial class MetalRenderHost :
         // The buffer the wait was for, so the report can say what the GPU spent on it.
         var buffer = InFlightBufferFor(serial, out var commitTime);
         ReportWait(serial, started, started, buffer, commitTime, in profile, reason, partial: true);
-        _guestMemory.NoteCompleted(serial);
+        // What the GPU really completed, not the serial asked for: a cancelled wait returns
+        // before the GPU got there, and what the unfinished submissions use must stay.
         var completed = CompletedSerial;
+        _guestMemory.NoteCompleted(completed);
         _gpuWrites.Retire(completed);
         RetirePendingCopies(completed);
         _cpOverlay.Retire(completed);
         _labelOverlay.Retire(completed);
         InvalidateWordLines();
         Interlocked.Increment(ref _partialWaits);
+        return completed >= serial && !profile.CutShort;
     }
 
     private void ReportWait(
@@ -1631,7 +1754,7 @@ internal sealed partial class MetalRenderHost :
         ForgetLabelStagedReads();
     }
 
-    void IMetalImageCacheOwner.WaitForGpu() => FlushAndWaitForGpu(MetalWaitReason.ImageCache);
+    bool IMetalImageCacheOwner.WaitForGpu() => FlushAndWaitForGpuLanded(MetalWaitReason.ImageCache);
 
     // The image cache asks per DCC slice per lookup, thousands of times a frame: the completed
     // serial's message send (CompletedSerial) made this 8% of Black Myth: Wukong's GPU worker, so
@@ -2349,7 +2472,11 @@ internal sealed partial class MetalRenderHost :
             // The writeback is recorded into the buffer being built, so this one has
             // to be committed before the bytes can be read.
             FlushGpuWrites(address, size, MetalWritebackCause.HostRead);
-            FlushAndWaitForGpu(MetalWaitReason.ReadImage);
+            if (!FlushAndWaitForGpuLanded(MetalWaitReason.ReadImage))
+            {
+                throw RefuseUnlandedRead(address, size, _previousSerial, "an image's writeback");
+            }
+
             return;
         }
 
@@ -2371,15 +2498,49 @@ internal sealed partial class MetalRenderHost :
                 return;
             }
 
-            if (_commandBuffer != 0 && pending >= _submissionSerial)
+            var landed = _commandBuffer != 0 && pending >= _submissionSerial
+                ? FlushAndWaitForGpuLanded(MetalWaitReason.ReadRange)
+                : WaitForCommittedSerial(pending, MetalWaitReason.ReadRange);
+            if (!landed)
             {
-                FlushAndWaitForGpu(MetalWaitReason.ReadRange);
-            }
-            else
-            {
-                WaitForCommittedSerial(pending, MetalWaitReason.ReadRange);
+                throw RefuseUnlandedRead(address, size, pending, "a recorded write");
             }
         }
+    }
+
+    private long _unlandedReadsRefused;
+
+    /// <summary>Reads refused because the wait for the write they needed returned before the GPU made it (a stop).</summary>
+    internal long UnlandedReadsRefused => Interlocked.Read(ref _unlandedReadsRefused);
+
+    // A read waited for bytes the GPU still owes and the wait returned before the GPU wrote them: the host is stopping (the
+    // presenter cancelled the worker's waits, or the teardown ran out of time; nothing else cuts a wait short). Memory as it
+    // is holds the bytes from before the write, so the read is refused rather than answered with them: the slice that
+    // asked ends here (the stopping worker ends it anyway), and nothing it would have recorded or stored from those bytes
+    // happens. Counted, and the first per host is a line.
+    private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlandedRead(ulong address, ulong size, ulong serial, string owed) =>
+        RefuseUnlanded(
+            $"A read of guest bytes {owed} still owes was refused: the wait for it returned before the GPU wrote them " +
+            $"(the GPU host is stopping): read=0x{address:X16}+0x{size:X} serial={serial} completed={CompletedSerial} " +
+            $"cancelled={_completions.WaitsCancelled}.");
+
+    // The same for a wait that everything after it takes as the GPU having finished (SynchronizeGpu: the data share read
+    // after it, a label published after the work it reports).
+    // what: the host state the GPU had not finished either (an occlusion counter bank or batch), named in the line.
+    private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlandedSynchronize(MetalWaitReason reason, string? what = null) =>
+        RefuseUnlanded(
+            $"A wait for the GPU to finish its work was cut short (the GPU host is stopping), and what follows it would " +
+            $"act on bytes the GPU has not written: reason={reason}{(what is null ? "" : " for=" + what)} " +
+            $"committed={_previousSerial} completed={CompletedSerial} cancelled={_completions.WaitsCancelled}.");
+
+    private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlanded(string message)
+    {
+        if (Interlocked.Increment(ref _unlandedReadsRefused) == 1)
+        {
+            Console.Error.WriteLine($"[METAL-V2][INFO] {message} Later ones are counted only (UnlandedReadsRefused).");
+        }
+
+        return new SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException(message);
     }
 
     // Diagnostics (SHARPEMU_PREFETCH_DRAW_LOOKAHEAD=census): the last host reads that waited, an image's writeback
@@ -3112,6 +3273,8 @@ internal sealed partial class MetalRenderHost :
             $"images={_imageCache.ImageCount} image_mb={_imageCache.TotalUsedMemory / (1024 * 1024)} " +
             // Shared (CPU-visible) memory the transfer staging and the upload rings hold.
             $"{DescribeStagingWindow()} " +
+            // The device's whole allocation by class, the in-flight bound and GPU memory failures.
+            $"{DescribeGpuMemoryWindow()} " +
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +

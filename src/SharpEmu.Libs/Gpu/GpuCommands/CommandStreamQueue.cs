@@ -1885,8 +1885,11 @@ public sealed class CommandStreamQueue
                 { try { exception.Data["CommandPrefixCaptureCleanup"] = cleanup; } catch { } }
             try
             {
-                // Report the cause before another submitting thread observes the failed queue.
-                Console.Error.WriteLine($"[GPU][ERROR] Command stream slice failed: queue={submission!.QueueId} address=0x{submission.Address:X16}. {exception}");
+                // Report the cause before another submitting thread observes the failed queue. A read the stopping host
+                // refused (bytes a GPU write still owed) ends the slice as the stop ends the stream: one line, no trace.
+                Console.Error.WriteLine(UnlandedReadException.IsStop(exception)
+                    ? $"[GPU][INFO] Command stream slice ended by the GPU host's stop: queue={submission!.QueueId} address=0x{submission.Address:X16}. {exception.Message}"
+                    : $"[GPU][ERROR] Command stream slice failed: queue={submission!.QueueId} address=0x{submission.Address:X16}. {exception}");
             }
             catch (Exception)
             {

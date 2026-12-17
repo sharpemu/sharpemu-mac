@@ -109,6 +109,26 @@ internal sealed partial class MetalGuestMemory
         }
     }
 
+    /// <summary>Dropped views whose buffers wait for a submission to complete: count, bytes, oldest serial (zero when none).</summary>
+    public (int Count, ulong Bytes, ulong OldestSerial) RetiredViewCounts
+    {
+        get
+        {
+            lock (_viewLock)
+            {
+                ulong bytes = 0;
+                var oldest = ulong.MaxValue;
+                foreach (var (_, size, serial) in _retiredViews)
+                {
+                    bytes += size;
+                    oldest = Math.Min(oldest, serial);
+                }
+
+                return (_retiredViews.Count, bytes, _retiredViews.Count == 0 ? 0 : oldest);
+            }
+        }
+    }
+
     /// <summary>True when the buffer is a guest view's.</summary>
     public bool IsGuestView(nint buffer)
     {
@@ -295,6 +315,7 @@ internal sealed partial class MetalGuestMemory
         Volatile.Write(ref _viewCount, _views.Count);
         _viewBytes -= view.Size;
         _retiredViews.Add((view.Buffer, view.Size, view.LastUseSerial));
+        Interlocked.Add(ref _retiredBytes, (long)view.Size);
     }
 
     private void BeginGuestViewSubmission()
@@ -371,11 +392,13 @@ internal sealed partial class MetalGuestMemory
     {
         for (var index = _retiredViews.Count - 1; index >= 0; index--)
         {
-            var (buffer, _, serial) = _retiredViews[index];
+            var (buffer, size, serial) = _retiredViews[index];
             if (serial > _completedSerial)
             {
                 continue;
             }
+
+            Interlocked.Add(ref _retiredBytes, -(long)size);
 
             if (_residencySet != 0)
             {
@@ -397,9 +420,10 @@ internal sealed partial class MetalGuestMemory
                 MetalNative.SendVoid(view.Buffer, SelRelease);
             }
 
-            foreach (var (buffer, _, _) in _retiredViews)
+            foreach (var (buffer, size, _) in _retiredViews)
             {
                 MetalNative.SendVoid(buffer, SelRelease);
+                Interlocked.Add(ref _retiredBytes, -(long)size);
             }
 
             _views.Clear();

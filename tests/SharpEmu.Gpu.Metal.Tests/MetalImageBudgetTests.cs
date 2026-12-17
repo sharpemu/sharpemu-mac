@@ -398,6 +398,46 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
         Assert.True(rig.Cache.TryGetImage(current, out _));
     }
 
+    // The out-of-memory recovery asks for a re-read of the host from the commit path, and a commit
+    // can be made by a thread that holds the cache lock. The request took the lock (a second take
+    // by the same thread is fatal); it is a flag now, taken by the next collection.
+    [Fact]
+    public void AReevaluationAskedForUnderTheCacheLockIsTakenByTheNextCollection()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var samples = 0;
+        var askInside = false;
+        MetalImageCache? cache = null;
+        rig.Configure(retireFrames: 0, retireSeconds: 0, budget: Settings24, sample: () =>
+        {
+            samples++;
+            if (askInside)
+            {
+                askInside = false;
+                // The sample is read under the cache lock.
+                cache!.ReevaluateBudgetNow();
+            }
+
+            return new MetalHostMemorySample(24 * GiB, 12 * GiB, 4 * GiB, MetalMemoryPressure.Normal);
+        });
+        cache = rig.Cache;
+        Assert.Equal(1, samples);
+        // The clock stands still, so the evaluation interval never passes.
+        cache.Collect();
+        Assert.Equal(1, samples);
+
+        cache.ReevaluateBudgetNow();
+        askInside = true;
+        cache.Collect();
+        Assert.Equal(2, samples);
+        // The request made inside the evaluation is not lost: the next collection reads again, once.
+        cache.Collect();
+        Assert.Equal(3, samples);
+        cache.Collect();
+        Assert.Equal(3, samples);
+    }
+
     // Outside critical pressure an image used in the last InUseFrames presented frames is never
     // evicted, even outside the frame guard and idle past the minimum: here one used every
     // third frame of a title presenting once a second. Under WARN the budget sits at the
@@ -632,7 +672,14 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
         // What the GPU worker's commit-and-wait does; a test supplies it.
         public Action? OnWaitForGpu { get; set; }
 
-        public void WaitForGpu() => OnWaitForGpu?.Invoke();
+        // Whether that wait finished the GPU's work; false is a wait the stop cut short.
+        public bool WaitForGpuLands { get; set; } = true;
+
+        public bool WaitForGpu()
+        {
+            OnWaitForGpu?.Invoke();
+            return WaitForGpuLands;
+        }
         public void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color) { }
 
         public void ClearTextureDepthStencil(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height,

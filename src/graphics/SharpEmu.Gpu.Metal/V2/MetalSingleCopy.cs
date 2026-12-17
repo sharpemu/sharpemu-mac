@@ -251,6 +251,18 @@ internal sealed unsafe class MetalSingleCopy : IGuestSingleCopyHandler, IDisposa
     private const ulong RetileClassBytes = 1024 * 1024;
     private readonly List<(nint Buffer, ulong Capacity)> _retilePool = new();
     private ulong _retilePoolBytes;
+
+    /// <summary>Bytes of the retile staging buffers the pool keeps for reuse.</summary>
+    internal ulong RetilePoolBytes
+    {
+        get
+        {
+            lock (_retilePool)
+            {
+                return _retilePoolBytes;
+            }
+        }
+    }
     private long _retilePoolHits;
     private long _retilePoolMisses;
 

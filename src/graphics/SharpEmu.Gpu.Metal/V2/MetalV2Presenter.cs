@@ -43,6 +43,11 @@ internal static partial class MetalV2Presenter
     private static readonly bool WorkerQosThreadEnabled =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_WORKER_QOS_THREAD"), "0", StringComparison.Ordinal);
     private const int WorkerStackBytes = 16 * 1024 * 1024;
+
+    // How long the worker's teardown waits for the GPU to finish what it is about to free, and how long
+    // the stop waits for the worker: noticing the stop, then that teardown.
+    internal const int TeardownGpuWaitMilliseconds = 5000;
+    private const int WorkerStopMilliseconds = 2000 + TeardownGpuWaitMilliseconds;
     private const int PacerStackBytes = 4 * 1024 * 1024;
     private static Thread? _windowThread;
     private static IMetalHostWindow? _hostWindow;
@@ -423,22 +428,38 @@ internal static partial class MetalV2Presenter
         Volatile.Write(ref _closeRequested, true);
         MetalShaderPrewarm.Stop();
         _host?.CommandStream.Wake();
-        if (workerQos is not null)
+        // A worker waiting for the GPU returns at once: one seconds behind, or waiting on a
+        // serial nothing will signal, would otherwise not see the stop. Only those waits: the
+        // worker's teardown (Shutdown, run inside this join) ignores the cancellation and waits
+        // for the GPU for real, at most TeardownGpuWaitMilliseconds, so the join allows for it.
+        var completions = _host?.Completions;
+        completions?.CancelWaits();
+        try
         {
-            if (!workerQos.IsCurrentThread && !workerQos.Join(2000))
+            if (workerQos is not null)
             {
-                Console.Error.WriteLine("[METAL-V2][WARN] The GPU worker did not stop within two seconds.");
+                if (!workerQos.IsCurrentThread && !workerQos.Join(WorkerStopMilliseconds))
+                {
+                    Console.Error.WriteLine(
+                        $"[METAL-V2][WARN] The GPU worker did not stop within {WorkerStopMilliseconds} ms: " +
+                        $"signalled={completions?.SignaledValue ?? 0} pending={completions?.PendingCount ?? 0}.");
+                }
+                return;
             }
-            return;
-        }
-        if (worker is null || worker == Thread.CurrentThread)
-        {
-            return;
-        }
 
-        if (!worker.Join(TimeSpan.FromSeconds(2)))
+            if (worker is null || worker == Thread.CurrentThread)
+            {
+                return;
+            }
+
+            if (!worker.Join(WorkerStopMilliseconds))
+            {
+                Console.Error.WriteLine($"[METAL-V2][WARN] The GPU worker did not stop within {WorkerStopMilliseconds} ms.");
+            }
+        }
+        finally
         {
-            Console.Error.WriteLine("[METAL-V2][WARN] The GPU worker did not stop within five seconds.");
+            completions?.ResumeWaits();
         }
     }
 
@@ -535,7 +556,10 @@ internal static partial class MetalV2Presenter
         }
         catch (Exception exception)
         {
-            Console.Error.WriteLine($"[METAL-V2][ERROR] The GPU worker stopped: {exception}");
+            // A read the stop refused (UnlandedReadException) ends the worker as the stop does; anything else is a failure.
+            Console.Error.WriteLine(SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException.IsStop(exception)
+                ? $"[METAL-V2][INFO] The GPU worker stopped inside a read the stop refused: {exception.Message}"
+                : $"[METAL-V2][ERROR] The GPU worker stopped: {exception}");
             host.CommandStream.Fail(exception);
         }
         finally
@@ -573,15 +597,16 @@ internal static partial class MetalV2Presenter
         }
         catch (Exception exception)
         {
-            Console.Error.WriteLine($"[METAL-V2][WARN] The command stream could not stop: {exception.Message}");
+            Console.Error.WriteLine(SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException.IsStop(exception)
+                ? $"[METAL-V2][INFO] The command stream stopped inside a read the stop refused: {exception.Message}"
+                : $"[METAL-V2][WARN] The command stream could not stop: {exception.Message}");
         }
 
         try
         {
             _relay?.StopAcceptingWork();
-            host.ImageCache.StopWatching();
-            host.FlushAndWaitForGpu();
-            host.ImageCache.Shutdown();
+            // Waits for the GPU for real even though the presenter cancelled the worker's waits.
+            _ = host.DrainForShutdown(TeardownGpuWaitMilliseconds);
         }
         catch (Exception exception)
         {

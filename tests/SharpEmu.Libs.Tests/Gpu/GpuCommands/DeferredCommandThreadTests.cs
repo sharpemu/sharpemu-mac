@@ -175,6 +175,115 @@ public sealed class DeferredCommandThreadTests
         Assert.False(producer.Producing);
     }
 
+    // A read the stopping GPU host refused on the render thread (UnlandedReadException) reaches the command thread as a
+    // refusal, from a synchronous callback (WaitFor) and from posted work (ThrowIfFailed): never inside an
+    // InvalidOperationException, which the shader cache's filters take for a rejected shader or plan and go on from
+    // (ShaderProgramCache: the draw skipped, or links per record), so the slice would not end at the stop. Any other
+    // failure keeps the InvalidOperationException it had.
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void ARefusedReadReachesTheCommandThreadAsARefusalNotAsAnInvalidOperation(bool synchronous, bool refusal)
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        using var completed = new ManualResetEventSlim();
+        Exception thrown = refusal
+            ? new SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException("refused")
+            : new InvalidOperationException("the work failed");
+        Exception? seen = null;
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            try
+            {
+                if (synchronous)
+                {
+                    producer.Run(() => throw thrown);
+                }
+                else
+                {
+                    producer.Post(() => throw thrown);
+                    // Returns once the posted work has run and failed (or throws that failure itself).
+                    producer.Run(static () => { });
+                    producer.ThrowIfFailed();
+                }
+            }
+            catch (Exception exception)
+            {
+                seen = exception;
+            }
+
+            completed.Set();
+        }, () => { }));
+        producer.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                try
+                {
+                    producer.RunBatch(long.MaxValue, 64, () => { });
+                }
+                catch (Exception exception) when (Wraps(exception, thrown))
+                {
+                    // Posted work rethrows its failure on the render thread too, and the thread's failure after it.
+                }
+
+                return completed.IsSet;
+            }, TimeSpan.FromSeconds(10)), "the command thread never got past the failed work");
+            Assert.NotNull(seen);
+            Assert.Same(thrown, seen!.InnerException);
+            if (refusal)
+            {
+                Assert.IsType<SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException>(seen);
+                Assert.True(SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException.IsStop(seen));
+                // The filters at ShaderProgramCache.cs (the draw's link, the per-record fallback) do not take it.
+                Assert.False(seen is InvalidOperationException or SharpEmu.ShaderCompiler.Resources.ResourcePlanException);
+            }
+            else
+            {
+                Assert.IsType<InvalidOperationException>(seen);
+                Assert.False(SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException.IsStop(seen));
+            }
+        }
+        finally
+        {
+            try
+            {
+                producer.Stop(() =>
+                {
+                    try
+                    {
+                        producer.RunBatch(long.MaxValue, 64, () => { });
+                    }
+                    catch (Exception exception) when (Wraps(exception, thrown))
+                    {
+                    }
+                });
+            }
+            catch (Exception exception) when (Wraps(exception, thrown))
+            {
+                // Stop reports the posted work's failure once more.
+            }
+        }
+    }
+
+    private static bool Wraps(Exception? exception, Exception inner)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (ReferenceEquals(current, inner))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // A barrier or pass end only orders GPU commands: it runs in stream order like any other
     // item, but the draws after it do not wait for it to resolve their programs.
     [Fact]
