@@ -247,7 +247,7 @@ public static unsafe class RosettaSafeFlush
     /// barrier in effect, as the line says. A slot that cannot be restored keeps the stub (which works: it is the
     /// barrier, only unverified) and the line says so.
     /// </summary>
-    private static string RollBack(List<nint> patched, nint stub, nint target, List<string> warnings)
+    internal static string RollBack(List<nint> patched, nint stub, nint target, List<string> warnings)
     {
         var failed = new List<string>();
         foreach (var slot in patched)
@@ -368,7 +368,7 @@ public static unsafe class RosettaSafeFlush
         return kr != 0 || regionAddress > (ulong)address ? -1 : info[0];
     }
 
-    private static bool TryPatchSlot(nint slot, nint expected, nint replacement, List<string> warnings,
+    internal static bool TryPatchSlot(nint slot, nint expected, nint replacement, List<string> warnings,
         out string error)
     {
         var pageSize = (nint)Environment.SystemPageSize;
