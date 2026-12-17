@@ -81,6 +81,9 @@ internal static partial class MetalV2Presenter
     private static long _presentedGuestFrames;
     // Independent of the resettable statistics counters and the published flip queue.
     private static long _adoptedGuestFrameSequence;
+
+    // The adopted guest frame the window last drew (committed to a drawable): the present probe's "presented".
+    private static long _shownGuestFrameSequence;
     private static long _hostFrameSequence;
     private static readonly bool ReusePresentedFrame =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_REUSE_PRESENTED_FRAME") != "0";
@@ -646,6 +649,7 @@ internal static partial class MetalV2Presenter
         }
         finally
         {
+            ReportPresentProbe();
             ReleaseSystemUiResources();
             ReleasePerfOverlayResources();
             ReleaseOverlayLayerResources();
@@ -797,6 +801,11 @@ internal static partial class MetalV2Presenter
                     ReleaseWarmupSplash();
                 }
 
+                // SHARPEMU_PRESENT_PROBE: a newly adopted guest frame is read back once the capture path is free.
+                var probeSequence = presented != 0 && !movie && texture == presented && MetalPresentProbe.Wants(presentedSequence)
+                    ? presentedSequence
+                    : 0;
+                var probeWanted = probeSequence != 0 && (captureWanted || ReadbackIdle());
                 var stamp = new MetalPresentationStamp(
                     presentedSequence, _hostFrameSequence, movie ? _movieFallbackSerial : 0,
                     texture, _drawableWidth, _drawableHeight, _layerHdrActive,
@@ -808,7 +817,8 @@ internal static partial class MetalV2Presenter
                 if (ReusePresentedFrame &&
                     !PresentationCache.NeedsPresent(
                         in stamp,
-                        (presented == 0 && !movie) || PerfOverlayNeedsPresent() || OverlayLayersNeedPresent() || captureWanted))
+                        (presented == 0 && !movie) || PerfOverlayNeedsPresent() || OverlayLayersNeedPresent() || captureWanted ||
+                        probeWanted))
                 {
                     ReportPresentationStatistics(presented: false);
                     // nextDrawable normally paces this loop; skipping it must not spin.
@@ -847,11 +857,11 @@ internal static partial class MetalV2Presenter
                 EncodeOverlayLayers(encoder);
                 EncodePerfOverlay(encoder, window.ContentsScale);
                 MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
-                if (captureWanted)
+                if (captureWanted || probeWanted)
                 {
                     // The same frame without the overlays, after the drawable's pass and before the commit below.
                     StartFrameReadback(commandBuffer, texture, width, height, !movie && presented != 0 && presentedHdr,
-                        fill: false);
+                        fill: false, probeWanted ? probeSequence : 0, forRequests: captureWanted);
                 }
 
                 MetalNative.SendVoid(commandBuffer, MetalNative.Selector("presentDrawable:"), drawable);
@@ -860,6 +870,11 @@ internal static partial class MetalV2Presenter
                 if (MetalV2Diagnostics.FlipCopies && presented != 0 && texture == presented)
                 {
                     MetalFlipCopyPool.NoteSampled(presented, commandBuffer);
+                }
+
+                if (presented != 0 && texture == presented)
+                {
+                    Volatile.Write(ref _shownGuestFrameSequence, presentedSequence);
                 }
 
                 PresentationCache.RecordPresented(in stamp);
@@ -1204,6 +1219,10 @@ internal static partial class MetalV2Presenter
     internal static bool NeedsLinearEncode(ulong pixelFormat, bool hdr) =>
         !hdr && pixelFormat is MtlFormat.Rgba16Float or MtlFormat.Rgba32Float;
 
+    /// <summary>The viewport <see cref="EncodePresent"/> draws a frame of this size into in the current drawable.</summary>
+    private static PresentViewport PresentViewportFor(uint frameWidth, uint frameHeight, bool fill) =>
+        PresentViewport.For(_drawableWidth, _drawableHeight, frameWidth, frameHeight, _videoOptions.ScalingMode, fill);
+
     // sdrTarget: the target is a BGRA8 capture texture, whatever the layer is (the HDR pipeline writes extended-range
     // floats). fill: stretch over the whole target, as a paused frame (already composed at a drawable's size) is.
     private static void EncodePresent(
@@ -1222,33 +1241,16 @@ internal static partial class MetalV2Presenter
             MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), pipeline);
         }
 
-        var scaleX = _drawableWidth / frameWidth;
-        var scaleY = _drawableHeight / frameHeight;
-        var viewportWidth = _drawableWidth;
-        var viewportHeight = _drawableHeight;
-        if (!fill && _videoOptions.ScalingMode != HostScalingMode.Stretch)
-        {
-            var scale = _videoOptions.ScalingMode == HostScalingMode.Cover
-                ? Math.Max(scaleX, scaleY)
-                : Math.Min(scaleX, scaleY);
-            if (_videoOptions.ScalingMode == HostScalingMode.Integer && scale >= 1)
-            {
-                scale = Math.Floor(scale);
-            }
-
-            viewportWidth = frameWidth * scale;
-            viewportHeight = frameHeight * scale;
-        }
-
+        var viewport = PresentViewportFor(frameWidth, frameHeight, fill);
         MetalNative.SendVoidViewport(
             encoder,
             MetalNative.Selector("setViewport:"),
             new MtlViewport
             {
-                OriginX = (_drawableWidth - viewportWidth) * 0.5,
-                OriginY = (_drawableHeight - viewportHeight) * 0.5,
-                Width = viewportWidth,
-                Height = viewportHeight,
+                OriginX = viewport.X,
+                OriginY = viewport.Y,
+                Width = viewport.Width,
+                Height = viewport.Height,
                 ZNear = 0,
                 ZFar = 1,
             });

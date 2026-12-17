@@ -28,7 +28,17 @@ internal static partial class MetalV2Presenter
     private static Action<CapturedFrame?>? _captureRequests;
     private static MetalFrameReadback? _readback;
     private static int _readbacksCopying;
-    private static readonly ConcurrentQueue<(CapturedFrame? Frame, long Epoch)> _capturedFrames = new();
+    private static readonly ConcurrentQueue<CapturedReadback> _capturedFrames = new();
+
+    // A finished readback: ForRequests when the capture requests waiting at its start asked for it (otherwise only the
+    // present probe did), ProbeSequence the guest frame it shows when the probe takes it (0: not for the probe), Viewport
+    // where that frame lies in it.
+    private readonly record struct CapturedReadback(
+        CapturedFrame? Frame, long Epoch, long ProbeSequence, bool ForRequests, PresentViewport Viewport);
+
+    private static long _readbackProbeSequence;
+    private static bool _readbackForRequests;
+    private static PresentViewport _readbackViewport;
 
     // Moves when the last waiting request is cancelled and when the presenter's system UI ends: a readback encoded for
     // an earlier epoch (still in flight or being copied) answers nobody, so a request made after a cancel, or a later
@@ -120,14 +130,27 @@ internal static partial class MetalV2Presenter
     {
         lock (_captureGate)
         {
-            return _captureRequests is not null && _readback is null && Volatile.Read(ref _readbacksCopying) == 0 &&
-                   _capturedFrames.IsEmpty;
+            return _captureRequests is not null && ReadbackIdleLocked();
         }
     }
 
+    // No readback encoded, being copied, or waiting for delivery: one at a time.
+    private static bool ReadbackIdle()
+    {
+        lock (_captureGate)
+        {
+            return ReadbackIdleLocked();
+        }
+    }
+
+    private static bool ReadbackIdleLocked() =>
+        _readback is null && Volatile.Read(ref _readbacksCopying) == 0 && _capturedFrames.IsEmpty;
+
     // Window thread: draws the frame being presented into a capture texture in this command buffer, after the pass that
     // draws it into the drawable and before the commit (so it is always committed), and blits it into a shared buffer the window thread collects later.
-    private static void StartFrameReadback(nint commandBuffer, nint texture, uint width, uint height, bool pqSource, bool fill)
+    // forRequests: the waiting capture requests get it; probeSequence (not 0): the present probe gets it as that guest frame.
+    private static void StartFrameReadback(nint commandBuffer, nint texture, uint width, uint height, bool pqSource, bool fill,
+        long probeSequence = 0, bool forRequests = true)
     {
         long epoch;
         lock (_captureGate)
@@ -135,14 +158,20 @@ internal static partial class MetalV2Presenter
             epoch = _captureEpoch;
         }
 
+        if (probeSequence != 0)
+        {
+            MetalPresentProbe.NoteAttempt(probeSequence);
+        }
+
         if (texture == 0 || width == 0 || height == 0)
         {
             // Nothing presented yet: a black image is not the screen, so the capture fails.
-            Interlocked.Increment(ref CapturesFailed);
-            Console.Error.WriteLine("[METAL-V2][WARN] system_ui.capture_failed: no guest frame has been presented yet.");
-            _capturedFrames.Enqueue((null, epoch));
+            NoteReadbackFailed(forRequests, "no guest frame has been presented yet");
+            _capturedFrames.Enqueue(new CapturedReadback(null, epoch, probeSequence, forRequests, default));
             return;
         }
+
+        var viewport = PresentViewportFor(width, height, fill);
 
         var targetWidth = (int)_drawableWidth;
         var targetHeight = (int)_drawableHeight;
@@ -153,9 +182,8 @@ internal static partial class MetalV2Presenter
             out var error);
         if (readback is null)
         {
-            Interlocked.Increment(ref CapturesFailed);
-            Console.Error.WriteLine($"[METAL-V2][WARN] system_ui.capture_failed: {error}");
-            _capturedFrames.Enqueue((null, epoch));
+            NoteReadbackFailed(forRequests, error);
+            _capturedFrames.Enqueue(new CapturedReadback(null, epoch, probeSequence, forRequests, viewport));
             return;
         }
 
@@ -163,6 +191,23 @@ internal static partial class MetalV2Presenter
         {
             _readback = readback;
             _readbackEpoch = epoch;
+            _readbackProbeSequence = probeSequence;
+            _readbackForRequests = forRequests;
+            _readbackViewport = viewport;
+        }
+    }
+
+    // A readback that could not be encoded: a capture request's counts as a failed capture; the probe's only is reported.
+    private static void NoteReadbackFailed(bool forRequests, string error)
+    {
+        if (forRequests)
+        {
+            Interlocked.Increment(ref CapturesFailed);
+            Console.Error.WriteLine($"[METAL-V2][WARN] system_ui.capture_failed: {error}.");
+        }
+        else
+        {
+            Console.Error.WriteLine($"[METAL-V2][WARN] present_probe readback failed: {error}.");
         }
     }
 
@@ -171,13 +216,14 @@ internal static partial class MetalV2Presenter
     private static void PollFrameReadback()
     {
         MetalFrameReadback? finished = null;
-        long finishedEpoch = 0;
+        var finishedTag = default(CapturedReadback);
         lock (_captureGate)
         {
             if (_readback is { IsComplete: true } readback)
             {
                 finished = readback;
-                finishedEpoch = _readbackEpoch;
+                finishedTag = new CapturedReadback(null, _readbackEpoch, _readbackProbeSequence, _readbackForRequests,
+                    _readbackViewport);
                 _readback = null;
                 Interlocked.Increment(ref _readbacksCopying);
             }
@@ -187,28 +233,40 @@ internal static partial class MetalV2Presenter
         {
             ThreadPool.QueueUserWorkItem(static state =>
             {
-                var (readback, epoch) = ((MetalFrameReadback, long))state!;
+                var (readback, tag) = ((MetalFrameReadback, CapturedReadback))state!;
                 CapturedFrame? frame = null;
                 try
                 {
                     frame = readback.TakeFrame(out var error);
                     if (frame is null)
                     {
-                        Console.Error.WriteLine($"[METAL-V2][WARN] system_ui.capture_failed: {error}");
+                        Console.Error.WriteLine(tag.ForRequests
+                            ? $"[METAL-V2][WARN] system_ui.capture_failed: {error}"
+                            : $"[METAL-V2][WARN] present_probe readback failed: {error}");
                     }
                 }
                 finally
                 {
                     readback.Dispose();
-                    _capturedFrames.Enqueue((frame, epoch));
+                    _capturedFrames.Enqueue(tag with { Frame = frame });
                     Interlocked.Decrement(ref _readbacksCopying);
                 }
-            }, (finished, finishedEpoch));
+            }, (finished, finishedTag));
         }
 
         while (_capturedFrames.TryDequeue(out var captured))
         {
             var frame = captured.Frame;
+            if (captured.ProbeSequence != 0 && frame is not null)
+            {
+                MetalPresentProbe.Offer(frame, captured.ProbeSequence, captured.Viewport);
+            }
+
+            if (!captured.ForRequests)
+            {
+                // Read back for the probe only: a request made since did not ask for a frame this old.
+                continue;
+            }
             Action<CapturedFrame?>? callbacks;
             lock (_captureGate)
             {
@@ -237,7 +295,34 @@ internal static partial class MetalV2Presenter
     }
 
     /// <summary>Waits for an encoded readback and delivers it (tests: the window thread does this on its passes).</summary>
-    internal static bool DeliverFrameReadbackForTests(TimeSpan timeout)
+    internal static bool DeliverFrameReadbackForTests(TimeSpan timeout) => DeliverFrameReadback(timeout);
+
+    // Window thread, at the presenter's end with the probe on: the readback of the last frame may still be in flight; it
+    // gets a second to land, then the probe line is printed (stderr, before the GPU process's exit summary).
+    private static void ReportPresentProbe()
+    {
+        if (!MetalPresentProbe.Enabled)
+        {
+            return;
+        }
+
+        try
+        {
+            using var pool = MetalAutoreleasePool.Enter();
+            if (!DeliverFrameReadback(TimeSpan.FromSeconds(1)))
+            {
+                Console.Error.WriteLine("[METAL-V2][WARN] present_probe: the last readback did not finish within a second.");
+            }
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine($"[METAL-V2][WARN] present_probe: the last readback failed: {exception.Message}");
+        }
+
+        Console.Error.WriteLine(MetalPresentProbe.Report(Volatile.Read(ref _shownGuestFrameSequence)));
+    }
+
+    private static bool DeliverFrameReadback(TimeSpan timeout)
     {
         var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
         while (Environment.TickCount64 < deadline)
@@ -486,6 +571,13 @@ internal static partial class MetalV2Presenter
     /// <summary>Tests: what PresentFrame encodes for a wanted capture.</summary>
     internal static void StartFrameReadbackForTests(nint commandBuffer, nint texture, uint width, uint height, bool pqSource) =>
         StartFrameReadback(commandBuffer, texture, width, height, pqSource, fill: false);
+
+    /// <summary>Tests: what PresentFrame encodes when the present probe wants guest frame <paramref name="sequence"/>.</summary>
+    internal static void StartProbeReadbackForTests(
+        nint commandBuffer, nint texture, uint width, uint height, long sequence, bool forRequests) =>
+        StartFrameReadback(commandBuffer, texture, width, height, pqSource: false, fill: false, sequence, forRequests);
+
+    internal static bool ReadbackIdleForTests => ReadbackIdle();
 
     internal static bool CaptureWantedForTests => CaptureWanted();
 
