@@ -36,10 +36,45 @@ public sealed class RosettaSafeFlushTests
 
         Assert.True(RosettaSafeFlush.IsBound, status);
         Assert.Contains("stub, bound", status, StringComparison.Ordinal);
+        // libcoreclr's import slot points into that page: it must not stay writable (the kernel's protection).
+        Assert.Contains("stub page r-x", status, StringComparison.Ordinal);
         var before = RosettaSafeFlush.FlushedThreads;
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
         Assert.True(RosettaSafeFlush.FlushedThreads > before, "a GC suspension did not go through the stub");
         Assert.Same(status, RosettaSafeFlush.Install()); // once per process
+    }
+
+    // The fork guard: Process.Start forks on macOS, and every fork must wait for the stub's lock (pthread_atfork),
+    // so no suspension overlaps it. Deterministic, unlike the stress below.
+    [Fact]
+    public void AForkInThisTestHostGoesThroughTheForkGuard()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        var status = RosettaSafeFlush.Install();
+        var guarded = Translated && !Disabled && Environment.GetEnvironmentVariable(RosettaSafeFlush.ForkGuardVariable) != "0";
+        Assert.Equal(guarded, RosettaSafeFlush.IsForkGuarded);
+        if (guarded) Assert.Contains("fork guard on", status, StringComparison.Ordinal);
+
+        var before = RosettaSafeFlush.GuardedForks;
+        using (var child = System.Diagnostics.Process.Start(
+            new System.Diagnostics.ProcessStartInfo("/usr/bin/true") { UseShellExecute = false })!)
+        {
+            Assert.True(child.WaitForExit(TimeSpan.FromSeconds(60)), "/usr/bin/true did not exit");
+            Assert.Equal(0, child.ExitCode);
+        }
+
+        if (guarded)
+        {
+            Assert.True(RosettaSafeFlush.GuardedForks > before, "Process.Start forked without the guard's prepare handler");
+            // The lock is free again after the fork: a flush still goes through the stub.
+            var flushed = RosettaSafeFlush.FlushedThreads;
+            Interlocked.MemoryBarrierProcessWide();
+            Assert.True(RosettaSafeFlush.FlushedThreads > flushed, "the stub's lock stayed taken after a fork");
+        }
+        else
+        {
+            Assert.Equal(before, RosettaSafeFlush.GuardedForks);
+        }
     }
 
     [Fact]
@@ -58,22 +93,72 @@ public sealed class RosettaSafeFlushTests
         if (!Translated) Assert.Contains("not under Rosetta", on.Output, StringComparison.Ordinal);
     }
 
-    // The regression test. Without the stub this stress froze 1 run in a few under Rosetta (see the measurement in
-    // the commit that added it); with it, collections back to back while threads allocate, JIT, start and end,
-    // sit in system calls, run process-wide barriers and start children must all finish.
+    // A standalone GC (DOTNET_GCName) has its own FlushProcessWriteBuffers and its own import slot: "bound" must
+    // mean that slot was rebound too, not only libcoreclr's.
+    [Fact]
+    public async Task AStandaloneGcIsReboundToo()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        var gc = Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(), "libclrgc.dylib");
+        if (!File.Exists(gc)) return; // the runtime ships it; nothing to check without it
+        var result = await RunStress(0, new Dictionary<string, string?>
+        {
+            [RosettaSafeFlush.DisableVariable] = null,
+            ["DOTNET_GCName"] = "libclrgc.dylib",
+        });
+        Assert.True(result.Completed, result.Output);
+        Assert.Contains("STRESS_OK", result.Output, StringComparison.Ordinal);
+        if (Translated)
+        {
+            Assert.Contains("bound: yes", result.Output, StringComparison.Ordinal);
+            Assert.Contains("libclrgc.dylib import slot", result.Output, StringComparison.Ordinal);
+        }
+    }
+
+    // The regression tests, two stress children at once under one watchdog each. Without the stub the first froze
+    // 1 run in a few under Rosetta; without the fork guard the second (the same load plus two threads forking
+    // through Process.Start) froze within seconds (see the measurements in the commits that added them). With both,
+    // collections back to back while threads allocate, JIT, start and end, sit in system calls, run process-wide
+    // barriers, and spawn or fork children must all finish. Nothing here depends on throughput: a run passes when
+    // it finishes, and the fork run only has to have forked at all, every fork through the guard.
     [Fact]
     public async Task CollectionsUnderLoadFinishInAChildProcessUnderAWatchdog()
     {
         if (!OperatingSystem.IsMacOS()) return;
         var seconds = Translated ? 20 : 5;
-        var result = await RunStress(seconds, new Dictionary<string, string?> { [RosettaSafeFlush.DisableVariable] = null },
-            "--spawn");
+        // SHARPEMU_ROSETTA_FORK_GUARD passes through: with =0 this test shows the fork freeze (and fails).
+        var environment = new Dictionary<string, string?> { [RosettaSafeFlush.DisableVariable] = null };
+        var spawnRun = RunStress(seconds, environment, "--spawn");
+        var forkRun = RunStress(seconds, environment, "--fork");
+        foreach (var (mode, result) in new[] { ("--spawn", await spawnRun), ("--fork", await forkRun) })
+        {
+            Assert.True(result.Completed,
+                $"the {mode} stress child froze and was killed {StressGrace.TotalSeconds:0} s past its {seconds} s run:\n{result.Output}");
+            Assert.True(result.ExitCode == 0, result.Output);
+            Assert.Contains("STRESS_OK", result.Output, StringComparison.Ordinal);
+            Assert.Contains(Translated ? "bound=yes" : "bound=no", result.Output, StringComparison.Ordinal);
+        }
 
-        Assert.True(result.Completed,
-            $"the stress child froze and was killed {StressGrace.TotalSeconds:0} s past its {seconds} s run:\n{result.Output}");
-        Assert.True(result.ExitCode == 0, result.Output);
-        Assert.Contains("STRESS_OK", result.Output, StringComparison.Ordinal);
-        Assert.Contains(Translated ? "bound=yes" : "bound=no", result.Output, StringComparison.Ordinal);
+        // posix_spawn runs no atfork handlers: the spawn run's children never waited for the guard.
+        var spawn = (await spawnRun).Output;
+        Assert.True(Counter(spawn, "children") > 0, $"the --spawn stress never spawned:\n{spawn}");
+        Assert.Equal(0, Counter(spawn, "guarded"));
+
+        var fork = (await forkRun).Output;
+        var forks = Counter(fork, "forks");
+        Assert.True(forks > 0, $"the --fork stress never forked:\n{fork}");
+        if (Translated)
+        {
+            Assert.Contains("forkguard=yes", fork, StringComparison.Ordinal);
+            Assert.True(Counter(fork, "guarded") >= forks, $"a fork bypassed the guard:\n{fork}");
+        }
+    }
+
+    private static long Counter(string output, string name)
+    {
+        var line = output.Split('\n').Last(line => line.StartsWith("STRESS_OK", StringComparison.Ordinal));
+        var field = line.Split(' ').Single(field => field.StartsWith(name + "=", StringComparison.Ordinal));
+        return long.Parse(field.AsSpan(name.Length + 1), System.Globalization.CultureInfo.InvariantCulture);
     }
 
     private static Task<HostChildProcessResult> RunStress(int seconds, IReadOnlyDictionary<string, string?> environment,

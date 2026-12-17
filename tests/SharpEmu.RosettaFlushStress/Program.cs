@@ -3,13 +3,15 @@
 
 // GC stress for the Rosetta FlushProcessWriteBuffers freeze (RosettaSafeFlush). Run it as an x86-64 process:
 //
-//   DOTNET_ROOT=$HOME/.dotnet-x64 $HOME/.dotnet-x64/dotnet SharpEmu.RosettaFlushStress.dll [seconds] [--spawn]
+//   DOTNET_ROOT=$HOME/.dotnet-x64 $HOME/.dotnet-x64/dotnet SharpEmu.RosettaFlushStress.dll [seconds] [--spawn] [--fork]
 //
 // It installs RosettaSafeFlush as the emulator does (SHARPEMU_ROSETTA_SAFE_FLUSH=0 keeps the runtime's own
 // barrier), then for the given time (default 20 s) collects back to back while other threads allocate, JIT and
 // drop dynamic methods, start and end threads, sit in system calls and run process-wide barriers; with --spawn
-// it also starts /usr/bin/true children. It prints one progress line a second and STRESS_OK at the end. A run
-// that freezes prints nothing more and never exits: whoever started it must kill it at a deadline.
+// it also starts /usr/bin/true children with posix_spawn (HostChildProcess), with --fork with Process.Start, which
+// forks on macOS (the fork guard's case: SHARPEMU_ROSETTA_FORK_GUARD=0 shows the freeze). It prints one progress
+// line a second and STRESS_OK at the end. A run that freezes prints nothing more and never exits: whoever started
+// it must kill it at a deadline.
 
 using System.Reflection.Emit;
 using System.Runtime.InteropServices;
@@ -17,13 +19,14 @@ using SharpEmu.GpuRemote;
 
 var seconds = args.Length > 0 && int.TryParse(args[0], out var requested) ? requested : 20;
 var spawn = args.Contains("--spawn");
+var fork = args.Contains("--fork");
 var status = RosettaSafeFlush.Install();
 Console.WriteLine($"status: {status}");
 Console.WriteLine($"bound: {(RosettaSafeFlush.IsBound ? "yes" : "no")}");
 
 using var stop = new CancellationTokenSource();
 var token = stop.Token;
-long collections = 0, methods = 0, threadsStarted = 0, barriers = 0, children = 0;
+long collections = 0, methods = 0, threadsStarted = 0, barriers = 0, children = 0, forks = 0;
 var workers = new List<Thread>();
 
 void Run(string name, Action body)
@@ -119,6 +122,27 @@ if (spawn)
     });
 }
 
+// Process.Start forks on macOS in .NET 10: two threads, so forks also overlap each other.
+if (fork)
+{
+    for (var i = 0; i < 2; i++)
+    {
+        Run("fork", () =>
+        {
+            using var child = System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo("/usr/bin/true") { UseShellExecute = false })!;
+            child.WaitForExit();
+            if (child.ExitCode != 0)
+            {
+                Console.WriteLine($"STRESS_FAIL forked child exit={child.ExitCode}");
+                Environment.Exit(2);
+            }
+
+            Interlocked.Increment(ref forks);
+        });
+    }
+}
+
 var clock = System.Diagnostics.Stopwatch.StartNew();
 while (clock.Elapsed < TimeSpan.FromSeconds(seconds))
 {
@@ -126,13 +150,16 @@ while (clock.Elapsed < TimeSpan.FromSeconds(seconds))
     Console.WriteLine($"t={clock.Elapsed.TotalSeconds:0} gcs={Interlocked.Read(ref collections)} " +
         $"jit={Interlocked.Read(ref methods)} threads={Interlocked.Read(ref threadsStarted)} " +
         $"barriers={Interlocked.Read(ref barriers)} children={Interlocked.Read(ref children)} " +
+        $"forks={Interlocked.Read(ref forks)} guarded={RosettaSafeFlush.GuardedForks} " +
         $"flushed={RosettaSafeFlush.FlushedThreads}");
 }
 
 stop.Cancel();
 foreach (var worker in workers) worker.Join();
 Console.WriteLine($"STRESS_OK seconds={clock.Elapsed.TotalSeconds:0} gcs={collections} barriers={barriers} " +
-    $"flushed={RosettaSafeFlush.FlushedThreads} bound={(RosettaSafeFlush.IsBound ? "yes" : "no")}");
+    $"children={children} forks={forks} guarded={RosettaSafeFlush.GuardedForks} " +
+    $"flushed={RosettaSafeFlush.FlushedThreads} bound={(RosettaSafeFlush.IsBound ? "yes" : "no")} " +
+    $"forkguard={(RosettaSafeFlush.IsForkGuarded ? "yes" : "no")}");
 return 0;
 
 [DllImport("libc")]
