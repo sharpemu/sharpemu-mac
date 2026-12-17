@@ -66,10 +66,29 @@ internal static unsafe class PosixFaultBridge
     private const ulong HostStackSearchBytes = 0x100_0000;
     private const int SignalStackGap = 0x1000;
 
+    // Install is reached from every DirectExecutionBackend a process creates, and test hosts create them on
+    // parallel threads. The first install (warm-up, trampoline, sigaction) must run exactly once: two at once
+    // saved each other's trampoline as the "previous" action and cleared each other's warm-up flag.
+    private static readonly object InstallGate = new();
     private static bool _handlersInstalled;
     private static nint _signalTrampoline;
     private static bool _rawRecoveryEnabled;
+
+    // Set only around this thread's own dispatch of the fabricated warm-up frame. Per thread: a process-wide
+    // flag let one installer's warm-up end while another's was still inside its dispatch, which then ran its
+    // all-zero frame (siginfo null, every register 0) through the full recovery chain as a real SIGSEGV and
+    // chained it to the previous action, resetting SIGSEGV to SIG_DFL or calling the runtime's handler with a
+    // null siginfo, and the host died; it also made a real fault on another thread look like a warm-up.
+    [ThreadStatic]
     private static bool _signalWarmup;
+
+    // Set when this thread's warm-up dispatch was not recovered; WarmUpSignalPath refuses the install.
+    [ThreadStatic]
+    private static bool _signalWarmupDeclined;
+
+    // The exception that ended this thread's warm-up dispatch, if one did, so the refusal can name it.
+    [ThreadStatic]
+    private static Exception? _signalWarmupFailure;
     private static readonly nint[] _previousActions = new nint[32];
     private static int _signalTraceCount;
     private static long _perfSignalCount;
@@ -114,6 +133,14 @@ internal static unsafe class PosixFaultBridge
             return;
         }
 
+        lock (InstallGate)
+        {
+            InstallLocked(handlers);
+        }
+    }
+
+    private static void InstallLocked(in DirectExecutionFaultHandlers handlers)
+    {
         _rawRecovery = handlers.RawRecovery;
         _recovery = handlers.Recovery;
         if (_handlersInstalled)
@@ -192,7 +219,13 @@ internal static unsafe class PosixFaultBridge
     /// cold handler is silently never invoked and the faulting instruction
     /// retries forever.
     /// </summary>
-    private static void WarmUpSignalPath(delegate* managed<void> warmUp)
+    /// <remarks>
+    /// The fabricated frame is no fault: if its dispatch is not recovered it is
+    /// never chained to the previous action (that would hand the runtime a null
+    /// siginfo, or reset the signal to SIG_DFL for the whole process); the
+    /// install is refused instead. Internal for the regression tests.
+    /// </remarks>
+    internal static void WarmUpSignalPath(delegate* managed<void> warmUp)
     {
         byte* testUserContext = stackalloc byte[512];
         new Span<byte>(testUserContext, 512).Clear();
@@ -201,9 +234,21 @@ internal static unsafe class PosixFaultBridge
         PosixSignalLayout.PrepareWarmUpContext(testUserContext, testMachineContext, 1024);
 
         _signalWarmup = true;
+        _signalWarmupDeclined = false;
+        _signalWarmupFailure = null;
         try
         {
             ((delegate* unmanaged<int, nint, nint, void>)&HandlePosixSignal)(PosixSigSegv, 0, (nint)testUserContext);
+            if (_signalWarmupDeclined)
+            {
+                var failure = _signalWarmupFailure;
+                var cause = failure is null ? "no exception was thrown" : $"{failure.GetType().Name}: {failure.Message}";
+                Console.Error.WriteLine(
+                    $"[LOADER][ERROR] POSIX fault bridge: the warm-up dispatch of the fabricated frame was not recovered ({cause}); refusing to install the signal handlers.");
+                throw new InvalidOperationException(
+                    $"The POSIX fault bridge's warm-up dispatch was not recovered ({cause}); the signal handlers were not installed.",
+                    failure);
+            }
 
             // Warm the branches the fabricated fault above skips without
             // spamming diagnostics: the benign-exception path through the
@@ -216,6 +261,8 @@ internal static unsafe class PosixFaultBridge
         finally
         {
             _signalWarmup = false;
+            _signalWarmupDeclined = false;
+            _signalWarmupFailure = null;
         }
     }
 
@@ -308,11 +355,15 @@ internal static unsafe class PosixFaultBridge
                 return;
             }
         }
-        catch
+        catch (Exception exception)
         {
             // A managed exception must never unwind out of a signal frame.
             route = TraceBridgeException;
             reason = TraceHandlerException;
+            if (_signalWarmup)
+            {
+                _signalWarmupFailure = exception;
+            }
         }
         finally
         {
@@ -326,6 +377,13 @@ internal static unsafe class PosixFaultBridge
                 // A missing final slot remains explicitly unknown to the reader.
             }
             _signalHandlerDepth--;
+        }
+
+        if (_signalWarmup)
+        {
+            // This thread's fabricated warm-up frame, not a fault: never chain it (see WarmUpSignalPath).
+            _signalWarmupDeclined = true;
+            return;
         }
 
         ChainPreviousAction(signal, siginfo, ucontext);
