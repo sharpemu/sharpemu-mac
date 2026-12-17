@@ -1249,7 +1249,10 @@ public static partial class KernelRuntimeCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        if (apertureBase - PrtAreaStartAddress > PrtAreaSize - apertureSize)
+        // The area is the application area. It ends higher for a title whose reservation was placed
+        // past the console's end (KernelMemoryCompatExports.ApplicationAreaEnd), and the aperture
+        // such a title derives from its base lies up there too.
+        if (apertureBase - PrtAreaStartAddress > KernelMemoryCompatExports.ApplicationAreaEnd - PrtAreaStartAddress - apertureSize)
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }

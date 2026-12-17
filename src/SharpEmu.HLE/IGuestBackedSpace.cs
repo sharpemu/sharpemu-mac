@@ -14,6 +14,16 @@ public interface IGuestBackedSpace
     bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address);
     bool TryHoldAvailableRange(ulong searchStart, ulong size, ulong alignment, out ulong address) =>
         TryHoldRangeAtOrAbove(searchStart, size, alignment, out address);
+
+    // The same search with the range allowed past the console's application area, up to
+    // GuestMemoryLayout.ShiftedUserAreaEnd. The kernel asks only for a title whose own reservation
+    // was placed up there (a host that blocks the area's start), once nothing below is free. A
+    // space with no room there refuses.
+    bool TryHoldAvailableRangePastConsoleArea(ulong searchStart, ulong size, ulong alignment, out ulong address)
+    {
+        address = 0;
+        return false;
+    }
     bool TryMapBacked(ulong address, ulong size, ulong backingOffset, GuestPageProtection protection, out HostViewFailure failure);
     bool TryUnmapBacked(ulong address, ulong size);
     bool TryClearBacking(ulong offset, ulong size);

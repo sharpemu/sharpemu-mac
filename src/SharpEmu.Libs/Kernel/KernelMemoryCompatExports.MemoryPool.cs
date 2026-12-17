@@ -126,7 +126,7 @@ public static partial class KernelMemoryCompatExports
         var flags = ctx[CpuRegister.Rcx] & (OrbisKernelMapFixed | OrbisKernelMapNoOverwrite);
         var output = ctx[CpuRegister.R8];
         if ((flags & OrbisKernelMapFixed) != 0)
-            requested = GuestVaHole.RelocateFixedRequest(requested, length);
+            requested = RelocateFixedRequest(requested, length);
         if (output == 0 || length == 0 || !IsAligned(length, PoolReserveGranularity) ||
             (alignment != 0 && ((alignment & (alignment - 1)) != 0 || !IsAligned(alignment, PoolReserveGranularity))))
             return MemoryInvalidArgument;

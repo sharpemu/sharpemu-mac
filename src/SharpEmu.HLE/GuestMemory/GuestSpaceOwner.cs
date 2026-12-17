@@ -21,8 +21,9 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
     public const ulong GuestPage = 0x4000;
     private const ulong LowFixedAddressStart = 0x1_0000_0000;
     private const ulong LowFixedAddressEnd = 0x7_0000_0000;
-    private const ulong UserAddressStart = 0x10_0000_0000;
-    private const ulong UserAddressEnd = 0xFC_0000_0000;
+    private const ulong UserAddressStart = GuestMemoryLayout.UserAreaStart;
+    // Where the host blocks the start of the application area, a title's area can end higher; it is held that far.
+    private static ulong UserAddressEnd => GuestMemoryLayout.HostUserAreaEnd;
     private const ulong MinimumPreReservedRange = 0x0100_0000;
 
     private readonly IHostViewMemory _host;

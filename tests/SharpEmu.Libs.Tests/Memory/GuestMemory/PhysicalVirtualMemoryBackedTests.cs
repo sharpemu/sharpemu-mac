@@ -606,13 +606,32 @@ public sealed unsafe class PhysicalVirtualMemoryBackedTests
     public void SearchStaysBelowTheReferenceUpperBound()
     {
         if (!Supported) return;
-        const ulong bound = 0xFC_0000_0000;
+        const ulong bound = GuestMemoryLayout.UserAreaEnd;
         var host = HostViewMemory.Create();
         using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
         Assert.False(memory.TryHoldRangeAtOrAbove(bound, Segment, Segment, out _));
+        Assert.False(memory.TryHoldAvailableRange(bound, Segment, Segment, out _));
         Assert.False(memory.TryHoldRangeAtOrAbove(bound - Segment, 2 * Segment, Segment, out _));
         if (memory.TryHoldRangeAtOrAbove(bound - HoleSize(host), Segment, Segment, out var address))
         {
+            Assert.True(address + Segment <= bound);
+        }
+    }
+
+    // The part of the application area past the console's end, which exists for a title whose reservation
+    // was placed above a host's blocked window, is handed out only by the search that names it.
+    [Fact]
+    public void TheSearchPastTheConsoleAreaStaysBelowTheShiftedEnd()
+    {
+        if (!Supported) return;
+        const ulong bound = GuestMemoryLayout.ShiftedUserAreaEnd;
+        var host = HostViewMemory.Create();
+        using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
+        Assert.False(memory.TryHoldAvailableRangePastConsoleArea(bound, Segment, Segment, out _));
+        Assert.False(memory.TryHoldAvailableRangePastConsoleArea(bound - Segment, 2 * Segment, Segment, out _));
+        if (memory.TryHoldAvailableRangePastConsoleArea(GuestMemoryLayout.UserAreaEnd, Segment, Segment, out var address))
+        {
+            Assert.True(address >= GuestMemoryLayout.UserAreaEnd);
             Assert.True(address + Segment <= bound);
         }
     }

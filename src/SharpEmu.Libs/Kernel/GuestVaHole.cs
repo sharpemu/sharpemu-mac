@@ -44,9 +44,17 @@ internal static class GuestVaHole
     internal static bool? RelocatesOverride { get; set; }
 
     public static bool SkipsSearch => SkipsSearchOverride ?? OperatingSystem.IsMacOS();
-    public static bool BlocksFixed => BlocksFixedOverride ?? OperatingSystem.IsMacOSVersionAtLeast(27);
+    public static bool BlocksFixed => BlocksFixedOverride ?? SharpEmu.HLE.GuestMemoryLayout.HostBlocksUserAreaStart;
 
     public static int BlockedFixedRequests => Volatile.Read(ref _blockedFixedRequests);
+
+    // How far the application area can be extended. A host that blocks the window cannot map the
+    // area's first 0x60_0000_0000 bytes; for a title whose reservation is too large for what is left
+    // below the console's end the area keeps its size and ends that much higher
+    // (GuestMemoryLayout.ShiftedUserAreaEnd), and the reservation is placed above the window and
+    // runs past the console's end instead of into the window (KernelMemoryCompatExports).
+    public static ulong ExtendedAreaEnd =>
+        BlocksFixed ? SharpEmu.HLE.GuestMemoryLayout.ShiftedUserAreaEnd : SharpEmu.HLE.GuestMemoryLayout.UserAreaEnd;
 
     // The one amount both workarounds move a window address by.
     public static ulong Shift { get; } = ReadShift();

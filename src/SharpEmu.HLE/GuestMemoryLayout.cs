@@ -25,16 +25,17 @@ public static class GuestMemoryLayout
     // macOS 27 keeps [0xF_C000_0000, 0x70_0000_0000) to itself (Libs GuestVaHole): the first
     // 0x60_0000_0000 bytes of the application area cannot be mapped there. A title that asks the
     // kernel for more address space than what is left below UserAreaEnd (Unreal reserves
-    // 0xC0_0000_0000 in one piece) can only be served above the window, so on such a host the area
-    // the kernel hands out keeps the console's size and ends that much higher. Everything that
-    // covers "all guest addresses" (the address ranges held at startup, the GPU memory trackers,
-    // the GPU process's replica) reaches at least this far.
+    // 0xC0_0000_0000 in one piece) can only be served above the window, so for such a title the
+    // area keeps the console's size and ends that much higher (Libs KernelMemoryCompatExports).
+    // Everything that covers "all guest addresses" (the address ranges held at startup, the GPU
+    // memory trackers, the GPU process's replica) reaches at least this far.
     public const ulong HostBlockedWindowEnd = 0x70_0000_0000;
     public const ulong ShiftedUserAreaEnd = HostBlockedWindowEnd + (UserAreaEnd - UserAreaStart);
 
+    // The one place that says which hosts those are (GuestVaHole.BlocksFixed reads it).
     public static bool HostBlocksUserAreaStart => OperatingSystem.IsMacOSVersionAtLeast(27);
 
-    // Where the application area ends on this host.
+    // How far the application area can reach on this host.
     public static ulong HostUserAreaEnd => HostBlocksUserAreaStart ? ShiftedUserAreaEnd : UserAreaEnd;
 }
 

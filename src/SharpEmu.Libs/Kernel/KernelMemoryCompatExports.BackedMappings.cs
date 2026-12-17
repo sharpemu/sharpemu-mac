@@ -22,8 +22,51 @@ public static partial class KernelMemoryCompatExports
     // macOS reserves 0x10_0000_0000..0x70_0000_0000 for graphics memory (see
     // DefaultMapSearchBase), so sparse reservations start above that window there.
     private static ulong SparseReservationBase =>
-        OperatingSystem.IsMacOS() ? 0x70_0000_0000UL : 0x40_0000_0000UL;
-    private const ulong UserAddressLimit = 0xFC_0000_0000UL;
+        GuestVaHole.SkipsSearch || GuestVaHole.BlocksFixed ? GuestVaHole.End : 0x40_0000_0000UL;
+    private const ulong UserAddressLimit = GuestMemoryLayout.UserAreaEnd;
+
+    // The reservation that had to be placed past the console's application area, because the host
+    // blocks the area's start and the range did not fit in what is left of it (length 0: none).
+    // From then on the area ends at GuestVaHole.ExtendedAreaEnd for this title: kernel-chosen
+    // placements that find no room below the console's end and the PRT area follow it. It is kept
+    // when the reservation is unmapped; ResetBackingMappings clears it. Guarded by _memoryGate.
+    private static (ulong Address, ulong Length) _pastAreaReservation;
+    private static int _relocatedIntoPastAreaReservation;
+
+    // Where the application area ends for this title.
+    internal static ulong ApplicationAreaEnd
+    {
+        get
+        {
+            lock (_memoryGate)
+                return _pastAreaReservation.Length != 0 ? GuestVaHole.ExtendedAreaEnd : UserAddressLimit;
+        }
+    }
+
+    internal static int FixedRequestsRelocatedIntoPastAreaReservation => Volatile.Read(ref _relocatedIntoPastAreaReservation);
+
+    // A fixed request inside the host's blocked window, moved to where the kernel keeps it
+    // (GuestVaHole.RelocateFixedRequest). A reservation placed past the console's area covers the
+    // range the window's addresses are kept in, so such a request lands inside it and the two name
+    // the same memory: the title's later mapping there by an address derived from its base would
+    // replace it. Nothing can be placed elsewhere, so it is served and said.
+    private static ulong RelocateFixedRequest(ulong requested, ulong length)
+    {
+        var relocated = GuestVaHole.RelocateFixedRequest(requested, length);
+        if (relocated == requested)
+            return relocated;
+        (ulong Address, ulong Length) reservation;
+        lock (_memoryGate)
+            reservation = _pastAreaReservation;
+        if (reservation.Length != 0 && relocated < reservation.Address + reservation.Length &&
+            reservation.Address < relocated + length &&
+            Interlocked.Increment(ref _relocatedIntoPastAreaReservation) <= 8)
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] Fixed guest mapping in the host's blocked window relocated into the title's own reservation: " +
+                $"0x{requested:X} -> 0x{relocated:X} size=0x{length:X}; the reservation 0x{reservation.Address:X}+0x{reservation.Length:X} " +
+                "was placed above the window and covers where the window's addresses are kept.");
+        return relocated;
+    }
     private static bool _titleBudgetActive;
     private static FlexibleBackingPool _flexibleBacking =
         new(GuestMemoryLayout.FlexibleOffset, GuestMemoryLayout.FlexibleBytes);
@@ -158,6 +201,8 @@ public static partial class KernelMemoryCompatExports
             foreach (var region in _mappedRegions.Values)
                 GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             _mappedRegions.Clear();
+            _pastAreaReservation = default;
+            Volatile.Write(ref _relocatedIntoPastAreaReservation, 0);
             if (_titleBudgetActive)
             {
                 // Back to the defaults ConfigureTitleMemory replaced (Budget.cs).
@@ -552,7 +597,7 @@ public static partial class KernelMemoryCompatExports
                 return false;
             if (!TryReplaceWithHole(space, requested, length, (flags & OrbisKernelMapNoOverwrite) != 0, out replaced))
             {
-                if (requested >= 0x10_0000_0000UL && requested < 0xFC_0000_0000UL &&
+                if (requested >= GuestMemoryLayout.UserAreaStart && requested < ApplicationAreaEnd &&
                     Interlocked.Exchange(ref _prtMapWarning, 1) == 0)
                     Console.Error.WriteLine(
                         $"[LOADER][WARN] Shared mapping cannot replace the reserved aperture: address=0x{requested:X16} size=0x{length:X} flags=0x{flags:X} " +
@@ -568,12 +613,20 @@ public static partial class KernelMemoryCompatExports
         var avoidShadow = requested == 0 || !GuestVaHole.OverlapsShadow(requested, 1);
         if (TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow, searchBase, out address))
             return true;
-        return avoidShadow && GuestVaHole.Relocates &&
-            TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow: false, searchBase, out address);
+        if (avoidShadow && GuestVaHole.Relocates &&
+            TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow: false, searchBase, out address))
+            return true;
+        // Last, and only for a title whose reservation extended the area (_pastAreaReservation):
+        // the part of the area past the console's end. A title that made no such reservation is
+        // never handed an address the console could not have returned.
+        return _pastAreaReservation.Length != 0 && GuestVaHole.BlocksFixed &&
+            TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow, searchBase, out address,
+                pastConsoleArea: true);
     }
 
     private static bool TrySearchBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
-        ulong alignment, bool reuseReservation, bool avoidShadow, ulong searchBase, out ulong address)
+        ulong alignment, bool reuseReservation, bool avoidShadow, ulong searchBase, out ulong address,
+        bool pastConsoleArea = false)
     {
         address = 0;
         var desired = requested != 0 ? requested : searchBase != 0 ? searchBase : DefaultMapSearchBase;
@@ -594,7 +647,9 @@ public static partial class KernelMemoryCompatExports
                 continue;
             }
             // On Windows, search lower addresses before using the startup data reservation.
-            var held = requested == 0 && !OperatingSystem.IsWindows()
+            var held = pastConsoleArea
+                ? space.TryHoldAvailableRangePastConsoleArea(desired, length, alignment, out address)
+                : requested == 0 && !OperatingSystem.IsWindows()
                 ? space.TryHoldAvailableRange(desired, length, alignment, out address)
                 : space.TryHoldRangeAtOrAbove(desired, length, alignment, out address);
             if (!held)
@@ -758,7 +813,7 @@ public static partial class KernelMemoryCompatExports
         }
         alignment = Math.Max(alignment, OrbisPageSize);
         if ((flags & OrbisKernelMapFixed) != 0)
-            requested = GuestVaHole.RelocateFixedRequest(requested, length);
+            requested = RelocateFixedRequest(requested, length);
         if ((flags & OrbisKernelMapFixed) != 0 &&
             (requested == 0 || !IsAligned(requested, OrbisPageSize) || requested > ulong.MaxValue - length))
             return MemoryInvalidArgument;
@@ -770,7 +825,8 @@ public static partial class KernelMemoryCompatExports
             var space = ResolveBackingSpace(ctx);
             var address = 0UL;
             var sparseSelected = (flags & OrbisKernelMapFixed) == 0 &&
-                TrySelectSparseReservationAddress(requested, length, alignment, flags, out address);
+                TrySelectSparseReservationAddress(requested, length, alignment, flags,
+                    pastConsoleArea: ctx.TargetGeneration == Generation.Gen5, out address);
             var selected = sparseSelected;
             var replaced = Array.Empty<MappedRegion>();
             if (!selected && space is not null)
@@ -799,6 +855,15 @@ public static partial class KernelMemoryCompatExports
             CommitReplacedLocked(replaced);
             ReplaceMappedRegionRangeLocked(new MappedRegion(address, length, 0, false, false, 0, IsReserved: true,
                 Traits: traits));
+            if (sparseSelected && address > UserAddressLimit - length)
+            {
+                if (_pastAreaReservation.Length == 0)
+                    _pastAreaReservation = (address, length);
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] Virtual range reserved past the PS5 application area: 0x{address:X}+0x{length:X} for hint 0x{requested:X}; " +
+                    $"the host blocks [0x{GuestVaHole.Start:X}, 0x{GuestVaHole.End:X}) and the range does not fit below 0x{UserAddressLimit:X} above it. " +
+                    $"The area ends at 0x{GuestVaHole.ExtendedAreaEnd:X} for this title from here on.");
+            }
             if (ShouldTraceDirectMemory())
                 Console.Error.WriteLine($"[LOADER][TRACE] reserve_virtual address=0x{address:X} requested=0x{requested:X} size=0x{length:X} flags=0x{flags:X}");
             return 0;
@@ -815,6 +880,7 @@ public static partial class KernelMemoryCompatExports
         ulong length,
         ulong alignment,
         ulong flags,
+        bool pastConsoleArea,
         out ulong address)
     {
         address = 0;
@@ -824,6 +890,32 @@ public static partial class KernelMemoryCompatExports
             return false;
         }
 
+        if (TrySelectSparseReservationAddress(requested, length, alignment, UserAddressLimit, out address))
+            return true;
+        // A host that blocks the window cannot serve the range at its hint (below), and what is left
+        // of the area above the window may be too small for it: Unreal reserves 0xC0_0000_0000 in one
+        // piece. The area then keeps the console's size and ends that much higher
+        // (GuestVaHole.ExtendedAreaEnd), and the range is placed in it. Not for a Gen4 title: its GPU
+        // descriptors hold 40-bit addresses, and the range would pass them.
+        if (!GuestVaHole.BlocksFixed ||
+            !TrySelectSparseReservationAddress(requested, length, alignment, GuestVaHole.ExtendedAreaEnd, out var extended))
+            return false;
+        if (!pastConsoleArea)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] reserve_virtual refused: 0x{length:X} bytes for hint 0x{requested:X} fit only past the application area " +
+                $"(the host blocks [0x{GuestVaHole.Start:X}, 0x{GuestVaHole.End:X})), and a Gen4 title cannot be given addresses there.");
+            return false;
+        }
+        address = extended;
+        return true;
+    }
+
+    // One pass of the selection, inside [SparseReservationBase, areaEnd).
+    private static bool TrySelectSparseReservationAddress(ulong requested, ulong length, ulong alignment,
+        ulong areaEnd, out ulong address)
+    {
+        address = 0;
         var candidate = requested == 0
             ? SparseReservationBase
             : Math.Max(requested, SparseReservationBase);
@@ -836,13 +928,17 @@ public static partial class KernelMemoryCompatExports
         // The requested address is a hint for a non-fixed reservation. If the
         // hint is too high to contain the complete range, restart from the
         // sparse aperture instead of treating the hint as a lower bound.
-        if (candidate > UserAddressLimit - length)
+        if (candidate > areaEnd - length)
         {
             candidate = AlignUp(SparseReservationBase, alignment);
-            // A range too large for the aperture can only live at the guest's own hint.
-            if (candidate > UserAddressLimit - length)
+            // A range too large for the aperture can only live at the guest's own hint, on a host
+            // that can map there. One that blocks the window cannot: the title maps inside its
+            // reservation at fixed addresses it derives from the base it is given, and the ones in
+            // the window would be refused or served somewhere else (GuestVaHole.Relocates) while
+            // the title writes where it was told. There the range stays above the window.
+            if (candidate > areaEnd - length && !GuestVaHole.BlocksFixed)
                 candidate = AlignUp(requested, alignment);
-            if (candidate == 0 || candidate > UserAddressLimit - length)
+            if (candidate == 0 || candidate > areaEnd - length)
                 return false;
         }
 
@@ -860,13 +956,13 @@ public static partial class KernelMemoryCompatExports
             }
 
             candidate = AlignUp(regionEnd, alignment);
-            if (candidate == 0 || candidate > UserAddressLimit - length)
+            if (candidate == 0 || candidate > areaEnd - length)
             {
                 return false;
             }
         }
 
-        if (candidate == 0 || candidate > UserAddressLimit - length ||
+        if (candidate == 0 || candidate > areaEnd - length ||
             _mappedRegions.Values.Any(region =>
                 region.Address < candidate + length && candidate < region.Address + region.Length))
         {
