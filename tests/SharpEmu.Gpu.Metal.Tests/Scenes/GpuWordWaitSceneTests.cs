@@ -115,7 +115,8 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
 
     // The presenter stopping the worker cancels its waits. A read waiting on a write fence whose wait was cancelled used to
     // count as answered by the fence, the bytes taken as landed though the GPU, held here before the writer, had not run.
-    // It is no fence answer now: the read goes on to the serial wait, which owns what a cancelled wait means.
+    // It is no fence answer now, and the read is refused rather than answered with the bytes from before the write
+    // (AReadBlockedOnAnOwedWordWhenTheStopComesIsRefusedNotAnsweredWithTheOldBytes).
     [Fact]
     public void AWriteFenceWaitTheStopCancelledIsNotTakenAsLanded()
     {
@@ -148,7 +149,9 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
             host.Completions.CancelWaits();
             try
             {
-                _ = ReadWord(host, word + 4);
+                Assert.Throws<SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException>(() => ReadWord(host, word + 4));
+                // A wait for the whole GPU (what a label published after the work, or a data-share read, stands on) too.
+                Assert.Throws<SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException>(host.SynchronizeGpu);
             }
             finally
             {
@@ -261,6 +264,98 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
 
         watchdog.Dispose();
         MetalNative.SendVoid(gate, SelRelease);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // The stop comes while a read waits for a word the GPU still owes (held on an event before the writer): the presenter
+    // cancels the worker's waits, and the wait returns with the word unwritten. The read used to go on and answer with
+    // memory as it was (zero here), so whatever the command processor did with it - a copy, a draw's arguments, a value a
+    // later wait compares - acted on bytes the GPU never wrote. Now it is refused: the reading thread gets
+    // UnlandedReadException (the worker's slice ends there, as the stop ends it) and never the old bytes. Waits that are
+    // resumed wait for real again: a read after ResumeWaits waits for the GPU and answers with the written word.
+    [Fact]
+    public void AReadBlockedOnAnOwedWordWhenTheStopComesIsRefusedNotAnsweredWithTheOldBytes()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var host = rig.Host;
+        var word = rig.Memory.Allocate(Words * 4, 256);
+        var later = rig.Memory.Allocate(Words * 4 * LaterGroups, 0x10000);
+        var writer = rig.Dispatch(new ScenePm4(), ScenePrograms.StoreGlobalId, Descriptors.Buffer(word, 4, Words, format: 20), 1).ToArray();
+        var consumer = rig.Dispatch(new ScenePm4(), ScenePrograms.StoreGlobalId,
+            Descriptors.Buffer(later, 4, Words * LaterGroups, format: 20), LaterGroups).ToArray();
+        rig.Submit(writer);
+        rig.Submit(consumer);
+        rig.Memory.Write(word, new byte[Words * 4]);
+
+        var gate = MetalNative.Send(DeviceOf(host), SelNewSharedEvent);
+        Assert.NotEqual(0, gate);
+        var released = 0;
+        using var watchdog = Watchdog(gate, () => Interlocked.Exchange(ref released, 1));
+        var refusedBefore = host.UnlandedReadsRefused;
+        uint? answered = null;
+        Exception? failure = null;
+        var waiting = new ManualResetEventSlim();
+        try
+        {
+            // The whole buffer waits on the gate: the writer cannot run until the test lets it.
+            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            RunBoth(rig, writer, consumer);
+            var reader = new Thread(() =>
+            {
+                waiting.Set();
+                try
+                {
+                    answered = ReadWord(host, word + 4);
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                }
+            }) { IsBackground = true, Name = "owed-word reader" };
+            reader.Start();
+            Assert.True(waiting.Wait(5_000), "the reader did not start");
+            // Blocked in the wait: the writer is held, so nothing can answer it.
+            Assert.False(reader.Join(300), $"the read returned while the writer was held: answered={answered} failure={failure}");
+
+            host.Completions.CancelWaits();
+            try
+            {
+                Assert.True(reader.Join(10_000), "the read did not return after the stop cancelled its wait");
+            }
+            finally
+            {
+                host.Completions.ResumeWaits();
+            }
+
+            Output.WriteLine($"answered={answered} failure={failure?.GetType().Name}: {failure?.Message}");
+            Assert.True(answered is null, $"the read answered 0x{answered:X8}, memory from before the write the GPU still owed");
+            Assert.IsType<SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException>(failure);
+            Assert.Equal(refusedBefore + 1, host.UnlandedReadsRefused);
+            Assert.Equal(0, Volatile.Read(ref released));
+            // Still unwritten: the GPU is held, so the refusal was not a race with the writer.
+            Assert.Equal(0u, BitConverter.ToUInt32(rig.Memory.ReadRaw(word + 4, 4)));
+
+            // Resumed waits are real again: a read waits for the writer, released shortly after it starts.
+            var signaller = new Thread(() =>
+            {
+                Thread.Sleep(100);
+                MetalNative.SendVoid(gate, SelSetSignaledValue, (nint)1);
+            }) { IsBackground = true };
+            signaller.Start();
+            Assert.Equal(1u ^ 0x5A5A, ReadWord(host, word + 4));
+            signaller.Join();
+        }
+        finally
+        {
+            MetalNative.SendVoid(gate, SelSetSignaledValue, (nint)1);
+        }
+
+        rig.Drain();
+        watchdog.Dispose();
+        MetalNative.SendVoid(gate, SelRelease);
+        waiting.Dispose();
+        Assert.Equal(refusedBefore + 1, host.UnlandedReadsRefused);
         Assert.Empty(rig.Fatals);
     }
 

@@ -1280,7 +1280,14 @@ internal sealed partial class MetalRenderHost :
     /// reason is counted, because the only way to remove a host wait is to know which
     /// packet asked for it.
     /// </summary>
-    public void FlushAndWaitForGpu(MetalWaitReason reason)
+    public void FlushAndWaitForGpu(MetalWaitReason reason) => _ = FlushAndWaitForGpuLanded(reason);
+
+    /// <summary>
+    /// <see cref="FlushAndWaitForGpu(MetalWaitReason)"/>, answering whether the GPU finished the submission: false when the
+    /// wait returned before it did or before its completion work ran (the presenter cancelled the waits to stop the worker,
+    /// or the teardown ran out of time).
+    /// </summary>
+    private bool FlushAndWaitForGpuLanded(MetalWaitReason reason)
     {
         // Charged to a phase of its own, so the phase that asked (a resource walk reading
         // bytes the GPU wrote, say) does not report the GPU's time as its own work.
@@ -1325,6 +1332,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         InvalidateWordLines();
+        return completed >= serial && !profile.CutShort;
     }
 
     /// <summary>
@@ -1361,7 +1369,10 @@ internal sealed partial class MetalRenderHost :
     /// needs that submission and nothing else, and on a tile-based GPU committing the
     /// open pass instead would store and reload the whole framebuffer.
     /// </summary>
-    private void WaitForCommittedSerial(ulong serial, MetalWaitReason reason)
+    /// <returns>
+    /// Whether the GPU finished the serial and its completion work ran: false when the wait returned before (a stop).
+    /// </returns>
+    private bool WaitForCommittedSerial(ulong serial, MetalWaitReason reason)
     {
         if (serial > _previousSerial)
         {
@@ -1399,6 +1410,7 @@ internal sealed partial class MetalRenderHost :
         _labelOverlay.Retire(completed);
         InvalidateWordLines();
         Interlocked.Increment(ref _partialWaits);
+        return completed >= serial && !profile.CutShort;
     }
 
     private void ReportWait(
@@ -2452,7 +2464,11 @@ internal sealed partial class MetalRenderHost :
             // The writeback is recorded into the buffer being built, so this one has
             // to be committed before the bytes can be read.
             FlushGpuWrites(address, size, MetalWritebackCause.HostRead);
-            FlushAndWaitForGpu(MetalWaitReason.ReadImage);
+            if (!FlushAndWaitForGpuLanded(MetalWaitReason.ReadImage))
+            {
+                throw RefuseUnlandedRead(address, size, _previousSerial, "an image's writeback");
+            }
+
             return;
         }
 
@@ -2474,15 +2490,48 @@ internal sealed partial class MetalRenderHost :
                 return;
             }
 
-            if (_commandBuffer != 0 && pending >= _submissionSerial)
+            var landed = _commandBuffer != 0 && pending >= _submissionSerial
+                ? FlushAndWaitForGpuLanded(MetalWaitReason.ReadRange)
+                : WaitForCommittedSerial(pending, MetalWaitReason.ReadRange);
+            if (!landed)
             {
-                FlushAndWaitForGpu(MetalWaitReason.ReadRange);
-            }
-            else
-            {
-                WaitForCommittedSerial(pending, MetalWaitReason.ReadRange);
+                throw RefuseUnlandedRead(address, size, pending, "a recorded write");
             }
         }
+    }
+
+    private long _unlandedReadsRefused;
+
+    /// <summary>Reads refused because the wait for the write they needed returned before the GPU made it (a stop).</summary>
+    internal long UnlandedReadsRefused => Interlocked.Read(ref _unlandedReadsRefused);
+
+    // A read waited for bytes the GPU still owes and the wait returned before the GPU wrote them: the host is stopping (the
+    // presenter cancelled the worker's waits, or the teardown ran out of time; nothing else cuts a wait short). Memory as it
+    // is holds the bytes from before the write, so the read is refused rather than answered with them: the slice that
+    // asked ends here (the stopping worker ends it anyway), and nothing it would have recorded or stored from those bytes
+    // happens. Counted, and the first per host is a line.
+    private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlandedRead(ulong address, ulong size, ulong serial, string owed) =>
+        RefuseUnlanded(
+            $"A read of guest bytes {owed} still owes was refused: the wait for it returned before the GPU wrote them " +
+            $"(the GPU host is stopping): read=0x{address:X16}+0x{size:X} serial={serial} completed={CompletedSerial} " +
+            $"cancelled={_completions.WaitsCancelled}.");
+
+    // The same for a wait that everything after it takes as the GPU having finished (SynchronizeGpu: the data share read
+    // after it, a label published after the work it reports).
+    private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlandedSynchronize(MetalWaitReason reason) =>
+        RefuseUnlanded(
+            $"A wait for the GPU to finish its work was cut short (the GPU host is stopping), and what follows it would " +
+            $"act on bytes the GPU has not written: reason={reason} committed={_previousSerial} completed={CompletedSerial} " +
+            $"cancelled={_completions.WaitsCancelled}.");
+
+    private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlanded(string message)
+    {
+        if (Interlocked.Increment(ref _unlandedReadsRefused) == 1)
+        {
+            Console.Error.WriteLine($"[METAL-V2][INFO] {message} Later ones are counted only (UnlandedReadsRefused).");
+        }
+
+        return new SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException(message);
     }
 
     // Diagnostics (SHARPEMU_PREFETCH_DRAW_LOOKAHEAD=census): the last host reads that waited, an image's writeback

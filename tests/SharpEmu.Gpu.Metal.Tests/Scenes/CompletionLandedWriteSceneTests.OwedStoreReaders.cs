@@ -409,6 +409,91 @@ public sealed partial class CompletionLandedWriteSceneTests
         Assert.Empty(rig.Fatals);
     }
 
+    // The stop comes while a reader waits for a store the host lands at completion, with the completion thread holding the
+    // landing. The presenter cancels the worker's waits, and the wait returns with the store unlanded. Every record-time
+    // reader orders itself after the owed stores this way (OrderAfterCompletionStores) and then reads guest memory; the
+    // wait used to log an order failure and return as if the store had landed, so the reader read the bytes from before
+    // it (zero here). Now it is refused (UnlandedReadException): the reader never reads, and once the hold lets go the
+    // store still lands.
+    [Fact]
+    public void AReaderWaitingForAStoreLandedAtCompletionWhenTheStopComesIsRefused()
+    {
+        using var rig = CreateRig(gpuLabels: false);
+        if (rig is null) return;
+        var host = rig.Host;
+        var label = rig.Memory.Allocate(64);
+        rig.Memory.Write(label, new byte[64]);
+        rig.Drain();
+        var errors = new StringWriter();
+        var savedErrors = host.ErrorLines;
+        host.ErrorLines = errors;
+        var refusedBefore = host.UnlandedReadsRefused;
+        _ = host.TakeCompletionStoreOrderFailures();
+        using var readerWaits = new ManualResetEventSlim();
+        using var letLand = new ManualResetEventSlim();
+        var heldLanding = 0;
+        host.CompletionStoreWaitForTest = readerWaits.Set;
+        host.CompletionStoreLandingForTest = () =>
+        {
+            Interlocked.Increment(ref heldLanding);
+            letLand.Wait(20_000);
+        };
+        Exception? failure = null;
+        uint? seen = null;
+        var cancelled = false;
+        Thread? reader = null;
+        try
+        {
+            OpenBuffer(rig);
+            host.RecordCommandProcessorWrite(label, BitConverter.GetBytes(0x5A5A0001u), "WRITE_DATA");
+            reader = new Thread(() =>
+            {
+                try
+                {
+                    ((IMetalImageCacheOwner)host).LandCompletionStores(label, 4);
+                    seen = Words32(rig.Memory.ReadRaw(label, 4))[0];
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                }
+            }) { IsBackground = true, Name = "owed-store reader" };
+            reader.Start();
+            Assert.True(readerWaits.Wait(5_000), "the reader did not wait for the owed store");
+            // Blocked: the completion thread holds the store's landing.
+            Assert.False(reader.Join(300), $"the reader returned while the store's landing was held: seen={seen} failure={failure}");
+
+            host.Completions.CancelWaits();
+            cancelled = true;
+            Assert.True(reader.Join(10_000), "the reader did not return after the stop cancelled its wait");
+        }
+        finally
+        {
+            if (cancelled)
+            {
+                host.Completions.ResumeWaits();
+            }
+
+            letLand.Set();
+            host.CompletionStoreLandingForTest = null;
+            host.CompletionStoreWaitForTest = null;
+            host.ErrorLines = savedErrors;
+        }
+
+        rig.Drain();
+        var landed = Words32(rig.Memory.ReadRaw(label, 4))[0];
+        Output.WriteLine(
+            $"seen={seen:X8} failure={failure?.GetType().Name}: {failure?.Message} label=0x{landed:X8} " +
+            $"held={heldLanding} errors={errors}");
+        Assert.True(seen is null, $"the reader went on and read 0x{seen:X8}, the bytes from before the owed store");
+        Assert.IsType<SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException>(failure);
+        Assert.Equal(refusedBefore + 1, host.UnlandedReadsRefused);
+        Assert.Equal(0L, host.TakeCompletionStoreOrderFailures());
+        Assert.True(heldLanding >= 1, "the store's landing was never held");
+        Assert.Equal(0x5A5A0001u, landed);
+        Assert.Empty(rig.Fatals);
+    }
+
     // The hull of the owed stores shrank only when the worker pruned the list, so while a far-apart store stayed owed every
     // read between them went to the worker for nothing. It is measured again when a store lands.
     [Fact]

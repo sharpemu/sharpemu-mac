@@ -823,16 +823,23 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
 
         var signalled = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool workLeft;
         lock (_gate)
         {
             while (!_stopping && !WaitsCancelled && HasWorkAtOrBefore(serial))
             {
                 Monitor.Wait(_gate, 2);
             }
+
+            workLeft = HasWorkAtOrBefore(serial);
         }
 
+        // Left by the stop or the cancellation with the serial unsignalled or its completion work still to run. The event
+        // is read outside _gate (ResolveSignaled takes the failure lock).
+        var cutShort = workLeft || SignaledValue < serial;
+
         return new MetalCompletionWait(
-            signalled - started, System.Diagnostics.Stopwatch.GetTimestamp() - signalled);
+            signalled - started, System.Diagnostics.Stopwatch.GetTimestamp() - signalled, cutShort);
     }
 
     // How long a completion may be outstanding before the wait says so once.
@@ -1263,4 +1270,8 @@ internal readonly record struct MetalSubmissionFailure(ulong Serial, long ErrorC
 }
 
 /// <summary>How a host wait for one submission spent its time.</summary>
-internal readonly record struct MetalCompletionWait(long SignalTicks, long DrainTicks);
+/// <param name="CutShort">
+/// The wait returned before the GPU signalled the serial or before the serial's completion work ran: the queue is stopping,
+/// its waits are cancelled, or a teardown ran out of time.
+/// </param>
+internal readonly record struct MetalCompletionWait(long SignalTicks, long DrainTicks, bool CutShort = false);

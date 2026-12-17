@@ -645,7 +645,10 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         DrainDraws();
-        FlushAndWaitForGpu(MetalWaitReason.CommandProcessor);
+        if (!FlushAndWaitForGpuLanded(MetalWaitReason.CommandProcessor))
+        {
+            throw RefuseUnlandedSynchronize(MetalWaitReason.CommandProcessor);
+        }
     }
 
     public void SynchronizeGpu()
@@ -657,7 +660,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         DrainDraws();
         _imageCache.FlushAllGpuWrites();
-        FlushAndWaitForGpu(MetalWaitReason.Synchronize);
+        // A stop that cuts the wait short leaves the GPU's writes unlanded: the data share read after it, or the label
+        // published as the work's end, would say otherwise. Refused like a read of the bytes themselves.
+        if (!FlushAndWaitForGpuLanded(MetalWaitReason.Synchronize))
+        {
+            throw RefuseUnlandedSynchronize(MetalWaitReason.Synchronize);
+        }
     }
 
     // Posted after every completed submission. The draws and dispatches after it may resolve their programs before it
@@ -1875,10 +1883,17 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         ReleaseFailedSubmission(serial);
-        WaitForCommittedSerial(serial, MetalWaitReason.ImageCache);
+        var finished = WaitForCommittedSerial(serial, MetalWaitReason.ImageCache);
         // WaitFor returns once the serial's completions ran, or at once when the queue is stopping.
         if (UnlandedCompletionStore(address, size, serial) is { } unlanded)
         {
+            if (!finished)
+            {
+                // The stop cut the wait short (the waits are cancelled, or the queue stops): the reader would take the
+                // bytes from before the store, so it is refused instead.
+                throw RefuseUnlandedRead(address, size, unlanded.Serial, "a command-processor store landed at completion");
+            }
+
             NoteUnlandedAfterWait(address, size, unlanded.Address, unlanded.Size, unlanded.Serial);
         }
     }
@@ -1999,7 +2014,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             ErrorLines.WriteLine(
                 $"[METAL-V2][ERROR] A reader of guest bytes was recorded before the command-processor store into them " +
-                $"landed (the completion queue is stopping): read=0x{address:X16}+0x{size:X} " +
+                $"landed, though its wait finished: read=0x{address:X16}+0x{size:X} " +
                 $"store=0x{storeAddress:X16}+0x{storeSize:X} serial={storeSerial} completed={CompletedSerial}. " +
                 $"Later ones are counted only (TakeCompletionStoreOrderFailures).");
         }

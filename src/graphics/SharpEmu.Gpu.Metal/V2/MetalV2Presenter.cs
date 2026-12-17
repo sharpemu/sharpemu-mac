@@ -556,7 +556,10 @@ internal static partial class MetalV2Presenter
         }
         catch (Exception exception)
         {
-            Console.Error.WriteLine($"[METAL-V2][ERROR] The GPU worker stopped: {exception}");
+            // A read the stop refused (UnlandedReadException) ends the worker as the stop does; anything else is a failure.
+            Console.Error.WriteLine(SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException.IsStop(exception)
+                ? $"[METAL-V2][INFO] The GPU worker stopped inside a read the stop refused: {exception.Message}"
+                : $"[METAL-V2][ERROR] The GPU worker stopped: {exception}");
             host.CommandStream.Fail(exception);
         }
         finally
@@ -594,7 +597,9 @@ internal static partial class MetalV2Presenter
         }
         catch (Exception exception)
         {
-            Console.Error.WriteLine($"[METAL-V2][WARN] The command stream could not stop: {exception.Message}");
+            Console.Error.WriteLine(SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException.IsStop(exception)
+                ? $"[METAL-V2][INFO] The command stream stopped inside a read the stop refused: {exception.Message}"
+                : $"[METAL-V2][WARN] The command stream could not stop: {exception.Message}");
         }
 
         try
