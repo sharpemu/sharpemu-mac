@@ -11,8 +11,22 @@ namespace SharpEmu.Libs.Gpu.Scheduling;
 /// Thrown where the command processor reads or waits; the slice that asked ends there, as every other work of a stopping
 /// host does.
 /// </summary>
-public sealed class UnlandedReadException(string message) : Exception(message)
+public sealed class UnlandedReadException : Exception
 {
+    public UnlandedReadException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>
+    /// A refusal handed to another thread (DeferredCommandThread): wrapped in this type rather than in an
+    /// InvalidOperationException, which callers along the way catch as a failed shader or plan and go on from.
+    /// </summary>
+    public UnlandedReadException(string message, Exception inner)
+        : base(message, inner)
+    {
+    }
+
     /// <summary>Whether <paramref name="exception"/> is, or wraps, a refused read: the stop, not a failure of the work.</summary>
     public static bool IsStop(Exception? exception)
     {

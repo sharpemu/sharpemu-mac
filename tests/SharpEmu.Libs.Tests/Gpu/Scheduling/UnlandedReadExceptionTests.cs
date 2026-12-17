@@ -6,9 +6,9 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Scheduling;
 
-// A read the stopping GPU host refused reaches the slice, the command thread and the worker wrapped: the command thread
-// hands a worker failure back inside InvalidOperationException, and the worker rethrows the command thread's failure
-// inside another. Each of them tells the stop from a failure through the whole chain.
+// A read the stopping GPU host refused reaches the slice, the command thread and the worker wrapped. DeferredCommandThread
+// wraps a refusal in another UnlandedReadException (DeferredCommandThreadTests), but any other wrapper along the way, an
+// InvalidOperationException included, must not hide it: each of them tells the stop from a failure through the whole chain.
 public sealed class UnlandedReadExceptionTests
 {
     [Fact]
