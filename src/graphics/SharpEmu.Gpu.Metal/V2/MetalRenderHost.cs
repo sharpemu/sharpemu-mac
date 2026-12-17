@@ -1836,7 +1836,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         // A stencil plane a pass still owes guest memory goes out before the fill (MetalImageCache.StencilPlaneWrites.cs).
-        _imageCache.PublishStencilPlanesUnderGpuWrite(address, size);
+        _imageCache.PublishUnderGpuWrite(address, size);
         // A label held for the commit over these bytes lands first, so the fill overwrites it in stream order.
         OrderAfterDeferredCopies(address, size, LabelLandCause.Transfer);
         if (TryDeferFillToPassEnd(address, size, value, in range) ||
@@ -2022,7 +2022,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         FlushGpuWrites(source, size, MetalWritebackCause.GuestCopy);
-        _imageCache.PublishStencilPlanesUnderGpuWrite(destination, size);
+        _imageCache.PublishUnderGpuWrite(destination, size);
         // A label held for the commit over the source or the destination lands first, as a boundary used to land it.
         OrderAfterDeferredCopies(source, size, LabelLandCause.Transfer);
         OrderAfterDeferredCopies(destination, size, LabelLandCause.Transfer);

@@ -36,7 +36,7 @@ internal sealed partial class MetalImageCache
 
     /// <summary>
     /// Writes into a plane whose depth image still owed it once the write was recorded (a write path that did not call
-    /// <see cref="PublishStencilPlanesUnderGpuWrite"/> first): the pending stencil is dropped there.
+    /// <see cref="PublishUnderGpuWrite"/> first): the pending stencil is dropped there.
     /// </summary>
     public long TakeStencilPlaneWritesUnordered() => Interlocked.Exchange(ref _stencilPlaneWritesUnordered, 0);
 
@@ -87,7 +87,7 @@ internal sealed partial class MetalImageCache
 
     // Before a bind takes the lock. A command-processor store that the CPU makes when its submission completes
     // (RecordCommandProcessorWrite's completion path) made the images and stencil planes under it stale when it was
-    // recorded (InvalidateMemoryFromGpu, PublishStencilPlanesUnderGpuWrite), so this bind may reload the image from guest
+    // recorded (InvalidateMemoryFromGpu, PublishUnderGpuWrite), so this bind may reload the image from guest
     // memory, and on the PS5 the store lands before any later packet of its stream reads the bytes. The reload has to read
     // the store, so it waits for that completion here, outside the lock the completion's InvalidateMemory takes. Upstream
     // makes the store on the CPU at the packet, before the bind (GpuCommandInterpreter.WriteBytes); a GPU-copied store is
@@ -128,11 +128,17 @@ internal sealed partial class MetalImageCache
 
     /// <summary>
     /// Called before a GPU or command-processor write into the range is recorded (a fill, a copy or DMA destination, a
-    /// WRITE_DATA, a report): a depth image that still owes guest memory the stencil a pass wrote into a plane under the
-    /// write publishes it now, ahead of the write in the stream, and the plane in its texture goes stale.
+    /// WRITE_DATA, a report): what the host still owes guest memory under the write goes out now, ahead of the write in
+    /// the stream, so it cannot land over the write later. That is the HTile words of depth a pass rendered (generated
+    /// from the depth texture, MetalImageCache.Htile.cs; upstream publishes them ahead of a raw write,
+    /// GuestImageCache.PublishImagesUnderRawWrite), and the stencil a pass wrote into a plane, whose texture then goes
+    /// stale. Off a stale HTile and a plane this is two lock-free span tests.
     /// </summary>
-    public void PublishStencilPlanesUnderGpuWrite(ulong address, ulong size)
+    public void PublishUnderGpuWrite(ulong address, ulong size)
     {
+        // On the PS5 the DB wrote the words while the pass ran, and the write lands over them. Left stale, they would be
+        // generated at the next read, over the write that has landed by then.
+        PublishStaleHtiles(address, size);
         if (!IsValidRange(address, size) || !MayHaveStencilPlane(address, size))
         {
             return;
@@ -217,7 +223,7 @@ internal sealed partial class MetalImageCache
     }
 
     // A store the CPU makes into the range: a command-processor write landed by its completion (its publish was recorded
-    // with the write, PublishStencilPlanesUnderGpuWrite), a posted or host store, a guest store. Upstream's plane record is
+    // with the write, PublishUnderGpuWrite), a posted or host store, a guest store. Upstream's plane record is
     // an image like any other there (InvalidateAliases -> InvalidateCpuWrite: CPU-dirty, GPU ownership dropped), so the next
     // stencil bind uploads the plane: here the plane goes stale. A plane still owed at that point (a stencil pass recorded
     // after the write, before its completion; a guest store whose publish fell back) loses that stencil, as upstream's
