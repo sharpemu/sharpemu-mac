@@ -22,7 +22,7 @@ namespace SharpEmu.Libs.Tests.Loader;
 /// </summary>
 public sealed class LoaderScanHarnessTests
 {
-    private const ulong ImageBase = 0x8_0000_0000;
+    internal const ulong ImageBase = 0x8_0000_0000;
 
     [Fact]
     public void SpinScanOnARealExecutable()
@@ -134,7 +134,7 @@ public sealed class LoaderScanHarnessTests
         return thinned;
     }
 
-    private static (VirtualMemory Memory, List<ProgramHeader> Headers) Load(byte[] elf)
+    internal static (VirtualMemory Memory, List<ProgramHeader> Headers) Load(byte[] elf)
     {
         Assert.Equal(0x464C457Fu, BinaryPrimitives.ReadUInt32LittleEndian(elf));
         var programHeaderOffset = BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(0x20));

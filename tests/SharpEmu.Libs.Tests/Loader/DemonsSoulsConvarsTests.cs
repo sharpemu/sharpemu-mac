@@ -168,6 +168,80 @@ public sealed class DemonsSoulsConvarsTests
         Assert.Null(served);
     }
 
+    // The shipped file's tail: the command takes the last comment line that holds it.
+    private const string ShippedTail =
+        "+[!Tools]LoadCmdsFromFile #/CommandLineArgs.txt inline=true\r\n" +
+        "\r\n" +
+        "// Second load any automatically saved cmds from the debug menu.  This is done second to allow the user to specify\r\n" +
+        "// 'debugMenuSavePath' if desired.\r\n" +
+        "+[!Tools][!PackageBuild|!Shipping]DebugMenuLoadConVars\r\n" +
+        "\r\n" +
+        "// EOF";
+
+    [Fact]
+    public void InPlaceTheCommandTakesTheLastCommentLineThatHoldsIt()
+    {
+        var merged = Encoding.Latin1.GetString(DemonsSoulsConvars.MergeInPlace(Encoding.Latin1.GetBytes(ShippedTail))!);
+
+        Assert.Equal(ShippedTail.Length, merged.Length);
+        Assert.Equal(
+            ShippedTail.Replace("// 'debugMenuSavePath' if desired.", Line + "\r\n//   ", StringComparison.Ordinal),
+            merged);
+        var lines = merged.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        Assert.Single(lines, line => line == Line);
+        Assert.All(lines.Where(line => !line.StartsWith('+')), line => Assert.StartsWith("//", line));
+    }
+
+    [Theory]
+    [InlineData("+a=1\n")]
+    [InlineData("// short\n+a=1\n")]
+    [InlineData("+a=1 // a trailing comment that is long enough to hold it\n")]
+    [InlineData("+doIndexBufferCulling=true\n// a comment line that is long enough to hold it\n")]
+    public void InPlaceNeedsACommentLineAndNoCommandOfItsOwn(string original) =>
+        Assert.Null(DemonsSoulsConvars.MergeInPlace(Encoding.Latin1.GetBytes(original)));
+
+    [Fact]
+    public void InPlaceKeepsLfEndingsAndLeadingBlanks()
+    {
+        const string original = "+a=1\n   // a comment line that is long enough to hold it\n+b=2";
+
+        var merged = Encoding.Latin1.GetString(DemonsSoulsConvars.MergeInPlace(Encoding.Latin1.GetBytes(original))!);
+
+        Assert.Equal(original.Length, merged.Length);
+        Assert.StartsWith("+a=1\n" + Line + "\n//", merged);
+        Assert.EndsWith("\n+b=2", merged);
+    }
+
+    [Fact]
+    public void AFileOnDiskWithACommentLineIsServedAtItsLengthAndNotTouched()
+    {
+        var root = Directory.CreateTempSubdirectory("sharpemu-ds-convars-").FullName;
+        try
+        {
+            var path = DemonsSoulsConvars.HostPath(root);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var shipped = Encoding.Latin1.GetBytes(ShippedTail);
+            File.WriteAllBytes(path, shipped);
+
+            var outcome = DemonsSoulsConvars.Apply(
+                DemonsSoulsConvars.TitleId,
+                root,
+                keepCulling: false,
+                p => EngineResolution.TryReadApp0File(p),
+                (p, content) => EngineResolution.TryReplaceApp0File(p, content, "test"));
+
+            Assert.Equal(Outcome.InjectedInPlace, outcome);
+            Assert.Equal(shipped, File.ReadAllBytes(path));
+            Assert.True(App0FileOverlay.TryGet(path, out var entry));
+            Assert.Equal(DemonsSoulsConvars.MergeInPlace(shipped), entry.Content);
+        }
+        finally
+        {
+            App0FileOverlay.Clear();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public void AFileOnDiskIsNeitherServedLongerNorTouched()
     {
