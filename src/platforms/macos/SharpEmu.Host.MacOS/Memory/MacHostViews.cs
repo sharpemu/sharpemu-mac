@@ -174,7 +174,9 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     // Keep the canonical host alias out of the guest application's fixed VA.
     // A kernel-chosen 16 GiB alias can otherwise cover a title's low arena
     // (ASTRO BOT maps its libc heap at 0x300000000) before that title maps it.
-    private const ulong HostAliasStart = 0x100_0000_0000;
+    // Guest VA ends at GuestMemoryLayout.ShiftedUserAreaEnd (0x15C_0000_0000) on macOS 27, where a
+    // title's reservation can run past the console's 0xFC_0000_0000; the aliases start above both.
+    private const ulong HostAliasStart = 0x200_0000_0000;
 
     public ulong PageSize { get; } = (ulong)Environment.SystemPageSize;
 

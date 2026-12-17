@@ -43,7 +43,8 @@ mapped a purgeable entry and an shm object both ways.
 
 1. Map the backing once as a mirror at an address the host picks (`TryMapMirror`).
 2. Map the table read-only (`TryMapSharedRegion`).
-3. Attach a `GuestReplica`. It reserves guest `[0, 0x100_0000_0000)` + K and the guest allocator
+3. Attach a `GuestReplica`. It reserves guest `[0, 0x200_0000_0000)` + K (as wide as the GPU memory trackers: the
+   application area ends at `0x15C_0000_0000` on macOS 27, see `GuestMemoryLayout.ShiftedUserAreaEnd`) and the guest allocator
    arena `[arena, +512 MiB)` + K, with K = `0x1000_0000_0000` (16 TiB: clear of the
    macOS 27 guard; the arena + K still ends inside the 47-bit arm64 VA). The arena address comes in
    the split start (`SplitStartMessage.ArenaAddress`, `GuestReplica.WindowsFor`).
@@ -65,7 +66,7 @@ Measured on an M4, arm64 test processes, full 16.4 GiB backing:
 | A: create the shareable backing | 0.1 ms | 12–20 ms (the same as unshared; ports add ~4 ms at release) |
 | B: receive over Mach | 2.5 ms | 5 ms (8416 port rights) |
 | B: map the mirror | 0.7 ms | 8 ms (8416 `mach_vm_map`) |
-| B: attach the replica windows (1 TiB + the arena) | 3–4 ms | 3–4 ms |
+| B: attach the replica windows (1 TiB + the arena; 2 TiB since revision 22, not measured again) | 3–4 ms | 3–4 ms |
 | B: replay a remap (4 log records) | 0.1 ms | 0.1 ms |
 
 The tradeoff between the two backings is the same as in one process. The chunked backing returns

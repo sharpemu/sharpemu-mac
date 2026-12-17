@@ -40,8 +40,10 @@ public static class GpuRemoteProtocol
     /// <see cref="OverlayLayerMessage.HorizontalOffset"/> with layers keyed by their stable id.
     /// 21: immersive keyboard and mouse and controller settings (upstream #1244): <see cref="GpuRemoteMessage.MouseMotion"/>,
     /// <see cref="GpuRemoteMessage.InputSettings"/>, <see cref="GpuSplitControl.MouseCapture"/>,
-    /// <see cref="GpuSplitNotice.ActiveController"/> and <see cref="GamepadStateWire.InputProfile"/>.</remarks>
-    public const uint Version = 21;
+    /// <see cref="GpuSplitNotice.ActiveController"/> and <see cref="GamepadStateWire.InputProfile"/>.
+    /// 22: the guest address space both processes track is 2 TiB (<c>TrackerLayout.SpaceBytes</c>): the application
+    /// block's page bitmaps double and the GPU process's replica covers guest [0, 0x200_0000_0000).</remarks>
+    public const uint Version = 22;
 
 }
 

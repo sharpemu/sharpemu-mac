@@ -15,6 +15,9 @@ namespace SharpEmu.Gpu.Metal.Tests;
 // Metal twins of tests/SharpEmu.Libs.Tests/VideoOut/CallRecordPreparationTests.cs and CallRecordSpanTests.cs.
 public class MetalCallRecordPreparationTests
 {
+    // The first address past the space the caches index (the GPU memory trackers' space).
+    internal const ulong OutsideTheAddressSpace = SharpEmu.HLE.GpuMemory.TrackerLayout.SpaceBytes;
+
     // Off: the per-field preparation. The derived class runs every case with call record spans.
     protected virtual bool Spans => false;
 
@@ -100,8 +103,8 @@ public class MetalCallRecordPreparationTests
     [Theory]
     [InlineData(0x8000ul, 64u, false, true, true)]
     [InlineData(0x8000ul, 64u, true, true, true)]
-    [InlineData(1ul << 40, 64u, false, true, false)]
-    [InlineData(1ul << 40, 64u, true, false, false)]
+    [InlineData(OutsideTheAddressSpace, 64u, false, true, false)]
+    [InlineData(OutsideTheAddressSpace, 64u, true, false, false)]
     [InlineData(0ul, 64u, false, true, false)]
     [InlineData(0ul, 64u, true, true, false)]
     [InlineData(0x8000ul, 0u, false, true, false)]
@@ -128,7 +131,7 @@ public class MetalCallRecordPreparationTests
     {
         var memory = new Memory(Argument, 0x2000);
         Descriptor(memory, Argument, 0x8000, 64);
-        Descriptor(memory, Argument + 0x100, 1ul << 40, 64);
+        Descriptor(memory, Argument + 0x100, OutsideTheAddressSpace, 64);
         var result = Prepare(memory, [new CallRecordBuffer(0, true)], (Target, Argument + 0x100), (Target, Argument));
         Assert.Equal(1u, result.Words[0]);
         Assert.Equal((uint)Argument, result.Words[1]);
@@ -222,7 +225,7 @@ public sealed class MetalCallRecordSpanTests
             else if (random.Next(3) == 0 && argument + 32 <= Base + Size)
             {
                 MetalCallRecordPreparationTests.Descriptor(memory, argument, 0, 0);
-                MetalCallRecordPreparationTests.Descriptor(memory, argument + 16, 1ul << 40, 64);
+                MetalCallRecordPreparationTests.Descriptor(memory, argument + 16, MetalCallRecordPreparationTests.OutsideTheAddressSpace, 64);
             }
 
             if (!records.Contains((target, argument))) records.Add((target, argument));

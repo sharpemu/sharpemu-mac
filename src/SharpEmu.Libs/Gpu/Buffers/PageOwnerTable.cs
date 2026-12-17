@@ -7,7 +7,8 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 public static class PageOwnerTable
 {
     public const int PageBits = 14;
-    public const int AddressSpaceBits = 40;
+    // The space the GPU memory trackers cover, so a range they accept is never refused here.
+    public const int AddressSpaceBits = SharpEmu.HLE.GpuMemory.TrackerLayout.SpaceBits;
     public const ulong PageCount = 1UL << (AddressSpaceBits - PageBits);
     public const ulong AddressSpaceSize = 1UL << AddressSpaceBits;
 

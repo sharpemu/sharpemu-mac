@@ -101,8 +101,9 @@ internal sealed class MetalImageSlots
 internal sealed class MetalImagePageOwners
 {
     public const int PageBits = 20;
-    public const int AddressSpaceBits = 40;
-    public const int FirstLevelBits = 10;
+    // The space the GPU memory trackers cover: an image the engine may describe is never outside the index.
+    public const int AddressSpaceBits = SharpEmu.HLE.GpuMemory.TrackerLayout.SpaceBits;
+    public const int FirstLevelBits = AddressSpaceBits - 30;
     public const int SecondLevelBits = AddressSpaceBits - FirstLevelBits - PageBits;
     public const int BucketEntries = 1 << SecondLevelBits;
     public const ulong PageCount = 1UL << (AddressSpaceBits - PageBits);

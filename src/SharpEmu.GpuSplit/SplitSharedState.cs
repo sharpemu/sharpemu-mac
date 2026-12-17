@@ -57,7 +57,7 @@ namespace SharpEmu.GpuSplit;
 /// <see cref="CompileStallOffset"/> (sequence, waits in progress, joined start, last end: four
 /// 64-bit words), the interest summary at
 /// <see cref="SummaryOffset"/> and the pending summary at <see cref="PendingOffset"/>,
-/// <see cref="SummaryWords"/> words each (32 MiB of address space in the region apiece, touched only
+/// <see cref="SummaryWords"/> words each (64 MiB of address space in the region apiece, touched only
 /// where watches and GPU-written images are).</para>
 /// </remarks>
 public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStallChannel

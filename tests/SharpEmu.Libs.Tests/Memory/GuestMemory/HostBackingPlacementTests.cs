@@ -23,7 +23,8 @@ public sealed unsafe class HostBackingPlacementTests
             var host = HostViewMemory.Create();
             using var backing = new SharedBackingViews(host, GuestMemoryLayout.BackingBytes);
             Assert.True(backing.IsAvailable);
-            Assert.True(backing.AliasBase >= 0x100_0000_0000,
+            // Guest VA ends at ShiftedUserAreaEnd on a host that blocks the start of the application area.
+            Assert.True(backing.AliasBase >= GuestMemoryLayout.ShiftedUserAreaEnd,
                 $"The private alias at 0x{backing.AliasBase:X} occupies guest application VA.");
             var view = ReserveFreeHole(host, host.Granularity);
             var offset = GuestMemoryLayout.BackingBytes - host.Granularity;

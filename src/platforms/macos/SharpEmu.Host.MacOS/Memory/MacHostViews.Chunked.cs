@@ -432,7 +432,9 @@ internal sealed unsafe partial class MacHostViews
 
             var task = mach_task_self();
             var size = backing.NativeAliasSize;
-            ulong address = 0;
+            // Searched up from where the backing aliases live, like them: the kernel's own pick from
+            // the bottom of the map can be a range of guest VA a title maps fixed later.
+            ulong address = HostAliasStart;
             // The source alias must stay this backing's for the whole remap: an access pin makes
             // its release drain before BeginBackingRelease (HostBackingObject.TryDisposeCore), so
             // the alias cannot be unmapped and its range reused underneath the remap.

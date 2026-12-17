@@ -175,6 +175,27 @@ public sealed class GuestGpuMemoryTests
         _stores.Calls.Clear();
     }
 
+    // A frame buffer of a title whose reservation was placed above macOS 27's blocked window: past
+    // 1 TiB and past the console's application area, and registered, covered and unregistered like any other.
+    [Fact]
+    public void ASpanPastTheConsoleApplicationAreaIsTrackedLikeAnyOther()
+    {
+        const ulong frameBuffer = 0x12F_C000_0000;
+        // A span the trackers do not cover ends the process in PageGuard; fail here instead.
+        Assert.True(new GuestSpan(frameBuffer, 0x4000).IsValid);
+        _memory.Register(frameBuffer, 0x4000, ReadWrite);
+
+        Assert.True(_memory.Covers(frameBuffer, 0x4000));
+        Assert.True(_memory.Covers(frameBuffer + 0x3FF8, 0x8));
+        Assert.False(_memory.Covers(frameBuffer + 0x3FF8, 0x10));
+        Assert.Equal(new[] { "buffer.write 12FC0000000+4000", "image.write 12FC0000000+4000" }, _stores.Calls);
+
+        _stores.Calls.Clear();
+        _memory.Unregister(frameBuffer, 0x4000);
+        Assert.False(_memory.Covers(frameBuffer, 0x8));
+        Assert.Equal(new[] { "buffer.write 12FC0000000+4000", "image.unregister 12FC0000000+4000" }, _stores.Calls);
+    }
+
     [Fact]
     public void Register_ThenCoversSubSpansOnly()
     {
@@ -183,7 +204,7 @@ public sealed class GuestGpuMemoryTests
         Assert.True(_memory.Covers(0x10000, 0x4000));
         Assert.True(_memory.Covers(0x11000, 0x8));
         Assert.False(_memory.Covers(0x13FF8, 0x10));
-        Assert.False(_memory.Covers(1UL << 40, 0x8));
+        Assert.False(_memory.Covers(TrackerLayout.SpaceBytes, 0x8));
         Assert.Equal(new[] { "buffer.write 10000+4000", "image.write 10000+4000" }, _stores.Calls);
 
         _stores.Calls.Clear();

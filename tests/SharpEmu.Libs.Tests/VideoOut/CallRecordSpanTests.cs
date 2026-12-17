@@ -19,6 +19,9 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 // the separate read and counts a difference.
 public sealed class CallRecordSpanTests
 {
+    // The first address past the space the caches index (the GPU memory trackers' space).
+    private const ulong OutsideTheAddressSpace = SharpEmu.HLE.GpuMemory.TrackerLayout.SpaceBytes;
+
     private const BindingFlags Members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     private static readonly Type Presenter = typeof(VulkanVideoPresenter).GetNestedType("Presenter", BindingFlags.NonPublic)!;
     private const ulong Base = 0x10000;
@@ -122,7 +125,7 @@ public sealed class CallRecordSpanTests
             {
                 // Null V#s, and a written one that describes no buffer.
                 Descriptor(memory, argument, 0, 0);
-                Descriptor(memory, argument + 16, 1ul << 40, 64);
+                Descriptor(memory, argument + 16, OutsideTheAddressSpace, 64);
             }
 
             if (!records.Contains((target, argument))) records.Add((target, argument));

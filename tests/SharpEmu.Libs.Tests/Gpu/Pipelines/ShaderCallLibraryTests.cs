@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
@@ -229,8 +231,9 @@ public sealed class ShaderCallLibraryTests
     [InlineData(0x10A013F510ul, 0x1000ul, true)]
     [InlineData(0x3C75C28Ful, 0xFC0430A3D71ul, false)]
     [InlineData(0x1000ul, (1ul << 32) + 1, false)]
-    [InlineData((1ul << 40) - 0x1000, 0x1000ul, true)]
-    [InlineData((1ul << 40) - 0x1000, 0x2000ul, false)]
+    [InlineData(PageOwnerTable.AddressSpaceSize - 0x1000, 0x1000ul, true)]
+    [InlineData(PageOwnerTable.AddressSpaceSize - 0x1000, 0x2000ul, false)]
+    [InlineData(GuestMemoryLayout.ShiftedUserAreaEnd - 0x1000, 0x1000ul, true)]
     [InlineData(1ul << 44, 0x10ul, false)]
     public void RecordBuffers_StayInsideTheDeviceAddressSpace(ulong address, ulong size, bool describes) =>
         Assert.Equal(describes, ShaderProgramCache.DescribesRecordBuffer(address, size));

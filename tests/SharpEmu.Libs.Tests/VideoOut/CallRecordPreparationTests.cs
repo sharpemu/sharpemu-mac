@@ -14,6 +14,9 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public class CallRecordPreparationTests
 {
+    // The first address past the space the caches index (the GPU memory trackers' space).
+    protected const ulong OutsideTheAddressSpace = SharpEmu.HLE.GpuMemory.TrackerLayout.SpaceBytes;
+
     // Off: the original preparation. The derived classes run every case with call record spans and with their verify.
     internal virtual VulkanVideoPresenter.CallRecordSpanMode Mode => VulkanVideoPresenter.CallRecordSpanMode.Off;
 
@@ -73,8 +76,8 @@ public class CallRecordPreparationTests
     [Theory]
     [InlineData(0x8000ul, 64u, false, true, true)]
     [InlineData(0x8000ul, 64u, true, true, true)]
-    [InlineData(1ul << 40, 64u, false, true, false)]
-    [InlineData(1ul << 40, 64u, true, false, false)]
+    [InlineData(OutsideTheAddressSpace, 64u, false, true, false)]
+    [InlineData(OutsideTheAddressSpace, 64u, true, false, false)]
     [InlineData(0ul, 64u, false, true, false)]
     [InlineData(0ul, 64u, true, true, false)]
     [InlineData(0x8000ul, 0u, false, true, false)]
@@ -104,7 +107,7 @@ public class CallRecordPreparationTests
     {
         var memory = new FakeCpuMemory(Argument, 0x2000);
         WriteDescriptor(memory, Argument, 0x8000, 64);
-        WriteDescriptor(memory, Argument + 0x100, 1ul << 40, 64);
+        WriteDescriptor(memory, Argument + 0x100, OutsideTheAddressSpace, 64);
         var result = Prepare(memory, [new CallRecordBuffer(0, true)],
             (Target, Argument + 0x100), (Target, Argument));
         Assert.Equal(1u, result.Words[0]);

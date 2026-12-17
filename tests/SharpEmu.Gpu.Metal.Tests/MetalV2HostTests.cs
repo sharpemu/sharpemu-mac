@@ -202,7 +202,10 @@ public sealed class MetalV2HostTests
     [Theory]
     [InlineData(0UL, 0UL, false)]
     [InlineData(0x1000UL, 0x1000UL, true)]
-    [InlineData(1UL << 40, 0x1000UL, false)]
+    // A display buffer of a title whose application area a macOS 27 host shifted past its blocked window.
+    [InlineData(0x12F_C000_0000UL, 0x870000UL, true)]
+    [InlineData(SharpEmu.HLE.GuestMemoryLayout.ShiftedUserAreaEnd - 0x1000UL, 0x1000UL, true)]
+    [InlineData(SharpEmu.HLE.GpuMemory.TrackerLayout.SpaceBytes, 0x1000UL, false)]
     public void PageRangesOutsideTheAddressSpaceAreRejected(ulong address, ulong size, bool expected)
     {
         Assert.Equal(expected, MetalImagePageOwners.TryGetPageRange(address, size, out var first, out var last));
