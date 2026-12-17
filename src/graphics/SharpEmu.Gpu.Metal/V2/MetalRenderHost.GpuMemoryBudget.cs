@@ -154,7 +154,8 @@ internal sealed partial class MetalRenderHost
             $"wait_ms={Interlocked.Exchange(ref _deferredBoundWaitTicks, 0) * 1000.0 / frequency:F1} " +
             $"peak_mb={Interlocked.Exchange(ref _deferredBoundPeakBytes, 0) / (1024 * 1024)}] " +
             $"oom_failures={Interlocked.Read(ref _outOfMemoryFailures)} " +
-            $"oom_released_mb={Interlocked.Read(ref _outOfMemoryReleasedBytes) / (1024 * 1024)}");
+            $"oom_released_mb={Interlocked.Read(ref _outOfMemoryReleasedBytes) / (1024 * 1024)} " +
+            $"failed_htile_slices={Interlocked.Read(ref _droppedHtileSlices)}");
     }
 
     /// <summary>Bytes held only until a committed submission completes: replaced windows and dropped views.</summary>
@@ -254,6 +255,8 @@ internal sealed partial class MetalRenderHost
             {
                 NoteFailedSubmissionStore(failure.Serial, 0, 0, failure.StoresLandedFirst);
             }
+
+            NoteDroppedHtileGenerations(failure.Serial, failure.HtileSlicesDropped);
 
             ulong released = 0;
             if (failure.OutOfMemory)

@@ -807,9 +807,10 @@ internal sealed partial class MetalRenderHost :
             MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _openOnHoist ? _hoistEvent : _sharedEvent, serial);
         }
 
+        var htileSlices = TakeHtileGenerationsOf(serial);
         if (discarded != 0)
         {
-            _completions.Track(0, serial);
+            _completions.Track(0, serial, htileSlices);
         }
         else if (_completions.WantsCompletionHandler)
         {
@@ -818,8 +819,12 @@ internal sealed partial class MetalRenderHost :
             // The handler is a global block with no state: it wakes whoever waits on the shared
             // event, which the signal above has already advanced, and reads the buffer's status,
             // so a failed submission is known even when the in-flight ring never samples it.
-            _completions.Track(_commandBuffer, serial);
+            _completions.Track(_commandBuffer, serial, htileSlices);
             MetalNative.SendVoid(_commandBuffer, SelAddCompletedHandler, MetalCompletionSignal.Block);
+        }
+        else
+        {
+            KeepUntrackedHtileGenerations(serial, htileSlices);
         }
 
         _slotTrap?.OnCommit(serial);
@@ -960,6 +965,8 @@ internal sealed partial class MetalRenderHost :
             // The oldest has not finished and the ring is full: let it go unsampled
             // rather than block the worker on it.
             var oldest = _inFlightBuffers[_inFlightHead];
+            // Never sampled: without the handler its outcome stays unknown (counted as unsampled), as do its HTile slices.
+            NoteUntrackedHtileGenerationsSampled(_inFlightSerials[_inFlightHead], failed: false);
             _inFlightHead = (_inFlightHead + 1) % MaxInFlightSubmissions;
             _inFlightCount--;
             _unsampledSubmissions++;
@@ -1094,6 +1101,7 @@ internal sealed partial class MetalRenderHost :
         else
         {
             SettleLabelReplays(serial, failed: status == CommandBufferStatusError);
+            NoteUntrackedHtileGenerationsSampled(serial, failed: status == CommandBufferStatusError);
         }
 
         if (status == CommandBufferStatusError)

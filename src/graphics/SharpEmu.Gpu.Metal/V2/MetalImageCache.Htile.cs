@@ -335,6 +335,8 @@ internal sealed partial class MetalImageCache
         // A GPU store into guest memory: a read waits for it, and a guest store into the words waits for it too.
         NoteOwnGuestWrite(sliceAddress, entry.SliceSize);
         FenceWriteback(sliceAddress, entry.SliceSize, context.SubmissionSerial, MetalWritebackCause.HostRead);
+        // The stale bit is already clear: should this submission fail, the words never land, and the owner counts it.
+        _owner.NoteHtileGenerationRecorded(context.SubmissionSerial);
     }
 
     /// <summary>

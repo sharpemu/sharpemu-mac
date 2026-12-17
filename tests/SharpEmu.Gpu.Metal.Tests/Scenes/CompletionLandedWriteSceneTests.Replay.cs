@@ -19,7 +19,7 @@ public sealed partial class CompletionLandedWriteSceneTests
     // replay found the image GPU-written and dropped the whole texture as stale: the drawn rows were lost, and a read of
     // the target got guest memory from before the draw. The note's own effects (HTile words, stencil planes, staged
     // copies over the bytes) are no-ops in this scene: a colour target has none of them, so this row stays green with
-    // the note deleted; AFailedSubmissionsReplayedStoreOverStaleHtileWordsIsWhatTheWordsHold covers the note itself.
+    // the note deleted; AFailedSubmissionsReplayedStoreOverAMaskedHtileClearEndsTheClear covers the note itself.
     [Fact]
     public void AFailedSubmissionsReplayedStoreIsNotAFullHostWriteSoADrawnTargetKeepsItsTexels()
     {
@@ -58,14 +58,58 @@ public sealed partial class CompletionLandedWriteSceneTests
         Assert.Empty(rig.Fatals);
     }
 
-    // The note itself (NoteCompletionLandedStore), over what it changes: HTile words a depth-writing pass left stale (the
-    // depth texture holds the depth, and the words are generated from it before anything reads them, PublishStaleHtiles).
-    // A GPU-timed WRITE_DATA over one of those words is recorded in a submission that runs out of memory; the record-time
-    // note (InvalidateMemoryFromGpu) leaves the words stale. The host replays the store: the word is then the guest's, and
-    // the note forgets the stale slice under it. Without the note the slice stays stale, and the next read of the word
-    // generates the HTile over the replayed store and answers the generated word instead of the one the guest wrote.
+    // The note itself (NoteCompletionLandedStore), over what it changes and the record-time path does not: a masked HTILE
+    // depth clear the guest's clear dispatch left over the words (MetalImageCache.NoteMaskedHtileDepthClear), which says
+    // the depth surface behind them loads as cleared at its next bind. A GPU-timed WRITE_DATA over one of the words is
+    // recorded in a submission that runs out of memory; recording it (PublishUnderGpuWrite, InvalidateMemoryFromGpu) keeps
+    // the clear (asserted). The host replays the store: the words are then the guest's, and the note ends the clear
+    // (ForgetHtileWordsLocked), as a completion-landed store's does. Without the note the clear outlives the store and is
+    // applied to the next registration of the HTile (ApplyMaskedHtileDepthClearLocked), as if the guest had not written
+    // the words since. Asserted on the cache's record: a first bind of the surface loads its own clear register either way
+    // (a new registration starts cleared), so it does not tell the two apart.
     [Fact]
-    public void AFailedSubmissionsReplayedStoreOverStaleHtileWordsIsWhatTheWordsHold()
+    public void AFailedSubmissionsReplayedStoreOverAMaskedHtileClearEndsTheClear()
+    {
+        const uint size = 64;
+        const float masked = 0.875f;
+        using var rig = CreateRig(gpuLabels: true);
+        if (rig is null) return;
+        var host = rig.Host;
+        var sliceSize = SharpEmu.Libs.Gpu.Images.HtileAddressing.SliceSize(size, size);
+        var htile = rig.Memory.Allocate(sliceSize, 0x8000);
+        var words = new uint[sliceSize / 4];
+        Array.Fill(words, 0xDEADBEEFu);
+        rig.Memory.Write(htile, MemoryMarshal.AsBytes(words.AsSpan()));
+        host.NoteMaskedHtileDepthClear(htile, sliceSize, masked);
+        Assert.Equal(1, host.ImageCache.MaskedHtileDepthClearCount);
+
+        var word = htile + SharpEmu.Libs.Gpu.Images.HtileAddressing.TileOffset(0, 0, 0, size, size);
+        var replayedBefore = host.ReplayedLabels;
+        var clearAtRecord = 0;
+        var failed = ReplayAStoreOfAFailedSubmission(host, word, BitConverter.GetBytes(Written),
+            () => clearAtRecord = host.ImageCache.MaskedHtileDepthClearCount);
+        var clearAfterReplay = host.ImageCache.MaskedHtileDepthClearCount;
+        var stored = BitConverter.ToUInt32(rig.Memory.ReadRaw(word, 4));
+
+        Output.WriteLine(
+            $"failed={failed} replayed={host.ReplayedLabels - replayedBefore} clearAtRecord={clearAtRecord} " +
+            $"clearAfterReplay={clearAfterReplay} stored=0x{stored:X8}");
+        Assert.True(clearAtRecord == 1, "recording the store already ended the masked clear (the scene does not isolate the replay)");
+        Assert.Equal(1L, host.ReplayedLabels - replayedBefore);
+        Assert.Equal(Written, stored);
+        Assert.True(clearAfterReplay == 0, "the replayed store over the words left the masked HTILE clear standing");
+        Assert.Empty(rig.Fatals);
+    }
+
+    // The HTile words a failed submission generated (MetalRenderHost.Htile.cs). A depth pass leaves the words stale; a
+    // GPU-timed WRITE_DATA over one of them generates the slice ahead of the store, into the same submission
+    // (PublishUnderGpuWrite), which clears the stale bit. The submission runs out of memory: the GPU drops the generation
+    // and the store, and the host replays only the store. The rest of the slice keeps the words the guest left and is
+    // not stale any more; marking it stale again would generate the whole slice over the replayed store at the next read.
+    // So the loss is counted and reported, not hidden: this row pins the count and what the slice then holds. A repair
+    // (the generation re-recorded ahead of the replayed store) changes the last assertion.
+    [Fact]
+    public void AFailedSubmissionsHtileGenerationIsCountedAsDropped()
     {
         const uint size = 64;
         const uint garbage = 0xDEADBEEF;
@@ -86,22 +130,28 @@ public sealed partial class CompletionLandedWriteSceneTests
         depth.Draw(state.DepthControl(true, true, CompareFunc.Always), depth.Full(0.5f, 1, 0, 0));
         rig.Submit(depth.Pm4);
         var word = htile + SharpEmu.Libs.Gpu.Images.HtileAddressing.TileOffset(0, 0, 0, size, size);
+        var neighbour = htile + SharpEmu.Libs.Gpu.Images.HtileAddressing.TileOffset(1, 0, 0, size, size);
         Assert.True(host.ImageCache.HasStaleHtile(word, 4), "the depth pass left no stale HTile words");
 
+        var droppedBefore = host.DroppedHtileSlices;
         var replayedBefore = host.ReplayedLabels;
-        var staleAtRecord = false;
+        var staleAtRecord = true;
         var failed = ReplayAStoreOfAFailedSubmission(host, word, BitConverter.GetBytes(Written),
-            () => staleAtRecord = host.ImageCache.HasStaleHtile(word, 4));
+            () => staleAtRecord = host.ImageCache.HasStaleHtile(htile, sliceSize));
 
-        var staleAfterReplay = host.ImageCache.HasStaleHtile(word, 4);
+        var dropped = host.DroppedHtileSlices - droppedBefore;
+        var stale = host.ImageCache.HasStaleHtile(htile, sliceSize);
         var read = rig.Read<uint>(word, 1)[0];
+        var next = rig.Read<uint>(neighbour, 1)[0];
         Output.WriteLine(
-            $"failed={failed} replayed={host.ReplayedLabels - replayedBefore} staleAtRecord={staleAtRecord} " +
-            $"staleAfterReplay={staleAfterReplay} read=0x{read:X8}");
-        Assert.True(staleAtRecord, "the store's record-time note already forgot the HTile words (the scene does not isolate the replay)");
+            $"failed={failed} replayed={host.ReplayedLabels - replayedBefore} staleAtRecord={staleAtRecord} dropped={dropped} " +
+            $"staleAfter={stale} read=0x{read:X8} next=0x{next:X8}");
+        Assert.False(staleAtRecord, "recording the store did not generate the slice under it (PublishUnderGpuWrite)");
         Assert.Equal(1L, host.ReplayedLabels - replayedBefore);
-        Assert.False(staleAfterReplay, "the replayed store left the HTile words under it stale");
-        Assert.True(read == Written, $"a read of the word answered 0x{read:X8}, the HTile generated over the replayed 0x{Written:X8}");
+        Assert.True(dropped == 1, $"the failed submission's dropped HTile generation was counted {dropped} times, not once");
+        Assert.True(read == Written, $"a read of the word answered 0x{read:X8}, not the replayed 0x{Written:X8}");
+        Assert.False(stale, "the slice is stale again: the next read would generate it over the replayed store");
+        Assert.True(next == garbage, $"the rest of the slice holds 0x{next:X8}: if the generation is now repaired, update this row");
         Assert.Empty(rig.Fatals);
     }
 

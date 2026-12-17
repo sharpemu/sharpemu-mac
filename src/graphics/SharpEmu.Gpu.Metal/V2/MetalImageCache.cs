@@ -34,6 +34,12 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // The words of one HTile slice were generated into the submission of this serial, and its stale bit cleared
+    // (MetalImageCache.GenerateHtileSlice): a failure of that submission drops them (MetalRenderHost.Htile.cs).
+    void NoteHtileGenerationRecorded(ulong serial)
+    {
+    }
+
     // An upload is about to read these guest bytes into a texture that is then clean over them: a command-processor
     // store into them still owed is an order failure, counted (MetalRenderHost.NoteUploadOverCompletionStores).
     void NoteUploadFromGuest(ulong address, ulong size)

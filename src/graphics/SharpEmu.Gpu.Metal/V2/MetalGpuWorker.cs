@@ -306,7 +306,9 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// The command buffer about to be committed carries the handler: its serial is settled
     /// only once the handler has read its status.
     /// </summary>
-    public void Track(nint commandBuffer, ulong serial)
+    /// <paramref name="htileSlices"/>: HTile slices whose words the buffer generates (MetalRenderHost.Htile.cs); a failure
+    /// carries them to the worker (<see cref="MetalSubmissionFailure.HtileSlicesDropped"/>).
+    public void Track(nint commandBuffer, ulong serial, int htileSlices = 0)
     {
         lock (_trackGate)
         {
@@ -323,7 +325,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             }
 
             _tracked[(_trackedHead + _trackedCount) % _tracked.Length] =
-                new TrackedSubmission(commandBuffer, serial, MetalSubmissionOutcome.Pending);
+                new TrackedSubmission(commandBuffer, serial, MetalSubmissionOutcome.Pending, HtileSlices: htileSlices);
             _trackedCount++;
         }
     }
@@ -409,7 +411,9 @@ internal sealed class MetalCompletionQueue : IDisposable
 
     // LandedStores: completion-landed stores of the serial that landed while its outcome was still pending (the event
     // passed it before its handler ran); a failure carries them to the worker's count (MetalSubmissionFailure).
-    private record struct TrackedSubmission(nint Buffer, ulong Serial, MetalSubmissionOutcome Outcome, int LandedStores = 0);
+    // HtileSlices: HTile slices whose words the submission generates; a failure carries them too.
+    private record struct TrackedSubmission(nint Buffer, ulong Serial, MetalSubmissionOutcome Outcome, int LandedStores = 0,
+        int HtileSlices = 0);
 
     /// <summary>
     /// On the completion thread, as a completion-landed store of the work it runs lands: whether that serial failed.
@@ -472,21 +476,25 @@ internal sealed class MetalCompletionQueue : IDisposable
             // as done below, its labels are known to need writing.
             var index = IndexOfLocked(serial);
             var landedFirst = 0;
+            var htileSlices = 0;
             if (index >= 0)
             {
                 landedFirst = _tracked[index].Outcome == MetalSubmissionOutcome.Pending ? _tracked[index].LandedStores : 0;
+                htileSlices = _tracked[index].Outcome == MetalSubmissionOutcome.Pending ? _tracked[index].HtileSlices : 0;
                 _tracked[index] = _tracked[index] with
                 {
                     Buffer = 0,
                     Outcome = errorCode != 0 ? MetalSubmissionOutcome.Failed : MetalSubmissionOutcome.Completed,
                     LandedStores = 0,
+                    HtileSlices = 0,
                 };
             }
 
             if (errorCode != 0)
             {
                 Interlocked.Increment(ref _failedSubmissions);
-                _failures.Enqueue(new MetalSubmissionFailure(serial, errorCode, description ?? $"code {errorCode}", landedFirst));
+                _failures.Enqueue(new MetalSubmissionFailure(serial, errorCode, description ?? $"code {errorCode}", landedFirst,
+                    htileSlices));
             }
         }
 
@@ -1264,7 +1272,9 @@ internal enum MetalSubmissionOutcome : byte
 /// completion-landed stores that landed before the handler said it failed (the event had passed its serial), which the
 /// completion thread could not count as a failed submission's.
 /// </summary>
-internal readonly record struct MetalSubmissionFailure(ulong Serial, long ErrorCode, string Description, int StoresLandedFirst = 0)
+// HtileSlicesDropped: HTile slices whose generated words the failed submission carried (MetalRenderHost.Htile.cs).
+internal readonly record struct MetalSubmissionFailure(ulong Serial, long ErrorCode, string Description, int StoresLandedFirst = 0,
+    int HtileSlicesDropped = 0)
 {
     public bool OutOfMemory => ErrorCode == MetalCompletionQueue.OutOfMemoryErrorCode;
 }
