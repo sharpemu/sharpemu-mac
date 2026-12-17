@@ -197,11 +197,63 @@ public sealed unsafe class SpinLoopNapPatcherTests
 
         using (var control = new TlsScanFixture())
         {
-            byte[] baseLessLoad = [0x64, 0x4C, 0x8B, 0x1C, 0x25, 0, 0, 0, 0, 0xC3]; // mov r11, fs:[0] ; ret
-            control.Write(baseLessLoad);
-            control.Scan(baseLessLoad.Length);
-            Assert.NotEqual(baseLessLoad, control.Read(baseLessLoad.Length));
+            control.Write(BaseLessTlsLoad);
+            control.Scan(BaseLessTlsLoad.Length);
+            Assert.False(BaseLessTlsLoad.AsSpan().SequenceEqual(control.Read(BaseLessTlsLoad.Length)), control.Describe());
         }
+    }
+
+    private static readonly byte[] BaseLessTlsLoad = [0x64, 0x4C, 0x8B, 0x1C, 0x25, 0, 0, 0, 0, 0xC3]; // mov r11, fs:[0] ; ret
+
+    // The scan's stub for a TLS load lives in a slab within rel32 reach of the load. Where the host
+    // has no free block in reach, the load stays unpatched and the backend counts it as out of reach
+    // (reported as [LOADER][ERROR]), so a refusal is never silent. This is the state the control
+    // above failed in once on x64 CI: its page sat where nothing in reach was free.
+    [Fact]
+    public void ALoadWithNoFreeBlockInReachStaysUnpatchedAndIsCounted()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsMacOS())
+            return;
+
+        using var crowd = new CrowdedAddressRange();
+        var page = (nint)HostMemory.Alloc((void*)crowd.Hole, TlsScanFixture.Bytes,
+            HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+        Assert.Equal(crowd.Hole, page);
+        using var scan = new TlsScanFixture(page);
+        Assert.Equal(0, TlsScanFixture.FreeSlabProbePoints(page));
+
+        scan.Write(BaseLessTlsLoad);
+        scan.Scan(BaseLessTlsLoad.Length);
+
+        Assert.Equal(BaseLessTlsLoad, scan.Read(BaseLessTlsLoad.Length));
+        Assert.Equal(1, scan.LoadsOutOfReach);
+    }
+
+    // The fixture's page must not depend on where the host puts an unhinted mapping. Here nothing
+    // is free within reach of the place the host picks for the next one (an unhinted page lands
+    // there, as the crowd checks); the fixture still gets a page with room for the slab, and the
+    // control is patched. A page placed where the host chose would leave it unpatched.
+    [Fact]
+    public void TheTlsScanFixturePatchesTheControlWhenTheHostsNextPageHasNoRoom()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsMacOS())
+            return;
+
+        bool patched;
+        int loadsOutOfReach;
+        string description;
+        using (var crowd = new CrowdedReach())
+        {
+            using var control = new TlsScanFixture();
+            control.Write(BaseLessTlsLoad);
+            control.Scan(BaseLessTlsLoad.Length);
+            patched = !BaseLessTlsLoad.AsSpan().SequenceEqual(control.Read(BaseLessTlsLoad.Length));
+            loadsOutOfReach = control.LoadsOutOfReach;
+            description = $"{control.Describe()}; the host's next page 0x{crowd.NextPage:X16}";
+        }
+
+        Assert.True(patched, description);
+        Assert.Equal(0, loadsOutOfReach);
     }
 
     // End to end: after the TLS scan has run over them in place, the probes still key on the host
@@ -268,13 +320,21 @@ public sealed unsafe class SpinLoopNapPatcherTests
     // (as TlsLoadPatchBoundaryTests does, through HostMemory so it runs on every host).
     private sealed class TlsScanFixture : IDisposable
     {
-        private const int Bytes = 0x4000;
+        public const int Bytes = 0x4000;
+        private const ulong SlabReach = 0x70000000; // DirectExecutionBackend.NearEntryReach
+        private const ulong SlabProbeStep = 0x1000000;
+        private const ulong SlabBytes = 0x10000;
         private readonly SharpEmu.Core.Cpu.Native.DirectExecutionBackend _backend = new(new ModuleManager());
 
         public TlsScanFixture()
+            : this(AllocatePageWithSlabRoom())
         {
-            Address = (nint)HostMemory.Alloc(
-                null, Bytes, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+        }
+
+        // Takes ownership of an executable page of Bytes bytes from HostMemory.Alloc.
+        public TlsScanFixture(nint page)
+        {
+            Address = page;
             Assert.NotEqual(0, Address);
             new Span<byte>((void*)Address, Bytes).Fill(0x90);
             var handler = new Span<byte>((void*)(Address + 0x3000), 11);
@@ -288,6 +348,8 @@ public sealed unsafe class SpinLoopNapPatcherTests
 
         public nint Address { get; }
 
+        public int LoadsOutOfReach => (int)GetField("_tlsLoadsOutOfReach");
+
         public void Write(byte[] code) => code.CopyTo(new Span<byte>((void*)Address, code.Length));
 
         public byte[] Read(int length) => new ReadOnlySpan<byte>((void*)Address, length).ToArray();
@@ -297,10 +359,63 @@ public sealed unsafe class SpinLoopNapPatcherTests
                 .GetMethod("PatchTlsPatternsInRange", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .Invoke(_backend, [(ulong)Address, (ulong)Address + (ulong)length]);
 
+        // What an unpatched load needs to tell a scan that skipped it from one with no room for its stub.
+        public string Describe() =>
+            $"page 0x{Address:X16}: loads out of reach {LoadsOutOfReach}, sites out of range {GetField("_tlsOutOfRangeSites")}, " +
+            $"free slab probe points in reach {(OperatingSystem.IsMacOS() ? FreeSlabProbePoints(Address).ToString() : "n/a")}";
+
+        // The scan's stub slab goes where DirectExecutionBackend.TryAllocateNear finds a free 64 KiB
+        // block: at the site's 64 KiB base, then 16 MiB steps either side out to its reach. Counts
+        // those points that the host (macOS) has free now.
+        public static int FreeSlabProbePoints(nint site)
+        {
+            var baseAddress = (ulong)site & ~(SlabBytes - 1);
+            var free = 0;
+            for (ulong step = 0; step <= SlabReach; step += SlabProbeStep)
+            {
+                if (IsUnmapped(baseAddress + step, SlabBytes))
+                    free++;
+                if (step != 0 && baseAddress >= step && IsUnmapped(baseAddress - step, SlabBytes))
+                    free++;
+            }
+
+            return free;
+        }
+
+        // The page goes at the start of a fresh free 64 MiB hole, so the slab probe 16 MiB above it
+        // is free. A page wherever the host puts an unhinted mapping can sit in a small gap with
+        // nothing free in reach (CI x64 once): the scan then rightly leaves the control unpatched.
+        // Another thread can take the freed hole first, so try a fresh hole a few times and fail
+        // loudly rather than put the page somewhere else.
+        private static nint AllocatePageWithSlabRoom()
+        {
+            const nuint holeSize = 0x4000000;
+            var taken = new List<nint>();
+            for (var attempt = 0; attempt < 8; attempt++)
+            {
+                var hole = (nint)HostMemory.Alloc(null, holeSize, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
+                Assert.NotEqual(0, hole);
+                Assert.True(HostMemory.Free((void*)hole, 0, HostMemory.MEM_RELEASE));
+                var page = (nint)HostMemory.Alloc((void*)hole, Bytes,
+                    HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+                if (page == hole)
+                    return page;
+                taken.Add(hole);
+            }
+
+            Assert.Fail($"every free hole was taken before the page was placed: {string.Join(", ", taken.Select(hole => $"0x{hole:X16}"))}");
+            return 0;
+        }
+
         private void SetField(string name, object value) =>
             typeof(SharpEmu.Core.Cpu.Native.DirectExecutionBackend)
                 .GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .SetValue(_backend, value);
+
+        private object GetField(string name) =>
+            typeof(SharpEmu.Core.Cpu.Native.DirectExecutionBackend)
+                .GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(_backend)!;
 
         public void Dispose()
         {
@@ -309,6 +424,143 @@ public sealed unsafe class SpinLoopNapPatcherTests
             _ = HostMemory.Free((void*)Address, 0, HostMemory.MEM_RELEASE);
         }
     }
+
+    // A native 4.5 GiB reservation with a 64 KiB hole in its middle: nothing else is free within
+    // TryAllocateNear's reach (1.75 GiB) of a page in the hole. Native mmap, so the host's tracked
+    // regions never see it.
+    private sealed class CrowdedAddressRange : IDisposable
+    {
+        private static readonly nuint BlockBytes = unchecked((nuint)0x120000000UL);
+        private const nuint HoleBytes = 0x10000;
+        private readonly nint _block;
+
+        public CrowdedAddressRange()
+        {
+            _block = mmap(0, BlockBytes, ProtNone, MapPrivate | MapAnonymous, -1, 0);
+            Assert.NotEqual(MapFailed, _block);
+            Hole = (nint)(((ulong)_block + BlockBytes / 2) & ~(ulong)(HoleBytes - 1));
+            Assert.Equal(0, munmap(Hole, HoleBytes));
+        }
+
+        public nint Hole { get; }
+
+        public void Dispose() => _ = munmap(_block, BlockBytes);
+    }
+
+    // macOS puts an unhinted mapping in the lowest free gap that fits it, so below the page the
+    // host picks next nothing of a page's size (nor a 64 KiB slab) is free. Natively occupying every
+    // gap above it within TryAllocateNear's reach leaves that page no free slab block in reach.
+    // Only that window is taken, and only for the test's few calls. Runtime threads can map in the
+    // window meanwhile, so the crowd checks where the next page goes and redoes it a few times.
+    private sealed class CrowdedReach : IDisposable
+    {
+        private const ulong Window = 0x70000000 + 0x20000; // TryAllocateNear's reach and a slab beyond it
+        private readonly List<(nint Address, nuint Size)> _fillers = [];
+
+        public CrowdedReach()
+        {
+            for (var attempt = 0; attempt < 8; attempt++)
+            {
+                var next = NextUnhintedPage();
+                if (FillGaps((ulong)next + TlsScanFixture.Bytes, (ulong)next + Window) && NextUnhintedPage() == next)
+                {
+                    NextPage = next;
+                    return;
+                }
+
+                Release();
+            }
+
+            Assert.Fail("the host's next page kept moving while its reach was being occupied");
+        }
+
+        public nint NextPage { get; }
+
+        public void Dispose() => Release();
+
+        private static nint NextUnhintedPage()
+        {
+            var page = (nint)HostMemory.Alloc(null, TlsScanFixture.Bytes,
+                HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+            Assert.NotEqual(0, page);
+            Assert.True(HostMemory.Free((void*)page, 0, HostMemory.MEM_RELEASE));
+            return page;
+        }
+
+        // Maps PROT_NONE over every free native gap in [start, end). False when a gap was taken
+        // before its filler landed.
+        private bool FillGaps(ulong start, ulong end)
+        {
+            var cursor = start;
+            var info = stackalloc int[VmRegionBasicInfoCount];
+            while (cursor < end)
+            {
+                var regionAddress = cursor;
+                ulong regionSize = 0;
+                var count = (uint)VmRegionBasicInfoCount;
+                uint objectName = 0;
+                var gapEnd = mach_vm_region(mach_task_self(), ref regionAddress, ref regionSize, VmRegionBasicInfo64,
+                    info, ref count, ref objectName) == 0 ? Math.Min(regionAddress, end) : end;
+                if (gapEnd > cursor)
+                {
+                    var size = (nuint)(gapEnd - cursor);
+                    var filler = mmap((nint)cursor, size, ProtNone, MapPrivate | MapAnonymous, -1, 0);
+                    if (filler == MapFailed)
+                        return false;
+                    _fillers.Add((filler, size));
+                    if ((ulong)filler != cursor)
+                        return false;
+                }
+
+                if (gapEnd >= end)
+                    break;
+                cursor = regionAddress + regionSize;
+            }
+
+            return true;
+        }
+
+        private void Release()
+        {
+            foreach (var (address, size) in _fillers)
+                _ = munmap(address, size);
+            _fillers.Clear();
+        }
+    }
+
+    // A slab probe point counts as free when no native region overlaps it.
+    private static bool IsUnmapped(ulong address, ulong size)
+    {
+        var regionAddress = address;
+        ulong regionSize = 0;
+        var info = stackalloc int[VmRegionBasicInfoCount];
+        var count = (uint)VmRegionBasicInfoCount;
+        uint objectName = 0;
+        // Returns the first region at or above the address.
+        if (mach_vm_region(mach_task_self(), ref regionAddress, ref regionSize, VmRegionBasicInfo64, info, ref count, ref objectName) != 0)
+            return true;
+        return regionAddress >= address + size;
+    }
+
+    private const int ProtNone = 0;
+    private const int MapPrivate = 0x0002;
+    private const int MapAnonymous = 0x1000;
+    private static readonly nint MapFailed = -1;
+    private const int VmRegionBasicInfo64 = 9;
+    private const int VmRegionBasicInfoCount = 9;
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern nint mmap(nint address, nuint length, int protection, int flags, int descriptor, long offset);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int munmap(nint address, nuint length);
+
+    [DllImport("libSystem.B.dylib")]
+    private static extern uint mach_task_self();
+
+    [DllImport("libSystem.B.dylib")]
+    private static extern int mach_vm_region(uint task, ref ulong address, ref ulong size, int flavor, int* info,
+        ref uint count, ref uint objectName);
 
     [Theory]
     [InlineData(false)]
