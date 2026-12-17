@@ -460,6 +460,12 @@ public partial class UpdateDialog : SheetView
             return;
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            _ = MacShellOpen.Open(url);
+            return;
+        }
+
         Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
     }
 }

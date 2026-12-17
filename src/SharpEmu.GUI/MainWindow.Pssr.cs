@@ -266,6 +266,12 @@ public partial class MainWindow
     {
         try
         {
+            if (OperatingSystem.IsMacOS())
+            {
+                _ = MacShellOpen.Open(url);
+                return;
+            }
+
             Process.Start(new ProcessStartInfo
             {
                 FileName = url,
