@@ -575,8 +575,9 @@ public sealed class HostChildProcess : IDisposable
         {
             var argv = NativeStringArray([startInfo.FileName, .. startInfo.Arguments], allocations);
             var envp = NativeStringArray(environment, allocations);
-            // A relative path is this process's, as with Process.Start: posix_spawn would resolve it after the chdir
-            // file action, against the child's working directory.
+            // A relative path is taken against this process's current directory, not (as posix_spawn would after the
+            // chdir file action) against the child's working directory. Process.Start also tried next to this
+            // executable first; no caller passes a relative path.
             var file = NativeString(startInfo.FileName.Contains('/') ? Path.GetFullPath(startInfo.FileName) : startInfo.FileName,
                 allocations);
 

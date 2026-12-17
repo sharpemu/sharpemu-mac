@@ -154,6 +154,12 @@ public sealed class MacChildProcessSitesTests : IDisposable
         monitor.Dispose();
 
         Assert.True(IsReaped(pid), "the log tool was left running or unreaped");
+
+        // A tool that ends on its own (here killed from outside) is reaped then, not left a zombie until Dispose.
+        using var second = MacSandboxDenyMonitor.TryStart(Environment.ProcessId, out error);
+        Assert.True(second is not null, error);
+        Assert.Equal(0, kill(second.ToolProcessId, 9));
+        Assert.True(IsReaped(second.ToolProcessId), "a log tool that exited on its own was left unreaped");
     }
 
     [Fact]

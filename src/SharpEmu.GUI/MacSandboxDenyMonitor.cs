@@ -52,13 +52,17 @@ internal sealed class MacSandboxDenyMonitor : IDisposable
                 OwnProcessGroup = false,
             });
 
+            // Reaped as soon as it exits, should it end on its own before Dispose.
+            _ = process.WhenExited();
             var monitor = new MacSandboxDenyMonitor(emulatorProcessId, process);
             EmulatorProcess.StartLineReader(process.StandardOutput!, monitor.OnLine, "SharpEmu sandbox log reader");
             // Drained, so a tool that writes to stderr never blocks on a full pipe.
             EmulatorProcess.StartLineReader(process.StandardError!, static _ => { }, "SharpEmu sandbox log stderr");
             return monitor;
         }
-        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException)
+        // IOException: the pipes could not be made (no descriptors left). A monitor that cannot start must not fail
+        // the launch of the game it would watch.
+        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {
             error = exception.Message;
             return null;

@@ -456,15 +456,29 @@ internal sealed class EmulatorProcess : IDisposable
         // Hooked after _running is set; a child that exited already completes it at once, so OnExited (which runs
         // once) always runs for this child. The exit does not wait for the output's end-of-file, as Process's
         // Exited event did not; OnExited kills the emulator's group, which closes the pipes its children hold.
-        child.WhenExited().ContinueWith(exit =>
+        child.WhenExited().ContinueWith(async exit =>
         {
             if (exit.IsCompletedSuccessfully)
             {
                 OnExited(exit.Result);
+                return;
             }
-            else
+
+            // The system refused the blocking wait (not seen in practice): say so, and poll for the exit instead, so
+            // the launcher does not keep a stopped game as running.
+            Log.Error($"Waiting for the emulator process {child.Id} failed; polling for its exit instead: " +
+                exit.Exception?.GetBaseException().Message);
+            try
             {
-                Log.Error($"Lost track of the emulator process {child.Id}: {exit.Exception?.GetBaseException().Message}");
+                while (!await child.WaitForExitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false))
+                {
+                }
+
+                OnExited(child.ExitCode);
+            }
+            catch (Exception exception)
+            {
+                Log.Error($"Lost track of the emulator process {child.Id}: {exception.Message}");
             }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
