@@ -60,13 +60,13 @@ public sealed class MetalCommandBufferPathLeakTests(ITestOutputHelper output) : 
         RunFlushes(rig, words, quiet ? QuietWarmupFlushes : WarmupFlushes, beforeFlush);
         var before = Sample();
         WriteHeap(scene, "before");
-        var serialBefore = rig.Host.SubmissionSerial;
+        var serialBefore = rig.Host.CommittedSerial;
         var countersBefore = rig.Host.ImageCache.Counters;
         var measured = quiet ? QuietMeasuredFlushes : MeasuredFlushes;
-        RunFlushes(rig, words, measured, beforeFlush);
+        var roundsWithoutBuffer = RunFlushes(rig, words, measured, beforeFlush);
         var after = Sample();
         WriteHeap(scene, "after");
-        var flushes = rig.Host.SubmissionSerial - serialBefore;
+        var flushes = rig.Host.CommittedSerial - serialBefore;
         var counters = rig.Host.ImageCache.Counters;
         var uploads = counters.Uploads - countersBefore.Uploads;
         var writebacks = counters.Writebacks - countersBefore.Writebacks;
@@ -79,7 +79,17 @@ public sealed class MetalCommandBufferPathLeakTests(ITestOutputHelper output) : 
             $"({blocks / (double)measured:F2}/round) malloc_bytes +{bytes} " +
             $"phys_footprint +{(long)after.Footprint - (long)before.Footprint}"));
         Assert.Empty(rig.Fatals);
+        // Every round must take its path once: a round folded into another's buffer, or an
+        // upload or write-back left out, would leave that path's per-flush cost unmeasured.
+        Assert.True(roundsWithoutBuffer == 0, $"{roundsWithoutBuffer} of {measured} rounds committed no command buffer of their own.");
         Assert.True(flushes >= (ulong)measured, $"Only {flushes} command buffers were recorded.");
+        var (pathCounter, pathCount) = scene switch
+        {
+            "cpu-write-upload" => ("uploads", uploads),
+            "host-read-writeback" or "tiled-read-writeback" => ("writebacks", writebacks),
+            _ => (null, 0L),
+        };
+        Assert.True(pathCounter is null || pathCount >= measured, $"{scene}: only {pathCount} {pathCounter} in {measured} rounds.");
         Assert.True(
             blocks < measured / 4,
             $"{scene}: malloc blocks in use grew by {blocks} over {measured} rounds ({blocks / (double)measured:F2} per round).");
@@ -184,12 +194,15 @@ public sealed class MetalCommandBufferPathLeakTests(ITestOutputHelper output) : 
         }
     }
 
-    // One guest submission per round, run by the worker's pass as the worker loop runs it.
+    // One guest submission per round, run by the worker's pass as the worker loop runs it,
+    // until the worker has recorded it (WorkerRounds), then committed and waited for.
     // What the round does first stands for work another thread hands the worker (a host
     // read, a CPU write), which the relay runs inside a worker pass, so it gets a pool too.
-    private static void RunFlushes(SceneRig rig, uint[] words, int count, Action<SceneRig>? beforeFlush)
+    // Returns the rounds whose submission went out in no command buffer of their own.
+    private static int RunFlushes(SceneRig rig, uint[] words, int count, Action<SceneRig>? beforeFlush)
     {
         var host = rig.Host;
+        var roundsWithoutBuffer = 0;
         for (var index = 0; index < count; index++)
         {
             if (beforeFlush is not null)
@@ -198,15 +211,23 @@ public sealed class MetalCommandBufferPathLeakTests(ITestOutputHelper output) : 
                 beforeFlush(rig);
             }
 
+            // Not SubmissionSerial: asking it opens a command buffer, here outside any pool, and
+            // that autoreleased buffer then outlives the run (a round's whole buffer, every round
+            // a read had committed the open one).
+            var serial = host.CommittedSerial;
             rig.Enqueue(words);
-            while (!MetalV2Presenter.RunWorkerStep(host, rig.Relay))
-            {
-            }
+            WorkerRounds.RecordQueued(rig);
 
             using var pool = MetalAutoreleasePool.Enter();
             host.FlushAndWaitForGpu();
             host.PollGpuCompletions();
+            if (host.CommittedSerial == serial)
+            {
+                roundsWithoutBuffer++;
+            }
         }
+
+        return roundsWithoutBuffer;
     }
 
     private static (long Blocks, ulong Bytes, ulong Footprint) Sample()
