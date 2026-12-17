@@ -62,7 +62,7 @@ starts the presenter and the flip path; `AGC=1` (default, step 2) also runs the 
 worker, the completion queue and the store ordering across the two processes (a label seen means the data written before it
 landed). The pixels are written in the display tiling's layout (`SWIZZLE=1`, a port of the emulator's
 `Gen5RenderTargetOffset` for 4-byte elements), so the window shows eight colour bars under the frame-index band; `SWIZZLE=0`
-writes them linear and the window shows them scrambled (the control for a picture check, which is not automated yet). A draw (a clear and a
+writes them linear and the window shows them scrambled (the control for the picture check below). A draw (a clear and a
 triangle) is not part of it yet: `sceAgcCreateShader` would take a hand-assembled program with the header the scene tests
 write, but the context state for a draw into a display surface is not written. Knobs: `FRAMES=120` `WIDTH` `HEIGHT`
 `BUFFERS=3` `AGC=1` `SLOTS=4` `SWIZZLE=1` `WAIT_US=2000000` (a flip event or label later than this is an error) `HOLD_MS=300`
@@ -79,10 +79,25 @@ It refuses to start while another `SharpEmu` or `SharpEmu.GpuHost` runs (waits u
 warning, a process of the pair still alive `--exit-grace` (5 s) after the end, or a crash report newer than the run (in `~/Library/Logs/DiagnosticReports` or `/Library/Logs/DiagnosticReports`). For gpuflip
 it also reads the GPU process's exit line `[GPU-SPLIT] GPU host summary ... flips=N flips_presented=P ...` and requires
 `P == N == frames` and, with `AGC=1`, B's `submissions` >= the guest's. `--sigterm-after S` sends SIGTERM S seconds after the
-guest's `@@ MARK start` (inside the flip loop); then only the shutdown and the summary are checked. The window opens and takes
-focus like any title (there is no no-activate mode); the guest never asks for the mouse, so the cursor is not captured. There
-is no screenshot check: screenshots are taken only by F5, the pause menu or holding Share on a pad, none of which a guest can
-trigger without a key press.
+guest's `@@ MARK start` (inside the flip loop); then only the shutdown and the summary are checked (and the picture, if a
+probe line was printed). macrun sets `SHARPEMU_WINDOW_BACKGROUND=1`: the window opens behind the others, windowed, never
+takes focus, and the cursor is never held.
+
+Picture check (gpuflip): macrun sets `SHARPEMU_PRESENT_PROBE=60x34` (`docs/macos/configuration.md`). The GPU process's
+presenter then reads back each newly shown guest frame through its screenshot path (the frame drawn again with the present
+pipelines at the drawable's size: after B's tiling decode, format conversion and scaling, without overlays) and, when its
+window closes, prints `[METAL-V2][INFO] present_probe sequence=S presented=P grid=60x34 ... pixels=RRGGBB,...`: one pixel at
+the centre of each cell of a 60x34 grid over the frame's area. Row 0 (y = 15.9) hits the centre of each 32x32 block of the
+band's first block row: the 16 frame-index bits (white 1, dark grey 0x20 0), the red marker, then black; rows 2-33 sample
+the bars. macrun requires `S == P == frames` (the window last drew the last flip and the samples come from it), the band to
+decode to `frames - 1` (so a stale or wrong buffer, or a flipped image, fails), and every judged cell within 16 per channel
+(`PICTURE_TOLERANCE`: bar channels are 0 or 255, which the sRGB decode and the 8-bit readback keep exact; the band's 0x20
+grey would read about 0x04 or 0x63 after an sRGB/linear mix-up). Cells within 4 frame pixels of an edge, and the band's
+lower block row, are not judged. A missing line, an HDR frame or a cropped cell (`none`) fails too. A `--sigterm-after` run
+is judged on the picture only (any index, `S` may trail `P`), and only if the line was printed. `--env
+SHARPEMU_PRESENT_PROBE=0` turns the check off (the result line says `picture=off`). The `SWIZZLE=0` build must fail this
+check and nothing else. No screenshot of the screen is taken; F5, the pause menu and a held Share button still save
+screenshots as before.
 
 ### jobpool NAP: DS's shipped idle nap (default on)
 
@@ -170,7 +185,7 @@ running after the end marker so the harness can snapshot them.
 | scream | `THREADS=15` `RATE=193000` guards/s (0 = flat out) `OWNER_PCT=50` `NCA_HZ=3500` `NCA_WORK_US=100` `CS_NS=500` `PERIOD_US=2000` `PACE=1` (busy-work to the deadline; 0 = usleep) `CONTENDED=1` (0 = one mutex per thread) |
 | wakeping | `MODE=2` both (each half of the duration), `0` evf only, `1` cond only `PERIOD_US=0` (sleep between round trips) |
 | sleeplat | `SWEEP_N="0,1,50,100,250,1000,4000"` `GAP_US=2000` `YIELD=1` `ONLY_N=<n>` `ONLY_GAP=0\|1` |
-| gpuflip | `FRAMES=120` `WIDTH=1920` `HEIGHT=1080` `BUFFERS=3` `AGC=1` `SLOTS=4` `WAIT_US=2000000` `HOLD_MS=300` `VERIFY_CORRUPT=0`; `WARMUP_S` defaults to 0 here |
+| gpuflip | `FRAMES=120` `WIDTH=1920` `HEIGHT=1080` `BUFFERS=3` `AGC=1` `SLOTS=4` `SWIZZLE=1` `WAIT_US=2000000` `HOLD_MS=300` `VERIFY_CORRUPT=0`; `WARMUP_S` defaults to 0 here |
 | agcbuild | `THREADS=4` `DRAWS_HZ=50000` total draws/s (0 = flat out) `FRAME_DRAWS=512` (draws per DCB) `PACE=1` `PERIOD_US=2000` `REGS=4`; per-draw call counts `N_CX_IND N_SH_IND N_UC_IND P_CX_ADDR P_SH_ADDR P_UC_ADDR P_CX_ADD P_SH_ADD P_UC_ADD P_CX_NUM N_DRAW_AUTO` (1 each) `N_DRAW_INDEX` (0); the DS mix: `-DN_CX_IND=3 -DP_CX_ADD=6 ...`. `SHARPEMU_AGC_PACKET_STUBS=0` (run.sh `--env`) keeps the Dcb builders on the managed exports instead of native stubs |
 | baseline | `SLEEP_US=100000` |
 

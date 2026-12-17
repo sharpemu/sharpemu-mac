@@ -10,7 +10,12 @@ and checks what a correct run must show:
   * a clean shutdown: no thread left running / could-not-stop warning, the process pair gone within --exit-grace seconds of
     the end (every process seen under the app is tracked), no crash report newer than the run;
   * gpuflip: the guest's flips all verified, and the GPU process's shutdown summary ("[GPU-SPLIT] GPU host summary")
-    shows every flip it was given presented and every submission completed (see check_gpuflip).
+    shows every flip it was given presented and every submission completed (see check_gpuflip);
+  * gpuflip picture: macrun sets SHARPEMU_PRESENT_PROBE=60x34 (--env SHARPEMU_PRESENT_PROBE=0 turns the check off, and the
+    result line then says picture=off), so the presenter reads back what it showed through its screenshot path and prints
+    one "present_probe" line when its window closes; the samples must be the guest's colour bars under a band that shows
+    the index of its last flip, read from the last frame the window drew (see check_gpuflip_picture). No screenshot of the
+    screen is taken.
 --sigterm-after S sends SIGTERM to the app S seconds after the guest's "@@ MARK start" line (gpuflip: inside the flip loop),
 or after launch if no such line appears; the guest result is then not required, only a prompt, crash-free exit of both
 processes and a GPU summary that accounts for every flip. Never starts while another SharpEmu or SharpEmu.GpuHost runs (waits up to --wait-idle).
@@ -37,6 +42,30 @@ CRASH_DIRS = (os.path.expanduser("~/Library/Logs/DiagnosticReports"), "/Library/
 FATAL_RE = re.compile(r"\[FATAL\]|Unhandled exception")
 SHUTDOWN_WARN_RE = re.compile(r"left running|could not stop|did not stop|did not end within|did not exit", re.IGNORECASE)
 SUMMARY_RE = re.compile(r"\[GPU-SPLIT\] GPU host summary (.*)")
+PROBE_RE = re.compile(r"\[METAL-V2\]\[INFO\] present_probe (sequence=.*)")
+PROBE_MISSING_RE = re.compile(r"\[METAL-V2\]\[WARN\] present_probe (.*)")
+PROBE_ENV = "SHARPEMU_PRESENT_PROBE"
+# 60x34 cells of 32 x 31.8 frame pixels: row 0 (y = 15.9) hits the centre of each 32x32 block of the band's first block row
+# (the 16 frame-index bits, the marker, then black), and the rows below sample every bar at 32 heights.
+PROBE_GRID = "60x34"
+
+# gpuflip's bars (k_bars in gpuflip.c, left to right) as R, G, B.
+GPUFLIP_BARS = ((255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0),
+                (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0))
+GPUFLIP_BAND_ROWS = 64  # BAND_H: the rows over the bars that carry the frame index
+GPUFLIP_BLOCK = 32  # BLOCK: the band's bit blocks are BLOCK x BLOCK in its first BLOCK rows
+GPUFLIP_BITS = 16  # BITS: the frame index, most significant first; block BITS is the marker, the rest of the row black
+GPUFLIP_BIT_ONE = (255, 255, 255)
+GPUFLIP_BIT_ZERO = (0x20, 0x20, 0x20)
+GPUFLIP_MARKER = (255, 0, 0)
+# Per-channel tolerance of a sample. Every bar channel is 0 or 255; the B8G8R8A8 sRGB buffer's decode and the present
+# pass's 8-bit write keep both exact, and a cell centre is at least 100 px from a bar edge, so filtering adds nothing
+# there either. 16 still allows a few steps of rounding should the present path change; a wrong bar is off by 255 in
+# at least one channel.
+# The band's dark grey 0x20 is the one mid-tone: an sRGB/linear mix-up in the present path would show it as about 0x04 or
+# 0x63, far outside the tolerance.
+PICTURE_TOLERANCE = 16
+EDGE_MARGIN_PX = 4  # a sample this close to a bar, block or band edge (in frame pixels) is not judged
 
 
 def parse_kv(text):
@@ -92,10 +121,18 @@ def gpu_summary(text):
     return found
 
 
-def check_gpuflip(text, expect_result=True):
-    """gpuflip's own verdict plus what B says it did. Returns (reasons, facts)."""
+def check_gpuflip(text, expect_result=True, picture=False):
+    """gpuflip's own verdict plus what B says it did, and with picture, what B showed. Returns (reasons, facts)."""
     reasons, facts = [], {}
     totals = guest_rows(text, "gpuflip.total")
+    if picture:
+        cfg = (guest_rows(text, "gpuflip.cfg") or [{}])[-1]
+        r, f = check_gpuflip_picture(text, expect_result, totals[-1].get("frames") if totals else None,
+                                     cfg.get("width", 1920), cfg.get("height", 1080))
+        reasons += r
+        facts.update(f)
+    else:
+        facts["picture"] = "off"
     if totals:
         t = totals[-1]
         facts.update({f"guest_{k}": v for k, v in t.items()})
@@ -127,6 +164,125 @@ def check_gpuflip(text, expect_result=True):
         facts.update({f"agc_{k}": v for k, v in a.items()})
         if isinstance(subs, int) and isinstance(a.get("submits"), int) and subs < a["submits"]:
             reasons.append(f"GPU host saw {subs} submissions, the guest made {a['submits']}")
+    return reasons, facts
+
+
+def present_probe(text):
+    """The last present_probe line: {'sequence', 'presented', 'columns', 'rows', 'hdr', 'pixels': [(r, g, b) | None]},
+    or None. A malformed line raises ValueError (the check reports it)."""
+    found = None
+    for line in text.splitlines():
+        m = PROBE_RE.search(line)
+        if m:
+            found = m.group(1)
+    if found is None:
+        return None
+    kv = parse_kv(found)
+    cols, rows = (int(v) for v in str(kv.get("grid", "")).split("x"))
+    pixels = []
+    for tok in str(kv.get("pixels", "")).split(","):
+        if tok == "none":
+            pixels.append(None)
+        elif re.fullmatch(r"[0-9A-Fa-f]{6}", tok):
+            pixels.append(tuple(int(tok[i:i + 2], 16) for i in (0, 2, 4)))
+        else:
+            raise ValueError(f"bad pixel {tok!r}")
+    if len(pixels) != cols * rows:
+        raise ValueError(f"{len(pixels)} pixels for a {cols}x{rows} grid")
+    return {"sequence": kv.get("sequence"), "presented": kv.get("presented"), "columns": cols, "rows": rows,
+            "hdr": kv.get("hdr"), "pixels": pixels}
+
+
+def gpuflip_cell(column, row, columns, rows, width=1920, height=1080):
+    """What gpuflip shows at grid cell (column, row)'s centre: ("bar", rgb), ("bit", k) for frame-index bit block k
+    (0 = most significant), ("fixed", rgb) for the marker and the black after it, or None where nothing is judged
+    (within EDGE_MARGIN_PX of an edge, or the band's lower block row, which repeats the bars)."""
+    x = (column + 0.5) / columns * width
+    y = (row + 0.5) / rows * height
+
+    def near(v, step):
+        return min(v % step, step - v % step) < EDGE_MARGIN_PX
+
+    if y < GPUFLIP_BLOCK:
+        if near(y, GPUFLIP_BLOCK) or near(x, GPUFLIP_BLOCK):
+            return None
+        block = int(x // GPUFLIP_BLOCK)
+        if block < GPUFLIP_BITS:
+            return ("bit", block)
+        return ("fixed", GPUFLIP_MARKER if block == GPUFLIP_BITS else (0, 0, 0))
+    if y < GPUFLIP_BAND_ROWS + EDGE_MARGIN_PX:
+        return None
+    if near(x, width / 8):
+        return None
+    return ("bar", GPUFLIP_BARS[int(x * 8 // width)])
+
+
+def gpuflip_expected(column, row, columns, rows, width=1920, height=1080):
+    """The bar colour at a cell, or None where no bar is judged."""
+    cell = gpuflip_cell(column, row, columns, rows, width, height)
+    return cell[1] if cell and cell[0] == "bar" else None
+
+
+def _close(got, want):
+    return got is not None and all(abs(g - w) <= PICTURE_TOLERANCE for g, w in zip(got, want))
+
+
+def _hex(rgb):
+    return "none" if rgb is None else "%02X%02X%02X" % rgb
+
+
+def check_gpuflip_picture(text, expect_result=True, frames=None, width=1920, height=1080):
+    """What the presenter showed last must be gpuflip's picture: the bars, and over them the band with the index of the
+    guest's last flip (frames - 1), read from the last frame the window drew. A SIGTERM run (expect_result False) is
+    judged on the picture only, and only if a probe line was printed. Returns (reasons, facts)."""
+    try:
+        probe = present_probe(text)
+    except ValueError as e:
+        return [f"picture: malformed present_probe line ({e})"], {"picture": "bad"}
+    if probe is None:
+        if not expect_result:
+            return [], {"picture": "absent"}
+        missing = [m.group(1) for m in map(PROBE_MISSING_RE.search, text.splitlines()) if m]
+        why = f" ({missing[-1]})" if missing else " (the presenter did not close through its end, or the probe was refused)"
+        return ["picture: no present_probe line" + why], {"picture": "absent"}
+    facts = {"picture_seq": probe["sequence"], "picture_presented": probe["presented"]}
+    reasons = []
+    if probe["hdr"] != 0:
+        return [f"picture: the frame was presented as HDR (hdr={probe['hdr']}); gpuflip's picture is SDR"], facts
+    if expect_result and probe["sequence"] != probe["presented"]:
+        reasons.append(f"picture: the probe read guest frame {probe['sequence']}, the window last drew {probe['presented']}")
+    if expect_result and frames is not None and probe["presented"] != frames:
+        reasons.append(f"picture: the window last drew guest frame {probe['presented']}, the guest flipped {frames}")
+    bad, judged, bits = [], 0, {}
+    for row in range(probe["rows"]):
+        for col in range(probe["columns"]):
+            cell = gpuflip_cell(col, row, probe["columns"], probe["rows"], width, height)
+            if cell is None:
+                continue
+            judged += 1
+            got = probe["pixels"][row * probe["columns"] + col]
+            if cell[0] == "bit":
+                value = 1 if _close(got, GPUFLIP_BIT_ONE) else 0 if _close(got, GPUFLIP_BIT_ZERO) else None
+                if value is None:
+                    bad.append(f"({col},{row}) got {_hex(got)} want {_hex(GPUFLIP_BIT_ONE)} or {_hex(GPUFLIP_BIT_ZERO)} (bit {cell[1]})")
+                elif bits.setdefault(cell[1], value) != value:
+                    bad.append(f"({col},{row}) bit {cell[1]} reads {value}, another sample of it {bits[cell[1]]}")
+            elif not _close(got, cell[1]):
+                bad.append(f"({col},{row}) got {_hex(got)} want {_hex(cell[1])}")
+    index = None
+    if len(bits) == GPUFLIP_BITS:
+        index = sum(bits[k] << (GPUFLIP_BITS - 1 - k) for k in range(GPUFLIP_BITS))
+        facts["picture_index"] = index
+    if not judged:
+        reasons.append("picture: no probed cell lies on gpuflip's bars or band (grid too coarse or all on edges)")
+    elif bad:
+        reasons.append(f"picture: {len(bad)} of {judged} probed cells are not gpuflip's picture (tolerance {PICTURE_TOLERANCE}): "
+                       + "; ".join(bad[:6]) + (" ..." if len(bad) > 6 else ""))
+    elif index is None:
+        reasons.append(f"picture: the band's frame index was not sampled ({len(bits)} of {GPUFLIP_BITS} bits; grid {probe['columns']}x{probe['rows']})")
+    elif expect_result and frames is not None and index != frames - 1:
+        reasons.append(f"picture: the band shows frame index {index}, the guest's last flip was {frames - 1}")
+    facts["picture"] = "ok" if not reasons else "bad"
     return reasons, facts
 
 
@@ -191,6 +347,8 @@ def main():
         time.sleep(2)
 
     env = dict(os.environ, SHARPEMU_SHADER_PREWARM="0", SHARPEMU_WINDOW_BACKGROUND="1")
+    if gname == "gpuflip":
+        env[PROBE_ENV] = PROBE_GRID
     for kv in args.env:
         k, v = kv.split("=", 1)
         env[k] = v
@@ -236,7 +394,7 @@ def main():
     reasons = check_common(text, rc, expect_result)
     facts = {}
     if gname == "gpuflip":
-        r, facts = check_gpuflip(text, expect_result)
+        r, facts = check_gpuflip(text, expect_result, picture=env.get(PROBE_ENV, "0").strip() not in ("", "0"))
         reasons += r
     if timed_out:
         reasons.append(f"timed out after {args.timeout:.0f} s")

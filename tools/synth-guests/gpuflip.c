@@ -267,7 +267,7 @@ int _start(void *args, void *exit_fn)
 {
     (void)args; (void)exit_fn;
     synth_init("gpuflip");
-    EMIT("gpuflip.cfg frames=%d width=%d height=%d buffers=%d wait_us=%d hold_ms=%d agc=%d slots=%d poll_us=%d", FRAMES, WIDTH, HEIGHT, BUFFERS, WAIT_US, HOLD_MS, AGC, SLOTS, POLL_US);
+    EMIT("gpuflip.cfg frames=%d width=%d height=%d buffers=%d wait_us=%d hold_ms=%d agc=%d slots=%d poll_us=%d swizzle=%d", FRAMES, WIDTH, HEIGHT, BUFFERS, WAIT_US, HOLD_MS, AGC, SLOTS, POLL_US, SWIZZLE);
 
     /* Room for the tiled footprint (pitch and height padded), each buffer 2 MiB aligned (the surface needs 64 KiB). */
     const u64 buf_bytes = ((u64)((WIDTH + 255) & ~255) * ((HEIGHT + 255) & ~255) * 4 + 0x1FFFFF) & ~0x1FFFFFull;
