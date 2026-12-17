@@ -836,15 +836,22 @@ public static class MacAppBundleUpdater
         }
     }
 
-    /// <summary>How long <see cref="RunTool"/> lets a tool run; tests shorten it.</summary>
-    public static TimeSpan ToolTimeout { get; set; } = TimeSpan.FromMinutes(5);
+    /// <summary>How long <see cref="RunTool(string, string[])"/> lets a tool run.</summary>
+    private static readonly TimeSpan ToolTimeout = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// Runs <paramref name="file"/> to completion (<see cref="ToolTimeout"/> at most) and returns its exit code, stdout and stderr. On
+    /// Runs <paramref name="file"/> to completion (five minutes at most) and returns its exit code, stdout and stderr. On
     /// macOS through <see cref="HostChildProcess"/> (posix_spawn): the update helper is the x86-64 binary, where a
     /// fork under Rosetta makes a GC stall likelier, and a stall mid-swap could leave a half-installed app.
     /// </summary>
-    public static (int ExitCode, string Output, string Error) RunTool(string file, params string[] arguments)
+    public static (int ExitCode, string Output, string Error) RunTool(string file, params string[] arguments) =>
+        RunTool(ToolTimeout, file, arguments);
+
+    /// <summary>
+    /// As <see cref="RunTool(string, string[])"/>, killing the tool after <paramref name="timeout"/>: a per-call
+    /// deadline (tests shorten it) rather than a shared setting other callers would see.
+    /// </summary>
+    public static (int ExitCode, string Output, string Error) RunTool(TimeSpan timeout, string file, params string[] arguments)
     {
         if (OperatingSystem.IsMacOS())
         {
@@ -854,10 +861,10 @@ public static class MacAppBundleUpdater
                 SeparateStandardError = true,
                 OwnProcessGroup = false,
             });
-            if (!child.WaitForExit(ToolTimeout))
+            if (!child.WaitForExit(timeout))
             {
                 child.Kill();
-                throw new TimeoutException($"{file} did not finish within {ToolTimeout.TotalMinutes:0} minutes.");
+                throw new TimeoutException($"{file} did not finish within {timeout.TotalMinutes:0.#} minutes.");
             }
 
             return (child.ExitCode, child.ReadOutput(), child.ReadError());
@@ -877,10 +884,10 @@ public static class MacAppBundleUpdater
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"{file} could not be started.");
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(ToolTimeout))
+        if (!process.WaitForExit(timeout))
         {
             process.Kill();
-            throw new TimeoutException($"{file} did not finish within {ToolTimeout.TotalMinutes:0} minutes.");
+            throw new TimeoutException($"{file} did not finish within {timeout.TotalMinutes:0.#} minutes.");
         }
 
         return (process.ExitCode, output.Result, error.Result);

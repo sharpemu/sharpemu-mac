@@ -251,6 +251,53 @@ public sealed class UpdaterBundleTests : IDisposable
         Assert.Throws<System.ComponentModel.Win32Exception>(() => MacAppBundleUpdater.RunTool("/nonexistent/tool"));
     }
 
+    // The non-bundle update path (installer and restarted SharpEmu): on macOS a posix_spawn child in the given
+    // directory with the given arguments, reaped once it exits, and a missing directory named as such.
+    [Fact]
+    public void AReplacementStartsInItsDirectoryAndIsReapedWhenItExits()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var marker = Path.Combine(_root, "replacement.txt");
+        Updater.StartReplacement("/bin/sh", ["-c", "echo \"$$ $(pwd -P) $1\" > replacement.tmp; mv replacement.tmp replacement.txt", "sh", "arg one"],
+            _root, "could not start");
+        var clock = Stopwatch.StartNew();
+        while (!File.Exists(marker) && clock.Elapsed < TimeSpan.FromSeconds(60))
+        {
+            Thread.Sleep(20);
+        }
+
+        var fields = File.ReadAllText(marker).Trim().Split(' ', 2);
+        var root = _root.StartsWith("/var/", StringComparison.Ordinal) ? "/private" + _root : _root;
+        Assert.Equal($"{root} arg one", fields[1]);
+        var pid = int.Parse(fields[0], System.Globalization.CultureInfo.InvariantCulture);
+        while (IsListed(pid) && clock.Elapsed < TimeSpan.FromSeconds(60))
+        {
+            Thread.Sleep(20);
+        }
+
+        // Gone from the process table: a zombie left unreaped would still be found.
+        Assert.False(IsListed(pid), "the replacement was left unreaped");
+        Assert.Throws<DirectoryNotFoundException>(() =>
+            Updater.StartReplacement("/usr/bin/true", [], Path.Combine(_root, "missing"), "could not start"));
+    }
+
+    private static bool IsListed(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
     [Fact]
     public void RunToolKillsAToolThatRunsPastItsTimeout()
     {
@@ -261,17 +308,10 @@ public sealed class UpdaterBundleTests : IDisposable
 
         var marker = Path.Combine(_root, "tool.pid");
         Directory.CreateDirectory(_root);
-        var timeout = MacAppBundleUpdater.ToolTimeout;
-        MacAppBundleUpdater.ToolTimeout = TimeSpan.FromSeconds(10); // room for /bin/sh to start under Rosetta on a loaded machine
-        try
-        {
-            Assert.Throws<TimeoutException>(() =>
-                MacAppBundleUpdater.RunTool("/bin/sh", "-c", $"echo $$ > '{marker}'; exec /bin/sleep 60"));
-        }
-        finally
-        {
-            MacAppBundleUpdater.ToolTimeout = timeout;
-        }
+        // Ten seconds leave room for /bin/sh to start under Rosetta on a loaded machine. The timeout is this call's
+        // own: no other test running meanwhile sees a shortened one.
+        Assert.Throws<TimeoutException>(() =>
+            MacAppBundleUpdater.RunTool(TimeSpan.FromSeconds(10), "/bin/sh", "-c", $"echo $$ > '{marker}'; exec /bin/sleep 60"));
 
         // Killed and reaped: the pid is gone (a zombie would still be found).
         var pid = int.Parse(File.ReadAllText(marker).Trim(), System.Globalization.CultureInfo.InvariantCulture);

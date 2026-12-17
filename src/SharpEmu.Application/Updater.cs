@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using SharpEmu.GpuRemote;
 using SharpEmu.Logging;
 
 namespace SharpEmu.Application;
@@ -215,16 +216,8 @@ public static class Updater
 
             var stagedExe = ExtractUpdateArchive(archive, payload, platform.Extension, platform.ExecutableName);
 
-            var start = new ProcessStartInfo(stagedExe)
-            {
-                UseShellExecute = false,
-                WorkingDirectory = payload,
-            };
-            start.ArgumentList.Add(ApplyArgument);
-            start.ArgumentList.Add(Environment.ProcessId.ToString());
-            start.ArgumentList.Add(AppContext.BaseDirectory);
-            using var helper = Process.Start(start)
-                ?? throw new InvalidOperationException("The update installer could not be started.");
+            StartReplacement(stagedExe, [ApplyArgument, Environment.ProcessId.ToString(), AppContext.BaseDirectory], payload,
+                "The update installer could not be started.");
             launched = true;
         }
         finally
@@ -234,6 +227,37 @@ public static class Updater
                 TryDeleteDirectory(root);
             }
         }
+    }
+
+    /// <summary>
+    /// Starts the update installer or the updated SharpEmu, which outlives this process, in this process's group with
+    /// its stdio. On macOS through posix_spawn (<see cref="HostChildProcess"/>): this may be the x86-64 process, where a
+    /// fork under Rosetta can freeze it against the GC. Its exit is still reaped should it end before this process.
+    /// </summary>
+    public static void StartReplacement(string file, IReadOnlyList<string> arguments, string workingDirectory, string failure)
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            var child = HostChildProcess.Start(new HostChildProcessStartInfo(file, arguments)
+            {
+                WorkingDirectory = workingDirectory,
+                OwnProcessGroup = false,
+            });
+            _ = child.WhenExited().ContinueWith(_ => child.Dispose(), TaskScheduler.Default);
+            return;
+        }
+
+        var start = new ProcessStartInfo(file)
+        {
+            UseShellExecute = false,
+            WorkingDirectory = workingDirectory,
+        };
+        foreach (var argument in arguments)
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        using var process = Process.Start(start) ?? throw new InvalidOperationException(failure);
     }
 
     /// <summary>Runs from the downloaded executable after the old GUI exits.</summary>
@@ -301,12 +325,8 @@ public static class Updater
                 }
             }
 
-            using var restarted = Process.Start(new ProcessStartInfo(
-                Path.Combine(target, CurrentPlatform().ExecutableName))
-            {
-                UseShellExecute = false,
-                WorkingDirectory = target,
-            }) ?? throw new InvalidOperationException("The updated SharpEmu could not be started.");
+            StartReplacement(Path.Combine(target, CurrentPlatform().ExecutableName), [], target,
+                "The updated SharpEmu could not be started.");
             TryDeleteDirectory(backup);
         }
         catch (Exception ex)
