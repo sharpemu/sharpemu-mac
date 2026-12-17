@@ -1382,7 +1382,8 @@ internal sealed partial class MetalRenderHost :
         return false;
 
         // Serials complete in order, so the wait for the newest covers every commit the
-        // write-backs made; it returns early only when the teardown's deadline passed.
+        // write-backs made. It says no when the teardown's deadline passed, and when the
+        // completion queue is stopping or has work left; each leaves the cache alive.
         bool GpuFinishedWriteBacks() =>
             FlushAndWaitForGpuLanded(MetalWaitReason.Other) && CompletedSerial >= _previousSerial;
     }

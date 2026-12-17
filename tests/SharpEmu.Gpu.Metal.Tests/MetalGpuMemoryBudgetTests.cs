@@ -557,7 +557,8 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
             Assert.Equal(gpuFinishes, finished);
             Assert.Equal(gpuFinishes, host.ImageCache.IsDisposed);
             // It waited for the gated commit, finished or not, rather than answering at once.
-            Assert.True(timer.ElapsedMilliseconds >= 250, $"teardown took {timer.ElapsedMilliseconds} ms");
+            // And it gave up at the deadline when the GPU never got there.
+            Assert.True(timer.ElapsedMilliseconds is >= 250 and < 5000, $"teardown took {timer.ElapsedMilliseconds} ms");
             if (gpuFinishes)
             {
                 Assert.True(host.CompletedSerial >= host.CommittedSerial);
