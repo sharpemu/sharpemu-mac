@@ -85,6 +85,10 @@ internal static unsafe class PosixFaultBridge
     // Set when this thread's warm-up dispatch was not recovered; WarmUpSignalPath refuses the install.
     [ThreadStatic]
     private static bool _signalWarmupDeclined;
+
+    // The exception that ended this thread's warm-up dispatch, if one did, so the refusal can name it.
+    [ThreadStatic]
+    private static Exception? _signalWarmupFailure;
     private static readonly nint[] _previousActions = new nint[32];
     private static int _signalTraceCount;
     private static long _perfSignalCount;
@@ -231,15 +235,19 @@ internal static unsafe class PosixFaultBridge
 
         _signalWarmup = true;
         _signalWarmupDeclined = false;
+        _signalWarmupFailure = null;
         try
         {
             ((delegate* unmanaged<int, nint, nint, void>)&HandlePosixSignal)(PosixSigSegv, 0, (nint)testUserContext);
             if (_signalWarmupDeclined)
             {
+                var failure = _signalWarmupFailure;
+                var cause = failure is null ? "no exception was thrown" : $"{failure.GetType().Name}: {failure.Message}";
                 Console.Error.WriteLine(
-                    "[LOADER][ERROR] POSIX fault bridge: the warm-up dispatch of the fabricated frame was not recovered; refusing to install the signal handlers.");
+                    $"[LOADER][ERROR] POSIX fault bridge: the warm-up dispatch of the fabricated frame was not recovered ({cause}); refusing to install the signal handlers.");
                 throw new InvalidOperationException(
-                    "The POSIX fault bridge's warm-up dispatch was not recovered; the signal handlers were not installed.");
+                    $"The POSIX fault bridge's warm-up dispatch was not recovered ({cause}); the signal handlers were not installed.",
+                    failure);
             }
 
             // Warm the branches the fabricated fault above skips without
@@ -254,6 +262,7 @@ internal static unsafe class PosixFaultBridge
         {
             _signalWarmup = false;
             _signalWarmupDeclined = false;
+            _signalWarmupFailure = null;
         }
     }
 
@@ -346,11 +355,15 @@ internal static unsafe class PosixFaultBridge
                 return;
             }
         }
-        catch
+        catch (Exception exception)
         {
             // A managed exception must never unwind out of a signal frame.
             route = TraceBridgeException;
             reason = TraceHandlerException;
+            if (_signalWarmup)
+            {
+                _signalWarmupFailure = exception;
+            }
         }
         finally
         {

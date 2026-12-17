@@ -163,6 +163,9 @@ public sealed class PosixFaultBridgeInstallTests
         // The raw recovery throws on the fabricated frame, so its dispatch is not recovered.
         var refused = Assert.Throws<InvalidOperationException>(() => Bridge.Install(Handlers(&Throw, &NoWarmUp)));
         Assert.Contains("warm-up", refused.Message);
+        // The refusal names what ended the dispatch.
+        Assert.Contains("raw recovery refuses the fabricated frame", refused.Message);
+        Assert.IsType<InvalidOperationException>(refused.InnerException);
         Assert.Equal(runtimeHandler, CurrentSegvHandler());
         Assert.Throws<NullReferenceException>(() => LengthOf(null));
         Report();
