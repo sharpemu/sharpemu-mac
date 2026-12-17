@@ -104,14 +104,15 @@ internal sealed class MetalV2Backend : IGuestGpuBackend
         _ = height;
         _ = pitchInPixel;
         MetalShaderPrewarm.Gate.Wait("first flip");
-        if (!MetalV2Presenter.IsStarted)
+        // A flip before any GPU submission creates the render host (a CPU-drawn frame is still a frame).
+        if (MetalV2Presenter.HostForFlip() is not { } host)
         {
             return false;
         }
 
         Interlocked.Increment(ref _flipSubmissions);
         // The flip queues behind the graphics submissions before it.
-        var stream = MetalV2Presenter.Host.CommandStream;
+        var stream = host.CommandStream;
         if (!stream.TryEnqueueFlipPreparation(videoOutHandle, displayBufferIndex, flipRequestId))
         {
             Interlocked.Increment(ref _flipsRefused);

@@ -856,6 +856,11 @@ def main():
     vbad = run.guest_flat.get("agcbuild.verify.bad") if hasattr(run, "guest_flat") else None
     if vbad:  # also enforced here, not only through the guest's "@@ ERROR": a failing DCB check means the builders early-out
         reasons.append(f"agcbuild verify: bad={vbad} of {run.guest_flat.get('agcbuild.verify.checks')} checks")
+    gflat = run.guest_flat if hasattr(run, "guest_flat") else {}
+    gframes = gflat.get("gpuflip.total.frames")
+    if gframes is not None and (gflat.get("gpuflip.total.flips_ok") != gframes or gflat.get("gpuflip.total.verify_bad")):
+        # gpuflip: every flip (and, with AGC=1, every submission's stores) must have verified; macrun.py also checks the GPU side.
+        reasons.append(f"gpuflip: flips_ok={gflat.get('gpuflip.total.flips_ok')} of {gframes}, verify_bad={gflat.get('gpuflip.total.verify_bad')}")
     if run.guest_errors:
         metrics["guest_errors"] = run.guest_errors
         reasons.append("guest reported: " + "; ".join(run.guest_errors))

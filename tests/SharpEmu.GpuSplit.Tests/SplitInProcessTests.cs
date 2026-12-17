@@ -198,6 +198,8 @@ public sealed unsafe class SplitInProcessTests
         Wait.Until(() => split.GuestSide.FlipEvents.Contains((GpuSplitFlipEvent.Refused, 7UL)), "the refused flip");
         Assert.DoesNotContain(split.GuestSide.FlipEvents, flip => flip.RequestId == 8);
         Assert.Contains("flip 1 2 0x5000 8", split.Backend.Calls);
+        // The GPU process's exit summary counts both flips and the refusal it sent back.
+        Assert.Contains(" flips=2 flips_refused=1 flips_presented=0 ", split.Host.Summary);
     }
 
     [MacOSFact]
@@ -410,6 +412,10 @@ public sealed unsafe class SplitInProcessTests
         caller.Start();
         Assert.True(caller.Join(20_000));
         Assert.Null(failure);
+        // Each flip step the GPU side reported back is in its exit summary, by kind.
+        Assert.EndsWith(
+            "flips=0 flips_refused=0 flips_presented=1 flips_discarded=1 flips_cancelled=1 flips_completed_on_gpu=1",
+            split.Host.Summary);
         Assert.Equal(
             new[] { "reserve 1 2 1 42", "buffer 1 2", "done 1 2", "can 77 1000", "next 77 1000", "buffer 1 2", "events 77", "release -1 77", "pending 77" },
             split.GuestSide.Calls);

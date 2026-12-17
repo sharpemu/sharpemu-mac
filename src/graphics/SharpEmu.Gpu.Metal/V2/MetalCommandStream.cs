@@ -1521,7 +1521,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             using (SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(
                 SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandCpBookkeeping))
             {
-                NoteGuestMemoryWrite(copy.GuestAddress, (ulong)copy.Bytes, origin);
+                NoteHeldCopyWrite(copy.GuestAddress, (ulong)copy.Bytes, origin);
             }
 
             _pendingLabelWrites++;
@@ -2493,7 +2493,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // is committed, which is the last boundary there is.
     // CpuVisible false: an end-of-pipe label the guest asked for with no cache action, which on the console writes
     // nothing back for the CPU either; its copy only has to be ordered after the work on the GPU (EncodeLabelBarrier).
-    private readonly record struct DeferredLabelCopy(
+    internal readonly record struct DeferredLabelCopy(
         nint StagingBuffer,
         ulong StagingOffset,
         nint DestinationBuffer,
@@ -2674,14 +2674,16 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // thread freed a block that way and its free-list link became feedback-buffer words
     // (0x0400E00EFFFFFFFF). Signalling an MTLSharedEvent - one the CPU can observe - makes
     // the earlier stores visible first; none landed late in hundreds of tries.
-    private void EncodeLabelBarrier(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies)
+    // cpuOrdered: the copies hold a label that must not reach the CPU before the stores encoded ahead of this barrier
+    // (CpuOrderedLabels), so the barrier is the shared event whatever the copies' own cache action.
+    private void EncodeLabelBarrier(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false)
     {
         if (!LabelBarrierEnabled)
         {
             return;
         }
 
-        var cpuVisible = !LabelBarrierByCacheAction;
+        var cpuVisible = cpuOrdered || !LabelBarrierByCacheAction;
         foreach (ref readonly var copy in copies)
         {
             cpuVisible |= copy.CpuVisible;
@@ -2776,6 +2778,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var value = ++_labelBarrierValue;
         MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, _labelBarrierEvent, value);
         MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, _labelBarrierEvent, value);
+        // Every store encoded before this point is now published for the CPU (a shared event; =event is device-only).
+        if (LabelBarrierShared)
+        {
+            _storesAwaitCpuBarrier = false;
+        }
     }
 
     private void ReleaseCompletedLabelBarrierEvents()
@@ -2804,12 +2811,67 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandLabelEncode);
         // An occlusion dump's copy reads the prefix sum of the passes before it.
         EncodePendingOcclusionReductions();
-        if (TryEncodeLabelScatter(commandBuffer, copies))
+        if (!LabelsCpuOrderedNow || !NeedsCpuOrderedLabels(copies, _storesAwaitCpuBarrier))
+        {
+            EncodeLabelCopySegment(commandBuffer, copies, cpuOrdered: false);
+            return;
+        }
+
+        // A label after a store the CPU cannot see yet lands behind a CPU-visible barrier recorded after that store.
+        PlanCpuOrderedLabels(copies, _storesAwaitCpuBarrier, _cpuOrderedCopies, _cpuOrderedBarriers);
+        var ordered = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_cpuOrderedCopies);
+        var start = 0;
+        var startOrdered = false;
+        foreach (var barrier in _cpuOrderedBarriers)
+        {
+            if (barrier != start)
+            {
+                EncodeLabelCopySegment(commandBuffer, ordered[start..barrier], startOrdered);
+                start = barrier;
+            }
+
+            startOrdered = true;
+        }
+
+        EncodeLabelCopySegment(commandBuffer, ordered[start..], startOrdered);
+        Interlocked.Increment(ref _cpuOrderedLandings);
+        _cpuOrderedCopies.Clear();
+    }
+
+    private readonly List<DeferredLabelCopy> _cpuOrderedCopies = [];
+    private readonly List<int> _cpuOrderedBarriers = [];
+    private long _cpuOrderedLandings;
+
+    /// <summary>Landings whose labels waited behind a CPU-visible barrier for a store before them (CpuOrderedLabels).</summary>
+    internal long CpuOrderedLandings => Interlocked.Read(ref _cpuOrderedLandings);
+
+    // One barrier, then the copies in order, in one blit encoder or one scatter dispatch.
+    private void EncodeLabelCopySegment(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
+    {
+        if (copies.IsEmpty)
         {
             return;
         }
 
-        EncodeLabelBarrier(commandBuffer, copies);
+        try
+        {
+            EncodeLabelCopySegmentCore(commandBuffer, copies, cpuOrdered);
+        }
+        finally
+        {
+            // After the barrier (which clears it): the stores of this segment are not published by it.
+            _storesAwaitCpuBarrier |= HasStore(copies);
+        }
+    }
+
+    private void EncodeLabelCopySegmentCore(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
+    {
+        if (TryEncodeLabelScatter(commandBuffer, copies, cpuOrdered))
+        {
+            return;
+        }
+
+        EncodeLabelBarrier(commandBuffer, copies, cpuOrdered);
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(commandBuffer, MetalProfiledEncoder.Blit, $"label-copies n={copies.Length}")
             : MetalNative.Send(commandBuffer, SelBlitEncoder);

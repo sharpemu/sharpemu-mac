@@ -132,6 +132,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     private volatile bool _ready;
     private volatile bool _stopping;
     private ulong _handled;
+    // What this GPU host was given and what it reported back, for the summary line at exit.
+    private long _submissions;
+    private long _flipRequests;
+    private long _flipsRefused;
+    private readonly long[] _flipEventsSent = new long[8];
     private int _barrierWaiters;
     private ulong _protectSequence;
     private long _nextBracket;
@@ -175,6 +180,24 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
     /// <summary>Split records handled so far.</summary>
     public ulong HandledRecords => Volatile.Read(ref _handled);
+
+    /// <summary>
+    /// One line for the end of the GPU process: the graphics and compute submissions and the video-out flips the guest
+    /// process sent, and what came of each flip as reported back to it (presented, discarded, cancelled, refused). Every
+    /// accepted flip ends in exactly one of presented, discarded or cancelled, so after a clean run
+    /// <c>flips = flips_refused + flips_presented + flips_discarded + flips_cancelled</c>.
+    /// </summary>
+    public string Summary =>
+        $"[GPU-SPLIT] GPU host summary records={HandledRecords} " +
+        $"submissions={Interlocked.Read(ref _submissions)} flips={Interlocked.Read(ref _flipRequests)} " +
+        $"flips_refused={Interlocked.Read(ref _flipsRefused)} " +
+        $"flips_presented={FlipEventsSent(GpuSplitFlipEvent.Presented)} " +
+        $"flips_discarded={FlipEventsSent(GpuSplitFlipEvent.Discarded)} " +
+        $"flips_cancelled={FlipEventsSent(GpuSplitFlipEvent.Cancelled)} " +
+        $"flips_completed_on_gpu={FlipEventsSent(GpuSplitFlipEvent.CompleteOnGpu)}";
+
+    private long FlipEventsSent(GpuSplitFlipEvent kind) =>
+        (uint)kind < (uint)_flipEventsSent.Length ? Interlocked.Read(ref _flipEventsSent[(uint)kind]) : 0;
 
     public GuestGpuMemory? Memory => _memory;
 
@@ -229,6 +252,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             case GpuRemoteMessage.SubmitCommandStream:
             {
                 var message = GpuSplitWire.Read<SubmitCommandStreamMessage>(payload);
+                Interlocked.Increment(ref _submissions);
                 _ = _guestMemory!.Replica.Sync(message.ViewLogSequence);
                 backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId,
                     TakeCommandCopy(in message));
@@ -242,11 +266,13 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             case GpuRemoteMessage.FlipRequest:
             {
                 var message = GpuSplitWire.Read<FlipRequestMessage>(payload);
+                Interlocked.Increment(ref _flipRequests);
                 _bridge!.NoteHdrRequested(message.HdrRequested != 0);
                 if (!backend.TrySubmitGuestImage(
                         message.VideoOutHandle, message.DisplayBufferIndex, message.Address, message.Width, message.Height,
                         message.PitchInPixel, message.FlipRequestId))
                 {
+                    Interlocked.Increment(ref _flipsRefused);
                     SendFlipEvent(GpuSplitFlipEvent.Refused, message.FlipRequestId);
                 }
 
@@ -965,6 +991,15 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     {
         var message = new FlipEventMessage { Kind = (uint)kind, RequestId = requestId };
         _ = _writer.Write(GpuRemoteMessage.FlipEvent, in message);
+    }
+
+    /// <summary>A flip step the video-out bridge reports to the guest process (as a record or a call), for <see cref="Summary"/>.</summary>
+    internal void NoteFlipEvent(GpuSplitFlipEvent kind)
+    {
+        if ((uint)kind < (uint)_flipEventsSent.Length)
+        {
+            Interlocked.Increment(ref _flipEventsSent[(uint)kind]);
+        }
     }
 
     /// <summary>The drawable took a new size: the guest process paints the overlay layers for it.</summary>

@@ -33,6 +33,8 @@ import sys
 # would otherwise become an import no library exports).
 LIBKERNEL = ("libKernel", "libkernel")
 LIBSCEAGC = ("libSceAgc", "libSceAgc")
+LIBSCEVIDEOOUT = ("libSceVideoOut", "libSceVideoOut")
+LIBSCEAGCDRIVER = ("libSceAgcDriver", "libSceAgcDriver")
 IMPORTS = {
     "6UgtwV+0zb4": ("scePthreadCreate", *LIBKERNEL),
     "onNY9Byn-W8": ("scePthreadJoin", *LIBKERNEL),
@@ -76,6 +78,23 @@ IMPORTS = {
     "whb1RL7K4Ss": ("sceAgcSetCxRegIndirectPatchSetNumRegisters", *LIBSCEAGC),
     "Yw0jKSqop+E": ("sceAgcDcbDrawIndexAuto", *LIBSCEAGC),
     "q88lQ+GP5Yk": ("sceAgcDcbDrawIndex", *LIBSCEAGC),
+    # gpuflip: direct memory, the event queue and VideoOut.
+    "rTXw65xmLIA": ("sceKernelAllocateDirectMemory", *LIBKERNEL),
+    "L-Q3LEjIbgA": ("sceKernelMapDirectMemory", *LIBKERNEL),
+    "pO96TwzOm5E": ("sceKernelGetDirectMemorySize", *LIBKERNEL),
+    "D0OdFMjp46I": ("sceKernelCreateEqueue", *LIBKERNEL),
+    "fzyMKs9kim0": ("sceKernelWaitEqueue", *LIBKERNEL),
+    "jpFjmgAC5AE": ("sceKernelDeleteEqueue", *LIBKERNEL),
+    "Up36PTk687E": ("sceVideoOutOpen", *LIBSCEVIDEOOUT),
+    "uquVH4-Du78": ("sceVideoOutClose", *LIBSCEVIDEOOUT),
+    "rKBUtgRrtbk": ("sceVideoOutRegisterBuffers2", *LIBSCEVIDEOOUT),
+    "HXzjK9yI30k": ("sceVideoOutAddFlipEvent", *LIBSCEVIDEOOUT),
+    "U46NwOiJpys": ("sceVideoOutSubmitFlip", *LIBSCEVIDEOOUT),
+    "SbU3dwp80lQ": ("sceVideoOutGetFlipStatus", *LIBSCEVIDEOOUT),
+    # gpuflip AGC=1: the DCB builders and the driver submit.
+    "i1jyy49AjXU": ("sceAgcDcbWriteData", *LIBSCEAGC),
+    "wr23dPKyWc0": ("sceAgcCbReleaseMem", *LIBSCEAGC),
+    "UglJIZjGssM": ("sceAgcDriverSubmitDcb", *LIBSCEAGCDRIVER),
 }
 
 ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"

@@ -51,8 +51,38 @@ Specs referenced below are the P1 static model of DS (`p1-static-model.md`, sect
 | `agcbuild.c` | AGC command-buffer building on render-job workers (lever L1): THREADS workers each build DCBs with `sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`, the `sceAgcSet{Cx,Sh,Uc}RegIndirectPatch{SetAddress,AddRegisters}` / `SetCxRegIndirectPatchSetNumRegisters` calls DS makes on those packets, and a draw packet (`DcbDrawIndexAuto`, optionally `DcbDrawIndex`). The guest checks the DCB the exports wrote (cursor advance, PM4 header, address, count, before and after patching). | `src/SharpEmu.Libs/Agc` exports; DS imports in `re-ds/imports.tsv` |
 | `tbbburst.c` | A burst of `THREADS` (12) joinable guest threads named `tbb_thead`, as Astro Bot starts them: each blocks on a start gate, computes a checksum, spins `SPIN_MS`, takes a shared mutex, sleeps 1 ms and reports. Pass/fail test, not a bench: prints `@@ tbbburst.verdict ok ran=12/12 joined=12` only if every thread ran, its checksum matches and every join returned its value; otherwise `verdict FAIL` and a deliberate null write so the run does not end `ORBIS_GEN2_OK`. | Astro Bot (PPSA21567) tester log: `tbb_native_worker unavailable` on macOS |
 | `baseline.c` | Warm-up, then `sceKernelUsleep(100000)` for the whole measured phase: the emulator's idle floor. | - |
+| `gpuflip.c` | The one guest that makes the GPU process (B) work. Pass/fail test, not a bench. Direct memory (`sceKernelAllocateDirectMemory` + `MapDirectMemory`, CPU+GPU read/write) for three 1920x1080 display buffers, `sceVideoOutOpen`, an event queue with `sceVideoOutAddFlipEvent`, `sceVideoOutRegisterBuffers2` (64-bit Gen5 format B8G8R8A8 sRGB, tiling 0); then per frame (`FRAMES=120`): a frame-dependent pattern written on the CPU, with `AGC=1` (default) a DCB built with `sceAgcDcbWriteData` (four known dwords) and `sceAgcCbReleaseMem` (bottom-of-pipe 64-bit label), submitted with `sceAgcDriverSubmitDcb`, the label polled and the four dwords verified; then `sceVideoOutSubmitFlip` (vsync), the flip event waited for and `sceVideoOutGetFlipStatus` checked (count, arg, buffer). Any wrong or missing value prints `@@ ERROR gpuflip_verify ...` and faults. | `src/SharpEmu.Libs/VideoOut`, `src/SharpEmu.Libs/Agc` exports |
 
 The GPU staging-copy guest (e) is out of scope: Linux runs Vulkan, the Mac runs Metal.
+
+### gpuflip: what it proves and how to run it
+
+The other guests never start B's GPU worker or presenter. gpuflip does: `AGC=0` (step 1) only flips CPU-written buffers, which
+starts the presenter and the flip path; `AGC=1` (default, step 2) also runs the command processor, the command thread, the
+worker, the completion queue and the store ordering across the two processes (a label seen means the data written before it
+landed). The pixels are written in the display tiling's layout (`SWIZZLE=1`, a port of the emulator's
+`Gen5RenderTargetOffset` for 4-byte elements), so the window shows eight colour bars under the frame-index band; `SWIZZLE=0`
+writes them linear and the window shows them scrambled (the control for a picture check, which is not automated yet). A draw (a clear and a
+triangle) is not part of it yet: `sceAgcCreateShader` would take a hand-assembled program with the header the scene tests
+write, but the context state for a draw into a display surface is not written. Knobs: `FRAMES=120` `WIDTH` `HEIGHT`
+`BUFFERS=3` `AGC=1` `SLOTS=4` `SWIZZLE=1` `WAIT_US=2000000` (a flip event or label later than this is an error) `HOLD_MS=300`
+`VERIFY_CORRUPT=1` (test hook: expects wrong values, so the run must fail).
+
+On macOS, `macrun.py` is the pass/fail runner (the CPU harness below is Linux-only):
+
+```
+python3 tools/synth-guests/macrun.py artifacts/synth-guests/gpuflip.bin [--env SHARPEMU_SANDBOX=1] [--sigterm-after 1.0]
+```
+
+It refuses to start while another `SharpEmu` or `SharpEmu.GpuHost` runs (waits up to `--wait-idle`), caps the run (`--timeout`
+120 s, then SIGTERM; it never sends SIGKILL and reports a pair still alive 30 s later), and fails on: no `Result=ORBIS_GEN2_OK` / `@@ DONE` / exit 0, any `@@ ERROR`, fatal line or thread-left / could-not-stop
+warning, a process of the pair still alive `--exit-grace` (5 s) after the end, or a crash report newer than the run (in `~/Library/Logs/DiagnosticReports` or `/Library/Logs/DiagnosticReports`). For gpuflip
+it also reads the GPU process's exit line `[GPU-SPLIT] GPU host summary ... flips=N flips_presented=P ...` and requires
+`P == N == frames` and, with `AGC=1`, B's `submissions` >= the guest's. `--sigterm-after S` sends SIGTERM S seconds after the
+guest's `@@ MARK start` (inside the flip loop); then only the shutdown and the summary are checked. The window opens and takes
+focus like any title (there is no no-activate mode); the guest never asks for the mouse, so the cursor is not captured. There
+is no screenshot check: screenshots are taken only by F5, the pause menu or holding Share on a pad, none of which a guest can
+trigger without a key press.
 
 ### jobpool NAP: DS's shipped idle nap (default on)
 
@@ -140,6 +170,7 @@ running after the end marker so the harness can snapshot them.
 | scream | `THREADS=15` `RATE=193000` guards/s (0 = flat out) `OWNER_PCT=50` `NCA_HZ=3500` `NCA_WORK_US=100` `CS_NS=500` `PERIOD_US=2000` `PACE=1` (busy-work to the deadline; 0 = usleep) `CONTENDED=1` (0 = one mutex per thread) |
 | wakeping | `MODE=2` both (each half of the duration), `0` evf only, `1` cond only `PERIOD_US=0` (sleep between round trips) |
 | sleeplat | `SWEEP_N="0,1,50,100,250,1000,4000"` `GAP_US=2000` `YIELD=1` `ONLY_N=<n>` `ONLY_GAP=0\|1` |
+| gpuflip | `FRAMES=120` `WIDTH=1920` `HEIGHT=1080` `BUFFERS=3` `AGC=1` `SLOTS=4` `WAIT_US=2000000` `HOLD_MS=300` `VERIFY_CORRUPT=0`; `WARMUP_S` defaults to 0 here |
 | agcbuild | `THREADS=4` `DRAWS_HZ=50000` total draws/s (0 = flat out) `FRAME_DRAWS=512` (draws per DCB) `PACE=1` `PERIOD_US=2000` `REGS=4`; per-draw call counts `N_CX_IND N_SH_IND N_UC_IND P_CX_ADDR P_SH_ADDR P_UC_ADDR P_CX_ADD P_SH_ADD P_UC_ADD P_CX_NUM N_DRAW_AUTO` (1 each) `N_DRAW_INDEX` (0); the DS mix: `-DN_CX_IND=3 -DP_CX_ADD=6 ...`. `SHARPEMU_AGC_PACKET_STUBS=0` (run.sh `--env`) keeps the Dcb builders on the managed exports instead of native stubs |
 | baseline | `SLEEP_US=100000` |
 

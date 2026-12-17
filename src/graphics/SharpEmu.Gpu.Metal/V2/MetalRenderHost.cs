@@ -1501,6 +1501,21 @@ internal sealed partial class MetalRenderHost :
     /// <summary>Recorded work stores into this guest range.</summary>
     public void NoteGuestMemoryWrite(ulong address, ulong size, MetalGpuWriteOrigin origin)
     {
+        // A command-processor transfer encoded now (COPY_DATA, DMA_DATA, a fill, a GDS or statistics copy into guest
+        // memory) is a store a later label must not reach the CPU ahead of (CpuOrderedLabels). Shader stores keep the
+        // label's cache action; held copies are tracked where they land (NoteHeldCopyWrite).
+        if (origin is MetalGpuWriteOrigin.Fill or MetalGpuWriteOrigin.Copy)
+        {
+            _storesAwaitCpuBarrier = true;
+        }
+
+        NoteHeldCopyWrite(address, size, origin);
+    }
+
+    // NoteGuestMemoryWrite for a copy recorded into the held list (or landed with it): the landing sets the CPU-order
+    // flag for it, in stream order with the labels of its batch.
+    private void NoteHeldCopyWrite(ulong address, ulong size, MetalGpuWriteOrigin origin)
+    {
         // Recorded after any pending command-processor bytes there, so it is what a read
         // of them has to see from now on, whenever it lands.
         using (var overlayScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.WriteNoteOverlays))

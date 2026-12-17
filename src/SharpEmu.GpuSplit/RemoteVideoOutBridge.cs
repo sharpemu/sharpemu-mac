@@ -210,6 +210,7 @@ internal sealed class RemoteVideoOutBridge(SplitGpuHost host, string titleId, bo
 
     private void FlipEvent(GpuSplitFlipEvent kind, ulong requestId)
     {
+        host.NoteFlipEvent(kind);
         if (SplitGpuHost.OnRingThread)
         {
             host.SendFlipEvent(kind, requestId);
