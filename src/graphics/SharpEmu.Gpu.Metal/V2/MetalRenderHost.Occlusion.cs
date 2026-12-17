@@ -164,11 +164,16 @@ internal sealed partial class MetalRenderHost
             oldest = Math.Min(oldest, batch.Serial);
         }
         if (oldest == ulong.MaxValue) throw Fatal("The native occlusion batch budget must be positive.");
-        if (oldest <= _previousSerial)
-            WaitForCommittedSerial(oldest, MetalWaitReason.Other);
-        else
-            FlushAndWaitForGpu();
+        var landed = oldest <= _previousSerial
+            ? WaitForCommittedSerial(oldest, MetalWaitReason.Other)
+            : FlushAndWaitForGpuLanded(MetalWaitReason.Other);
         _oqBudgetWaits++;
+        // The stop cut the wait short (the only thing that does) before the GPU finished the oldest batch: no batch can be
+        // reused, and the pass about to open cannot count into one the GPU still writes. Refused like a read whose wait the
+        // stop cut short, so the slice ends as the stop ends it. A wait that did finish retires the oldest batch, so a table
+        // still full after it is a broken invariant, which NativeOcclusionAttach keeps fatal.
+        if (!landed && CompletedSerial < oldest)
+            throw RefuseUnlandedSynchronize(MetalWaitReason.Other, $"native occlusion batch serial={oldest}");
     }
 
     private unsafe void NativeOcclusionAttach(nint descriptor)
@@ -438,7 +443,10 @@ internal sealed partial class MetalRenderHost
         DrainDraws();
         ValidateOcclusionQueue(queueId);
         InitializeNativeOcclusion();
-        FlushAndWaitForGpu();
+        // A counter bank the GPU has not finished holds a partial count: refused, not answered, when the stop cut the wait
+        // short (as every read that stands on the GPU having finished).
+        if (!FlushAndWaitForGpuLanded(MetalWaitReason.Other))
+            throw RefuseUnlandedSynchronize(MetalWaitReason.Other, $"occlusion counter queue={queueId}");
         value = ((ulong*)MetalNative.Send(_oqBank, SelOcclusionContents))[queueId] & ~OcclusionReady;
         return true;
     }

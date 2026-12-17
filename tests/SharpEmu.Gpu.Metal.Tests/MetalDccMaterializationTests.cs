@@ -115,7 +115,7 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
 
         public void FillGuestRange(ulong address, ulong size, uint value) => Fills++;
         public void NoteGuestWrite(ulong address, ulong size) { }
-        public void WaitForGpu() { }
+        public bool WaitForGpu() => true;
 
         public readonly List<SubresourceRange> ClearRanges = [];
 

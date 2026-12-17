@@ -672,7 +672,14 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
         // What the GPU worker's commit-and-wait does; a test supplies it.
         public Action? OnWaitForGpu { get; set; }
 
-        public void WaitForGpu() => OnWaitForGpu?.Invoke();
+        // Whether that wait finished the GPU's work; false is a wait the stop cut short.
+        public bool WaitForGpuLands { get; set; } = true;
+
+        public bool WaitForGpu()
+        {
+            OnWaitForGpu?.Invoke();
+            return WaitForGpuLands;
+        }
         public void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color) { }
 
         public void ClearTextureDepthStencil(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height,

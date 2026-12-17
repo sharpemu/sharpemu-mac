@@ -377,10 +377,11 @@ internal sealed partial class MetalImageCache
         t_storeWaitedSerial = pending;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         bool landed;
-        if (_owner.IsWorkerThread)
+        var onWorker = _owner.IsWorkerThread;
+        if (onWorker)
         {
-            _owner.WaitForGpu();
-            landed = true;
+            // False when the stop cut the wait short: the writeback may still land over the write, said below.
+            landed = _owner.WaitForGpu();
         }
         else
         {
@@ -397,7 +398,7 @@ internal sealed partial class MetalImageCache
                 Console.Error.WriteLine(
                     $"[METAL-V2][WARN] A managed write into a recorded writeback did not wait for it: " +
                     $"address=0x{address:X16} serial={pending} completed={_owner.CompletedSerial} cause={cause} " +
-                    $"timeout_ms={WritebackFenceTimeoutMilliseconds}. The writeback may land over the write.");
+                    $"timeout_ms={WritebackFenceTimeoutMilliseconds} worker={onWorker}. The writeback may land over the write.");
             }
         }
     }

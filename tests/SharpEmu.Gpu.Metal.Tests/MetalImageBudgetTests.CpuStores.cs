@@ -50,6 +50,32 @@ public sealed partial class MetalImageBudgetTests
         Assert.Equal(gpu, TextureBytes(rig, identifier));
     }
 
+    // A managed write the GPU worker makes into a GPU-written image records the image's writeback and commits and waits
+    // for it. The stop cuts that wait short: the writeback may still land over the store. It used to be reported as
+    // completed; the store is counted and reported as one the shutdown cut short now (Shutdown), and the fence's own wait
+    // after the store gives up loudly too.
+    [Fact]
+    public void AManagedWriteOnTheWorkerWhoseWritebackWaitTheStopCutShortIsCounted()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        _ = AGpuWrittenImageOverStaleMemory(rig, GuestBase, 0x5A, out _);
+        var offWorker = 0;
+        var gpuWaits = 0;
+        rig.CacheOwner.WaitOffWorker = (_, _) => { offWorker++; return false; };
+        rig.CacheOwner.OnWaitForGpu = () => gpuWaits++;
+        rig.CacheOwner.WaitForGpuLands = false;
+        rig.CacheOwner.OnWorker = true;
+
+        _ = ((IGuestImageStore)rig.Cache).MarkPreciseCpuWrite(GuestBase + StoreOffset, 8);
+        var counts = rig.Cache.StorePublishCounts;
+        Assert.Equal(0, offWorker);
+        Assert.True(gpuWaits >= 1, $"the worker did not wait for the writeback: gpuWaits={gpuWaits}");
+        Assert.Equal((1L, 1L, 0L), (counts.Writebacks, counts.Shutdown, counts.Fallbacks));
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+    }
+
     [Fact]
     public void AStoreWithNoWorkerToTakeItGivesTheImageToGuestMemory()
     {

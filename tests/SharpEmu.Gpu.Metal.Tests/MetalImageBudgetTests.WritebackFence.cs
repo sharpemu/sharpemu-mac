@@ -253,6 +253,32 @@ public sealed partial class MetalImageBudgetTests
         Assert.Equal(expected, rig.ReadGuest(GuestBase, ImageSize));
     }
 
+    // The stop cuts the worker's commit-and-wait short (the presenter cancels the worker's waits): the writeback may still
+    // land over the managed write. It used to be taken as landed, silently; it is a wait that gave up now, counted with the
+    // fence's timeouts and warned ("The writeback may land over the write").
+    [Fact]
+    public void AManagedWriteOnTheWorkerWhoseWaitTheStopCutShortIsCountedNotTakenAsLanded()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        _ = ReleaseAGpuWrittenImage(rig);
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        var offWorker = 0;
+        var gpuWaits = 0;
+        rig.CacheOwner.WaitOffWorker = (_, _) => { offWorker++; return false; };
+        rig.CacheOwner.OnWaitForGpu = () => gpuWaits++;
+        rig.CacheOwner.WaitForGpuLands = false;
+        rig.CacheOwner.OnWorker = true;
+
+        _ = ((IGuestImageStore)rig.Cache).MarkPreciseCpuWrite(GuestBase + 0x40, 8);
+        // The fence is asked before and after the cache is read; with the writeback still owed both ask, and both give up.
+        Assert.Equal(0, offWorker);
+        Assert.True(gpuWaits >= 1, $"the worker did not wait for the writeback: gpuWaits={gpuWaits}");
+        Assert.Equal(((long)gpuWaits, (long)gpuWaits), rig.Cache.FenceWaitCounts);
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+    }
+
     // A managed write past the fenced bytes does not wait.
     [Fact]
     public void AManagedWritePastAFencedWritebacksBytesDoesNotWait()

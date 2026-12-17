@@ -1746,7 +1746,7 @@ internal sealed partial class MetalRenderHost :
         ForgetLabelStagedReads();
     }
 
-    void IMetalImageCacheOwner.WaitForGpu() => FlushAndWaitForGpu(MetalWaitReason.ImageCache);
+    bool IMetalImageCacheOwner.WaitForGpu() => FlushAndWaitForGpuLanded(MetalWaitReason.ImageCache);
 
     // The image cache asks per DCC slice per lookup, thousands of times a frame: the completed
     // serial's message send (CompletedSerial) made this 8% of Black Myth: Wukong's GPU worker, so
@@ -2518,11 +2518,12 @@ internal sealed partial class MetalRenderHost :
 
     // The same for a wait that everything after it takes as the GPU having finished (SynchronizeGpu: the data share read
     // after it, a label published after the work it reports).
-    private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlandedSynchronize(MetalWaitReason reason) =>
+    // what: the host state the GPU had not finished either (an occlusion counter bank or batch), named in the line.
+    private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlandedSynchronize(MetalWaitReason reason, string? what = null) =>
         RefuseUnlanded(
             $"A wait for the GPU to finish its work was cut short (the GPU host is stopping), and what follows it would " +
-            $"act on bytes the GPU has not written: reason={reason} committed={_previousSerial} completed={CompletedSerial} " +
-            $"cancelled={_completions.WaitsCancelled}.");
+            $"act on bytes the GPU has not written: reason={reason}{(what is null ? "" : " for=" + what)} " +
+            $"committed={_previousSerial} completed={CompletedSerial} cancelled={_completions.WaitsCancelled}.");
 
     private SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException RefuseUnlanded(string message)
     {

@@ -254,14 +254,16 @@ internal sealed partial class MetalImageCache
                 return NoteStoreFallback(withdrawn, address, null, partials);
             }
 
-            if (!completed)
+            // Shutdown: taken, and the stop came before its writeback completed; waiting again would not see it land.
+            var landed = completed;
+            if (!completed && withdrawn != StorePublishFallback.Shutdown)
             {
                 // Taken after the wait gave up on it: its writeback is recorded, and lands first.
                 var waited = false;
                 _lock.Exit();
                 try
                 {
-                    WaitForStoreWriteback(request.Serial);
+                    landed = WaitForStoreWriteback(request.Serial);
                     waited = true;
                 }
                 finally
@@ -284,6 +286,13 @@ internal sealed partial class MetalImageCache
             if (state == StoreRequestState.Failed)
             {
                 return NoteStoreFallback(StorePublishFallback.Failed, address, unwritten, partials);
+            }
+
+            if (!landed)
+            {
+                // The host is stopping and the writeback was not waited for: it may land over the store. Counted and
+                // reported (Shutdown), not taken as published.
+                return NoteStoreFallback(StorePublishFallback.Shutdown, address, null, partials);
             }
         }
 
@@ -402,7 +411,14 @@ internal sealed partial class MetalImageCache
             ServiceStoreRequests();
             if (Volatile.Read(ref request.State) != StoreRequestState.Pending)
             {
-                _owner.WaitForGpu();
+                // The stop cut the wait short: the writeback is recorded and may still land over the store. Not taken as
+                // completed; the caller counts it (WaitForStoreWriteback cannot wait on the worker either).
+                if (!_owner.WaitForGpu())
+                {
+                    withdrawn = StorePublishFallback.Shutdown;
+                    return false;
+                }
+
                 return true;
             }
 
@@ -439,22 +455,30 @@ internal sealed partial class MetalImageCache
         }
 
         NoteStoreTakeLatency(Stopwatch.GetTimestamp() - started);
-        WaitForStoreWriteback(request.Serial);
+        if (!WaitForStoreWriteback(request.Serial))
+        {
+            // Taken, and the host stopped before its writeback completed: it may still land over the store.
+            withdrawn = StorePublishFallback.Shutdown;
+            return false;
+        }
+
         return true;
     }
 
     // Until the submission holding the writeback completes. Nothing bounds this but shutdown:
     // the store landing first is what this exists to prevent, and a committed command buffer
-    // needs nothing from the CPU to complete.
-    private void WaitForStoreWriteback(ulong serial)
+    // needs nothing from the CPU to complete. False when it did not complete: the host is
+    // stopping, or this is the worker, whose own wait (AwaitStoreRequest) the stop cut short and
+    // which cannot wait for a submission off itself.
+    private bool WaitForStoreWriteback(ulong serial)
     {
         t_storeWaitedSerial = serial;
         var stalled = false;
         while (!_owner.WaitForSubmissionOffWorker(serial, StoreCompletionReportMilliseconds))
         {
-            if (_watchingStopped || HostSessionControl.IsShutdownRequested)
+            if (_watchingStopped || HostSessionControl.IsShutdownRequested || _owner.IsWorkerThread)
             {
-                return;
+                return false;
             }
 
             if (!stalled)
@@ -466,6 +490,8 @@ internal sealed partial class MetalImageCache
                     $"completed={_owner.CompletedSerial}.");
             }
         }
+
+        return true;
     }
 
     // On the GPU worker, between packets or while it waits for a compile before a preparation

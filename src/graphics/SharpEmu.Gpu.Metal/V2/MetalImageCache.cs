@@ -123,8 +123,9 @@ internal interface IMetalImageCacheOwner
     // waits for the submission being recorded and a read of anything else does not.
     void NoteGuestWrite(ulong address, ulong size);
 
-    // Finishes every recorded command buffer so the CPU sees the GPU's writes.
-    void WaitForGpu();
+    // Finishes every recorded command buffer so the CPU sees the GPU's writes. False when the wait returned before the GPU
+    // finished (the presenter cut it short to stop the worker, or the teardown ran out of time): the writes may still land.
+    bool WaitForGpu();
 
     // Blocks a thread other than the GPU worker until the submission with this serial has
     // completed, asking the worker to commit it if it is still being recorded. False when it
