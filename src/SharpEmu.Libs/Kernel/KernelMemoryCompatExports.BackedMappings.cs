@@ -25,13 +25,16 @@ public static partial class KernelMemoryCompatExports
         GuestVaHole.SkipsSearch || GuestVaHole.BlocksFixed ? GuestVaHole.End : 0x40_0000_0000UL;
     private const ulong UserAddressLimit = GuestMemoryLayout.UserAreaEnd;
 
-    // The reservation that had to be placed past the console's application area, because the host
-    // blocks the area's start and the range did not fit in what is left of it (length 0: none).
-    // From then on the area ends at GuestVaHole.ExtendedAreaEnd for this title: kernel-chosen
-    // placements that find no room below the console's end and the PRT area follow it. It is kept
-    // when the reservation is unmapped; ResetBackingMappings clears it. Guarded by _memoryGate.
+    // The span of the reservations that had to be placed past the console's application area,
+    // because the host blocks the area's start and the range was too large for what is left of it
+    // (length 0: none). From the first one on the area ends at GuestVaHole.ExtendedAreaEnd for this
+    // title: kernel-chosen placements that find no room below the console's end and the PRT area
+    // follow it. It is kept when such a reservation is unmapped (the title was told its addresses);
+    // ResetBackingMappings clears it. Guarded by _memoryGate.
     private static (ulong Address, ulong Length) _pastAreaReservation;
     private static int _relocatedIntoPastAreaReservation;
+    private static int _pastAreaReservationLogs;
+    private static int _pastAreaRefusalLogs;
 
     // Where the application area ends for this title.
     internal static ulong ApplicationAreaEnd
@@ -49,7 +52,9 @@ public static partial class KernelMemoryCompatExports
     // (GuestVaHole.RelocateFixedRequest). A reservation placed past the console's area covers the
     // range the window's addresses are kept in, so such a request lands inside it and the two name
     // the same memory: the title's later mapping there by an address derived from its base would
-    // replace it. Nothing can be placed elsewhere, so it is served and said.
+    // replace it. Nothing can be placed elsewhere, so it is served and said. Every fixed request
+    // that maps or reserves comes through here; a memory pool's commits and moves act inside the
+    // pool's reservation, which did.
     private static ulong RelocateFixedRequest(ulong requested, ulong length)
     {
         var relocated = GuestVaHole.RelocateFixedRequest(requested, length);
@@ -63,8 +68,8 @@ public static partial class KernelMemoryCompatExports
             Interlocked.Increment(ref _relocatedIntoPastAreaReservation) <= 8)
             Console.Error.WriteLine(
                 $"[LOADER][WARN] Fixed guest mapping in the host's blocked window relocated into the title's own reservation: " +
-                $"0x{requested:X} -> 0x{relocated:X} size=0x{length:X}; the reservation 0x{reservation.Address:X}+0x{reservation.Length:X} " +
-                "was placed above the window and covers where the window's addresses are kept.");
+                $"0x{requested:X} -> 0x{relocated:X} size=0x{length:X}; what it reserved above the window, " +
+                $"[0x{reservation.Address:X}, 0x{reservation.Address + reservation.Length:X}), covers where the window's addresses are kept.");
         return relocated;
     }
     private static bool _titleBudgetActive;
@@ -203,6 +208,8 @@ public static partial class KernelMemoryCompatExports
             _mappedRegions.Clear();
             _pastAreaReservation = default;
             Volatile.Write(ref _relocatedIntoPastAreaReservation, 0);
+            _pastAreaReservationLogs = 0;
+            _pastAreaRefusalLogs = 0;
             if (_titleBudgetActive)
             {
                 // Back to the defaults ConfigureTitleMemory replaced (Budget.cs).
@@ -857,12 +864,18 @@ public static partial class KernelMemoryCompatExports
                 Traits: traits));
             if (sparseSelected && address > UserAddressLimit - length)
             {
-                if (_pastAreaReservation.Length == 0)
-                    _pastAreaReservation = (address, length);
-                Console.Error.WriteLine(
-                    $"[LOADER][INFO] Virtual range reserved past the PS5 application area: 0x{address:X}+0x{length:X} for hint 0x{requested:X}; " +
-                    $"the host blocks [0x{GuestVaHole.Start:X}, 0x{GuestVaHole.End:X}) and the range does not fit below 0x{UserAddressLimit:X} above it. " +
-                    $"The area ends at 0x{GuestVaHole.ExtendedAreaEnd:X} for this title from here on.");
+                var first = _pastAreaReservation.Length == 0;
+                var spanStart = first ? address : Math.Min(_pastAreaReservation.Address, address);
+                var spanEnd = first ? address + length
+                    : Math.Max(_pastAreaReservation.Address + _pastAreaReservation.Length, address + length);
+                _pastAreaReservation = (spanStart, spanEnd - spanStart);
+                if (_pastAreaReservationLogs++ < 8)
+                    Console.Error.WriteLine(
+                        $"[LOADER][INFO] Virtual range reserved past the PS5 application area: 0x{address:X}+0x{length:X} for hint 0x{requested:X}; " +
+                        $"the host blocks [0x{GuestVaHole.Start:X}, 0x{GuestVaHole.End:X})" +
+                        (first
+                            ? $" and the range does not fit below 0x{UserAddressLimit:X} above it. The area ends at 0x{GuestVaHole.ExtendedAreaEnd:X} for this title from here on."
+                            : $" and the area already ends at 0x{GuestVaHole.ExtendedAreaEnd:X} for this title."));
             }
             if (ShouldTraceDirectMemory())
                 Console.Error.WriteLine($"[LOADER][TRACE] reserve_virtual address=0x{address:X} requested=0x{requested:X} size=0x{length:X} flags=0x{flags:X}");
@@ -893,18 +906,22 @@ public static partial class KernelMemoryCompatExports
         if (TrySelectSparseReservationAddress(requested, length, alignment, UserAddressLimit, out address))
             return true;
         // A host that blocks the window cannot serve the range at its hint (below), and what is left
-        // of the area above the window may be too small for it: Unreal reserves 0xC0_0000_0000 in one
+        // of the area above the window can be too small for it: Unreal reserves 0xC0_0000_0000 in one
         // piece. The area then keeps the console's size and ends that much higher
-        // (GuestVaHole.ExtendedAreaEnd), and the range is placed in it. Not for a Gen4 title: its GPU
-        // descriptors hold 40-bit addresses, and the range would pass them.
-        if (!GuestVaHole.BlocksFixed ||
+        // (GuestVaHole.ExtendedAreaEnd), and the range is placed in it. Only for a range that large,
+        // or once the area has been extended for one: a range the console's area could hold and that
+        // merely found it occupied is refused as before. Not for a Gen4 title: its GPU descriptors
+        // hold 40-bit addresses, and the range would pass them.
+        var tooLargeForTheAreaLeft = AlignUp(SparseReservationBase, alignment) > UserAddressLimit - length;
+        if (!GuestVaHole.BlocksFixed || (!tooLargeForTheAreaLeft && _pastAreaReservation.Length == 0) ||
             !TrySelectSparseReservationAddress(requested, length, alignment, GuestVaHole.ExtendedAreaEnd, out var extended))
             return false;
         if (!pastConsoleArea)
         {
-            Console.Error.WriteLine(
-                $"[LOADER][WARN] reserve_virtual refused: 0x{length:X} bytes for hint 0x{requested:X} fit only past the application area " +
-                $"(the host blocks [0x{GuestVaHole.Start:X}, 0x{GuestVaHole.End:X})), and a Gen4 title cannot be given addresses there.");
+            if (_pastAreaRefusalLogs++ < 8)
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] reserve_virtual refused: 0x{length:X} bytes for hint 0x{requested:X} fit only past the application area " +
+                    $"(the host blocks [0x{GuestVaHole.Start:X}, 0x{GuestVaHole.End:X})), and a Gen4 title cannot be given addresses there.");
             return false;
         }
         address = extended;

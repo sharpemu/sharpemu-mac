@@ -670,6 +670,12 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal(0, ReserveWithHint(test, WholeAreaHint, 0x10_0000_0000, 0x200000, out var large));
         Assert.True(large + 0x10_0000_0000 <= ConsoleAreaEnd);
         Assert.False(GuestVaHole.BlocksFixed && GuestVaHole.Overlaps(large, 0x10_0000_0000));
+        // One whose hint runs into a mapping near the end: the area could hold it lower down, so it does
+        // not extend the area. The hint is a lower bound, and nothing is left above it.
+        const ulong taken = ConsoleAreaEnd - 0x10_0000_0000;
+        Assert.Equal(taken, test.Reserve(0x4000, taken));
+        test.Host.FailReserveHoleWhen = (_, requestedSize) => requestedSize >= 0x10_0000_0000;
+        Assert.Equal(NoSpace, ReserveWithHint(test, taken - 0xC_0000_0000, 0x10_0000_0000, 0x200000, out _));
         // The aperture the title of the test above sets, which ends past the console's area.
         Assert.NotEqual(0, TrySetPrtAperture(test, 0xEF_C000_0000, 0x40_0000_0000));
         Assert.Equal(0, TrySetPrtAperture(test, ConsoleAreaEnd - 0x40_0000_0000, 0x40_0000_0000));
