@@ -22,13 +22,16 @@ public sealed class DemonsSoulsV01005PatchesTests
     private const string TitleId = "PPSA01342";
     private const ulong Stub = 0x6FFF_FFFF_0000UL;
     private static readonly TitleDisplayPatches.Build Build = TitleDisplayPatches.DemonsSoulsV01005;
+    private static readonly TitleDisplayPatches.Build[] Builds = [TitleDisplayPatches.DemonsSoulsV01004, Build];
 
     [Fact]
     public void TheBuildsAreTriedInOrderAndNoV01005SitesOverlap()
     {
+        // v01.005 is not applied yet (it leaves the character model unlit); see DemonsSoulsBuilds.
         var builds = TitleDisplayPatches.BuildsFor(TitleId)!;
-        Assert.Equal(new[] { "v01.004.000", "v01.005.000" }, builds.Select(build => build.Name));
+        Assert.Equal(new[] { "v01.004.000" }, builds.Select(build => build.Name));
         Assert.Same(TitleDisplayPatches.DemonsSoulsV01004, builds[0]);
+        Assert.Equal("v01.005.000", Build.Name);
         Assert.Null(TitleDisplayPatches.BuildsFor("PPSA00000"));
 
         // v01.004 keeps its tables: the old accessors still return them.
@@ -52,11 +55,24 @@ public sealed class DemonsSoulsV01005PatchesTests
     }
 
     [Fact]
+    public void TheDefaultApplyLeavesAV01005ExecutableUntouched()
+    {
+        using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
+        image.WriteOriginal(Build);
+        var before = Build.Sites.Select(site => image.Read(site.Offset, Width(site.Slot))).ToArray();
+
+        WithStrategy(null, () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
+        WithStrategy("mode", () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
+
+        Assert.Equal(before, Build.Sites.Select(site => image.Read(site.Offset, Width(site.Slot))).ToArray());
+    }
+
+    [Fact]
     public void AllSitesAt1080pPicksV01005AndRewritesEverySite()
     {
         using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
         image.WriteOriginal(Build);
-        WithStrategy(null, () => Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
+        WithStrategy(null, () => Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080, Builds)));
 
         foreach (var site in Build.Sites)
         {
@@ -69,7 +85,7 @@ public sealed class DemonsSoulsV01005PatchesTests
         }
 
         // Applied once: the second pass finds no build and writes nothing.
-        WithStrategy(null, () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
+        WithStrategy(null, () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080, Builds)));
     }
 
     [Fact]
@@ -80,8 +96,8 @@ public sealed class DemonsSoulsV01005PatchesTests
         var odd = Build.Sites.Single(site => site.Offset == 0x258D2F4);
         image.Write(odd.Offset, Encode(odd, 3840, 2161));
 
-        WithStrategy(null, () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
-        WithStrategy("mode", () => Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
+        WithStrategy(null, () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080, Builds)));
+        WithStrategy("mode", () => Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080, Builds)));
 
         // The all-sites refusal wrote nothing; the mode strategy never reads the canvas tables.
         foreach (var site in Build.Sites.Where(site => site.Offset != odd.Offset && !ModeOffsets().Contains(site.Offset)))
@@ -178,7 +194,7 @@ public sealed class DemonsSoulsV01005PatchesTests
         var profile = Build.Modes!;
         using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
         image.WriteOriginal(Build);
-        WithStrategy("mode", () => Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1280, 720)));
+        WithStrategy("mode", () => Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1280, 720, Builds)));
 
         foreach (var offset in profile.DefaultModeSites)
         {
@@ -335,7 +351,7 @@ public sealed class DemonsSoulsV01005PatchesTests
             }
 
             WithStrategy(strategy, () => Assert.True(
-                TitleDisplayPatches.Apply(memory, headers, image.Base, TitleId, width, height)));
+                TitleDisplayPatches.Apply(memory, headers, image.Base, TitleId, width, height, Builds)));
         }
 
         using var napImage = TestImage.FromElf(elf);

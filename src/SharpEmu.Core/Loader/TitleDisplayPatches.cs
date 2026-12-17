@@ -447,7 +447,14 @@ internal static class TitleDisplayPatches
     internal static readonly Build DemonsSoulsV01005 =
         new("v01.005.000", DemonsSoulsV01005Sites, DemonsSoulsV01005ImageScaleSites, DemonsSoulsV01005Modes);
 
-    private static readonly Build[] DemonsSoulsBuilds = [DemonsSoulsV01004, DemonsSoulsV01005];
+    // v01.005 is not applied yet. Its sites verify whole on the real executable and the UI comes
+    // out in proportion, but with them the character-creation model renders unlit (all sites) or
+    // not at all (display mode), while it renders lit with the patch off: something still sized
+    // 4K remains. A 3840x2160 R16G16B16A16 render target is still created and shares guest bytes
+    // with a 3840x2160 R8Uint view (the stencil read that once left the player black); the lead
+    // is the 3840x2160 immediates at 0xA3418B (an init at 0xA34140, called from the renderer at
+    // 0x9C6B9C), which has no v01.004 counterpart in this table. List it here once that is fixed.
+    private static readonly Build[] DemonsSoulsBuilds = [DemonsSoulsV01004];
 
     /// <summary>The known builds of a title, in the order they are tried; null for other titles.</summary>
     internal static IReadOnlyList<Build>? BuildsFor(string? titleId) =>
@@ -471,7 +478,19 @@ internal static class TitleDisplayPatches
         ulong imageBase,
         string? titleId,
         uint width,
-        uint height)
+        uint height) =>
+        Apply(memory, programHeaders, imageBase, titleId, width, height, BuildsFor(titleId));
+
+    /// <summary><see cref="Apply(IVirtualMemory, IReadOnlyList{ProgramHeader}, ulong, string?, uint, uint)"/>
+    /// over the given builds (tests pass builds that are not applied yet).</summary>
+    internal static bool Apply(
+        IVirtualMemory memory,
+        IReadOnlyList<ProgramHeader> programHeaders,
+        ulong imageBase,
+        string? titleId,
+        uint width,
+        uint height,
+        IReadOnlyList<Build>? builds)
     {
         ArgumentNullException.ThrowIfNull(memory);
         ArgumentNullException.ThrowIfNull(programHeaders);
@@ -489,7 +508,6 @@ internal static class TitleDisplayPatches
                 $"between {MinSceneWidth}x{MinSceneHeight} and 3840x2160.");
         }
 
-        var builds = BuildsFor(titleId);
         if (builds is null)
         {
             return false;
