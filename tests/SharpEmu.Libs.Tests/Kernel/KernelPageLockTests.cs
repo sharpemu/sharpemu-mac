@@ -58,13 +58,29 @@ public sealed class KernelPageLockTests : IDisposable
         test.Context.FsBase = test.Flexible(0x4000);
         var unwired = KernelPosixCompatExports.UnwiredPageLockRequests;
 
-        Assert.Equal(-1, Lock(test, address + 0x4000_0000, 0x4000, KernelPosixCompatExports.Mlock));
+        Assert.Equal(-1, Lock(test, UnmappedAbove(address + 0x4000_0000), 0x4000, KernelPosixCompatExports.Mlock));
         Assert.Equal(Enomem, ReadErrno(test));
-        Assert.Equal(-1, Lock(test, address + 0x1000_0000, 0x8000, KernelPosixCompatExports.Munlock));
+        Assert.Equal(-1, Lock(test, UnmappedAbove(address + 0x1000_0000), 0x8000, KernelPosixCompatExports.Munlock));
         Assert.Equal(Enomem, ReadErrno(test));
         Assert.Equal(-1, Lock(test, ulong.MaxValue - 0x100, 0x10000, KernelPosixCompatExports.Mlock));
         Assert.Equal(Einval, ReadErrno(test));
         Assert.Equal(unwired, KernelPosixCompatExports.UnwiredPageLockRequests);
+    }
+
+    // The guest mapping table is one per process and other tests leave records in it, so a fixed
+    // distance above this test's own mapping is not always unmapped (mlock returned 0 there once in a
+    // whole-suite run). The first range at or above the start that the table does not hold is.
+    private static ulong UnmappedAbove(ulong start)
+    {
+        for (var candidate = start; candidate < start + 0x40_0000_0000; candidate += 0x1000_0000)
+        {
+            if (!KernelMemoryCompatExports.IsGuestRangeMapped(candidate, candidate + 0x1000))
+            {
+                return candidate;
+            }
+        }
+
+        throw new InvalidOperationException("No unmapped guest range was found.");
     }
 
     private static int Lock(BackedKernelMemory test, ulong address, ulong length, Func<CpuContext, int> export)
