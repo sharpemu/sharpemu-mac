@@ -209,3 +209,4 @@ do not start a build while it measures.
 | `tools/SharpEmu.Tools.ShaderDump` | Shader decode and dump tool; `check-corpus.sh` retranslates a recorded shader corpus through the Metal path and `xcrun metal`. |
 | `tools/SharpEmu.Tools.ShaderCompileBench` | Shader compile benchmark. |
 | `tools/SharpEmu.Tools.MacWindowSmoke` | Manual smoke test of the native window and `CAMetalLayer`. |
+| `tools/SharpEmu.Tools.UpdaterLive` | Manual run of the in-place updater against the published sharpemu-nightly releases, on a throwaway copy of a bundle (`catalog <sha>`, `update <bundle.app> <tag> [--flip-byte|--wrong-digest|--local-archive <zip>]`; `UPDATERLIVE_FAIL_LAUNCH=1` forces the rollback). Build it with `dotnet build -c Release -o <dir>` and run it from a copy under `<Some>.app/Contents/MacOS` so the `osx-x64-app` stream is chosen. Needs the network (GitHub only); not part of the test suites. |
