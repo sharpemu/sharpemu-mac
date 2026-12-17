@@ -1,16 +1,70 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using SharpEmu.HLE;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.HLE;
+
+/// <summary>
+/// The ring is one per process and its size is read once (SHARPEMU_GPU_WRITE_RING_ENTRIES, default 1 Mi
+/// entries of 96 bytes). The first test here that enabled it kept 96 MiB alive for the rest of the test
+/// host's run; these tests need a handful of entries, so the test host asks for a 64 Ki-entry ring (6 MiB)
+/// unless its environment already chose a size.
+/// </summary>
+internal static class GpuWriteRingTestCapacity
+{
+    internal const int Entries = 1 << 16;
+    internal const string Variable = "SHARPEMU_GPU_WRITE_RING_ENTRIES";
+
+    [ModuleInitializer]
+    internal static void UseASmallRing()
+    {
+        if (Environment.GetEnvironmentVariable(Variable) is null)
+        {
+            Environment.SetEnvironmentVariable(Variable, Entries.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+}
 
 [Collection(nameof(GpuWriteRingTests))]
 public sealed class GpuWriteRingTests
 {
     // Addresses no other test records, so a shared static ring still answers only for these.
     private const ulong Base = 0x7F12_3450_0000;
+
+    [Fact]
+    public void TheTestHostRingKeepsNoMoreThanItsConfiguredEntries()
+    {
+        if (Environment.GetEnvironmentVariable(GpuWriteRingTestCapacity.Variable) !=
+            GpuWriteRingTestCapacity.Entries.ToString(CultureInfo.InvariantCulture))
+        {
+            return; // the environment chose another ring size for this host
+        }
+
+        const ulong Run = Base + 0x10_0000;
+        var was = GpuWriteRing.Enabled;
+        GpuWriteRing.Enabled = true;
+        try
+        {
+            for (var index = 0UL; index <= GpuWriteRingTestCapacity.Entries; index++)
+            {
+                GpuWriteRing.Record(Run + (index * 0x10), 0x10, index, "host-copy", "capacity");
+            }
+
+            // One more write than the ring holds: the oldest is gone (writes another test makes meanwhile only push
+            // out more), the newest is kept.
+            const ulong Newest = Run + (GpuWriteRingTestCapacity.Entries * 0x10UL);
+            Assert.Empty(GpuWriteRing.Describe(Run, Run + 0x10));
+            Assert.Contains($"[0x{Newest:X16}", Assert.Single(GpuWriteRing.Describe(Newest, Newest + 0x10)));
+        }
+        finally
+        {
+            GpuWriteRing.Enabled = was;
+        }
+    }
 
     [Fact]
     public void ReportsOnlyTheWritesThatIntersectARangeNewestFirst()
