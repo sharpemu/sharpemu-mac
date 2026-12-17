@@ -14,6 +14,15 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
 
+  <!-- Test host only (the test host runs with this assembly's runtimeconfig). The Libs tests allocate about 38 GB on
+       the large object heap in a run (a 24 MiB PendingGpuWrites per RenderExecutor, 16 MiB fake guest memories,
+       synthetic packages), nearly all of it garbage at once; collected only by gen2, it held the host at 1.4-2.7 GB.
+       ConserveMemory=7 compacts the LOH when it is that fragmented: peak 1.15-1.33 GB, mean -15 to -20 %, at
+       about +3 % wall time. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
+  </ItemGroup>
+
   <ItemGroup>
     <Compile Include="../../tools/SharpEmu.Tools.PerfAudit/DarwinThreadCpuClock.cs" Link="Benchmarks/DarwinThreadCpuClock.cs" />
     <ProjectReference Include="../../src/adapters/SharpEmu.Fonts.Skia/SharpEmu.Fonts.Skia.csproj" />

@@ -112,7 +112,7 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
             return;
         }
 
-        Assert.True(MetalNative.TryCompileLibrary(source, out _, out var error), $"Metal rejected the rectangle form: {error}");
+        Assert.True(MetalNative.CompilesOnDevice(source, out var error), $"Metal rejected the rectangle form: {error}");
     }
 
     // ---- device ----

@@ -106,7 +106,7 @@ public sealed class Gen5MslTessellationLaunchTests(ITestOutputHelper output)
             quad
                 ? new Gen5TessellationLaunch(role, 16, 4, 0x8000, 24, Gen5TessellationPartition.FractionalOdd, MaxFactor: 15, Quad: true)
                 : new Gen5TessellationLaunch(role, 21, 3, 0x8000, 16, Gen5TessellationPartition.FractionalOdd, OutputClockwise: true, MaxFactor: 15));
-        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var error), $"Metal rejected the {role} MSL: {error}\n{shader.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var error), $"Metal rejected the {role} MSL: {error}\n{shader.Source}");
     }
 
     // With draw parameters the hull program's instance counts from zero, as the hardware numbers it (upstream

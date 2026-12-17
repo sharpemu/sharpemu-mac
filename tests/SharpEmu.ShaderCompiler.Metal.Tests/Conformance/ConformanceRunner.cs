@@ -106,6 +106,7 @@ internal static class ConformanceRunner
         var report = new FormReport(form.Op.Mnemonic, form.Label, wave, mode);
         var lines = ConformancePrograms.Vector(form.Asm(wave), wave);
         report.Error = Compile(lines, wave, mode, out var shader, out var library);
+        using var lease = MetalNative.Lease(library);
         if (report.Error is not null || !execute) return report;
 
         var random = new Random(seed);
@@ -288,6 +289,7 @@ internal static class ConformanceRunner
         var report = new FormReport(op.Mnemonic, form.Label, wave, AluMode.Default);
         var lines = ConformancePrograms.Scalar(form.Asm(wave), wave, exec);
         report.Error = Compile(lines, wave, AluMode.Default, out var shader, out var library);
+        using var lease = MetalNative.Lease(library);
         if (report.Error is not null || !execute) return report;
 
         var random = new Random(seed);

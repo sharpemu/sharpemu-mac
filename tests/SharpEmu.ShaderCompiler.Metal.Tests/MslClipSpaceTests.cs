@@ -256,7 +256,7 @@ public sealed class MslClipSpaceTests(ITestOutputHelper output)
         }
 
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+            MetalNative.CompilesOnDevice(shader.Source, out var error),
             $"Metal rejected the emitted MSL: {error}\n{shader.Source}");
     }
 

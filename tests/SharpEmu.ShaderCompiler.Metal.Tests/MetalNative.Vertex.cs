@@ -43,18 +43,19 @@ internal static partial class MetalNative
         out string error,
         Action<nint>? draw = null)
     {
+        using var scope = new ObjCScope();
         pixels = [];
         error = string.Empty;
 
-        var vertexFunction = Send(library, Selector("newFunctionWithName:"), NsString(vertexEntryPoint));
-        var fragmentFunction = Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint));
+        var vertexFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(vertexEntryPoint)));
+        var fragmentFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint)));
         if (vertexFunction == 0 || fragmentFunction == 0)
         {
             error = $"entry points '{vertexEntryPoint}'/'{fragmentEntryPoint}' not both found in the library";
             return false;
         }
 
-        var descriptor = Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init"));
+        var descriptor = scope.Own(Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init")));
         SendVoid(descriptor, Selector("setVertexFunction:"), vertexFunction);
         SendVoid(descriptor, Selector("setFragmentFunction:"), fragmentFunction);
         var attachment = SendIndexed(Send(descriptor, Selector("colorAttachments")), Selector("objectAtIndexedSubscript:"), 0);
@@ -62,14 +63,14 @@ internal static partial class MetalNative
         SendInteger(descriptor, Selector("setInputPrimitiveTopology:"), 3); // MTLPrimitiveTopologyClassTriangle
 
         nint nsError = 0;
-        var pipeline = Send(Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError);
+        var pipeline = scope.Own(Send(Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError));
         if (pipeline == 0)
         {
             error = $"render pipeline creation failed: {DescribeError(nsError)}";
             return false;
         }
 
-        var textureDescriptor = Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init"));
+        var textureDescriptor = scope.Own(Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init")));
         SendInteger(textureDescriptor, Selector("setPixelFormat:"), ColorPixelFormat);
         SendInteger(textureDescriptor, Selector("setTextureType:"), 3); // MTLTextureType2DArray
         SendInteger(textureDescriptor, Selector("setWidth:"), width);
@@ -77,7 +78,7 @@ internal static partial class MetalNative
         SendInteger(textureDescriptor, Selector("setArrayLength:"), layers);
         SendInteger(textureDescriptor, Selector("setStorageMode:"), 0); // Shared, for readback
         SendInteger(textureDescriptor, Selector("setUsage:"), 5); // RenderTarget | ShaderRead
-        var target = Send(Device.Value, Selector("newTextureWithDescriptor:"), textureDescriptor);
+        var target = scope.Own(Send(Device.Value, Selector("newTextureWithDescriptor:"), textureDescriptor));
         if (target == 0)
         {
             error = "failed to create the render target";
@@ -92,7 +93,7 @@ internal static partial class MetalNative
         SendClearColor(passAttachment, Selector("setClearColor:"), default);
         SendInteger(pass, Selector("setRenderTargetArrayLength:"), layers);
 
-        var queue = Send(Device.Value, Selector("newCommandQueue"));
+        var queue = SharedQueue.Value;
         var commandBuffer = Send(queue, Selector("commandBuffer"));
         var encoder = Send(commandBuffer, Selector("renderCommandEncoderWithDescriptor:"), pass);
         if (encoder == 0)
@@ -102,7 +103,7 @@ internal static partial class MetalNative
         }
 
         SendVoid(encoder, Selector("setRenderPipelineState:"), pipeline);
-        var resources = SharedBuffer(new byte[Math.Max(resourceBytes, 16u)]);
+        var resources = scope.Own(SharedBuffer(new byte[Math.Max(resourceBytes, 16u)]));
         SendSetBuffer(encoder, Selector("setVertexBuffer:offset:atIndex:"), resources, 0, 0);
         if (viewports is { Count: > 0 })
         {

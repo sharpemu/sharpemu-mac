@@ -25,7 +25,7 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         {
             var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
             Assert.True(
-                MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+                MetalNative.CompilesOnDevice(shader.Source, out var error),
                 $"[{fixture.Name}] Metal rejected the emitted MSL: {error}\n{shader.Source}");
         }
     }
@@ -159,7 +159,7 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
 
         var shader = Gen5ComputeFixtures.CompilePixelOrThrow();
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+            MetalNative.CompilesOnDevice(shader.Source, out var error),
             $"[pixel] Metal rejected the emitted MSL: {error}\n{shader.Source}");
     }
 
@@ -170,7 +170,7 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
 
         var shader = Gen5ComputeFixtures.CompileVertexOrThrow(requiredVertexOutputCount: 2);
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+            MetalNative.CompilesOnDevice(shader.Source, out var error),
             $"[vertex] Metal rejected the emitted MSL: {error}\n{shader.Source}");
     }
 
@@ -189,7 +189,7 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         foreach (var (name, source) in sources)
         {
             Assert.True(
-                MetalNative.TryCompileLibrary(source, out _, out var error),
+                MetalNative.CompilesOnDevice(source, out var error),
                 $"[{name}] Metal rejected the fixed shader: {error}\n{source}");
         }
     }
@@ -217,7 +217,7 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         Assert.Contains("sharpemu_wave_scratch", shader.Source);
         Assert.Contains("threadgroup_barrier", shader.Source);
         Assert.True(
-            MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+            MetalNative.CompilesOnDevice(shader.Source, out var error),
             $"Metal rejected the wave64 MSL: {error}\n{shader.Source}");
     }
 
@@ -782,14 +782,14 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         {
             var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
             Assert.True(
-                MetalNative.TryCompileLibrary(shader.Source, out _, out var error),
+                MetalNative.CompilesOnDevice(shader.Source, out var error),
                 $"[{fixture.Name}] Metal rejected the request-path MSL: {error}\n{shader.Source}");
         }
 
         var pixel = Gen5ComputeFixtures.CompileStageRequestOrThrow(Gen5ComputeFixtures.PixelWords, Resources.ShaderStage.Pixel);
-        Assert.True(MetalNative.TryCompileLibrary(pixel.Source, out _, out var pixelError), $"[pixel] {pixelError}\n{pixel.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(pixel.Source, out var pixelError), $"[pixel] {pixelError}\n{pixel.Source}");
         var vertex = Gen5ComputeFixtures.CompileStageRequestOrThrow(Gen5ComputeFixtures.VertexWords, Resources.ShaderStage.Vertex, requiredVertexOutputCount: 2);
-        Assert.True(MetalNative.TryCompileLibrary(vertex.Source, out _, out var vertexError), $"[vertex] {vertexError}\n{vertex.Source}");
+        Assert.True(MetalNative.CompilesOnDevice(vertex.Source, out var vertexError), $"[vertex] {vertexError}\n{vertex.Source}");
     }
 
     [Fact]

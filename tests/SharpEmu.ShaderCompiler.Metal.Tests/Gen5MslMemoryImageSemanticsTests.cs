@@ -391,7 +391,7 @@ kernel void buffer_offset_test(device uint* b [[buffer(0)]], uint t [[thread_pos
             stage: ShaderStage.Pixel), error);
         Assert.Contains("metal::min_lod_clamp(", shader!.Source);
         if (!RequireDevice()) return;
-        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out _, out var compileError), compileError + shader.Source);
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var compileError), compileError + shader.Source);
     }
 
     [Fact]

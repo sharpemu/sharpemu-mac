@@ -304,7 +304,7 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
         Assert.Equal(2, Occurrences(partial, "simd_xor("));
         if (SkipWithoutMetalDevice("the partial-lane reduction compile")) return;
 
-        Assert.True(MetalNative.TryCompileLibrary(partial + VertexSource, out _, out var error), $"{error}\n{partial}");
+        Assert.True(MetalNative.CompilesOnDevice(partial + VertexSource, out var error), $"{error}\n{partial}");
     }
 
     // ---- the guest program ----

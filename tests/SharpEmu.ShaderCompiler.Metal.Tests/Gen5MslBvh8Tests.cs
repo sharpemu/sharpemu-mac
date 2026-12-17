@@ -607,7 +607,7 @@ public sealed class Gen5MslBvh8Tests(ITestOutputHelper output)
     private void CompileOnDevice(string source)
     {
         if (!RequireDevice()) return;
-        Assert.True(MetalNative.TryCompileLibrary(source, out _, out var error), error);
+        Assert.True(MetalNative.CompilesOnDevice(source, out var error), error);
     }
 
     private bool RequireDevice()

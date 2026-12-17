@@ -37,13 +37,15 @@ internal static partial class MetalNative
     public static bool TryRunMeshLaunchKernel(byte[] records, byte[] slots, uint launches, out byte[] result, out string error)
     {
         result = [];
+        using var scope = new ObjCScope();
         if (!TryCompileLibrary(Gen5MslMeshLaunch.KernelSource, out var library, out error))
         {
             return false;
         }
 
-        var recordBuffer = SharedBuffer(records);
-        var slotBuffer = SharedBuffer(slots);
+        using var lease = Lease(library);
+        var recordBuffer = scope.Own(SharedBuffer(records));
+        var slotBuffer = scope.Own(SharedBuffer(slots));
         if (recordBuffer == 0 || slotBuffer == 0)
         {
             error = "failed to create the launch buffers";
@@ -64,7 +66,9 @@ internal static partial class MetalNative
 
     // The compute half of an indirect launch, encoded ahead of the draw's pass on the same
     // command buffer; the pass waits on the fence it updates. Returns the slot buffer.
-    private static nint EncodeMeshLaunch(nint commandBuffer, MeshIndirectLaunch launch, out nint fence, out string error)
+    // Everything it makes (the slot buffer and fence too) belongs to the draw's scope.
+    private static nint EncodeMeshLaunch(ObjCScope scope, nint commandBuffer, MeshIndirectLaunch launch, out nint fence,
+        out string error)
     {
         fence = 0;
         if (!TryCompileLibrary(Gen5MslMeshLaunch.KernelSource, out var library, out error))
@@ -72,14 +76,15 @@ internal static partial class MetalNative
             return 0;
         }
 
-        var function = Send(library, Selector("newFunctionWithName:"), NsString(Gen5MslMeshLaunch.KernelFunction));
+        scope.Own(library);
+        var function = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(Gen5MslMeshLaunch.KernelFunction)));
         nint nsError = 0;
         var pipeline = function == 0
             ? 0
-            : Send(Device.Value, Selector("newComputePipelineStateWithFunction:error:"), function, ref nsError);
-        var records = SharedBuffer(launch.Records);
-        var slot = SharedBuffer(launch.Slot);
-        fence = Send(Device.Value, Selector("newFence"));
+            : scope.Own(Send(Device.Value, Selector("newComputePipelineStateWithFunction:error:"), function, ref nsError));
+        var records = scope.Own(SharedBuffer(launch.Records));
+        var slot = scope.Own(SharedBuffer(launch.Slot));
+        fence = scope.Own(Send(Device.Value, Selector("newFence")));
         if (pipeline == 0 || records == 0 || slot == 0 || fence == 0)
         {
             error = $"the launch kernel could not be set up: {DescribeError(nsError)}";

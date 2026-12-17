@@ -371,7 +371,7 @@ public sealed class MslLinkedCallTests(ITestOutputHelper output)
         Assert.Contains("sharpemu_call_slot == 2u", shared, StringComparison.Ordinal);
         Assert.DoesNotContain("sharpemu_call_slot", inline, StringComparison.Ordinal);
         if (SkipWithoutMetalDevice()) return;
-        Assert.True(MetalNative.TryCompileLibrary(shared, out _, out var error), error);
+        Assert.True(MetalNative.CompilesOnDevice(shared, out var error), error);
     }
 
     // A function reads its program address with S_GETPC_B64: the address the dispatch pushes for it (a function the game

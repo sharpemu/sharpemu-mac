@@ -49,17 +49,18 @@ internal static partial class MetalNative
         out float[] depths,
         out string error)
     {
+        using var scope = new ObjCScope();
         depths = [];
         error = string.Empty;
-        var vertexFunction = Send(library, Selector("newFunctionWithName:"), NsString(vertexEntryPoint));
-        var fragmentFunction = Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint));
+        var vertexFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(vertexEntryPoint)));
+        var fragmentFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint)));
         if (vertexFunction == 0 || fragmentFunction == 0)
         {
             error = $"entry points '{vertexEntryPoint}'/'{fragmentEntryPoint}' not both found in the library";
             return false;
         }
 
-        var descriptor = Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init"));
+        var descriptor = scope.Own(Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init")));
         SendVoid(descriptor, Selector("setVertexFunction:"), vertexFunction);
         SendVoid(descriptor, Selector("setFragmentFunction:"), fragmentFunction);
         var attachment = SendIndexed(
@@ -67,28 +68,28 @@ internal static partial class MetalNative
         SendInteger(attachment, Selector("setPixelFormat:"), pixelFormat);
         SendInteger(descriptor, Selector("setDepthAttachmentPixelFormat:"), Depth32FloatPixelFormat);
         nint nsError = 0;
-        var pipeline = SendRenderPipeline(
-            Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError);
+        var pipeline = scope.Own(SendRenderPipeline(
+            Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError));
         if (pipeline == 0)
         {
             error = $"render pipeline creation failed: {DescribeError(nsError)}";
             return false;
         }
 
-        var depthDescriptor = Send(Send(objc_getClass("MTLDepthStencilDescriptor"), Selector("alloc")), Selector("init"));
+        var depthDescriptor = scope.Own(Send(Send(objc_getClass("MTLDepthStencilDescriptor"), Selector("alloc")), Selector("init")));
         SendInteger(depthDescriptor, Selector("setDepthCompareFunction:"), 7); // MTLCompareFunctionAlways
         SendVoidBool(depthDescriptor, Selector("setDepthWriteEnabled:"), true);
-        var depthState = Send(Device.Value, Selector("newDepthStencilStateWithDescriptor:"), depthDescriptor);
+        var depthState = scope.Own(Send(Device.Value, Selector("newDepthStencilStateWithDescriptor:"), depthDescriptor));
 
-        var color = CreateRenderTarget(width, height, pixelFormat: pixelFormat);
-        var textureDescriptor = Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init"));
+        var color = scope.Own(CreateRenderTarget(width, height, pixelFormat: pixelFormat));
+        var textureDescriptor = scope.Own(Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init")));
         SendInteger(textureDescriptor, Selector("setPixelFormat:"), Depth32FloatPixelFormat);
         SendInteger(textureDescriptor, Selector("setTextureType:"), 2); // MTLTextureType2D
         SendInteger(textureDescriptor, Selector("setWidth:"), width);
         SendInteger(textureDescriptor, Selector("setHeight:"), height);
         SendInteger(textureDescriptor, Selector("setStorageMode:"), 2); // Private
         SendInteger(textureDescriptor, Selector("setUsage:"), 4); // RenderTarget
-        var depth = Send(Device.Value, Selector("newTextureWithDescriptor:"), textureDescriptor);
+        var depth = scope.Own(Send(Device.Value, Selector("newTextureWithDescriptor:"), textureDescriptor));
         if (color == 0 || depth == 0 || depthState == 0)
         {
             error = "failed to create the render targets";
@@ -108,7 +109,7 @@ internal static partial class MetalNative
         SendInteger(depthAttachment, Selector("setStoreAction:"), 1);
         SendVoidDouble(depthAttachment, Selector("setClearDepth:"), clearDepth);
 
-        var queue = Send(Device.Value, Selector("newCommandQueue"));
+        var queue = SharedQueue.Value;
         var commandBuffer = Send(queue, Selector("commandBuffer"));
         var encoder = Send(commandBuffer, Selector("renderCommandEncoderWithDescriptor:"), pass);
         if (encoder == 0)
@@ -122,20 +123,20 @@ internal static partial class MetalNative
         foreach (var (bytes, index) in vertexBuffers)
         {
             SendSetBuffer(encoder, Selector("setVertexBuffer:offset:atIndex:"),
-                SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes), 0, index);
+                scope.Own(SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes)), 0, index);
         }
 
         foreach (var (bytes, index) in fragmentBuffers)
         {
             SendSetBuffer(encoder, Selector("setFragmentBuffer:offset:atIndex:"),
-                SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes), 0, index);
+                scope.Own(SharedBuffer(bytes.Length == 0 ? new byte[4] : bytes)), 0, index);
         }
 
         SendDrawPrimitives(encoder, Selector("drawPrimitives:vertexStart:vertexCount:"), 3, 0, vertexCount);
         SendVoid(encoder, Selector("endEncoding"));
 
         var rowBytes = (nuint)(width * sizeof(float));
-        var readback = SendNewBuffer(Device.Value, Selector("newBufferWithLength:options:"), rowBytes * height, 0);
+        var readback = scope.Own(SendNewBuffer(Device.Value, Selector("newBufferWithLength:options:"), rowBytes * height, 0));
         var blit = Send(commandBuffer, Selector("blitCommandEncoder"));
         SendCopyTextureToBuffer(
             blit,

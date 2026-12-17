@@ -147,8 +147,8 @@ public sealed class Gen5MslPartialLanesTests(ITestOutputHelper output)
         Assert.Contains("sharpemu_guest_exec >> ", on, StringComparison.Ordinal);
         if (SkipWithoutMetalDevice("the permlane16 compile")) return;
 
-        Assert.True(MetalNative.TryCompileLibrary(on + VertexSource, out _, out var error), $"{error}\n{on}");
-        Assert.True(MetalNative.TryCompileLibrary(off + VertexSource, out _, out error), error);
+        Assert.True(MetalNative.CompilesOnDevice(on + VertexSource, out var error), $"{error}\n{on}");
+        Assert.True(MetalNative.CompilesOnDevice(off + VertexSource, out error), error);
     }
 
     private static uint Value(uint lane) => (3 * lane) + 7;

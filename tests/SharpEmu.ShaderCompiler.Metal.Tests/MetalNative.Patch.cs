@@ -39,18 +39,19 @@ internal static partial class MetalNative
         out float[] pixels,
         out string error)
     {
+        using var scope = new ObjCScope();
         pixels = [];
         error = string.Empty;
 
-        var vertexFunction = Send(library, Selector("newFunctionWithName:"), NsString(Gen5MslRectangleList.EntryPoint));
-        var fragmentFunction = Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint));
+        var vertexFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(Gen5MslRectangleList.EntryPoint)));
+        var fragmentFunction = scope.Own(Send(library, Selector("newFunctionWithName:"), NsString(fragmentEntryPoint)));
         if (vertexFunction == 0 || fragmentFunction == 0)
         {
             error = $"entry points '{Gen5MslRectangleList.EntryPoint}'/'{fragmentEntryPoint}' not both found in the library";
             return false;
         }
 
-        var descriptor = Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init"));
+        var descriptor = scope.Own(Send(Send(objc_getClass("MTLRenderPipelineDescriptor"), Selector("alloc")), Selector("init")));
         SendVoid(descriptor, Selector("setVertexFunction:"), vertexFunction);
         SendVoid(descriptor, Selector("setFragmentFunction:"), fragmentFunction);
         var attachment = SendIndexed(Send(descriptor, Selector("colorAttachments")), Selector("objectAtIndexedSubscript:"), 0);
@@ -61,7 +62,7 @@ internal static partial class MetalNative
         SendInteger(descriptor, Selector("setTessellationControlPointIndexType:"), indices is null ? 0u : 1u); // None / UInt16
         if (positions is not null)
         {
-            var vertexDescriptor = Send(Send(objc_getClass("MTLVertexDescriptor"), Selector("alloc")), Selector("init"));
+            var vertexDescriptor = scope.Own(Send(Send(objc_getClass("MTLVertexDescriptor"), Selector("alloc")), Selector("init")));
             var attribute = SendIndexed(Send(vertexDescriptor, Selector("attributes")), Selector("objectAtIndexedSubscript:"), 0);
             SendInteger(attribute, Selector("setFormat:"), 29); // MTLVertexFormatFloat2
             SendInteger(attribute, Selector("setOffset:"), 0);
@@ -73,21 +74,21 @@ internal static partial class MetalNative
         }
 
         nint nsError = 0;
-        var pipeline = Send(Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError);
+        var pipeline = scope.Own(Send(Device.Value, Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref nsError));
         if (pipeline == 0)
         {
             error = $"render pipeline creation failed: {DescribeError(nsError)}";
             return false;
         }
 
-        var textureDescriptor = Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init"));
+        var textureDescriptor = scope.Own(Send(Send(objc_getClass("MTLTextureDescriptor"), Selector("alloc")), Selector("init")));
         SendInteger(textureDescriptor, Selector("setPixelFormat:"), ColorPixelFormat);
         SendInteger(textureDescriptor, Selector("setTextureType:"), 2); // MTLTextureType2D
         SendInteger(textureDescriptor, Selector("setWidth:"), width);
         SendInteger(textureDescriptor, Selector("setHeight:"), height);
         SendInteger(textureDescriptor, Selector("setStorageMode:"), 0); // Shared, for readback
         SendInteger(textureDescriptor, Selector("setUsage:"), 5); // RenderTarget | ShaderRead
-        var target = Send(Device.Value, Selector("newTextureWithDescriptor:"), textureDescriptor);
+        var target = scope.Own(Send(Device.Value, Selector("newTextureWithDescriptor:"), textureDescriptor));
         if (target == 0)
         {
             error = "failed to create the render target";
@@ -101,7 +102,7 @@ internal static partial class MetalNative
         SendInteger(passAttachment, Selector("setStoreAction:"), 1); // MTLStoreActionStore
         SendClearColor(passAttachment, Selector("setClearColor:"), default);
 
-        var queue = Send(Device.Value, Selector("newCommandQueue"));
+        var queue = SharedQueue.Value;
         var commandBuffer = Send(queue, Selector("commandBuffer"));
         var encoder = Send(commandBuffer, Selector("renderCommandEncoderWithDescriptor:"), pass);
         if (encoder == 0)
@@ -112,12 +113,12 @@ internal static partial class MetalNative
 
         var setVertexBuffer = Selector("setVertexBuffer:offset:atIndex:");
         SendVoid(encoder, Selector("setRenderPipelineState:"), pipeline);
-        SendSetBuffer(encoder, setVertexBuffer, SharedBuffer(new byte[Math.Max(resourceBytes, 16u)]), 0, 0);
+        SendSetBuffer(encoder, setVertexBuffer, scope.Own(SharedBuffer(new byte[Math.Max(resourceBytes, 16u)])), 0, 0);
         if (positions is not null)
         {
             var positionBytes = new byte[positions.Length * sizeof(float)];
             Buffer.BlockCopy(positions, 0, positionBytes, 0, positionBytes.Length);
-            SendSetBuffer(encoder, setVertexBuffer, SharedBuffer(positionBytes), 0, 2);
+            SendSetBuffer(encoder, setVertexBuffer, scope.Own(SharedBuffer(positionBytes)), 0, 2);
         }
 
         // Gen5RectDraw: vertex_base, vertex_offset, index_type, first_index, base_vertex.
@@ -125,14 +126,14 @@ internal static partial class MetalNative
         BitConverter.TryWriteBytes(drawBlock.AsSpan(0), indices is null ? vertexBase : 0u);
         BitConverter.TryWriteBytes(drawBlock.AsSpan(8), indices is null ? 0u : 1u);
         BitConverter.TryWriteBytes(drawBlock.AsSpan(16), indices is null ? vertexBase : 0u);
-        SendSetBuffer(encoder, setVertexBuffer, SharedBuffer(drawBlock), 0, Gen5MslRectangleList.DrawInfoBufferIndex);
+        SendSetBuffer(encoder, setVertexBuffer, scope.Own(SharedBuffer(drawBlock)), 0, Gen5MslRectangleList.DrawInfoBufferIndex);
         var indexBytes = new byte[Math.Max(((indices?.Length ?? 0) * sizeof(ushort) + 3) & ~3, 16)];
         if (indices is not null)
         {
             Buffer.BlockCopy(indices, 0, indexBytes, 0, indices.Length * sizeof(ushort));
         }
 
-        var indexBuffer = SharedBuffer(indexBytes);
+        var indexBuffer = scope.Own(SharedBuffer(indexBytes));
         SendSetBuffer(encoder, setVertexBuffer, indexBuffer, 0, Gen5MslRectangleList.IndexBufferIndex);
 
         // MTLQuadTessellationFactorsHalf, every factor 1.0.
@@ -142,7 +143,7 @@ internal static partial class MetalNative
             BitConverter.TryWriteBytes(factors.AsSpan(index), (ushort)0x3C00);
         }
 
-        SendSetBuffer(encoder, Selector("setTessellationFactorBuffer:offset:instanceStride:"), SharedBuffer(factors), 0, 0);
+        SendSetBuffer(encoder, Selector("setTessellationFactorBuffer:offset:instanceStride:"), scope.Own(SharedBuffer(factors)), 0, 0);
         if (indices is null)
         {
             SendDrawPatches(encoder, Selector(

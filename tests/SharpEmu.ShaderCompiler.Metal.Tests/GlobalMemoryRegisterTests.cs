@@ -145,7 +145,7 @@ public sealed class GlobalMemoryRegisterTests
     {
         var source = Compile(opcode, returnsValue);
         if (MetalNative.IsAvailable)
-            Assert.True(MetalNative.TryCompileLibrary(source, out _, out var error), error);
+            Assert.True(MetalNative.CompilesOnDevice(source, out var error), error);
         return source;
     }
 }
