@@ -49,7 +49,7 @@ internal static class VulkanBackendPerfReports
         TakeGuestReadbackReport();
 
     private static string TakeDirectReadReport() =>
-        FormattableString.Invariant($"promoted={GuestBufferCache.Promotions.Take()}/{GuestBufferCache.PromotedBufferBytes.Take()},mapped_at_create:{GuestBufferCache.MappedCreations.Take()},budget_full:{GuestBufferCache.PromotionsBudgetFull.Take()},live_bytes:{Interlocked.Read(ref GuestBufferCache.PromotedLiveBytes)}");
+        FormattableString.Invariant($"promoted={GuestBufferCache.Promotions.Take()}/{GuestBufferCache.PromotedBufferBytes.Take()},mapped_at_create:{GuestBufferCache.MappedCreations.Take()},budget_full:{GuestBufferCache.PromotionsBudgetFull.Take()},live_bytes:{Interlocked.Read(ref GuestBufferCache.PromotedLiveBytes)},arena_bound:{SparseGuestArena.BoundBytes}");
 
     private static string TakeGuestReadbackReport()
     {

@@ -45,6 +45,9 @@ public static class SaveDataDialogExports
 
     // SceSaveDataDialogMode.
     private const int ModeList = 1;
+    private const int ModeUserMessage = 2;
+    private const int ModeSystemMessage = 3;
+    private const int SystemMessageProgress = 5;
     private const int DispTypeSave = 1;
     private const int DispTypeLoad = 2;
     private const int DispTypeDelete = 3;

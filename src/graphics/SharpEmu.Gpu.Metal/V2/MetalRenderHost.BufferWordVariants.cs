@@ -81,7 +81,9 @@ internal sealed partial class MetalRenderHost
         $"runtime_image_swizzle={(RuntimeImageSwizzle.Enabled ? 1 : 0)}," +
         $"pixel_subgroup_arithmetic={(PixelSubgroupArithmeticRequested ? 1 : 0)}" +
         // ShaderCompileRequest.GraphicsPartialSubgroupLanes takes its default from this variable.
-        (Environment.GetEnvironmentVariable("SHARPEMU_GRAPHICS_PARTIAL_LANES") == "1" ? ",graphics_partial_lanes=1" : "");
+        (Environment.GetEnvironmentVariable("SHARPEMU_GRAPHICS_PARTIAL_LANES") == "1" ? ",graphics_partial_lanes=1" : "") +
+        // Every SHARPEMU_ switch the MSL translator reads: the shared translation cache keys only its own list.
+        "," + SharpEmu.ShaderCompiler.Metal.Gen5MslTranslationSwitches.Stamp();
 
     /// <summary>Variants one pipeline entry keeps; a draw of another layout past them draws generic.</summary>
     internal const int MaxBufferWordVariantsPerPipeline = 16;
@@ -1222,18 +1224,19 @@ internal sealed partial class MetalRenderHost
         variants.Count = 0;
     }
 
-    // Before the pipelines are released at disposal: the builders finish what they hold.
-    private void StopBufferWordBuilders()
+    // Before the pipelines are released at disposal: the builders finish what they hold. Whether every builder
+    // ended: one left running still reads the pipeline entries and module functions it builds from.
+    private bool StopBufferWordBuilders()
     {
         _bufferWordStopping = true;
         _bufferWordQueue.CompleteAdding();
+        var ended = true;
         foreach (var builder in _bufferWordBuilders ?? [])
         {
-            if (!builder.IsCurrentThread)
-            {
-                builder.Join(TimeSpan.FromSeconds(30));
-            }
+            ended &= !builder.IsCurrentThread && builder.JoinOrReport(TimeSpan.FromSeconds(30));
         }
+
+        return ended;
     }
 
     // The PERF line's view: variants built, queued or compiling, and refused at a module's cap

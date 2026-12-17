@@ -200,15 +200,15 @@ public sealed class OverlayRendererTests(ITestOutputHelper output)
 
         const int runs = 120;
         var times = new double[runs];
-        var bytesBefore = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < runs; i++)
+        var bytes = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var t = Stopwatch.GetTimestamp();
-            host.RenderOnce(w, h, 2.0);
-            times[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
-        }
-
-        var bytes = GC.GetAllocatedBytesForCurrentThread() - bytesBefore;
+            for (var i = 0; i < runs; i++)
+            {
+                var t = Stopwatch.GetTimestamp();
+                host.RenderOnce(w, h, 2.0);
+                times[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+            }
+        });
         Array.Sort(times);
         var median = times[runs / 2];
         output.WriteLine($"Full debug {w}x{h} @2x: median {median:F2} ms, p10 {times[runs / 10]:F2} ms, worst {times[^1]:F2} ms, {bytes / (double)runs:F0} B per redraw");

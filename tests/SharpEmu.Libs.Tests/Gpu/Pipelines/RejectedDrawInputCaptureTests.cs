@@ -149,7 +149,7 @@ public sealed class RejectedDrawInputCaptureTests
             Environment.SetEnvironmentVariable("SHARPEMU_SHADER_SPIRV_DUMP_DIR", fixture.Directory);
             var context = new CpuContext(fixture.Memory, Generation.Gen5);
             var host = new FakePipelineHost(fixture.Memory);
-            var registry = new ShaderHeaderRegistry(context, _ => 0, _ => null);
+            var registry = new ShaderHeaderRegistry(context, _ => null, _ => null);
             var cache = new ShaderPipelineCache(context, host, new FakeShaderCompiler(), registry);
             var draw = Indexed(3, 0);
             // A missing original code header stays rejected. Input diagnostics

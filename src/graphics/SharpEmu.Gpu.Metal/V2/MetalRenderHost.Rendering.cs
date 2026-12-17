@@ -602,6 +602,7 @@ internal sealed partial class MetalRenderHost
             state.ColorAttachmentCount != _renderingState.ColorAttachmentCount ||
             state.Width != _renderingState.Width || state.Height != _renderingState.Height ||
             state.Layers != _renderingState.Layers || state.Samples != _renderingState.Samples ||
+            state.SubstitutedColorSamples != _renderingState.SubstitutedColorSamples ||
             _attachmentCount != _passAttachmentCount)
         {
             return false;
@@ -662,7 +663,8 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            var discard = hasNext
+            // A mixed-sample pass's attachments are temporaries the pass's end still reads.
+            var discard = MixedColorActive ? false : hasNext
                 ? NextPassClearsColorAttachment(in next, index)
                 : index < MaxColorAttachments && NotedClearCoversAttachment(
                     _passTextures[index],
@@ -988,13 +990,15 @@ internal sealed partial class MetalRenderHost
 
         // A draw into the set a union pass was opened for, before any into the larger set,
         // continues it as it would have continued that set's own pass (MetalRenderHost.UnionPass.cs).
-        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && scratchMask == 0 &&
+        // A pass drawn through mixed-sample colour temporaries (MetalRenderHost.MixedSampleColor.cs) is never joined.
+        var mixedColor = state.SubstitutedColorSamples != 0 || (_renderingActive && _renderingState.SubstitutedColorSamples != 0);
+        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && scratchMask == 0 && !mixedColor &&
             _passScratchMask == 0 && !_imageCache.HasDeferredRefreshes && ContinueUnionPass(in state, upcoming))
         {
             return;
         }
 
-        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 &&
+        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && !mixedColor &&
             scratchMask == 0 && _passScratchMask == 0 &&
             !_imageCache.HasDeferredRefreshes && (TryJoinDepthOnly(in state, upcoming) || TryJoinColorSubset(in state, upcoming)))
         {
@@ -1052,7 +1056,10 @@ internal sealed partial class MetalRenderHost
         // A pass whose set was last followed by a larger one opens with the larger one
         // (MetalRenderHost.UnionPass.cs); the draw is drawn with a variant that leaves the extra
         // attachments alone, and the arrays describe them while the pass is made.
-        var union = PlanUnionPass(in state, upcoming, scratchMask, launch is not null, out var unionState, out var unionVariant);
+        RenderingState unionState = default;
+        MetalPipelineEntry? unionVariant = null;
+        var union = state.SubstitutedColorSamples != 0 ? null
+            : PlanUnionPass(in state, upcoming, scratchMask, launch is not null, out unionState, out unionVariant);
         var ownAttachments = (int)state.ColorAttachmentCount;
         var opening = state;
         if (union is not null)
@@ -1080,6 +1087,11 @@ internal sealed partial class MetalRenderHost
                 attachedDepth.HasDepth && attachedDepth.DepthClear, attachedDepth.HasStencil && attachedDepth.StencilClear,
                 ref depthLevel, ref depthSlice)
             : 0;
+        if (opening.SubstitutedColorSamples != 0)
+        {
+            BeginMixedColor(commandBuffer, in opening);
+        }
+
         var descriptor = MetalNative.Send(
             MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
             MetalNative.Selector("init"));
@@ -1140,6 +1152,16 @@ internal sealed partial class MetalRenderHost
                         slot,
                         SelSetClearColor,
                         attachment.IsClear ? ClearColorOf(in attachment) : _overrideClearColor[index]);
+                }
+
+                if (MixedColorActive)
+                {
+                    // Drawn into the temporary, which holds the real texel (cleared first) in every sample.
+                    MetalNative.SendVoid(slot, SelSetTexture, _mixedColorTemporary[index]);
+                    MetalV2Native.SendVoidValue(slot, SelSetLevel, 0);
+                    MetalV2Native.SendVoidValue(slot, SelSetSlice, 0);
+                    MetalV2Native.SendVoidValue(slot, SelSetDepthPlane, 0);
+                    MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionLoad);
                 }
             }
 
@@ -1395,6 +1417,7 @@ internal sealed partial class MetalRenderHost
             PassProfileClose();
         }
 
+        FinishMixedColor();
         FinishMixedDepth();
         FinishUnionPass();
         _renderingActive = false;
@@ -1603,7 +1626,36 @@ internal sealed partial class MetalRenderHost
         _indexType = MetalV2Formats.IndexType(type);
     }
 
-    public void SetDynamicState(in DynamicDrawState state) => _dynamicState = state;
+    public void SetDynamicState(in DynamicDrawState state)
+    {
+        _dynamicState = state;
+        if (DepthClampIsUnhonoured(in state, _renderingState.DepthFormat))
+        {
+            Interlocked.Increment(ref _unhonouredDepthClamps);
+            MetalV2Diagnostics.WarnOnce(
+                "depth-clamp-outside-unit",
+                $"Metal clamps fragment depth to [0, 1]; a draw on a float depth target asks for depth clamped to " +
+                $"[{state.DepthClampMin}, {state.DepthClampMax}] (viewport depth {state.ViewportMinDepth}..{state.ViewportMaxDepth}): " +
+                "fragment depth outside [0, 1] is clamped to it instead; counted in unhonoured_depth_clamps.");
+        }
+    }
+
+    /// <summary>
+    /// Whether Metal cannot honour the draw's depth clamp (upstream b72ec2421: PA_SC_VPORT_ZMIN/ZMAX, or none under
+    /// DB_RENDER_OVERRIDE2.DISABLE_VIEWPORT_CLAMP). The shared host transform puts the guest's depth on the host viewport
+    /// range, which is the clamp range intersected with [0, 1], and Metal clamps there. Measured on Apple silicon (M4):
+    /// Metal clamps rasterised and shader-written fragment depth to [0, 1] whatever the viewport's znear/zfar, clamps a
+    /// clear depth to [0, 1], and drops the sign of a stored float depth when a render pass loads it, so no Metal state
+    /// keeps a depth outside [0, 1]. A unorm target cannot hold one either (the DB saturates it), so the clamp is exact
+    /// there and for any clamp inside [0, 1]; only a float target with a clamp reaching outside [0, 1] can differ.
+    /// </summary>
+    internal static bool DepthClampIsUnhonoured(in DynamicDrawState state, GpuFormat depthFormat) =>
+        depthFormat is GpuFormat.D32Sfloat or GpuFormat.D32SfloatS8Uint &&
+        (state.DepthClampMin < 0f || state.DepthClampMax > 1f);
+
+    private static long _unhonouredDepthClamps;
+
+    internal static long UnhonouredDepthClamps => Interlocked.Read(ref _unhonouredDepthClamps);
 
     public void BindPipeline(GpuBindPoint bindPoint, in PipelineHandle pipeline)
     {
@@ -1666,6 +1718,11 @@ internal sealed partial class MetalRenderHost
             // The same entry, another layout: its variant (or the generic state) in place of the last.
             MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, renderState);
             _boundRenderState = renderState;
+        }
+
+        if (entry.PointForm)
+        {
+            BindPointState(in _dynamicState);
         }
 
         // Encoder state survives between draws, so only what changed is sent. A draw
@@ -1943,6 +2000,14 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        if (RewritesDraw(entry) &&
+            DrawRewritten(entry, indexed: false, vertexCount, instanceCount, firstVertex, 0, firstInstance))
+        {
+            CountDraw(started);
+            ProfileWork(entry, "draw-rewritten", WorkShape.Vertices(vertexCount, instanceCount));
+            return;
+        }
+
         var passes = FacePassCount(entry);
         for (var pass = 0; pass < passes; pass++)
         {
@@ -2000,6 +2065,14 @@ internal sealed partial class MetalRenderHost
             DrawRectangles(entry, indexCount, instanceCount, firstInstance, indexed: true, 0, firstIndex, vertexOffset);
             CountDraw(started);
             ProfileWork(entry, "draw-indexed-rectangles", WorkShape.Indices(indexCount, instanceCount));
+            return;
+        }
+
+        if (RewritesDraw(entry) &&
+            DrawRewritten(entry, indexed: true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance))
+        {
+            CountDraw(started);
+            ProfileWork(entry, "draw-indexed-rewritten", WorkShape.Indices(indexCount, instanceCount));
             return;
         }
 
@@ -2062,6 +2135,11 @@ internal sealed partial class MetalRenderHost
             CountDraw(started);
             ProfileWork(entry, "draw-rectangles-indirect", "indirect");
             return;
+        }
+
+        if (RewritesDraw(entry))
+        {
+            NoteUnrewrittenIndirectDraw(entry);
         }
 
         var passes = FacePassCount(entry);
@@ -2190,6 +2268,11 @@ internal sealed partial class MetalRenderHost
             CountDraw(started);
             ProfileWork(entry, "draw-indexed-rect-indirect", "indirect");
             return;
+        }
+
+        if (RewritesDraw(entry))
+        {
+            NoteUnrewrittenIndirectDraw(entry);
         }
 
         if (MetalV2Diagnostics.ForcedIndirectInstances(entry.VertexHash) is { } forced && TryForceIndirectDraw(entry, forced))
@@ -2343,6 +2426,7 @@ internal sealed partial class MetalRenderHost
     public bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical)
     {
         using var overlapOp = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Op(dispatch: true);
+        OrderAfterCompletionStores(argumentsAddress, 3 * sizeof(uint));
         var range = _guestMemory.Resolve(argumentsAddress, 3 * sizeof(uint));
         if (!range.IsValid)
         {

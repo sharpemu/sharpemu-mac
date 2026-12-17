@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Libs.Network;
 
@@ -310,7 +311,10 @@ public static partial class NetExports
         var flags = unchecked((uint)ctx[CpuRegister.Rcx]);
         var addressAddress = withAddress ? ctx[CpuRegister.R8] : 0;
         var addressLength = withAddress ? unchecked((int)ctx[CpuRegister.R9]) : 0;
-        if (!_sockets.TryGetValue(id, out var socket))
+        // A socket the title created through libkernel's socket() is a valid sceNet
+        // descriptor too (upstream #1210).
+        if (!_sockets.TryGetValue(id, out var socket) &&
+            (KernelSocketCompatExports.FindHostSocket(id, out socket) != 0 || socket is null))
         {
             return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
         }
@@ -351,6 +355,11 @@ public static partial class NetExports
                 : socket.SendTo(payload, SocketFlags.None, destination);
             TraceNet("socket.send", id, requested, unchecked((ulong)sent), 0);
             return ctx.SetReturn(sent);
+        }
+        catch (SocketException exception) when (exception.SocketErrorCode == SocketError.TimedOut)
+        {
+            // SO_SNDTIMEO expiring reports EWOULDBLOCK, like the receive path.
+            return SetNetError(ctx, NetErrorWouldBlock, NetErrnoWouldBlock);
         }
         catch (SocketException exception)
         {

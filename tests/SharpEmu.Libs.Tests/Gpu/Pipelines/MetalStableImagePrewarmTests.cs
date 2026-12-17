@@ -218,6 +218,38 @@ public sealed class MetalStableImagePrewarmTests : IDisposable
         Assert.Empty(other.Requests);
     }
 
+    // The Metal compute prewarm asks with the threadgroup memory the live Metal host answers (32 KB, not the shared
+    // 48 KB offline default): every request field is in the translation cache key, so another value misses the session's.
+    [Fact]
+    public void TheMetalComputePrewarmRequestCarriesMetalsSharedMemoryLimit()
+    {
+        using (var list = ShaderPrewarmList.Open(_directory))
+        {
+            Assert.NotNull(list);
+            var guest = new PipelineTestGuest(Msl);
+            guest.Host.ShaderPrewarm = list;
+            guest.Host.ComputeImageDescriptorLimits = MetalLimits;
+            guest.Host.GraphicsImageDescriptorLimits = MetalLimits;
+            guest.RegisterProgram(CodeAddress, HeaderAddress, ImageBindingTestProgram.Code());
+            ImageBindingTestProgram.WriteDescriptors(guest, BufferAddress, ImageBindingTestProgram.Partitions[0]);
+            var cursor = 0u;
+            guest.Programs.GetOrCompile(guest.Source(CodeAddress, ShaderStage.Compute,
+                    [unchecked((uint)BufferAddress), (uint)(BufferAddress >> 32)]),
+                PipelineTestGuest.ComputeOptions(), ref cursor, out _);
+        }
+
+        using var reloaded = ShaderPrewarmList.Open(_directory);
+        Assert.NotNull(reloaded);
+        var (record, code) = Assert.Single(reloaded.LoadedComputes());
+        var compiler = new FakeShaderCompiler(Msl);
+        Assert.True(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, compiler, MetalLimits, out _, out var error), error);
+        var request = Assert.Single(compiler.Requests);
+        Assert.Equal(SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.MaxComputeSharedMemoryBytes, request.MaxComputeSharedMemoryBytes);
+        Assert.Equal(32768u, request.MaxComputeSharedMemoryBytes);
+        Assert.False(request.SubgroupVotesAsBallots);
+        Assert.False(request.ShaderRoundingModeRteFloat32Supported);
+    }
+
     // The Metal compute prewarm (MetalShaderPrewarm.TryCompileCompute, then NoteComputeRefusal) counts a record made under
     // the other image binding policy as stale beside graphics_stale, never as a failure, and translates nothing for it.
     [Theory]

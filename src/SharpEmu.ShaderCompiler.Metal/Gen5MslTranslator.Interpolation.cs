@@ -48,6 +48,104 @@ public static partial class Gen5MslTranslator
         private ILookup<uint, Gen5InterpolationRewrite>? _interpolationRewrites;
         private string? _manualInterpolationFailure;
 
+        // Set when a last-provoking-vertex draw reads a flat slot in a way this translator, like upstream's, cannot give.
+        private string? _provokingVertexLastFailure;
+
+        private bool IsFlatShadedSlot(uint attribute) => (PixelInputControl(attribute) & 0x400u) != 0;
+
+        private bool IsCustomInterpolated(uint attribute) =>
+            attribute < 32 && (_request.PixelCustomInterpolationMask & (1u << (int)attribute)) != 0;
+
+        // Upstream Gen5SpirvTranslator.Interpolation.cs:70: with last-vertex flat shading the guest's P10 (V_INTERP_MOV
+        // selector 0) of a FLAT_SHADE slot that is neither custom nor packed holds the flat value, so it reads the native
+        // flat input and needs no vertex values. The host draws such a pipeline with each primitive rotated so that the
+        // guest's last vertex is Metal's (first) provoking one (MetalPrimitiveRewrite.LastProvoking), which is the value
+        // a flat input then holds.
+        private bool IsLastVertexFlatMove(Gen5ShaderInstruction instruction, Gen5InterpolationControl control) =>
+            _request.PixelProvokingVertexLast && instruction.Opcode == "VInterpMovF32" && control.Parameter == 0 &&
+            IsFlatShadedSlot(control.Attribute) && !IsCustomInterpolated(control.Attribute) &&
+            !IsPackedPixelAttribute(control.Attribute);
+
+        // Upstream's refusal (Interpolation.cs:81, Gen5SpirvTranslator.cs:1139): in last provoking vertex mode a flat slot
+        // read through its vertices (any other V_INTERP_MOV, a packed slot, an f16 form with per-vertex inputs) or sharing
+        // a per-vertex slot's input has no defined per-vertex value order, so the shader is refused rather than given the
+        // first vertex's values.
+        private string? ProvokingVertexLastFailure()
+        {
+            if (!_request.PixelProvokingVertexLast)
+            {
+                return null;
+            }
+
+            var perVertexHost = _request.SupportsPerVertexPixelInputs || PerVertexInputsFromPrimitive;
+            var instructions = _request.Program.Instructions;
+            for (var index = 0; index < instructions.Count; index++)
+            {
+                var instruction = instructions[index];
+                if (instruction.Control is not Gen5InterpolationControl control || !IsFlatShadedSlot(control.Attribute))
+                {
+                    continue;
+                }
+
+                // Upstream's liveFirst (Interpolation.cs:76-82): a custom-interpolated flat slot's V_INTERP_P1 whose
+                // result is observed before a V_INTERP_P2 completes it reads the slot's vertices.
+                if ((instruction.Opcode == "VInterpMovF32" && !IsLastVertexFlatMove(instruction, control)) ||
+                    (instruction.Opcode == "VInterpP1F32" && IsCustomInterpolated(control.Attribute) &&
+                        FirstPhaseNeedsVertices(index, control)) ||
+                    IsPackedPixelAttribute(control.Attribute) ||
+                    (IsHalfInterpolation(instruction.Opcode) && perVertexHost))
+                {
+                    return $"{instruction.Opcode} requires unsupported explicit per-vertex reads of flat attribute " +
+                        $"{control.Attribute} in last provoking vertex mode";
+                }
+            }
+
+            foreach (var (attribute, _) in _perVertexSourcedAttributes)
+            {
+                if (IsFlatShadedSlot(attribute))
+                {
+                    return $"Flat attribute {attribute} shares a per-vertex input in last provoking vertex mode";
+                }
+            }
+
+            return null;
+        }
+
+        // Upstream FirstPhaseNeedsVertices: whether the V_INTERP_P1 at index is observed on its own, i.e. its result is
+        // read (or the program cannot be followed) before a V_INTERP_P2 of the same slot overwrites it as the pair's end.
+        private bool FirstPhaseNeedsVertices(int index, Gen5InterpolationControl control)
+        {
+            var instructions = _request.Program.Instructions;
+            if (instructions[index].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } first, ..])
+            {
+                return true;
+            }
+
+            var register = first.Value;
+            for (var next = index + 1; next < instructions.Count; next++)
+            {
+                var instruction = instructions[next];
+                if (instruction.Opcode == "SEndpgm")
+                {
+                    return false;
+                }
+
+                if (instruction.Opcode == "VInterpP2F32" && instruction.Control == control &&
+                    instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister } destination, ..] &&
+                    destination.Value == register && instruction.Sources[0] != Gen5Operand.Vector(register))
+                {
+                    return false;
+                }
+
+                if (!Ir.Gen5VectorObservationAnalysis.PreservesUnreadVector(instruction, register))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private bool IsManuallyInterpolated(uint attribute) =>
             _manualInterpolation is { } plan && attribute < 32 && (plan.Attributes & (1u << (int)attribute)) != 0;
 
@@ -264,16 +362,32 @@ public static partial class Gen5MslTranslator
 
                 // An integer input is flat in Metal; a packed slot that is not flat refuses to interpolate it
                 // (TryEmitInterpolation), so its bits are never weighted.
-                var qualifier = (PixelInputControl(attribute) & 0x400u) != 0 ||
-                    _flatParameterAttributes.Contains(attribute) || IsPackedPixelAttribute(attribute)
+                var flatInput = (PixelInputControl(attribute) & 0x400u) != 0 ||
+                    _flatParameterAttributes.Contains(attribute) || IsPackedPixelAttribute(attribute);
+                if (!flatInput && SampleZeroInterpolant(InterpolationBit(attribute)) is { } sampleZero)
+                {
+                    // Read at sample 0's programmed location (PixelSampleZero) through interpolate_at_offset.
+                    source.AppendLine($"    {sampleZero} attr{attribute} [[user(locn{locations[index]})]];");
+                    continue;
+                }
+
+                var qualifier = flatInput
                     ? ", flat"
-                    : InterpolationQualifier(attribute) is { } mode ? $", {mode}" : string.Empty;
+                    : HostBarycentricQualifier(InterpolationBit(attribute)) is { } mode ? $", {mode}" : string.Empty;
                 source.AppendLine($"    {PixelInputType(attribute)} attr{attribute} [[user(locn{locations[index]}){qualifier}]];");
             }
 
             foreach (var interpolant in _manualInterpolation?.Interpolants ?? [])
             {
-                var mode = BarycentricQualifier((int)interpolant.Barycentric) is { } qualifier ? $", {qualifier}" : string.Empty;
+                var field = InterpolantField(interpolant.Location, interpolant.Kind);
+                if (SampleZeroInterpolant((int)interpolant.Barycentric) is { } sampleZero)
+                {
+                    source.AppendLine(
+                        $"    {sampleZero} {field} [[user({InterpolantName(interpolant.Location, interpolant.Kind)})]];");
+                    continue;
+                }
+
+                var mode = HostBarycentricQualifier((int)interpolant.Barycentric) is { } qualifier ? $", {qualifier}" : string.Empty;
                 source.AppendLine(
                     $"    float4 {InterpolantField(interpolant.Location, interpolant.Kind)} " +
                     $"[[user({InterpolantName(interpolant.Location, interpolant.Kind)}){mode}]];");
@@ -323,8 +437,11 @@ public static partial class Gen5MslTranslator
             source.AppendLine("    sharpemu_bary_persp /= dot(sharpemu_bary_persp, float3(1.0f));");
         }
 
-        private string PixelInputField(uint attribute) =>
-            $"sharpemu_in.attr{(_sharedPixelInputs.TryGetValue(attribute, out var owner) ? owner : attribute)}";
+        private string PixelInputField(uint attribute)
+        {
+            var owner = _sharedPixelInputs.TryGetValue(attribute, out var shared) ? shared : attribute;
+            return ReadsAttributeAtSampleZero(owner) ? $"{SampleZeroLocalPrefix}attr{owner}" : $"sharpemu_in.attr{owner}";
+        }
 
         private string PixelInputType(uint attribute) => IsPackedPixelAttribute(attribute) ? "uint4" : "float4";
 
@@ -360,9 +477,13 @@ public static partial class Gen5MslTranslator
             var value = VertexValue(field, 0, interpolation.Channel, packed);
             if (!flat)
             {
-                value = $"({value} * {PerspectiveBarycentricField}.x + " +
-                    $"{VertexValue(field, 1, interpolation.Channel, packed)} * {PerspectiveBarycentricField}.y + " +
-                    $"{VertexValue(field, 2, interpolation.Channel, packed)} * {PerspectiveBarycentricField}.z)";
+                // A slot at PERSP_SAMPLE reads sample 0's location when the draw asks for it (PixelSampleZero).
+                var barycentrics = InterpolationBit(interpolation.Attribute) == 0 && SampleZeroPerspectiveBarycentrics
+                    ? SampleZeroPerspectiveField
+                    : PerspectiveBarycentricField;
+                value = $"({value} * {barycentrics}.x + " +
+                    $"{VertexValue(field, 1, interpolation.Channel, packed)} * {barycentrics}.y + " +
+                    $"{VertexValue(field, 2, interpolation.Channel, packed)} * {barycentrics}.z)";
             }
 
             StoreVector(destination, AsUInt(value));
@@ -497,7 +618,8 @@ public static partial class Gen5MslTranslator
             _request.Program.Instructions.Any(instruction =>
                 instruction.Control is Gen5InterpolationControl control &&
                 control.Attribute == attribute &&
-                (instruction.Opcode == "VInterpMovF32" || IsHalfInterpolation(instruction.Opcode) ||
+                ((instruction.Opcode == "VInterpMovF32" && !IsLastVertexFlatMove(instruction, control)) ||
+                 IsHalfInterpolation(instruction.Opcode) ||
                  control.Modifiers is { } modifiers && ((modifiers.AbsoluteMask | modifiers.NegateMask) & 0x6u) != 0));
 
         // Source operand index (0: I/J, 1: S2) as a float with its VOP3 abs/neg, which count
@@ -544,9 +666,10 @@ public static partial class Gen5MslTranslator
         // I/J VGPR of its V_INTERP_P1/P2 is. SPI_PS_INPUT_ADDR lays those out in bit order
         // (PERSP_SAMPLE/CENTER/CENTROID two VGPRs each, PULL_MODEL three, LINEAR_SAMPLE/
         // CENTER/CENTROID two each). PERSP_SAMPLE and LINEAR_SAMPLE interpolate at the
-        // sample, which on a single-sample target is the pixel center. Null for the pixel
-        // center with perspective, Metal's default (and the pull model's).
-        private string? InterpolationQualifier(uint attribute)
+        // sample, which on a single-sample target is the pixel center, or at sample 0's
+        // programmed location with PixelSampleZero (Gen5MslTranslator.SampleZero.cs). The
+        // SPI_PS_INPUT_ADDR bit, or null when no P1/P2 of the slot reads a VGPR.
+        private int? FindInterpolationBit(uint attribute)
         {
             foreach (var instruction in _request.Program.Instructions)
             {
@@ -569,7 +692,7 @@ public static partial class Gen5MslTranslator
                     var count = bit == 3 ? 3u : 2u;
                     if (vgpr >= start && vgpr < start + count)
                     {
-                        return BarycentricQualifier(bit);
+                        return bit;
                     }
 
                     start += count;
@@ -633,7 +756,7 @@ public static partial class Gen5MslTranslator
 
             foreach (var rewrite in _interpolationRewrites[pc])
             {
-                var value = $"sharpemu_in.{InterpolantField(rewrite.Location, rewrite.Kind)}[{rewrite.Channel}]";
+                var value = $"{InterpolantInput(rewrite.Location, rewrite.Kind)}[{rewrite.Channel}]";
                 if (rewrite.Scale != 1f)
                 {
                     value = $"({value} * as_type<float>(0x{BitConverter.SingleToUInt32Bits(rewrite.Scale):X8}u))";
@@ -700,7 +823,13 @@ public static partial class Gen5MslTranslator
                 ];
             }
 
-            var field = bit < 4 ? PerspectiveBarycentricField : LinearBarycentricField;
+            var field = bit switch
+            {
+                0 when SampleZeroPerspectiveBarycentrics => SampleZeroPerspectiveField,
+                4 when SampleZeroLinearBarycentrics => SampleZeroLinearField,
+                < 4 => PerspectiveBarycentricField,
+                _ => LinearBarycentricField,
+            };
             return [$"{field}.y", $"{field}.z"];
         }
 

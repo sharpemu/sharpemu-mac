@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -57,6 +58,7 @@ public class ShaderProgramInfo
     public uint UserDataCount { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
+    internal bool PixelProvokingVertexLast { get; init; }
     // Four component bits per color target (MRT0 in the low nibble) the pixel program exports.
     public uint PixelColorExportMasks { get; init; } = uint.MaxValue;
     public int VertexOffsetScalarRegister { get; init; } = NoScalarRegister;
@@ -79,6 +81,7 @@ public class ShaderProgramInfo
     public bool HasBitwiseExclusiveOr { get; init; }
     public Pipelines.ConstantFill? ConstantFill { get; init; }
     public Pipelines.BoundedFill? BoundedFill { get; init; }
+    internal Pipelines.HtileMaskShader? HtileMaskShader { get; init; }
     public Pipelines.BoundedCopy? BoundedCopy { get; init; }
     public bool StoresUniformValues { get; init; }
     public BufferResourceInfo[] Buffers { get; init; } = [];
@@ -149,6 +152,8 @@ public class ShaderProgramInfo
 public sealed record LinkedCompileFallback(ulong CallerHash, long? RequestedGeneration, long ServedGeneration,
     string RequestedLibrary, string ServedLibrary, string Reason);
 
+internal sealed record TessellationBufferRanges(GuestSpan Factors, GuestSpan Indices, GuestSpan LocalData);
+
 // One shader stage bound to a draw or dispatch: its program, the resources it reads and its code base.
 public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, ResourceSnapshot Resources, ulong ShaderBase = 0)
 {
@@ -165,6 +170,8 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
     public MeshDrawParameters? MeshDraw { get; init; }
 
     public uint[]? TessellationData { get; init; }
+
+    internal TessellationBufferRanges? TessellationBuffers { get; init; }
 
     public void WriteTessellationData(Span<uint> shaderData)
     {
@@ -380,6 +387,7 @@ public readonly record struct GuestGeometryConfiguration
     public bool IeeeMode { get; init; }
     public uint ScratchDwords { get; init; }
     public uint LocalDataShareDwords { get; init; }
+    public uint? ExportRingItemSize { get; init; }
     public uint PositionExportControl { get; init; }
     public ClipSpaceTransform ClipSpace { get; init; }
     // The program is launched by the task stage (MeshTaskLaunch): it reads its draw parameters from the task payload.
@@ -413,6 +421,12 @@ public sealed class PixelInputInfo
     public byte[] TargetExportFormats { get => _targetExportFormats ??= new byte[TargetCount]; init => _targetExportFormats = value; }
     private byte[]? _targetExportFormats;
     public bool IeeeMode { get; set; }
+    // Whether the program reads an input whose value follows the order of the primitive's vertices: a flat, per-vertex or
+    // barycentric one (Gen5PixelInputMapping.ReadsVertexOrder). Set by the resolver for last-provoking draws; true (the
+    // safe answer: the host's last-provoking rewrite may change the draw) where it was not worked out.
+    // Internal: not part of the prewarm record schema (ShaderPrewarmList.SchemaText reads public properties) or of a
+    // resolution's compared fields; the resolve memo keys already carry the provoking-vertex mode (KeptGraphicsFlags).
+    internal bool ReadsVertexOrder { get; set; } = true;
     public uint FloatMode { get; set; } = SharpEmu.ShaderCompiler.ShaderCompileRequest.DefaultFloatMode;
     public bool Dx10Clamp { get; set; } = true;
     public uint ScratchDwords { get; init; }
@@ -421,12 +435,36 @@ public sealed class PixelInputInfo
     public bool PositionZ { get; init; }
     public bool PositionW { get; init; }
     public bool FrontFace { get; init; }
-    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS: FRONT_FACE is 0xFFFFFFFF/0 rather than +1.0/-1.0.
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS for a program that reads FRONT_FACE: the register holds an integer mask (all bits
+    // for a front face, zero for a back face) instead of +1.0 or -1.0.
     public bool FrontFaceAllBits { get; init; }
+    // Both front-face settings occupy the historical front-face byte of a prewarm record and one static key word.
+    internal byte FrontFaceFlags
+    {
+        get => (byte)((FrontFace ? 1 : 0) | (FrontFaceAllBits ? 2 : 0));
+        init
+        {
+            FrontFace = (value & 1) != 0;
+            FrontFaceAllBits = (value & 2) != 0;
+        }
+    }
     public bool NoPerspective { get; init; }
     public bool KillEnable { get; init; }
     public bool DepthExportEnable { get; init; }
+    // The fork's DB_SHADER_CONTROL.STENCIL_EXPORT_ENABLE gated by a bound stencil aspect (the Metal translator's
+    // PixelStencilExportEnable), and upstream's STENCIL_REF export gated by a stencil-bound draw on a host with shader stencil
+    // export (PixelStencilRefExportEnable). Both read the same register bit.
     public bool StencilExportEnable { get; init; }
+    public bool StencilRefExportEnable { get; init; }
+    internal byte DepthStencilExportFlags
+    {
+        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0));
+        init
+        {
+            DepthExportEnable = (value & 1) != 0;
+            StencilRefExportEnable = (value & 2) != 0;
+        }
+    }
     public bool SampleMaskExportEnable { get; init; }
     // SPI_SHADER_Z_FORMAT; null when the registers name no format.
     public SharpEmu.ShaderCompiler.Gen5ColorExportFormat? DepthExportFormat { get; init; }

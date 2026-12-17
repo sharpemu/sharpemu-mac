@@ -38,7 +38,7 @@ public static partial class Ngs2Exports
     private const int GeomListenerWorkSize = 96;
     private const int GeomSourceParamSize = 108;
     private const int WaveformFormatSize = 24;
-    private const int WaveformBlockSize = 40;
+    private const int WaveformBlockSize = Ngs2WaveformParser.BlockSize;
 
     private const uint RackIdSampler = 0x1000;
     private const uint RackIdSubmixer = 0x2000;
@@ -1028,12 +1028,18 @@ public static partial class Ngs2Exports
                 return Ngs2ErrorUnknownWaveformFormat;
         }
 
-        // SceNgs2WaveformBlock { u64 dataOffset; u64 dataSize; u32 numRepeats,
-        // numSkipSamples, numSamples, reserved; uintptr_t userData; }.
-        BinaryPrimitives.WriteUInt64LittleEndian(block, dataOffset);
-        BinaryPrimitives.WriteUInt64LittleEndian(block[8..], dataSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[20..], skipSamples);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[24..], sampleCount);
+        // SceNgs2WaveformBlock { u32 dataOffset, dataSize, numRepeats, numSkipSamples,
+        // numSamples, reserved; uintptr_t userData; } (upstream #1234): the offsets and
+        // sizes are 32-bit, so a range past 4 GiB is not representable.
+        if (dataOffset > uint.MaxValue || dataSize > uint.MaxValue)
+        {
+            return OrbisNgs2ErrorInvalidWaveformFormat;
+        }
+
+        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockDataOffsetOffset..], (uint)dataOffset);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockDataSizeOffset..], (uint)dataSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockNumSkipSamplesOffset..], skipSamples);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockNumSamplesOffset..], sampleCount);
         return 0;
     }
 }

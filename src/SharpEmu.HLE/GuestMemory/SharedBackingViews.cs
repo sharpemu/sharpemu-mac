@@ -18,6 +18,10 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
 
     private readonly IHostViewMemory _host;
     private readonly HostBackingObject? _backing;
+    private long _executeRefusals;
+
+    /// <summary>Guest requests to make backed memory executable that this host refused.</summary>
+    public long ExecuteRefusals => Interlocked.Read(ref _executeRefusals);
     private readonly object _lock = new();
     private readonly SortedList<ulong, ViewRecord> _views = new();
     // Small copies stay under the metadata lock to avoid reservation overhead.
@@ -69,10 +73,14 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     // the single-view path to pause without the shared-view gate held.
     private Action<ulong, int>? _beforeCanonicalAliasCopyForControl = null;
 
-    public SharedBackingViews(IHostViewMemory host, ulong size)
+    public SharedBackingViews(IHostViewMemory host, ulong size) : this(host, size, false) { }
+
+    internal SharedBackingViews(IHostViewMemory host, ulong size, bool demandCommitted)
     {
         _host = host;
-        _ = host.TryCreateBacking(size, out _backing, out _);
+        _ = demandCommitted
+            ? host.TryCreateDemandCommittedBacking(size, out _backing, out _)
+            : host.TryCreateBacking(size, out _backing, out _);
         if (_backing is { ChunkBytes: > 0, DiscardChunks: not null } chunked)
         {
             _chunkViews = new int[(chunked.Size + chunked.ChunkBytes - 1) / chunked.ChunkBytes];
@@ -328,7 +336,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             if (!TryEnterLifetimeAccess()) return false;
             try
             {
-                if (!IsAvailable || !IsWithinBacking(offset, size))
+                if (!IsAvailable || !IsWithinBacking(offset, size) || !_host.CommitBacking(_backing!, offset, size))
                 {
                     return false;
                 }
@@ -1373,6 +1381,72 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         RestoreViewMapping(old);
         RestoreAccess(access, old.Address, old.Size, old.Protection);
         return false;
+    }
+
+    public bool TryAllowExecute(ulong address, ulong size)
+    {
+        if (size == 0 || ulong.MaxValue - address < size)
+        {
+            return false;
+        }
+
+        // A backing whose views the host cannot make executable refuses here, before a view is
+        // remapped: the host would map it without execute and the access restore would then fail.
+        if (_backing is { ViewsCanExecute: false })
+        {
+            var refused = Interlocked.Increment(ref _executeRefusals);
+            if (refused <= 4 || (refused & (refused - 1)) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[MEMORY][ERROR] Guest execute on backed memory 0x{address:X}+0x{size:X} refused: this host maps " +
+                    $"the guest backing without execute (refusal #{refused}; macOS: SHARPEMU_GUEST_BACKING=shm or an arm64 process).");
+            }
+
+            return false;
+        }
+
+        lock (_lock)
+        {
+            WaitForCopies();
+            if (!IsAvailable)
+            {
+                return false;
+            }
+
+            var end = address + size;
+            var current = address;
+            while (current < end)
+            {
+                if (!TryFindRecord(current, 1, out var record))
+                {
+                    return false;
+                }
+
+                current = record.Address + record.Size;
+                if (record.Protection == HostPageProtection.ReadWriteExecute)
+                {
+                    continue;
+                }
+
+                var access = _host.QueryAccess(record.Address, record.Size);
+                if (!TryUnmapSingleView(record.Address, record.Size, out var holePreserved) || !holePreserved)
+                {
+                    return false;
+                }
+
+                if (!TryMapReservedRange(record.Address, record.Size, record.Offset,
+                        HostPageProtection.ReadWriteExecute, record.WasRestored, out _))
+                {
+                    RestoreViewMapping(record);
+                    RestoreAccess(access, record.Address, record.Size, record.Protection);
+                    return false;
+                }
+
+                RestoreAccess(access, record.Address, record.Size, HostPageProtection.ReadWriteExecute);
+            }
+
+            return true;
+        }
     }
 
     // A view's protection without write.

@@ -17,7 +17,7 @@ public sealed class RegisterStampsTests
 {
     private const ulong PacketAddress = 0x1_0000_1000;
 
-    private static readonly string[] DynamicContextMembers = ["ScreenViewport", "BlendColor", "LineWidth", "PolygonOffset"];
+    private static readonly string[] DynamicContextMembers = ["ScreenViewport", "BlendColor", "LineWidth", "PointSize", "PointMinMax", "PolygonOffset"];
 
     private static readonly string[] ColorTargetMembers = ["ColorTargets", "ColorClearWord1", "RenderTargetMask", "ColorControl"];
 
@@ -158,9 +158,28 @@ public sealed class RegisterStampsTests
     {
         var dynamic = Enumerable.Range(0, (int)RegisterBankLayout.ContextRegisterCount).Where(static offset => RegisterStamps.IsDynamicContext((uint)offset)).ToArray();
 
-        Assert.Equal(187, dynamic.Length);
+        // 187, plus PA_SU_POINT_SIZE and PA_SU_POINT_MINMAX (the draw's point sizes, DynamicDrawState.Point*).
+        Assert.Equal(189, dynamic.Length);
         Assert.All(dynamic, static offset =>
             Assert.True(RegisterWriteTable.Context[offset] is not null || RegisterWriteTable.ContextIndirect[offset] is not null, $"offset 0x{offset:X3} has no writer"));
+    }
+
+    // PA_SU_POINT_SIZE / PA_SU_POINT_MINMAX: half sizes in 12.4 fixed point, kept raw and turned into the draw's pixel sizes
+    // (a Metal point pipeline sizes its points from them); AGC's defaults are a 1-pixel point and MINMAX 0..0xFFFF.
+    [Fact]
+    public void ThePointSizeRegistersReachTheDrawAsPixelSizes()
+    {
+        var banks = NewBanks();
+        Assert.Equal(1f, SharpEmu.Libs.Gpu.Rendering.RenderExecutor.PointPixels(banks.Context.PointSize >> 16));
+        Assert.Equal(8191.875f, SharpEmu.Libs.Gpu.Rendering.RenderExecutor.PointPixels(banks.Context.PointMinMax >> 16));
+        var before = Stamps(banks);
+        RegisterWriteTable.WriteContextEntry(banks, 0x280, (48u << 16) | 16u, 0x5000);
+        RegisterWriteTable.WriteContextEntry(banks, 0x281, (64u << 16) | 4u, 0x5000);
+        Assert.Equal([RegisterStamp.ContextDynamic], Moved(banks, before));
+        Assert.Equal(6f, SharpEmu.Libs.Gpu.Rendering.RenderExecutor.PointPixels(banks.Context.PointSize >> 16));
+        Assert.Equal(2f, SharpEmu.Libs.Gpu.Rendering.RenderExecutor.PointPixels(banks.Context.PointSize & 0xFFFFu));
+        Assert.Equal(0.5f, SharpEmu.Libs.Gpu.Rendering.RenderExecutor.PointPixels(banks.Context.PointMinMax & 0xFFFFu));
+        Assert.Equal(8f, SharpEmu.Libs.Gpu.Rendering.RenderExecutor.PointPixels(banks.Context.PointMinMax >> 16));
     }
 
     [Fact]

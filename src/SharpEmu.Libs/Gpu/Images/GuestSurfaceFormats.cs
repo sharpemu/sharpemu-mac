@@ -36,22 +36,18 @@ public static class GuestSurfaceFormats
             switch (guestFormat)
             {
                 case GuestPixelFormat.Bits8_8_8_8UNorm: return (GpuFormat.B8G8R8A8Unorm, ColorComponentMap.Bgra);
-                case GuestPixelFormat.Bits8_8_8_8SNorm: return (GpuFormat.B8G8R8A8SNorm, ColorComponentMap.Bgra);
                 case GuestPixelFormat.Bits8_8_8_8Srgb: return (GpuFormat.B8G8R8A8Srgb, ColorComponentMap.Bgra);
                 case GuestPixelFormat.Bits10_10_10_2UNorm: return (GpuFormat.A2R10G10B10UnormPack32, ColorComponentMap.Bgra);
             }
         }
 
-        return guestFormat switch
-        {
-            // X in bits 0-4 like the 5_6_5 texture (B5G6R5UnormPack16), written through the format with blue there:
-            // R5G6B5 is the one 5-6-5 order Metal stores (MTLPixelFormatB5G6R5Unorm) and Vulkan's mandatory one.
-            GuestPixelFormat.Bits5_6_5UNorm => (GpuFormat.R5G6B5UnormPack16, ColorComponentMap.Bgra),
-            GuestPixelFormat.Bits5_5_5_1UNorm => (GpuFormat.A1R5G5B5UnormPack16, ColorComponentMap.Bgra),
-            GuestPixelFormat.Bits1_5_5_5UNorm => (GpuFormat.R5G5B5A1UnormPack16, ColorComponentMap.Abgr),
-            GuestPixelFormat.Bits4_4_4_4UNorm => (GpuFormat.R4G4B4A4UnormPack16, ColorComponentMap.Abgr),
-            _ => (GuestPixelFormats.HostFormat(guestFormat), ColorComponentMap.Identity),
-        };
+        // A render target is written through the same host format as the texture of its guest format, with the channel
+        // exchange that format needs (upstream 3b5896ee4): the packed 16-bit formats store X in their low bits, so
+        // 5_6_5 is R5G6B5UnormPack16 (the one 5-6-5 order Metal stores, MTLPixelFormatB5G6R5Unorm, and Vulkan's
+        // mandatory one) with red and blue exchanged, as GuestPixelFormats.HostComponentOrder gives it. The alternate
+        // order of 8_8_8_8 SNORM stays R8G8B8A8Snorm with the exchange in the export mapping: B8G8R8A8Snorm is not
+        // renderable on Vulkan and has no Metal format.
+        return (GuestPixelFormats.HostFormat(guestFormat), GuestPixelFormats.HostComponentOrder(guestFormat));
     }
 
     public static RenderTargetFormatInfo RenderTargetFormat(ChannelLayout layout, ChannelType type, ChannelOrder order)

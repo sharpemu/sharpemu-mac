@@ -13,7 +13,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// DEPTH_COMPARE_FUNC is (reference OP texel), so "Less" passes when the reference is below
 /// the stored depth. Every expected value is computed here from those rules.
 /// </summary>
-public sealed class ShadowSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+public sealed partial class ShadowSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     private const uint N = 16;
 

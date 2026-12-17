@@ -82,6 +82,12 @@ public static partial class KernelEventQueueCompatExports
         ulong Data,
         ulong UserData);
 
+    // One VideoOut event registration (sceVideoOutAddFlipEvent) on a queue.
+    internal sealed class DisplayEventSubscription
+    {
+        public bool Cancelled;
+    }
+
     internal readonly record struct KernelEventRegistrationToken(
         ulong EqueueHandle,
         ulong EqueueGeneration,
@@ -115,6 +121,11 @@ public static partial class KernelEventQueueCompatExports
         // not resumed yet. Signal skips the scheduler scan while it is zero; see Signal for why that
         // cannot lose a wake.
         public int BlockedWaiters;
+
+        // Host threads parked in HostWait on this queue, and those of them in a wait a GuestClockHold extended
+        // past its host deadline (KernelWaitEqueue). Diagnostics and tests only; no wake depends on them.
+        public int HostWaiters;
+        public int HeldHostWaiters;
 
         // Read/write-filter knotes in Knotes, mutated under Gate. A wait or poll only has descriptor
         // readiness to refresh when this is non-zero.
@@ -203,6 +214,9 @@ public static partial class KernelEventQueueCompatExports
         public bool Transient;
         public KernelQueuedEvent Injected;
 
+        // The VideoOut registration whose trigger raised the pending event (CancelDisplayEvent).
+        public DisplayEventSubscription? DisplaySubscription;
+
         // Attached sources.
         public object? TimerToken;
         public long TimerPeriodTicks;
@@ -285,6 +299,11 @@ public static partial class KernelEventQueueCompatExports
         public required int EventCapacity { get; init; }
         public required ulong OutCountAddress { get; init; }
         public required long WaiterId { get; init; }
+        public KernelWaitDeadline Deadline { get; init; }
+
+        public long InitialClockGeneration => Deadline.InitialClockGeneration;
+        public long RemainingTimeoutTicks(long generation) =>
+            Deadline.OverlappedHoldAt(generation) ? Deadline.RemainingTicks : -1;
 
         // kevent(2) reports the count as its return value and failures through errno.
         public bool PosixResult { get; init; }
@@ -899,9 +918,12 @@ public static partial class KernelEventQueueCompatExports
         }
 
         var waiterId = Interlocked.Increment(ref _nextEventQueueWaiterId);
-        var deadline = timeoutAddress == 0
-            ? 0
-            : GuestThreadExecution.ComputeDeadlineTimestamp(TimeSpan.FromMicroseconds(timeoutUsec));
+        // The timeout counts guest time: a wait a GuestClockHold overlaps lasts until that much
+        // guest time has passed (the backend re-checks RemainingTimeoutTicks at the host deadline).
+        long deadline = 0;
+        var guestDeadline = timeoutAddress == 0
+            ? default
+            : KernelWaitDeadline.AfterMicroseconds(timeoutUsec, out deadline);
         var waiter = new EqueueWaiter
         {
             Ctx = ctx,
@@ -910,6 +932,7 @@ public static partial class KernelEventQueueCompatExports
             EventCapacity = eventCapacity,
             OutCountAddress = outCountAddress,
             WaiterId = waiterId,
+            Deadline = guestDeadline,
         };
         waiter.Arm();
         if (GuestThreadExecution.RequestCurrentThreadBlock(
@@ -936,6 +959,37 @@ public static partial class KernelEventQueueCompatExports
         // A host thread parks on the queue monitor; every activation pulses it.
         waiter.Disarm();
         var outcome = HostWait(state, deadline, eventCapacity, out var events, out var count);
+        // A host wait a guest clock hold overlapped keeps waiting for the guest time it has left
+        // (constant while the clock is held), in steps of at least a millisecond; an event still
+        // wakes it at once.
+        if (outcome == HostWaitOutcome.TimedOut && guestDeadline.OverlappedHold)
+        {
+            Interlocked.Increment(ref state.HeldHostWaiters);
+            try
+            {
+                while (outcome == HostWaitOutcome.TimedOut && guestDeadline.OverlappedHold)
+                {
+                    var remaining = guestDeadline.RemainingTicks;
+                    if (remaining == 0)
+                    {
+                        break;
+                    }
+
+                    outcome = HostWait(
+                        state,
+                        System.Diagnostics.Stopwatch.GetTimestamp() +
+                            Math.Max(remaining, Math.Max(1, System.Diagnostics.Stopwatch.Frequency / 1000)),
+                        eventCapacity,
+                        out events,
+                        out count);
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref state.HeldHostWaiters);
+            }
+        }
+
         if (outcome == HostWaitOutcome.Deleted)
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED;
@@ -967,43 +1021,63 @@ public static partial class KernelEventQueueCompatExports
         count = 0;
         lock (state.Gate)
         {
-            while (true)
+            state.HostWaiters++;
+            try
             {
-                if (state.Deleted)
-                {
-                    return HostWaitOutcome.Deleted;
-                }
-
-                if (state.Active.Count != 0)
-                {
-                    capacity = Math.Min(capacity, MaxEventsPerWait);
-                    events = ArrayPool<KernelQueuedEvent>.Shared.Rent(capacity);
-                    count = ReserveLocked(state, events, capacity);
-                    if (count != 0)
-                    {
-                        return HostWaitOutcome.Reserved;
-                    }
-
-                    ArrayPool<KernelQueuedEvent>.Shared.Return(events);
-                    events = null;
-                }
-
-                if (deadlineTimestamp == 0)
-                {
-                    Monitor.Wait(state.Gate);
-                    continue;
-                }
-
-                var remaining = deadlineTimestamp - System.Diagnostics.Stopwatch.GetTimestamp();
-                if (remaining <= 0)
-                {
-                    return HostWaitOutcome.TimedOut;
-                }
-
-                var milliseconds = Math.Max(1, (long)Math.Ceiling(
-                    remaining * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
-                Monitor.Wait(state.Gate, (int)Math.Min(milliseconds, int.MaxValue));
+                return HostWaitLocked(state, deadlineTimestamp, capacity, out events, out count);
             }
+            finally
+            {
+                state.HostWaiters--;
+            }
+        }
+    }
+
+    private static HostWaitOutcome HostWaitLocked(
+        Kqueue state,
+        long deadlineTimestamp,
+        int capacity,
+        out KernelQueuedEvent[]? events,
+        out int count)
+    {
+        events = null;
+        count = 0;
+        while (true)
+        {
+            if (state.Deleted)
+            {
+                return HostWaitOutcome.Deleted;
+            }
+
+            if (state.Active.Count != 0)
+            {
+                capacity = Math.Min(capacity, MaxEventsPerWait);
+                events = ArrayPool<KernelQueuedEvent>.Shared.Rent(capacity);
+                count = ReserveLocked(state, events, capacity);
+                if (count != 0)
+                {
+                    return HostWaitOutcome.Reserved;
+                }
+
+                ArrayPool<KernelQueuedEvent>.Shared.Return(events);
+                events = null;
+            }
+
+            if (deadlineTimestamp == 0)
+            {
+                Monitor.Wait(state.Gate);
+                continue;
+            }
+
+            var remaining = deadlineTimestamp - System.Diagnostics.Stopwatch.GetTimestamp();
+            if (remaining <= 0)
+            {
+                return HostWaitOutcome.TimedOut;
+            }
+
+            var milliseconds = Math.Max(1, (long)Math.Ceiling(
+                remaining * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
+            Monitor.Wait(state.Gate, (int)Math.Min(milliseconds, int.MaxValue));
         }
     }
 
@@ -1327,6 +1401,41 @@ public static partial class KernelEventQueueCompatExports
 
     internal static int BlockedWaiterCountForTest(ulong handle) =>
         TryGetLiveEventQueue(handle, out var state) ? Volatile.Read(ref state.BlockedWaiters) : -1;
+
+    // Host threads parked on the queue (HostWait), and those in a hold-extended wait; -1 for a dead queue.
+    internal static (int Parked, int Held) HostWaiterCountsForTest(ulong handle)
+    {
+        if (!TryGetLiveEventQueue(handle, out var state))
+        {
+            return (-1, -1);
+        }
+
+        lock (state.Gate)
+        {
+            return (state.HostWaiters, Volatile.Read(ref state.HeldHostWaiters));
+        }
+    }
+
+    // The lock a publication or a deletion becomes visible under before it wakes the scheduler (upstream:
+    // _eventQueueGate), and readers of that state (upstream: HasPendingEventsLocked, IsValidEqueue). Gate may be
+    // taken before _eventQueueGate, never inside it.
+    internal static (object Gate, Func<bool> HasPendingEvents, Func<bool> Deleted)? QueueProbeForTest(ulong handle)
+    {
+        if (!TryGetLiveEventQueue(handle, out var state))
+        {
+            return null;
+        }
+
+        return (state.Gate,
+            () =>
+            {
+                lock (state.Gate) return state.Active.Count != 0;
+            },
+            () =>
+            {
+                lock (state.Gate) return state.Deleted;
+            });
+    }
 
     // ---- Registration API used by the other libraries ----
 
@@ -1697,7 +1806,37 @@ public static partial class KernelEventQueueCompatExports
         ulong ident,
         short filter,
         ulong eventHint,
-        ulong userData)
+        ulong userData) => TriggerDisplayEvent(handle, ident, filter, eventHint, userData, null);
+
+    /// <summary>
+    /// Ends a VideoOut registration (sceVideoOutDeleteFlipEvent): later triggers made for it
+    /// are refused, and an event it raised that is still pending is withdrawn. A trigger
+    /// checks the flag under the queue lock this sets it under, so one racing the delete
+    /// either lands before the withdrawal or is refused.
+    /// </summary>
+    internal static void CancelDisplayEvent(ulong queue, ulong ident, short filter, DisplayEventSubscription subscription)
+    {
+        if (!TryGetLiveEventQueue(queue, out var state))
+        {
+            Volatile.Write(ref subscription.Cancelled, true);
+            return;
+        }
+
+        lock (state.Gate)
+        {
+            Volatile.Write(ref subscription.Cancelled, true);
+            if (state.Knotes.TryGetValue((ident, filter), out var knote) && !knote.Transient &&
+                ReferenceEquals(knote.DisplaySubscription, subscription))
+            {
+                DeactivateLocked(state, knote);
+                ResetPendingLocked(knote);
+                knote.DisplaySubscription = null;
+            }
+        }
+    }
+
+    internal static bool TriggerDisplayEvent(
+        ulong handle, ulong ident, short filter, ulong eventHint, ulong userData, DisplayEventSubscription? subscription)
     {
         if (!TryGetLiveEventQueue(handle, out var state))
         {
@@ -1706,7 +1845,7 @@ public static partial class KernelEventQueueCompatExports
 
         lock (state.Gate)
         {
-            if (state.Deleted)
+            if (state.Deleted || (subscription is not null && Volatile.Read(ref subscription.Cancelled)))
             {
                 return false;
             }
@@ -1716,6 +1855,7 @@ public static partial class KernelEventQueueCompatExports
                 knote = AttachOrUpdateLocked(state, ident, filter, userData, KernelEventFlagClear, 0, 0, out _);
             }
 
+            knote.DisplaySubscription = subscription;
             var count = knote.Triggered
                 ? Math.Min(((knote.Data >> 12) & 0xFUL) + 1, 0xFUL)
                 : 1UL;

@@ -263,6 +263,14 @@ internal sealed class MetalCachedImage : IDisposable
     public bool StencilPlaneStale { get; set; }
 
     /// <summary>
+    /// Set when a depth bind that neither tests, writes nor clears stencil left the plane to the guest while this image
+    /// owed guest memory nothing (MetalImageCache.LeaveStencilPlaneToGuest, upstream DepthTargetUse: no record claims or
+    /// owns the plane). The texture's stencil then holds nothing newer than guest memory, so no writeback or hand-over
+    /// carries it over bytes the guest wrote there since. The next bind or write that claims the plane clears it.
+    /// </summary>
+    public bool StencilPlaneUnclaimed { get; set; }
+
+    /// <summary>
     /// The stencil-owner set version (MetalImageCache._stencilOwnersVersion) at which no other image's
     /// stencil plane lay over this image's bytes; -1 when not known. Which planes overlap follows from
     /// the images' ranges alone, so while the set holds the walk over it finds nothing again.
@@ -843,6 +851,26 @@ internal sealed class MetalCachedImage : IDisposable
     public void MarkCpuDirty(MetalImageDirtyCause cause = MetalImageDirtyCause.Invalidated) =>
         MarkCpuDirty(cause, 0, Description.Data.Size);
 
+    /// <summary>
+    /// A GPU or command-processor write into a window view's bytes was recorded. The view has nothing to reload (it reads
+    /// guest memory in place, so <see cref="MarkCpuDirty(MetalImageDirtyCause, ulong, ulong)"/> leaves it clean), but the
+    /// write may not be in guest memory when a later bind's work runs: a store the CPU lands at its submission's
+    /// completion, a copy or fill held to an encoder boundary or the commit. Only the full acquire orders a bind after
+    /// those (MetalImageCache.LandCompletionStoresUnder, OrderWindowViewAfterHeldWrites), so every memo of a bind of the
+    /// view - its stamp, a bindless table or heap pass, a replayed draw - must stop holding, as a write that dirties an
+    /// owned image makes it. A store the GPU makes in place (<paramref name="held"/> false) is ordered before later work
+    /// by the GPU itself: only the view's own version moves (its stamps miss once), and the memos keyed on the global
+    /// epoch, which may hold other images only, keep holding. Caller holds the cache lock.
+    /// </summary>
+    public void NoteWindowWrittenByGpu(bool held = true)
+    {
+        BindingVersion++;
+        if (held)
+        {
+            Epochs?.NoteBindingChanged();
+        }
+    }
+
     /// <summary>Guest memory is newer than the texture over <c>[start, end)</c> of the image.</summary>
     public void MarkCpuDirty(MetalImageDirtyCause cause, ulong start, ulong end)
     {
@@ -1008,6 +1036,65 @@ internal sealed class MetalCachedImage : IDisposable
         Epochs?.NoteBindingChanged();
     }
 
+    // The GPU write order per layer of an array image (upstream CachedImage.LayerWriteSequence): a write that names its
+    // layers (NoteLayerWrite) dates those alone, every other write dates the whole image. A host-filled DCC key's clear
+    // is late for a layer written after the fill (MetalImageCache.Tracking.cs, _dccKeyFills).
+    private long _wholeWriteSequence;
+    private long _priorWholeWriteSequence;
+    private long[]? _layerWriteSequences;
+
+    /// <summary>The newest GPU write sequence of any image so far.</summary>
+    internal static long CurrentGpuWriteSequence => Interlocked.Read(ref _gpuWriteCounter);
+
+    /// <summary>The sequence of the newest GPU write that reached this layer (a volume's depth slice).</summary>
+    public long LayerWriteSequence(uint layer) =>
+        _layerWriteSequences is { } layers && layer < layers.Length
+            ? Math.Max(_wholeWriteSequence, layers[layer])
+            : _wholeWriteSequence;
+
+    /// <summary>
+    /// The GPU write just marked (<see cref="MarkGpuModified(bool)"/>) reached only these view layers. A single-layer
+    /// image or a range covering every layer stays a whole-image write, and so does any view write of a volume
+    /// (upstream AcquireColorTargetCore dates a volume target whole): only <see cref="NoteDepthSliceWrite"/> dates its
+    /// depth slices.
+    /// </summary>
+    public void NoteLayerWrite(uint firstLayer, uint layerCount)
+    {
+        if (!Description.IsVolume)
+        {
+            NoteWrittenLayers(Description.TransferLayers, firstLayer, layerCount);
+        }
+    }
+
+    /// <summary>
+    /// The GPU write just marked reached only these depth slices of a volume (a DCC clear of some planes; upstream
+    /// CachedImage.NoteLayerWrite counts a volume's layers as Extent.Depth).
+    /// </summary>
+    public void NoteDepthSliceWrite(uint firstSlice, uint sliceCount)
+    {
+        if (Description.IsVolume)
+        {
+            NoteWrittenLayers(Description.Extent.Depth, firstSlice, sliceCount);
+        }
+    }
+
+    private void NoteWrittenLayers(uint layers, uint firstLayer, uint layerCount)
+    {
+        if (layers <= 1 || layerCount == 0 || firstLayer >= layers || (firstLayer == 0 && layerCount >= layers) ||
+            _wholeWriteSequence != GpuWriteSequence)
+        {
+            return;
+        }
+
+        _wholeWriteSequence = _priorWholeWriteSequence;
+        _layerWriteSequences ??= new long[layers];
+        var end = Math.Min(layers, firstLayer + layerCount);
+        for (var layer = firstLayer; layer < end; layer++)
+        {
+            _layerWriteSequences[layer] = GpuWriteSequence;
+        }
+    }
+
     /// <param name="depthPlaneChanged">
     /// False for a depth-stencil target the GPU writes only the stencil of.
     /// </param>
@@ -1061,6 +1148,8 @@ internal sealed class MetalCachedImage : IDisposable
 
         _publishedCount = 0;
         GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+        _priorWholeWriteSequence = _wholeWriteSequence;
+        _wholeWriteSequence = GpuWriteSequence;
         if (!wasModified)
         {
             BindingVersion++;

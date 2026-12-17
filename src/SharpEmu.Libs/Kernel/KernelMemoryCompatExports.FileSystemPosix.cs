@@ -38,8 +38,8 @@ public static partial class KernelMemoryCompatExports
     // S_IFIFO | 0600.
     private const ushort KernelStatModeFifo = 0x1180;
 
-    // Relative guest paths resolve against the game image (ResolveGuestPath),
-    // so that is the working directory the process reports.
+    // Relative guest paths resolve against the game image (ResolveGuestPath) until
+    // chdir(2) moves the working directory (CurrentGuestWorkingDirectory).
     internal const string GuestWorkingDirectory = "/app0";
 
     // ---- access / lstat -----------------------------------------------------
@@ -232,7 +232,7 @@ public static partial class KernelMemoryCompatExports
             return OrbisErrno.EINVAL;
         }
 
-        var bytes = Encoding.UTF8.GetBytes(GuestWorkingDirectory + "\0");
+        var bytes = Encoding.UTF8.GetBytes(CurrentGuestWorkingDirectory + "\0");
         if (size < (ulong)bytes.Length)
         {
             return OrbisErrno.ERANGE;
@@ -257,8 +257,8 @@ public static partial class KernelMemoryCompatExports
         }
 
         var pipe = new GuestPipe();
-        var readEnd = new GuestPipeEndStream(pipe, isReadEnd: true);
-        var writeEnd = new GuestPipeEndStream(pipe, isReadEnd: false);
+        var readEnd = new GuestPipeEndStream(pipe, null);
+        var writeEnd = new GuestPipeEndStream(null, pipe);
         int readFd;
         int writeFd;
         lock (_fdGate)
@@ -595,7 +595,7 @@ public static partial class KernelMemoryCompatExports
             var normalized = NormalizeGuestStatCachePath(guestPath) ?? guestPath;
             if (!normalized.StartsWith('/') && !normalized.StartsWith("$/", StringComparison.Ordinal) && normalized != "$")
             {
-                normalized = GuestWorkingDirectory + "/" + normalized;
+                normalized = CurrentGuestWorkingDirectory + "/" + normalized;
             }
 
             var mountOn = GuestMountPointOf(normalized);
@@ -740,156 +740,5 @@ public static partial class KernelMemoryCompatExports
         destination.Clear();
         var count = Encoding.UTF8.GetBytes(value.AsSpan(), destination[..^1]);
         destination[count] = 0;
-    }
-
-    // ---- pipe streams -------------------------------------------------------
-
-    /// <summary>
-    /// The buffer behind one pipe(2). Writes never block: the buffer grows
-    /// instead of stopping at the kernel's pipe capacity (deviations.md). A
-    /// read blocks until data arrives or every write end is closed.
-    /// </summary>
-    internal sealed class GuestPipe
-    {
-        private readonly object _gate = new();
-        private byte[] _buffer = new byte[4096];
-        private int _head;
-        private int _count;
-        private bool _readClosed;
-        private bool _writeClosed;
-
-        public int Read(Span<byte> destination)
-        {
-            lock (_gate)
-            {
-                while (_count == 0 && !_writeClosed)
-                {
-                    Monitor.Wait(_gate);
-                }
-
-                var take = Math.Min(destination.Length, _count);
-                var first = Math.Min(take, _buffer.Length - _head);
-                _buffer.AsSpan(_head, first).CopyTo(destination);
-                _buffer.AsSpan(0, take - first).CopyTo(destination[first..]);
-                _head = (_head + take) % _buffer.Length;
-                _count -= take;
-                return take;
-            }
-        }
-
-        public void Write(ReadOnlySpan<byte> source)
-        {
-            lock (_gate)
-            {
-                if (_readClosed)
-                {
-                    throw new IOException("Broken pipe", 32);
-                }
-
-                if (_count + source.Length > _buffer.Length)
-                {
-                    var grown = new byte[Math.Max(_buffer.Length * 2, _count + source.Length)];
-                    var first = Math.Min(_count, _buffer.Length - _head);
-                    _buffer.AsSpan(_head, first).CopyTo(grown);
-                    _buffer.AsSpan(0, _count - first).CopyTo(grown.AsSpan(first));
-                    _buffer = grown;
-                    _head = 0;
-                }
-
-                var tail = (_head + _count) % _buffer.Length;
-                var firstPart = Math.Min(source.Length, _buffer.Length - tail);
-                source[..firstPart].CopyTo(_buffer.AsSpan(tail));
-                source[firstPart..].CopyTo(_buffer);
-                _count += source.Length;
-                Monitor.PulseAll(_gate);
-            }
-        }
-
-        public void CloseEnd(bool readEnd)
-        {
-            lock (_gate)
-            {
-                if (readEnd)
-                {
-                    _readClosed = true;
-                }
-                else
-                {
-                    _writeClosed = true;
-                }
-
-                Monitor.PulseAll(_gate);
-            }
-        }
-    }
-
-    /// <summary>One end of a <see cref="GuestPipe"/>, held in the fd table.</summary>
-    internal sealed class GuestPipeEndStream : Stream
-    {
-        private readonly GuestPipe _pipe;
-        private readonly bool _isReadEnd;
-        private bool _closed;
-        private long _transferred;
-
-        public GuestPipeEndStream(GuestPipe pipe, bool isReadEnd)
-        {
-            _pipe = pipe;
-            _isReadEnd = isReadEnd;
-        }
-
-        public override bool CanRead => _isReadEnd && !_closed;
-        public override bool CanSeek => false;
-        public override bool CanWrite => !_isReadEnd && !_closed;
-        public override long Length => throw new NotSupportedException();
-
-        // The I/O cores trace the offset around each transfer; a pipe has none,
-        // so this is the byte count moved through this end.
-        public override long Position
-        {
-            get => _transferred;
-            set => throw new NotSupportedException();
-        }
-
-        public override void Flush()
-        {
-        }
-
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            if (!_isReadEnd)
-            {
-                throw new NotSupportedException();
-            }
-
-            var read = _pipe.Read(buffer.AsSpan(offset, count));
-            _transferred += read;
-            return read;
-        }
-
-        public override void Write(byte[] buffer, int offset, int count)
-        {
-            if (_isReadEnd)
-            {
-                throw new NotSupportedException();
-            }
-
-            _pipe.Write(buffer.AsSpan(offset, count));
-            _transferred += count;
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (!_closed)
-            {
-                _closed = true;
-                _pipe.CloseEnd(_isReadEnd);
-            }
-
-            base.Dispose(disposing);
-        }
     }
 }

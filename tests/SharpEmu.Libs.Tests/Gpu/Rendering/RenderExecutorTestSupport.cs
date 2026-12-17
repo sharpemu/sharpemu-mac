@@ -100,6 +100,13 @@ internal sealed class RecordingRenderHost : IRenderHost
     public RenderHostLimits Limits { get; set; } = new(16384, 8192, 16384, 16384);
 
     public bool SupportsNativeRectangles { get; set; }
+    public bool SupportsLastProvokingVertex { get; set; }
+
+    public bool SupportsMixedAttachmentSamples { get; set; }
+
+    public int MixedSampleFallbackPreparations { get; private set; }
+
+    void IRenderHost.PrepareMixedSampleFallback() => MixedSampleFallbackPreparations++;
 
     public bool SupportsIndirectMeshDraw { get; set; }
 
@@ -138,12 +145,18 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public HashSet<ulong> ClearableMetadata { get; } = new();
 
+    // A render host that answers the metadata queries in place of the sets above, so a device test can check the
+    // presenter's own rules behind a recording host.
+    public IRenderHost? MetadataHost { get; set; }
+
     public HashSet<ulong> RegisteredDcc { get; } = new();
 
     // Metadata the host knows and fills itself although its surface is not registered yet.
     public HashSet<ulong> HostFillableDcc { get; } = new();
 
     public HashSet<ulong> ClearableImages { get; } = new();
+
+    public (uint Level, uint Layer, GpuExtent2D Extent)? ResolvedAttachment { get; set; }
 
     public Func<ulong, ulong, ulong>? ClampOverride { get; set; }
 
@@ -254,6 +267,17 @@ internal sealed class RecordingRenderHost : IRenderHost
     public bool ReusesTargetsAcrossPrograms => WideTargetReuse;
 
     public void KeepDepthAttachment(in DepthAttachmentState depth) => Calls.Add($"keep_depth {depth.Image.Index}");
+
+    public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref GpuExtent2D extent, bool exactFormat)
+    {
+        var id = FindImage(ref request, exactFormat);
+        if (ResolvedAttachment is { } attachment)
+        {
+            extent = attachment.Extent;
+            request.View = request.View with { BaseLevel = attachment.Level, BaseLayer = attachment.Layer };
+        }
+        return id;
+    }
 
     public ColorAttachmentAcquisition AcquireColorAttachment(in ColorTargetState target)
     {
@@ -443,6 +467,18 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public void NoteIndirectArgumentsReadOnCpu(ulong address, ulong size) => Calls.Add($"indirect_cpu {address:X} {size}");
 
+    // A host that rewrites the vertex order of last-provoking draws on the CPU (Metal), and what NoteVertexOrderRead answers
+    // (whether GPU work may still write the range).
+    public bool RewritesVertexOrderOnCpu { get; set; }
+
+    public bool VertexOrderReadPending { get; set; }
+
+    public bool NoteVertexOrderRead(ulong address, ulong size, bool indirect)
+    {
+        Calls.Add($"vertex_order_read {address:X} {size} indirect={indirect}");
+        return VertexOrderReadPending;
+    }
+
     public void DrawMeshTasks(uint groupCountX, uint groupCountY, uint groupCountZ) =>
         Calls.Add($"draw_mesh {groupCountX} {groupCountY} {groupCountZ}");
 
@@ -549,12 +585,17 @@ internal sealed class RecordingRenderHost : IRenderHost
     public bool IsMetadata(ulong address)
     {
         Calls.Add($"is_metadata {address:X}");
-        return MetadataAddresses.Contains(address);
+        return MetadataHost?.IsMetadata(address) ?? MetadataAddresses.Contains(address);
     }
 
     public bool CoversMetadata(ulong address, ulong size)
     {
         Calls.Add($"covers_metadata {address:X} {size:X}");
+        if (MetadataHost is not null)
+        {
+            return MetadataHost.CoversMetadata(address, size);
+        }
+
         return MetadataAddresses.Contains(address) &&
             (!MetadataSizes.TryGetValue(address, out var surface) || size >= surface);
     }
@@ -562,7 +603,7 @@ internal sealed class RecordingRenderHost : IRenderHost
     public bool ClearMetadata(ulong address)
     {
         Calls.Add($"clear_metadata {address:X}");
-        return ClearableMetadata.Contains(address);
+        return MetadataHost?.ClearMetadata(address) ?? ClearableMetadata.Contains(address);
     }
 
     public bool NoteHtileWritten(ulong address)
@@ -608,6 +649,8 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     public void NoteKernelFillFallback(string reason) => Calls.Add($"kernel_fill_fallback {reason}");
+
+    public void NoteWholeWrite(ulong address, ulong size) => Calls.Add($"whole_write {address:X} {size:X}");
 
     public Exception Fatal(string message) => new RenderExecutorFatalException(message);
 }
@@ -826,6 +869,15 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
     public bool IsSlowLinkedCompile(ulong hash) => SlowLinkedPrograms.Contains(hash);
 
     public void RecordLinkedCompile(ulong hash, bool slow, long milliseconds) => RecordedLinkedCompiles.Add((hash, slow));
+
+    public int ComputePipelineStarts { get; private set; }
+
+    // Starts the compile as an asynchronous provider does: the attempt leaves it pending while PendingComputeCompletion runs.
+    public void StartComputePipeline(ComputeInputInfo input, ShaderProgram program)
+    {
+        ComputePipelineStarts++;
+        TryCreateComputePipeline(input, program, out _);
+    }
 
     public bool TryCreateComputePipeline(ComputeInputInfo input, ShaderProgram program, out PipelineHandle handle)
     {

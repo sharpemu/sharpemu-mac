@@ -34,7 +34,7 @@ public sealed class PixelDepthExportResolverTests : IDisposable
         };
         var info = PixelStageInputResolver.Resolve(
             new CpuContext(_memory, Generation.Gen5),
-            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0, 0, 0),
+            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0),
             shaderInterface,
             new byte[PixelInputInfo.TargetCount],
             new ColorComponentMap[PixelInputInfo.TargetCount],
@@ -60,7 +60,7 @@ public sealed class PixelDepthExportResolverTests : IDisposable
         };
         var info = PixelStageInputResolver.Resolve(
             new CpuContext(_memory, Generation.Gen5),
-            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0, 0, 0),
+            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0),
             shaderInterface,
             new byte[PixelInputInfo.TargetCount],
             new ColorComponentMap[PixelInputInfo.TargetCount],
@@ -87,7 +87,10 @@ public sealed class PixelDepthExportResolverTests : IDisposable
     [InlineData(0x1000u, true)]            // DEPTH_BEFORE_SHADER alone
     [InlineData(0x1630u, true)]            // DEPTH_BEFORE_SHADER wins over EXEC_ON_*
     [InlineData(0x050u, false)]            // KILL_ENABLE
-    [InlineData(0x1050u, false)]           // KILL_ENABLE, even with DEPTH_BEFORE_SHADER
+    // DEPTH_BEFORE_SHADER tests and writes depth before the shader even when it kills (upstream DepthBeforeShaderTests
+    // 0x1050); Metal compiles discard_fragment beside [[early_fragment_tests]]. This row said false while the fork held
+    // that Metal could not.
+    [InlineData(0x1050u, true)]
     [InlineData(0x011u, false)]            // Z_EXPORT_ENABLE
     [InlineData(0x012u, false)]            // STENCIL_TEST_VAL_EXPORT_ENABLE
     [InlineData(0x110u, false)]            // MASK_EXPORT_ENABLE
@@ -98,7 +101,7 @@ public sealed class PixelDepthExportResolverTests : IDisposable
         var shaderInterface = new ShaderInterfaceRegisters { DepthShaderControl = DepthShaderControlRegisters.Decode(control) };
         var info = PixelStageInputResolver.Resolve(
             new CpuContext(_memory, Generation.Gen5),
-            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0, 0, 0),
+            new RegisteredShader(MemoryBase, MemoryBase, 16, 0, 0, 0, 0),
             shaderInterface,
             new byte[PixelInputInfo.TargetCount],
             new ColorComponentMap[PixelInputInfo.TargetCount],

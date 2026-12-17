@@ -46,6 +46,8 @@ public static class BuildInfo
     /// </summary>
     public static bool IsOfficialRelease { get; }
 
+    public static BuildChannel Channel { get; }
+
     static BuildInfo()
     {
         var metadata = ReadMetadata();
@@ -74,13 +76,12 @@ public static class BuildInfo
         var gitRef = Normalize(metadata.GetValueOrDefault("SharpEmu.BuildRef"));
 
         IsOfficialRelease = IsOfficial(Configuration, Repository, CanonicalRepository, eventName, gitRef, CommitSha);
+        Channel = ResolveChannel(Configuration, Repository, CanonicalRepository, eventName, gitRef, CommitSha);
     }
 
     internal static bool IsOfficial(string? configuration, string? repository, string canonicalRepository,
         string? eventName, string? gitRef, string? commitSha)
     {
-        var isReleaseConfig = string.Equals(configuration, "Release", StringComparison.OrdinalIgnoreCase);
-        var isCanonicalRepo = string.Equals(repository, canonicalRepository, StringComparison.OrdinalIgnoreCase);
         var isPush = string.Equals(eventName, "push", StringComparison.OrdinalIgnoreCase);
         // A release is built from its tag (refs/tags/v0.0.8-release.2), not from main.
         var isReleaseTrigger =
@@ -88,8 +89,38 @@ public static class BuildInfo
             (isPush && string.Equals(gitRef, "refs/heads/main", StringComparison.OrdinalIgnoreCase)) ||
             (isPush && gitRef is not null && gitRef.StartsWith("refs/tags/v", StringComparison.Ordinal));
 
-        return isReleaseConfig && isCanonicalRepo && isReleaseTrigger && commitSha is not null;
+        return IsCanonicalReleaseBuild(configuration, repository, canonicalRepository, commitSha) && isReleaseTrigger;
     }
+
+    /// <summary>
+    /// The update channel of a build: a version tag push of this repository is a release, a push to its
+    /// <c>main</c> a nightly (published to the nightly repository), anything else unofficial.
+    /// </summary>
+    internal static BuildChannel ResolveChannel(string? configuration, string? repository, string canonicalRepository,
+        string? eventName, string? gitRef, string? commitSha)
+    {
+        if (!IsCanonicalReleaseBuild(configuration, repository, canonicalRepository, commitSha) ||
+            !string.Equals(eventName, "push", StringComparison.OrdinalIgnoreCase) ||
+            gitRef is null)
+        {
+            return BuildChannel.Unofficial;
+        }
+
+        if (gitRef.StartsWith("refs/tags/v", StringComparison.Ordinal))
+        {
+            return BuildChannel.Release;
+        }
+
+        return string.Equals(gitRef, "refs/heads/main", StringComparison.OrdinalIgnoreCase)
+            ? BuildChannel.Nightly
+            : BuildChannel.Unofficial;
+    }
+
+    private static bool IsCanonicalReleaseBuild(string? configuration, string? repository, string canonicalRepository,
+        string? commitSha) =>
+        string.Equals(configuration, "Release", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(repository, canonicalRepository, StringComparison.OrdinalIgnoreCase) &&
+        commitSha is not null;
 
     /// <summary>
     /// The multi-line banner, e.g.

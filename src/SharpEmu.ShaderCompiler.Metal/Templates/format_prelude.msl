@@ -42,17 +42,25 @@ static inline uint sharpemu_format_one(uint nfmt)
     return (nfmt == 4u || nfmt == 5u) ? 1u : 0x3F800000u;
 }
 
+{{norm_prelude}}
 static inline uint sharpemu_format_convert(uint raw, uint bits, uint nfmt, uint dfmt)
 {
     uint lowMask = bits >= 32u ? 0xFFFFFFFFu : ((1u << bits) - 1u);
     int signedRaw = extract_bits(as_type<int>(raw), 0u, bits);
     switch (nfmt)
     {
-    case 0u: return as_type<uint>((float)raw / (float)lowMask);
+    case 0u: return bits >= 32u ? as_type<uint>((float)raw / (float)lowMask) : sharpemu_norm_decode_magnitude(raw, bits);
     case 1u:
     {
-        float snorm = (float)signedRaw / (float)(lowMask >> 1);
-        return as_type<uint>(fmax(snorm, -1.0f));
+        if (bits >= 32u)
+        {
+            return as_type<uint>(fmax((float)signedRaw / (float)(lowMask >> 1), -1.0f));
+        }
+        // |code| / (2^(w-1) - 1) with the code's sign; the most negative code clamps to -1.
+        uint magnitude = (uint)abs(signedRaw);
+        if (magnitude == 0u) return 0u;
+        return magnitude >= (lowMask >> 1) ? (signedRaw < 0 ? 0xBF800000u : 0x3F800000u)
+            : (sharpemu_norm_decode_magnitude(magnitude, bits - 1u) | (signedRaw < 0 ? 0x80000000u : 0u));
     }
     case 2u: return as_type<uint>((float)raw);
     case 3u: return as_type<uint>((float)signedRaw);
@@ -116,8 +124,8 @@ static inline uint sharpemu_format_encode(uint value, uint bits, uint nfmt, uint
     float finite = isnan(f) ? 0.0f : f;
     switch (nfmt)
     {
-    case 0u: return (uint)rint(clamp(finite, 0.0f, 1.0f) * (float)mask);
-    case 1u: return (uint)(int)rint(clamp(finite, -1.0f, 1.0f) * (float)signedMaximum) & mask;
+    case 0u: return sharpemu_norm_encode(value, bits, false);
+    case 1u: return sharpemu_norm_encode(value, bits, true);
     case 2u: return (uint)rint(clamp(finite, 0.0f, (float)mask));
     case 3u: return (uint)(int)rint(clamp(finite, -(float)signedMaximum - 1.0f, (float)signedMaximum)) & mask;
     case 4u: return min(value, mask);
@@ -130,7 +138,11 @@ static inline uint sharpemu_format_encode(uint value, uint bits, uint nfmt, uint
         }
         if (bits == 16u)
         {
-            return (uint)as_type<ushort>((half)f);
+            // A finite value beyond the half range stores the largest half of its sign (65504), as the
+            // console does, not the infinity a host conversion makes; infinity and NaN pass unchanged.
+            uint magnitude = value & 0x7FFFFFFFu;
+            uint saturated = (magnitude > 0x477FE000u && magnitude < 0x7F800000u) ? ((value & 0x80000000u) | 0x477FE000u) : value;
+            return (uint)as_type<ushort>((half)as_type<float>(saturated));
         }
         return value & mask;
     }

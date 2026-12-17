@@ -15,6 +15,9 @@ internal static unsafe class Native
     [StructLayout(LayoutKind.Sequential)] internal readonly record struct Point(double X, double Y);
     [StructLayout(LayoutKind.Sequential)] internal readonly record struct Size(double Width, double Height);
     [StructLayout(LayoutKind.Sequential)] internal readonly record struct Rect(Point Origin, Size Size);
+    [StructLayout(LayoutKind.Sequential)] internal readonly record struct AffineTransform(double A, double B, double C, double D, double Tx, double Ty);
+    // CGPathElement: CGPathElementType (int32) then a CGPoint* whose length depends on the type.
+    [StructLayout(LayoutKind.Sequential)] internal struct PathElement { public int Type; public Point* Points; }
     [DllImport(CF)] internal static extern void CFRelease(nint value);
     [DllImport(CF)] internal static extern nint CFDataCreate(nint allocator, byte* bytes, nint length);
     [DllImport(CF)] internal static extern nint CFStringCreateWithCharacters(nint allocator, char* chars, nint length);
@@ -34,6 +37,9 @@ internal static unsafe class Native
     [DllImport(CT)] internal static extern Rect CTFontGetBoundingRectsForGlyphs(nint font, uint orientation, ushort* glyphs, Rect* bounds, nint count);
     [DllImport(CT)] internal static extern double CTFontGetAdvancesForGlyphs(nint font, uint orientation, ushort* glyphs, Size* advances, nint count);
     [DllImport(CT)] internal static extern void CTFontDrawGlyphs(nint font, ushort* glyphs, Point* positions, nint count, nint context);
+    [DllImport(CT)] internal static extern nint CTFontCreatePathForGlyph(nint font, ushort glyph, AffineTransform* matrix);
+    [DllImport(CG)] internal static extern void CGPathApply(nint path, nint info, delegate* unmanaged<nint, PathElement*, void> function);
+    [DllImport(CG)] internal static extern void CGPathRelease(nint path);
     [DllImport(CG)] internal static extern nint CGBitmapContextCreate(byte* data, nuint width, nuint height, nuint bits, nuint bytesPerRow, nint colorSpace, uint bitmapInfo);
     [DllImport(CG)] internal static extern void CGContextRelease(nint context);
     [DllImport(CG)] internal static extern void CGContextSetGrayFillColor(nint context, double gray, double alpha);

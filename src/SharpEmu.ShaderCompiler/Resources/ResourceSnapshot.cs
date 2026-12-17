@@ -28,6 +28,9 @@ public sealed class ResourceSnapshot
     // starts without one.
     public object? BindingPacket;
 
+    // A recorded compute recipe keeps the compact candidate set so another device can apply its own descriptor limits.
+    public ResourceSpecialization? CompactImageSpecialization { get; init; }
+
     // The heap V#s the draw's bindless heap records are read from, one per heap.
     public BindlessHeapDescriptor[] Heaps { get; init; } = [];
 

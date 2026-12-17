@@ -81,6 +81,9 @@ internal static partial class MetalV2Presenter
     private static long _presentedGuestFrames;
     // Independent of the resettable statistics counters and the published flip queue.
     private static long _adoptedGuestFrameSequence;
+
+    // The adopted guest frame the window last drew (committed to a drawable): the present probe's "presented".
+    private static long _shownGuestFrameSequence;
     private static long _hostFrameSequence;
     private static readonly bool ReusePresentedFrame =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_REUSE_PRESENTED_FRAME") != "0";
@@ -109,6 +112,42 @@ internal static partial class MetalV2Presenter
         _host ?? throw GpuFatal.Fatal("The Metal v2 render host has not been created.");
 
     public static bool IsStarted => Volatile.Read(ref _host) is not null;
+
+    internal enum FlipHostAction
+    {
+        Use,
+        Create,
+        Refuse,
+    }
+
+    /// <summary>
+    /// What a video-out flip does about the render host. The host and its worker used to be created only by the first
+    /// GPU submission, so a title that flips CPU-drawn frames before submitting any GPU work (a splash or loading screen,
+    /// the gpuflip synthetic guest) had every flip refused: A marked them presented and nothing reached the window. Once
+    /// the window is started, a flip creates the host as a submission does. With no window, after the window closed, or
+    /// once the session is shutting down, a flip still refuses rather than starting a worker that nothing would stop.
+    /// </summary>
+    internal static FlipHostAction DecideFlipHost(bool hostExists, bool windowStarted, bool closed, bool shutdownRequested) =>
+        hostExists ? FlipHostAction.Use
+        : windowStarted && !closed && !shutdownRequested ? FlipHostAction.Create
+        : FlipHostAction.Refuse;
+
+    /// <summary>The render host a flip queues on (see <see cref="DecideFlipHost"/>), or null when the flip is refused.</summary>
+    public static MetalRenderHost? HostForFlip()
+    {
+        lock (_gate)
+        {
+            switch (DecideFlipHost(_host is not null, _windowStarted, _closed, HostSessionControl.IsShutdownRequested))
+            {
+                case FlipHostAction.Use:
+                    return _host;
+                case FlipHostAction.Refuse:
+                    return null;
+            }
+        }
+
+        return EnsureHost();
+    }
 
     // MTLGPUFamily.Metal3, the family that has the mesh stage.
     private const nint GpuFamilyMetal3 = 5001;
@@ -530,9 +569,7 @@ internal static partial class MetalV2Presenter
         using var pool = MetalAutoreleasePool.Enter();
         try
         {
-            host.CommandStream.StopAccepting();
-            host.CommandStream.DiscardAll();
-            host.StopCommandThread();
+            host.ShutdownCommandStream();
         }
         catch (Exception exception)
         {
@@ -590,6 +627,8 @@ internal static partial class MetalV2Presenter
                 _presentSampler =CreateLinearSampler(_device);
                 InitializeHdrOutput(window);
                 SyncDrawableSize();
+                // The system menu and screenshots read frames back and pause on a still frame through this presenter.
+                PresenterFrameCapture.Service = FrameCaptureService.Instance;
             }
             finally
             {
@@ -610,6 +649,8 @@ internal static partial class MetalV2Presenter
         }
         finally
         {
+            ReportPresentProbe();
+            ReleaseSystemUiResources();
             ReleasePerfOverlayResources();
             ReleaseOverlayLayerResources();
             Volatile.Write(ref _hostWindow, null);
@@ -689,6 +730,7 @@ internal static partial class MetalV2Presenter
         try
         {
             var window = Volatile.Read(ref _hostWindow);
+            PollFrameReadback();
             if (window is null || window.IsMinimized)
             {
                 Thread.Sleep(8);
@@ -705,6 +747,13 @@ internal static partial class MetalV2Presenter
             AdoptPendingFrame();
             UploadPendingHostFrame();
             UpdateOutputColor(window);
+            if (Volatile.Read(ref _pausedFrame) is { } paused)
+            {
+                PresentPausedFrame(window, paused);
+                return;
+            }
+
+            LeavePausedPresentation();
             // The GPU worker promotes frames too, when it publishes one and when it asks
             // for a flip slot, and a promotion releases the frame it replaces. So the
             // presented frame is read under the gate and held until the encoder has bound
@@ -734,6 +783,8 @@ internal static partial class MetalV2Presenter
 
             try
             {
+                UpdateGpuCapture(presentedSequence);
+                var captureWanted = CaptureWanted();
                 var texture = presented != 0 ? presented : _hostFrameTexture;
                 var width = presented != 0 ? presentedWidth : _hostFrameWidth;
                 var height = presented != 0 ? presentedHeight : _hostFrameHeight;
@@ -750,6 +801,11 @@ internal static partial class MetalV2Presenter
                     ReleaseWarmupSplash();
                 }
 
+                // SHARPEMU_PRESENT_PROBE: a newly adopted guest frame is read back once the capture path is free.
+                var probeSequence = presented != 0 && !movie && texture == presented && MetalPresentProbe.Wants(presentedSequence)
+                    ? presentedSequence
+                    : 0;
+                var probeWanted = probeSequence != 0 && (captureWanted || ReadbackIdle());
                 var stamp = new MetalPresentationStamp(
                     presentedSequence, _hostFrameSequence, movie ? _movieFallbackSerial : 0,
                     texture, _drawableWidth, _drawableHeight, _layerHdrActive,
@@ -760,7 +816,9 @@ internal static partial class MetalV2Presenter
                 // The performance panel refreshes on its own clock, so it also counts as animated.
                 if (ReusePresentedFrame &&
                     !PresentationCache.NeedsPresent(
-                        in stamp, (presented == 0 && !movie) || PerfOverlayNeedsPresent() || OverlayLayersNeedPresent()))
+                        in stamp,
+                        (presented == 0 && !movie) || PerfOverlayNeedsPresent() || OverlayLayersNeedPresent() || captureWanted ||
+                        probeWanted))
                 {
                     ReportPresentationStatistics(presented: false);
                     // nextDrawable normally paces this loop; skipping it must not spin.
@@ -799,12 +857,24 @@ internal static partial class MetalV2Presenter
                 EncodeOverlayLayers(encoder);
                 EncodePerfOverlay(encoder, window.ContentsScale);
                 MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+                if (captureWanted || probeWanted)
+                {
+                    // The same frame without the overlays, after the drawable's pass and before the commit below.
+                    StartFrameReadback(commandBuffer, texture, width, height, !movie && presented != 0 && presentedHdr,
+                        fill: false, probeWanted ? probeSequence : 0, forRequests: captureWanted);
+                }
+
                 MetalNative.SendVoid(commandBuffer, MetalNative.Selector("presentDrawable:"), drawable);
                 MetalMemoryTelemetry.Commits.Add();
                 MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
                 if (MetalV2Diagnostics.FlipCopies && presented != 0 && texture == presented)
                 {
                     MetalFlipCopyPool.NoteSampled(presented, commandBuffer);
+                }
+
+                if (presented != 0 && texture == presented)
+                {
+                    Volatile.Write(ref _shownGuestFrameSequence, presentedSequence);
                 }
 
                 PresentationCache.RecordPresented(in stamp);
@@ -896,6 +966,13 @@ internal static partial class MetalV2Presenter
         }
         while (Volatile.Read(ref _host) is { } host)
         {
+            if (PresentationPaused)
+            {
+                // Nothing is promoted while paused; resuming signals the pacer (ShowPausedFrame).
+                _flipPacerSignal.WaitOne(50);
+                continue;
+            }
+
             var wakeAt = long.MaxValue;
             var waitingForGpu = false;
             // This thread has no pool: what the promotion and the event read autorelease is
@@ -1009,7 +1086,8 @@ internal static partial class MetalV2Presenter
     // reach the display (vblank, flip rate and flip mode).
     private static bool TryPromotePendingLocked()
     {
-        if (!_pendingFrames.TryPeek(out var frame))
+        // While the system menu shows its paused frame no guest frame reaches the display: the flips wait, unmarked.
+        if (Volatile.Read(ref _pausedFrame) is not null || !_pendingFrames.TryPeek(out var frame))
         {
             return false;
         }
@@ -1141,9 +1219,16 @@ internal static partial class MetalV2Presenter
     internal static bool NeedsLinearEncode(ulong pixelFormat, bool hdr) =>
         !hdr && pixelFormat is MtlFormat.Rgba16Float or MtlFormat.Rgba32Float;
 
-    private static void EncodePresent(nint encoder, nint texture, uint frameWidth, uint frameHeight, bool isHdr)
+    /// <summary>The viewport <see cref="EncodePresent"/> draws a frame of this size into in the current drawable.</summary>
+    private static PresentViewport PresentViewportFor(uint frameWidth, uint frameHeight, bool fill) =>
+        PresentViewport.For(_drawableWidth, _drawableHeight, frameWidth, frameHeight, _videoOptions.ScalingMode, fill);
+
+    // sdrTarget: the target is a BGRA8 capture texture, whatever the layer is (the HDR pipeline writes extended-range
+    // floats). fill: stretch over the whole target, as a paused frame (already composed at a drawable's size) is.
+    private static void EncodePresent(
+        nint encoder, nint texture, uint frameWidth, uint frameHeight, bool isHdr, bool sdrTarget = false, bool fill = false)
     {
-        if (_layerHdrActive)
+        if (_layerHdrActive && !sdrTarget)
         {
             EncodeHdrPresentState(encoder, _hdrPresentPipeline, isHdr, _edrCurrentHeadroom);
         }
@@ -1156,33 +1241,16 @@ internal static partial class MetalV2Presenter
             MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), pipeline);
         }
 
-        var scaleX = _drawableWidth / frameWidth;
-        var scaleY = _drawableHeight / frameHeight;
-        var viewportWidth = _drawableWidth;
-        var viewportHeight = _drawableHeight;
-        if (_videoOptions.ScalingMode != HostScalingMode.Stretch)
-        {
-            var scale = _videoOptions.ScalingMode == HostScalingMode.Cover
-                ? Math.Max(scaleX, scaleY)
-                : Math.Min(scaleX, scaleY);
-            if (_videoOptions.ScalingMode == HostScalingMode.Integer && scale >= 1)
-            {
-                scale = Math.Floor(scale);
-            }
-
-            viewportWidth = frameWidth * scale;
-            viewportHeight = frameHeight * scale;
-        }
-
+        var viewport = PresentViewportFor(frameWidth, frameHeight, fill);
         MetalNative.SendVoidViewport(
             encoder,
             MetalNative.Selector("setViewport:"),
             new MtlViewport
             {
-                OriginX = (_drawableWidth - viewportWidth) * 0.5,
-                OriginY = (_drawableHeight - viewportHeight) * 0.5,
-                Width = viewportWidth,
-                Height = viewportHeight,
+                OriginX = viewport.X,
+                OriginY = viewport.Y,
+                Width = viewport.Width,
+                Height = viewport.Height,
                 ZNear = 0,
                 ZFar = 1,
             });
@@ -1353,7 +1421,7 @@ internal static partial class MetalV2Presenter
             $"host_hz={hostHz} seconds={window} published={published} adopt_blocked={blocked} " +
             $"flip_attempts={flips.Attempts} flip_no_buffer={flips.WithoutBuffer} " +
             $"flip_discarded={flips.Discarded} flip_published={flips.Published} " +
-            $"flip_refreshed={flips.Refreshed} {DescribeGpuMemory()}" +
+            $"flip_refreshed={flips.Refreshed} {DescribeGpuMemory()} {SharpEmu.Libs.VideoOut.GuestFramePacer.TakeReport()}" +
             (MetalV2Diagnostics.FlipCopies ? " " + MetalFlipCopyPool.TakeReport() : ""));
     }
 

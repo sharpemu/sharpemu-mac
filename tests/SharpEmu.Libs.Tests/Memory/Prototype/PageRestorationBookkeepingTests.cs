@@ -99,13 +99,16 @@ public sealed class PageRestorationBookkeepingTests
         var untouched = new RestorationMembership(unattempted);
         Assert.Equal(ReleaseStep.NativeRestoreRequired, page.TryBegin(member, out var warm));
         Assert.True(page.Complete(warm, false, 12));
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var step = page.TryBegin(member, out var ticket);
-        var completed = page.Complete(ticket, false, 13);
-        var after = GC.GetAllocatedBytesForCurrentThread();
+        var step = ReleaseStep.NativeRestoreRequired;
+        var completed = false;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            step = page.TryBegin(member, out var ticket);
+            completed = page.Complete(ticket, false, 13);
+        });
+        Assert.Equal(0, allocated);
         Assert.Equal(ReleaseStep.NativeRestoreRequired, step);
         Assert.True(completed);
-        Assert.Equal(before, after);
         Assert.False(member.Released);
         Assert.Equal(1, page.Watchers);
         Assert.Equal(13, member.LastError);

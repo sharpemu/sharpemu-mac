@@ -43,10 +43,10 @@ public static class NativeColorClear
             GpuFormat.B8G8R8A8Unorm or GpuFormat.B8G8R8A8Srgb or GpuFormat.A2R10G10B10UnormPack32 or
                 GpuFormat.A1R5G5B5UnormPack16 or GpuFormat.R5G6B5UnormPack16 =>
                 Color(rgb, rgb, first, last),
-            GpuFormat.R4G4B4A4UnormPack16 => Color(last, rgb, rgb, first),
+            GpuFormat.R4G4B4A4UnormPack16 or GpuFormat.R5G5B5A1UnormPack16 => Color(last, rgb, rgb, first),
             GpuFormat.R8G8B8A8Unorm or GpuFormat.R8G8B8A8Srgb or GpuFormat.A2B10G10R10UnormPack32 or
                 GpuFormat.R16G16B16A16Unorm or GpuFormat.R16G16B16A16Sfloat or GpuFormat.R32G32B32A32Sfloat or
-                GpuFormat.B10G11R11UfloatPack32 => Color(first, rgb, rgb, last),
+                GpuFormat.B10G11R11UfloatPack32 or GpuFormat.E5B9G9R9UfloatPack32 => Color(first, rgb, rgb, last),
             _ => null,
         };
         color = decoded.GetValueOrDefault();

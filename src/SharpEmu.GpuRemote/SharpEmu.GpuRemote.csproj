@@ -11,7 +11,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
   A leaf assembly with no SharpEmu references, built AnyCPU, so both architectures' processes
   can load it, and so can any layer that has to cross the line - the fault handler in
-  SharpEmu.Cpu.DirectExecution.MacOS.X64 included. The split's wiring on top of it is
+  SharpEmu.Cpu.DirectExecution.MacOS.X64 included. It also holds HostChildProcess, the fork-free
+  (posix_spawn) way the x86-64 emulator starts its child processes, and RosettaSafeFlush, which keeps
+  the GC's process-wide barrier off Rosetta's thread_get_state in every x86-64 process and makes every
+  fork that remains (Process.Start, libraries) wait for the suspensions that barrier makes. The split's wiring on top of it is
   SharpEmu.GpuSplit; see GpuProcessHost (A) and GpuProcessClient (B) for the processes.
 -->
 <Project Sdk="Microsoft.NET.Sdk">

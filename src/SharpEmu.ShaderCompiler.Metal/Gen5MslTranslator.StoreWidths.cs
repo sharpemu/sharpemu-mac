@@ -14,7 +14,7 @@ public static partial class Gen5MslTranslator
 {
     /// <summary>
     /// Writes the store width code of every written integer storage image from its bound T#: above the store channel
-    /// map of an image that has one (its bits 12-13), in the image's width slot otherwise. A null or absent descriptor
+    /// map of an image that has one (its bits 13-14, StoreWidthCodeShift), in the image's width slot otherwise. A null or absent descriptor
     /// gives code 0 (stored whole; the write lands on a null texture).
     /// </summary>
     public static void WriteStoreWidths(uint[] shaderData, BindingLayout layout, IReadOnlyList<ImageResource> images,

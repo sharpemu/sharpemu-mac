@@ -273,6 +273,10 @@ internal sealed partial class MetalRenderHost :
 
     public IImageFormatSupport FormatSupport => this;
 
+    // The pixel-output side asks the same colour-attachment question as the attachments (upstream's
+    // ShaderPipelineCache.ResolveBoundTargets PackedColorTarget.TrySelect), so both agree on slots and export mappings.
+    public IImageFormatSupport ColorTargetFormatSupport => this;
+
     public uint MaxPushDescriptors => 0;
 
     // Each stage has its own argument buffer, so compute and graphics stages share one per-stage budget
@@ -462,9 +466,43 @@ internal sealed partial class MetalRenderHost :
         return _commandBuffer;
     }
 
+    // Stores a recorded dispatch made into a staged copy of the bytes count too: they reach guest memory only when the
+    // open encoder ends (EncodeStagedStores), so a window view bound by the next dispatch of the same encoder read the
+    // bytes from before them.
+    bool IMetalImageCacheOwner.HeldWritesTouch(ulong address, ulong size) =>
+        (_deferredLabelCopies.Count != 0 && DeferredLabelCopiesTouch(address, size)) || DeferredFillsOver(address, size) ||
+        (_stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(address, size));
+
+    private long _windowViewOrderFailures;
+    private int _windowViewOrderFailureLogged;
+
+    /// <summary>Window views bound over a held GPU write that did not land ahead of the bind.</summary>
+    internal long TakeWindowViewOrderFailures() => Interlocked.Exchange(ref _windowViewOrderFailures, 0);
+
+    void IMetalImageCacheOwner.NoteWindowViewOverHeldWrite(ulong address, ulong size)
+    {
+        Interlocked.Increment(ref _windowViewOrderFailures);
+        if (Interlocked.Exchange(ref _windowViewOrderFailureLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A texture that reads guest memory in place was bound before a held GPU write into its " +
+                $"bytes landed, so it reads the bytes from before the write: range=0x{address:X16}+0x{size:X} " +
+                $"held_copies={_deferredLabelCopies.Count} held_fills={_deferredFills.Count} serial={_submissionSerial}. " +
+                $"Later ones are counted only (TakeWindowViewOrderFailures).");
+        }
+    }
+
+    /// <summary>Test seam: every transient ring as if full, so the next reservation wraps (MetalGuestMemory.FillRingsForTest).</summary>
+    internal void FillTransientRingsForTest() => _guestMemory.FillRingsForTest();
+
     // Everything the cache and the transfers encode needs the encoders closed first.
-    void IMetalImageCacheOwner.LandHeldCopies(ulong address, ulong size) =>
+    void IMetalImageCacheOwner.LandHeldCopies(ulong address, ulong size)
+    {
         OrderAfterDeferredCopies(address, size, LabelLandCause.Image);
+        OrderAfterStagedStores(address, size);
+    }
+
+    void IMetalImageCacheOwner.NoteUploadFromGuest(ulong address, ulong size) => NoteUploadOverCompletionStores(address, size);
 
     IMetalSubmissionContext IMetalImageCacheOwner.BeginTransfer(MetalTransferCause cause) =>
         BeginTransferTouching(cause, 0, 0);
@@ -1463,6 +1501,21 @@ internal sealed partial class MetalRenderHost :
     /// <summary>Recorded work stores into this guest range.</summary>
     public void NoteGuestMemoryWrite(ulong address, ulong size, MetalGpuWriteOrigin origin)
     {
+        // A command-processor transfer encoded now (COPY_DATA, DMA_DATA, a fill, a GDS or statistics copy into guest
+        // memory) is a store a later label must not reach the CPU ahead of (CpuOrderedLabels). Shader stores keep the
+        // label's cache action; held copies are tracked where they land (NoteHeldCopyWrite).
+        if (origin is MetalGpuWriteOrigin.Fill or MetalGpuWriteOrigin.Copy)
+        {
+            _storesAwaitCpuBarrier = true;
+        }
+
+        NoteHeldCopyWrite(address, size, origin);
+    }
+
+    // NoteGuestMemoryWrite for a copy recorded into the held list (or landed with it): the landing sets the CPU-order
+    // flag for it, in stream order with the labels of its batch.
+    private void NoteHeldCopyWrite(ulong address, ulong size, MetalGpuWriteOrigin origin)
+    {
         // Recorded after any pending command-processor bytes there, so it is what a read
         // of them has to see from now on, whenever it lands.
         using (var overlayScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.WriteNoteOverlays))
@@ -1485,6 +1538,11 @@ internal sealed partial class MetalRenderHost :
             _stagedStorageCopies?.Forget(address, size);
             _stagedRanges?.OnGpuWrite(address, size, origin);
             NoteLabelStagedReadsWrite(address, size);
+        }
+
+        if (origin is MetalGpuWriteOrigin.Fill or MetalGpuWriteOrigin.Copy or MetalGpuWriteOrigin.EndOfPipeLabel)
+        {
+            NoteHeapStreamWrite(address, size);
         }
 
         if (SharpEmu.HLE.GpuWriteRing.Enabled)
@@ -1549,6 +1607,9 @@ internal sealed partial class MetalRenderHost :
     private readonly Dictionary<string, int> _waitOrigins = new(StringComparer.Ordinal);
     private ulong _unboundedProducer;
 
+    /// <summary>Test probe: held overlay entries (owed command-processor stores memory does not hold yet).</summary>
+    internal int HeldOverlayEntriesForTest => _cpOverlay.HeldCount;
+
     /// <summary>
     /// Recorded work stores into guest memory without a known destination. Only the
     /// paths that genuinely cannot name their range use this: it makes every later
@@ -1556,6 +1617,11 @@ internal sealed partial class MetalRenderHost :
     /// </summary>
     public void NoteUnboundedGuestMemoryWrite()
     {
+        // A command-processor store owed before this write lands first: the write may cover its bytes and must end up on
+        // top, and the overlay keeps a held entry through the clear below, which would otherwise answer the store's bytes
+        // over the shader's. The bind's caller has landed them before the preparation (LandOwedStoresBeforePreparation),
+        // so there this is the one read of the pending count.
+        LandAllCompletionStores();
         // The store may reach DCC metadata without re-arming a claim there.
         _imageCache.ForgetAllStandingDccClaims();
         SupersedeAllKernelCopyChecks();
@@ -1736,6 +1802,9 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // A command-processor store the CPU lands at completion, owed over these bytes, lands before the fill writes them.
+        OrderAfterCompletionStores(address, size);
+
         if (allowHost && TryFillGuestMemoryOnHost(address, size, value))
         {
             return;
@@ -1766,6 +1835,8 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // A stencil plane a pass still owes guest memory goes out before the fill (MetalImageCache.StencilPlaneWrites.cs).
+        _imageCache.PublishUnderGpuWrite(address, size);
         // A label held for the commit over these bytes lands first, so the fill overwrites it in stream order.
         OrderAfterDeferredCopies(address, size, LabelLandCause.Transfer);
         if (TryDeferFillToPassEnd(address, size, value, in range) ||
@@ -1891,6 +1962,11 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // A command-processor store the CPU lands at completion is in the source before any path below reads it, and one
+        // owed over the destination lands before the copy writes it, not over the copy afterwards.
+        OrderAfterCompletionStores(source, size);
+        OrderAfterCompletionStores(destination, size);
+
         if (SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapProbe.Enabled && _overlapProbe!.Owes(source, size))
         {
             // SHARPEMU_FRAME_OVERLAP_PROBE=1: the source is a publication still queued, so the copy is one
@@ -1946,6 +2022,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         FlushGpuWrites(source, size, MetalWritebackCause.GuestCopy);
+        _imageCache.PublishUnderGpuWrite(destination, size);
         // A label held for the commit over the source or the destination lands first, as a boundary used to land it.
         OrderAfterDeferredCopies(source, size, LabelLandCause.Transfer);
         OrderAfterDeferredCopies(destination, size, LabelLandCause.Transfer);
@@ -2131,6 +2208,14 @@ internal sealed partial class MetalRenderHost :
             return ReadOnCommandThread(address, destination);
         }
 
+        // A parse-time read (a packet operand, the words a recognised fill or copy kernel is decoded from) comes after a
+        // command-processor store into its bytes that the host lands at completion (CompletionLandedWriteSceneTests.AWordCopy...).
+        // The wait commits and waits on the worker only; another thread's read (a flip, a test) reads memory as it is.
+        if (_relay.IsGpuQueueThread)
+        {
+            OrderAfterCompletionStores(address, (ulong)destination.Length);
+        }
+
         // A read of bytes an image the GPU drew into owns comes after the draws deferred before it.
         // Command memory is read packet by packet, so the rest is not drained for: a deferred draw
         // records no write anywhere else that the read would wait for (an operand read drains).
@@ -2198,7 +2283,7 @@ internal sealed partial class MetalRenderHost :
         // runs, and almost none of them land anywhere the GPU has written. Two
         // comparisons answer that, and skipping the full test keeps a message send
         // and two range scans off the per-packet path.
-        if (!_gpuWrites.MayCover(address, size) && !_imageCache.MayOwn(address, size))
+        if (!_gpuWrites.MayCover(address, size) && !_imageCache.MayOwn(address, size) && !_imageCache.HasStaleHtile(address, size))
         {
             return _memory.TryRead(address, destination);
         }
@@ -2256,7 +2341,8 @@ internal sealed partial class MetalRenderHost :
     {
         _lastReadAddress = address;
         _lastReadSize = size;
-        if (_imageCache.HasGpuModifiedImageBytes(address, size))
+        // HTile words of rendered depth are generated on the GPU before they are read (MetalImageCache.Htile.cs).
+        if (_imageCache.HasGpuModifiedImageBytes(address, size) || _imageCache.HasStaleHtile(address, size))
         {
             AbandonSpeculativeWait(address, size);
             NoteHostReadWait(address, size, image: true);
@@ -2803,6 +2889,7 @@ internal sealed partial class MetalRenderHost :
         var memoStamp = !isWritten && ReadBindingMemoEnabled ? ReadBindingStamp() : default;
         // A buffer binding sees guest memory, so any image that owns these bytes
         // publishes them first; a written binding also invalidates those images.
+        OrderAfterCompletionStores(address, size);
         var flushFoundImage = _imageCache.FlushGpuWrites(address, size, MetalWritebackCause.BufferBinding, isWritten);
         // A read takes the storage path: its window, a guest view, or a staged copy that
         // holds the GPU's writes still in flight in this command buffer - whole, however
@@ -2990,6 +3077,8 @@ internal sealed partial class MetalRenderHost :
             // calls no link resolved at all.
             $"call_marks={TakeMarkedCalls()} unlinked_calls={UnlinkedCalls} " +
             $"leave_out=[{FormatLeaveOutCounters()}] " +
+            // Heap records marked, resolved and why the rest read null; the record scan; views grown on demand.
+            $"{TakeHeapReport()} " +
             // Pipelines specialized for a draw's buffer words, and the draws on them (FormatBufferWordCounters).
             $"buffer_words=[{FormatBufferWordCounters()}] " +
             $"buffer_words_compute=[{FormatBufferWordComputeCounters()}] " +
@@ -3003,6 +3092,9 @@ internal sealed partial class MetalRenderHost :
             $"prefetch=[{FormatPrefetchCounters()}] " +
             // The command thread's synchronous calls and their wait, its wait for room in the queue, and its items.
             $"cthread=[{FormatCommandThreadCounters()}] " +
+            // Draws whose shared depth clamp reached outside [0, 1], which Metal cannot honour (SetDynamicState), and
+            // the refusals of the new shared render state Metal lacks so far (MetalRenderHost.Unported.cs).
+            $"unhonoured_depth_clamps={UnhonouredDepthClamps} {FormatUnportedCounters()} " +
             (NativeOcclusionEnabled ? $"occlusion=[dumps={_oqDumps} reductions={_oqReductions} buffers={_oqBatches.Count} budget_waits={_oqBudgetWaits} unused_passes={_oqUnusedPasses} initialized_slots={_oqInitializedSlots}] " : string.Empty) +
             // Sampled bindings the texture memo answered, those whose stamp failed between the preparation
             // and the bind, lookups made in full, results memoised, and entries held.
@@ -3018,7 +3110,8 @@ internal sealed partial class MetalRenderHost :
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +
-            $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} " +
+            $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} " +
+            $"depth_clear_loads_ro={_imageCache.TakeReadOnlyDepthClearLoads()} stencil_planes_moved={_imageCache.TakeMovedStencilPlanes()} " +
             // Shaders whose control flow the structured emitter could express, against
             // the ones that fell back to the PC dispatcher: a dispatcher shader keeps the
             // whole guest register file live across its loop, so a rising count here is
@@ -3026,7 +3119,9 @@ internal sealed partial class MetalRenderHost :
             $"msl_structured={ShaderCompiler.Metal.Gen5MslTranslator.Statistics.ControlFlowForms.Structured} " +
             $"msl_dispatcher={ShaderCompiler.Metal.Gen5MslTranslator.Statistics.ControlFlowForms.Dispatcher} " +
             $"uploads={uploads} writebacks={writebacks} evictions={evictions} failed={failed} " +
-            (_meshletCache?.TakeCounters() ?? "meshlet_draws=0") + " " + TakeIndirectCounters());
+            (_meshletCache?.TakeCounters() ?? "meshlet_draws=0") + " " + TakeIndirectCounters() + " " +
+            // Counts and indices read on the CPU for last-provoking / point-mode draws, and the reads that drained the queue.
+            TakeRewriteCounters());
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.TakeWindowLine() is { } overlapLine)
         {
             Console.Error.WriteLine(overlapLine);
@@ -3306,14 +3401,55 @@ internal sealed partial class MetalRenderHost :
 
     public Exception Fatal(string message) => GpuFatal.Fatal(message);
 
+    private int _disposeStarted;
+
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
         {
             return;
         }
 
+        // The threads this host started end before anything they use is released. A host disposed without the
+        // presenter's shutdown (the scene tests make and drop hundreds) left its command thread and the
+        // translation's program resolvers parked for good: the stream stops as the presenter stops it, then the
+        // resolvers, which the command thread's items wait on, then the frame pacer, which polls the shared event.
+        // The stream stops before the host counts as disposed: the items it already handed over still record
+        // (IsRecording is false once disposed, and a draw then has no command buffer).
+        //
+        // A thread that does not end within its bound is reported and left running, and what it can still read is then
+        // kept (leaked) instead of released, with one warning naming both (KeptOnDispose):
+        //   command stream thread: the translation (and so its resolvers), the image cache, the guest memory mappings,
+        //     the pipelines and the shared event (its reads of command memory and waits: ReadOnCommandThread,
+        //     ReadWaitOperandOnCommandThread, SignaledSerial); the rest it reaches only through the worker's items.
+        //   program resolvers (and the translation's other pools): the pipelines, the image cache, the guest memory
+        //     mappings and the shared event (ConcurrentResolve).
+        //   frame pacer: the shared event (GpuWorkOutstanding).
+        //   completion queues: the shared event (not retained by the queue) and everything released after them, since
+        //     completion work is host work of any kind.
+        //   pipeline compiler and buffer-word variant builders: the pipelines (DisposePipelines).
+        //   schedule nudge: nothing (it retains the command buffers it waits on).
+        bool streamEnded;
+        try
+        {
+            using var pool = MetalAutoreleasePool.Enter();
+            streamEnded = ShutdownCommandStream();
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine($"[METAL-V2][WARN] The command stream could not stop: {exception.Message}");
+            streamEnded = CommandThreadEnded;
+        }
+
         _disposed = true;
+        // A command thread that did not end still produces into the translation: it keeps it (and its resolvers).
+        var resolversEnded = streamEnded && (_translation?.Stop() ?? true);
+        var pacerEnded = (Interlocked.Exchange(ref _framePacer, null)?.Stop() ?? true) && !_framePacerLeft;
+        ThreadsStoppedForTests?.Invoke();
+        var left = new List<string>();
+        if (!streamEnded) left.Add(SharpEmu.Libs.Gpu.GpuCommands.DeferredCommandThread.ThreadName);
+        if (!resolversEnded) left.Add(SharpEmu.Libs.Gpu.Rendering.ParallelProgramPrefetch.ThreadName);
+        if (!pacerEnded) left.Add(SharpEmu.Libs.VideoOut.GuestFramePacer.ThreadName);
         try
         {
             EndEncoders(PassEndCause.Other);
@@ -3332,7 +3468,8 @@ internal sealed partial class MetalRenderHost :
                 _previousCommandBuffer = 0;
             }
 
-            _scheduleNudge?.Dispose();
+            // A nudge thread left running touches only the command buffers it retained: nothing is kept for it.
+            _ = _scheduleNudge?.Stop();
             // Committed ahead of the buffer just waited for, so finished with it.
             RetireUploadPreludes(CompletedSerial, all: true);
             ReleaseInFlightSubmissions();
@@ -3341,10 +3478,29 @@ internal sealed partial class MetalRenderHost :
             DisposeStepReport();
             DisposeShaderCalls();
             DisposeSuperResolution();
+            ReleaseBlankFlipTexture();
         }
         catch (Exception exception)
         {
             Console.Error.WriteLine($"[METAL-V2][WARN] The render host could not drain on shutdown: {exception.Message}");
+        }
+
+        // The completion queues stop before anything their work may touch is released.
+        var completionsEnded = _completions.Stop() & (_hoistCompletions?.Stop() ?? true);
+        if (!completionsEnded) left.Add(MetalCompletionQueue.ThreadName);
+        var keepAll = !completionsEnded;
+        var keepResolved = keepAll || !streamEnded || !resolversEnded;
+        var keepEvent = keepResolved || !pacerEnded;
+        var kept = new List<string>();
+        if (keepAll)
+        {
+            // The compile threads still end (bounded) before the host gives up on releasing.
+            _ = DisposePipelines(keep: true);
+            kept.Add("label barrier events, occlusion, label scatter, thread dispatch, fill words, write fences, host movie, " +
+                "bindless heap and images, pipelines, image cache, guest memory mappings, staged ranges, transfer, shared event");
+            KeptOnDispose = kept;
+            ReportKept(left, kept);
+            return;
         }
 
         foreach (var (retired, _) in _retiredLabelBarrierEvents)
@@ -3365,8 +3521,6 @@ internal sealed partial class MetalRenderHost :
             _deviceBarrierEvent = 0;
         }
 
-        _completions.Dispose();
-        _hoistCompletions?.Dispose();
         DisposeNativeOcclusion();
         DisposeLabelScatter();
         DisposeThreadDispatch();
@@ -3376,17 +3530,51 @@ internal sealed partial class MetalRenderHost :
         DisposeHostMovie();
         DisposeBindlessHeap();
         DisposeBindlessImages();
-        DisposePipelines();
-        (_transfer as IDisposable)?.Dispose();
-        // The guest has gone: released chunks are not restored on the way out.
-        _imageCache.SingleCopy = null;
-        _singleCopy?.Dispose();
-        _imageCache.Dispose();
-        _stagedRanges?.Dispose();
-        _guestMemory.Dispose();
-        if (_sharedEvent != 0)
+        if (!DisposePipelines(keep: keepResolved))
+        {
+            kept.Add("pipelines");
+        }
+
+        if (keepResolved)
+        {
+            kept.Add("image cache, guest memory mappings, staged ranges, transfer");
+        }
+        else
+        {
+            (_transfer as IDisposable)?.Dispose();
+            // The guest has gone: released chunks are not restored on the way out.
+            _imageCache.SingleCopy = null;
+            _singleCopy?.Dispose();
+            _imageCache.Dispose();
+            _stagedRanges?.Dispose();
+            _guestMemory.Dispose();
+        }
+
+        if (keepEvent)
+        {
+            kept.Add("shared event");
+        }
+        else if (_sharedEvent != 0)
         {
             MetalNative.SendVoid(_sharedEvent, SelRelease);
+        }
+
+        KeptOnDispose = kept;
+        ReportKept(left, kept);
+    }
+
+    /// <summary>Tests: runs in Dispose right after the command thread, the resolvers and the frame pacer were stopped.</summary>
+    internal Action? ThreadsStoppedForTests { get; set; }
+
+    /// <summary>What Dispose did not release because a thread left running may still read it (empty normally).</summary>
+    internal IReadOnlyList<string> KeptOnDispose { get; private set; } = [];
+
+    private static void ReportKept(List<string> left, List<string> kept)
+    {
+        if (kept.Count != 0)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN] The render host left threads running at shutdown ({string.Join(", ", left)}); what they may still read is not released: {string.Join("; ", kept)}.");
         }
     }
 

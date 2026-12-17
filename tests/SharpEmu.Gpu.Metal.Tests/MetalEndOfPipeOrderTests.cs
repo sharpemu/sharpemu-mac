@@ -239,10 +239,12 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
     }
 
     // Held to the commit, label copies inside and outside an open encoder wait for it and land
-    // behind one barrier, in stream order. A transfer over other bytes leaves them held; one
-    // over their bytes lands them first (MetalClearFoldingTests.AGpuWriteRecordedAfterTheOwedBytes...).
+    // behind one barrier, in stream order, except the labels recorded after a write: those land
+    // after the rest, behind a second barrier the CPU observes (CpuOrderedLabels). A transfer over
+    // other bytes leaves them held; one over their bytes lands them first
+    // (MetalClearFoldingTests.AGpuWriteRecordedAfterTheOwedBytes...).
     [Fact]
-    public void LabelCopiesWaitForTheCommitAndLandBehindOneBarrierInOrder()
+    public void LabelCopiesWaitForTheCommitAndLandInStreamOrderWithLabelsAfterAWriteLast()
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
@@ -274,7 +276,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
 
         host.FlushCommandBuffer();
         Assert.Equal(0, host.DeferredLabelCopyCount);
-        Assert.Equal(1L, host.TakeLabelBarriers());
+        Assert.Equal(2L, host.TakeLabelBarriers());
         WaitForGpu(host, host.LastWorkSerial);
         WaitForCompletions(host);
         Assert.Equal(3UL, rig.Backing.Read64(WindowedLabel));
@@ -661,6 +663,44 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
     }
 
     /// <summary>
+    /// A queue disposed while it holds work the GPU will never reach ends its thread after a bounded wait and drops
+    /// that work. Before, the thread spun on a core until the process ended.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStoppedQueueDropsWorkTheGpuNeverReachesAndItsThreadEnds(bool published)
+    {
+        if (!RequireDevice()) return;
+        var sharedEvent = MetalNative.Send(Device.Value, MetalNative.Selector("newSharedEvent"));
+        Assert.NotEqual(0, sharedEvent);
+        try
+        {
+            var completions = new MetalCompletionQueue(sharedEvent);
+            var ran = 0;
+            const ulong serial = 7;
+            completions.Enqueue(serial, () => Volatile.Write(ref ran, 1));
+            if (published)
+            {
+                completions.Publish(serial);
+            }
+
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            completions.Dispose();
+            started.Stop();
+
+            Assert.False(completions.ThreadIsAliveForTest, "the completion thread outlived Dispose");
+            Assert.Equal(1, completions.DroppedAtStop);
+            Assert.Equal(0, Volatile.Read(ref ran));
+            Assert.InRange(started.ElapsedMilliseconds, 0, MetalCompletionQueue.StopGraceMilliseconds + 900);
+        }
+        finally
+        {
+            MetalNative.SendVoid(sharedEvent, MetalNative.Selector("release"));
+        }
+    }
+
+    /// <summary>
     /// A clock that rides the next commit is still committed by a wait packet polling it, so
     /// a queue waiting on the stamp never waits for the worker to park.
     /// </summary>
@@ -877,7 +917,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
 
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write32, 1, WindowedLabel, 1));
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.AtomicAdd32, 1, LaterLabel, 3));
-        Assert.Equal(5u, rig.Backing.Read32(LaterLabel));
+        // No read of the label here: recording an owed label commits its own command buffer, so its
+        // completion can already have applied the add by now (seen as 8 on a loaded machine).
 
         host.FlushCommandBuffer();
         WaitForGpu(host, host.LastWorkSerial);

@@ -137,6 +137,10 @@ public static class GameServiceStubs
         Target = Generation.Gen5, LibraryName = "libSceTextToSpeech2")]
     public static int TextToSpeech2Initialize(CpuContext ctx) => Ok(ctx);
 
+    [SysAbiExport(Nid = "SoWHuVW0gpU", ExportName = "sceTextToSpeech2Terminate",
+        Target = Generation.Gen5, LibraryName = "libSceTextToSpeech2")]
+    public static int TextToSpeech2Terminate(CpuContext ctx) => Ok(ctx);
+
     [SysAbiExport(Nid = "X0HZNbSiqyg", ExportName = "sceTextToSpeech2Open",
         Target = Generation.Gen5, LibraryName = "libSceTextToSpeech2")]
     public static int TextToSpeech2Open(CpuContext ctx) =>
@@ -153,6 +157,10 @@ public static class GameServiceStubs
     [SysAbiExport(Nid = "kvYEw2lBndk", ExportName = "sceGameLiveStreamingInitialize",
         Target = Generation.Gen5, LibraryName = "libSceGameLiveStreaming")]
     public static int GameLiveStreamingInitialize(CpuContext ctx) => Ok(ctx);
+
+    [SysAbiExport(Nid = "9yK6Fk8mKOQ", ExportName = "sceGameLiveStreamingTerminate",
+        Target = Generation.Gen5, LibraryName = "libSceGameLiveStreaming")]
+    public static int GameLiveStreamingTerminate(CpuContext ctx) => ctx.SetReturn(0);
 
     [SysAbiExport(Nid = "isruqthpYcw", ExportName = "sceSharePlayInitialize",
         Target = Generation.Gen5, LibraryName = "libSceSharePlay")]
@@ -212,6 +220,10 @@ public static class GameServiceStubs
     [SysAbiExport(Nid = "zoxb0wEChEM", ExportName = "sceContentDeleteInitialize",
         Target = Generation.Gen5, LibraryName = "libSceContentDelete")]
     public static int ContentDeleteInitialize(CpuContext ctx) => Ok(ctx);
+
+    [SysAbiExport(Nid = "5XLSih32qHA", ExportName = "sceContentDeleteTerminate",
+        Target = Generation.Gen5, LibraryName = "libSceContentDelete")]
+    public static int ContentDeleteTerminate(CpuContext ctx) => ctx.SetReturn(0);
 
     [SysAbiExport(Nid = "Fc8qxlKINYQ", ExportName = "sceVideoRecordingSetInfo",
         Target = Generation.Gen5, LibraryName = "libSceVideoRecording")]

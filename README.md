@@ -38,6 +38,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 > [!IMPORTANT]
 > **Official channels:** Only **sharpemu.app** and the links listed in this GitHub repository are affiliated with SharpEmu. Any other websites, accounts, or donation pages are unofficial and unauthorized.
+>
+> **Source mirrors** · [GitLab](https://gitlab.com/sharpemu-dev/sharpemu) · [Codeberg](https://codeberg.org/sharpemu/sharpemu)
 
 > [!WARNING]
 > SharpEmu is an experimental PS5 emulator developed from scratch in C#. The current focus is on accuracy and infrastructure setup rather than game-specific compatibility. Compatibility and performance vary by game and by Mac.
@@ -126,6 +128,8 @@ SharpEmu.app/Contents/MacOS/SharpEmu "/path/to/game/eboot.bin" --log-file
   with `sce_sys/param.json` and the game's data and modules beside it.
 - A `.zar` archive of a whole game folder, with `eboot.bin` at its root. The GUI
   can pack a game folder into a `.zar`.
+- A fake package (fPKG, `.pkg`) or an exFAT image (`.exfat`) of a game. These run
+  straight from the file, without extracting it.
 
 Settings, save data and shader caches live under one data root. Inside
 `SharpEmu.app` that is `~/Library/Application Support/SharpEmu`. Every log,

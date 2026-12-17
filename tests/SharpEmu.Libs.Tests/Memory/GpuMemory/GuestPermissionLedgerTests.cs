@@ -44,13 +44,15 @@ public sealed class GuestPermissionLedgerTests
                 Assert.InRange(validEnd, (ulong)address + 1, answerEnd);
             }
         }
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (ulong address = 0; address < 256; address++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            _ = ledger.Lookup(address);
-            _ = ledger.Lookup(address, out _);
-        }
-        Assert.Equal(before, GC.GetAllocatedBytesForCurrentThread());
+            for (ulong address = 0; address < 256; address++)
+            {
+                _ = ledger.Lookup(address);
+                _ = ledger.Lookup(address, out _);
+            }
+        });
+        Assert.Equal(0, allocated);
     }
 
     [Fact]
@@ -158,6 +160,7 @@ public sealed class GuestPermissionLedgerTests
             Interlocked.Increment(ref started);
             while (!Volatile.Read(ref done))
             {
+                GcSafePoint.Poll();
                 for (var record = 0UL; record < records; record++)
                 {
                     var start = first + record * stride;
@@ -256,7 +259,7 @@ public sealed class GuestPermissionLedgerTests
     }
 
     [Fact]
-    public void Lookup_ConcurrentWithSetSeesEitherTheOldOrTheNewProtection()
+    public async Task Lookup_ConcurrentWithSetSeesEitherTheOldOrTheNewProtection()
     {
         var ledger = new GuestPermissionLedger();
         ledger.Set(0x10000, 0x10000, GuestPageProtection.Read);
@@ -265,6 +268,7 @@ public sealed class GuestPermissionLedgerTests
         {
             for (var round = 0; !stop.IsCancellationRequested; round++)
             {
+                GcSafePoint.Poll();
                 ledger.Set(0x10000 + (ulong)(round % 16) * 0x1000, 0x1000, round % 2 == 0 ? GuestPageProtection.None : GuestPageProtection.Read);
                 ledger.Set(0x40000 + (ulong)(round % 8) * 0x1000, 0x1000, GuestPageProtection.Execute);
                 ledger.Clear(0x40000 + (ulong)(round % 8) * 0x1000, 0x1000);
@@ -288,7 +292,7 @@ public sealed class GuestPermissionLedgerTests
         }
 
         stop.Cancel();
-        writer.Wait();
+        await writer;
         Assert.Equal(0, unexpected);
     }
 }

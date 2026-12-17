@@ -92,6 +92,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     private readonly Thread _thread;
     private readonly bool _useHostQos;
     private SharpEmu.HLE.Host.HostHelperThread? _helperThread;
+    /// <summary>The producer thread's name (and its HostThreadLifetime kind).</summary>
+    public const string ThreadName = "SharpEmu command stream";
+
     private int _producerThreadId;
     private int _started;
     private readonly object _lock = new();
@@ -144,7 +147,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         _useHostQos = useHostQos;
         if (recycleAsyncItems ?? RecycleAsyncItemsEnabled)
             _recycledItems = new Item?[MaxOutstanding];
-        _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu command stream" };
+        _thread = new Thread(SharpEmu.HLE.Host.HostThreadLifetime.Tracked(ThreadName, Run).Invoke) { IsBackground = true, Name = ThreadName };
     }
 
     public void Start()
@@ -152,7 +155,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         if (Interlocked.Exchange(ref _started, 1) != 0)
             throw new ThreadStateException("The command thread has already started.");
         if (_useHostQos)
-            _helperThread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu command stream", 16 * 1024 * 1024, Run);
+            _helperThread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 16 * 1024 * 1024, Run);
         else
             _thread.Start();
     }
@@ -180,6 +183,25 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     public Action? ProducerIdle { get; set; }
 
     public bool IsProducerThread => Environment.CurrentManagedThreadId == Volatile.Read(ref _producerThreadId);
+
+    // What the command stream thread is doing, for the guest frame pacer (upstream's CommandThread states).
+    internal const int ProducerBusy = 0;
+    internal const int ProducerIdleState = 1;
+    internal const int ProducerBlockedState = 2;
+    internal const int ProducerSpaceWait = 3;
+    internal const int ProducerRunWait = 4;
+    private volatile int _producerState = ProducerIdleState;
+
+    internal int ProducerState => _producerState;
+
+    /// <summary>
+    /// Interpreting, or waiting on the consumer for room or a synchronous call: the stream is still producing its frame
+    /// (<c>GuestFramePacer</c>).
+    /// </summary>
+    public bool Producing => _producerState is ProducerBusy or ProducerSpaceWait or ProducerRunWait;
+
+    /// <summary>Every queue waits on a label (the GPU's work, if any, is what the stream waits for).</summary>
+    public bool Blocked => _producerState == ProducerBlockedState;
 
     public long Gate => _enqueuedNonDraw;
 
@@ -280,14 +302,34 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         Enqueue(item);
     }
 
+    // Every queued item runs before this returns (ICommandStreamHost.SettleDeferredWork on the Metal host).
+    public void RunQueued() => Run(static () => { });
+
     public void Run(Action action)
     {
         var item = new Item { Kind = Kind.Call, Action = action, Sync = true, GateKind = ParallelProgramPrefetch.GateItemKind.Wait };
         Interlocked.Increment(ref _syncRuns);
-        Enqueue(item);
-        var started = Stopwatch.GetTimestamp();
-        WaitFor(item);
-        Interlocked.Add(ref _syncWaitTicks, Stopwatch.GetTimestamp() - started);
+        var producer = IsProducerThread;
+        var previous = _producerState;
+        if (producer)
+        {
+            _producerState = ProducerRunWait;
+        }
+
+        try
+        {
+            Enqueue(item);
+            var started = Stopwatch.GetTimestamp();
+            WaitFor(item);
+            Interlocked.Add(ref _syncWaitTicks, Stopwatch.GetTimestamp() - started);
+        }
+        finally
+        {
+            if (producer)
+            {
+                _producerState = previous;
+            }
+        }
     }
 
     public T Run<T>(Func<T> function)
@@ -550,6 +592,10 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             return true;
         }
     }
+
+    // Whether a queued fill or copy still has to write bytes in this range (what WaitForPendingRange waits for), without
+    // waiting. The producer thread.
+    public bool HoldsPendingRange(ulong address, ulong size) => _pendingRangeCount != 0 && OverlapsPendingRange(address, size);
 
     // Runs every queued item when one of them is a fill or copy into this range.
     public void WaitForPendingRange(ulong address, ulong size)
@@ -829,7 +875,25 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         if (Volatile.Read(ref _outstanding) >= MaxOutstanding)
         {
             var started = Stopwatch.GetTimestamp();
-            WaitForSpace();
+            var producer = IsProducerThread;
+            var previous = _producerState;
+            if (producer)
+            {
+                _producerState = ProducerSpaceWait;
+            }
+
+            try
+            {
+                WaitForSpace();
+            }
+            finally
+            {
+                if (producer)
+                {
+                    _producerState = previous;
+                }
+            }
+
             Interlocked.Add(ref _spaceWaitTicks, Stopwatch.GetTimestamp() - started);
         }
 
@@ -1079,21 +1143,68 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     }
 
     // Ends the thread after its current slice; the render thread keeps running its items
-    // meanwhile, since the slice may wait for one.
-    public void Stop(Action runItems)
+    // meanwhile, since the slice may wait for one. A thread still running after the bound is
+    // reported and left (it stops at its next slice): a shutdown never waits for it forever.
+    // Returns whether the thread has ended (true when it never started): only then may its owner
+    // release what it uses. Called on the command thread itself, it neither waits for itself nor
+    // runs the items (they are the consumer's): the thread is told to stop, leaves at its next look
+    // at the flag once this call has returned, and Stop answers false, so the owner keeps what the
+    // thread still uses on its way out.
+    public bool Stop(Action runItems)
     {
         _stopping = true;
         _queue.Wake();
+        // The producer may be parked for room or for a synchronous item: the items it waits on run below.
+        lock (_lock) Monitor.PulseAll(_lock);
+        if (Volatile.Read(ref _started) == 0)
+        {
+            runItems();
+            return true;
+        }
+
+        if (IsProducerThread)
+        {
+            return false;
+        }
+
+        // An item that fails does not end the wait: the thread still has to end before its owner releases
+        // what it uses. The first failure is thrown once it has (or once it was reported).
+        Exception? failure = null;
         var deadline = Stopwatch.GetTimestamp() + 5 * Stopwatch.Frequency;
         while (IsAlive && Stopwatch.GetTimestamp() < deadline)
         {
-            runItems();
+            RunItems();
             if (_helperThread is { } helper) helper.Join(TimeSpan.FromMilliseconds(1));
             else _thread.Join(1);
         }
 
-        runItems();
+        RunItems();
+        if (IsAlive && Interlocked.Exchange(ref _stopReported, 1) == 0)
+        {
+            Console.Error.WriteLine($"[GPU][WARN] The thread \"{ThreadName}\" did not end within 5000 ms of its owner's shutdown; it is left running.");
+        }
+
+        if (failure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        }
+
+        return !IsAlive;
+
+        void RunItems()
+        {
+            try
+            {
+                runItems();
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
+        }
     }
+
+    private int _stopReported;
 
     private void Run()
     {
@@ -1105,20 +1216,24 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             var lastProgress = Stopwatch.GetTimestamp();
             while (!_stopping)
             {
+                _producerState = ProducerBusy;
                 var result = _queue.ProcessOne();
                 switch (result)
                 {
                     case SliceResult.NoWork:
+                        _producerState = ProducerIdleState;
                         ProducerIdle?.Invoke();
                         _ = _queue.WaitForWork(8);
                         break;
                     case SliceResult.AllBlocked:
+                        _producerState = ProducerBlockedState;
                         ProducerIdle?.Invoke();
                         WaitBlocked(ref lastProgress);
                         break;
                     case SliceResult.BlockedWithoutProgress:
                         if (!_queue.HasUnblockedPending)
                         {
+                            _producerState = ProducerBlockedState;
                             ProducerIdle?.Invoke();
                             WaitBlocked(ref lastProgress);
                         }
@@ -1134,6 +1249,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             _failure ??= exception;
             _wakeConsumer();
+        }
+        finally
+        {
+            // A stopped or failed stream produces nothing: the frame pacer must not hold the clock for it.
+            _producerState = ProducerIdleState;
         }
     }
 

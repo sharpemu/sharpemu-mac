@@ -39,6 +39,10 @@ public struct GraphicsProgramInputs : IEquatable<GraphicsProgramInputs>
     // An automatic indirect mesh draw launched by the task stage (MeshTaskLaunch).
     public bool TaskLaunch;
 
+    // How the pixel program reads its sample inputs (upstream's DrawSampleShading: mixed color/depth sample counts and the
+    // sample-zero interpolation state); it changes the translated pixel program, so a prefetched resolution must match it.
+    public DrawSampleShading SampleShading;
+
     public static GraphicsProgramInputs Create()
     {
         var inputs = new GraphicsProgramInputs();
@@ -52,7 +56,7 @@ public struct GraphicsProgramInputs : IEquatable<GraphicsProgramInputs>
         PixelActive == other.PixelActive && DepthBound == other.DepthBound && DepthAspectBound == other.DepthAspectBound &&
         StencilAspectBound == other.StencilAspectBound && TriangleList == other.TriangleList && Indexed == other.Indexed &&
         StartInstanceUserData == other.StartInstanceUserData && BaseVertexUserData == other.BaseVertexUserData && TaskLaunch == other.TaskLaunch &&
-        ((ReadOnlySpan<ColorComponentMap>)Mapping).SequenceEqual(other.Mapping);
+        SampleShading == other.SampleShading && ((ReadOnlySpan<ColorComponentMap>)Mapping).SequenceEqual(other.Mapping);
 
     public override readonly bool Equals(object? obj) => obj is GraphicsProgramInputs other && Equals(other);
 
@@ -73,6 +77,7 @@ public struct GraphicsProgramInputs : IEquatable<GraphicsProgramInputs>
         hash.Add(StartInstanceUserData);
         hash.Add(BaseVertexUserData);
         hash.Add(TaskLaunch);
+        hash.Add(SampleShading);
         return hash.ToHashCode();
     }
 }
@@ -195,12 +200,15 @@ public sealed partial class RenderExecutor
 
     // The inputs ResolveShaderPrograms derives from the targets TryResolveDrawTargets binds, from the
     // registers alone: the target requests and the pixel and depth activity, without the images.
+    // shaderStencilExport: the host's IRenderHost.SupportsShaderStencilExport, as TryResolveDrawTargets passes it, so the
+    // depth resolution and the pixel stage's activity match what the draw itself derives.
     public static GraphicsProgramInputs ProgramInputsOf(RegisterBanks banks, IImageFormatSupport formats, Func<string, Exception> fatal, bool indexed = false,
-        int startInstanceUserData = -1)
+        int startInstanceUserData = -1, bool shaderStencilExport = false)
     {
         var inputs = GraphicsProgramInputs.Create();
         var context = banks.Context;
         Span<ColorComponentMap> mapping = inputs.Mapping;
+        var firstColorSamples = 0u;
         for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
         {
             if (slot != 0 && (context.RenderTargetMaskForSlot(slot) == 0 || context.ColorTargets[slot].BaseAddress == 0))
@@ -212,21 +220,25 @@ public sealed partial class RenderExecutor
             var resolution = ColorTargetResolver.Resolve(context, slot, DrawLayerOffset, ignoreTargetMask: false, out var resolvedSlot);
             if (resolution.HasValue)
             {
-                mapping[(int)resolvedSlot] = Nullable.GetValueRefOrDefaultRef(in resolution).ExportMapping;
+                ref readonly var resolved = ref Nullable.GetValueRefOrDefaultRef(in resolution);
+                mapping[(int)resolvedSlot] = resolved.ExportMapping;
+                if (firstColorSamples == 0) firstColorSamples = resolved.Samples;
             }
         }
 
-        var depth = DepthTargetResolver.Resolve(context, formats, fatal);
+        var depth = DepthTargetResolver.Resolve(context, formats, fatal, shaderStencilExport);
         inputs.DepthBound = depth is not null;
         inputs.DepthAspectBound = depth is { } target &&
             (ViewFormatRules.FullAspects(target.Target.Format) & GpuImageAspect.DepthBit) != 0;
         // The aspect the attachment binds (RenderExecutor.AcquireAttachments).
         inputs.StencilAspectBound = depth is { } stencilTarget &&
             (ViewFormatRules.DepthAspects(stencilTarget.Target.Format) & GpuImageAspect.StencilBit) != 0;
-        inputs.PixelActive = HasActivePixelShader(banks);
+        inputs.PixelActive = HasActivePixelShader(banks, shaderStencilExport);
         inputs.TriangleList = AssemblesTriangleList(banks);
         inputs.Indexed = indexed;
         inputs.StartInstanceUserData = startInstanceUserData;
+        // As SampleShadingOf derives it from the bound targets: slot 0's color sample count against the depth's.
+        inputs.SampleShading = SampleShadingOf(banks, firstColorSamples, depth is { } sampled ? sampled.Target.Samples : 0);
         return inputs;
     }
 
@@ -242,7 +254,7 @@ public sealed partial class RenderExecutor
     public int ResolveShardOf(RegisterBanks banks, bool compute) => _pipelines.ResolveShardOf(banks, compute);
 
     // As ProgramInputsOf decides it, for routing a draw before its inputs are derived.
-    public static bool PixelStageActive(RegisterBanks banks) => HasActivePixelShader(banks);
+    public static bool PixelStageActive(RegisterBanks banks, bool shaderStencilExport) => HasActivePixelShader(banks, shaderStencilExport);
 
     // The programs of a draw with these banks and inputs, as ResolveShaderPrograms resolves them.
     public GraphicsPrograms ResolveGraphicsPrograms(RegisterBanks banks, in GraphicsProgramInputs inputs)
@@ -272,7 +284,8 @@ public sealed partial class RenderExecutor
             inputs.StencilAspectBound,
             inputs.TriangleList,
             inputs.StartInstanceUserData,
-            inputs.BaseVertexUserData);
+            inputs.BaseVertexUserData,
+            inputs.SampleShading);
     }
 
     // A dispatch's program resolved ahead of it (ParallelProgramPrefetch), or null with the reason it cannot stand for it.

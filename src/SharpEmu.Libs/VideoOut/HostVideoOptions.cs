@@ -88,6 +88,9 @@ public sealed record HostVideoOptions
 
     public bool VSync { get; init; } = true;
 
+    // Highest rate at which the guest may flip, in frames per second; 0 is no limit of its own.
+    public int FpsLimit { get; init; }
+
     public HostHdrMode HdrMode { get; init; } = HostHdrMode.Auto;
 
     /// <summary>What the guest is told the display is; <see cref="GuestDisplayResolution.Auto"/>
@@ -142,12 +145,25 @@ public sealed record HostVideoOptions
     internal bool CanUseHdr(bool displayHdrEnabled, bool surfaceSupportsHdr, bool autoAllowed) =>
         surfaceSupportsHdr && (HdrMode == HostHdrMode.On || HdrMode == HostHdrMode.Auto && autoAllowed && displayHdrEnabled);
 
+    // The rate the guest is held to. A chosen limit is used as it is, even above the screen's rate: the
+    // presenter shows the latest frame at every refresh, so extra frames only lower the latency. With no
+    // limit chosen, VSync holds the guest to the screen's refresh rate and no VSync leaves it free. VSync
+    // never holds the guest below its own refresh rate: a game that steps once per vblank of a 120 Hz
+    // output would otherwise run at half speed on a 60 Hz screen. 0 means the guest is not held. The guest rate may be
+    // in millihertz (59940 is 59.94 Hz, VideoOutDisplayClock), so it is compared in whole hertz.
+    internal int EffectiveFpsLimit(int displayRefreshRate, uint guestRefreshRate) =>
+        FpsLimit > 0 ? FpsLimit
+        : VSync && displayRefreshRate > 0
+            ? Math.Max(displayRefreshRate, (int)Math.Min(VideoOutDisplayClock.NominalHz(guestRefreshRate), 1000u))
+            : 0;
+
     public HostVideoOptions Normalize() => this with
     {
         Width = Math.Clamp(Width, 640, 16384),
         Height = Math.Clamp(Height, 360, 16384),
         DisplayIndex = Math.Max(0, DisplayIndex),
         RefreshRate = Math.Clamp(RefreshRate, 0, 1000),
+        FpsLimit = Math.Clamp(FpsLimit, 0, 1000),
         HdrMode = Enum.IsDefined(HdrMode) ? HdrMode : HostHdrMode.Auto,
         DisplayResolution = Enum.IsDefined(DisplayResolution)
             ? DisplayResolution
@@ -193,6 +209,9 @@ public static class HostVideoHost
         _queryHdrOutputSupport = queryHdrOutputSupport;
         _autoHdrAllowed = autoHdrAllowed;
     }
+
+    internal static int EffectiveFpsLimit(uint guestRefreshRate) =>
+        CurrentOptions.EffectiveFpsLimit(DisplayRefreshRate, guestRefreshRate);
 
     private static byte[]? _splashFont;
 

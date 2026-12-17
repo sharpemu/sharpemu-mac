@@ -57,9 +57,10 @@ public enum Gen5ImageOp : uint
 
 /// <summary>
 /// The gfx10.3 MIMG opcode table, checked against llvm-mc (-mcpu=gfx1030; gfx1010 lacks
-/// IMAGE_MSAA_LOAD), plus the PS5's sampler-adjust forms at 0xA0-0xBE, which LLVM does not
-/// know (it disassembles them as v_illegal on gfx1010/gfx1013/gfx1030) but which share no
-/// opcode with a gfx10 instruction: the _G16 forms fill exactly the D/D_CL slots between them.
+/// IMAGE_MSAA_LOAD), plus the PS5's sampler-adjust forms at 0xA0-0xBE and its gather-adjust
+/// forms at 0xC0/0xC8/0xD0/0xD8, which LLVM does not know (it disassembles them as v_illegal on
+/// gfx1010/gfx1013/gfx1030) but which share no opcode with a gfx10 instruction: the _G16 forms
+/// fill exactly the D/D_CL slots between them. 0xE5 is the PS5's IMAGE_BVH8_INTERSECT_RAY.
 /// </summary>
 public static class Gen5ImageOpcodes
 {
@@ -202,6 +203,11 @@ public static class Gen5ImageOpcodes
         (0xBB, "ImageSampleCDClOG16", S | C | D | Cl | O | G16),
         (0xBD, "ImageSampleCBAO", S | C | B | O | A),
         (0xBE, "ImageSampleCBClAO", S | C | B | Cl | O | A),
+        (0xC0, "ImageGather4A", G | A),
+        (0xC8, "ImageGather4CA", G | C | A),
+        (0xD0, "ImageGather4AO", G | O | A),
+        (0xD8, "ImageGather4CAO", G | C | O | A),
+        (0xE5, "ImageBvh8IntersectRay", Gen5ImageOp.Bvh),
         (0xE6, "ImageBvhIntersectRay", Gen5ImageOp.Bvh),
         (0xE7, "ImageBvh64IntersectRay", Gen5ImageOp.Bvh),
         (0xE8, "ImageSampleCdG16", S | Cd | G16),

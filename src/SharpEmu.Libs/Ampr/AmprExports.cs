@@ -13,6 +13,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
 
 namespace SharpEmu.Libs.Ampr;
 
@@ -57,13 +58,12 @@ public static partial class AmprExports
     private const ulong AprMaxReadLength = 0x0000000100000000;
     private const ulong AprMaxFileOffset = 0x0000010000000000;
     private const ulong AprMaxAppAddress = 0x0000f00000000000;
-    private const ulong KernelEventQueueRecordSize = 0x20;
+    private const ulong KernelEventQueueRecordSize = 20;
     private const ulong MarkerRecordSize = 0x40;
     private const ulong WaitAddressRecordSizeWithoutReference = 0x08;
     private const ulong WaitAddressRecordSizeWith32BitReference = 0x0C;
     private const ulong WaitAddressRecordSizeWith64BitReference = 0x10;
     private const uint ReadFileRecordType = 0x17;
-    private const uint KernelEventQueueRecordType = 2;
     private const uint WriteAddressRecordType = 3;
     private static readonly ConcurrentDictionary<ulong, CommandBufferState> _commandBuffers = new();
     private static readonly ConcurrentDictionary<ulong, ulong> _commandBufferAliases = new();
@@ -89,6 +89,8 @@ public static partial class AmprExports
         public uint GatherScatterFileId;
         public ulong GatherScatterDestination;
         public ulong GatherScatterFileOffset;
+        // A header the guest copied with records written through another header: their commands are unknown.
+        public bool Copied;
     }
 
     private sealed class ReadFileCommand
@@ -128,13 +130,15 @@ public static partial class AmprExports
     // A host file, or a file of an archive-mounted app0 that is not on disk.
     private sealed class CachedHostFile : IDisposable
     {
+        // One cache ownership reference plus one reference for each active read (Retain).
+        private int _references = 1;
         private readonly SafeFileHandle? _handle;
+        private readonly SafeFileHandle?[]? _readers;
+        public bool Cached;
+        public int HandleCount = 1;
         private readonly ZArchiveFileStream? _archived;
         private readonly App0FileOverlay.Entry? _overlay;
         private long _nextSequentialOffset = -1;
-        // One cache ownership reference plus one reference for each active read.
-        private int _references = 1;
-        public void Acquire() => Interlocked.Increment(ref _references);
 
         public CachedHostFile(string path)
         {
@@ -163,26 +167,34 @@ public static partial class AmprExports
             Length = KernelMemoryCompatExports.TryGetReadOnlyImageLength(path, out var known)
                 ? known
                 : RandomAccess.GetLength(_handle);
+            if (OperatingSystem.IsWindows()) _readers = new SafeFileHandle?[MaxReadWorkers];
         }
 
         public long Length { get; }
 
-        public int Read(Span<byte> buffer, long offset)
+        public int Read(int worker, Span<byte> buffer, long offset)
         {
-            if (_archived is not null)
+            if (_archived != null) return _archived.ReadAt(buffer, offset);
+            // A file the overlay substitutes reads from its content; one it patches is read, then patched.
+            if (_overlay?.Content is not null) return _overlay.ReadContent(buffer, offset);
+            int read;
+            if (_readers == null || worker == 0)
             {
-                return _archived.ReadAt(buffer, offset);
+                read = RandomAccess.Read(_handle!, buffer, offset);
+            }
+            else
+            {
+                // Each worker alone accesses its slot. Reopen the captured file object even if its name changes.
+                var reader = _readers[worker] ??= OpenWorkerHandle();
+                read = RandomAccess.Read(reader, buffer, offset);
             }
 
-            if (_overlay?.Content is not null)
-            {
-                return _overlay.ReadContent(buffer, offset);
-            }
-
-            var read = RandomAccess.Read(_handle!, buffer, offset);
             _overlay?.Apply(buffer, offset, read);
             return read;
         }
+
+        // The executing thread's read (worker 0).
+        public int Read(Span<byte> buffer, long offset) => Read(0, buffer, offset);
 
         /// <summary>
         /// Asks the kernel to start pulling in the bytes after a read that
@@ -222,13 +234,43 @@ public static partial class AmprExports
             HostReadAhead.Advise(_handle, completed, window);
         }
 
+        private SafeFileHandle OpenWorkerHandle()
+        {
+            var reader = ReOpenFile(_handle!, 0x80000000, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+            if (reader.IsInvalid)
+            {
+                reader.Dispose();
+                return _handle!;
+            }
+            lock (_hostFileCacheGate)
+            {
+                HandleCount++;
+                if (Cached)
+                {
+                    _cachedHandleCount++;
+                    while (_cachedHandleCount > MaxCachedHostFiles) EvictLeastRecentlyUsedHostFileLocked();
+                }
+            }
+            return reader;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, FileShare share, FileOptions flags);
+
+        public CachedHostFile Retain()
+        {
+            Interlocked.Increment(ref _references);
+            return this;
+        }
+
         public void Dispose()
         {
-            if (Interlocked.Decrement(ref _references) == 0)
-            {
-                _handle?.Dispose();
-                _archived?.Dispose();
-            }
+            if (Interlocked.Decrement(ref _references) != 0) return;
+            if (_readers != null)
+                foreach (var reader in _readers)
+                    if (!ReferenceEquals(reader, _handle)) reader?.Dispose();
+            _handle?.Dispose();
+            _archived?.Dispose();
         }
     }
 
@@ -275,6 +317,7 @@ public static partial class AmprExports
             MinimumHostFileCacheLimit,
             MaximumHostFileCacheLimit);
     }
+    private static int _cachedHandleCount;
     private static readonly object _hostFileCacheGate = new();
     private static readonly Dictionary<string, LinkedListNode<CachedHostFileEntry>> _hostFileByPath =
         new(HostFsPath.Comparer);
@@ -506,7 +549,7 @@ public static partial class AmprExports
 
         // APR records the read here and performs the I/O only when the command
         // buffer is submitted. Keep the sequential-offset sentinel as a SharpEmu
-        // compatibility extension and resolve it in CompleteReadFileRecord so
+        // compatibility extension and resolve it during execution so
         // queued reads observe command order.
         if (fileOffset != ulong.MaxValue && !IsValidAprFileOffset(fileOffset))
         {
@@ -883,6 +926,32 @@ public static partial class AmprExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    // A no-op record is the zeroed record a marker also writes; the command processor skips it.
+    [SysAbiExport(
+        Nid = "tNn5WBkta60",
+        ExportName = "sceAmprCommandBufferNop",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAmpr")]
+    public static int CommandBufferNop(CpuContext ctx)
+    {
+        var commandBuffer = ctx[CpuRegister.Rdi];
+        if (commandBuffer == 0)
+        {
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        Span<byte> record = stackalloc byte[(int)MarkerRecordSize];
+        record.Clear();
+        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
+        {
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY);
+        }
+
+        TraceAmpr(ctx, "nop", commandBuffer, ctx[CpuRegister.Rsi], 0);
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
     [SysAbiExport(
         Nid = "gzndltBEzWc",
         ExportName = "sceAmprCommandBufferGetNumCommands",
@@ -925,19 +994,11 @@ public static partial class AmprExports
         var data = ctx[CpuRegister.Rcx];
 
         if (commandBuffer == 0)
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
 
-        if (!AppendKernelEventQueueRecord(
-                ctx,
-                commandBuffer,
-                equeue,
-                ident,
-                data))
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-        }
+        var status = AppendKernelEventQueueRecord(ctx, commandBuffer, equeue, ident, data, (byte)ctx[CpuRegister.R8] != 0);
+        if (status != OrbisGen2Result.ORBIS_GEN2_OK)
+            return SetAmprResult(ctx, status);
 
         TraceAmpr(ctx, "write_equeue", commandBuffer, ident, data);
         ctx[CpuRegister.Rax] = 0;
@@ -957,19 +1018,11 @@ public static partial class AmprExports
         var data = ctx[CpuRegister.Rcx];
 
         if (commandBuffer == 0)
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
 
-        if (!AppendKernelEventQueueRecord(
-                ctx,
-                commandBuffer,
-                equeue,
-                ident,
-                data))
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-        }
+        var status = AppendKernelEventQueueRecord(ctx, commandBuffer, equeue, ident, data, false);
+        if (status != OrbisGen2Result.ORBIS_GEN2_OK)
+            return SetAmprResult(ctx, status);
 
         TraceAmpr(ctx, "write_equeue_complete", commandBuffer, ident, data);
         ctx[CpuRegister.Rax] = 0;
@@ -1077,7 +1130,7 @@ public static partial class AmprExports
     {
         executionResult = (int)OrbisGen2Result.ORBIS_GEN2_OK;
         errorOffset = 0;
-        var captureResult = CaptureCommandBuffer(ctx, commandBuffer, out var captured);
+        var captureResult = TryCaptureCommands(ctx, commandBuffer, out var captured);
         if (captureResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return captureResult;
@@ -1092,7 +1145,7 @@ public static partial class AmprExports
     /// guest may reset or rewrite a submitted buffer while the submission
     /// runs, so execution only uses this snapshot.
     /// </summary>
-    private sealed class CapturedCommandBuffer
+    private sealed class CapturedCommands
     {
         public required ulong CommandBuffer { get; init; }
         public required ulong Buffer { get; init; }
@@ -1104,9 +1157,13 @@ public static partial class AmprExports
         public required CounterCommand[] CounterCommands { get; init; }
         public required AmmCommand[] AmmCommands { get; init; }
         public required (ulong Offset, int Kind, int Index)[] Order { get; init; }
+
+        // The buffer's place in submission order, given when it is submitted.
+        public OrderedWork? Ordered { get; set; }
+        public uint Priority { get; set; }
     }
 
-    private static int CaptureCommandBuffer(CpuContext ctx, ulong commandBuffer, out CapturedCommandBuffer? captured)
+    private static int TryCaptureCommands(CpuContext ctx, ulong commandBuffer, out CapturedCommands? captured)
     {
         captured = null;
         if (commandBuffer == 0)
@@ -1117,6 +1174,27 @@ public static partial class AmprExports
         if (!TryGetCommandBufferState(ctx, commandBuffer, out var buffer, out _, out var state) || state is null)
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        // Running a copy without its commands would drop them silently, and its records alone do not tell every command.
+        // A populated header copied over one that has a state names records other than those recorded through it.
+        bool copied;
+        lock (state)
+        {
+            copied = state.Copied || _commandBuffers.TryGetValue(commandBuffer, out var own) && ReferenceEquals(own, state) &&
+                !ShowsState(ctx, commandBuffer, state);
+        }
+
+        if (copied)
+        {
+            if (Interlocked.Increment(ref _copiedBufferWarnings) <= 16)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] ampr.copied_command_buffer cmd=0x{commandBuffer:X16}: its commands were written through " +
+                    "another header and cannot be rebuilt from its records");
+            }
+
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED;
         }
 
         ulong writeOffset;
@@ -1165,7 +1243,7 @@ public static partial class AmprExports
             commands.Add((counterCommands[i].RecordOffset, 5, i));
         }
         commands.Sort(static (left, right) => left.Offset.CompareTo(right.Offset));
-        captured = new CapturedCommandBuffer
+        captured = new CapturedCommands
         {
             CommandBuffer = commandBuffer,
             Buffer = buffer,
@@ -1188,7 +1266,7 @@ public static partial class AmprExports
     /// </summary>
     private static void ExecuteCapturedCommandBuffer(
         CpuContext ctx,
-        CapturedCommandBuffer captured,
+        CapturedCommands captured,
         out int executionResult,
         out uint errorOffset)
     {
@@ -1201,7 +1279,7 @@ public static partial class AmprExports
     // and returns false, so the rest can run where waiting holds up no guest thread.
     private static bool RunCommands(
         CpuContext ctx,
-        CapturedCommandBuffer captured,
+        CapturedCommands captured,
         ref int next,
         bool stopAtUnmetWait,
         out int executionResult,
@@ -1230,18 +1308,38 @@ public static partial class AmprExports
                 case 0:
                     {
                         var readCommand = captured.ReadCommands[commandEntry.Index];
+                        if (!WaitForEarlierWork(captured, next, readCommand.Destination, readCommand.Size, unmap: false, stopAtUnmetWait))
+                        {
+                            return false;
+                        }
+
                         var dsT0 = dsApr ? Stopwatch.GetTimestamp() : 0;
-                        var readResult = CompleteReadFileRecord(ctx, commandBuffer, readCommand);
+                        var firstRead = next;
+                        int readResult;
+                        if (AprReadPieces)
+                        {
+                            // Consumes the run of reads from here on; next ends on the last one it retired.
+                            readResult = RunReadPieces(ctx, captured, ref next);
+                        }
+                        else
+                        {
+                            readResult = CompleteReadFileRecord(ctx, commandBuffer, readCommand);
+                            SubmissionOrder.Retire(captured.Ordered, next);
+                        }
+
                         if (dsApr)
                         {
                             DsAprAcc.PreadTicks += Stopwatch.GetTimestamp() - dsT0;
-                            DsAprAcc.Bytes += unchecked((long)readCommand.Size);
+                            for (var read = firstRead; read <= next; read++)
+                            {
+                                DsAprAcc.Bytes += unchecked((long)captured.ReadCommands[captured.Order[read].Index].Size);
+                            }
                         }
 
                         if (readResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
                         {
                             executionResult = readResult;
-                            errorOffset = checked((uint)commandEntry.Offset);
+                            errorOffset = checked((uint)captured.Order[next].Offset);
                             return true;
                         }
                         break;
@@ -1270,55 +1368,66 @@ public static partial class AmprExports
                     }
 
                     GuestAddressWatch.NotifyWrite(writeCommand.Address, sizeof(ulong));
+                    SubmissionOrder.Ran(captured.Ordered, next);
                     break;
 
                 case 3:
+                    // One reading decides on the submitting thread: met, a fault, or unmet, which stops an inline run at once.
+                    // A queue's thread is parked while it waits, so commands held behind its work can tell whether waiting
+                    // would ever end.
                     var waitCommand = captured.WaitAddressCommands[commandEntry.Index];
-                    if (stopAtUnmetWait && !IsWaitMet(ctx, waitCommand))
+                    var waitResult = ObserveWait(ctx, waitCommand);
+                    if (waitResult is null)
                     {
-                        return false;
-                    }
-
-                    var dsW0 = dsApr ? Stopwatch.GetTimestamp() : 0;
-                    var waitResult = WaitForAddress(ctx, waitCommand);
-                    if (dsApr)
-                    {
-                        DsAprAcc.WaitTicks += Stopwatch.GetTimestamp() - dsW0;
-                    }
-
-                    if (waitResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
-                    {
-                        executionResult = waitResult;
-                        errorOffset = checked((uint)commandEntry.Offset);
-                        return true;
-                    }
-                    break;
-
-                case 5:
-                    var counterCommand = captured.CounterCommands[commandEntry.Index];
-                    if (counterCommand.IsWait)
-                    {
-                        if (stopAtUnmetWait && !IsCounterWaitMet(counterCommand))
+                        if (stopAtUnmetWait)
                         {
                             return false;
                         }
 
-                        WaitForCounter(counterCommand);
+                        var dsW0 = dsApr ? Stopwatch.GetTimestamp() : 0;
+                        using (SubmissionOrder.Park(captured.Ordered, SubmissionOrder.WaitOn(ctx.Memory, waitCommand)))
+                            waitResult = WaitForAddress(ctx, waitCommand);
+                        if (dsApr)
+                        {
+                            DsAprAcc.WaitTicks += Stopwatch.GetTimestamp() - dsW0;
+                        }
+                    }
+
+                    if (waitResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
+                    {
+                        executionResult = waitResult.Value;
+                        errorOffset = checked((uint)commandEntry.Offset);
+                        return true;
+                    }
+                    break;
+
+                case 5 when captured.AmmCommands.Length == 0 || captured.CounterCommands[commandEntry.Index].IsWait:
+                    var counterCommand = captured.CounterCommands[commandEntry.Index];
+                    if (counterCommand.IsWait)
+                    {
+                        if (!IsCounterWaitMet(counterCommand))
+                        {
+                            if (stopAtUnmetWait)
+                            {
+                                return false;
+                            }
+
+                            using (SubmissionOrder.Park(captured.Ordered, SubmissionOrder.WaitOn(counterCommand)))
+                                WaitForCounter(counterCommand);
+                        }
                     }
                     else
                     {
                         ExecuteWriteCounter(counterCommand);
+                        SubmissionOrder.Ran(captured.Ordered, next);
                     }
                     break;
 
                 case 4:
-                    var ammResult = ExecuteAmmCommand(ctx, captured.AmmCommands[commandEntry.Index]);
-                    if (ammResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
-                    {
-                        executionResult = ammResult;
-                        errorOffset = checked((uint)commandEntry.Offset);
-                        return true;
-                    }
+                case 5: // A counter write in a buffer with mapping commands.
+                    if (!RunAmmCommands(ctx, captured, ref next, stopAtUnmetWait, out executionResult, out errorOffset))
+                        return false;
+                    if (executionResult != 0) return true;
                     break;
             }
         }
@@ -1327,22 +1436,76 @@ public static partial class AmprExports
         return true;
     }
 
-    // An address that cannot be read counts as met, so the wait reports the fault where it runs.
-    private static bool IsWaitMet(CpuContext ctx, WaitAddressCommand command)
+    // One reading of a wait's address: null while it is unmet, else the wait's result (an address that cannot be read
+    // faults).
+    private static int? ObserveWait(CpuContext ctx, WaitAddressCommand command)
     {
         if (command.Flush != 0)
         {
             Thread.MemoryBarrier();
         }
 
-        return !ctx.TryReadUInt64(command.Address, out var value) ||
-            IsWaitConditionSatisfied(value, command.Reference, command.Compare);
+        if (!ctx.TryReadUInt64(command.Address, out var value))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        return IsWaitConditionSatisfied(value, command.Reference, command.Compare) ? (int)OrbisGen2Result.ORBIS_GEN2_OK : null;
+    }
+
+    // Earlier unfinished work that holds the range (SubmissionOrder) runs first. On the submitting thread that stops the
+    // run, and the rest waits on the queue's thread.
+    private static bool WaitForEarlierWork(
+        CapturedCommands captured, int record, ulong address, ulong size, bool unmap, bool stopAtUnmetWait)
+    {
+        if (SubmissionOrder.IsClear(captured.Ordered, record, address, size, unmap, waive: true))
+        {
+            return true;
+        }
+
+        if (stopAtUnmetWait)
+        {
+            if (_traceAmpr)
+            {
+                AmprActivity.Held(0);
+            }
+
+            return false;
+        }
+
+        var started = _traceAmpr ? Stopwatch.GetTimestamp() : 0;
+        SubmissionOrder.WaitUntilClear(captured.Ordered, record, address, size, unmap);
+        if (_traceAmpr)
+        {
+            AmprActivity.Held(Stopwatch.GetTimestamp() - started);
+        }
+
+        return true;
     }
 
     private static int _unknownReadFileIdWarnings;
 
+    private static int _copiedBufferWarnings;
+
+    // Two read paths. Piece reads run the host reads on the APR read workers and publish them in record order
+    // (RunReadPieces); the AMPR queues and CompleteCommandBuffer use them. In-place reads run each read whole on the
+    // executing thread, a pread straight into a backed destination (TryFillInPlace) with sequential read-ahead; the
+    // kernel APR engine (AmprExports.Submission, the path macOS measured) keeps them, and its session stop joins them.
+    // SHARPEMU_APR_READ_PIECES=1 puts every buffer on piece reads, =0 every buffer on in-place reads.
+    internal static bool? AprReadPiecesOverride { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_APR_READ_PIECES") switch
+        {
+            "1" => true,
+            "0" => false,
+            _ => null,
+        };
+
+    private static bool AprReadPieces => AprReadPiecesOverride ?? _executingAprSession is null;
+
+    // The in-place path: one read, whole, on the executing thread.
     private static int CompleteReadFileRecord(CpuContext ctx, ulong commandBuffer, ReadFileCommand command)
     {
+        var started = Stopwatch.GetTimestamp();
         var fileId = command.FileId;
         var destination = command.Destination;
         var size = command.Size;
@@ -1386,7 +1549,10 @@ public static partial class AmprExports
         var result = TryReadFileToGuestMemory(ctx, hostPath, fileOffset, destination, size, out var bytesRead);
         SharpEmu.HLE.GuestLoadProgress.NoteAmprRead((long)bytesRead);
         SharpEmu.HLE.GpuWriteRing.RecordHle(destination, bytesRead, fileOffset, "hle:ampr-read", hostPath);
-        TraceAmprRead(ctx, commandBuffer, fileId, destination, size, fileOffset, bytesRead, hostPath, result);
+        var ticks = Stopwatch.GetTimestamp() - started;
+        IoStats.Read(bytesRead, ticks);
+        if (_traceAmpr) AmprActivity.Read(bytesRead, ticks);
+        TraceAmprRead(ctx, commandBuffer, fileId, destination, size, fileOffset, bytesRead, hostPath, result, ticks);
         if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return result;
@@ -1470,6 +1636,7 @@ public static partial class AmprExports
             state.GatherScatterFileId = 0;
             state.GatherScatterDestination = 0;
             state.GatherScatterFileOffset = 0;
+            state.Copied = false;
         }
 
         RegisterCommandBufferAlias(commandBuffer, buffer);
@@ -1519,7 +1686,8 @@ public static partial class AmprExports
         if (TryReadHeader64(commandBuffer + CommandBufferDataOffset, out buffer) &&
             TryReadHeader32(commandBuffer + CommandBufferSizeOffset, out var size32) &&
             TryReadHeader32(commandBuffer + CommandBufferOffsetOffset, out var offset32) &&
-            TryReadHeader32(commandBuffer + CommandBufferNumOffset, out var count32))
+            TryReadHeader32(commandBuffer + CommandBufferNumOffset, out var count32) &&
+            offset32 <= size32)
         {
             size = size32;
             state = _commandBuffers.GetOrAdd(commandBuffer, static _ => new CommandBufferState());
@@ -1539,6 +1707,7 @@ public static partial class AmprExports
                 state.GatherScatterFileId = 0;
                 state.GatherScatterDestination = 0;
                 state.GatherScatterFileOffset = 0;
+                state.Copied = count32 != 0;
             }
 
             return true;
@@ -1565,6 +1734,13 @@ public static partial class AmprExports
         }
     }
 
+    // Whether the header in memory is empty or names the buffer, offset and count recorded through it.
+    private static bool ShowsState(CpuContext ctx, ulong commandBuffer, CommandBufferState state) =>
+        !TryReadUInt32(ctx, commandBuffer + CommandBufferNumOffset, out var count) || count == 0 ||
+        count == state.CommandCount && ctx.TryReadUInt64(commandBuffer + CommandBufferDataOffset, out var buffer) &&
+        buffer == state.Buffer && TryReadUInt32(ctx, commandBuffer + CommandBufferOffsetOffset, out var offset) &&
+        offset == state.WriteOffset;
+
     private static bool HasQueuedCommands(CommandBufferState state)
     {
         lock (state)
@@ -1590,6 +1766,9 @@ public static partial class AmprExports
 
         if (buffer != 0 && buffer != commandBuffer)
         {
+            // The records go where a header was: a header object there that was never destroyed is gone, and its
+            // leftover state must not stand for the buffer when the title submits it by this address.
+            RemoveCommandBufferState(buffer);
             _commandBufferAliases[buffer] = commandBuffer;
         }
     }
@@ -1813,8 +1992,7 @@ public static partial class AmprExports
             {
                 _hostFileLru.Remove(existing);
                 _hostFileLru.AddFirst(existing);
-                file = existing.Value.File;
-                file.Acquire();
+                file = existing.Value.File.Retain();
                 return true;
             }
         }
@@ -1860,12 +2038,11 @@ public static partial class AmprExports
                 opened.Dispose();
                 _hostFileLru.Remove(raced);
                 _hostFileLru.AddFirst(raced);
-                file = raced.Value.File;
-                file.Acquire();
+                file = raced.Value.File.Retain();
                 return true;
             }
 
-            while (_hostFileByPath.Count >= MaxCachedHostFiles)
+            while (_cachedHandleCount >= MaxCachedHostFiles)
             {
                 EvictLeastRecentlyUsedHostFileLocked();
             }
@@ -1873,8 +2050,9 @@ public static partial class AmprExports
             var entry = new CachedHostFileEntry { Path = cachePath, File = opened };
             var node = _hostFileLru.AddFirst(entry);
             _hostFileByPath[cachePath] = node;
-            file = opened;
-            file.Acquire();
+            opened.Cached = true;
+            _cachedHandleCount++;
+            file = opened.Retain();
             return true;
         }
     }
@@ -1885,6 +2063,8 @@ public static partial class AmprExports
         lock (_hostFileCacheGate)
         {
             doomed = _hostFileLru.Select(entry => entry.File).ToList();
+            foreach (var cached in doomed) cached.Cached = false;
+            _cachedHandleCount = 0;
             _hostFileLru.Clear();
             _hostFileByPath.Clear();
         }
@@ -1905,6 +2085,8 @@ public static partial class AmprExports
 
         _hostFileLru.RemoveLast();
         _hostFileByPath.Remove(last.Value.Path);
+        last.Value.File.Cached = false;
+        _cachedHandleCount -= last.Value.File.HandleCount;
         last.Value.File.Dispose();
     }
 
@@ -2059,48 +2241,30 @@ public static partial class AmprExports
         return AppendCommandBufferRecord(ctx, commandBuffer, record);
     }
 
-    private static bool AppendKernelEventQueueRecord(
-        CpuContext ctx,
-        ulong commandBuffer,
-        ulong equeue,
-        ulong ident,
-        ulong data)
+    private static OrbisGen2Result AppendKernelEventQueueRecord(
+        CpuContext ctx, ulong commandBuffer, ulong equeue, ulong ident, ulong data, bool mode)
     {
-        Span<byte> record = stackalloc byte[(int)KernelEventQueueRecordSize];
-        record.Clear();
-        BinaryPrimitives.WriteUInt32LittleEndian(record[0x00..], KernelEventQueueRecordType);
-        BinaryPrimitives.WriteUInt64LittleEndian(record[0x08..], equeue);
-        BinaryPrimitives.WriteInt32LittleEndian(record[0x10..], unchecked((int)ident));
-        BinaryPrimitives.WriteUInt64LittleEndian(record[0x18..], data);
-
         if (!TryGetCommandBufferState(ctx, commandBuffer, out _, out _, out var state) || state is null)
-        {
-            return false;
-        }
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
 
-        ulong recordOffset;
-        lock (state)
-        {
-            recordOffset = state.WriteOffset;
-        }
-
-        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
-        {
-            return false;
-        }
+        Span<byte> record = stackalloc byte[(int)KernelEventQueueRecordSize];
+        var header = (uint)(equeue >> 32) << 16 | (mode ? 0x478u : 0x408u);
+        BinaryPrimitives.WriteUInt32LittleEndian(record, header);
+        BinaryPrimitives.WriteUInt32LittleEndian(record[4..], (uint)equeue);
+        BinaryPrimitives.WriteUInt32LittleEndian(record[8..], (uint)ident);
+        BinaryPrimitives.WriteUInt64LittleEndian(record[12..], data);
 
         lock (state)
         {
-            state.KernelEventCommands.Add(new KernelEventCommand
-            {
-                RecordOffset = recordOffset,
-                Equeue = equeue,
-                Id = unchecked((int)ident),
-                Data = data,
-            });
+            var offset = state.WriteOffset;
+            var result = AppendRecordLocked(ctx, commandBuffer, state, record);
+            if (result == OrbisGen2Result.ORBIS_GEN2_OK)
+                state.KernelEventCommands.Add(new KernelEventCommand
+                {
+                    RecordOffset = offset, Equeue = equeue, Id = unchecked((int)ident), Data = data,
+                });
+            return result;
         }
-
-        return true;
     }
 
     private static ulong WriteAddressRecordSize(ulong value) =>
@@ -2268,6 +2432,8 @@ public static partial class AmprExports
     private static bool IsWaitConditionSatisfied(ulong value, ulong reference, uint compare) => compare switch
     {
         0 => value == reference,
+        // Strictly greater: a title resets a counter to n and waits for it to pass n, which another buffer signals with n + 1.
+        // A wait for a counter to reach a value uses 4.
         1 => value > reference,
         2 => value < reference,
         3 => value != reference,
@@ -2314,33 +2480,30 @@ public static partial class AmprExports
             return false;
         }
 
-        var recordSize = (ulong)record.Length;
         lock (state)
+            return AppendRecordLocked(ctx, commandBuffer, state, record) == OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static OrbisGen2Result AppendRecordLocked(CpuContext ctx, ulong commandBuffer, CommandBufferState state, ReadOnlySpan<byte> record)
+    {
+        var length = (ulong)record.Length;
+        if (state.Buffer == 0)
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        if (state.WriteOffset > state.Size || length > state.Size - state.WriteOffset)
         {
-            if (state.Buffer == 0 ||
-                state.WriteOffset > state.Size ||
-                recordSize > state.Size - state.WriteOffset)
-            {
-                ReportRefusedCommandBufferRecord(commandBuffer, state, recordSize);
-                return false;
-            }
-
-            if (!ctx.Memory.TryWrite(state.Buffer + state.WriteOffset, record))
-            {
-                return false;
-            }
-
-            state.WriteOffset += recordSize;
-            state.CommandCount++;
-            if (!WriteCommandBufferProgress(ctx, commandBuffer, state))
-            {
-                state.WriteOffset -= recordSize;
-                state.CommandCount--;
-                return false;
-            }
+            ReportRefusedCommandBufferRecord(commandBuffer, state, length);
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY;
         }
+        if (!ctx.Memory.TryWrite(state.Buffer + state.WriteOffset, record))
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
 
-        return true;
+        state.WriteOffset += length;
+        state.CommandCount++;
+        if (WriteCommandBufferProgress(ctx, commandBuffer, state))
+            return OrbisGen2Result.ORBIS_GEN2_OK;
+        state.WriteOffset -= length;
+        state.CommandCount--;
+        return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
     }
 
     private static int _refusedCommandBufferRecordReports;
@@ -2415,7 +2578,8 @@ public static partial class AmprExports
         ulong fileOffset,
         ulong bytesRead,
         string? hostPath,
-        int result)
+        int result,
+        long ticks = 0)
     {
         if (!_traceAmprReads)
         {
@@ -2425,6 +2589,6 @@ public static partial class AmprExports
         var returnRip = 0UL;
         _ = ctx.TryReadUInt64(ctx[CpuRegister.Rsp], out returnRip);
         Console.Error.WriteLine(
-            $"[LOADER][TRACE] ampr.read_file: cmd=0x{commandBuffer:X16} id=0x{fileId:X8} dst=0x{destination:X16} size=0x{size:X16} offset=0x{fileOffset:X16} read=0x{bytesRead:X16} result=0x{result:X8} path='{hostPath ?? string.Empty}' ret=0x{returnRip:X16}");
+            $"[LOADER][TRACE] ampr.read_file: cmd=0x{commandBuffer:X16} id=0x{fileId:X8} dst=0x{destination:X16} size=0x{size:X16} offset=0x{fileOffset:X16} read=0x{bytesRead:X16} result=0x{result:X8} path='{hostPath ?? string.Empty}' ret=0x{returnRip:X16} us={ticks * 1_000_000 / Stopwatch.Frequency}");
     }
 }

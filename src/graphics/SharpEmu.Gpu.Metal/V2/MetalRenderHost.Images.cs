@@ -21,6 +21,73 @@ internal sealed partial class MetalRenderHost
         return _imageCache.FindImage(ref request, exactFormat);
     }
 
+    // The recorder binds every colour and depth attachment through this and keeps what it writes back: the view
+    // narrowed to the texture's mip chain and layers, and the render extent shrunk to the viewed mip of the texture,
+    // so a pass never renders past the subresource it names (upstream's VulkanVideoPresenter.FindAttachment).
+    public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref GpuExtent2D extent, bool exactFormat)
+    {
+        var id = FindImage(ref request, exactFormat);
+        var image = _imageCache.GetImage(id);
+        var shape = image.Shape;
+        var view = ClampAttachmentToHostLevels(request.View, shape.MipLevels, image.Description.Resources.Levels);
+        if (view.BaseLevel >= shape.MipLevels)
+        {
+            throw Fatal($"Attachment mip {view.BaseLevel} exceeds its texture's {shape.MipLevels} levels: " +
+                $"address=0x{request.Description.Data.Address:X16} role={request.Role}.");
+        }
+
+        var level = (int)view.BaseLevel;
+        var logical = image.Description.HostExtent;
+        var layers = AttachmentLayers(in shape, logical.Depth, image.Description.Resources.Layers, level);
+        if (view.BaseLayer >= layers || view.LayerCount == 0)
+        {
+            throw Fatal($"Attachment layers {view.BaseLayer}+{view.LayerCount} exceed the texture mip's {layers} layers: " +
+                $"address=0x{request.Description.Data.Address:X16} role={request.Role}.");
+        }
+
+        extent.Width = Math.Min(extent.Width, Math.Max(1u, Math.Min(shape.Width, logical.Width) >> level));
+        extent.Height = Math.Min(extent.Height, Math.Max(1u, Math.Min(shape.Height, logical.Height) >> level));
+        request.View = view with
+        {
+            // A depth request may find a texture with a stencil plane (or the reverse): the attachment is the texture.
+            Format = request.Role == ImageRole.DepthTarget ? image.Description.PixelFormat : view.Format,
+            LayerCount = Math.Min(view.LayerCount, layers - view.BaseLayer),
+        };
+        return id;
+    }
+
+    // Upstream's CachedImage.ClampToHostLevels: a view of guest levels past the texture's mip chain (an image whose
+    // guest chain runs below 1x1) views the last texture level; a range outside the guest's levels is left for the
+    // caller to refuse.
+    internal static ImageViewDescription ClampAttachmentToHostLevels(in ImageViewDescription view, uint hostLevels, uint guestLevels)
+    {
+        if (hostLevels == 0 || hostLevels >= guestLevels || view.LevelCount == 0 ||
+            view.BaseLevel >= guestLevels || view.LevelCount > guestLevels - view.BaseLevel)
+        {
+            return view;
+        }
+
+        var clamped = view.BaseLevel >= hostLevels ? view with { BaseLevel = hostLevels - 1, LevelCount = 1 }
+            : view.LevelCount > hostLevels - view.BaseLevel ? view with { LevelCount = hostLevels - view.BaseLevel } : view;
+        var lastLevel = clamped.BaseLevel + clamped.LevelCount - 1;
+        return clamped.MinLod > lastLevel ? clamped with { MinLod = lastLevel } : clamped;
+    }
+
+    // The layers a render pass can name at a level: a volume's depth slices of that level, a cube's six faces per
+    // cube, otherwise the array slices the image describes.
+    internal static uint AttachmentLayers(in MetalTextureShape shape, uint logicalDepth, uint describedLayers, int level)
+    {
+        if (shape.TextureType == Mtl.TextureType3D)
+        {
+            return Math.Max(1u, Math.Min(shape.Depth, logicalDepth) >> level);
+        }
+
+        var textureLayers = shape.TextureType is Mtl.TextureTypeCube or Mtl.TextureTypeCubeArray
+            ? shape.ArrayLength * 6
+            : shape.ArrayLength;
+        return Math.Min(textureLayers, describedLayers);
+    }
+
     public void BindRenderTarget(ResourceSlotIdentifier image)
     {
         // v2 keeps no per-image binding state: an attachment is resolved again on
@@ -146,8 +213,13 @@ internal sealed partial class MetalRenderHost
 
         var writes = DepthAttachmentWrites(in depth, request.View.BaseLayer);
         var writesDepth = writes && DepthPlaneWrites(in depth, request.View.BaseLayer);
+        // The stencil plane is claimed only by a bind that tests or writes stencil (upstream DepthTargetUse).
+        var state = depth.Target.State;
+        var usesStencil = state.StencilTestEnabled || state.StencilClearEnabled ||
+            (state.AttachmentWriteAspects(resolution.Format) & GpuImageAspect.StencilBit) != 0;
         var texture = _imageCache.AcquireDepthTargetView(
-            imageIdentifier, request with { Role = ImageRole.DepthTarget }, writes, writesDepth, deferRefresh: true);
+            imageIdentifier, request with { Role = ImageRole.DepthTarget }, writes, writesDepth, deferRefresh: true,
+            usesStencil: usesStencil);
         var layer = request.View.BaseLayer;
         if (resolution.HasHtile && resolution.DepthClearEnabled)
         {
@@ -155,6 +227,13 @@ internal sealed partial class MetalRenderHost
         }
 
         var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
+        if (metadataClear && !writes)
+        {
+            // The clear was found by this acquisition (a masked HTILE clear applied when it registered the HTile): the
+            // bind acquired as read-only loads it, so it writes the surface (upstream MarkDepthTargetCleared).
+            _imageCache.MarkDepthTargetCleared(imageIdentifier, in request, usesStencil);
+        }
+
         if (metadataClear)
         {
             _ = _imageCache.SetMetadataSlice(resolution.HtileAddress, layer, false);
@@ -174,6 +253,7 @@ internal sealed partial class MetalRenderHost
             _imageCache.NoteDepthClearValue(resolution.HtileAddress, depth.Target.State.DepthClearValue);
         }
 
+        MarkHtileStaleForBind(in depth, imageIdentifier);
         var image = _imageCache.GetImage(imageIdentifier);
         if (_dumpSnapshots)
         {
@@ -437,7 +517,8 @@ internal sealed partial class MetalRenderHost
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            var layers = Math.Min(sourceRange.LayerCount, destinationRange.LayerCount);
+            var layers = ClampedCopyLayers(
+                source, destination, in sourceRange, in destinationRange, in extent, out var size, out var sourceLevel, out var destinationLevel);
             for (var layer = 0u; layer < layers; layer++)
             {
                 MetalNative.SendCopyTextureSlice(
@@ -445,17 +526,12 @@ internal sealed partial class MetalRenderHost
                     SelCopyTextureSlice,
                     source.Texture,
                     sourceRange.BaseLayer + layer,
-                    sourceRange.BaseLevel,
+                    sourceLevel,
                     default,
-                    new MtlSize
-                    {
-                        Width = Math.Max(extent.Width, 1),
-                        Height = Math.Max(extent.Height, 1),
-                        Depth = Math.Max(extent.Depth, 1),
-                    },
+                    size,
                     destination.Texture,
                     destinationRange.BaseLayer + layer,
-                    destinationRange.BaseLevel,
+                    destinationLevel,
                     default);
             }
         }

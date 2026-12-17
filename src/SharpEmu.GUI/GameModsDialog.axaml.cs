@@ -124,6 +124,13 @@ public partial class GameModsDialog : SheetView
         try
         {
             Directory.CreateDirectory(_repository.DirectoryPath);
+            // macOS has no xdg-open (this ran it there before): open, as the other folder buttons do.
+            if (OperatingSystem.IsMacOS())
+            {
+                _ = MacShellOpen.Open(_repository.DirectoryPath);
+                return;
+            }
+
             var start = new ProcessStartInfo(OperatingSystem.IsWindows() ? "explorer.exe" : "xdg-open") { UseShellExecute = false };
             start.ArgumentList.Add(_repository.DirectoryPath);
             Process.Start(start);

@@ -12,10 +12,11 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// <summary>
 /// A draw into a subset of the open pass's targets whose program reaches memory through device
 /// addresses joins the pass while a label copy is held, unless a copy binding did not order is
-/// over one of the ranges it reaches: held to the commit, a copy over a range lands at bind time
-/// (and ends the pass there); held to the encoder boundary, it refuses the join. Off, every such
-/// draw is refused as before. The pixels and the label bytes are the same every way. Device work
-/// is behind the exclusive device gate.
+/// over one of the ranges it reaches: a copy over a range lands at bind time (and ends the pass
+/// there), whether copies are held to the commit or to the encoder boundary, so the join has no
+/// copy left to check. Off, every such draw is refused as before. The pixels and the label bytes
+/// are the same every way, and a draw that reads the label through its device range sees the
+/// copied word. Device work is behind the exclusive device gate.
 /// </summary>
 public sealed class MetalJoinDeviceRangeTests(ITestOutputHelper output)
 {
@@ -26,7 +27,8 @@ public sealed class MetalJoinDeviceRangeTests(ITestOutputHelper output)
     private const ulong Label = MetalPassRig.GuestBase + 0x8000;
     private const ulong Constants = MetalPassRig.GuestBase + 0x9000;
 
-    private sealed record Outcome(byte[] A, byte[] B, byte[] Label, long Passes, long Joins, (long Cleared, long Overlap, long Unordered) Checks);
+    private sealed record Outcome(
+        byte[] A, byte[] B, byte[] Label, long Passes, long Joins, (long Cleared, long Overlap, long Unordered) Checks, long LandedAtBind);
 
     [Theory]
     // labelsAtCommit, rangeOverLabel, check, passes, cleared, overlap
@@ -34,7 +36,11 @@ public sealed class MetalJoinDeviceRangeTests(ITestOutputHelper output)
     [InlineData(true, false, false, 2L, 0L, 0L)]
     [InlineData(true, true, true, 2L, 0L, 0L)]
     [InlineData(false, false, true, 1L, 1L, 0L)]
-    [InlineData(false, true, true, 2L, 0L, 1L)]
+    // Held to the encoder boundary, the copy over the range used to stay held into the pass and refuse the join
+    // (overlap). A copy held for the open render pass now lands where a draw of the pass binds its bytes
+    // (OrderAfterDeferredCopies), which ends the pass at bind time as it does held to the commit: the join then has
+    // nothing to check. ADrawReadsTheWordAHeldCopyOverItsDeviceRangeWrote shows the draw reads the copied word.
+    [InlineData(false, true, true, 2L, 0L, 0L)]
     [InlineData(false, true, false, 2L, 0L, 0L)]
     public void ADeviceAddressDrawJoinsUnlessAnUnorderedHeldCopyIsOverItsRanges(
         bool labelsAtCommit, bool rangeOverLabel, bool check, long passes, long cleared, long overlap)
@@ -58,7 +64,33 @@ public sealed class MetalJoinDeviceRangeTests(ITestOutputHelper output)
         }
     }
 
-    private Outcome Run(bool labelsAtCommit, bool rangeOverLabel, bool check)
+    // The joined draw's pixel shader reads the label's first word through a device pointer into the guest window, as a
+    // device-address program does, and writes blue where it holds the WRITE_DATA's word. Held to the commit or to the
+    // encoder boundary, the copy over the range it reaches lands at bind time, before the draw.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ADrawReadsTheWordAHeldCopyOverItsDeviceRangeWrote(bool labelsAtCommit)
+    {
+        if (!RequireDevice()) return;
+        var outcome = Run(labelsAtCommit, rangeOverLabel: true, check: true, readsLabel: true);
+
+        Assert.Equal(2L, outcome.Passes);
+        Assert.Equal(0L, outcome.Joins);
+        Assert.Equal((0L, 0L, 0L), outcome.Checks);
+        Assert.Equal(1L, outcome.LandedAtBind);
+        Assert.Equal(BitConverter.GetBytes(0x55AA55AA55AA55AAUL), outcome.Label);
+        for (var y = 0u; y < Height; y++)
+        {
+            for (var x = Width / 2; x < Width; x++)
+            {
+                var texel = (int)((y * Width + x) * 4);
+                Assert.Equal(new byte[] { 0x00, 0xFF, 0xFF, 0xFF }, outcome.A[texel..(texel + 4)]);
+            }
+        }
+    }
+
+    private Outcome Run(bool labelsAtCommit, bool rangeOverLabel, bool check, bool readsLabel = false)
     {
         using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
         var host = rig.Host;
@@ -68,7 +100,15 @@ public sealed class MetalJoinDeviceRangeTests(ITestOutputHelper output)
         var two = new[] { GpuFormat.R8G8B8A8Unorm, GpuFormat.R8G8B8A8Unorm };
         var one = new[] { GpuFormat.R8G8B8A8Unorm };
         var both = rig.Pipeline(two, ["1.0f, 0.0f, 0.0f, 1.0f", "0.0f, 0.0f, 1.0f, 1.0f"], -1f, 0f);
-        var aOnly = rig.Pipeline(one, ["0.0f, 1.0f, 0.0f, 1.0f"], 0f, 1f);
+        var green = "0.0f, 1.0f, 0.0f, 1.0f";
+        if (readsLabel)
+        {
+            Assert.True(host.GuestMemory.TryResolveInPlace(Label, 8, out var label));
+            green = string.Create(CultureInfo.InvariantCulture,
+                $"0.0f, 1.0f, (*reinterpret_cast<device const uint*>(0x{label.GpuAddress:X}ul) == 0x55AA55AAu) ? 1.0f : 0.0f, 1.0f");
+        }
+
+        var aOnly = rig.Pipeline(one, [green], 0f, 1f);
         var a = rig.MakeTarget(AddressA, GpuFormat.R8G8B8A8Unorm, Width, Height);
         var b = rig.MakeTarget(AddressB, GpuFormat.R8G8B8A8Unorm, Width, Height);
         var stage = MetalPassRig.Stage(
@@ -76,6 +116,7 @@ public sealed class MetalJoinDeviceRangeTests(ITestOutputHelper output)
             deviceRanges: [(Constants, 0x100UL), rangeOverLabel ? (Label, 0x100UL) : (Constants + 0x400, 0x100UL)]);
         _ = host.TakeSubsetJoins();
         _ = host.TakeDeviceRangeJoinChecks();
+        _ = host.TakeLabelLandCounts();
         var first = host.RenderPassSerial;
         using (host.BeginPreparation())
         {
@@ -88,11 +129,12 @@ public sealed class MetalJoinDeviceRangeTests(ITestOutputHelper output)
         var passes = host.RenderPassSerial - first;
         var (joins, _) = host.TakeSubsetJoins();
         var checks = host.TakeDeviceRangeJoinChecks();
+        var landedAtBind = host.TakeLabelLandCounts()[(int)MetalRenderHost.LabelLandCause.DaPlanned - 1];
         host.FlushCommandBuffer();
         var outcome = new Outcome(
-            rig.Read(AddressA, Width * Height * 4), rig.Read(AddressB, Width * Height * 4), rig.Read(Label, 8), passes, joins, checks);
+            rig.Read(AddressA, Width * Height * 4), rig.Read(AddressB, Width * Height * 4), rig.Read(Label, 8), passes, joins, checks, landedAtBind);
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"labels_at_commit={labelsAtCommit} over={rangeOverLabel} check={check} passes={passes} joins={joins} checks={checks}"));
+            $"labels_at_commit={labelsAtCommit} over={rangeOverLabel} check={check} passes={passes} joins={joins} checks={checks} landed_at_bind={landedAtBind}"));
         return outcome;
     }
 

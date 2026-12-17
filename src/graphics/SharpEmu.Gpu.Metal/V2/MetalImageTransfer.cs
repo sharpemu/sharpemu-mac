@@ -90,7 +90,8 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         uint BytesPerBlock,
         ulong DataSize,
         ulong StencilSize,
-        bool Bgra16);
+        bool Bgra16,
+        uint PipeBankXor);
 
     private sealed class TransferPlan
     {
@@ -233,7 +234,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
                 IsDepth16ColorAlias(targetDescription, target, sourceDescription, source)))) ||
             // Texel (x, y) of each surface has to come from the same guest bytes, which
             // takes the same tile mode and the same pitch over the same footprint.
-            sourceDescription.TileMode != targetDescription.TileMode ||
+            !sourceDescription.SameTiling(in targetDescription) ||
             sourceDescription.Pitch != targetDescription.Pitch ||
             sourceDescription.Data.Size != targetDescription.Data.Size ||
             sourceDescription.Resources.Levels != 1 || targetDescription.Resources.Levels != 1 ||
@@ -304,7 +305,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             (GpuFormat.D16Unorm, GpuFormat.R16Unorm);
         if (_disposed || !pairs || !depthDescription.IsDepth || colorDescription.IsDepth ||
             !SameSampledGrid(depthDescription, colorDescription) ||
-            depthDescription.TileMode != colorDescription.TileMode ||
+            !depthDescription.SameTiling(in colorDescription) ||
             depthDescription.Pitch != colorDescription.Pitch ||
             depthDescription.Data.Size != colorDescription.Data.Size ||
             depthDescription.BytesPerBlock != colorDescription.BytesPerBlock ||
@@ -500,7 +501,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             blockDescription.TransferLayers == wordDescription.TransferLayers &&
             blockDescription.Samples == 1 && wordDescription.Samples == 1 &&
             !blockDescription.IsVolume && !wordDescription.IsVolume &&
-            blockDescription.TileMode == wordDescription.TileMode &&
+            blockDescription.SameTiling(in wordDescription) &&
             blockDescription.BlockExtent.Width == wordDescription.Pitch &&
             blockDescription.Data.Size == wordDescription.Data.Size &&
             blockDescription.Resources.Levels == 1 && wordDescription.Resources.Levels == 1;
@@ -1751,7 +1752,8 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             description.BytesPerBlock,
             description.Data.Size,
             description.Stencil.Size,
-            description.Bgra16);
+            description.Bgra16,
+            description.PipeBankXor);
         if (_plans.TryGetValue(key, out var plan))
         {
             return plan;
@@ -1800,6 +1802,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             allowDepthTile: true,
             volume: description.IsVolume,
             owner: "image transfer");
+        plan.Layout.PipeBankXor = description.PipeBankXor;
         plan.Layout.BuildCopies(plan.Copies);
         if (plan.Tiled)
         {

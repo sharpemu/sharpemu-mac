@@ -1,14 +1,19 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.Logging;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
 public sealed partial class RenderExecutor
 {
+    private static int _warnedConflictingBlendConstants;
 
     // A guest bias for a fixed-point depth format scales by the host depth bits.
     //
@@ -48,11 +53,14 @@ public sealed partial class RenderExecutor
         }
 
         var colorCount = (uint)System.Numerics.BitOperations.PopCount(writtenColors);
+        var blendExportMasks = state.PixelActive && !state.Programs.DisableBlending
+            ? state.Programs.PixelInput.Stage.Program?.PixelColorExportMasks ?? 0 : 0;
 
         var key = new DynamicStateKey(
             banks.ContextStamp,
             banks.Stamp(RegisterStamp.ContextDynamic),
             resolution.TargetVersion,
+            blendExportMasks,
             colorCount,
             boundSlots,
             colorCount > 0,
@@ -62,12 +70,12 @@ public sealed partial class RenderExecutor
             return resolution.Dynamic;
         }
 
-        resolution.Dynamic = BuildDynamicState(banks, in state, writtenColors, submitId, packetAddress);
+        resolution.Dynamic = BuildDynamicState(banks, in state, writtenColors, blendExportMasks, submitId, packetAddress);
         resolution.DynamicKey = key;
         return resolution.Dynamic;
     }
 
-    private DynamicDrawState BuildDynamicState(RegisterBanks banks, in DrawState state, uint writtenColors, ulong submitId, ulong packetAddress)
+    private DynamicDrawState BuildDynamicState(RegisterBanks banks, in DrawState state, uint writtenColors, uint blendExportMasks, ulong submitId, ulong packetAddress)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawDynamicStatePreparation);
         var context = banks.Context;
@@ -126,15 +134,27 @@ public sealed partial class RenderExecutor
 
         byte colorWriteMask = 0;
         var position = 0;
+        Span<byte> constantSources = stackalloc byte[4];
+        constantSources.Clear();
         for (var remaining = writtenColors; remaining != 0; remaining &= remaining - 1, position++)
         {
-            if (context.RenderTargetMaskForSlot(state.Colors[System.Numerics.BitOperations.TrailingZeroCount(remaining)].Slot) != 0)
+            ref readonly var target = ref state.Colors[BitOperations.TrailingZeroCount(remaining)];
+            var mask = context.RenderTargetMaskForSlot(target.Slot);
+            if (mask != 0)
             {
                 colorWriteMask |= (byte)(1 << position);
+                CollectBlendConstantSources(context, in target, mask, blendExportMasks, constantSources);
             }
         }
 
-        var blend = context.BlendColor;
+        var blend = ResolveBlendConstants(context.BlendColor, constantSources, submitId, packetAddress);
+        // The depth block holds every fragment depth inside the viewport's own bounds, unless the guest turns that off.
+        // The bounds are the guest's PA_SC_VPORT_ZMIN/ZMAX (upstream), not the host transform's range, which
+        // HostViewportTransform keeps inside [0, 1] and, when the program maps the depth, sets to the clamp range itself.
+        var unclamped = context.DepthRenderOverride.DisableViewportClamp;
+        ref readonly var guestViewport = ref viewportRegisters.Primary;
+        var depthClampMin = unclamped ? -float.MaxValue : MathF.Min(guestViewport.MinDepth, guestViewport.MaxDepth);
+        var depthClampMax = unclamped ? float.MaxValue : MathF.Max(guestViewport.MinDepth, guestViewport.MaxDepth);
         var dynamicState = new DynamicDrawState(
             viewport.X,
             viewport.Y,
@@ -144,10 +164,10 @@ public sealed partial class RenderExecutor
             viewport.MaxDepth,
             scissor,
             lineWidth,
-            blend.Red,
-            blend.Green,
-            blend.Blue,
-            blend.Alpha,
+            blend.X,
+            blend.Y,
+            blend.Z,
+            blend.W,
             depthState.DepthTestEnabled,
             // The DB writes depth only when it tests it: Z_WRITE_ENABLE without Z_ENABLE
             // leaves the buffer alone, which a host that writes under an always-pass compare
@@ -175,12 +195,77 @@ public sealed partial class RenderExecutor
             pointLine.Item2,
             context.DepthCountControl,
             depthState.FrontOperations,
-            depthState.BackOperations);
+            depthState.BackOperations,
+            depthClampMin,
+            depthClampMax,
+            PointPixels(context.PointSize >> 16),
+            PointPixels(context.PointSize & 0xFFFFu),
+            PointPixels(context.PointMinMax & 0xFFFFu),
+            PointPixels(context.PointMinMax >> 16));
         if (ScissorTrace.Instance is { Active: true } trace)
             trace.Draw(banks, submitId, packetAddress, framebufferWidth, framebufferHeight,
                 state.ColorCount > 0 ? state.Colors[0].Resolution.BaseAddress : 0,
                 state.Depth.HasTarget ? state.Depth.Target.Target.DepthAddress : 0, in dynamicState);
         return dynamicState;
+    }
+
+    // A PA_SU_POINT_SIZE / PA_SU_POINT_MINMAX field (a half size in 12.4 fixed point) as a full size in pixels: 8 is 1 pixel.
+    internal static float PointPixels(uint halfSize12p4) => (halfSize12p4 & 0xFFFFu) / 8f;
+
+    private static void CollectBlendConstantSources(ContextRegisters context, in ColorTargetState target,
+        uint guestMask, uint exportMasks, Span<byte> sources)
+    {
+        ref readonly var blend = ref context.BlendControls[target.Slot];
+        ref readonly var words = ref context.ColorTargets[target.Slot];
+        if (!blend.Enable || (words.Info & (1u << 16)) != 0 || exportMasks == 0)
+            return;
+
+        // MIN and MAX ignore both factors. Constant color uses the component being blended,
+        // while constant alpha uses the guest alpha for every component.
+        static (bool Color, bool Alpha) Constants(byte function, byte src, byte dst) => function is 2 or 3 ? default :
+            (src is 13 or 14 || dst is 13 or 14, src is 19 or 20 || dst is 19 or 20);
+        var rgb = Constants(blend.ColorFunction, blend.ColorSourceFactor, blend.ColorDestinationFactor);
+        var alpha = blend.SeparateAlpha ? Constants(blend.AlphaFunction, blend.AlphaSourceFactor, blend.AlphaDestinationFactor) : rgb;
+        if ((rgb == default && alpha == default) || !PixelExportRouting.IsSlotExported(context, target.Slot, exportMasks, out _))
+            return;
+
+        var mapping = target.Resolution.ExportMapping;
+        var mask = mapping.ApplyMask(guestMask);
+        var count = GuestPixelFormats.ResolveRenderTargetEncoding(words.Layout, words.NumberType).Components;
+        for (var channel = 0; channel < count; channel++)
+        {
+            if ((mask & (1u << channel)) == 0) continue;
+            var factors = channel == 3 ? alpha : rgb;
+            if (factors.Color) sources[channel] |= (byte)(1 << (int)mapping.Map((uint)channel));
+            if (factors.Alpha) sources[3] |= 1 << 3;
+        }
+    }
+
+    private static Vector4 ResolveBlendConstants(in BlendColorRegisters registers, ReadOnlySpan<byte> sources, ulong submitId, ulong packetAddress)
+    {
+        var guest = new Vector4(registers.Red, registers.Green, registers.Blue, registers.Alpha);
+        var host = guest;
+        for (var channel = 0; channel < sources.Length; channel++)
+        {
+            var mask = (uint)sources[channel];
+            if (mask == 0) continue;
+            var value = guest[BitOperations.TrailingZeroCount(mask)];
+            for (mask &= mask - 1; mask != 0; mask &= mask - 1)
+            {
+                if (guest[BitOperations.TrailingZeroCount(mask)].Equals(value)) continue;
+                // One Vulkan constant serves every attachment. Keep the existing value only
+                // for a channel that two active blend factors require to be different.
+                if (Interlocked.Exchange(ref _warnedConflictingBlendConstants, 1) == 0)
+                {
+                    SharpEmuLog.For("GPU").Warn($"The draw requires different blend constants for host channel {channel} " +
+                        $"(guest channel mask 0x{sources[channel]:X}, RGBA {guest}, submit={submitId}, packet=0x{packetAddress:X}). Using its guest register value.");
+                }
+                value = guest[channel];
+                break;
+            }
+            host[channel] = value;
+        }
+        return host;
     }
 
     // The screen, window, generic, viewport and clip rectangles intersected and clamped to the extent.

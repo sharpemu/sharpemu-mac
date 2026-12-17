@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
@@ -36,6 +37,30 @@ public sealed class ImageDescriptionTests
         container.MipLayout[1] = new MipLevelLayout { Offset = 16384, Size = 4096, Pitch = 32, Height = 32 };
         container.MipLayout[2] = new MipLevelLayout { Offset = 20480, Size = 1024, Pitch = 16, Height = 16 };
         return container;
+    }
+
+    [Fact]
+    public void MetadataEquality_ChecksAllFieldsAndClearWordBits()
+    {
+        var original = new MetadataDescription { PackedColorClear = (new ClearColorValue { Uint32_0 = 0x7FC0_0001 }).ToNeutral() };
+        Assert.True(original.SameAs(original));
+        MetadataDescription[] changed =
+        [
+            original with { Range = new GuestSpan(4096, 256) }, original with { Kind = MetadataKind.Dcc },
+            original with { Control = 1 }, original with { DccClearWord = 1 }, original with { Compression = DisplayCompression.Dcc256_256_0 },
+            original with { StencilCompressed = true }, original with { DccClearRegisterValid = true }, original with { DccAlphaMsb = true },
+            original with { NativeColorClear = true }, original with { ColorAlphaOnLeastSignificantBits = true },
+            original with { ColorMetadataBaseLayer = 1 }, original with { PackedColorClearSupported = true },
+            original with { PackedColorClear = original.PackedColorClear with { Uint32_0 = 0x7FC0_0002 } },
+            original with { PackedColorClear = original.PackedColorClear with { Uint32_1 = 0x8000_0000 } },
+            original with { PackedColorClear = original.PackedColorClear with { Uint32_2 = 1 } },
+            original with { PackedColorClear = original.PackedColorClear with { Uint32_3 = 1 } },
+        ];
+        foreach (var other in changed)
+        {
+            Assert.False(original.Equals(other));
+            Assert.False(original.SameAs(other));
+        }
     }
 
     // An image of resident levels holds only the span of those levels, not the chain before them.

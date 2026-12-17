@@ -45,6 +45,27 @@ public sealed class MslFormatStoreDeviceTests(ITestOutputHelper output)
         }
     }
 
+    // A finite float beyond the half range stores the largest half of its sign (65504), as the console does, not the
+    // infinity a host conversion makes; infinity and NaN pass (upstream SaturateToHalfRange, 3b5896ee4). Format 13 is
+    // 16 FLOAT, 29 is 16_16 FLOAT (its X component here), through a runtime V# and a bound one.
+    [Theory]
+    [InlineData(13u, true)]
+    [InlineData(13u, false)]
+    [InlineData(29u, true)]
+    [InlineData(29u, false)]
+    public void SixteenBitFloatStoresSaturateFiniteOverflow(uint format, bool runtimeDescriptor)
+    {
+        uint[] values = [BitConverter.SingleToUInt32Bits(70000f), BitConverter.SingleToUInt32Bits(-1e30f), 0x7F800000, 0x7FC00000];
+        uint[] expected = [0x7BFF, 0xFBFF, 0x7C00, 0x7E00];
+        // buffer_store_format_x v4, v1, s[...], 0 offen
+        var stored = runtimeDescriptor ? RunDevice(0xE0101000, format, values) : RunBound(format, values, 0xE0101000);
+        if (stored is null) return;
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            Assert.True(expected[lane] == (stored[lane] & 0xFFFF), $"format {format} lane {lane}: 0x{stored[lane]:X8}");
+        }
+    }
+
     // 16-bit UINT, SINT and FLOAT.
     public static TheoryData<uint, bool> D16HiCases()
     {
@@ -89,13 +110,13 @@ public sealed class MslFormatStoreDeviceTests(ITestOutputHelper output)
         0xBF810000,                             // s_endpgm
     ];
 
-    private uint[]? RunBound(uint format, uint[] values)
+    private uint[]? RunBound(uint format, uint[] values, uint storeWord = 0xE09C1000)
     {
         var userData = new uint[16];
         userData[8] = 0x200000;
         userData[10] = BoundBytes;
         userData[11] = Identity | (format << 12);
-        var fixture = new Gen5ComputeFixture("bound-format-store", Words(0xE09C1000, 8, 512), 8, BoundBytes);
+        var fixture = new Gen5ComputeFixture("bound-format-store", Words(storeWord, 8, 512), 8, BoundBytes);
         var shader = Compile(fixture, userData);
         if (!RequireDevice()) return null;
 

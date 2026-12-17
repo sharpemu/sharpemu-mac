@@ -20,12 +20,13 @@ public sealed class IndexExpansionTests
             var quads = new uint[checked((vertices.Length / 4) * 6)];
             for (int quad = 0, output = 0; quad < vertices.Length; quad += 4, output += 6)
             {
-                quads[output] = vertices[quad];
-                quads[output + 1] = vertices[quad + 1];
-                quads[output + 2] = vertices[quad + 2];
-                quads[output + 3] = vertices[quad];
-                quads[output + 4] = vertices[quad + 2];
-                quads[output + 5] = vertices[quad + 3];
+                // Each quad is a four-vertex fan, as upstream draws it: (q1, q2, q0), (q2, q3, q0).
+                quads[output] = vertices[quad + 1];
+                quads[output + 1] = vertices[quad + 2];
+                quads[output + 2] = vertices[quad];
+                quads[output + 3] = vertices[quad + 2];
+                quads[output + 4] = vertices[quad + 3];
+                quads[output + 5] = vertices[quad];
             }
 
             return quads;
@@ -145,6 +146,28 @@ public sealed class IndexExpansionTests
 
             Assert.Equal(expected, output.AsSpan(0, written).ToArray());
         }
+    }
+
+    // PROVOKING_VTX_LAST: fan triangle i keeps its winding and lists v[i+2], the vertex the last mode names for a fan
+    // (VK_EXT_provoking_vertex, upstream's native fans), last; a restart starts a new hub. A quad is a fan of its four
+    // vertices (upstream draws each quad as a four-vertex VK fan): q1 and q2 provoke in the first mode, q2 and q3 in the last.
+    [Fact]
+    public void TriangulateFans_InLastProvokingModeListsTheFansLastVertexLast()
+    {
+        uint[] vertices = [10, 11, 12, 13, 0xFFFF, 20, 21, 22];
+        var output = new uint[IndexExpansion.MaxTriangleListCount(GuestPrimitiveType.TriangleFan, vertices.Length)];
+        var written = IndexExpansion.TriangulateFans(GuestPrimitiveType.TriangleFan, vertices, 0xFFFFu, output, lastProvoking: true);
+        Assert.Equal(new uint[] { 10, 11, 12, 10, 12, 13, 20, 21, 22 }, output.AsSpan(0, written).ToArray());
+
+        written = IndexExpansion.TriangulateFans(GuestPrimitiveType.TriangleFan, vertices, 0xFFFFu, output, lastProvoking: false);
+        Assert.Equal(new uint[] { 11, 12, 10, 12, 13, 10, 21, 22, 20 }, output.AsSpan(0, written).ToArray());
+
+        uint[] quad = [1, 2, 3, 4];
+        var quadOutput = new uint[6];
+        IndexExpansion.TriangulateFans(GuestPrimitiveType.QuadListLegacy, quad, null, quadOutput, lastProvoking: true);
+        Assert.Equal(new uint[] { 1, 2, 3, 1, 3, 4 }, quadOutput);
+        IndexExpansion.TriangulateFans(GuestPrimitiveType.QuadListLegacy, quad, null, quadOutput, lastProvoking: false);
+        Assert.Equal(new uint[] { 2, 3, 1, 3, 4, 1 }, quadOutput);
     }
 
     [Theory]

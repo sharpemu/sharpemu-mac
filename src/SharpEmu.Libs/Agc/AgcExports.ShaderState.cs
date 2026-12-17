@@ -125,11 +125,17 @@ public static partial class AgcExports
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
+        // The guest owns the descriptor only for this call, so everything the draw path needs is captured now.
+        if (!Gpu.Pipelines.ShaderDescriptorSnapshot.TryCapture(ctx.Memory, headerAddress, out var snapshot))
+        {
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+
         if (Gen5ShaderTranslator.UnregisterFusedProgram(ctx, codeAddress))
         {
             TraceAgcShader($"agc.fused_shader_retired code=0x{codeAddress:X16} replacement_header=0x{headerAddress:X16}");
         }
-        _shaderHeadersByCode[codeAddress] = headerAddress;
+        _shaderHeadersByCode[codeAddress] = snapshot;
         ShaderHeaderObserver?.Invoke(codeAddress, headerAddress);
         Gpu.Pipelines.ShaderHeaderRegistry.NoteRegistration();
 
@@ -692,6 +698,47 @@ public static partial class AgcExports
             $"agc.create_prim_state cx=0x{cxRegistersAddress:X16} uc=0x{ucRegistersAddress:X16} hull=0x{hullShaderAddress:X16} gs=0x{geometryShaderAddress:X16} type={shaderType} prim=0x{primitiveType:X8}");
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "MqAdbRMdNz4",
+        ExportName = "sceAgcLinkShaders",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int LinkShaders(CpuContext ctx)
+    {
+        var cxLinkageAddress = ctx[CpuRegister.Rdi];
+        var ucLinkageAddress = ctx[CpuRegister.Rsi];
+        var hullShaderAddress = ctx[CpuRegister.Rdx];
+        var geometryShaderAddress = ctx[CpuRegister.Rcx];
+        var pixelShaderAddress = ctx[CpuRegister.R8];
+        var primitiveType = ctx[CpuRegister.R9];
+        if (cxLinkageAddress == 0 || geometryShaderAddress == 0)
+        {
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        if (pixelShaderAddress != 0 &&
+            (!TryReadByte(ctx, pixelShaderAddress + ShaderTypeOffset, out var pixelShaderType) || pixelShaderType != PsShaderType))
+        {
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        ctx[CpuRegister.Rdi] = cxLinkageAddress;
+        ctx[CpuRegister.Rsi] = geometryShaderAddress;
+        ctx[CpuRegister.Rdx] = pixelShaderAddress;
+        var result = CreateInterpolantMapping(ctx);
+        if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
+        {
+            return result;
+        }
+
+        ctx[CpuRegister.Rdi] = cxLinkageAddress + InterpolantRegisterCount * InterpolantRegisterPairSize;
+        ctx[CpuRegister.Rsi] = ucLinkageAddress;
+        ctx[CpuRegister.Rdx] = hullShaderAddress;
+        ctx[CpuRegister.Rcx] = geometryShaderAddress;
+        ctx[CpuRegister.R8] = primitiveType;
+        return CreatePrimState(ctx);
     }
 
     [SysAbiExport(

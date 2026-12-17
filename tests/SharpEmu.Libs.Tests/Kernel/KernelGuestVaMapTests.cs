@@ -295,7 +295,9 @@ public sealed class KernelGuestVaMapTests
     public void PrtApertureSetsTheGpuPrtBit()
     {
         using var test = new BackedKernelMemory();
-        var address = test.Reserve(0x10000);
+        // An aperture must lie in the PRT area [0x10_0000_0000, 0xFC_0000_0000); Gen5 kernel-chosen
+        // placement starts at 0x2_0000_0000, below it, so the range is placed there explicitly.
+        var address = ReserveInPrtArea(test, 0x10000);
         Assert.Equal(0, Query(test, address).State & 0x20);
         SetPrtAperture(test, 0, address, 0x10000);
         try
@@ -306,6 +308,31 @@ public sealed class KernelGuestVaMapTests
         {
             SetPrtAperture(test, 0, address, 0);
         }
+    }
+
+    // The test host's own mappings (the runtime's heap reservation, other tests' arenas) land anywhere in the PRT
+    // area, differently in every process, so one fixed address is sometimes taken: the first free one of several is used.
+    private static ulong ReserveInPrtArea(BackedKernelMemory test, ulong size)
+    {
+        for (var candidate = 0x7E_0000_0000UL; candidate >= 0x12_0000_0000UL; candidate -= 0x6_0000_0000UL)
+        {
+            Assert.True(test.Context.TryWriteUInt64(test.Output, candidate));
+            test.Context[CpuRegister.Rdi] = test.Output;
+            test.Context[CpuRegister.Rsi] = size;
+            test.Context[CpuRegister.Rdx] = 0x10;
+            test.Context[CpuRegister.Rcx] = 0;
+            if (KernelRuntimeCompatExports.KernelReserveVirtualRange(test.Context) != 0)
+            {
+                continue;
+            }
+
+            Assert.True(test.Context.TryReadUInt64(test.Output, out var address));
+            Assert.Equal(candidate, address);
+            return address;
+        }
+
+        Assert.Fail("No address in the PRT area could be reserved in this process.");
+        return 0;
     }
 
     internal static void SetPrtAperture(BackedKernelMemory test, int index, ulong address, ulong size)

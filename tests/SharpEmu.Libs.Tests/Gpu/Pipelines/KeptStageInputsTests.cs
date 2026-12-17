@@ -133,7 +133,9 @@ public sealed partial class KeptStageInputsTests : IDisposable
         public RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default)
         {
             Reads++;
-            return new RegisteredShader(codeAddress, 0, 4, ScratchDwords, 0, Semantics, SemanticsCount, 0, 0);
+            var words = new uint[SemanticsCount];
+            context.Memory.TryRead(Semantics, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()));
+            return new RegisteredShader(codeAddress, 0, 4, ScratchDwords, SemanticsCount, 0, 0) { InputSemantics = words };
         }
 
         public bool TryDecode(CpuContext context, RegisteredShader shader, out Gen5ShaderProgram program, out string error)

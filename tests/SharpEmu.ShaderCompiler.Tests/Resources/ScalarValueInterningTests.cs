@@ -69,22 +69,11 @@ public sealed class ScalarValueInterningTests
             _ = graph.Operation(ScalarOperation.And32, ScalarValueType.U32, sum, graph.Constant(0u));
         }
         for (var i = 0; i < 1000; i++) Lookup();
-        // Collection can charge unused thread allocation space to the byte counter.
-        Assert.True(GC.TryStartNoGCRegion(64 * 1024 * 1024), "The allocation measurement could not start.");
-        try
+        var bytes = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var bytes = GC.GetAllocatedBytesForCurrentThread();
             for (var i = 0; i < 10000; i++) Lookup();
-            bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
-            Assert.True(GCSettings.LatencyMode == GCLatencyMode.NoGCRegion,
-                "Collection invalidated the allocation measurement.");
-            Assert.Equal(0, bytes);
-        }
-        finally
-        {
-            if (GCSettings.LatencyMode == GCLatencyMode.NoGCRegion)
-                GC.EndNoGCRegion();
-        }
+        });
+        Assert.Equal(0, bytes);
     }
 }
 

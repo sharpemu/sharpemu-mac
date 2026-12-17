@@ -37,13 +37,9 @@ public sealed class ShaderPipelineCacheAllocationTests(ITestOutputHelper output)
         banks.Shader.Vertex.ExportAddress = vertexAddress;
         banks.Shader.Pixel.Address = pixelAddress;
         var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
-        long Draw()
-        {
-            var before = GC.GetAllocatedBytesForCurrentThread();
+        long Draw() => AllocationMeasurement.LeastOnCurrentThread(() =>
             Assert.True(cache.GetGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface,
-                banks.Context, mappings, pixelActive, depthBound: false, depthAspectBound: false).Available);
-            return GC.GetAllocatedBytesForCurrentThread() - before;
-        }
+                banks.Context, mappings, pixelActive, depthBound: false, depthAspectBound: false).Available));
 
         var perDraw = Enumerable.Range(0, 4).Select(_ => Draw()).ToArray();
         output.WriteLine($"pixel_active={pixelActive} per draw (bytes): {string.Join(' ', perDraw)}");
@@ -59,7 +55,11 @@ public sealed class ShaderPipelineCacheAllocationTests(ITestOutputHelper output)
         // flags (ShaderStageResources.CompileFallback, GpuThreadLimits: 16), the heap V#s on its snapshot
         // (ResourceSnapshot.Heaps: 8) and the mapped-range probe and device-count proof on its runtime inputs
         // (ResourceRuntimeInputs.IsRangeMapped, DeviceCountProof, DeviceCountProofRevision: 24), to 648 and 1136.
-        Assert.True(perDraw[^1] <= (pixelActive ? 1136 : 648), $"bytes={perDraw[^1]}");
+        // The upstream merge ae261989d adds 16 bytes per stage, in fields only (16 is two references; a new object is at least
+        // 24): of the references it adds to the per-stage objects (ShaderStageResources.TessellationBuffers,
+        // ResourceSnapshot.CompactImageSpecialization, ResourceRuntimeInputs.PrepareWordReads and OriginPlan, 3b5896ee4),
+        // to 664 and 1168.
+        Assert.True(perDraw[^1] <= (pixelActive ? 1168 : 664), $"bytes={perDraw[^1]}");
         var first = cache.GetGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface,
             banks.Context, mappings, pixelActive, depthBound: false, depthAspectBound: false);
         var second = cache.GetGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface,

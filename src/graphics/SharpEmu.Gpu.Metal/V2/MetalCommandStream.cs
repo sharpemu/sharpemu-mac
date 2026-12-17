@@ -79,6 +79,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             // for it (Demon's Souls begins ~190 submissions a frame).
             PostOrderingToWorker(() =>
             {
+                NoteHeapMemoryChanged();
                 NoteLabelStagedReadsSubmission();
                 NativeOcclusionBeginQueue(queueId);
                 CommitCoalescedIfOverdue();
@@ -88,12 +89,26 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         DrainDraws();
+        NoteHeapMemoryChanged();
         NoteLabelStagedReadsSubmission();
         NativeOcclusionBeginQueue(queueId);
         _submissionsStarted++;
         CommitCoalescedIfOverdue();
         _ = EnsureCommandBuffer();
         _translation!.BeginSubmission(queueId, submissionId, geometrySnapshots, CommandStream.GetInterpreter(queueId));
+    }
+
+    // A label wait or rewind the guest CPU orders its stores against: heap records it wrote before are compared again at
+    // the next draw that names their view.
+    void ICommandStreamHost.NoteGuestOrderPoint()
+    {
+        if (OnCommandThread)
+        {
+            PostOrderingToWorker(NoteHeapMemoryChanged);
+            return;
+        }
+
+        NoteHeapMemoryChanged();
     }
 
     void ICommandStreamHost.Flush()
@@ -658,7 +673,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         var drained = _translation is { HasPendingDraws: true };
         DrainDraws();
-        var collected = _imageCache.Collect();
+        // Before the collection, which may release one of them.
+        var published = _imageCache.PublishSmallLinearGpuWrites() != 0;
+        var collected = _imageCache.Collect() || published;
         _translation?.Prefetch?.NoteCollect(effect: drained || collected);
     }
 
@@ -875,6 +892,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // Recorded ahead of the label, so its bytes land before the guest is told the
         // work is done.
         _imageCache.PublishLinearGpuWrites();
+        // A label into a stencil plane its depth image still owes: the stencil goes out first, ahead of the label however
+        // it lands (an encoded copy, or the CPU store at completion below), and the plane goes stale
+        // (MetalImageCache.StencilPlaneWrites.cs). Off a plane this is one lock-free span test.
+        if (EndOfPipeLabelBytes(write.Kind) is var planeLabelBytes and not 0 && DefersEndOfPipeLabel(write.Kind) &&
+            write.Destination != 0 && (ulong)planeLabelBytes <= ulong.MaxValue - write.Destination)
+        {
+            _imageCache.PublishUnderGpuWrite(write.Destination, (ulong)planeLabelBytes);
+        }
+
         var label = write;
         var eventId = write.EventId;
         var contextId = write.ContextId;
@@ -1276,15 +1302,17 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// after it, not only the ones before it. A store the command processor makes and a
     /// later draw then reads on the GPU - a WRITE_DATA into a buffer a shader reads - is
     /// read before the bytes land, and a shader store to those bytes is overwritten by them.
-    /// The render-pass deferral has always accepted this for draws: nothing checks the
-    /// copy's destination against what the pass binds. A compute encoder stays open over
+    /// So a draw or dispatch that binds a copy's bytes - a buffer, indirect arguments, a
+    /// texture over the guest window - ends the open encoder first (OrderAfterDeferredCopies,
+    /// MetalImageCache.OrderWindowViewAfterHeldWrites). A compute encoder stays open over
     /// copies too, because the encoder split it avoids is the frame's largest GPU cost, but
     /// a dispatch that binds a copy's bytes ends it first (OrderAfterDeferredCopies): a
     /// compute queue writes a table and dispatches over it at once, and GTA V's bounds
     /// pass atomically updates the bytes its WRITE_DATA has just initialised. What reads the
     /// bytes at parse time is not affected (MetalPendingWriteOverlay), nor is an image made
     /// from them: the write invalidates it, and the upload that replaces it is a transfer,
-    /// which ends the encoder and lands the copies first.
+    /// which ends the encoder and lands the copies first (a window view, which has no upload,
+    /// lands them at its bind).
     /// SHARPEMU_METAL_V2_DEFER_COMPUTE_COPIES=0 ends the compute encoder for every copy again.
     /// </remarks>
     private ulong EncodeOrderedCopy(
@@ -1323,6 +1351,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             // A staged label read over the same window bytes through another guest address is filled again.
             NoteLabelStagedReadsCopy(in copy);
+            // What the host still owes guest memory under the store goes out ahead of it, so it cannot land over the
+            // store later: the HTile words of rendered depth, generated now instead of at the next read
+            // (MetalImageCache.Htile.cs), and the stencil a pass wrote into a plane (MetalImageCache.StencilPlaneWrites.cs);
+            // for an end-of-pipe label (RELEASE_MEM) too. Either is recorded here, before the path below is chosen, so the
+            // store lands after it whichever way it goes: in the open compute encoder (the generation shares it or ended the
+            // encoders), held to a boundary or the commit, or in a transfer of its own. A generation reads the depth
+            // texture, so a pass still rendering it ends first, as it does for a read (FlushGpuWrites). Off a stale HTile
+            // and a plane this is two lock-free span tests.
+            _imageCache.PublishUnderGpuWrite(copy.GuestAddress, (ulong)copy.Bytes);
         }
 
         // A copy whose source later work in the same encoder may still change (the GDS a
@@ -1489,7 +1526,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             using (SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(
                 SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandCpBookkeeping))
             {
-                NoteGuestMemoryWrite(copy.GuestAddress, (ulong)copy.Bytes, origin);
+                NoteHeldCopyWrite(copy.GuestAddress, (ulong)copy.Bytes, origin);
             }
 
             _pendingLabelWrites++;
@@ -1572,31 +1609,461 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         Interlocked.Increment(ref _hostCommandProcessorWrites);
+        // The store lands on the CPU when this submission completes, but the PS5 makes it before any later packet of the
+        // stream reads its bytes (upstream stores it at the packet, GpuCommandInterpreter.WriteBytes). So it is recorded
+        // for the cache as a GPU-copied store is (EncodeOrderedCopies): a stencil plane over the bytes publishes the
+        // stencil its depth image still owes and the stale HTile words under them (PublishUnderGpuWrite, recorded in this
+        // submission, so they are in memory before the store lands at its completion), and every image over them goes stale
+        // over the written bytes (InvalidateMemoryFromGpu: a GPU-written image keeps the texture's other bytes where it
+        // can, TryKeepGpuOwnershipOverGpuWriteLocked, and otherwise gives up what it had not published, as for a
+        // GPU-copied store; a window view's memos stop holding). No colour image is written back here. Every later
+        // reader of the bytes - an image reload, a buffer binding, a copy source, indirect arguments - waits for the
+        // store to land first (OrderAfterCompletionStores), outside the cache lock the completion takes.
+        var size = (ulong)source.Length;
+        _imageCache.PublishUnderGpuWrite(address, size);
+        _imageCache.InvalidateMemoryFromGpu(address, size);
         var bytes = owned is not null && owned.Length == source.Length ? owned : source.ToArray();
-        var landedKind = CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null;
+        var store = new CompletionStore(address, size, bytes, CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null);
+        // Readers of guest bytes on the CPU (a parse-time read, a wait packet's poll, a look-ahead resolution on another
+        // thread) see the bytes as written from this packet on, as a GPU-copied store's readers do, without waiting for
+        // the store to land: the entry holds until the landing has written memory (MetalPendingWriteOverlay.AddHeld).
+        // The write log entry refuses a look-ahead resolution that read the bytes before this packet at its take.
+        // Readers that do not read through the overlay (the GPU, an image upload, the posted word copy's source) still
+        // wait for the landing (OrderAfterCompletionStores).
+        store.Overlay = _cpOverlay.AddHeld(address, bytes);
+        _gpuWrites.Note(address, size, serial: 0, MetalGpuWriteOrigin.Copy);
+
         var lazy = RidesNextCommit(clock: false);
         Interlocked.Increment(ref _owedHostLabels);
-        QueueCompletion(() =>
+        Interlocked.Increment(ref _imageCache.PendingCompletionStores);
+        var storeSerial = QueueCompletion(() => LandCompletionStore(store), lazy ? (address, bytes.Length) : null,
+            probeRange: (address, bytes.Length));
+        if (!store.Landed)
         {
-            try
+            store.Serial = storeSerial;
+            lock (_completionStores)
             {
-                if (!_memory.TryWrite(address, bytes))
-                {
-                    throw Fatal(
-                        $"A command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
-                }
+                // Landed ones go here too, so stores no reader waits for do not pile up.
+                _completionStores.Add(store);
+                PruneCompletionStoresLocked();
+            }
+        }
+    }
 
-                _imageCache.InvalidateMemory(address, (ulong)bytes.Length);
-                if (landedKind is not null && CommandProcessorWriteHistory.Enabled)
+    // Writes a completion-landed store into guest memory: from its submission's completion work only, which the completion
+    // queue runs in serial order on its one thread, a failed submission's included (ReleaseFailedSubmission). So two
+    // stores, or a store and a host label or interrupt of another submission, land in the order the guest made them, and
+    // no other thread writes one while this one is still writing an older one.
+    private void LandCompletionStore(CompletionStore store)
+    {
+        CompletionStoreLandingForTest?.Invoke();
+        var address = store.Address;
+        var bytes = store.Bytes;
+        try
+        {
+            if (!_memory.TryWrite(address, bytes))
+            {
+                throw Fatal(
+                    $"A command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
+            }
+
+            _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length);
+            if (store.LandedKind is { } landedKind && CommandProcessorWriteHistory.Enabled)
+            {
+                CommandProcessorWriteHistory.Record(-1, address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
+            }
+        }
+        finally
+        {
+            // After the bytes are in memory: a reader between the two sees the same bytes either way.
+            if (store.Overlay is { } overlay)
+            {
+                _cpOverlay.Release(overlay);
+            }
+
+            store.Landed = true;
+            Interlocked.Decrement(ref _imageCache.PendingCompletionStores);
+            Interlocked.Decrement(ref _owedHostLabels);
+            RemeasureCompletionStoreHull();
+        }
+    }
+
+    // A command-processor store that a completion lands on the CPU. Serial is the submission whose completion lands it;
+    // Landed is set by the landing (LandCompletionStore). Overlay is its MetalPendingWriteOverlay.AddHeld entry.
+    private sealed class CompletionStore(ulong address, ulong size, byte[] bytes, string? landedKind)
+    {
+        public readonly ulong Address = address;
+        public readonly ulong Size = size;
+        public readonly byte[] Bytes = bytes;
+        public readonly string? LandedKind = landedKind;
+        public ulong Serial;
+        public object? Overlay;
+        public volatile bool Landed;
+    }
+
+    private readonly List<CompletionStore> _completionStores = [];
+    // Stores queued and not landed yet are counted in MetalImageCache.PendingCompletionStores, a field both the cache's
+    // image acquires and the host's buffer readers read directly: the one read a reader pays while none is pending.
+
+    // The hull of the stores in _completionStores, written under its lock on the worker (the one thread that adds stores
+    // and that readers' waits run on, RunTagged) and read without it: a reader outside it takes no lock and scans nothing.
+    private ulong _completionStoreLow = ulong.MaxValue;
+    private ulong _completionStoreHigh;
+
+    private bool CompletionStoresMayOverlap(ulong address, ulong size) =>
+        HullOverlaps(address, size, Volatile.Read(ref _completionStoreLow), Volatile.Read(ref _completionStoreHigh));
+
+    // Whether [address, address + size) meets the hull [low, high); a range running past the top of the address space
+    // is cut there rather than wrapped.
+    internal static bool HullOverlaps(ulong address, ulong size, ulong low, ulong high) =>
+        size != 0 && address < high &&
+        (size > ulong.MaxValue - address ? ulong.MaxValue : address + size) > low;
+
+    /// <summary>Test probe: the hull of the completion-landed stores still listed.</summary>
+    internal (ulong Low, ulong High) CompletionStoreHullForTest =>
+        (Volatile.Read(ref _completionStoreLow), Volatile.Read(ref _completionStoreHigh));
+
+    // After a store landed: the hull shrinks to the stores still owed, so a reader between far-apart stores stops
+    // being sent to the worker for nothing once one of them is in.
+    private void RemeasureCompletionStoreHull()
+    {
+        lock (_completionStores)
+        {
+            PruneCompletionStoresLocked();
+        }
+    }
+
+    // Caller holds the _completionStores lock: drops the landed stores and measures the hull of the rest.
+    private void PruneCompletionStoresLocked()
+    {
+        _completionStores.RemoveAll(static store => store.Landed);
+        var low = ulong.MaxValue;
+        ulong high = 0;
+        foreach (var store in _completionStores)
+        {
+            low = Math.Min(low, store.Address);
+            high = Math.Max(high, store.Address + store.Size);
+        }
+
+        Volatile.Write(ref _completionStoreLow, low);
+        Volatile.Write(ref _completionStoreHigh, high);
+    }
+    private long _completionStoreWaits;
+    private long _completionStoreOrderFailures;
+    private int _completionStoreOrderFailureLogged;
+
+    /// <summary>Readers that waited for a completion-landed command-processor store into their bytes.</summary>
+    public long TakeCompletionStoreWaits() => Interlocked.Exchange(ref _completionStoreWaits, 0);
+
+    /// <summary>
+    /// Readers whose wait ended without the store landed (the completion queue stopping): they read the bytes as they
+    /// were, so the order the guest wrote was not kept. Each is also an error line.
+    /// </summary>
+    public long TakeCompletionStoreOrderFailures() => Interlocked.Exchange(ref _completionStoreOrderFailures, 0);
+
+    private long _completionStoreCommitsInPreparation;
+    private int _completionStoreCommitInPreparationLogged;
+
+    /// <summary>
+    /// Readers inside a draw's preparation that had to commit the open command buffer to wait for a completion-landed
+    /// store: ones the pass before the preparation (IRenderHost.LandOwedStoresBeforePreparation) did not cover. The first
+    /// per host is also an error line.
+    /// </summary>
+    public long TakeCompletionStoreCommitsInPreparation() => Interlocked.Exchange(ref _completionStoreCommitsInPreparation, 0);
+
+    internal void NoteCommitInsidePreparation(ulong address, ulong size, ulong serial)
+    {
+        Interlocked.Increment(ref _completionStoreCommitsInPreparation);
+        if (Interlocked.Exchange(ref _completionStoreCommitInPreparationLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A reader inside a draw's preparation commits the open command buffer to wait for the " +
+                $"command-processor store into its bytes: read=0x{address:X16}+0x{size:X} serial={serial}; the pass before " +
+                $"the preparation does not cover this reader, and the ring space the draw took so far retires with that " +
+                $"buffer. Later ones are counted only (TakeCompletionStoreCommitsInPreparation).");
+        }
+    }
+
+    /// <summary>Test seam: runs on the completion thread before a completion-landed command-processor store lands.</summary>
+    internal Action? CompletionStoreLandingForTest { get; set; }
+
+    /// <summary>Test seam: runs on the worker before a reader waits for a completion-landed command-processor store.</summary>
+    internal Action? CompletionStoreWaitForTest { get; set; }
+
+    // Before a record-time reader of guest bytes: an image reload, a buffer binding, a copy source, indirect arguments.
+    // With no completion-landed store pending this is the one read.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private void OrderAfterCompletionStores(ulong address, ulong size)
+    {
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) != 0)
+        {
+            ((IMetalImageCacheOwner)this).LandCompletionStores(address, size);
+        }
+    }
+
+    // A WRITE_DATA lands before any later packet of its stream reads its bytes (upstream stores it on the CPU at the
+    // packet, GpuCommandInterpreter.WriteBytes; a GPU-copied store here is ordered by the stream and LandHeldCopies). One
+    // the CPU lands at completion is not ordered against the worker going on to record, so a reader of its bytes waits
+    // here for that completion: its submission is committed (a lazy completion rides the open buffer) and its completion
+    // work has run when this returns. The reader then records into a later submission, which the GPU runs after the store.
+    void IMetalImageCacheOwner.LandCompletionStores(ulong address, ulong size)
+    {
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) == 0)
+        {
+            return;
+        }
+
+        if (OnCommandThread)
+        {
+            RunTagged(() => ((IMetalImageCacheOwner)this).LandCompletionStores(address, size));
+            return;
+        }
+
+        if (!CompletionStoresMayOverlap(address, size))
+        {
+            return;
+        }
+
+        ulong serial = 0;
+        lock (_completionStores)
+        {
+            PruneCompletionStoresLocked();
+            foreach (var store in _completionStores)
+            {
+                if (store.Serial > serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
                 {
-                    CommandProcessorWriteHistory.Record(-1, address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
+                    serial = store.Serial;
                 }
             }
-            finally
+        }
+
+        if (serial == 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _completionStoreWaits);
+        CompletionStoreWaitForTest?.Invoke();
+        if (serial > _previousSerial)
+        {
+            if (_preparation is not null)
             {
-                Interlocked.Decrement(ref _owedHostLabels);
+                // A draw's readers are ordered before its preparation opens (IRenderHost.LandOwedStoresBeforePreparation):
+                // its vertex, index (the mesh path's CPU index read included) and indirect-argument ranges, colour and
+                // depth/stencil/HTile targets, each stage's V#s, T#s, device-address ranges and bindless image tables,
+                // and for a stage that reads the bindless heap or call records every owed store. So this is a guard:
+                // a reader that still finds the store in the open buffer is one that pass does not know. The commit
+                // keeps the order the guest wrote, but the ring space and staged bytes the draw took so far retire with
+                // this buffer while the draw runs in the next (CompletionLandedWriteSceneTests.APreparation...).
+                NoteCommitInsidePreparation(address, size, serial);
             }
-        }, lazy ? (address, bytes.Length) : null, probeRange: (address, bytes.Length));
+
+            FlushCommandBuffer(MetalFlushCause.Completion);
+        }
+
+        ReleaseFailedSubmission(serial);
+        WaitForCommittedSerial(serial, MetalWaitReason.ImageCache);
+        // WaitFor returns once the serial's completions ran, or at once when the queue is stopping.
+        if (UnlandedCompletionStore(address, size, serial) is { } unlanded)
+        {
+            NoteUnlandedAfterWait(address, size, unlanded.Address, unlanded.Size, unlanded.Serial);
+        }
+    }
+
+    // A submission that fails never signals its serial (MetalRenderHost.SampleSubmission), so its completion work, the
+    // store's landing among it, runs only once a later submission signals - and the worker waiting here is the one
+    // thread that submits. So before that wait the worker asks the submission itself, once it has finished: a failed one
+    // is released to the completion queue (MetalCompletionQueue.ReleaseFailedThrough), which then runs its completion
+    // work and every earlier serial's in serial order, as it would have had the event passed it, and the wait after this
+    // returns once that has run. The earlier submissions still in the ring are sampled first (SampleSubmission, in serial
+    // order), so the labels a failed one among them carried (SettleLabelReplays) are in memory before the stores of later
+    // ones land. The wait for the buffer is the completion queue's, which returns when the queue stops (a GPU that hangs
+    // at shutdown does not hold the worker).
+    private void ReleaseFailedSubmission(ulong serial)
+    {
+        var buffer = InFlightBufferFor(serial, out _);
+        if (buffer == 0 || !WaitForBufferFinished(buffer))
+        {
+            // Not in the ring: sampled and released, so the event passed it and its completions run without anyone
+            // submitting. Not finished: the queue is stopping, and the wait after this returns at once.
+            return;
+        }
+
+        var failed = SubmissionFailedForTest?.Invoke(serial) ??
+            MetalV2Native.SendValue(buffer, SelCommandBufferStatus) == CommandBufferStatusError;
+        if (!failed)
+        {
+            return;
+        }
+
+        while (_inFlightCount > 0 && _inFlightSerials[_inFlightHead] <= serial)
+        {
+            var head = _inFlightBuffers[_inFlightHead];
+            if (!WaitForBufferFinished(head))
+            {
+                return;
+            }
+
+            var headSerial = _inFlightSerials[_inFlightHead];
+            _inFlightBuffers[_inFlightHead] = 0;
+            _inFlightHead = (_inFlightHead + 1) % MaxInFlightSubmissions;
+            _inFlightCount--;
+            SampleSubmission(head, headSerial);
+            MetalNative.SendVoid(head, SelRelease);
+        }
+
+        int owed;
+        lock (_completionStores)
+        {
+            owed = _completionStores.Count(store => !store.Landed && store.Serial <= serial);
+        }
+
+        _completions.ReleaseFailedThrough(serial);
+        Interlocked.Add(ref _failedSubmissionStores, owed);
+        if (Interlocked.Exchange(ref _failedSubmissionStoreLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A submission that carries command-processor stores failed: serial={serial} " +
+                $"stores={owed}; its completion work runs now instead of waiting for a serial the GPU never signals. " +
+                $"Later ones are counted only (TakeFailedSubmissionStores).");
+        }
+    }
+
+    // A committed command buffer has completed or failed; false when the completion queue stopped first. The completion
+    // queue's wait: woken by every command-buffer completion, and ended by the queue stopping.
+    private bool WaitForBufferFinished(nint buffer)
+    {
+        bool Finished() => MetalV2Native.SendValue(buffer, SelCommandBufferStatus) >= CommandBufferStatusCompleted;
+        while (!_completions.WaitUntil(Finished, CompletionStallMilliseconds))
+        {
+            MetalV2Diagnostics.WarnOnce(
+                "failed-submission-check-stall",
+                $"A wait for a submission to finish, to tell whether it failed, has not ended in " +
+                $"{CompletionStallMilliseconds} ms and is still waiting: completed={CompletedSerial}.");
+        }
+
+        return Finished();
+    }
+
+    private const int CompletionStallMilliseconds = 5000;
+
+    private long _failedSubmissionStores;
+    private int _failedSubmissionStoreLogged;
+
+    /// <summary>Completion-landed stores of a failed submission, which the worker released to the completion queue.</summary>
+    public long TakeFailedSubmissionStores() => Interlocked.Exchange(ref _failedSubmissionStores, 0);
+
+    /// <summary>Test seam: whether the finished submission of a serial failed, in place of its status.</summary>
+    internal Func<ulong, bool>? SubmissionFailedForTest { get; set; }
+
+    // Every completion-landed store still owed lands: for a reader whose ranges are only known inside the preparation
+    // (a bindless heap's records and their textures, MetalRenderHost.LandOwedStoresBeforePreparation). The hull of the
+    // unlanded stores covers each of them, so this is LandCompletionStores over it.
+    internal void LandAllCompletionStores()
+    {
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) == 0)
+        {
+            return;
+        }
+
+        if (OnCommandThread)
+        {
+            RunTagged(LandAllCompletionStores);
+            return;
+        }
+
+        var low = Volatile.Read(ref _completionStoreLow);
+        var high = Volatile.Read(ref _completionStoreHigh);
+        if (high > low)
+        {
+            ((IMetalImageCacheOwner)this).LandCompletionStores(low, high - low);
+        }
+    }
+
+    // One line per host (a queue stopping with stores pending reaches every reader); the rest are counted.
+    internal void NoteUnlandedAfterWait(ulong address, ulong size, ulong storeAddress, ulong storeSize, ulong storeSerial)
+    {
+        Interlocked.Increment(ref _completionStoreOrderFailures);
+        if (Interlocked.Exchange(ref _completionStoreOrderFailureLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A reader of guest bytes was recorded before the command-processor store into them " +
+                $"landed (the completion queue is stopping): read=0x{address:X16}+0x{size:X} " +
+                $"store=0x{storeAddress:X16}+0x{storeSize:X} serial={storeSerial} completed={CompletedSerial}. " +
+                $"Later ones are counted only (TakeCompletionStoreOrderFailures).");
+        }
+    }
+
+    /// <summary>Where the once-per-host error lines go: standard error; tests read them.</summary>
+    internal TextWriter ErrorLines { get; set; } = Console.Error;
+
+    // An image upload under the cache lock reads these bytes from guest memory, and it cannot wait there (the completion
+    // takes the lock). Every upload is ordered before the lock instead: the binds, transfers, flips and resolves land the
+    // stores under their image (MetalImageCache.LandCompletionStoresUnder), an alias refreshed for another image's
+    // acquire stays inside the acquired range (TryHandOverAliasRun), and a host kernel copy or fill lands the stores over
+    // its ranges before it takes the dispatch (RenderRecorder.LandOwedStoresBeforeConsume). A writeback's refresh of its
+    // stale runs (MetalImageCache.RefreshBeforeWriteback) is not an upload here: it marks them stale again. So a store
+    // still owed over an upload's bytes is an order failure: the image takes the bytes from before the store and is
+    // clean over them. Nothing repairs it; it is counted, and the first per host is an error line.
+    private void NoteUploadOverCompletionStores(ulong address, ulong size)
+    {
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) == 0 || !CompletionStoresMayOverlap(address, size))
+        {
+            return;
+        }
+
+        CompletionStore? first = null;
+        lock (_completionStores)
+        {
+            foreach (var store in _completionStores)
+            {
+                if (!store.Landed && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                {
+                    first = store;
+                    break;
+                }
+            }
+        }
+
+        if (first is not null)
+        {
+            NoteUploadBeforeCompletionStore(address, size, first.Address, first.Size, first.Serial);
+        }
+    }
+
+    internal void NoteUploadBeforeCompletionStore(ulong address, ulong size, ulong storeAddress, ulong storeSize, ulong storeSerial)
+    {
+        Interlocked.Increment(ref _completionStoreEarlyUploads);
+        if (Interlocked.Exchange(ref _completionStoreEarlyUploadLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] An image upload read guest bytes before the command-processor store into them " +
+                $"landed, so the image holds the bytes from before the store: read=0x{address:X16}+0x{size:X} " +
+                $"store=0x{storeAddress:X16}+0x{storeSize:X} serial={storeSerial} completed={CompletedSerial}. " +
+                $"Later ones are counted only (TakeCompletionStoreEarlyUploads).");
+        }
+    }
+
+    private long _completionStoreEarlyUploads;
+    private int _completionStoreEarlyUploadLogged;
+
+    /// <summary>Image uploads that read the bytes of a completion-landed store before it landed (an order failure).</summary>
+    public long TakeCompletionStoreEarlyUploads() => Interlocked.Exchange(ref _completionStoreEarlyUploads, 0);
+
+    private CompletionStore? UnlandedCompletionStore(ulong address, ulong size, ulong serial)
+    {
+        lock (_completionStores)
+        {
+            foreach (var store in _completionStores)
+            {
+                if (!store.Landed && store.Serial <= serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                {
+                    return store;
+                }
+            }
+        }
+
+        return null;
     }
 
     // SHARPEMU_METAL_V2_EARLY_LABEL_PROBE (MetalV2Diagnostics.EarlyLabelProbe): the serial whose completion
@@ -1900,6 +2367,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         DrainDraws();
         _ = kind;
+        // A completion-landed store owed over these bytes is older: it lands first, not over this write later.
+        OrderAfterCompletionStores(address, (ulong)source.Length);
+
         SupersedeKernelCopyChecks(address, (ulong)source.Length);
         _cpOverlay.Forget(address, (ulong)source.Length);
         _labelOverlay.Forget(address, (ulong)source.Length);
@@ -2029,7 +2499,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // is committed, which is the last boundary there is.
     // CpuVisible false: an end-of-pipe label the guest asked for with no cache action, which on the console writes
     // nothing back for the CPU either; its copy only has to be ordered after the work on the GPU (EncodeLabelBarrier).
-    private readonly record struct DeferredLabelCopy(
+    internal readonly record struct DeferredLabelCopy(
         nint StagingBuffer,
         ulong StagingOffset,
         nint DestinationBuffer,
@@ -2210,14 +2680,16 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // thread freed a block that way and its free-list link became feedback-buffer words
     // (0x0400E00EFFFFFFFF). Signalling an MTLSharedEvent - one the CPU can observe - makes
     // the earlier stores visible first; none landed late in hundreds of tries.
-    private void EncodeLabelBarrier(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies)
+    // cpuOrdered: the copies hold a label that must not reach the CPU before the stores encoded ahead of this barrier
+    // (CpuOrderedLabels), so the barrier is the shared event whatever the copies' own cache action.
+    private void EncodeLabelBarrier(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false)
     {
         if (!LabelBarrierEnabled)
         {
             return;
         }
 
-        var cpuVisible = !LabelBarrierByCacheAction;
+        var cpuVisible = cpuOrdered || !LabelBarrierByCacheAction;
         foreach (ref readonly var copy in copies)
         {
             cpuVisible |= copy.CpuVisible;
@@ -2312,6 +2784,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var value = ++_labelBarrierValue;
         MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, _labelBarrierEvent, value);
         MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, _labelBarrierEvent, value);
+        // Every store encoded before this point is now published for the CPU (a shared event; =event is device-only).
+        if (LabelBarrierShared)
+        {
+            _storesAwaitCpuBarrier = false;
+        }
     }
 
     private void ReleaseCompletedLabelBarrierEvents()
@@ -2340,12 +2817,67 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandLabelEncode);
         // An occlusion dump's copy reads the prefix sum of the passes before it.
         EncodePendingOcclusionReductions();
-        if (TryEncodeLabelScatter(commandBuffer, copies))
+        if (!LabelsCpuOrderedNow || !NeedsCpuOrderedLabels(copies, _storesAwaitCpuBarrier))
+        {
+            EncodeLabelCopySegment(commandBuffer, copies, cpuOrdered: false);
+            return;
+        }
+
+        // A label after a store the CPU cannot see yet lands behind a CPU-visible barrier recorded after that store.
+        PlanCpuOrderedLabels(copies, _storesAwaitCpuBarrier, _cpuOrderedCopies, _cpuOrderedBarriers);
+        var ordered = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_cpuOrderedCopies);
+        var start = 0;
+        var startOrdered = false;
+        foreach (var barrier in _cpuOrderedBarriers)
+        {
+            if (barrier != start)
+            {
+                EncodeLabelCopySegment(commandBuffer, ordered[start..barrier], startOrdered);
+                start = barrier;
+            }
+
+            startOrdered = true;
+        }
+
+        EncodeLabelCopySegment(commandBuffer, ordered[start..], startOrdered);
+        Interlocked.Increment(ref _cpuOrderedLandings);
+        _cpuOrderedCopies.Clear();
+    }
+
+    private readonly List<DeferredLabelCopy> _cpuOrderedCopies = [];
+    private readonly List<int> _cpuOrderedBarriers = [];
+    private long _cpuOrderedLandings;
+
+    /// <summary>Landings whose labels waited behind a CPU-visible barrier for a store before them (CpuOrderedLabels).</summary>
+    internal long CpuOrderedLandings => Interlocked.Read(ref _cpuOrderedLandings);
+
+    // One barrier, then the copies in order, in one blit encoder or one scatter dispatch.
+    private void EncodeLabelCopySegment(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
+    {
+        if (copies.IsEmpty)
         {
             return;
         }
 
-        EncodeLabelBarrier(commandBuffer, copies);
+        try
+        {
+            EncodeLabelCopySegmentCore(commandBuffer, copies, cpuOrdered);
+        }
+        finally
+        {
+            // After the barrier (which clears it): the stores of this segment are not published by it.
+            _storesAwaitCpuBarrier |= HasStore(copies);
+        }
+    }
+
+    private void EncodeLabelCopySegmentCore(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
+    {
+        if (TryEncodeLabelScatter(commandBuffer, copies, cpuOrdered))
+        {
+            return;
+        }
+
+        EncodeLabelBarrier(commandBuffer, copies, cpuOrdered);
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(commandBuffer, MetalProfiledEncoder.Blit, $"label-copies n={copies.Length}")
             : MetalNative.Send(commandBuffer, SelBlitEncoder);
@@ -2482,17 +3014,28 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     /// <summary>
-    /// A dispatch about to bind these guest bytes runs after the command-processor writes
-    /// recorded before it: one still waiting for the open compute encoder to end would land
-    /// after the dispatch instead, so the encoder ends here and the copies are encoded at
-    /// that boundary. Draws need nothing here; beginning a pass ends the compute encoder.
+    /// Whether a binding over a held copy's bytes lands it first (OrderAfterDeferredCopies): held to
+    /// the commit, or held for an open compute encoder or render pass the work records into. With
+    /// no encoder open and copies held to an encoder boundary, the next encoder lands them before
+    /// any work. The read-binding memo refuses a hit exactly where this holds, so a hit never
+    /// skips a landing the full path makes.
+    /// </summary>
+    internal bool HeldCopiesOrderBeforeBinds => _computeEncoder != 0 || _renderEncoder != 0 || LabelsAtCommit;
+
+    /// <summary>
+    /// A draw or dispatch about to bind these guest bytes runs after the command-processor
+    /// writes recorded before it: one still waiting for the open encoder to end - a compute
+    /// encoder, or a render pass the draw itself records into - would land after the work
+    /// instead, so the encoder ends here and the copies are encoded at that boundary.
     /// </summary>
     internal void OrderAfterDeferredCopies(ulong address, ulong size, LabelLandCause cause = LabelLandCause.Other)
     {
         // A fill the open pass holds is ordered the same way (MetalRenderHost.DeferredFills.cs).
         LandDeferredFillsOver(address, size);
         _labelTouchClass = -1;
-        if (_deferredLabelCopies.Count == 0 || (_computeEncoder == 0 && !LabelsAtCommit) ||
+        // Held for the open render pass too (SHARPEMU_METAL_V2_LABELS_AT_COMMIT=0): a draw of that pass that reads the bytes
+        // (a buffer binding, indirect arguments, a texture over the guest window) ran before the copy.
+        if (_deferredLabelCopies.Count == 0 || !HeldCopiesOrderBeforeBinds ||
             (size != ulong.MaxValue && !DeferredLabelCopiesTouch(address, size)))
         {
             return;
@@ -2637,6 +3180,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
                 $"address=0x{write.Destination:X16} bytes={bytes}.");
         }
 
+        // The label is in guest memory now: a stencil plane under it reloads at its next bind.
+        _imageCache.NoteStencilPlaneStore(write.Destination, (ulong)bytes);
+
         if (CommandProcessorWriteHistory.Enabled)
         {
             CommandProcessorWriteHistory.Record(-1, write.Destination, bytes,
@@ -2732,7 +3278,10 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // measured at 9.5 fps against 24. The GPU writing the label where its packet sits
     // says the same thing and costs neither, which is why it is the default.
     // SHARPEMU_FRAME_OVERLAP_PROBE=1 forces host-landed labels: the probe publishes what completions land.
-    private static readonly bool GpuTimedLabels =
+    // Settable so tests run the completion-landed path without the environment variable.
+    internal bool GpuTimedLabels { get; set; } = GpuTimedLabelsDefault;
+
+    private static readonly bool GpuTimedLabelsDefault =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_GPU_LABELS") != "0" &&
         !SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapProbe.Enabled;
 
@@ -2946,7 +3495,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <paramref name="work"/>, and is never published early.
     /// </param>
     /// <param name="probeRange">SHARPEMU_FRAME_OVERLAP_PROBE=1 only: the bytes the work writes.</param>
-    private void QueueCompletion(
+    /// <returns>The serial whose completion runs the work, or 0 when it ran here already.</returns>
+    private ulong QueueCompletion(
         Action work,
         (ulong Address, int Bytes)? lazyLabel = null,
         Action? atRealCompletion = null,
@@ -2970,7 +3520,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             Interlocked.Increment(ref _inlineCompletionCount);
             work();
             atRealCompletion?.Invoke();
-            return;
+            return 0;
         }
 
         if (SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapProbe.Enabled)
@@ -2989,7 +3539,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         if (pending != 0 && pending <= _previousSerial)
         {
             Enqueue(pending);
-            return;
+            return pending;
         }
 
         var serial = SubmissionSerial;
@@ -3005,7 +3555,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
             _pendingLabelWrites++;
             Interlocked.Increment(ref _lazyLabelCompletions);
-            return;
+            return serial;
         }
 
         if (lazyLabel is { } open && pending == serial)
@@ -3014,11 +3564,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             _lazyLabelRanges.Add(open);
             _pendingLabelWrites++;
             Interlocked.Increment(ref _lazyLabelCompletions);
-            return;
+            return serial;
         }
 
         FlushCommandBuffer(MetalFlushCause.Completion);
-        return;
+        return serial;
 
         void Enqueue(ulong on) => _completions.Enqueue(on, () =>
         {
@@ -3161,6 +3711,33 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     public bool IsFlipDone(int handle, int index) => VideoOutBackendServices.IsFlipDone(handle, index);
 
+    // A recorded end-of-pipe flip (sceAgcDcbSetFlip) reached its place in the stream: video-out reserved it as a
+    // GPU-queued flip and the interpreter released it (VideoOutBackendServices.ReleaseAgcFlip). Captured like any GPU
+    // flip, with its mode and argument, under the request it already has: posted to the worker with
+    // SHARPEMU_METAL_V2_ASYNC_FLIP (the parser goes on), at once otherwise. Upstream's Vulkan presenter does the same.
+    public void PrepareRecordedGpuFlip(int queueId, int handle, int index, ulong requestId, int mode, long argument)
+    {
+        if (requestId == 0)
+        {
+            throw Fatal($"A recorded GPU flip has no request: handle={handle} index={index} mode={mode} arg={argument}.");
+        }
+
+        if (OnCommandThread)
+        {
+            if (AsyncFlip)
+            {
+                _ = PostFlipCapture(handle, index, mode, argument, recordedId: requestId);
+                return;
+            }
+
+            RunTagged(() => PrepareRecordedGpuFlip(queueId, handle, index, requestId, mode, argument));
+            return;
+        }
+
+        DrainDraws();
+        CaptureFlip(handle, index, requestId, mode, argument, gpuQueued: true);
+    }
+
     public void PrepareCpuFlip(int handle, int index, ulong requestId)
     {
         if (RunOnWorker(() => PrepareCpuFlip(handle, index, requestId)))
@@ -3182,15 +3759,102 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     internal static long FlipsDiscarded;
     internal static long FlipsPublished;
 
+    // A flip to buffer -2 blanks the display (upstream's PresentSpecialFlip): while its presentation is still pending the
+    // presenter shows a black frame, in stream order after the frames before it; -1 leaves the last frame on screen. The
+    // black texture has the size of the last flipped frame (1280x720 before any), is made once per size and is only read,
+    // so the presenter's retain is all a frame on screen needs.
+    private nint _blankFlipTexture;
+    private uint _blankFlipWidth;
+    private uint _blankFlipHeight;
+    private uint _lastFlipWidth = 1280;
+    private uint _lastFlipHeight = 720;
+    internal long BlankFlipsPresented;
+
+    private void PresentBlankFlip(ulong requestId)
+    {
+        if (_flipTarget is null || !VideoOutBackendServices.IsFlipPresentationPending(requestId))
+        {
+            return;
+        }
+
+        var width = _lastFlipWidth;
+        var height = _lastFlipHeight;
+        if (_blankFlipTexture == 0 || _blankFlipWidth != width || _blankFlipHeight != height)
+        {
+            ReleaseBlankFlipTexture();
+            _blankFlipTexture = CreateBlackTexture(width, height);
+            _blankFlipWidth = width;
+            _blankFlipHeight = height;
+        }
+
+        var serial = SubmissionSerial;
+        FlushCommandBuffer(PassEndCause.Present);
+        Interlocked.Increment(ref BlankFlipsPresented);
+        _flipTarget.PublishGuestFrame(_blankFlipTexture, width, height, requestId: 0, serial, isHdr: false);
+    }
+
+    private unsafe nint CreateBlackTexture(uint width, uint height)
+    {
+        var descriptor = MetalNative.SendTextureDescriptor(
+            MetalNative.Class("MTLTextureDescriptor"), SelTexture2DDescriptor, (nuint)MtlFormat.Bgra8Unorm, width, height,
+            mipmapped: false);
+        if (descriptor == 0)
+        {
+            throw Fatal($"The blank flip's texture descriptor could not be created: {width}x{height}.");
+        }
+
+        MetalV2Native.SendVoidValue(
+            descriptor, SelMovieSetUsage, (nuint)(Mtl.TextureUsageShaderRead | Mtl.TextureUsagePixelFormatView));
+        var texture = MetalNative.Send(_device, SelMovieNewTexture, descriptor);
+        if (texture == 0)
+        {
+            throw Fatal($"The blank flip's texture could not be created: {width}x{height}.");
+        }
+
+        // Opaque black, one row at a time (a 4K frame's rows are 15 KiB).
+        var row = new byte[checked((int)width * 4)];
+        for (var pixel = 3; pixel < row.Length; pixel += 4)
+        {
+            row[pixel] = 0xFF;
+        }
+
+        fixed (byte* source = row)
+        {
+            for (uint y = 0; y < height; y++)
+            {
+                MetalNative.SendReplaceRegion(texture, SelReplaceRegion,
+                    new MtlRegion { Y = y, Width = width, Height = 1, Depth = 1 }, 0, (nint)source, width * 4);
+            }
+        }
+
+        return texture;
+    }
+
+    private void ReleaseBlankFlipTexture()
+    {
+        if (_blankFlipTexture != 0)
+        {
+            MetalNative.SendVoid(_blankFlipTexture, SelRelease);
+            _blankFlipTexture = 0;
+        }
+    }
+
     private void CaptureFlip(int handle, int index, ulong requestId, int flipMode, long flipArg, bool gpuQueued)
     {
         Interlocked.Increment(ref _flipAttempts);
         Interlocked.Increment(ref FlipsCaptured);
+        // The stream reached a guest flip (a no-buffer one too): the frame pacer's next budget starts now.
+        _framePacer?.OnGuestFlip();
         NoteFlipForCompilingDraws();
         NoteSuperResolutionFlip();
         // The one point in the frame that is outside a flush, so the safe place to read
         // back everything the passes since the last flip wrote.
         DrainPendingDumps();
+        if (index == -2)
+        {
+            PresentBlankFlip(requestId);
+        }
+
         if (VideoOutBackendServices.ReleaseNoBufferFlip(index, requestId))
         {
             // The guest flipped without naming a new buffer. Legitimate on its own, but a
@@ -3280,6 +3944,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         Interlocked.Increment(ref _flipsPublished);
         Interlocked.Increment(ref FlipsPublished);
+        _lastFlipWidth = Math.Max(displayBuffer.Width, 1);
+        _lastFlipHeight = Math.Max(displayBuffer.Height, 1);
         ReportFlipSurface(in displayBuffer, in request, imageIdentifier, image, texture);
         _flipTarget.PublishGuestFrame(
             presented,
@@ -3458,6 +4124,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     public bool ResolvesIndirectDispatchOnGpu => true;
 
     public bool ResolvesIndirectDrawOnGpu => true;
+
+    // MetalRenderHost rewrites last-provoking and point polygon-mode draws on the CPU (IRenderHost.RewritesVertexOrderOnCpu).
+    bool ICommandStreamHost.RewritesVertexOrderOnCpu => true;
 
     public void OnQueueReset(int queueId)
     {

@@ -486,12 +486,22 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
     public static int PosixSync(CpuContext ctx)
     {
+        Stream[] streams;
         lock (_fdGate)
         {
-            foreach (var stream in _openFiles.Values)
+            streams = _openFiles.Values.Distinct().ToArray();
+        }
+
+        foreach (var stream in streams)
+        {
+            // Outside the descriptor lock: a disk flush can take long. sync(2) reaches the disk.
+            try
             {
-                try { FlushOpenFileToDisk(stream); } catch (IOException) { }
+                if (stream is FileStream) FlushOpenFileToDisk(stream);
+                else stream.Flush();
             }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
         }
 
         ctx[CpuRegister.Rax] = 0;
@@ -575,12 +585,13 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        if (IsReadOnlyGuestMutationPath(guestPath))
+        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
+        if (readOnly && hostPath.Length != 0)
         {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_EROFS;
+            if (HostDirectoryExists(hostPath)) return KernelIsDirectory;
+            return HostFileExists(hostPath) ? KernelReadOnlyFileSystem : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
 
-        var hostPath = ResolveGuestPath(guestPath);
         if (string.IsNullOrEmpty(hostPath))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
@@ -686,6 +697,8 @@ public static partial class KernelMemoryCompatExports
 
             var toIsDirectory = Directory.Exists(toHost);
             var toIsFile = !toIsDirectory && File.Exists(toHost);
+            // A replaced target dies with its guest mode; the source keeps its own (GuestFileModes).
+            var dying = toIsDirectory || toIsFile ? GuestFileModes.Dying(toHost, survivor: fromHost) : null;
             if (fromIsDirectory)
             {
                 if (toIsFile)
@@ -704,6 +717,7 @@ public static partial class KernelMemoryCompatExports
                 }
 
                 Directory.Move(fromHost, toHost);
+                GuestFileModes.Forget(dying);
                 return 0;
             }
 
@@ -713,6 +727,7 @@ public static partial class KernelMemoryCompatExports
             }
 
             File.Move(fromHost, toHost, overwrite: true);
+            GuestFileModes.Forget(dying);
             return 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -758,6 +773,10 @@ public static partial class KernelMemoryCompatExports
 
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
+
+    [SysAbiExport(Nid = "W8f1adVl+48", ExportName = "_dup2",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
+    public static int PosixDup2Underscore(CpuContext ctx) => PosixDup2(ctx);
 
     [SysAbiExport(Nid = "wdUufa9g-D8", ExportName = "dup2",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
@@ -815,6 +834,10 @@ public static partial class KernelMemoryCompatExports
             : PosixFailure(ctx, result, notFoundErrno: Ebadf);
     }
 
+    [SysAbiExport(Nid = "t0fXUzq61Z4", ExportName = "_fcntl",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
+    public static int PosixFcntlUnderscore(CpuContext ctx) => KernelFcntlCore(ctx);
+
     [SysAbiExport(Nid = "SoZkxZkCHaw", ExportName = "sceKernelFcntl",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
     public static int KernelFcntl(CpuContext ctx) => KernelFcntlCore(ctx);
@@ -851,6 +874,16 @@ public static partial class KernelMemoryCompatExports
                     ctx[CpuRegister.Rax] = unchecked((ulong)newFd);
                 }
 
+                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+
+            case F_GETFL when TryGetPipeEnd(fd, out var pipeEnd):
+                ctx[CpuRegister.Rax] = unchecked((ulong)((pipeEnd.CanRead ? pipeEnd.CanWrite ? StatusReadWrite : 0 : StatusWriteOnly) |
+                    (pipeEnd.NonBlocking ? StatusNonBlocking : 0)));
+                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+
+            case F_SETFL when TryGetPipeEnd(fd, out var pipeEnd):
+                pipeEnd.NonBlocking = (argument & StatusNonBlocking) != 0;
+                ctx[CpuRegister.Rax] = 0;
                 return (int)OrbisGen2Result.ORBIS_GEN2_OK;
 
             case F_GETFD:

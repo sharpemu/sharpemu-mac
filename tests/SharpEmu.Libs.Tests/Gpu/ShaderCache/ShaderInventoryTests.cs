@@ -176,7 +176,7 @@ public sealed class ShaderInventoryTests : IDisposable
         {
             Stage = ShaderStage.Pixel,
             Hash = 0x1234,
-            Registered = new RegisteredShader(0, 0, 0, 0, 0, 0, 0, 0, 0),
+            Registered = new RegisteredShader(0, 0, 0, 0, 0, 0, 0),
             UserData = [5, 6],
             Options = new StageCompileOptions(),
         };

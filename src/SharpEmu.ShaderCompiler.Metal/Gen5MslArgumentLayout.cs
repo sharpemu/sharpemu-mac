@@ -162,6 +162,10 @@ public sealed class Gen5MslArgumentLayout
                     // The call marks bitset (CallMarks.Bytes) a call to a callee the program lacks sets.
                     Add(binding.Kind, MslArgumentFieldKind.Pointer, CallMarksName, 1, ResourceBytes);
                     break;
+                case DescriptorBindingKind.ImageAtomicLocks:
+                    // No field: an R8_UINT image atomic locks a slot of the pair-lock table every program has
+                    // (PairLocksName, Gen5MslTranslator.ByteImageAtomics.cs), so the host binds nothing new.
+                    break;
                 default:
                     Add(binding.Kind, MslArgumentFieldKind.Textures, ImageClassName(binding.Kind), count, ResourceBytes);
                     break;

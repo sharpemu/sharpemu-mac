@@ -124,6 +124,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             IsWave64 = VgtShaderStages.IsGeometryWave64(shaderStages),
             Passthrough = VgtShaderStages.IsPrimitivePassthrough(shaderStages),
             AmplifiedVerticesOut = VgtShaderStages.AmplifiedVerticesOut(shaderStages, shaderInterface),
+            // VGT_ESGS_RING_ITEMSIZE scales the GS vertex offsets of an NGG export draw only; any other primitive
+            // shader keeps the default 4, as upstream (MeshDrawPlanner: null unless IsNggExportPrimitiveShader), so it
+            // stays out of the program key (StageStaticKey) and compiles no extra variant.
+            ExportRingItemSize = RenderExecutor.IsNggExportPrimitiveShader(shaderStages)
+                ? shaderInterface.ExportRingItemSize & 0x7FFFu
+                : Gen5NggStageInfo.DefaultExportRingItemSize,
         };
     }
 
@@ -205,13 +211,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     private ShaderSource PrepareSource(ulong codeAddress, ShaderStage stage, string label, UserScalarRegisters registers, uint declaredCount, bool probeWrittenRegisters, uint userDataBase, ref uint[]? userDataMemo,
-        ulong geometryPointer = 0)
+        ulong geometryPointer = 0, bool allowRawCode = false, uint rawScratchDwords = 0)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramSourceRead);
         // A frontend reads a headerless shader with the draw's user data, so they come first.
         var userData = UserData(registers, declaredCount, probeWrittenRegisters, codeAddress, label, ref userDataMemo);
-        var registered = _registry.Require(codeAddress, label, userData);
-        var hash = HashOf(registered, codeAddress, label);
+        // allowRawCode: a program without a shader header (homebrew) is read as raw code where the stage allows it.
+        var header = _registry.RequireEntry(codeAddress, label, userData, allowRawCode, rawScratchDwords);
+        var registered = header.Shader;
+        var hash = IdentityOf(header, codeAddress, label);
         if (registered.Frontend is { } frontend && userDataBase == VertexUserDataBase)
         {
             userDataBase = frontend.VertexUserDataBase;
@@ -242,6 +250,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return last = new ShaderSource(registered, hash, userData, userDataBase, stage);
     }
 
+    // Whether the draw just resolved runs a raw program (no shader header) at its vertex or pixel stage: such a draw is
+    // neither kept nor memoized (upstream keeps no raw-program draw either).
+    private bool UsesRawProgram(bool pixelActive) =>
+        _lastSources[(int)ShaderStage.Vertex] is { Registered.IsRawProgram: true } ||
+        (pixelActive && _lastSources[(int)ShaderStage.Pixel] is { Registered.IsRawProgram: true });
+
     // The last source of each stage, kept under _resolveGate like the user data memos.
     private readonly ShaderSource?[] _lastSources = new ShaderSource?[Enum.GetValues<ShaderStage>().Length];
 
@@ -264,16 +278,27 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     // The identity of a header entry's code (ShaderPipelineCache.Tessellation).
-    internal ulong IdentityOf(ShaderHeaderEntry header, ulong codeAddress, string label) => HashOf(header.Shader, codeAddress, label);
+    // A raw program (no shader header) is identified by its captured code (ShaderHeaderEntry.IdentityHash).
+    internal ulong IdentityOf(ShaderHeaderEntry header, ulong codeAddress, string label) =>
+        header.RawCode is not null ? header.IdentityHash : HashOf(header.Shader, codeAddress, label);
 
     // A source from user data already read (the native tessellation hull).
     private ShaderSource PrepareSource(ulong codeAddress, ShaderStage stage, string label, uint[] userData, uint userDataBase, out ShaderHeaderEntry header,
-        ulong geometryPointer = 0)
+        ulong geometryPointer = 0, bool allowRawCode = false, uint rawScratchDwords = 0)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramSourceRead);
-        header = _registry.RequireEntry(codeAddress, label, userData);
+        header = _registry.RequireEntry(codeAddress, label, userData, allowRawCode, rawScratchDwords);
         return SourceOf(header, IdentityOf(header, codeAddress, label), stage, userData, userDataBase, geometryPointer);
     }
+
+    // The scratch a raw program (no header to declare it) gets: SCRATCH_EN with the ring's per-wave size
+    // (SPI_TMPRING_SIZE.WAVESIZE, 256-byte units), in dwords per lane of a 32-lane wave.
+    private static uint RawScratchDwords(bool scratchEnable, uint scratchRingSize) =>
+        scratchEnable ? ((scratchRingSize >> 12) & 0x1FFFu) * 256u / 32u : 0u;
+
+    // A raw program is read only while its scratch size is known.
+    private static bool RawScratchKnown(bool scratchEnable, uint scratchRingSize) =>
+        !scratchEnable || RawScratchDwords(true, scratchRingSize) != 0;
 
     internal static ShaderSource SourceOf(ShaderHeaderEntry header, ulong hash, ShaderStage stage, uint[] userData, uint userDataBase, ulong geometryPointer)
     {
@@ -296,7 +321,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return meshSource;
         }
 
-        return new ShaderSource(header.Shader, hash, userData, userDataBase, stage);
+        // Upstream 3b5896ee4: a source is immutable, so a resolution of the same header, code identity and user data
+        // array shares the last one instead of allocating another (PrepareSource's _lastSources does the same per stage).
+        if (Volatile.Read(ref header.LastSource) is { } previous && previous.Stage == stage && previous.Hash == hash &&
+            previous.UserDataBase == userDataBase && ReferenceEquals(previous.UserData, userData) && previous.ExcludedUserDataRegisters == 0)
+            return previous;
+        var source = new ShaderSource(header.Shader, hash, userData, userDataBase, stage);
+        Volatile.Write(ref header.LastSource, source);
+        return source;
     }
 
     // Program resolution runs on the render thread and on a thread resolving draws ahead of it;
@@ -357,7 +389,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     public int ResolveShardOf(RegisterBanks banks, bool compute) =>
         _shards.Length == 1 ? 0
-        : ResolveShards.ShardOf(compute ? ResolveShards.ComputeRoute(banks) : ResolveShards.DrawRoute(banks, RenderExecutor.PixelStageActive(banks)),
+        : ResolveShards.ShardOf(compute ? ResolveShards.ComputeRoute(banks) : ResolveShards.DrawRoute(banks, RenderExecutor.PixelStageActive(banks, _host.ShaderStencilExportSupported)),
             _shards.Length);
 
     // The sharded paths' use of the shared tier and of their own gates, for the prefetch line (TakeShardReport): shared
@@ -563,15 +595,31 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         bool stencilAspectBound,
         bool triangleList,
         int startInstanceUserData,
-        int baseVertexUserData)
+        int baseVertexUserData) =>
+        GetGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList,
+            startInstanceUserData, baseVertexUserData, sampleShading: default);
+
+    // sampleShading: how the draw's pixel program reads its sample inputs (DrawSampleShading); part of the kept and memo keys
+    // (KeptGraphicsFlags).
+    public GraphicsPrograms GetGraphicsPrograms(
+        RegisterBanks banks,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        bool pixelActive,
+        bool depthBound,
+        bool depthAspectBound,
+        bool stencilAspectBound,
+        bool triangleList,
+        int startInstanceUserData,
+        int baseVertexUserData,
+        DrawSampleShading sampleShading)
     {
         var vertex = banks.Shader.Vertex;
         var pixel = banks.Shader.Pixel;
         var context = banks.Context;
         if (_shards.Length > 1 && _resolveMemo is { Mode: ResolveMemoMode.On or ResolveMemoMode.Verify })
         {
-            var shardedFlags = new KeptGraphicsFlags(pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
-                baseVertexUserData);
+            var shardedFlags = KeptFlags(context, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
+                baseVertexUserData, sampleShading);
             return t_shardedDepth != 0 || Monitor.IsEntered(_resolveGate)
                 ? ResolveNestedShared(banks, targetExportMapping, shardedFlags)
                 : GetGraphicsProgramsSharded(banks, targetExportMapping, shardedFlags);
@@ -582,8 +630,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         try
         {
             using var workScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
-            var flags = new KeptGraphicsFlags(pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
-                baseVertexUserData);
+            var flags = KeptFlags(context, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
+                baseVertexUserData, sampleShading);
             if (_resolveMemo is { Mode: ResolveMemoMode.On or ResolveMemoMode.Verify } memo)
             {
                 // The memo replaces the kept programs of the last draw: it holds them too.
@@ -607,7 +655,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             kept.Programs = null;
             var programs = ResolveGraphicsProgramsCore(vertex, pixel, context.ShaderInterface, context, targetExportMapping, pixelActive, depthBound,
                 depthAspectBound, stencilAspectBound, triangleList, mesh: null, startInstanceUserData: startInstanceUserData,
-                nativeTessellation: true, baseVertexUserData: baseVertexUserData);
+                nativeTessellation: true, baseVertexUserData: baseVertexUserData, sampleShading: sampleShading);
             KeepGraphicsPrograms(kept, programs, context, stamps, flags, targetExportMapping);
             if (shadowMiss) _resolveMemo!.Store();
             return programs;
@@ -814,7 +862,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     private GraphicsPrograms ResolveFull(RegisterBanks banks, ReadOnlySpan<ColorComponentMap> targetExportMapping, in KeptGraphicsFlags flags) =>
         ResolveGraphicsProgramsCore(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface, banks.Context, targetExportMapping,
             flags.PixelActive, flags.DepthBound, flags.DepthAspectBound, flags.StencilAspectBound, flags.TriangleList, mesh: null,
-            startInstanceUserData: flags.StartInstanceUserData, nativeTessellation: true, baseVertexUserData: flags.BaseVertexUserData);
+            startInstanceUserData: flags.StartInstanceUserData, nativeTessellation: true, baseVertexUserData: flags.BaseVertexUserData,
+            sampleShading: flags.SampleShading);
 
     // Null when every guest read the entry's resolution made still gives the same answer: the program cache and the
     // device data loads unchanged, the same header record and code identity at each stage's address, the same vertex
@@ -869,7 +918,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         if (pixelActive &&
-            PixelStageInputResolver.CustomInterpolationMask(_context, entry.PixelShader!, entry.PixelSemanticCount) != entry.PixelCustomMask)
+            PixelStageInputResolver.CustomInterpolationMask(entry.PixelShader!, entry.PixelSemanticCount) != entry.PixelCustomMask)
         {
             return ResolveMemoMiss.Semantics;
         }
@@ -1046,6 +1095,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             : (ResolveMemoUncacheable?)null;
         var vertexSource = _lastSources[(int)ShaderStage.Vertex];
         var pixelSource = pixelActive ? _lastSources[(int)ShaderStage.Pixel] : null;
+        // A raw program (no shader header) is looked up with its stage's raw-code permission and its code rechecked at every
+        // draw (ShaderHeaderRegistry): the memo's plain header recheck cannot revalidate it.
+        if (cause is null && UsesRawProgram(pixelActive))
+        {
+            cause = ResolveMemoUncacheable.RawProgram;
+        }
+
         if (cause is null && (vertexSource is null || vertexSource.Address != banks.Shader.Vertex.ExportAddress ||
             (pixelActive && (pixelSource is null || pixelSource.Address != banks.Shader.Pixel.Address))))
         {
@@ -1315,6 +1371,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // viewport registers, compared resolved), the depth aspects and triangle-list assembly (per-vertex pixel
     // inputs), so those are part of the check too. Called under _resolveGate: revalidation uses the
     // program cache's materializations.
+    // The kept-programs and memo key flags. Besides the executor's inputs they carry the two pixel-program inputs the
+    // resolution derives from registers the kept stamps (programs, user data, colour targets and shader interface) and
+    // the memo key do not cover: the provoking vertex (PA_SU_SC_MODE_CNTL, a pipeline-state register) and whether the
+    // draw exports the stencil reference (the depth-stencil registers DepthTargetResolver.UsesPixelStencilReference
+    // reads). Both are computed exactly as ResolveGraphicsProgramsCore computes them.
+    private KeptGraphicsFlags KeptFlags(ContextRegisters context, bool pixelActive, bool depthBound, bool depthAspectBound,
+        bool stencilAspectBound, bool triangleList, int startInstanceUserData, int baseVertexUserData, DrawSampleShading sampleShading) =>
+        new(pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData, baseVertexUserData, sampleShading,
+            ProvokingVertexLast: pixelActive && _context.TargetGeneration == Generation.Gen5 && context.RasterMode.ProvokingVertexLast,
+            StencilBound: pixelActive && stencilAspectBound && context.ShaderInterface.DepthShaderControl.StencilRefExportEnable &&
+                DepthTargetResolver.UsesPixelStencilReference(context, _host.ShaderStencilExportSupported));
+
     private bool TryKeepGraphicsPrograms(ContextRegisters context, KeptGraphicsPrograms kept, in KeptGraphicsStamps stamps, in KeptGraphicsFlags flags,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, out GraphicsPrograms programs)
     {
@@ -1355,7 +1423,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.Programs = null;
         // A program with shader calls reads its call tables at every draw: its call records, targets and ready fallback can
         // change while its registers and resources stay the same (upstream's rule; the memo refuses it as Calls).
-        if (DrawReuseDisabled || _registry.HasFrontend || !programs.Available || programs.MeshInput is not null ||
+        if (DrawReuseDisabled || _registry.HasFrontend || !programs.Available || programs.MeshInput is not null || UsesRawProgram(flags.PixelActive) ||
             programs.VertexInput.Stage.Program is null || HasCalls(programs.VertexInput.Stage) ||
             (flags.PixelActive && HasCalls(programs.PixelInput.Stage)) || !TryReadKeptTables(kept, programs))
         {
@@ -1682,7 +1750,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         Gen5TessellationLaunch? tessellation = null,
         int startInstanceUserData = -1,
         bool nativeTessellation = false,
-        int baseVertexUserData = -1)
+        int baseVertexUserData = -1,
+        DrawSampleShading sampleShading = default)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
         // A merged local/hull + domain draw on a host with tessellation stages (upstream's native path): the
@@ -1702,7 +1771,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var vertexSource = PrepareSource(
             vertex.ExportAddress, vertexStageKind,
             tessellated ? "domain" : mesh is null ? "vertex" : "mesh", vertex.GeometryUserScalars, vertex.GeometryResource2.UserScalarCount,
-            probeWrittenRegisters: true, VertexUserDataBase, ref _vertexUserData, vertex.GeometryUserDataAddress);
+            probeWrittenRegisters: true, VertexUserDataBase, ref _vertexUserData, vertex.GeometryUserDataAddress,
+            allowRawCode: !tessellated && RawScratchKnown(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize) &&
+                (mesh is null || RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages)),
+            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
+        if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
+            mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false } };
         var vertexInfo = tessellated ? new VertexInputInfo { PositionExportControl = shaderInterface.VertexOutputControl }
             : mesh is null ? PrepareVertexInput(vertexSource, shaderInterface, context) : new VertexInputInfo();
         vertexInfo.StartInstanceUserData = mesh is null && !tessellated ? startInstanceUserData : -1;
@@ -1721,7 +1795,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         {
             pixelSource = PrepareSource(
                 pixel.Address, ShaderStage.Pixel, "pixel", pixel.UserScalars, pixel.Resource2.UserScalarCount,
-                probeWrittenRegisters: true, userDataBase: 0, ref _pixelUserData);
+                probeWrittenRegisters: true, userDataBase: 0, ref _pixelUserData,
+                allowRawCode: RawScratchKnown(pixel.Resource2.ScratchEnable, shaderInterface.ScratchRingSize),
+                rawScratchDwords: RawScratchDwords(pixel.Resource2.ScratchEnable, shaderInterface.ScratchRingSize));
             if (RenderTrace.Enabled)
                 RenderTrace.Write($"PixelDrawState shader=0x{pixelSource.Address:X16} hash=0x{pixelSource.Hash:X16} " +
                     $"user_data=[{string.Join(",", pixelSource.UserData.Select(word => $"{word:X8}"))}]");
@@ -1745,7 +1821,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             // targets, and every resolution hands back a request of several hundred bytes.
             Span<uint> boundSlots = stackalloc uint[(int)ContextRegisters.ColorTargetCount];
             Span<GpuExtent2D> boundExtents = stackalloc GpuExtent2D[(int)ContextRegisters.ColorTargetCount];
-            var boundCount = ResolveBoundSlots(context, boundSlots, boundExtents);
+            Span<ColorComponentMap> proxyMappings = stackalloc ColorComponentMap[(int)ContextRegisters.ColorTargetCount];
+            var boundCount = ResolveBoundSlots(context, boundSlots, boundExtents, proxyMappings, out var proxySlots);
             boundSlots = boundSlots[..boundCount];
             boundExtents = boundExtents[..boundCount];
             dropUnwritten = depthBound ||
@@ -1754,18 +1831,27 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             Span<byte> outputModes = stackalloc byte[PixelInputInfo.TargetCount];
             Span<ColorComponentMap> outputMappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
             pixelOutputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null,
-                boundSlots, outputModes, outputMappings);
+                boundSlots, outputModes, outputMappings, proxyMappings, proxySlots);
             pixelInfo = PixelStageInputResolver.Resolve(_context, pixelSource.Registered, shaderInterface, outputModes, outputMappings, inputCount,
-                depthAspectBound, stencilAspectBound, _pixelInputArrays, semantics: InputSemantics(pixelSource.Registered));
+                depthAspectBound, stencilAspectBound, _pixelInputArrays, semantics: InputSemantics(pixelSource.Registered),
+                stencilBound: stencilAspectBound && shaderInterface.DepthShaderControl.StencilRefExportEnable &&
+                    DepthTargetResolver.UsesPixelStencilReference(context, _host.ShaderStencilExportSupported));
             // SPI_PS_INPUT_CNTL can map an input to any parameter export, beyond the input count;
             // the vertex program must declare every location the pixel program reads.
             attributeCount = Math.Max(attributeCount, ReadVertexOutputCount(attributes, pixelInfo));
-            packedParameterMask = Gen5PixelInputMapping.PackedLocations(
-                pixelProgram, pixelInfo.InterpolatorSettings.AsSpan(0, (int)pixelInfo.InputCount));
+            packedParameterMask = PixelAnalysisOf(pixelProgram).HasHalfInterpolation
+                ? Gen5PixelInputMapping.PackedLocations(pixelProgram, pixelInfo.InterpolatorSettings.AsSpan(0, (int)pixelInfo.InputCount))
+                : 0;
             pixelInfo.IeeeMode = pixel.Resource1.IeeeMode;
             pixelInfo.FloatMode = pixel.Resource1.FloatMode;
             pixelInfo.Dx10Clamp = pixel.Resource1.Dx10Clamp;
             pixelInfo.GuestWave32 = (shaderInterface.PixelInputControl & (1u << 15)) != 0;
+            // Only a last-provoking draw asks (RenderExecutor.RoutesForVertexOrderRewrite); the others keep the default.
+            if (context.RasterMode.ProvokingVertexLast)
+            {
+                pixelInfo.ReadsVertexOrder = Gen5PixelInputMapping.ReadsVertexOrder(pixelProgram,
+                    pixelInfo.InterpolatorSettings.AsSpan(0, (int)pixelInfo.InputCount), pixelInfo.CustomInterpolationMask);
+            }
         }
 
         // A ShaderStage.Mesh draw replaces the vertex stage outright; the primitive-shader
@@ -1816,6 +1902,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 pixelOptions.PixelInputAddress = shaderInterface.PixelInputAddress;
                 pixelOptions.PerVertexInputsFromPrimitive = perVertexParameters != 0;
                 pixelOptions.ManualInterpolation = manualInterpolation is not null;
+                pixelOptions.PixelPerPixelSampleInputs = sampleShading.Mixed;
+                pixelOptions.PixelSampleZeroState = sampleShading.SampleZero;
+                pixelOptions.PixelProvokingVertexLast = _context.TargetGeneration == Generation.Gen5 && context.RasterMode.ProvokingVertexLast;
                 if (!TryPrepareProgram(
                     pixelSource,
                     pixelOptions,
@@ -1881,8 +1970,22 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         };
     }
 
-    // The task stage's payload (SpirvMeshTask): three words, rounded up.
-    private const uint MeshTaskPayloadBytes = 16;
+    // Whether the task payload fits the mesh workgroup's payload-and-shared memory beside the planned shared memory; a
+    // draw whose payload does not fit runs without the task launch.
+    private bool MeshTaskPayloadFits(GuestGeometryConfiguration geometry, ShaderSource source)
+    {
+        // Reserve the task payload's three words rounded up, as in the task launch plan.
+        const uint payloadBytes = 16;
+        var limit = _host.MeshLimits.MaxPayloadAndSharedMemoryBytes;
+        // At most the packed layer/viewport word needs staging (AuxiliaryPositionOutputs.SharedWordsPerVertex).
+        var words = geometry.PositionExportControl == 0 ? 0u : 1u;
+        uint SharedBytes(uint perVertex) => MeshDrawPlanner.SharedMemoryBytes(
+            geometry.LocalDataShareDwords, geometry.OutputVertexCapacity, perVertex);
+        if (SharedBytes(words) + payloadBytes <= limit) return true;
+        if (words == 0) return false;
+        var outputs = AuxiliaryPositionOutputs.Scan(_programs.Decode(source), geometry.PositionExportControl);
+        return SharedBytes(outputs.SharedWordsPerVertex) + payloadBytes <= limit;
+    }
 
     private MeshDrawConfiguration? PrepareMeshInput(VertexStageRegisters vertex,
         ShaderInterfaceRegisters shaderInterface, ContextRegisters context,
@@ -1891,7 +1994,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var planned = MeshDrawPlanner.Create(vertex, shaderInterface, context, userConfig,
             _host.MeshLimits, _host.MeshSubgroupSize);
         if (planned is not { } configuration) return null;
-        var registered = _registry.Require(vertex.ExportAddress, "mesh");
+        var registered = _registry.RequireEntry(vertex.ExportAddress, "mesh",
+            allowRawCode: RawScratchKnown(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize) &&
+                RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages),
+            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize)).Shader;
         return new MeshDrawConfiguration
         {
             Execution = configuration.Execution,
@@ -1901,10 +2007,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 ScratchDwords = Math.Max(registered.ScratchDwords, registered.ContinuationScratchDwords),
                 // The program's half of the viewport transform, as for a vertex program.
                 ClipSpace = HostViewport(context).ClipSpace,
-                // The task payload shares the mesh workgroup's payload-and-shared memory with the planned shared memory.
-                TaskLaunched = taskLaunch &&
-                    (configuration.Geometry.LocalDataShareDwords + configuration.Geometry.OutputVertexCapacity + 5) * 4 + MeshTaskPayloadBytes <=
-                    _host.MeshLimits.MaxSharedMemoryBytes,
+                // The payload's fit is checked once the program is read (MeshTaskPayloadFits).
+                TaskLaunched = taskLaunch,
             },
         };
     }
@@ -1941,8 +2045,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return HostViewportTransform.Resolve(context, limits.MaxViewportWidth, limits.MaxViewportHeight);
     }
 
-    // A frontend's pixel shader carries its own input semantics (upstream's InputSemantics); an AGC
-    // shader's are read from its header by the resolver, as before.
+    // A frontend's pixel shader carries its own input semantics; an AGC shader's are the words captured with
+    // its header (RegisteredShader.InputSemantics), which the resolver reads itself.
     private uint[]? InputSemantics(RegisteredShader shader)
     {
         if (shader.Frontend is null)
@@ -1950,13 +2054,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return null;
         }
 
-        var words = new uint[Math.Min(shader.InputSemanticsCount, (uint)PixelInputInfo.InterpolatorCount)];
-        return words.Length == 0 || _context.Memory.TryRead(shader.InputSemanticsAddress, MemoryMarshal.AsBytes(words.AsSpan())) ? words : null;
+        var count = (int)Math.Min(shader.InputSemanticsCount, (uint)PixelInputInfo.InterpolatorCount);
+        return count == 0 ? [] : count <= shader.InputSemantics.Length ? shader.InputSemantics.AsSpan(0, count).ToArray() : null;
     }
 
     // The interpolated attributes a pixel program reads, ascending. A program never changes, and this
     // was rebuilt with LINQ on every draw.
-    private sealed record PixelProgramAnalysis(uint[] Attributes, uint PerVertexAttributes);
+    private sealed record PixelProgramAnalysis(uint[] Attributes, uint PerVertexAttributes, bool HasHalfInterpolation);
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ShaderProgram, PixelProgramAnalysis> InterpolatedAttributeCache = new();
 
@@ -1972,7 +2076,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 .Distinct().Order().ToArray(),
             // Empty controls map each input to itself: this is the instruction-only
             // attribute mask. Draw controls still map those attributes on every use.
-            Gen5PixelInputMapping.PerVertexParameterMask(program, [])));
+            Gen5PixelInputMapping.PerVertexParameterMask(program, []),
+            // Only f16 interpolations pack two parameters into one location (Gen5PixelInputMapping.PackedLocations).
+            program.Instructions.Any(static instruction => instruction.Control is Gen5InterpolationControl &&
+                Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode))));
 
     // One past the highest parameter location the pixel program reads, resolved as its translator does.
     internal static uint ReadVertexOutputCount(ReadOnlySpan<uint> attributes, PixelInputInfo info)
@@ -2014,7 +2121,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // attachments alike (RenderExecutor.DropUnwrittenColorTargets): unwrittenExportMasks is the
     // pixel program's export mask then, null otherwise.
     private Gen5PixelOutputBinding[] ResolveBoundTargets(ContextRegisters context, ReadOnlySpan<ColorComponentMap> targetExportMapping,
-        uint? unwrittenExportMasks, ReadOnlySpan<uint> boundSlots, Span<byte> outputModes, Span<ColorComponentMap> outputMappings)
+        uint? unwrittenExportMasks, ReadOnlySpan<uint> boundSlots, Span<byte> outputModes, Span<ColorComponentMap> outputMappings,
+        ReadOnlySpan<ColorComponentMap> proxyMappings, uint proxySlots)
     {
         var outputs = _boundOutputs;
         outputs.Clear();
@@ -2032,6 +2140,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             if (!_host.TryResolveColorOutput((uint)words.Layout, (uint)words.NumberType, (uint)words.Order, out var kind, out var mapping))
             {
                 throw GpuFatal.Fatal($"The color target format has no pixel output kind: slot={slot} layout={(uint)words.Layout} numberType={(uint)words.NumberType} order={(uint)words.Order}.");
+            }
+
+            // A packed proxy attachment takes the export in its own channel order (PackedColorTarget.TrySelect).
+            if ((proxySlots & (1u << (int)slot)) != 0)
+            {
+                mapping = new Gen5ColorComponentMapping(proxyMappings[(int)slot].Packed);
             }
 
             // A bound slot that no export reaches keeps its contents: its color write mask is zero.
@@ -2067,6 +2181,19 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             });
             outputModes[0] = (byte)(((uint)outputs[0].Kind + 1) | 0x10u);
             outputModes[1] = DualSourceOutputMode;
+        }
+
+        // Alpha to mask takes MRT0's alpha, which the host's alpha to coverage reads from location 0: a draw without a
+        // color target (a depth-only cutout) keeps that export as an output no attachment receives (upstream ae261989d).
+        if (outputs.Count == 0 && context.ShaderInterface.AlphaToMask)
+        {
+            outputModes[0] = (byte)(((uint)Gen5PixelOutputKind.Float + 1) | (1u << 4));
+            outputMappings[0] = ColorComponentMap.Identity;
+            outputs.Add(new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)
+            {
+                ExportTarget = 0,
+                ExportFormat = ExportFormatOf(context.ShaderInterface, 0),
+            });
         }
 
         if (System.Runtime.InteropServices.CollectionsMarshal.AsSpan(outputs).SequenceEqual(_lastBoundOutputs))
@@ -2260,10 +2387,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     // The slots with a color target, and their extents, before any are dropped as unwritten.
-    // Each target is resolved here and nowhere else in the lookup.
-    private static int ResolveBoundSlots(ContextRegisters context, Span<uint> slots, Span<GpuExtent2D> extents)
+    // Each target is resolved here and nowhere else in the lookup. A target the host cannot render in its own format
+    // takes a packed proxy, or is left unbound, exactly as the attachments do (PackedColorTarget.TrySelect, upstream's
+    // ResolveBoundTargets; RenderExecutor.TryResolveColorTarget): proxySlots marks the slots whose export mapping is the
+    // proxy's (proxyMappings).
+    private int ResolveBoundSlots(ContextRegisters context, Span<uint> slots, Span<GpuExtent2D> extents,
+        Span<ColorComponentMap> proxyMappings, out uint proxySlots)
     {
         var count = 0;
+        proxySlots = 0;
         for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
         {
             if (slot != 0 && (context.RenderTargetMaskForSlot(slot) == 0 || context.ColorTargets[slot].BaseAddress == 0))
@@ -2271,9 +2403,16 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 continue;
             }
 
-            if (ColorTargetResolver.Resolve(context, slot, 0, ignoreTargetMask: false, out _) is not { } resolution)
+            if (ColorTargetResolver.Resolve(context, slot, 0, ignoreTargetMask: false, out _) is not { } resolution ||
+                !PackedColorTarget.TrySelect(ref resolution, _host.ColorTargetFormatSupport))
             {
                 continue;
+            }
+
+            if (resolution.Proxy.HasValue)
+            {
+                proxySlots |= 1u << (int)slot;
+                proxyMappings[(int)slot] = resolution.ExportMapping;
             }
 
             slots[count] = slot;
@@ -2281,6 +2420,31 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         return count;
+    }
+
+    // The polygon mode a draw rasterizes with. The hardware ignores the polygon types while the dual mode is off, and only
+    // triangles have a polygon mode, so rectangle lists and point or line topologies stay filled. The host has one mode for
+    // both faces: with one face culled the other face's type decides.
+    internal static GpuPolygonMode ResolvePolygonMode(in RasterModeRegisters mode, GpuPrimitiveTopology topology, bool rectangleList)
+    {
+        if (mode.PolygonMode == 0 || rectangleList ||
+            topology is GpuPrimitiveTopology.PointList or GpuPrimitiveTopology.LineList or GpuPrimitiveTopology.LineStrip)
+        {
+            return GpuPolygonMode.Fill;
+        }
+
+        if (mode.CullFront && mode.CullBack)
+        {
+            return GpuPolygonMode.Fill;
+        }
+
+        var type = mode.CullFront ? mode.BackPolygonType : mode.FrontPolygonType;
+        return type switch
+        {
+            0 => GpuPolygonMode.Point,
+            1 => GpuPolygonMode.Line,
+            _ => GpuPolygonMode.Fill,
+        };
     }
 
     // SRC_ALPHA / ONE_MINUS_SRC_ALPHA read the dual-source alpha instead.
@@ -2295,7 +2459,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         foreach (var attribute in info.Attributes)
         {
-            if (Gfx10UnifiedFormat.TryDecode(attribute.Descriptor.Format, out var dataFormat, out var numberFormat) &&
+            if (Gfx10UnifiedFormat.TryDecodeBuffer(attribute.Descriptor.Format, out var dataFormat, out var numberFormat) &&
                 dataFormat == PositionDataFormat && numberFormat == PositionNumberFormat && attribute.BufferIndex >= 0)
             {
                 var buffer = info.Buffers[attribute.BufferIndex];
@@ -2441,6 +2605,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 out var source, out var systemRegisters, out var decoded, ahead, gpuThreadCounts);
             if (program.ImageCopy is not null)
                 return program;
+            // A raw program (no shader header) is never kept: its code is rechecked at every lookup (ShaderHeaderRegistry).
+            if (source is { Registered.IsRawProgram: true })
+            {
+                var rawKernel = decoded is not null && program.Available && !program.Consumed ? KernelFor(decoded) : null;
+                return ahead
+                    ? Ahead(program, rawKernel, source, out refusal)
+                    : WithPrediction(program, rawKernel, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
+            }
             if (kept is null)
             {
                 if (keptList.Count == KeptComputesPerShader)
@@ -2692,43 +2864,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return true;
     }
 
-    // SHARPEMU_COMPUTE_TICKETS, on the command thread: the kept program a scanned dispatch would rebind. Programs with shader
-    // calls or without a fast materialization rebind on the command thread only.
-    internal bool PrepareComputeTicket(ComputeTickets.Ticket ticket)
-    {
-        var compute = ticket.Compute;
-        var registrations = ShaderHeaderRegistry.Registrations;
-        KeptComputeProgram? kept = null;
-        // The kept programs are this thread's (the resolving command thread's).
-        ClaimKeptPrograms();
-        if (!_registry.HasFrontend && _keptComputes is { } all && all.TryGetValue(compute.Address, out var keptList))
-        {
-            foreach (var candidate in keptList)
-            {
-                if (candidate.Registrations == registrations && candidate.DispatchInitiator == ticket.Initiator &&
-                    candidate.GpuThreadCounts == ticket.GpuThreadCounts && SameComputeShape(candidate.Registers, compute))
-                {
-                    kept = candidate;
-                    break;
-                }
-            }
-        }
-
-        if (kept is null || kept.Entry is not { } entry || kept.Source is not { } source || entry.HasShaderCalls ||
-            !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan))
-        {
-            return false;
-        }
-
-        ticket.Kept = kept;
-        ticket.Entry = entry;
-        ticket.BaseSource = source;
-        ticket.SystemRegisters = kept.SystemRegisters;
-        ticket.GpuThreadCounts = kept.GpuThreadCounts;
-        ticket.Registrations = registrations;
-        return true;
-    }
-
     // On a ticket worker, between BeginWorkerResolve and EndWorkerResolve.
     internal void RunComputeTicket(ComputeTickets.Ticket ticket)
     {
@@ -2746,8 +2881,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // On the command thread: the kept program a direct dispatch would rebind, when a deferred dispatch worker may rebind it
     // (as a ticket worker could), or null.
-    internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator)
+    internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator) =>
+        FindWorkerRebind(compute, dispatchInitiator, forDeferral: true);
+
+    // SHARPEMU_COMPUTE_TICKETS and deferred runs, on the command thread: the kept program a worker may rebind. Programs with
+    // shader calls or without a fast materialization rebind on the command thread only. Tickets can supply the rebind of a
+    // predicted kernel; a deferred run must leave the kernel prediction itself on the command thread.
+    internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool forDeferral)
     {
+        // The kept programs are this thread's (the resolving command thread's).
         ClaimKeptPrograms();
         if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
         {
@@ -2766,10 +2908,51 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             }
         }
 
-        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null, Kernel: null } &&
+        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } && (!forDeferral || kept.Kernel is null) &&
             SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan)
             ? kept
             : null;
+    }
+
+    // Why a direct dispatch could not be deferred (DispatchRunTally), on the command thread.
+    internal Diagnostics.DispatchRunTally.Deferral DeferralBlocker(ComputeStageRegisters compute, uint dispatchInitiator)
+    {
+        ClaimKeptPrograms();
+        if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
+        {
+            return Diagnostics.DispatchRunTally.Deferral.NoKept;
+        }
+
+        var registrations = ShaderHeaderRegistry.Registrations;
+        KeptComputeProgram? kept = null;
+        var gpuThreadCounts = false;
+        foreach (var candidate in keptList)
+        {
+            if (candidate.Registrations != registrations || candidate.DispatchInitiator != dispatchInitiator ||
+                !SameComputeShape(candidate.Registers, compute))
+            {
+                continue;
+            }
+
+            if (candidate.GpuThreadCounts)
+            {
+                gpuThreadCounts = true;
+                continue;
+            }
+
+            kept = candidate;
+            break;
+        }
+
+        if (kept is not { Entry: { } entry, Source: not null })
+        {
+            return gpuThreadCounts ? Diagnostics.DispatchRunTally.Deferral.GpuThreadCounts : Diagnostics.DispatchRunTally.Deferral.NoKept;
+        }
+
+        return entry.HasShaderCalls ? Diagnostics.DispatchRunTally.Deferral.ShaderCalls
+            : kept.Kernel is not null ? Diagnostics.DispatchRunTally.Deferral.Kernel
+            : !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan) ? Diagnostics.DispatchRunTally.Deferral.NotFast
+            : Diagnostics.DispatchRunTally.Deferral.NoKept;
     }
 
     // On the command thread: takes a direct dispatch for a deferred dispatch worker. The kept state is left as the rebind
@@ -2828,7 +3011,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ReferenceEquals(ticket.Kept, kept) && ReferenceEquals(ticket.Entry, kept.Entry) && ticket.Registrations == ShaderHeaderRegistry.Registrations &&
         ticket.Initiator == dispatchInitiator && ticket.GroupsX == dimensionX && ticket.GroupsY == dimensionY && ticket.GroupsZ == dimensionZ &&
         ticket.GpuThreadCounts == kept.GpuThreadCounts && ticket.SystemRegisters == kept.SystemRegisters &&
-        kept.Source is { } source && ticket.BaseSource is { } baseSource && (baseSource with { UserData = source.UserData }) == source &&
+        kept.Source is { } source && ticket.BaseSource is { } baseSource &&
+        baseSource.Registered == source.Registered && baseSource.Hash == source.Hash && baseSource.UserDataBase == source.UserDataBase &&
+        baseSource.Stage == source.Stage && baseSource.ExcludedUserDataRegisters == source.ExcludedUserDataRegisters &&
         SameComputeShape(ticket.Compute, compute) && SameUserScalars(ticket.Compute.UserScalars, compute.UserScalars, compute.UserScalarCount);
 
     private ComputeProgram TakeComputeTicket(ComputeTickets tickets, ComputeTickets.Ticket ticket, KeptComputeProgram kept, ProgramSourceEntry entry,
@@ -3013,7 +3198,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         resolvedSource = null;
         resolvedSystemRegisters = default;
         decoded = null;
-        var source = PrepareSource(compute.Address, ShaderStage.Compute, "compute", compute.UserScalars, compute.UserScalarCount, probeWrittenRegisters: false, userDataBase: 0, ref _computeUserData);
+        var source = PrepareSource(compute.Address, ShaderStage.Compute, "compute", compute.UserScalars, compute.UserScalarCount, probeWrittenRegisters: false, userDataBase: 0, ref _computeUserData,
+            allowRawCode: RawScratchKnown(compute.ScratchEnable, compute.ScratchRingSize),
+            rawScratchDwords: RawScratchDwords(compute.ScratchEnable, compute.ScratchRingSize));
         if (retry is not null)
         {
             // The source is read again (the code hash and the user data), the rest only checked.
@@ -3039,7 +3226,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 if (!_rayTracingComputePrograms.TryGetValue(program, out var usesRayTracing))
                 {
                     usesRayTracing = program.Instructions.Any(instruction =>
-                        instruction.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay");
+                        instruction.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay" or "ImageBvh8IntersectRay");
                     _rayTracingComputePrograms.Add(program, usesRayTracing);
                     if (usesRayTracing)
                         Console.Error.WriteLine($"[GPU][WARN][RAY_TRACING_SKIPPED] Compute dispatch skipped: hash=0x{source.Hash:X16}. " +
@@ -3133,9 +3320,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 input.WaveSize, input.ThreadIdCount, systemRegisters)
             : null;
 
+    // Every draw and dispatch stage resolves as an operation (upstream TryGetProgramForOperation): a program with shader calls
+    // links and translates on a worker (DeferLinking) in any stage, and the draw or dispatch that needs it waits for that work
+    // (HoldPendingPreparation) instead of skipping. A dispatch resolved ahead of the stream, or any speculative resolve, does
+    // not wait.
     private bool TryPrepareProgram(ShaderSource source, StageCompileOptions options, ref uint pushDataCursor,
-        out ShaderProgram program, out ShaderStageResources stage, bool holdPending = false)
+        out ShaderProgram program, out ShaderStageResources stage, bool holdPending = true)
     {
+        holdPending &= !ShaderProgramCache.SpeculativeResolve;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var cursor = pushDataCursor;
         var idleRetries = 0;
@@ -3170,18 +3362,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var left = LinkedPreparationWait - (System.Diagnostics.Stopwatch.GetTimestamp() - started);
         if (left > 0 && !_slowPreparations.Contains(source.Hash))
         {
-            if (_programs.PendingPreparation(source.Hash) is { } task)
+            // The wait holds the guest clock and counts in the unavailable-program report, as an operation lookup's wait
+            // does (ShaderProgramCache.TryGetProgramForOperation, upstream). A failed link or translation surfaces at the
+            // next request, which refuses the program.
+            var boundMilliseconds = (int)Math.Clamp(left * 1000 / System.Diagnostics.Stopwatch.Frequency, 1, int.MaxValue);
+            if (_programs.WaitForPendingWork(source, boundMilliseconds))
             {
                 idleRetries = 0;
-                try
-                {
-                    task.Wait(TimeSpan.FromSeconds((double)left / System.Diagnostics.Stopwatch.Frequency));
-                }
-                catch (AggregateException)
-                {
-                    // A failed link or translation surfaces at the next request, which refuses the program.
-                }
-
                 return true;
             }
 
@@ -3204,6 +3391,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private void ReportShaderSkip(ShaderSource source, string rejection)
     {
+        // No rejection: the program is still linking or translating on a worker (DeferLinking).
+        UnavailableProgramTally.Note(source.Stage, source.Hash, pending: rejection.Length == 0);
         if (rejection.Length == 0)
         {
             return;
@@ -3587,10 +3776,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var mode = context.RasterMode;
         parameters.NegativeOneToOne = !context.Clip.DirectXClipSpace;
         parameters.DepthClipEnable = HostViewportTransform.DepthClipOf(context);
+        parameters.ProvokingVertexLast = mode.ProvokingVertexLast;
         parameters.Topology = topology;
         parameters.PrimitiveRestartEnable = primitiveRestartEnabled;
         parameters.Samples = samples;
-        parameters.SampleShadingEnable = pixelActive && samples > 1 && pixelInput!.SampleShading;
+        // Mixed attachments: the pixel program runs per pixel into the smaller color attachments.
+        parameters.ColorSamples = rendering.ColorSamples;
+        parameters.SampleShadingEnable = pixelActive && samples > 1 && rendering.ColorSamples == 0 && rendering.SubstitutedColorSamples == 0 &&
+            pixelInput!.SampleShading;
         parameters.WithDepth = withDepth;
         parameters.DepthBoundsTestEnable = depthState.DepthBoundsTestEnabled;
         parameters.DepthMinBounds = depthState.DepthMinBounds;
@@ -3601,6 +3794,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.CullBack = !rectangleList && mode.CullBack;
         parameters.CullFront = !rectangleList && mode.CullFront;
         parameters.FrontFaceClockwise = mode.FrontFaceClockwise;
+        parameters.PolygonMode = ResolvePolygonMode(in mode, topology, rectangleList);
         parameters.AlphaToCoverageEnable = AlphaToCoverageEnabled(colors, context, pixelActive);
         for (var index = 0; index < colors.Length; index++)
         {
@@ -3666,17 +3860,23 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     // DB_ALPHA_TO_MASK turns the alpha of MRT0's export into sample coverage unless the pixel
-    // program opts out (DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE). The host takes the alpha of
-    // its first color output, so that output has to be the one export 0 feeds; otherwise the
-    // draw runs without alpha to coverage (documented deviation, warned once).
+    // program opts out (DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE): ShaderInterface.AlphaToMask. The host takes the alpha
+    // of its first color output (location 0). Without color targets the program keeps MRT0's export there
+    // (ResolveBoundTargets); with targets the first one has to be the one export 0 feeds, otherwise the draw runs
+    // without alpha to coverage (documented deviation, warned once).
     private static bool AlphaToCoverageEnabled(ReadOnlySpan<ColorTargetState> colors, ContextRegisters context, bool pixelActive)
     {
-        if (!pixelActive || (context.AlphaToMask & 1u) == 0 || context.ShaderInterface.DepthShaderControl.AlphaToMaskDisable)
+        if (!pixelActive || !context.ShaderInterface.AlphaToMask)
         {
             return false;
         }
 
-        if (colors.Length == 0 || PixelExportRouting.ExportForSlot(context.ShaderInterface, colors[0].Slot) != 0)
+        if (colors.Length == 0)
+        {
+            return true;
+        }
+
+        if (PixelExportRouting.ExportForSlot(context.ShaderInterface, colors[0].Slot) != 0)
         {
             ShaderCompilerWarnings.WarnOnce(
                 "alpha-to-coverage-without-mrt0",
@@ -3854,8 +4054,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 internal readonly record struct KeptGraphicsStamps(ulong Programs, ulong VertexUserData, ulong PixelUserData, ulong Interface, long Registrations);
 
 // The executor's inputs a kept draw was resolved with.
+// ProvokingVertexLast and StencilBound: see ShaderPipelineCache.KeptFlags.
 internal readonly record struct KeptGraphicsFlags(bool PixelActive, bool DepthBound, bool DepthAspectBound, bool StencilAspectBound,
-    bool TriangleList, int StartInstanceUserData, int BaseVertexUserData = -1);
+    bool TriangleList, int StartInstanceUserData, int BaseVertexUserData = -1, DrawSampleShading SampleShading = default,
+    bool ProvokingVertexLast = false, bool StencilBound = false);
 
 // The programs of the last draw a thread resolved, with what they were resolved from (ShaderPipelineCache.TryKeepGraphicsPrograms).
 internal sealed class KeptGraphicsPrograms

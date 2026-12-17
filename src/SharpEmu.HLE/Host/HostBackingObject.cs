@@ -76,6 +76,22 @@ public sealed class HostBackingObject : IDisposable
     public ulong ChunkBytes { get; init; }
 
     /// <summary>
+    /// Whether a guest view of this backing can be made executable (a guest maps or protects
+    /// backed memory with execute). False where the host maps the backing with a maximum
+    /// protection without execute (macOS POSIX shm; macOS chunked objects in a process that
+    /// refuses writable-and-executable pages); a request for execute is then refused, not faked.
+    /// </summary>
+    /// <remarks>Host-package contract; written by the owning backend.</remarks>
+    public bool ViewsCanExecute { get; init; } = true;
+
+    /// <summary>
+    /// True when the backend reserved the backing and commits its pages on demand (Windows
+    /// demand-committed sections), so a view must commit a range before the guest touches it.
+    /// </summary>
+    /// <remarks>Host-package contract; written by the owning backend.</remarks>
+    public bool DemandCommitted { get; init; }
+
+    /// <summary>
     /// Bytes per purgeable object behind the chunks, a multiple of <see cref="ChunkBytes"/>
     /// (the last object may be short); 0 when <see cref="ChunkBytes"/> is 0. A no-copy GPU
     /// buffer costs about the square of the objects it spans under Rosetta, so windows over

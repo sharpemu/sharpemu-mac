@@ -25,8 +25,23 @@ public static class GpuRemoteProtocol
     /// (the Metal host's posted flip captures).
     /// 14: <see cref="GpuRemoteMessage.SubmitCommandBytes"/> and <see cref="SubmitCommandStreamMessage.CopiedBytes"/>
     /// (a graphics submission's root buffer as it was at submit).
-    /// 15: <see cref="SplitStartMessage.ArenaAddress"/> (the guest allocator arena moves when its address is taken).</remarks>
-    public const uint Version = 15;
+    /// 15: <see cref="SplitStartMessage.ArenaAddress"/> (the guest allocator arena moves when its address is taken).
+    /// 16: <see cref="ShaderHeaderMessage"/> and <see cref="FusedProgramMessage"/> carry the descriptor snapshots the
+    /// guest process captured at registration, so the GPU process never reads a descriptor the guest has reused.
+    /// 17: native AGC flips: <see cref="GpuRemoteReverseOpcode.FindAgcFlip"/>, <see cref="GpuRemoteReverseOpcode.ReleaseAgcFlip"/>
+    /// and the display buffers' holds in the application block (read by the GPU process's display waits).
+    /// 18: <see cref="VideoOptionsWire.FpsLimit"/> (the frame limit reaches the GPU process's copy of the options).
+    /// 19: <see cref="GpuSplitNotice.GuestClockHeld"/> and <see cref="GpuSplitNotice.GuestClockReleased"/> (the GPU process's
+    /// guest clock holds stand the guest process's clock still).
+    /// 20: the system UI (pause menu, screenshots): <see cref="GpuRemoteMessage.SystemUiRequest"/>,
+    /// <see cref="GpuRemoteMessage.PausedFrame"/>, <see cref="GpuRemoteMessage.CapturedFrame"/>,
+    /// <see cref="GpuRemoteMessage.SystemMenuPointer"/>, the notices <see cref="GpuSplitNotice.ToggleSystemMenu"/> to
+    /// <see cref="GpuSplitNotice.HostDisplayScale"/>, and <see cref="OverlayLayerMessage.Order"/> /
+    /// <see cref="OverlayLayerMessage.HorizontalOffset"/> with layers keyed by their stable id.
+    /// 21: immersive keyboard and mouse and controller settings (upstream #1244): <see cref="GpuRemoteMessage.MouseMotion"/>,
+    /// <see cref="GpuRemoteMessage.InputSettings"/>, <see cref="GpuSplitControl.MouseCapture"/>,
+    /// <see cref="GpuSplitNotice.ActiveController"/> and <see cref="GamepadStateWire.InputProfile"/>.</remarks>
+    public const uint Version = 21;
 
 }
 
@@ -124,6 +139,32 @@ public enum GpuRemoteMessage : uint
     /// submitted it. The pieces go back to back, right before the <see cref="SubmitCommandStream"/> they belong to.
     /// </summary>
     SubmitCommandBytes = 29,
+
+    // Protocol 20: the system UI (pause menu, screenshots). Kept together; later additions go after them.
+
+    /// <summary>A → B: <see cref="SystemUiRequestMessage"/> (a frame capture, its cancel, the paused frame's end,
+    /// fullscreen and the performance overlay, which live with B's window).</summary>
+    SystemUiRequest = 30,
+
+    /// <summary>A → B: <see cref="FramePieceMessage"/>, then one piece of the paused frame B shows while the menu is
+    /// open. The pieces go back to back.</summary>
+    PausedFrame = 31,
+
+    /// <summary>B → A: <see cref="FramePieceMessage"/>, then one piece of a captured frame (no bytes: the capture
+    /// failed). The pieces go back to back.</summary>
+    CapturedFrame = 32,
+
+    /// <summary>B → A: <see cref="SystemMenuPointerMessage"/>, a pointer event in B's window while the menu is open.</summary>
+    SystemMenuPointer = 33,
+
+    // Protocol 21: immersive keyboard and mouse, controller settings.
+
+    /// <summary>B → A: <see cref="MouseMotionMessage"/>, relative mouse motion while B's window holds the cursor.</summary>
+    MouseMotion = 34,
+
+    /// <summary>A → B: <see cref="InputSettingsMessage"/>, then the JSON: a settings change made in A's in-game menu
+    /// when no launcher channel carries it (a CLI launch).</summary>
+    InputSettings = 35,
 }
 
 /// <summary>Opcodes of the A → B synchronous call table.</summary>
@@ -214,6 +255,18 @@ public enum GpuRemoteReverseOpcode : uint
     /// A counts the buffer as flipped from this call on.
     /// </summary>
     AllocateFlipId = 13,
+
+    /// <summary>
+    /// <see cref="FindAgcFlipRequest"/> → <see cref="ValueResponse"/> (a flip id, zero for none): the recorded
+    /// end-of-pipe flip (<c>sceAgcDcbSetFlip</c>) a native release-memory packet names.
+    /// </summary>
+    FindAgcFlip = 14,
+
+    /// <summary>
+    /// <see cref="FlipIdRequest"/> → <see cref="ReleaseAgcFlipResponse"/>: the command stream released that recorded
+    /// flip at its position; A gives it the next release order (published in the application block) before answering.
+    /// </summary>
+    ReleaseAgcFlip = 15,
 }
 
 /// <summary>Handshake record, sent each way.</summary>

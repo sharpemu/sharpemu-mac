@@ -156,6 +156,13 @@ public static partial class Gen5MslTranslator
                 }
             }
 
+            // A point size only sizes point primitives, and Metal rejects a [[point_size]] mesh vertex field outside
+            // topology::point ("invalid type for mesh vertex type"), so a line or triangle mesh drops the export.
+            if (_stage == Gen5MslStage.Mesh && Mesh.Topology != Gen5MslMeshTopology.Point)
+            {
+                _writesPointSize = false;
+            }
+
             if (_request.SupportsClipDistance && clipCount + cullCount < MaxHostClipDistances &&
                 _request.Program.Instructions.Any(static instruction =>
                     instruction.Control is Gen5ExportControl { Target: 12, EnableMask: not 0 }))
@@ -455,7 +462,7 @@ public static partial class Gen5MslTranslator
                     Line(ExecGuarded($"{ViewportOutput} = ({bits} >> 16u) & 0xFu;"));
                 }
 
-                if (output.PointSize)
+                if (output.PointSize && _writesPointSize)
                 {
                     Line(ExecGuarded($"sharpemu_out.sharpemu_point_size = {value};"));
                 }

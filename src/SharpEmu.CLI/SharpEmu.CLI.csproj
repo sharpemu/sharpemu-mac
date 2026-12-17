@@ -309,7 +309,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
   </PropertyGroup>
 
   <PropertyGroup>
-    <FfmpegRuntimeTag>e95fc79</FfmpegRuntimeTag>
+    <FfmpegRuntimeTag>d1f39dc</FfmpegRuntimeTag>
     <FfmpegRuntimeDir>
       $(BaseIntermediateOutputPath)ffmpeg-runtime/$(FfmpegRuntimeTag)/$(RuntimeIdentifier)</FfmpegRuntimeDir>
     <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'win-x64'">ffmpeg-windows-x64.zip</FfmpegRuntimePackage>
@@ -395,76 +395,79 @@ SPDX-License-Identifier: GPL-2.0-or-later
   </Target>
 
   <PropertyGroup>
-    <SharpEmuDemoTag>49e6b3b</SharpEmuDemoTag>
+    <!-- Pinned: the release tag and the asset's SHA-256 (gh release view 9923af0 -R sharpemu/sharpemu-demo). A changed
+         or corrupted download fails the build instead of shipping without, or with another, demo. -->
+    <SharpEmuDemoTag>9923af0</SharpEmuDemoTag>
+    <SharpEmuDemoSha256>55c4e2a3a44589169595aee85745ad2f27b2da190ac0e57d45a2fa5342931253</SharpEmuDemoSha256>
     <SharpEmuDemoFolderName>demo</SharpEmuDemoFolderName>
+    <SharpEmuDemoPackageName>IV0000-SEMU00001_00-SHARPEMUDEMO0000.pkg</SharpEmuDemoPackageName>
     <SharpEmuDemoCacheDir>$(BaseIntermediateOutputPath)sharpemu-demo/$(SharpEmuDemoTag)</SharpEmuDemoCacheDir>
-    <SharpEmuDemoArchive>$(SharpEmuDemoCacheDir)/sharpemu-demo.zip</SharpEmuDemoArchive>
-    <SharpEmuDemoDir>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', 'SharpEmu.Demo'))</SharpEmuDemoDir>
-    <SharpEmuDemoStamp>$(SharpEmuDemoDir).tag</SharpEmuDemoStamp>
+    <SharpEmuDemoPackage>$(SharpEmuDemoCacheDir)/$(SharpEmuDemoPackageName)</SharpEmuDemoPackage>
+    <!-- A shipped build (CI, or any publish) must contain the demo; an offline local build may go without it, with a warning. -->
+    <SharpEmuDemoRequired Condition="'$(SharpEmuDemoRequired)' == '' And ('$(GITHUB_ACTIONS)' == 'true' Or '$(_IsPublishing)' == 'true')">true</SharpEmuDemoRequired>
   </PropertyGroup>
 
   <Target Name="FetchSharpEmuDemo" BeforeTargets="Publish;Build">
-    <ReadLinesFromFile File="$(SharpEmuDemoStamp)" Condition="Exists('$(SharpEmuDemoStamp)')">
-      <Output TaskParameter="Lines" PropertyName="_SharpEmuDemoExtractedTag" />
-    </ReadLinesFromFile>
-    <PropertyGroup>
-      <_SharpEmuDemoCurrent Condition="'$(SharpEmuDemoTag)' != '' And '$(_SharpEmuDemoExtractedTag)' == '$(SharpEmuDemoTag)'">true</_SharpEmuDemoCurrent>
-    </PropertyGroup>
     <DownloadFile
-      SourceUrl="https://github.com/sharpemu/sharpemu-demo/releases/download/$(SharpEmuDemoTag)/sharpemu-demo.zip"
+      SourceUrl="https://github.com/sharpemu/sharpemu-demo/releases/download/$(SharpEmuDemoTag)/$(SharpEmuDemoPackageName)"
       DestinationFolder="$(SharpEmuDemoCacheDir)"
       Retries="2"
       RetryDelayMilliseconds="3000"
-      Condition="'$(SharpEmuDemoTag)' != '' And '$(_SharpEmuDemoCurrent)' != 'true' And !Exists('$(SharpEmuDemoArchive)')"
+      Condition="'$(SharpEmuDemoTag)' != '' And !Exists('$(SharpEmuDemoPackage)')"
       ContinueOnError="WarnAndContinue" />
-    <RemoveDir Directories="$(SharpEmuDemoDir)" Condition="'$(_SharpEmuDemoCurrent)' != 'true'" />
-    <Unzip
-      SourceFiles="$(SharpEmuDemoArchive)"
-      DestinationFolder="$(SharpEmuDemoDir)"
-      Condition="'$(SharpEmuDemoTag)' != '' And '$(_SharpEmuDemoCurrent)' != 'true' And Exists('$(SharpEmuDemoArchive)')"
-      ContinueOnError="WarnAndContinue" />
-    <!-- Older demo releases include preview music; keep the bundled demo silent. -->
-    <Delete Files="$(SharpEmuDemoDir)sce_sys/snd0.at9" />
+    <Error
+      Condition="'$(SharpEmuDemoTag)' != '' And '$(SharpEmuDemoRequired)' == 'true' And !Exists('$(SharpEmuDemoPackage)')"
+      Text="The bundled demo $(SharpEmuDemoPackageName) ($(SharpEmuDemoTag)) could not be downloaded; a published build must contain it." />
+    <VerifyFileHash
+      File="$(SharpEmuDemoPackage)"
+      Hash="$(SharpEmuDemoSha256)"
+      Algorithm="SHA256"
+      Condition="'$(SharpEmuDemoTag)' != '' And Exists('$(SharpEmuDemoPackage)')"
+      ContinueOnError="true" />
     <PropertyGroup>
-      <SharpEmuDemoComplete Condition="Exists('$(SharpEmuDemoDir)eboot.bin') And Exists('$(SharpEmuDemoDir)sce_sys/param.json') And Exists('$(SharpEmuDemoDir)sce_sys/icon0.png') And Exists('$(SharpEmuDemoDir)sce_sys/pic0.png')">true</SharpEmuDemoComplete>
+      <_SharpEmuDemoHashOk Condition="'$(SharpEmuDemoTag)' != '' And Exists('$(SharpEmuDemoPackage)')">$(MSBuildLastTaskResult)</_SharpEmuDemoHashOk>
     </PropertyGroup>
-    <WriteLinesToFile
-      File="$(SharpEmuDemoStamp)"
-      Lines="$(SharpEmuDemoTag)"
-      Overwrite="true"
-      Condition="'$(SharpEmuDemoComplete)' == 'true' And '$(_SharpEmuDemoCurrent)' != 'true'" />
-    <RemoveDir Directories="$(SharpEmuDemoDir)" Condition="'$(SharpEmuDemoComplete)' != 'true'" />
-    <Delete Files="$(SharpEmuDemoArchive)" Condition="'$(SharpEmuDemoComplete)' != 'true' And Exists('$(SharpEmuDemoArchive)')" />
+    <!-- Delete a mismatching download so the next build fetches it again, then fail. -->
+    <Delete Files="$(SharpEmuDemoPackage)" Condition="'$(_SharpEmuDemoHashOk)' == 'false'" />
+    <Error
+      Condition="'$(_SharpEmuDemoHashOk)' == 'false'"
+      Text="The bundled demo $(SharpEmuDemoPackageName) does not match its pinned SHA-256 $(SharpEmuDemoSha256); it was deleted." />
+    <Warning
+      Condition="'$(SharpEmuDemoTag)' != '' And '$(SharpEmuDemoRequired)' != 'true' And !Exists('$(SharpEmuDemoPackage)')"
+      Text="Building without the bundled demo: $(SharpEmuDemoPackageName) could not be downloaded (offline?). Published builds fail here instead." />
+    <PropertyGroup>
+      <SharpEmuDemoComplete Condition="'$(SharpEmuDemoTag)' != '' And Exists('$(SharpEmuDemoPackage)')">true</SharpEmuDemoComplete>
+    </PropertyGroup>
   </Target>
 
   <Target Name="BuildSharpEmuDemo" AfterTargets="Build" DependsOnTargets="FetchSharpEmuDemo">
-    <ItemGroup>
-      <_SharpEmuDemoFiles Include="$(SharpEmuDemoDir)**/*" Exclude="$(SharpEmuDemoStamp)" Condition="'$(SharpEmuDemoComplete)' == 'true'" />
-    </ItemGroup>
     <RemoveDir
       Directories="$(OutDir)$(SharpEmuDemoFolderName)"
       Condition="'$(SharpEmuDemoComplete)' != 'true'"
       ContinueOnError="WarnAndContinue" />
+    <Delete Files="$(OutDir)$(SharpEmuDemoFolderName)/eboot.bin" />
+    <RemoveDir Directories="$(OutDir)$(SharpEmuDemoFolderName)/sce_sys" ContinueOnError="WarnAndContinue" />
+    <Delete Files="$(OutDir)$(SharpEmuDemoFolderName)/sharpemu-demo.pkg" />
     <Copy
-      SourceFiles="@(_SharpEmuDemoFiles)"
-      DestinationFiles="@(_SharpEmuDemoFiles->'$(OutDir)$(SharpEmuDemoFolderName)/%(RecursiveDir)%(Filename)%(Extension)')"
-      SkipUnchangedFiles="true" />
-    <Delete Files="$(OutDir)$(SharpEmuDemoFolderName)/sce_sys/snd0.at9" />
+      SourceFiles="$(SharpEmuDemoPackage)"
+      DestinationFolder="$(OutDir)$(SharpEmuDemoFolderName)"
+      SkipUnchangedFiles="true"
+      Condition="'$(SharpEmuDemoComplete)' == 'true'" />
   </Target>
 
   <Target Name="PublishSharpEmuDemo" AfterTargets="Publish" DependsOnTargets="FetchSharpEmuDemo">
-    <ItemGroup>
-      <_SharpEmuDemoFiles Include="$(SharpEmuDemoDir)**/*" Exclude="$(SharpEmuDemoStamp)" Condition="'$(SharpEmuDemoComplete)' == 'true'" />
-    </ItemGroup>
     <RemoveDir
       Directories="$(PublishDir)$(SharpEmuDemoFolderName)"
       Condition="'$(SharpEmuDemoComplete)' != 'true'"
       ContinueOnError="WarnAndContinue" />
+    <Delete Files="$(PublishDir)$(SharpEmuDemoFolderName)/eboot.bin" />
+    <RemoveDir Directories="$(PublishDir)$(SharpEmuDemoFolderName)/sce_sys" ContinueOnError="WarnAndContinue" />
+    <Delete Files="$(PublishDir)$(SharpEmuDemoFolderName)/sharpemu-demo.pkg" />
     <Copy
-      SourceFiles="@(_SharpEmuDemoFiles)"
-      DestinationFiles="@(_SharpEmuDemoFiles->'$(PublishDir)$(SharpEmuDemoFolderName)/%(RecursiveDir)%(Filename)%(Extension)')"
-      SkipUnchangedFiles="true" />
-    <Delete Files="$(PublishDir)$(SharpEmuDemoFolderName)/sce_sys/snd0.at9" />
+      SourceFiles="$(SharpEmuDemoPackage)"
+      DestinationFolder="$(PublishDir)$(SharpEmuDemoFolderName)"
+      SkipUnchangedFiles="true"
+      Condition="'$(SharpEmuDemoComplete)' == 'true'" />
   </Target>
 
 </Project>

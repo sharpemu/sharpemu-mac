@@ -64,6 +64,14 @@ public enum GpuSampleCount
     Count64Bit = 64,
 }
 
+// Matches the Vulkan enum VkPolygonMode: the rasterizer fill mode a pipeline is created with.
+public enum GpuPolygonMode
+{
+    Fill = 0,
+    Line = 1,
+    Point = 2,
+}
+
 // Matches the Vulkan enum VkIndexType.
 public enum GpuIndexType
 {

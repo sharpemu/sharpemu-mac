@@ -87,6 +87,8 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
 
     public bool ShaderSignedZeroInfNanPreserveFloat32Supported { get; set; }
 
+    public bool ShaderStencilExportSupported { get; set; }
+
     public ShaderPrewarmList? ShaderPrewarm { get; set; }
 
     public GraphicsPrewarmList? GraphicsPrewarm { get; set; }
@@ -411,7 +413,7 @@ internal sealed class PipelineTestGuest
     public static readonly uint[] FormatLoadProgram = [0xE0000000, 0x80000000, 0xBF810000];
 
     private readonly Dictionary<ulong, ulong> _headers = new();
-    private readonly Dictionary<ulong, FusedProgramParts> _fused = new();
+    private readonly Dictionary<ulong, (ulong ContinuationAddress, ulong ContinuationHeaderAddress)> _fused = new();
 
     public PipelineTestGuest(Func<ShaderCompileRequest, byte[]>? compile = null)
     {
@@ -419,12 +421,25 @@ internal sealed class PipelineTestGuest
         Context = new CpuContext(Memory, Generation.Gen5);
         Host = new FakePipelineHost(Memory);
         Compiler = new FakeShaderCompiler(compile);
-        Registry = new ShaderHeaderRegistry(Context, code => _headers.TryGetValue(code, out var header) ? header : 0,
-            code => _fused.TryGetValue(code, out var parts) ? parts : null);
+        // The fixture captures a header when it is looked up, so tests may still edit it after registering the program.
+        // A fused program's continuation is captured the same way.
+        Registry = new ShaderHeaderRegistry(Context, code => _headers.TryGetValue(code, out var header) ? Snapshot(header) : null,
+            code => _fused.TryGetValue(code, out var fused) ? FusedParts(fused.ContinuationAddress, fused.ContinuationHeaderAddress) : null);
         Programs = new ShaderProgramCache(Context, Compiler, Host);
     }
 
     public FakeCpuMemory Memory { get; }
+
+    // The descriptor snapshot of the header at the address, as the create export captures it.
+    public ShaderDescriptorSnapshot? Snapshot(ulong headerAddress) =>
+        ShaderDescriptorSnapshot.TryCapture(Memory, headerAddress, out var snapshot) ? snapshot : null;
+
+    // The continuation's size and scratch as the AGC fuse captures them; an unreadable header leaves both empty, which the
+    // registry refuses loudly.
+    private FusedProgramParts FusedParts(ulong continuationAddress, ulong continuationHeaderAddress) =>
+        Snapshot(continuationHeaderAddress) is { } continuation
+            ? new FusedProgramParts(continuationAddress, continuation.CodeSizeBytes, continuation.ScratchDwords)
+            : new FusedProgramParts(continuationAddress, 0, null);
 
     public CpuContext Context { get; }
 
@@ -463,7 +478,7 @@ internal sealed class PipelineTestGuest
     {
         RegisterProgram(entryAddress, entryHeaderAddress, entryWords, entryUserDataAddress);
         RegisterProgram(continuationAddress, continuationHeaderAddress, continuationWords);
-        _fused[entryAddress] = new FusedProgramParts(continuationAddress, continuationHeaderAddress);
+        _fused[entryAddress] = (continuationAddress, continuationHeaderAddress);
         Gen5ShaderTranslator.RegisterFusedProgram(Context, entryAddress, entryHeaderAddress,
             continuationAddress, continuationHeaderAddress);
     }

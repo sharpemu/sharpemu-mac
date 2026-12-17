@@ -18,15 +18,13 @@ namespace SharpEmu.Libs.Tests.Cpu;
 public sealed class Gen5NativeReturnSmokeTests
 {
     private const ulong CallbackReturnValue = 0xFEDC_BA98_7654_3210UL;
-    private const string WorkerEnvironmentVariable = "SHARPEMU_NATIVE_RETURN_SMOKE_WORKER";
-    // A worker is a whole `dotnet test` run: vstest start-up, a test host, and discovery over this
-    // assembly's ~12k tests before the one filtered test runs for milliseconds. Under Rosetta on a
-    // 3-core CI runner that wall time was 9-25 s per worker and 13.7-23.1 s for the first (cold) one in
-    // passing x64 runs. The two 30 s timeouts were that first worker on the slowest runners (its
-    // siblings took 19-25 s in those runs); one of them had printed "Passed" and exited just as the
-    // timeout fired. Same budget as GuestFaultWorker. A worker that hangs still fails here.
+    internal const string WorkerEnvironmentVariable = "SHARPEMU_NATIVE_RETURN_SMOKE_WORKER";
+    // A worker is `dotnet exec` of this assembly running the one method (IsolatedTestWorker). It used to
+    // be a whole `dotnet test` run (vstest, a test host, discovery over every test in the assembly): 9-25 s
+    // per worker under Rosetta on a 3-core CI runner, the cold first one up to 23 s, and two 30 s timeouts
+    // on the slowest runners. The budget stays that of GuestFaultWorker. A worker that hangs still fails here.
     private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(120);
-    private const string FaultWorkerReportVariable = "SHARPEMU_NATIVE_FAULT_SMOKE_REPORT";
+    internal const string FaultWorkerReportVariable = "SHARPEMU_NATIVE_FAULT_SMOKE_REPORT";
 
     [Fact]
     public async Task SyntheticGen5Entry_ReturnsToHost()
@@ -648,64 +646,49 @@ public sealed class Gen5NativeReturnSmokeTests
         }
     }
 
-    private static async Task<WorkerResult> RunIsolatedWorker(string testMethod, string? faultReport = null)
+    private static Task<WorkerResult> RunIsolatedWorker(string testMethod, string? faultReport = null) =>
+        RunIsolatedWorker(typeof(Gen5NativeReturnSmokeTests), testMethod, faultReport);
+
+    // Shared with the other native fixtures that need a real installed fault handler (one per process).
+    // SpawnedProcess starts the worker without fork: under Rosetta a fork in this busy x64 test host can
+    // deadlock against a GC for good, and the whole test run with it.
+    internal static async Task<WorkerResult> RunIsolatedWorker(Type testType, string testMethod, string? faultReport = null)
     {
-        var startInfo = new ProcessStartInfo
+        var environment = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
-            FileName = ResolveDotnetHost(),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
+            [WorkerEnvironmentVariable] = "1",
+            [FaultWorkerReportVariable] = faultReport,
+            ["SHARPEMU_SENTINEL_PROBE"] = null,
         };
-        startInfo.ArgumentList.Add("test");
-        startInfo.ArgumentList.Add(typeof(Gen5NativeReturnSmokeTests).Assembly.Location);
-        startInfo.ArgumentList.Add("--filter");
-        startInfo.ArgumentList.Add(
-            $"FullyQualifiedName={typeof(Gen5NativeReturnSmokeTests).FullName}.{testMethod}");
-        startInfo.Environment[WorkerEnvironmentVariable] = "1";
-        startInfo.Environment[FaultWorkerReportVariable] = faultReport;
-        startInfo.Environment["SHARPEMU_SENTINEL_PROBE"] = null;
-
-        using var process = Process.Start(startInfo) ??
-            throw new InvalidOperationException("Could not start the isolated native return worker.");
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-
-        try
-        {
-            await process.WaitForExitAsync().WaitAsync(WorkerTimeout);
-        }
-        catch (TimeoutException)
-        {
-            // Taken before the kill: CPU time near zero is a worker that is stuck, CPU time near the
-            // timeout is one that is slow. The output alone does not tell them apart.
-            // A worker shown as a zombie (stat Z) has exited and the runtime's SIGCHLD reaper has not
-            // got to it yet. Process.Start of ps below needs that reaper's lock, so a ps listing at
-            // all means the reaper was not blocked: a zombie here is a worker that exited moments
-            // before the timeout, not a lost exit. This process's other children are listed too.
-            var tree = DescribeProcessTree(process.Id);
-            var hostTree = DescribeProcessTree(Environment.ProcessId);
-            process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync();
-            return new WorkerResult(false, process.ExitCode,
-                await ReadOutput(stdout, stderr) + "\nworker process tree at the timeout (pid ppid stat cputime elapsed command):\n" + tree +
-                "\nthis test process and all its children at the timeout:\n" + hostTree);
-        }
-
-        return new WorkerResult(true, process.ExitCode, await ReadOutput(stdout, stderr));
+        var result = await SpawnedProcess.RunAsync(
+            IsolatedTestWorker.ResolveDotnetHost(),
+            IsolatedTestWorker.Arguments(testType, testMethod),
+            environment,
+            WorkerTimeout,
+            DescribeTimedOutWorker);
+        return new WorkerResult(result.Completed, result.ExitCode, result.Output);
     }
 
+    // Taken before the kill: CPU time near zero is a worker that is stuck, CPU time near the
+    // timeout is one that is slow. The output alone does not tell them apart.
+    // A worker shown as a zombie (stat Z) has exited and has not been reaped yet: it exited moments
+    // before the timeout, not a lost exit. This process's other children are listed too.
+    private static async Task<string> DescribeTimedOutWorker(int workerProcessId) =>
+        "\nworker process tree at the timeout (pid ppid stat cputime elapsed command):\n" +
+        await DescribeProcessTree(workerProcessId) +
+        "\nthis test process and all its children at the timeout:\n" +
+        await DescribeProcessTree(Environment.ProcessId);
+
     [Fact]
-    public void TheTimeoutReportListsTheProcessItIsAskedFor()
+    public async Task TheTimeoutReportListsTheProcessItIsAskedFor()
     {
         if (OperatingSystem.IsWindows()) return;
-        var report = DescribeProcessTree(Environment.ProcessId);
+        var report = await DescribeProcessTree(Environment.ProcessId);
         Assert.Contains(report.Split('\n'), line => line.StartsWith(Environment.ProcessId + " ", StringComparison.Ordinal));
     }
 
     // The worker and its descendants as ps shows them. Diagnostics only: any failure to collect it is reported as text.
-    private static string DescribeProcessTree(int rootProcessId)
+    private static async Task<string> DescribeProcessTree(int rootProcessId)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -714,32 +697,14 @@ public sealed class Gen5NativeReturnSmokeTests
 
         try
         {
-            var startInfo = new ProcessStartInfo
+            var ps = await SpawnedProcess.RunAsync("/bin/ps", ["-axo", "pid=,ppid=,stat=,time=,etime=,command="],
+                new Dictionary<string, string?>(), TimeSpan.FromSeconds(10));
+            if (!ps.Completed)
             {
-                FileName = "/bin/ps",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            foreach (var argument in new[] { "-axo", "pid=,ppid=,stat=,time=,etime=,command=" })
-            {
-                startInfo.ArgumentList.Add(argument);
-            }
-
-            using var ps = Process.Start(startInfo);
-            if (ps is null)
-            {
-                return "(ps did not start)";
-            }
-
-            var listing = ps.StandardOutput.ReadToEnd();
-            if (!ps.WaitForExit(5_000))
-            {
-                ps.Kill();
                 return "(ps did not finish)";
             }
 
+            var listing = ps.Output;
             var rows = new List<(int Pid, int Parent, string Line)>();
             foreach (var line in listing.Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -773,31 +738,7 @@ public sealed class Gen5NativeReturnSmokeTests
         }
     }
 
-    private static string ResolveDotnetHost()
-    {
-        var configuredHost = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
-        if (!string.IsNullOrWhiteSpace(configuredHost))
-        {
-            return configuredHost;
-        }
-
-        var processPath = Environment.ProcessPath;
-        if (processPath is not null &&
-            string.Equals(
-                Path.GetFileNameWithoutExtension(processPath),
-                "dotnet",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            return processPath;
-        }
-
-        return "dotnet";
-    }
-
-    private static async Task<string> ReadOutput(Task<string> stdout, Task<string> stderr) =>
-        await stdout + await stderr;
-
-    private static byte[] BuildSyntheticElf(byte[]? callbackInstructions)
+    internal static byte[] BuildSyntheticElf(byte[]? callbackInstructions)
     {
         const int elfHeaderSize = 0x40;
         const int programHeaderSize = 0x38;
@@ -829,7 +770,7 @@ public sealed class Gen5NativeReturnSmokeTests
         image[6] = 1;
         image[7] = 9;
         image[8] = 2;
-        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x10), 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x10), 0xFE10);
         BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x12), 0x3E);
         BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(0x14), 1);
         BinaryPrimitives.WriteUInt64LittleEndian(image.AsSpan(0x18), entryPoint);
@@ -852,5 +793,5 @@ public sealed class Gen5NativeReturnSmokeTests
         return image;
     }
 
-    private sealed record WorkerResult(bool Completed, int ExitCode, string Output);
+    internal sealed record WorkerResult(bool Completed, int ExitCode, string Output);
 }

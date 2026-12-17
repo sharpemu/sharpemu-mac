@@ -66,6 +66,15 @@ public static class KernelAprCompatExports
         var result = AmprExports.WaitCommandBuffer(ctx, submissionId, out var commandBuffer);
         if (result == (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND)
         {
+            // A submission leaves the table on its first wait, and Wwise waits again on one it already
+            // waited for: an id this process issued has finished, so that wait succeeds. Only an id never
+            // issued is unknown.
+            if (AmprExports.IsIssuedAprSubmissionId(submissionId))
+            {
+                TraceApr(ctx, "wait_finished", submissionId, commandBuffer: 0, waitArg1, waitArg2);
+                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+            }
+
             TraceAprWaitFailure(ctx, "wait_missing", submissionId, commandBuffer: 0, waitArg1, waitArg2);
             return result;
         }

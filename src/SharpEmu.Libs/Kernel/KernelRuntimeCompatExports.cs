@@ -66,11 +66,16 @@ public static partial class KernelRuntimeCompatExports
 
     /// <summary>The Stopwatch reading the process-relative clocks count from (native clock stubs subtract it).</summary>
     public static long ProcessStartCounter => _processStartCounter;
+
+    // The monotonic clocks' origin, under the name the shared fast-path stubs and wait deadlines use.
+    internal static long MonotonicClockOrigin => _processStartCounter;
     private static readonly RdtscDelegate? _rdtscReader = CreateRdtscReader();
     private static readonly ulong _hostTscFrequency = ResolveKernelTscFrequency();
     private static readonly (bool Bmi2, bool TscAuxIsCpuNumber, string Evidence) _tscInstructions = ResolveTscInstructionSupport();
     private static readonly ulong _guestTscMultiplier = ResolveGuestTscMultiplier(_hostTscFrequency);
     private static readonly ulong _kernelTscFrequency = SelectGuestVisibleTscFrequency(_hostTscFrequency, _guestTscMultiplier);
+    // The guest clock hold reads the same counter as ReadTscCounter (GuestClockHold).
+    internal static readonly bool ClockHoldSourceRegistered = RegisterClockHoldSource();
     private static readonly ulong _stackChkGuardValue = 0xC0DEC0DECAFEBA00UL;
     private static readonly nint _stackChkGuardObjectAddress =
         HleDataSymbols.TryGetAddress("f7uOxY9mM1U", out var stackChkGuardAddress)
@@ -286,6 +291,10 @@ public static partial class KernelRuntimeCompatExports
             }
         }
 
+        // The sleep lasts in guest time: one the guest clock hold overlaps continues until that much guest time has passed.
+        var sleepStart = GuestClockHold.GuestStopwatchTicks();
+        var sleepGeneration = GuestClockHold.Generation;
+
         // An audio producer that runs behind the device naps for the time it asks (a timer wait takes about 0.5 ms).
         if (micros > UsleepSpinLimitMicroseconds && Audio.AudioOut2Exports.TryBeginPreciseNap(micros))
         {
@@ -298,6 +307,7 @@ public static partial class KernelRuntimeCompatExports
                 Audio.AudioOut2Exports.EndPreciseNap();
             }
 
+            GuestClockHold.FinishSleep(HostCompileStall.Shared, requested, sleepStart, sleepGeneration, StopwatchTicks(micros));
             ctx[CpuRegister.Rax] = 0;
             if (dsUsleep)
             {
@@ -306,6 +316,7 @@ public static partial class KernelRuntimeCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
 
+        var sleepDuration = StopwatchTicks(micros);
         var dsBranch = 2;
         if (micros < 1000)
         {
@@ -321,7 +332,8 @@ public static partial class KernelRuntimeCompatExports
             HostTiming.SleepMicroseconds((long)Math.Min(micros, long.MaxValue));
         }
 
-        HostCompileStall.Shared.HoldLongSleep(requested);
+        // The compile stall's hold of a long sleep, then the guest clock hold's: the later of the two, never their sum.
+        GuestClockHold.FinishSleep(HostCompileStall.Shared, requested, sleepStart, sleepGeneration, sleepDuration);
         ctx[CpuRegister.Rax] = 0;
         if (dsUsleep)
         {
@@ -329,6 +341,14 @@ public static partial class KernelRuntimeCompatExports
         }
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
+
+    // A usleep's microseconds in Stopwatch ticks, saturating.
+    private static long StopwatchTicks(ulong micros) => SleepTicks(micros, 1_000_000, Stopwatch.Frequency);
+
+    // count units (unitsPerSecond to the second) in ticks of a counter at frequency: a wide product, clamped only at the
+    // end, so a sleep whose ticks fit is never cut short.
+    internal static long SleepTicks(ulong count, ulong unitsPerSecond, long frequency) =>
+        (long)UInt128.Min((UInt128)count * (ulong)frequency / unitsPerSecond, (ulong)long.MaxValue);
 
     private static void TraceUsleepSpin(CpuContext ctx, ulong micros)
     {
@@ -462,10 +482,11 @@ public static partial class KernelRuntimeCompatExports
         }
     }
 
+    // The monotonic clocks run on the guest clock: they stand still while GuestClockHold holds it.
     internal static void ReadMonotonicSinceStart(out long seconds, out long nanoseconds)
     {
         var processStartCounter = _processStartCounter;
-        var elapsedTicks = Stopwatch.GetTimestamp() - processStartCounter;
+        var elapsedTicks = GuestClockHold.GuestStopwatchTicks() - processStartCounter;
         if (_stopwatchTicksAreNanoseconds)
         {
             // Constant divisors let the JIT strength-reduce the division;
@@ -608,6 +629,8 @@ public static partial class KernelRuntimeCompatExports
 
     internal static bool HostTscIsRdtsc => _rdtscReader is not null;
 
+    // The host counter at the console rate. It keeps running while the guest clock is held: guest code reads it natively
+    // too (GuestClockHold).
     internal static ulong ReadTscCounter() => ScaleTsc(
         TryReadHostTsc(out var counter) ? counter : unchecked((ulong)Math.Max(0, Stopwatch.GetTimestamp())),
         _guestTscMultiplier);
@@ -656,6 +679,12 @@ public static partial class KernelRuntimeCompatExports
             ? $"[LOADER][INFO] Guest TSC off (SHARPEMU_GUEST_TSC=0): titles read the host counter at {hostFrequency} Hz."
             : $"[LOADER][WARN] Guest TSC unavailable (BMI2: {evidence}): titles read the host counter at {hostFrequency} Hz " +
               "and sceKernelGetTscFrequency reports that rate, not the console's (the SHARPEMU_GUEST_TSC=0 behaviour).";
+    }
+
+    private static bool RegisterClockHoldSource()
+    {
+        GuestClockHold.SetTscSource(ReadTscCounter);
+        return true;
     }
 
     [SysAbiExport(
@@ -710,11 +739,12 @@ public static partial class KernelRuntimeCompatExports
             : Threading.GuestErrno.EFAULT;
     }
 
+    // Microseconds straight from the elapsed guest stopwatch ticks, as the native process-time stub
+    // computes them from the host counter (HostCounterTicksInNanoseconds).
     internal static ulong ReadProcessTimeMicroseconds()
     {
-        var elapsedTicks = Stopwatch.GetTimestamp() - _processStartCounter;
-        var micros = elapsedTicks * 1_000_000L / Stopwatch.Frequency;
-        return unchecked((ulong)Math.Max(0, micros));
+        var elapsedTicks = Math.Max(0, GuestClockHold.GuestStopwatchTicks() - _processStartCounter);
+        return (ulong)((UInt128)(ulong)elapsedTicks * 1_000_000 / (ulong)Stopwatch.Frequency);
     }
 
     [SysAbiExport(
@@ -728,34 +758,29 @@ public static partial class KernelRuntimeCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    // The process time counts on the guest clock: it stands still while GuestClockHold holds it.
     internal static ulong ReadProcessTimeCounter()
-        => ReadProcessTimeCounterAt(Stopwatch.GetTimestamp());
+        => ReadProcessTimeCounterAt(GuestClockHold.GuestStopwatchTicks());
 
     internal static ulong ReadProcessTimeCounterAt(long timestamp)
     {
         var elapsedTicks = Math.Max(0, timestamp - _processStartCounter);
-        if (_stopwatchTicksAreNanoseconds)
-        {
-            return unchecked((ulong)elapsedTicks);
-        }
-
-        var whole = elapsedTicks / Stopwatch.Frequency;
-        var remainder = elapsedTicks % Stopwatch.Frequency;
-        return unchecked((ulong)(whole * (long)ProcessTimeCounterFrequency +
-            remainder * (long)ProcessTimeCounterFrequency / Stopwatch.Frequency));
+        return unchecked((ulong)((UInt128)(ulong)elapsedTicks * ProcessTimeCounterFrequency / (ulong)Stopwatch.Frequency));
     }
 
     /// <summary>
-    /// <c>sceKernelGetProcessTimeCounterFrequency</c>: a fixed 1 GHz on every
-    /// host (an intentional deviation). The counter is
-    /// scaled to it, so counter / frequency stays real seconds.
+    /// <c>sceKernelGetProcessTimeCounterFrequency</c>: the kernel's TSC frequency, as the console
+    /// reports it (the process time counter is a TSC count from process start; upstream
+    /// KernelGetProcessTimeCounterFrequency returns TscFrequency too). The counter is scaled to it, so
+    /// counter / frequency stays real seconds and its rate agrees with sceKernelReadTsc. The fork's
+    /// earlier fixed 1 GHz had no recorded reason; on hosts whose calibrated TSC is not 1 GHz a guest
+    /// pacing on sceKernelReadTsc against this counter saw the two clocks disagree.
     /// </summary>
-    internal const ulong ProcessTimeCounterFrequency = 1_000_000_000UL;
+    internal static ulong ProcessTimeCounterFrequency => TscFrequency;
 
     /// <summary>
-    /// True when the host Stopwatch already ticks in nanoseconds, so a native
-    /// stub reading the raw host counter agrees with
-    /// <see cref="ProcessTimeCounterFrequency"/>.
+    /// True when the host Stopwatch ticks in nanoseconds, so the native sceKernelGetProcessTime stub
+    /// can derive microseconds from the raw host counter as <see cref="ReadProcessTimeMicroseconds"/> does.
     /// </summary>
     public static bool HostCounterMatchesProcessTimeFrequency => _stopwatchTicksAreNanoseconds;
 
@@ -1292,11 +1317,12 @@ public static partial class KernelRuntimeCompatExports
     }
 
     internal static bool ContainsPrtRange(ulong address, ulong size)
+        => Ampr.AmprExports.ContainsAmmRange(address, size) || ContainsConfiguredPrtRange(address, size);
+
+    internal static bool ContainsConfiguredPrtRange(ulong address, ulong size)
     {
         if (size == 0 || address > ulong.MaxValue - size)
             return false;
-        if (Ampr.AmprExports.ContainsAmmRange(address, size))
-            return true;
         address = GuestVaHole.TranslateRange(address, size);
         lock (_prtApertureGate)
         {
@@ -2717,6 +2743,9 @@ public static partial class KernelRuntimeCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
 
+        var totalTicks = tvSec * TimeSpan.TicksPerSecond + Math.Max(tvNsec / 100L, 1L);
+        var sleepStart = GuestClockHold.GuestStopwatchTicks();
+        var sleepGeneration = GuestClockHold.Generation;
         // Same policy as usleep: a sub-millisecond sleep neither pumps the scheduler (its
         // gate) nor rounds to a millisecond; longer sleeps wait for an absolute deadline
         // (mach_wait_until on macOS) instead of Thread.Sleep's millisecond granularity.
@@ -2729,7 +2758,14 @@ public static partial class KernelRuntimeCompatExports
             GuestThreadExecution.Scheduler?.Pump(ctx, posix ? "nanosleep" : "sceKernelNanosleep");
             HostTiming.SleepUntil(SharpEmu.Libs.Threading.GuestTime.DeadlineFromRelativeNanoseconds(tvSec, tvNsec));
         }
-        HostCompileStall.Shared.HoldLongSleep(TimeSpan.FromTicks(tvSec * TimeSpan.TicksPerSecond + Math.Max(tvNsec / 100L, 1L)));
+        // As for usleep: the compile stall's hold, then the guest clock hold's (a sleep a clock hold overlaps lasts that much
+        // guest time). A sleep too long to count in Stopwatch ticks gets the stall's hold alone.
+        var requested = TimeSpan.FromTicks(totalTicks);
+        var duration = SleepTicks((ulong)totalTicks, TimeSpan.TicksPerSecond, Stopwatch.Frequency);
+        if (duration < long.MaxValue)
+            GuestClockHold.FinishSleep(HostCompileStall.Shared, requested, sleepStart, sleepGeneration, duration);
+        else
+            HostCompileStall.Shared.HoldLongSleep(requested);
 
         WriteRemainingTime(ctx, remainAddress, 0, 0);
         ctx[CpuRegister.Rax] = 0;

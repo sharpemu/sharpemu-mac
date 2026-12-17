@@ -405,6 +405,24 @@ public sealed class NggMeshTranslationTests
         }
     }
 
+    // VGT_ESGS_RING_ITEMSIZE scales the GS vertex offsets (upstream Gen5SpirvTranslator.Mesh ScaleOffset): the
+    // default 4 keeps the historical shift text byte for byte, a power of two shifts, any other size multiplies.
+    [Theory]
+    [InlineData(4u, "(sharpemu_mesh_prim_base << 2u) & 0xFFFFu")]
+    [InlineData(8u, "(sharpemu_mesh_prim_base << 3u) & 0xFFFFu")]
+    [InlineData(12u, "(sharpemu_mesh_prim_base * 12u) & 0xFFFFu")]
+    public void GsVertexOffsetsAreInRingItemSizeUnits(uint itemSize, string firstOffset)
+    {
+        var shader = Gen5NggFixtures.CompileOrThrow(
+            Gen5NggFixtures.Wave64Triangles(), Gen5NggFixtures.Wave64StageInfo with { ExportRingItemSize = itemSize });
+        Assert.Contains(firstOffset, shader.Source, StringComparison.Ordinal);
+        Assert.Contains("(sharpemu_mesh_prim_base + 2u)", shader.Source, StringComparison.Ordinal);
+        if (itemSize != 4u)
+        {
+            Assert.DoesNotContain("<< 2u) & 0xFFFFu", shader.Source, StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public void AWave64PrimitiveShaderRunsAsOneNarrowWave()
     {

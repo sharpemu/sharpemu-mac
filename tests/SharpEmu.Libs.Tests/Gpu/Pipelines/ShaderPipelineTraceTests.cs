@@ -49,12 +49,8 @@ public sealed class ShaderPipelineTraceTests : IDisposable
         try
         {
             Hit();
-            var baseline = GC.GetAllocatedBytesForCurrentThread();
-            Hit();
-            var first = GC.GetAllocatedBytesForCurrentThread() - baseline;
-            baseline = GC.GetAllocatedBytesForCurrentThread();
-            Hit();
-            var second = GC.GetAllocatedBytesForCurrentThread() - baseline;
+            var first = AllocationMeasurement.LeastOnCurrentThread(() => Hit());
+            var second = AllocationMeasurement.LeastOnCurrentThread(() => Hit());
             Assert.True(second <= first, $"a traced hit allocated more than the untraced baseline: {second} > {first}");
         }
         finally

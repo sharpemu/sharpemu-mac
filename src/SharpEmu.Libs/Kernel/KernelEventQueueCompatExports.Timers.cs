@@ -18,7 +18,9 @@ internal interface IEqueueTimerScheduler
 {
     /// <summary>
     /// Runs <paramref name="callback"/> once at or after
-    /// <paramref name="dueTimestamp"/>; disposing the result cancels it.
+    /// <paramref name="dueTimestamp"/>; disposing the result cancels it. Never runs
+    /// the callback inline, even for a past deadline: the HR timer re-arm schedules
+    /// under _eventQueueGate, which must stay a leaf lock.
     /// </summary>
     IDisposable Schedule(long dueTimestamp, Action<object?> callback, object? state);
 }
@@ -31,7 +33,7 @@ internal sealed class GuestTimerServiceEqueueScheduler : IEqueueTimerScheduler
 {
     public static GuestTimerServiceEqueueScheduler Instance { get; } = new();
 
-    private sealed class Handle(GuestTimer timer) : IDisposable
+    private sealed class Handle(SharpEmu.Libs.Threading.GuestTimer timer) : IDisposable
     {
         public void Dispose() => GuestTimerService.Shared.Cancel(timer);
     }
@@ -65,6 +67,11 @@ public static partial class KernelEventQueueCompatExports
     {
         public required Knote Knote { get; init; }
         public IDisposable? Handle;
+        // An HR timer's interval on the guest clock (default for other timers): an expiry a GuestClockHold
+        // overlapped waits for the guest time still owed instead of firing at its host deadline.
+        public KernelWaitDeadline Deadline { get; init; }
+        // In _parkedHrTimers; written under _eventQueueGate.
+        public int Parked;
         private int _cancelled;
 
         public bool Cancelled => Volatile.Read(ref _cancelled) != 0;
@@ -74,9 +81,20 @@ public static partial class KernelEventQueueCompatExports
             if (Interlocked.Exchange(ref _cancelled, 1) == 0)
             {
                 Interlocked.Exchange(ref Handle, null)?.Dispose();
+                // Full fence above: either this sees Parked or ParkHrTimerLocked sees Cancelled.
+                if (Volatile.Read(ref Parked) != 0)
+                {
+                    UnparkHrTimer(this);
+                }
             }
         }
     }
+
+    // HR timer arms whose host deadline passed while the guest clock was held and that still owe guest time: they wait
+    // for the outer release (GuestClockHold.Resumed) without occupying a timer thread. The set and its subscription
+    // are guarded by _eventQueueGate, a leaf lock: it is taken inside a queue's Gate, never the other way round.
+    private static HashSet<TimerArm>? _parkedHrTimers;
+    private static int _hrTimerResumePending;
 
     [SysAbiExport(
         Nid = "R74tt43xP6k",
@@ -113,7 +131,8 @@ public static partial class KernelEventQueueCompatExports
                 userData,
                 KernelEventFlagOneShot | KernelEventFlagClear,
                 NanosecondsToTicks(totalNanoseconds),
-                periodic: false))
+                periodic: false,
+                guestDeadline: KernelWaitDeadline.AfterNanoseconds(totalNanoseconds)))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
@@ -220,7 +239,8 @@ public static partial class KernelEventQueueCompatExports
         long periodTicks,
         bool periodic,
         uint sfflags = 0,
-        ulong sdata = 0)
+        ulong sdata = 0,
+        KernelWaitDeadline guestDeadline = default)
     {
         if (!TryGetLiveEventQueue(handle, out var state))
         {
@@ -246,7 +266,7 @@ public static partial class KernelEventQueueCompatExports
             previous = knote.TimerToken as IDisposable;
             knote.TimerToken = null;
             knote.TimerPeriodTicks = periodic ? periodTicks : -1;
-            ArmTimerLocked(state, knote, System.Diagnostics.Stopwatch.GetTimestamp() + periodTicks);
+            ArmTimerLocked(state, knote, System.Diagnostics.Stopwatch.GetTimestamp() + periodTicks, guestDeadline);
         }
 
         previous?.Dispose();
@@ -256,7 +276,7 @@ public static partial class KernelEventQueueCompatExports
 
     // A periodic knote with a zero period is always expired: it is activated now
     // and again every time a delivery clears it (see OnClearedLocked).
-    private static void ArmTimerLocked(Kqueue state, Knote knote, long dueTimestamp)
+    private static void ArmTimerLocked(Kqueue state, Knote knote, long dueTimestamp, KernelWaitDeadline guestDeadline = default)
     {
         if (knote.TimerPeriodTicks == 0)
         {
@@ -266,14 +286,164 @@ public static partial class KernelEventQueueCompatExports
         }
 
         knote.TimerNextDue = dueTimestamp;
-        var arm = new TimerArm { Knote = knote };
+        var arm = new TimerArm { Knote = knote, Deadline = guestDeadline };
         knote.TimerToken = arm;
-        arm.Handle = TimerScheduler.Schedule(dueTimestamp, static s => FireTimer((TimerArm)s!), arm);
+        ScheduleArm(arm, dueTimestamp);
+    }
+
+    // (Re)arms one expiry of `arm`. Safe against a concurrent Dispose: an arm cancelled meanwhile drops the handle.
+    private static void ScheduleArm(TimerArm arm, long dueTimestamp)
+    {
+        var handle = TimerScheduler.Schedule(dueTimestamp, static s => FireTimer((TimerArm)s!), arm);
+        Interlocked.Exchange(ref arm.Handle, handle)?.Dispose();
         if (arm.Cancelled)
         {
             Interlocked.Exchange(ref arm.Handle, null)?.Dispose();
         }
     }
+
+    private static long HostDeadlineAfterTicks(long ticks)
+    {
+        var now = Stopwatch.GetTimestamp();
+        return ticks >= long.MaxValue - now ? long.MaxValue : now + Math.Max(0, ticks);
+    }
+
+    // Under the arm's queue Gate. Parks an HR timer expiry that still owes guest time while the clock is held.
+    private static void ParkHrTimerLocked(TimerArm arm, long generation)
+    {
+        lock (_eventQueueGate)
+        {
+            if (_parkedHrTimers is null)
+            {
+                _parkedHrTimers = [];
+                GuestClockHold.Resumed += ResumeHrTimers;
+            }
+
+            _parkedHrTimers.Add(arm);
+            Interlocked.Exchange(ref arm.Parked, 1);
+            if (arm.Cancelled)
+            {
+                // Deleted while it was being parked: Dispose may have missed Parked.
+                RemoveParkedHrTimerLocked(arm);
+                return;
+            }
+
+            // A release that ran before the subscription (or before Parked was set) is not missed.
+            if (generation != GuestClockHold.Generation)
+            {
+                ResumeHrTimersLocked();
+            }
+        }
+    }
+
+    private static void UnparkHrTimer(TimerArm arm)
+    {
+        lock (_eventQueueGate)
+        {
+            RemoveParkedHrTimerLocked(arm);
+        }
+    }
+
+    private static void RemoveParkedHrTimerLocked(TimerArm arm)
+    {
+        Volatile.Write(ref arm.Parked, 0);
+        if (_parkedHrTimers is { } timers && timers.Remove(arm) && timers.Count == 0)
+        {
+            _parkedHrTimers = null;
+            GuestClockHold.Resumed -= ResumeHrTimers;
+        }
+    }
+
+    // GuestClockHold.Resumed, on the releasing thread (in the two-process split, the guest process's reader of the GPU
+    // process's notices): it must not block, so a busy gate hands the re-arm to the timer service thread, once.
+    private static void ResumeHrTimers()
+    {
+        if (Monitor.TryEnter(_eventQueueGate))
+        {
+            try
+            {
+                ResumeHrTimersLocked();
+            }
+            finally
+            {
+                Monitor.Exit(_eventQueueGate);
+            }
+
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _hrTimerResumePending, 1) != 0)
+        {
+            return;
+        }
+
+        _ = GuestTimerService.Shared.Schedule(
+            Stopwatch.GetTimestamp(),
+            static _ =>
+            {
+                lock (_eventQueueGate)
+                {
+                    Interlocked.Exchange(ref _hrTimerResumePending, 0);
+                    ResumeHrTimersLocked();
+                }
+            },
+            null);
+    }
+
+    // Re-arms parked expiries for the guest time they still owe. If the clock is held again already, only those that
+    // owe nothing fire now; the rest stay parked (and subscribed) for the next release.
+    private static void ResumeHrTimersLocked()
+    {
+        if (_parkedHrTimers is not { } timers)
+        {
+            return;
+        }
+
+        if ((GuestClockHold.Generation & 1) != 0)
+        {
+            timers.RemoveWhere(static arm =>
+            {
+                if (arm.Deadline.RemainingTicks != 0)
+                {
+                    return false;
+                }
+
+                Volatile.Write(ref arm.Parked, 0);
+                ScheduleArm(arm, Stopwatch.GetTimestamp());
+                return true;
+            });
+            if (timers.Count != 0)
+            {
+                return;
+            }
+        }
+
+        _parkedHrTimers = null;
+        GuestClockHold.Resumed -= ResumeHrTimers;
+        foreach (var arm in timers)
+        {
+            Volatile.Write(ref arm.Parked, 0);
+            ScheduleArm(arm, HostDeadlineAfterTicks(arm.Deadline.RemainingTicks));
+        }
+    }
+
+    internal static object? HrTimerArmForTest(ulong handle, int id)
+    {
+        if (!TryGetLiveEventQueue(handle, out var state))
+        {
+            return null;
+        }
+
+        lock (state.Gate)
+        {
+            return state.Knotes.TryGetValue((unchecked((uint)id), KernelEventFilterHrTimer), out var knote)
+                ? knote.TimerToken
+                : null;
+        }
+    }
+
+    internal static object? EventQueueGateForTest(ulong handle) =>
+        TryGetLiveEventQueue(handle, out var state) ? state.Gate : null;
 
     private static void FireTimer(TimerArm arm)
     {
@@ -283,6 +453,25 @@ public static partial class KernelEventQueueCompatExports
         {
             if (arm.Cancelled || knote.Dropped || state.Deleted || !ReferenceEquals(knote.TimerToken, arm))
             {
+                return;
+            }
+
+            // An HR timer counts guest time: past its host deadline, an interval a GuestClockHold overlapped still
+            // owes the guest time left. While the clock is held the expiry parks until the release re-arms it;
+            // otherwise it re-arms for what is left. An expiry that owes nothing fires, even while held.
+            var generation = GuestClockHold.Generation;
+            var owed = arm.Deadline.OverlappedHoldAt(generation) ? arm.Deadline.RemainingTicks : 0;
+            if (owed > 0)
+            {
+                if ((generation & 1) != 0)
+                {
+                    ParkHrTimerLocked(arm, generation);
+                }
+                else
+                {
+                    ScheduleArm(arm, HostDeadlineAfterTicks(owed));
+                }
+
                 return;
             }
 

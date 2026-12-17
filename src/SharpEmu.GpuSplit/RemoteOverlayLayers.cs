@@ -15,9 +15,11 @@ namespace SharpEmu.GpuSplit;
 internal sealed class RemoteOverlayLayers : IOverlayLayerSource
 {
     private readonly object _gate = new();
-    private readonly SortedDictionary<int, OverlayLayerFrame> _frames = new();
+    private readonly Dictionary<int, OverlayLayerFrame> _frames = new();
+    private readonly List<OverlayLayerFrame> _ordered = [];
     private readonly Action<string> _report;
     private long _version;
+    private long _systemVersion;
 
     // The layer being received: its pieces arrive back to back on the ring thread.
     private OverlayLayerMessage _pending;
@@ -31,18 +33,37 @@ internal sealed class RemoteOverlayLayers : IOverlayLayerSource
 
     public long Version => Interlocked.Read(ref _version);
 
-    public void Collect(int surfaceWidth, int surfaceHeight, List<OverlayLayerFrame> frames)
+    public long SystemVersion => Interlocked.Read(ref _systemVersion);
+
+    private void Changed(bool system)
+    {
+        Interlocked.Increment(ref _version);
+        if (system)
+        {
+            Interlocked.Increment(ref _systemVersion);
+        }
+    }
+
+    // Draw order: the layer's order, then its id (A's registry inserts a layer after those of the same order, and ids
+    // grow with registration), as A's painter collects them.
+    public void Collect(int surfaceWidth, int surfaceHeight, List<OverlayLayerFrame> frames, bool systemOnly = false)
     {
         lock (_gate)
         {
+            _ordered.Clear();
             foreach (var frame in _frames.Values)
             {
                 // A layer painted for the previous size waits for its repaint at this one.
-                if (frame.SurfaceWidth == surfaceWidth && frame.SurfaceHeight == surfaceHeight)
+                if (frame.SurfaceWidth == surfaceWidth && frame.SurfaceHeight == surfaceHeight &&
+                    (!systemOnly || frame.IsSystem))
                 {
-                    frames.Add(frame);
+                    _ordered.Add(frame);
                 }
             }
+
+            _ordered.Sort(static (a, b) => a.Order != b.Order ? a.Order.CompareTo(b.Order) : a.Id.CompareTo(b.Id));
+            frames.AddRange(_ordered);
+            _ordered.Clear();
         }
     }
 
@@ -51,14 +72,34 @@ internal sealed class RemoteOverlayLayers : IOverlayLayerSource
     {
         var header = GpuSplitWire.Read<OverlayLayerMessage>(payload);
         var piece = payload[Unsafe.SizeOf<OverlayLayerMessage>()..];
-        if (header.Visible == 0)
+        if (header.Visible == OverlayLayerVisibility.Moved)
+        {
+            lock (_gate)
+            {
+                if (_frames.TryGetValue((int)header.Id, out var held) && held.Revision == header.Revision)
+                {
+                    _frames[held.Id] = held.WithHorizontalOffset(header.HorizontalOffset);
+                    Changed(held.IsSystem);
+                }
+                else
+                {
+                    // Only after a painted record for this revision was refused (reported there): the layer keeps its
+                    // last good pixels where they were until its next revision is painted.
+                    _report($"Overlay layer {header.Id} moved at revision {header.Revision}, which this process does not hold; the move is dropped.");
+                }
+            }
+
+            return;
+        }
+
+        if (header.Visible == OverlayLayerVisibility.Hidden)
         {
             _pixels = null;
             lock (_gate)
             {
-                if (_frames.Remove((int)header.Id))
+                if (_frames.Remove((int)header.Id, out var removed))
                 {
-                    Interlocked.Increment(ref _version);
+                    Changed(removed.IsSystem);
                 }
             }
 
@@ -100,12 +141,13 @@ internal sealed class RemoteOverlayLayers : IOverlayLayerSource
 
         var frame = new OverlayLayerFrame(
             (int)header.Id, header.Revision, (int)header.SurfaceWidth, (int)header.SurfaceHeight, header.Left,
-            header.Top, (int)header.Width, (int)header.Height, _pixels);
+            header.Top, (int)header.Width, (int)header.Height, _pixels, header.Order, header.HorizontalOffset);
         _pixels = null;
         lock (_gate)
         {
+            var system = frame.IsSystem || (_frames.TryGetValue(frame.Id, out var previous) && previous.IsSystem);
             _frames[frame.Id] = frame;
-            Interlocked.Increment(ref _version);
+            Changed(system);
         }
     }
 }

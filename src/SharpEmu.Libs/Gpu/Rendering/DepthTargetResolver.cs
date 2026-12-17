@@ -109,15 +109,56 @@ public static class DepthTargetResolver
     private const byte ReplaceWithOperationValue = 0x04;
     private const byte ExclusiveOr = 0x0C;
 
+    // Without shader stencil export (VK_EXT_shader_stencil_export) the pixel program exports no reference, and the draw's
+    // fixed reference applies.
+    // A pixel shader exports the stencil reference the draw's stencil state uses, on a host without
+    // IRenderHost.SupportsShaderStencilExport (Metal): the state uses the register's reference instead, so the draw is
+    // counted and reported once rather than silently drawn with another reference (the host's port implements the export).
+    private static long _unhonouredStencilExports;
+    private static int _unhonouredStencilExportReported;
+
+    public static long UnhonouredStencilExports => Interlocked.Read(ref _unhonouredStencilExports);
+
+    private static void NoteUnhonouredStencilExport(ContextRegisters context)
+    {
+        Interlocked.Increment(ref _unhonouredStencilExports);
+        if (Interlocked.Exchange(ref _unhonouredStencilExportReported, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                "[GPU][WARN] A pixel shader exports the stencil reference its draw tests or writes with, and this host cannot " +
+                $"take it: the register reference 0x{context.StencilMask.TestValue:X2} is used instead (counted in " +
+                "DepthTargetResolver.UnhonouredStencilExports).");
+        }
+    }
+
+    internal static bool UsesPixelStencilReference(ContextRegisters context, bool shaderStencilExport)
+    {
+        var depth = context.DepthTarget;
+        if (!shaderStencilExport || !context.ShaderInterface.DepthShaderControl.StencilRefExportEnable || !depth.StencilTestEnabled ||
+            depth.StencilFormat == GuestStencilFormat.Invalid) return false;
+
+        bool UsesReference(uint compare, uint mask, uint writeMask, byte fail, byte pass, byte depthFail) =>
+            (compare != (uint)GpuCompareOp.Always && compare != (uint)GpuCompareOp.Never && mask != 0) ||
+            (!depth.StencilClearEnabled && !depth.StencilWriteDisabled && writeMask != 0 &&
+                (fail == 3 || pass == 3 || depthFail == 3));
+
+        var masks = context.StencilMask;
+        var ops = context.StencilControl;
+        return UsesReference(depth.StencilCompare, masks.Mask, masks.WriteMask, ops.Fail, ops.Pass, ops.DepthFail) ||
+            depth.BackFaceEnabled && UsesReference(depth.StencilCompareBack, masks.MaskBack, masks.WriteMaskBack,
+                ops.FailBack, ops.PassBack, ops.DepthFailBack);
+    }
+
     // Null means no depth or stencil state is active for the draw.
-    public static DepthTargetState? Resolve(ContextRegisters context, IImageFormatSupport device, Func<string, Exception> fatal)
+    public static DepthTargetState? Resolve(ContextRegisters context, IImageFormatSupport device, Func<string, Exception> fatal,
+        bool shaderStencilExport = false)
     {
         if (ImageRequestBuilders.DepthTarget(in context.DepthTarget, device) is not { } target)
         {
             return null;
         }
 
-        return new DepthTargetState(target, ResolveState(context, target.HasStencil, fatal));
+        return new DepthTargetState(target, ResolveState(context, target.HasStencil, fatal, shaderStencilExport));
     }
 
     // SHARPEMU_TRACE_DEPTH_CONTROL=1: each distinct DB_DEPTH_CONTROL that tests with ZFUNC NEVER or sets the colour-write
@@ -125,7 +166,8 @@ public static class DepthTargetResolver
     private static readonly bool TraceDepthControl = Environment.GetEnvironmentVariable("SHARPEMU_TRACE_DEPTH_CONTROL") == "1";
     private static readonly HashSet<uint> TracedDepthControls = [];
 
-    public static DepthStencilState ResolveState(ContextRegisters context, bool hasStencil, Func<string, Exception> fatal)
+    public static DepthStencilState ResolveState(ContextRegisters context, bool hasStencil, Func<string, Exception> fatal,
+        bool shaderStencilExport = false)
     {
         var depth = context.DepthTarget;
         if (TraceDepthControl && ((depth.DepthTestEnabled && depth.DepthCompare == 0) || (depth.DepthControl & 0xC000_0000u) != 0))
@@ -160,13 +202,18 @@ public static class DepthTargetResolver
             }
 
             frontMasks = new StencilMasks(masks.Mask, frontWriteMask, masks.TestValue);
+            var exportedReference = UsesPixelStencilReference(context, shaderStencilExport);
+            if (!shaderStencilExport && UsesPixelStencilReference(context, shaderStencilExport: true))
+            {
+                NoteUnhonouredStencilExport(context);
+            }
             front = ConvertFace(control.Fail, control.Pass, control.DepthFail,
-                (GpuCompareOp)depth.StencilCompare, masks.OperationValue, ref frontMasks, fatal);
+                (GpuCompareOp)depth.StencilCompare, masks.OperationValue, ref frontMasks, exportedReference, fatal);
             if (depth.BackFaceEnabled)
             {
                 backMasks = new StencilMasks(masks.MaskBack, backWriteMask, masks.TestValueBack);
                 back = ConvertFace(control.FailBack, control.PassBack, control.DepthFailBack,
-                    (GpuCompareOp)depth.StencilCompareBack, masks.OperationValueBack, ref backMasks, fatal);
+                    (GpuCompareOp)depth.StencilCompareBack, masks.OperationValueBack, ref backMasks, exportedReference, fatal);
             }
             else
             {
@@ -194,7 +241,7 @@ public static class DepthTargetResolver
     }
 
     private static StencilOperations ConvertFace(byte fail, byte pass, byte depthFail, GpuCompareOp compare,
-        byte operationValue, ref StencilMasks masks, Func<string, Exception> fatal)
+        byte operationValue, ref StencilMasks masks, bool exportedReference, Func<string, Exception> fatal)
     {
         // Vulkan has one reference per face, shared by the comparison and every Replace. An equal
         // test fixes every written bit of a passing sample to the reference, so a replacement by
@@ -228,6 +275,8 @@ public static class DepthTargetResolver
                 continue;
             }
 
+            if (exportedReference && operations[index] == ReplaceWithOperationValue)
+                throw fatal("The stencil operation requires a fixed replacement value and a shader-exported reference.");
             var replacement = operations[index] == ReplaceWithOperationValue ? operationValue : masks.Reference;
             // Vulkan shares one reference between comparison and all replacements on this face.
             if (((reference ^ replacement) & requiredBits & masks.WriteMask) != 0)

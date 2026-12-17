@@ -136,6 +136,12 @@ internal sealed partial class MetalRenderHost
             Pair(words[6], words[7]));
         if (_callRecordEntries.TryGetValue(key, out var entry))
         {
+            // A record that named its texture before the guest mapped the texels takes it once they are mapped.
+            if (!entry.Resolved && _imageCache.HoldsMappedTexels(entry.Request.Description))
+            {
+                ResolveHeapEntry(entry);
+            }
+
             return entry.Index;
         }
 

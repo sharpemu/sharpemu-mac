@@ -43,12 +43,29 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly ConcurrentDictionary<ulong, ulong> _vertexPrewarmIdentities = new();
         private int _graphicsPrewarmCompiled;
         private int _graphicsPrewarmTaken;
+        private int _graphicsPrewarmStale;
         private int _graphicsPrewarmFailed;
         private int _graphicsPrewarmProgress;
         private int _runtimePixelModules;
         private int _runtimePixelHits;
         private int _runtimeVertexModules;
         private int _runtimeVertexHits;
+
+        // This build's completed items include incompatible records it already checked. Compiled parts live in the pipeline
+        // cache, so reset progress when a cache file loads empty. A memory-only cache keeps its progress.
+        private HashSet<ulong> CompletedGraphicsPrewarm(ShaderPrewarmList list, string buildStamp)
+        {
+            if (_pipelineCachePath is not null && _loadedPrewarmCache.Length == 0)
+            {
+                list.ClearProgress(extension: true);
+                return [];
+            }
+
+            return list.ReadProgress(buildStamp + GraphicsProgressVersion, extension: true);
+        }
+
+        // Retires the progress of builds that kept it across a cache file that started fresh, whose parts are not in the file.
+        private const string GraphicsProgressVersion = "|parts-v2";
 
         private void StartGraphicsPrewarm(ShaderPrewarmList list, string buildStamp, IGuestGpuBackend compiler)
         {
@@ -67,7 +84,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ? items
                 : items.Where(static item => item is not PixelPrewarmItem).ToList();
             var recorded = pending.Count;
-            if (PrewarmBinarySkip && recorded != 0 && list.ReadProgress(buildStamp, extension: true) is { Count: > 0 } completed)
+            if (PrewarmBinarySkip && recorded != 0 && CompletedGraphicsPrewarm(list, buildStamp) is { Count: > 0 } completed)
             {
                 pending = pending.Where(item => !completed.Contains(item.Identity)).ToList();
             }
@@ -106,6 +123,13 @@ internal static unsafe partial class VulkanVideoPresenter
                         return false;
                     }
 
+                    if (TracePrewarmItems)
+                    {
+                        Console.Error.WriteLine(
+                            $"[LOADER][INFO] graphics prewarm begin: {item.GetType().Name} identity=0x{item.Identity:X16} " +
+                            $"thread='{Thread.CurrentThread.Name}'");
+                    }
+
                     if (Prewarm(item, compiler))
                     {
                         _graphicsPrewarmCompleted.Enqueue(item.Identity);
@@ -124,7 +148,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     FlushGraphicsPrewarmProgress(list, buildStamp);
                     Console.Error.WriteLine(
                         $"[LOADER][INFO] Graphics prewarm done: compiled={Volatile.Read(ref _graphicsPrewarmCompiled)} " +
-                        $"taken={Volatile.Read(ref _graphicsPrewarmTaken)} failed={Volatile.Read(ref _graphicsPrewarmFailed)} " +
+                        $"taken={Volatile.Read(ref _graphicsPrewarmTaken)} stale={Volatile.Read(ref _graphicsPrewarmStale)} " +
+                        $"failed={Volatile.Read(ref _graphicsPrewarmFailed)} " +
                         $"stopped={_shaderPrewarmStopping} ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
                 }),
                 workerCount, "SharpEmu graphics prewarm");
@@ -138,7 +163,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 batch.Add(identity);
             }
 
-            list.AppendProgress(stamp, batch, extension: true);
+            list.AppendProgress(stamp + GraphicsProgressVersion, batch, extension: true);
         }
 
         private bool Prewarm(GraphicsPrewarmItem item, IGuestGpuBackend compiler) => item switch
@@ -153,11 +178,10 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool PrewarmPixelLibrary(PixelPrewarmRecord record, ShaderCodeCapture code, IGuestGpuBackend compiler)
         {
             var name = $"ps=0x{record.Hash:X16} shader=0x{record.Address:X16}";
-            if (!ShaderProgramCache.TryCompilePixelPrewarm(record, code, compiler, this, out var compiled, out var layout, out var error,
-                    SharpEmu.Libs.Agc.AgcExports.ShaderFrontendForDomain))
+            if (!ShaderProgramCache.TryCompilePixelPrewarm(record, code, compiler, this, out var compiled, out var layout,
+                    out var error, out var stale, SharpEmu.Libs.Agc.AgcExports.ShaderFrontendForDomain))
             {
-                NoteGraphicsPrewarmFailure(name, error);
-                return false;
+                return HandleGraphicsPrewarmRejection(name, error, stale);
             }
 
             ShaderModule module = default;
@@ -202,11 +226,16 @@ internal static unsafe partial class VulkanVideoPresenter
             IGuestGpuBackend compiler)
         {
             var name = $"{(program.Mesh ? "ms" : "vs")}=0x{program.Hash:X16} shader=0x{program.Address:X16}";
-            if (!ShaderProgramCache.TryCompileVertexPrewarm(program, code, compiler, this, out var compiled, out var layout,
-                    out var task, out var error, SharpEmu.Libs.Agc.AgcExports.ShaderFrontendForDomain))
+            if (state.ProvokingVertexLast && !_supportsLastProvokingVertex)
             {
-                NoteGraphicsPrewarmFailure(name, error);
+                NoteGraphicsPrewarmFailure(name, "the device does not support the last provoking vertex per pipeline");
                 return false;
+            }
+
+            if (!ShaderProgramCache.TryCompileVertexPrewarm(program, code, compiler, this, out var compiled, out var layout,
+                    out var task, out var error, out var stale, SharpEmu.Libs.Agc.AgcExports.ShaderFrontendForDomain))
+            {
+                return HandleGraphicsPrewarmRejection(name, error, stale);
             }
 
             if (task is not null && !_supportsTaskShader)
@@ -303,6 +332,22 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 Console.Error.WriteLine($"[LOADER][WARN] Graphics prewarm failed: {name} error={error}");
             }
+        }
+
+        private bool HandleGraphicsPrewarmRejection(string name, string error, bool stale)
+        {
+            if (!stale)
+            {
+                NoteGraphicsPrewarmFailure(name, error);
+                return false;
+            }
+
+            if (Interlocked.Increment(ref _graphicsPrewarmStale) <= MaxLoggedPrewarmFailures)
+            {
+                Console.Error.WriteLine($"[LOADER][INFO] Graphics prewarm skipped stale record: {name} (recorded resource layout differs from the current plan)");
+            }
+
+            return true;
         }
 
         // A vertex or mesh program the program cache recorded; the states its pre-rasterization parts compile with are

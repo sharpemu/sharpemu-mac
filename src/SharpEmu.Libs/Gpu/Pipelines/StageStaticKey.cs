@@ -78,6 +78,13 @@ public static class StageStaticKey
             key.Add(descriptor.OutOfBounds);
             key.Add(Bit(descriptor.AddThreadId));
         }
+
+        // The GS vertex offsets of an NGG export draw scale with the ESGS ring item size (any other primitive shader
+        // carries the default 4, ShaderPipelineCache.PrimitiveShaderStageInfo); the keys of programs at 4 are unchanged.
+        if (primitiveShader is { ExportRingItemSize: not 4u } ringNgg)
+        {
+            key.Add(ringNgg.ExportRingItemSize);
+        }
     }
 
     public static void Build(PixelInputInfo info, List<uint> key)
@@ -96,11 +103,10 @@ public static class StageStaticKey
         key.Add(Bit(info.PositionY));
         key.Add(Bit(info.PositionZ));
         key.Add(Bit(info.PositionW));
-        key.Add(Bit(info.FrontFace));
-        key.Add(Bit(info.FrontFaceAllBits));
+        key.Add(info.FrontFaceFlags);
         key.Add(Bit(info.NoPerspective));
         key.Add(Bit(info.KillEnable));
-        key.Add(Bit(info.DepthExportEnable));
+        key.Add(info.DepthStencilExportFlags);
         key.Add(Bit(info.SampleMaskExportEnable));
         key.Add(Bit(info.StencilExportEnable));
         key.Add(info.DepthExportFormat is { } depthFormat ? (uint)depthFormat : uint.MaxValue);
@@ -152,6 +158,11 @@ public static class StageStaticKey
         if (info.Geometry.TaskLaunched)
         {
             key.Add(TaskLaunchedMark);
+        }
+
+        if (info.Geometry.ExportRingItemSize is { } size && size != 4u)
+        {
+            key.Add(size);
         }
     }
 

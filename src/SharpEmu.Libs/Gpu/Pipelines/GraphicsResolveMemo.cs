@@ -60,6 +60,9 @@ internal enum ResolveMemoUncacheable
     // A program entry, the device data loads or the vertex table metadata changed while the draw resolved, its vertex
     // source is not the draw's, or another draw's key was filled while it resolved.
     Changed,
+    // A raw program (upstream's headerless registration, ShaderHeaderRegistry.IsRawProgram): the memo's header recheck
+    // cannot revalidate it.
+    RawProgram,
     Count,
 }
 
@@ -524,7 +527,7 @@ internal sealed class GraphicsResolveMemo
         FormattableString.Invariant($"rebuilt_not_kept={_rebuildHeld.Take()},hold_churn={(DefaultHoldChurn ? 1 : 0)},") +
         "rebuild_refused_by=(" + Take(_rebuildRefused, "origin", "refused", "evaluate", "failed", "specialization", "generation") + ")," +
         "key_miss=(" + Take(_keyMisses, "new", "user_data_only", "regs_only") + ")," +
-        "uncacheable_by=(" + Take(_uncacheable, "frontend", "mesh", "tess", "calls", "unavailable", "tables", "trace", "origin", "key", "changed") + ")," +
+        "uncacheable_by=(" + Take(_uncacheable, "frontend", "mesh", "tess", "calls", "unavailable", "tables", "trace", "origin", "key", "changed", "raw") + ")," +
         FormattableString.Invariant($"first_miss_not_kept={_notAdmitted.Take()},admit_seen={(DefaultAdmitSeen ? 1 : 0)},") +
         FormattableString.Invariant($"evictions={_evictions.Take()},entries={_entries.Total},verify_checked={_verifyChecked.Take()},") +
         "verify_raced=(" + Take(_verifyRaced, "changed", "came_and_went", "superseded") + ")," +

@@ -50,6 +50,13 @@ public interface IGuestGpuBackend
     /// checks that the buffer is mapped.</summary>
     bool ConsumesSubmittedCommandBytes => true;
 
+    /// <summary>True when this backend takes sceAgcDcbSetFlip's native release-memory flip (upstream's packet: a flip id
+    /// <c>VideoOutExports.ReserveAgcFlip</c> reserved in this process, released by the interpreter at its stream position
+    /// through <c>ICommandStreamHost.PrepareRecordedGpuFlip</c>). A backend that says no is handed the emulator's NOP flip
+    /// packet (<c>PacketCustomCode.Flip</c>) instead. <c>SHARPEMU_AGC_NATIVE_FLIP=1</c>/<c>=0</c> forces either form
+    /// (AgcBackendServices.SelectFlipPackets).</summary>
+    bool RecordsNativeAgcFlips => false;
+
     // The shader of a translation the translation disk cache kept (TranslationDiskCache); null when the backend keeps none.
     IGuestCompiledShader? CreateCachedShader(byte[] payload, uint? inputLocationMask) => null;
 

@@ -125,6 +125,11 @@ internal enum MetalTransferCause
 
 internal interface IMetalImageTransfer
 {
+    // The HTile words of one rendered depth slice into guest memory (MetalImageTransfer.Htile.cs). False: nothing recorded,
+    // and the caller reports it.
+    bool EncodeHtileGeneration(
+        IMetalSubmissionContext context, nint depthTexture, in MetalHtileGeneration generation, MetalGuestRange destination) => false;
+
     // The Metal texture shape the cache must allocate for a description (format,
     // type, extent, mips, layers, usage). The transfer and the cache agree on it.
     // A firstLevel above zero shapes a texture that holds only guest levels

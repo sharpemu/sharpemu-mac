@@ -9,7 +9,7 @@ using Xunit.Abstractions;
 namespace SharpEmu.ShaderCompiler.Metal.Tests;
 
 /// <summary>
-/// A packed 16-bit UNORM storage image (5_6_5, 1_5_5_5, 4_4_4_4) runs on the device as the image cache binds it: its
+/// A packed 16-bit UNORM storage image (5_6_5, 5_5_5_1, 1_5_5_5, 4_4_4_4) runs on the device as the image cache binds it: its
 /// packed texture (created with the cache's usage) viewed as R16Uint, which Metal can write where the packed formats
 /// cannot. The translated store packs the guest's channels into the 16-bit word with the layout and rounding of
 /// upstream's Gen5SpirvTranslator (40d6eee47e); each case is checked against the word computed here from the guest
@@ -25,15 +25,21 @@ public sealed class MetalPackedStorageImageTests(ITestOutputHelper output)
     // Channels with a rounding midpoint (0.5 of 1-bit alpha), clamping on both sides and an inexact product.
     private static readonly float[] Channels = [0.3f, 0.5f, 1.5f, -0.25f];
     private static readonly float[] OtherChannels = [0.9f, 0.04f, 0.51f, 0.7f];
+    // 0.5 in a 1-bit field is an exact tie (upstream 3b5896ee4 SpirvNormalized.Encode: 0, ties to even; half away gave
+    // 1); NaN encodes 0; 0x3D46_318C is the float just below the 5-bit midpoint 1.5 / 31, whose float product rounds up
+    // onto the midpoint.
+    private static readonly float[] Halves = [0.5f, 0.5f, 0.5f, 0.5f];
+    private static readonly float[] Midpoints = [float.NaN, BitConverter.UInt32BitsToSingle(0x3D46_318Cu), 1f, 0.5f];
 
     [Theory]
     [InlineData(GuestImageFormat.Format5x6x5Unorm, 40u)]
     [InlineData(GuestImageFormat.Format5x3x1Unorm, 41u)]
     [InlineData(GuestImageFormat.Format5x3x1Unorm, 43u)]
+    [InlineData(GuestImageFormat.Format1x5x3Unorm, 41u)]
     [InlineData(GuestImageFormat.Format4x4Unorm, 42u)]
     public void AStoreWritesTheGuestWordThroughTheUintView(uint format, uint packedPixelFormat)
     {
-        foreach (var channels in new[] { Channels, OtherChannels })
+        foreach (var channels in new[] { Channels, OtherChannels, Halves, Midpoints })
         {
             Assert.True(
                 Gen5ImageFixtures.TryCompile(
@@ -59,25 +65,29 @@ public sealed class MetalPackedStorageImageTests(ITestOutputHelper output)
         }
     }
 
-    // The guest layout of each format (Gen5SpirvTranslator.TryGetPackedImageConversion): bits and first bit per channel.
+    // The guest layout of each format (Gen5SpirvTranslator.TryGetPackedImageConversion since 3b5896ee4, first component
+    // in the low bits; GuestSurfaceFormats views 5_5_5_1 as A1R5G5B5/BGRA and 1_5_5_5, 4_4_4_4 as R5G5B5A1, R4G4B4A4/ABGR):
+    // bits and first bit per channel.
     private static (uint[] Bits, uint[] Offsets) Layout(uint format) => format switch
     {
         GuestImageFormat.Format5x6x5Unorm => ([5, 6, 5], [0, 5, 11]),
-        GuestImageFormat.Format5x3x1Unorm => ([5, 5, 5, 1], [11, 6, 1, 0]),
-        GuestImageFormat.Format4x4Unorm => ([4, 4, 4, 4], [12, 8, 4, 0]),
+        GuestImageFormat.Format5x3x1Unorm => ([5, 5, 5, 1], [0, 5, 10, 15]),
+        GuestImageFormat.Format1x5x3Unorm => ([1, 5, 5, 5], [0, 1, 6, 11]),
+        GuestImageFormat.Format4x4Unorm => ([4, 4, 4, 4], [0, 4, 8, 12]),
         _ => throw new ArgumentOutOfRangeException(nameof(format)),
     };
 
-    // round(clamp(x, 0, 1) * max), halves away from zero (MSL round, the SPIR-V GLSL Round the reference emits).
+    // clamp(x, 0, 1) * max rounded once on the exact product, ties to even, NaN 0 (upstream SpirvNormalized.Encode since
+    // 3b5896ee4; the product of a float and a 6-bit integer is exact in a double).
     private static ushort Pack(uint format, float[] channels)
     {
         var (bits, offsets) = Layout(format);
         var word = 0u;
         for (var component = 0; component < bits.Length; component++)
         {
-            var maximum = (float)((1u << (int)bits[component]) - 1u);
-            var scaled = Math.Clamp(channels[component], 0f, 1f) * maximum;
-            word |= (uint)MathF.Round(scaled, MidpointRounding.AwayFromZero) << (int)offsets[component];
+            var maximum = (double)((1u << (int)bits[component]) - 1u);
+            var value = float.IsNaN(channels[component]) ? 0.0 : Math.Clamp((double)channels[component], 0.0, 1.0);
+            word |= (uint)Math.Round(value * maximum, MidpointRounding.ToEven) << (int)offsets[component];
         }
 
         return (ushort)word;

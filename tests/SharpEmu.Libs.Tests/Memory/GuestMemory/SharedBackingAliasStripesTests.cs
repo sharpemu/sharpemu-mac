@@ -97,6 +97,7 @@ public sealed unsafe class SharedBackingAliasStripesTests
             started.Signal();
             for (var generation = 1UL; Volatile.Read(ref stop) == 0; generation++)
             {
+                GcSafePoint.Poll();
                 for (var word = 0; word < RecordBytes; word += 8) BitConverter.TryWriteBytes(record.AsSpan(word), generation);
                 var target = ((generation & 1) == 0 ? source : destination) + (ulong)(index * RecordBytes);
                 if (!mapping.Store.TryWriteSingleView(target, record) && !mapping.Store.TryWriteBacking(target, record))
@@ -158,6 +159,7 @@ public sealed unsafe class SharedBackingAliasStripesTests
                 started.Signal();
                 while (Volatile.Read(ref stop) == 0)
                 {
+                    GcSafePoint.Poll();
                     if (mapping.Store.TryReadSingleView(mapping.Address + (ulong)(slot * 64), bytes))
                     {
                         if (BitConverter.ToUInt64(bytes) != Marker) Interlocked.Increment(ref wrong);
@@ -206,6 +208,7 @@ public sealed unsafe class SharedBackingAliasStripesTests
             var slot = mapping.Address + (ulong)(worker * 64);
             for (var value = 1UL; Volatile.Read(ref stop) == 0; value++)
             {
+                GcSafePoint.Poll();
                 if (!mapping.Store.TryWriteSingleView(slot, BitConverter.GetBytes(value)) ||
                     !mapping.Store.TryReadSingleView(slot, bytes) || BitConverter.ToUInt64(bytes) != value)
                     Interlocked.Increment(ref failures);

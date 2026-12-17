@@ -483,6 +483,6 @@ public sealed class StaticShaderPlanner : IDisposable
     private static ShaderCorpusRecord StateOnly(ShaderCorpusRecord record) => record with
     {
         Specialization = null,
-        Registered = record.Registered with { CodeAddress = 0, HeaderAddress = 0, UserDataAddress = 0, InputSemanticsAddress = 0 },
+        Registered = record.Registered with { CodeAddress = 0, HeaderAddress = 0 },
     };
 }

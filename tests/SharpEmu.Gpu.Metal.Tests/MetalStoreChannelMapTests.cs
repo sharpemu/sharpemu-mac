@@ -118,6 +118,45 @@ public sealed class MetalStoreChannelMapTests
         Assert.Equal(shaderData, packet.ShaderData[..packet.ShaderDataCount]);
     }
 
+    // A 16-bit float image's slot carries the shared HalfFloatStoreBit (bit 12) and the MSL store width code
+    // (StoreWidthCodeShift) side by side: neither field may read the other's bits.
+    [Fact]
+    public void TheHalfFloatBitAndTheStoreWidthCodeShareASlotWithoutOverlapping()
+    {
+        ImageResource[] images = [Storage()];
+        var info = new ShaderResourceInfo { Images = [.. images], UsesRuntimeImageSwizzles = true };
+        var resources = new SpecializedResourceInfo { Info = info };
+        var layout = new BindingLayout
+        {
+            UserDataRegisters = [0],
+            MemoryOffsetDword = 8,
+            StorageImageSwizzleCount = 1,
+            StorageImageWidthCount = ImageStoreWidth.SlotCount(info.Images, true),
+        };
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Resources = resources, Bindings = layout, UserDataBase = 0,
+        };
+        var snapshot = new ResourceSnapshot
+        {
+            Images = [Texture(0x10_0000, 0xFAC, Format16x4Float)],
+            Samplers = [],
+            UserData = [7],
+        };
+
+        var shaderData = new uint[layout.ShaderDataDwordCount];
+        Assert.True(MetalRenderHost.WriteStageShaderData(shaderData, program, layout, info, snapshot, 0));
+        var width = SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreComponentWidthCode(Format16x4Float);
+        Assert.Equal(2u, width);
+        Assert.True(SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreWidthCodeShift >
+            System.Numerics.BitOperations.TrailingZeroCount(RuntimeImageSwizzle.HalfFloatStoreBit));
+        var slot = shaderData[layout.StorageImageSwizzlesDword] & 0xFFFFu;
+        Assert.Equal(RuntimeImageSwizzle.HalfFloatStoreBit, slot & RuntimeImageSwizzle.HalfFloatStoreBit);
+        Assert.Equal(width, (slot >> SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreWidthCodeShift) & 3u);
+        Assert.Equal(RuntimeImageSwizzle.StoreChannelMap(0xFAC), slot & 0xFFFu);
+    }
+
+    private const uint Format16x4Float = 71;
     private const uint Format8Uint = 5;
     private const uint Format16Uint = 11;
     private const uint Format10x3x2Uint = 54;

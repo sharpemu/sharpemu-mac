@@ -396,6 +396,8 @@ public sealed unsafe class GamepadBridgeControllerAudioTests : IDisposable
                 {
                     break;
                 }
+
+                GcSafePoint.Poll();
             }
 
             if (last != totalFrames - 1)

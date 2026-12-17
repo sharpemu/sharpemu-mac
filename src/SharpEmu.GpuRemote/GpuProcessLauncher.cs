@@ -23,7 +23,9 @@ namespace SharpEmu.GpuRemote;
 ///
 /// <para>Hygiene: <c>POSIX_SPAWN_CLOEXEC_DEFAULT</c> closes every descriptor except stdin,
 /// stdout and stderr (the guest-memory backing descriptors of the emulator must not leak into
-/// the child), every signal starts at its default disposition and unblocked, and the child
+/// the child), every signal this process handles starts at its default disposition while an
+/// ignored one stays ignored, the child gets the calling thread's signal mask (as a
+/// Process.Start child does; HostChildProcess.SpawnUnmanaged), and the child
 /// stays in this process group so the GUI's Stop, which signals the group, takes it down too.
 /// The environment is passed through, plus a gen0 budget for the host's GC (EnvironmentBlock).</para>
 /// </remarks>
@@ -31,66 +33,15 @@ internal static unsafe class GpuProcessLauncher
 {
     public static int Spawn(string executable, IReadOnlyList<string> arguments)
     {
-        var allocations = new List<nint>();
-        nint attributes = 0;
-        nint actions = 0;
-        var attributesReady = false;
-        var actionsReady = false;
         try
         {
-            var argv = NativeStringArray([executable, .. arguments], allocations);
-            var envp = NativeStringArray(EnvironmentBlock(), allocations);
-            var path = NativeString(executable, allocations);
-
-            Check(RemoteNative.posix_spawnattr_init(&attributes), "posix_spawnattr_init");
-            attributesReady = true;
-            Check(RemoteNative.posix_spawn_file_actions_init(&actions), "posix_spawn_file_actions_init");
-            actionsReady = true;
-
-            Check(RemoteNative.posix_spawnattr_setflags(
-                &attributes,
-                RemoteNative.POSIX_SPAWN_SETSIGDEF | RemoteNative.POSIX_SPAWN_SETSIGMASK | RemoteNative.POSIX_SPAWN_CLOEXEC_DEFAULT),
-                "posix_spawnattr_setflags");
-            var defaults = ~((1u << (RemoteNative.SIGKILL - 1)) | (1u << (RemoteNative.SIGSTOP - 1)));
-            Check(RemoteNative.posix_spawnattr_setsigdefault(&attributes, &defaults), "posix_spawnattr_setsigdefault");
-            var mask = 0u;
-            Check(RemoteNative.posix_spawnattr_setsigmask(&attributes, &mask), "posix_spawnattr_setsigmask");
-
-            var cpuType = RemoteNative.CPU_TYPE_ARM64;
-            var cpuSubtype = RemoteNative.CPU_SUBTYPE_ANY;
-            nuint copied = 0;
-            Check(RemoteNative.posix_spawnattr_setarchpref_np(&attributes, 1, &cpuType, &cpuSubtype, &copied), "posix_spawnattr_setarchpref_np");
-
-            for (var descriptor = 0; descriptor <= 2; descriptor++)
-            {
-                Check(RemoteNative.posix_spawn_file_actions_addinherit_np(&actions, descriptor), "posix_spawn_file_actions_addinherit_np");
-            }
-
-            int pid;
-            var error = RemoteNative.posix_spawn(&pid, (byte*)path, &actions, &attributes, (byte**)argv, (byte**)envp);
-            if (error != 0)
-            {
-                throw new IOException($"posix_spawn {executable} failed: errno {error}");
-            }
-
-            return pid;
+            return HostChildProcess.SpawnUnmanaged(
+                new HostChildProcessStartInfo(executable, arguments) { OwnProcessGroup = false, PreferArm64 = true },
+                EnvironmentBlock());
         }
-        finally
+        catch (System.ComponentModel.Win32Exception exception)
         {
-            if (actionsReady)
-            {
-                _ = RemoteNative.posix_spawn_file_actions_destroy(&actions);
-            }
-
-            if (attributesReady)
-            {
-                _ = RemoteNative.posix_spawnattr_destroy(&attributes);
-            }
-
-            foreach (var allocation in allocations)
-            {
-                NativeMemory.Free((void*)allocation);
-            }
+            throw new IOException(exception.Message, exception);
         }
     }
 
@@ -155,34 +106,5 @@ internal static unsafe class GpuProcessLauncher
         }
 
         return block;
-    }
-
-    private static nint NativeStringArray(IReadOnlyList<string> values, List<nint> allocations)
-    {
-        var array = (byte**)NativeMemory.AllocZeroed((nuint)(values.Count + 1), (nuint)sizeof(nint));
-        allocations.Add((nint)array);
-        for (var i = 0; i < values.Count; i++)
-        {
-            array[i] = (byte*)NativeString(values[i], allocations);
-        }
-
-        return (nint)array;
-    }
-
-    private static nint NativeString(string value, List<nint> allocations)
-    {
-        var bytes = RemoteNative.NullTerminated(value);
-        var native = (byte*)NativeMemory.Alloc((nuint)bytes.Length);
-        allocations.Add((nint)native);
-        bytes.CopyTo(new Span<byte>(native, bytes.Length));
-        return (nint)native;
-    }
-
-    private static void Check(int error, string call)
-    {
-        if (error != 0)
-        {
-            throw new IOException($"{call} failed: errno {error}");
-        }
     }
 }

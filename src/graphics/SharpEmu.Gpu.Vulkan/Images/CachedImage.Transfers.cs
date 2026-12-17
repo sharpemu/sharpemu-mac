@@ -48,6 +48,7 @@ public sealed unsafe partial class CachedImage
         {
             // Any GPU write, the guest upload included, leaves contents the piece hashes do not describe.
             _guestPieceHashes = null;
+            SyncedColor = null;
         }
 
         if (range is { } && Description.IsVolume)
@@ -331,11 +332,11 @@ public sealed unsafe partial class CachedImage
         Transition(ReadyAccess, null, command);
     }
 
-    public void DownloadToBuffer(ReadOnlySpan<BufferImageCopy> copies, VkBuffer buffer, ulong offset, ulong size)
+    public void DownloadToBuffer(ReadOnlySpan<BufferImageCopy> copies, VkBuffer buffer, ulong offset, ulong size, SubresourceRange? range = null)
     {
         var command = BeginTransfer(copies, buffer, size);
         var bufferBarrier = BufferBarrier(buffer, offset, size, MemoryAccess, AccessFlags.TransferWriteBit);
-        var (imageBarriers, sourceStages) = GetBarriers(AccessFlags.TransferReadBit, PipelineStageFlags.TransferBit, null);
+        var (imageBarriers, sourceStages) = GetBarriers(AccessFlags.TransferReadBit, PipelineStageFlags.TransferBit, range);
         RecordBarriers(command, sourceStages | PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, &bufferBarrier, imageBarriers);
         fixed (BufferImageCopy* regions = copies)
         {
@@ -348,6 +349,10 @@ public sealed unsafe partial class CachedImage
         bufferBarrier = BufferBarrier(buffer, offset, size, AccessFlags.TransferWriteBit, MemoryAccess);
         VulkanSynchronization.PipelineBarrier(_device.Vk,command, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit, 0, null, 1, &bufferBarrier, 0, null);
     }
+
+    // The texels on a side of one block: 4 for the BC formats, 1 for the others.
+    private static uint CompressedBlockSide(Format format) =>
+        format is >= Format.BC1RgbUnormBlock and <= Format.BC7SrgbBlock ? 4u : 1u;
 
     private static (uint SourceLayers, uint DestinationLayers) SanitizeCopyLayers(CachedImage source, CachedImage destination, uint depth)
     {
@@ -393,10 +398,17 @@ public sealed unsafe partial class CachedImage
         var sourceAspect = ViewFormatRules.FullAspects(source.Backing.Format.ToNeutral()) & ~GpuImageAspect.StencilBit;
         var destinationAspect = ViewFormatRules.FullAspects(Backing.Format.ToNeutral()) & ~GpuImageAspect.StencilBit;
         var copies = new ImageCopy[levels];
+        var sourceBlock = CompressedBlockSide(source.Backing.Format);
+        var destinationBlock = CompressedBlockSide(Backing.Format);
         for (uint level = 0; level < levels; level++)
         {
-            var width = Math.Max(source.Backing.Extent.Width >> (int)level, 1);
-            var height = Math.Max(source.Backing.Extent.Height >> (int)level, 1);
+            // The region is the part both images have: a copy past the smaller one writes outside its memory (Little
+            // Nightmares II recreates a 251x141x64 volume at 136x77x64 and lost the device here). The extent counts
+            // source texels, so the destination's is scaled when one format is block-compressed and the other is not.
+            var width = Math.Min(Math.Max(source.Backing.Extent.Width >> (int)level, 1),
+                Math.Max(Backing.Extent.Width >> (int)level, 1) * sourceBlock / destinationBlock);
+            var height = Math.Min(Math.Max(source.Backing.Extent.Height >> (int)level, 1),
+                Math.Max(Backing.Extent.Height >> (int)level, 1) * sourceBlock / destinationBlock);
             var depth = Math.Max(baseDepth >> (int)level, 1);
             var (sourceLayers, destinationLayers) = SanitizeCopyLayers(source, this, depth);
             var copy = new ImageCopy
@@ -736,13 +748,14 @@ public sealed unsafe partial class CachedImage
         Transition(ReadyAccess, null, command);
     }
 
-    // Copies a rectangle of the source's first mip into one mip of this image, at its origin.
-    public void CopyRegionFrom(CachedImage source, uint sourceX, uint sourceY, uint mip, uint width, uint height)
+    // Copies a rectangle of the source's first mip into one mip of one layer of this image, at its origin.
+    public void CopyRegionFrom(CachedImage source, uint sourceX, uint sourceY, uint mip, uint layer, uint width, uint height)
     {
-        if (mip >= Backing.MipLevels || sourceX + width > source.Backing.Extent.Width || sourceY + height > source.Backing.Extent.Height)
+        if (mip >= Backing.MipLevels || layer >= Backing.Layers ||
+            sourceX + width > source.Backing.Extent.Width || sourceY + height > source.Backing.Extent.Height)
         {
             throw SubmissionScheduler.Fatal(
-                $"The region copy is out of range: mip={mip} levels={Backing.MipLevels} region={sourceX},{sourceY} {width}x{height} " +
+                $"The region copy is out of range: mip={mip} levels={Backing.MipLevels} layer={layer} layers={Backing.Layers} region={sourceX},{sourceY} {width}x{height} " +
                 $"source={source.Backing.Extent.Width}x{source.Backing.Extent.Height}.");
         }
 
@@ -751,7 +764,7 @@ public sealed unsafe partial class CachedImage
         {
             SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
             SrcOffset = new Offset3D((int)sourceX, (int)sourceY, 0),
-            DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, mip, 0, 1),
+            DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, mip, layer, 1),
             Extent = new Extent3D(width, height, 1),
         };
         var command = new CommandBuffer(_scheduler.Current.Handle);

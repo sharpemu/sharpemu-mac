@@ -12,6 +12,7 @@ using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Host.MacOS;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.Psml;
@@ -54,6 +55,7 @@ public sealed class SplitGpuSession : IDisposable
 
     private readonly GpuRemoteChannel _channel;
     private readonly SplitSharedState _state;
+    private bool _agcBuffersPublished;
     private readonly GuestGpuMemory _memory;
     private readonly GuestViewTable _viewTable;
     private readonly ISplitGuestSide _guest;
@@ -92,7 +94,18 @@ public sealed class SplitGpuSession : IDisposable
         ImageStore = new RemoteImageStore(this, channel.SyncCalls, _state);
         Backend = new RemoteGpuBackend(this);
         OverlayLayerSender = new SplitOverlayLayerSender(Writer, () => IsAlive);
+        SystemUi = new SplitSystemUi(Writer, SystemMenuTarget.Instance, Report);
+        Input = new SplitInput(Writer, Report);
     }
+
+    /// <summary>Immersive mouse and controller settings to and from the GPU process's window (protocol 21).</summary>
+    internal SplitInput Input { get; }
+
+    /// <summary>The pause menu's and screenshots' way to the GPU process's window and presenter (protocol 20).</summary>
+    internal SplitSystemUi SystemUi { get; private set; }
+
+    /// <summary>Tests: the system UI drives this target instead of the menu (before the session starts).</summary>
+    internal void UseSystemUiTarget(ISystemUiTarget target) => SystemUi = new SplitSystemUi(Writer, target, Report);
 
     /// <summary>Paints this process's overlay layers for the GPU process's drawable and sends them there.</summary>
     internal SplitOverlayLayerSender OverlayLayerSender { get; }
@@ -237,6 +250,9 @@ public sealed class SplitGpuSession : IDisposable
 
         _memory.AttachGpuQueue(Relay, null);
         _memory.AttachSpanObserver(ImageStore);
+        // The GPU process's display waits read the buffers' holds there; published before any stream is submitted.
+        _guest.PublishAgcBufferState(_state.AgcBuffers);
+        _agcBuffersPublished = true;
         OverlayLayerSender.Start();
         if (installGlobals)
         {
@@ -251,11 +267,10 @@ public sealed class SplitGpuSession : IDisposable
     // what they hold already; a registration racing the snapshot arrives twice, which is harmless.
     private void InstallGlobals()
     {
-        AgcBackendServices.ShaderHeaderObserver = (code, header) =>
-            Writer.Write(GpuRemoteMessage.ShaderHeader, new ShaderHeaderMessage { CodeAddress = code, HeaderAddress = header });
+        AgcBackendServices.ShaderHeaderObserver = SendShaderHeader;
         foreach (var (code, header) in AgcBackendServices.SnapshotShaderHeaders())
         {
-            _ = Writer.Write(GpuRemoteMessage.ShaderHeader, new ShaderHeaderMessage { CodeAddress = code, HeaderAddress = header });
+            SendShaderHeader(code, header);
         }
 
         TessellationRings.Observer = SendTessellationRings;
@@ -266,7 +281,11 @@ public sealed class SplitGpuSession : IDisposable
         {
             foreach (var (entry, entryHeader, continuation, continuationHeader) in Gen5ShaderTranslator.SnapshotFusedPrograms(guest))
             {
-                SendFusedProgram(entry, entryHeader, continuation, continuationHeader);
+                // A program unregistered since the snapshot has no descriptor left; its unregistration follows.
+                if (Gen5ShaderTranslator.TryGetFusedProgramDescriptor(guest, entry, out var descriptor))
+                {
+                    SendFusedProgram(entry, entryHeader, continuation, continuationHeader, descriptor);
+                }
             }
         }
 
@@ -278,6 +297,11 @@ public sealed class SplitGpuSession : IDisposable
         HostCompileStall.Shared.Remote = _state;
         // The PSSR capture is kept there, with the images; the guest's requests and questions go there.
         PsmlExports.CaptureRelay = new PssrCaptureRelay(this);
+        // The pause menu runs here, on its own thread; captures and the paused frame cross to the presenter.
+        SystemUi.PollHook = Input.Poll;
+        SystemUi.Start();
+        // MouseLook is read here: the launch's mouse settings, the capture wish to B, menu changes to B without a launcher.
+        Input.Start();
         _globalsInstalled = true;
     }
 
@@ -341,14 +365,32 @@ public sealed class SplitGpuSession : IDisposable
         }
     }
 
-    private void SendFusedProgram(ulong entry, ulong entryHeader, ulong continuation, ulong continuationHeader) =>
-        _ = Writer.Write(GpuRemoteMessage.FusedProgram, new FusedProgramMessage
+    // The registration's captured descriptor values travel with the addresses: the guest owns its descriptors only for
+    // the registering call, so the GPU process must not read them from guest memory (UFC 6 builds them on its stack).
+    internal void SendFusedProgram(ulong entry, ulong entryHeader, ulong continuation, ulong continuationHeader,
+        FusedProgramDescriptor? descriptor) =>
+        _ = Writer.Write(GpuRemoteMessage.FusedProgram,
+            SplitConvert.ToWire(entry, entryHeader, continuation, continuationHeader, descriptor));
+
+    // A registration crosses with the snapshot sceAgcCreateShader captured in this process, for the same reason. The
+    // observer runs right after the table took the snapshot; a later registration of the same code replaced it and
+    // sends its own record, so a header that no longer matches is left to it.
+    internal void SendShaderHeader(ulong code, ulong header)
+    {
+        if (!AgcBackendServices.TryGetShaderSnapshot(code, out var snapshot))
         {
-            Entry = entry,
-            EntryHeader = entryHeader,
-            Continuation = continuation,
-            ContinuationHeader = continuationHeader,
-        });
+            throw new InvalidOperationException(
+                $"Shader header 0x{header:X16} of code 0x{code:X16} was reported without its descriptor snapshot.");
+        }
+
+        if (snapshot.HeaderAddress == header)
+        {
+            SendShaderHeader(code, snapshot);
+        }
+    }
+
+    internal void SendShaderHeader(ulong code, ShaderDescriptorSnapshot snapshot) =>
+        _ = Writer.Write(GpuRemoteMessage.ShaderHeader, SplitConvert.ToWire(code, snapshot));
 
     /// <summary>Window options configured after the start.</summary>
     public void SendVideoOptions(HostVideoOptions options)
@@ -517,13 +559,45 @@ public sealed class SplitGpuSession : IDisposable
             case GpuRemoteMessage.VideoOutNotice:
             {
                 var message = GpuSplitWire.Read<VideoOutNoticeMessage>(payload);
+                if ((GpuSplitNotice)message.Kind is GpuSplitNotice.GuestClockHeld or GpuSplitNotice.GuestClockReleased)
+                {
+                    // Applied here, on the reader, at once: the guest reads its clock on every thread meanwhile.
+                    HoldGuestClock((GpuSplitNotice)message.Kind == GpuSplitNotice.GuestClockHeld);
+                    break;
+                }
+
                 var text = GpuSplitWire.TextAfter<VideoOutNoticeMessage>(payload, (int)message.TextLength);
+                if ((GpuSplitNotice)message.Kind == GpuSplitNotice.ActiveController)
+                {
+                    Input.TakeActiveController(text);
+                    break;
+                }
+
+                if (SplitSystemUi.IsSystemUiNotice((GpuSplitNotice)message.Kind))
+                {
+                    // Queued to the menu's own thread (fields only, here).
+                    SystemUi.TakeNotice((GpuSplitNotice)message.Kind, text);
+                    break;
+                }
+
                 Post(() => _guest.Notice((GpuSplitNotice)message.Kind, text));
                 break;
             }
 
+            case GpuRemoteMessage.CapturedFrame:
+                SystemUi.TakeCapturedPiece(payload);
+                break;
+
+            case GpuRemoteMessage.SystemMenuPointer:
+                SystemUi.TakePointer(payload);
+                break;
+
             case GpuRemoteMessage.Input:
                 TakeInput(payload);
+                break;
+
+            case GpuRemoteMessage.MouseMotion:
+                Input.TakeMotion(payload);
                 break;
 
             case GpuRemoteMessage.OverlaySurface:
@@ -553,7 +627,12 @@ public sealed class SplitGpuSession : IDisposable
             : Encoding.UTF8.GetString(new ReadOnlySpan<byte>(message.Name, (int)Math.Min(message.NameLength, InputMessage.MaxNameBytes)));
         var focused = message.Focused != 0;
         var gamepad = SplitConvert.FromWire(message.Gamepad);
-        Post(() => _guest.Input(focused, keys, gamepad, name));
+        Post(() =>
+        {
+            _guest.Input(focused, keys, gamepad, name);
+            // The focus B reported is half of upstream's capture rule: applied at once, not at the next poll.
+            Input.Poll();
+        });
     }
 
     // On the inbound thread, in request order. The GPU host asks for memory it mirrors from this
@@ -769,6 +848,26 @@ public sealed class SplitGpuSession : IDisposable
                 case GpuRemoteReverseOpcode.IsHdrOutputRequested:
                     return Value(response, _guest.IsHdrOutputRequested ? 1 : 0);
 
+                case GpuRemoteReverseOpcode.FindAgcFlip:
+                {
+                    var call = GpuSplitWire.Read<FindAgcFlipRequest>(request);
+                    return Value(response, (long)_guest.FindAgcFlip(call.Context, call.Label));
+                }
+
+                case GpuRemoteReverseOpcode.ReleaseAgcFlip:
+                {
+                    var released = _guest.ReleaseAgcFlip(GpuSplitWire.Read<FlipIdRequest>(request).RequestId, out var flip);
+                    return GpuSplitWire.Write(response, new ReleaseAgcFlipResponse
+                    {
+                        Released = released ? 1u : 0u,
+                        HdrRequested = _guest.IsHdrOutputRequested ? 1u : 0u,
+                        Handle = flip.Handle,
+                        BufferIndex = flip.Index,
+                        FlipMode = flip.Mode,
+                        FlipArgument = flip.Arg,
+                    });
+                }
+
                 case GpuRemoteReverseOpcode.TriggerInterrupt:
                 {
                     var call = GpuSplitWire.Read<InterruptMessage>(request);
@@ -847,8 +946,66 @@ public sealed class SplitGpuSession : IDisposable
             OffchipParameter = TessellationRings.OffchipParameter,
         });
 
+    // The GPU process's guest clock hold, mirrored on this process's clock: one pause while it lasts, given back when the
+    // GPU process ends it, the session ends or the GPU process is lost.
+    private readonly object _clockHoldGate = new();
+    private bool _clockHeld;
+    // Set when the session detaches: a hold notice the reader takes after that (still in the ring, or sent while the GPU
+    // process winds down) must not pause this process's clock for good.
+    private bool _clockHoldClosed;
+
+    internal void HoldGuestClock(bool held)
+    {
+        lock (_clockHoldGate)
+        {
+            if (_clockHoldClosed || _clockHeld == held)
+            {
+                return;
+            }
+
+            _clockHeld = held;
+            _guest.HoldGuestClock(held);
+        }
+    }
+
+    /// <summary>Whether the GPU process holds this process's guest clock now (tests).</summary>
+    internal bool GuestClockHeld
+    {
+        get
+        {
+            lock (_clockHoldGate)
+            {
+                return _clockHeld;
+            }
+        }
+    }
+
+    private void CloseGuestClockHold()
+    {
+        lock (_clockHoldGate)
+        {
+            if (_clockHeld)
+            {
+                _clockHeld = false;
+                _guest.HoldGuestClock(false);
+            }
+
+            _clockHoldClosed = true;
+        }
+    }
+
     private void Detach()
     {
+        // The menu closes first: its guest pause and clock hold must not outlive the GPU process that showed it.
+        SystemUi.Dispose();
+        Input.Stop();
+        CloseGuestClockHold();
+        if (_agcBuffersPublished)
+        {
+            _agcBuffersPublished = false;
+            _guest.PublishAgcBufferState(null);
+        }
+
         _memory.AttachSpanObserver(null);
         _memory.AttachGpuQueue(null, null);
         _memory.AttachStores(null, null);

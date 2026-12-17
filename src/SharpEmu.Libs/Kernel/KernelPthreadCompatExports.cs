@@ -299,7 +299,9 @@ public static class KernelPthreadCompatExports
         public int ProcessShared { get; init; } = PthreadProcessPrivate;
     }
 
-    private sealed class PthreadCondWaiter
+    // A condition wait. It is its own block waiter: a cooperative wait parks on it, and the mutex
+    // re-acquisition queued when it completes wakes the thread through it.
+    private sealed class PthreadCondWaiter(PthreadCondState state, ulong condAddress, ulong mutexAddress) : IGuestThreadBlockWaiter
     {
         public required ulong ThreadId { get; init; }
         public required PthreadMutexState MutexState { get; init; }
@@ -308,20 +310,125 @@ public static class KernelPthreadCompatExports
         public bool PosixErrors { get; init; }
         public LinkedListNode<PthreadCondWaiter>? Node { get; set; }
         public PthreadMutexWaiter? MutexWaiter { get; set; }
-        public GuestTimer? TimeoutTimer { get; set; }
+        // The fork's deadline timer (Threading.GuestTimerService), not the kernel's GuestTimerThread timer of the same name.
+        public SharpEmu.Libs.Threading.GuestTimer? TimeoutTimer { get; set; }
         // Set when the waiter completes, for a waiter on a host thread.
         public ManualResetEventSlim? HostSignal { get; init; }
         public ulong SchedulerThread { get; init; }
-        public IGuestThreadBlockWaiter? BlockWaiter;
+        public IGuestThreadBlockWaiter? BlockWaiter => Cooperative ? this : null;
         // Recursion depth of a recursive mutex released for the wait, restored on re-acquire.
         public int SavedRecursion { get; init; } = 1;
-        // 0 = waiting, 1 = signaled, 2 = timed out, 3 = abandoned (the unlock failed).
-        public int CompletionStateField;
+        // The timeout on the guest clock: the host deadline only decides alone when no GuestClockHold overlapped it.
+        public KernelWaitDeadline Deadline { get; init; }
+
+        // The low two bits are the result (0 = waiting, 1 = signaled, 2 = timed out, 3 = abandoned: the unlock
+        // failed). Parked: the host deadline passed while the guest clock was held and guest time is still owed, so
+        // the timeout waits for the clock's release. RearmQueued: a release queued the one re-arm of a parked
+        // timeout. Both are still waiting. Changed under the condition's SyncRoot, except the release's
+        // Parked -> RearmQueued exchange.
+        private const int Parked = 4, RearmQueued = 8;
+        private int _waitState;
+
+        public bool TimeoutParked => Volatile.Read(ref _waitState) >= Parked;
+
         public int CompletionState
         {
-            get => Volatile.Read(ref CompletionStateField);
-            set => Volatile.Write(ref CompletionStateField, value);
+            get => Volatile.Read(ref _waitState) & 3;
+            // Completion first takes the waiter out of the queue, which unparks it (RemoveCondWaiterLocked).
+            set => Volatile.Write(ref _waitState, value);
         }
+
+        public int Resume() => CompleteBlockedCondWait(condAddress, mutexAddress, state, this);
+
+        public bool TryWake() => TryGrantCondWaiterMutex(this);
+
+        public void Abandon() => AbandonCondWaiter(state, this);
+
+        public void OnTimeout() => TimeoutCondWaiter(state, this);
+
+        public void ParkTimeoutLocked(long generation)
+        {
+            if (!TimeoutParked)
+            {
+                GuestClockHold.Resumed += OnClockResumed;
+            }
+
+            // Full fence: a release either sees Parked (OnClockResumed) or bumped the generation before this read.
+            Interlocked.Exchange(ref _waitState, Parked);
+            if (generation != GuestClockHold.Generation)
+            {
+                RearmTimeoutLocked();
+            }
+        }
+
+        public void UnparkTimeoutLocked()
+        {
+            if (!TimeoutParked)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _waitState, 0);
+            GuestClockHold.Resumed -= OnClockResumed;
+        }
+
+        // Runs on the thread that released the clock (in the two-process split, the reader of the GPU process's
+        // notices): it never takes the condition lock, and repeated releases share the one queued re-arm.
+        private void OnClockResumed()
+        {
+            if (Interlocked.CompareExchange(ref _waitState, RearmQueued, Parked) == Parked)
+            {
+                _ = GuestTimerService.Shared.Schedule(
+                    Stopwatch.GetTimestamp(),
+                    static waiter => ((PthreadCondWaiter)waiter!).RearmTimeout(),
+                    this);
+            }
+        }
+
+        private void RearmTimeout()
+        {
+            lock (state.SyncRoot)
+            {
+                if (Interlocked.CompareExchange(ref _waitState, Parked, RearmQueued) == RearmQueued)
+                {
+                    RearmTimeoutLocked();
+                }
+            }
+        }
+
+        private void RearmTimeoutLocked()
+        {
+            if (!TimeoutParked || CompletionState != 0 || TimeoutTimer is not { } timer)
+            {
+                return;
+            }
+
+            var generation = GuestClockHold.Generation;
+            var remaining = Deadline.RemainingTicks;
+            if ((generation & 1) != 0 && remaining != 0)
+            {
+                // Held again before the re-arm ran: stay parked (and subscribed) for the next release.
+                return;
+            }
+
+            // Guest time already owed nothing (or the clock runs): the timeout fires for what is left of it.
+            UnparkTimeoutLocked();
+            _ = GuestTimerService.Shared.Reschedule(timer, DeadlineAfterTicks(remaining));
+        }
+    }
+
+    // The next host wait slice for `remaining` Stopwatch ticks, rounded up to a millisecond and at most `slice`. The
+    // ticks are clamped to the slice before the multiplication, which overflows for a deadline years away.
+    private static int HostWaitSliceMilliseconds(long remaining, int slice)
+    {
+        var bounded = Math.Clamp(remaining, 0, (long)slice * Stopwatch.Frequency / 1000 + 1);
+        return (int)Math.Min(slice, (bounded * 1000 + Stopwatch.Frequency - 1) / Stopwatch.Frequency);
+    }
+
+    private static long DeadlineAfterTicks(long ticks)
+    {
+        var now = Stopwatch.GetTimestamp();
+        return ticks >= long.MaxValue - now ? long.MaxValue : now + Math.Max(0, ticks);
     }
 
     private readonly record struct PthreadMutexAttrState(int Type, int Protocol, int PrioCeiling = 0);
@@ -810,12 +917,18 @@ public static class KernelPthreadCompatExports
         ExportName = "scePthreadCondTimedwait",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PthreadCondTimedwait(CpuContext ctx) =>
-        PthreadCondWaitCore(
+    public static int PthreadCondTimedwait(CpuContext ctx)
+    {
+        var timeoutUsec = unchecked((uint)ctx[CpuRegister.Rdx]);
+        // The relative timeout counts guest time (GuestClockHold).
+        var guestDeadline = KernelWaitDeadline.AfterMicroseconds(timeoutUsec, out _);
+        return PthreadCondWaitCore(
             ctx,
             ctx[CpuRegister.Rdi],
             ctx[CpuRegister.Rsi],
-            deadline: GuestTime.DeadlineAfterMicroseconds(unchecked((uint)ctx[CpuRegister.Rdx])));
+            deadline: GuestTime.DeadlineAfterMicroseconds(timeoutUsec),
+            guestDeadline: guestDeadline);
+    }
 
     [SysAbiExport(
         Nid = "kDh-NfxgMtE",
@@ -856,12 +969,21 @@ public static class KernelPthreadCompatExports
     {
         // abstime on the condition's clock, kept as a 64-bit Stopwatch deadline.
         var clockId = ResolveCondClockId(ctx, ctx[CpuRegister.Rdi]);
-        if (!GuestTime.TryReadAbsoluteDeadline(ctx, ctx[CpuRegister.Rdx], clockId, out var deadline, out var errno))
+        if (!GuestTime.TryReadTimespec(ctx, ctx[CpuRegister.Rdx], out var seconds, out var nanoseconds, out var errno))
         {
             return errno;
         }
 
-        return PthreadCondWaitCore(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], deadline, posixErrors: true);
+        // A CLOCK_MONOTONIC abstime is on the guest clock, which a GuestClockHold stops; CLOCK_REALTIME keeps
+        // its host deadline (KernelWaitDeadline.Absolute returns no guest deadline for it).
+        // A negative tv_sec is a time already past: KernelWaitDeadline.Absolute reads tv_sec as unsigned, which would
+        // turn it into a guest deadline that never comes once a hold overlapped the wait.
+        var guestDeadline = seconds < 0
+            ? KernelWaitDeadline.Absolute(clockId, 0, 0, out _)
+            : KernelWaitDeadline.Absolute(clockId, seconds, nanoseconds, out _);
+        KernelRuntimeCompatExports.GetClockTime(clockId, out var nowSeconds, out var nowNanoseconds);
+        var deadline = GuestTime.DeadlineFromRelativeNanoseconds(seconds - nowSeconds, nanoseconds - nowNanoseconds);
+        return PthreadCondWaitCore(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], deadline, posixErrors: true, guestDeadline);
     }
 
     /// <summary>pthread_cond_reltimedwait_np: like pthread_cond_timedwait with a relative timespec.</summary>
@@ -877,7 +999,14 @@ public static class KernelPthreadCompatExports
             return errno;
         }
 
-        return PthreadCondWaitCore(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], deadline, posixErrors: true);
+        // Validated above: 0 <= tv_sec, 0 <= tv_nsec < 1e9. The relative timeout counts guest time.
+        _ = ctx.TryReadUInt64(ctx[CpuRegister.Rdx], out var seconds);
+        _ = ctx.TryReadUInt64(ctx[CpuRegister.Rdx] + 8, out var nanoseconds);
+        var totalNanoseconds = seconds > (ulong)(long.MaxValue / 1_000_000_000L) - 1
+            ? long.MaxValue
+            : (long)seconds * 1_000_000_000L + (long)nanoseconds;
+        var guestDeadline = KernelWaitDeadline.AfterNanoseconds(totalNanoseconds);
+        return PthreadCondWaitCore(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], deadline, posixErrors: true, guestDeadline);
     }
 
     [SysAbiExport(
@@ -2339,18 +2468,23 @@ public static class KernelPthreadCompatExports
         ulong condAddress,
         ulong mutexAddress,
         long deadline,
-        bool posixErrors = false)
+        bool posixErrors = false,
+        KernelWaitDeadline guestDeadline = default)
     {
-        var result = PthreadCondWaitSce(ctx, condAddress, mutexAddress, deadline, posixErrors);
+        var result = PthreadCondWaitSce(ctx, condAddress, mutexAddress, deadline, posixErrors, guestDeadline);
         return posixErrors ? GuestErrno.FromSce(result) : result;
     }
 
+    // deadline is the host Stopwatch deadline (0 = untimed). guestDeadline is the same timeout on the guest clock
+    // (default for CLOCK_REALTIME): after a GuestClockHold overlapped the wait, the timeout waits for the guest
+    // time still owed instead of the host deadline.
     private static int PthreadCondWaitSce(
         CpuContext ctx,
         ulong condAddress,
         ulong mutexAddress,
         long deadline,
-        bool posixErrors)
+        bool posixErrors,
+        KernelWaitDeadline guestDeadline)
     {
         var timed = deadline != 0;
         if (condAddress == 0 || mutexAddress == 0)
@@ -2401,25 +2535,20 @@ public static class KernelPthreadCompatExports
         }
 
         var cooperative = GuestWait.CanBlockCooperatively;
-        var waiter = new PthreadCondWaiter
+        var waiter = new PthreadCondWaiter(state, condAddress, mutexAddress)
         {
             ThreadId = currentThreadId,
             MutexState = mutexState,
             Cooperative = cooperative,
             PosixErrors = posixErrors,
             SavedRecursion = savedRecursion,
+            Deadline = timed ? guestDeadline : default,
             SchedulerThread = cooperative ? GuestThreadExecution.CurrentGuestThreadHandle : 0,
             HostSignal = cooperative ? null : new ManualResetEventSlim(initialState: false),
             WakeKey = cooperative
                 ? $"pthread_cond_waiter:{Interlocked.Increment(ref _nextSynchronizationWaiterId)}"
                 : string.Empty,
         };
-        if (cooperative)
-        {
-            waiter.BlockWaiter = new SyncBlockWaiter(
-                () => CompleteBlockedCondWait(ctx, condAddress, mutexAddress, state, waiter),
-                () => TryGrantCondWaiterMutex(waiter));
-        }
 
         lock (state.SyncRoot)
         {
@@ -2430,12 +2559,8 @@ public static class KernelPthreadCompatExports
             {
                 waiter.TimeoutTimer = GuestTimerService.Shared.Schedule(
                     deadline,
-                    static callbackState =>
-                    {
-                        var (condState, condWaiter) = ((PthreadCondState, PthreadCondWaiter))callbackState!;
-                        CompleteCondWaiter(condState, condWaiter, timedOut: true);
-                    },
-                    (state, waiter));
+                    static callbackState => ((PthreadCondWaiter)callbackState!).OnTimeout(),
+                    waiter);
             }
         }
 
@@ -2449,8 +2574,8 @@ public static class KernelPthreadCompatExports
             {
                 if (waiter.CompletionState == 0)
                 {
-                    waiter.CompletionState = 3;
                     RemoveCondWaiterLocked(state, waiter);
+                    waiter.CompletionState = 3;
                 }
             }
 
@@ -2499,13 +2624,17 @@ public static class KernelPthreadCompatExports
                         var remaining = deadline - Stopwatch.GetTimestamp();
                         if (remaining <= 0)
                         {
-                            _ = CompleteCondWaiterLocked(state, waiter, timedOut: true);
-                            break;
+                            // Past the host deadline: a wait a GuestClockHold overlapped waits for the guest
+                            // time still owed, re-checked after that long (at most a slice) while the clock is held.
+                            remaining = waiter.Deadline.OverlappedHold ? waiter.Deadline.RemainingTicks : 0;
+                            if (remaining <= 0)
+                            {
+                                _ = CompleteCondWaiterLocked(state, waiter, timedOut: true);
+                                break;
+                            }
                         }
 
-                        waitMilliseconds = (int)Math.Min(
-                            waitMilliseconds,
-                            (remaining * 1000 + Stopwatch.Frequency - 1) / Stopwatch.Frequency);
+                        waitMilliseconds = HostWaitSliceMilliseconds(remaining, waitMilliseconds);
                     }
 
                     // Completion sets the event under this lock, after this Reset.
@@ -2513,7 +2642,7 @@ public static class KernelPthreadCompatExports
                 }
 
                 _ = hostSignal.Wait(waitMilliseconds);
-                if (Volatile.Read(ref waiter.CompletionStateField) == 0 &&
+                if (waiter.CompletionState == 0 &&
                     GuestThreadExecution.Scheduler?.HasPendingGuestExceptionForCurrentThread() == true)
                 {
                     // End the wait (a spurious wakeup is allowed) so the exception is
@@ -2726,7 +2855,7 @@ public static class KernelPthreadCompatExports
 
         var cond = new PthreadCondState();
         var condMutex = new PthreadMutexState();
-        var condWaiter = new PthreadCondWaiter
+        var condWaiter = new PthreadCondWaiter(cond, 0, 0)
         {
             ThreadId = 0x303,
             MutexState = condMutex,
@@ -3112,9 +3241,7 @@ public static class KernelPthreadCompatExports
                             : (int)OrbisGen2Result.ORBIS_GEN2_OK;
                     }
 
-                    waitMilliseconds = (int)Math.Min(
-                        waitMilliseconds,
-                        (remaining * 1000 + Stopwatch.Frequency - 1) / Stopwatch.Frequency);
+                    waitMilliseconds = HostWaitSliceMilliseconds(remaining, waitMilliseconds);
                 }
 
                 if (!registered)
@@ -3271,12 +3398,10 @@ public static class KernelPthreadCompatExports
             return false;
         }
 
-        waiter.CompletionState = timedOut ? 2 : 1;
+        // Out of the queue first: that unparks a parked timeout, so the result written next ends it.
         RemoveCondWaiterLocked(state, waiter);
-        if (!timedOut)
-        {
-            _ = GuestTimerService.Shared.Cancel(waiter.TimeoutTimer);
-        }
+        waiter.CompletionState = timedOut ? 2 : 1;
+        _ = GuestTimerService.Shared.Cancel(waiter.TimeoutTimer);
 
         lock (waiter.MutexState.SyncRoot)
         {
@@ -3294,20 +3419,87 @@ public static class KernelPthreadCompatExports
         return true;
     }
 
-    private static void CompleteCondWaiter(
-        PthreadCondState state,
-        PthreadCondWaiter waiter,
-        bool timedOut)
+    // The timeout timer's callback, on the guest timer service thread. Past the host deadline, a wait a
+    // GuestClockHold overlapped still owes guest time: while the clock is held the timeout parks until the release
+    // re-arms it (PthreadCondWaiter.OnClockResumed); otherwise it re-arms for the guest time left. A timeout whose
+    // guest time has all passed completes, even while the clock is held.
+    private static void TimeoutCondWaiter(PthreadCondState state, PthreadCondWaiter waiter)
     {
-        var completed = false;
         lock (state.SyncRoot)
         {
-            completed = CompleteCondWaiterLocked(state, waiter, timedOut);
+            if (waiter.CompletionState != 0 || waiter.TimeoutTimer is not { } timer || waiter.Node is null)
+            {
+                return;
+            }
+
+            var generation = GuestClockHold.Generation;
+            var remaining = waiter.Deadline.OverlappedHoldAt(generation) ? waiter.Deadline.RemainingTicks : 0;
+            if (remaining > 0)
+            {
+                if ((generation & 1) != 0)
+                {
+                    waiter.ParkTimeoutLocked(generation);
+                }
+                else
+                {
+                    waiter.UnparkTimeoutLocked();
+                    _ = GuestTimerService.Shared.Reschedule(timer, DeadlineAfterTicks(remaining));
+                }
+
+                return;
+            }
+
+            _ = CompleteCondWaiterLocked(state, waiter, timedOut: true);
         }
 
-        if (completed)
+        WakeCooperativeWaiter(waiter);
+    }
+
+    // The backend discarded the cooperative continuation (thread teardown, a failed import hand-off): take the
+    // waiter out of the condition, cancel its timeout and give back a mutex re-acquisition a signal or timeout
+    // already queued or granted, so nothing waits on a thread that will never resume.
+    private static void AbandonCondWaiter(PthreadCondState state, PthreadCondWaiter waiter)
+    {
+        SharpEmu.Libs.Threading.GuestTimer? timer;
+        PthreadMutexWaiter? acquisition;
+        var mutex = waiter.MutexState;
+        lock (state.SyncRoot)
         {
-            WakeCooperativeWaiter(waiter);
+            RemoveCondWaiterLocked(state, waiter);
+            timer = waiter.TimeoutTimer;
+            waiter.TimeoutTimer = null;
+            acquisition = waiter.MutexWaiter;
+            if (acquisition is not null)
+            {
+                lock (mutex.SyncRoot)
+                {
+                    if (acquisition.Node is { } node)
+                    {
+                        mutex.Waiters.Remove(node);
+                        mutex.WaiterRemovedLocked();
+                        acquisition.Node = null;
+                    }
+                    else if (Volatile.Read(ref acquisition.Granted) != 0)
+                    {
+                        if (mutex.OwnerThreadId == waiter.ThreadId)
+                        {
+                            mutex.RecursionCount = 0;
+                            mutex.OwnerThreadId = 0;
+                        }
+
+                        Volatile.Write(ref acquisition.Granted, 0);
+                    }
+
+                    waiter.MutexWaiter = null;
+                }
+            }
+        }
+
+        // A callback already running sees TimeoutTimer == null under the condition lock and does nothing.
+        _ = GuestTimerService.Shared.Cancel(timer);
+        if (acquisition is not null)
+        {
+            WakeFirstMutexWaiter(mutex);
         }
     }
 
@@ -3315,6 +3507,7 @@ public static class KernelPthreadCompatExports
     {
         if (waiter.Node is not null)
         {
+            waiter.UnparkTimeoutLocked();
             state.WaiterQueue.Remove(waiter.Node);
             waiter.Node = null;
             state.Waiters = Math.Max(0, state.Waiters - 1);
@@ -3336,13 +3529,13 @@ public static class KernelPthreadCompatExports
     }
 
     private static int CompleteBlockedCondWait(
-        CpuContext ctx,
         ulong condAddress,
         ulong mutexAddress,
         PthreadCondState state,
         PthreadCondWaiter waiter)
     {
         _ = GuestTimerService.Shared.Cancel(waiter.TimeoutTimer);
+        waiter.TimeoutTimer = null;
         var granted = waiter.MutexWaiter is not null &&
             Volatile.Read(ref waiter.MutexWaiter.Granted) == 1;
         if (granted)
@@ -3362,7 +3555,6 @@ public static class KernelPthreadCompatExports
             state,
             waiter.CompletionState == 2,
             result);
-        _ = ctx;
         return waiter.PosixErrors ? GuestErrno.FromSce(result) : result;
     }
 

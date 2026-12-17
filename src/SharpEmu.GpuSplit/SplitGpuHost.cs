@@ -22,6 +22,8 @@ using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 
+using SharpEmu.Libs.SystemUi;
+
 namespace SharpEmu.GpuSplit;
 
 /// <summary>What the GPU process's composition root gives <see cref="SplitGpuHost"/>.</summary>
@@ -113,6 +115,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
     private readonly GpuRemoteChannel _channel;
     private readonly SplitWriter _writer;
+
+    /// <summary>The B → A ring's writer (tests).</summary>
+    internal SplitWriter Writer => _writer;
     private readonly SplitGpuHostOptions _options;
     private SplitSharedState? _state;
     private readonly object _barrierGate = new();
@@ -127,6 +132,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     private volatile bool _ready;
     private volatile bool _stopping;
     private ulong _handled;
+    // What this GPU host was given and what it reported back, for the summary line at exit.
+    private long _submissions;
+    private long _flipRequests;
+    private long _flipsRefused;
+    private readonly long[] _flipEventsSent = new long[8];
     private int _barrierWaiters;
     private ulong _protectSequence;
     private long _nextBracket;
@@ -152,7 +162,15 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         _writer = new SplitWriter(channel, channel.Outbound, outboundLock);
         _options = options;
         GuestOverlayLayers = new RemoteOverlayLayers(Report);
+        SystemUiWindowSink = new SplitSystemUiWindow(_writer, Report);
+        InputWindowSink = new SplitInputWindow(_writer, Report);
     }
+
+    /// <summary>The window's immersive mouse and controller sink here (protocol 21).</summary>
+    internal SplitInputWindow InputWindowSink { get; }
+
+    /// <summary>The window's system UI sink here: its keys and state go to the guest process's menu (protocol 20).</summary>
+    internal SplitSystemUiWindow SystemUiWindowSink { get; }
 
     /// <summary>The overlay layers the guest process painted, for the presenter here.</summary>
     internal RemoteOverlayLayers GuestOverlayLayers { get; }
@@ -162,6 +180,24 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
     /// <summary>Split records handled so far.</summary>
     public ulong HandledRecords => Volatile.Read(ref _handled);
+
+    /// <summary>
+    /// One line for the end of the GPU process: the graphics and compute submissions and the video-out flips the guest
+    /// process sent, and what came of each flip as reported back to it (presented, discarded, cancelled, refused). Every
+    /// accepted flip ends in exactly one of presented, discarded or cancelled, so after a clean run
+    /// <c>flips = flips_refused + flips_presented + flips_discarded + flips_cancelled</c>.
+    /// </summary>
+    public string Summary =>
+        $"[GPU-SPLIT] GPU host summary records={HandledRecords} " +
+        $"submissions={Interlocked.Read(ref _submissions)} flips={Interlocked.Read(ref _flipRequests)} " +
+        $"flips_refused={Interlocked.Read(ref _flipsRefused)} " +
+        $"flips_presented={FlipEventsSent(GpuSplitFlipEvent.Presented)} " +
+        $"flips_discarded={FlipEventsSent(GpuSplitFlipEvent.Discarded)} " +
+        $"flips_cancelled={FlipEventsSent(GpuSplitFlipEvent.Cancelled)} " +
+        $"flips_completed_on_gpu={FlipEventsSent(GpuSplitFlipEvent.CompleteOnGpu)}";
+
+    private long FlipEventsSent(GpuSplitFlipEvent kind) =>
+        (uint)kind < (uint)_flipEventsSent.Length ? Interlocked.Read(ref _flipEventsSent[(uint)kind]) : 0;
 
     public GuestGpuMemory? Memory => _memory;
 
@@ -216,6 +252,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             case GpuRemoteMessage.SubmitCommandStream:
             {
                 var message = GpuSplitWire.Read<SubmitCommandStreamMessage>(payload);
+                Interlocked.Increment(ref _submissions);
                 _ = _guestMemory!.Replica.Sync(message.ViewLogSequence);
                 backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId,
                     TakeCommandCopy(in message));
@@ -229,11 +266,13 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             case GpuRemoteMessage.FlipRequest:
             {
                 var message = GpuSplitWire.Read<FlipRequestMessage>(payload);
+                Interlocked.Increment(ref _flipRequests);
                 _bridge!.NoteHdrRequested(message.HdrRequested != 0);
                 if (!backend.TrySubmitGuestImage(
                         message.VideoOutHandle, message.DisplayBufferIndex, message.Address, message.Width, message.Height,
                         message.PitchInPixel, message.FlipRequestId))
                 {
+                    Interlocked.Increment(ref _flipsRefused);
                     SendFlipEvent(GpuSplitFlipEvent.Refused, message.FlipRequestId);
                 }
 
@@ -250,8 +289,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             case GpuRemoteMessage.ShaderHeader:
             {
-                var message = GpuSplitWire.Read<ShaderHeaderMessage>(payload);
-                AgcBackendServices.MirrorShaderHeader(message.CodeAddress, message.HeaderAddress);
+                var snapshot = SplitConvert.ShaderSnapshotFromWire(payload, out var code);
+                AgcBackendServices.MirrorShaderSnapshot(code, snapshot);
                 break;
             }
 
@@ -266,14 +305,27 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             case GpuRemoteMessage.FusedProgram:
             {
-                var message = GpuSplitWire.Read<FusedProgramMessage>(payload);
+                var descriptor = SplitConvert.FusedDescriptorFromWire(payload, out var message);
                 Gen5ShaderTranslator.MirrorFusedProgram(
-                    _space!, message.Entry, message.EntryHeader, message.Continuation, message.ContinuationHeader);
+                    _space!, message.Entry, message.EntryHeader, message.Continuation, message.ContinuationHeader, descriptor);
                 break;
             }
 
             case GpuRemoteMessage.Control:
-                RunControl(backend, GpuSplitWire.Read<ControlMessage>(payload));
+            {
+                var control = GpuSplitWire.Read<ControlMessage>(payload);
+                if ((GpuSplitControl)control.Kind == GpuSplitControl.MouseCapture)
+                {
+                    InputWindowSink.TakeCapture(control.Width);
+                    break;
+                }
+
+                RunControl(backend, control);
+                break;
+            }
+
+            case GpuRemoteMessage.InputSettings:
+                InputWindowSink.TakeSettings(payload);
                 break;
 
             case GpuRemoteMessage.HostFrame:
@@ -282,6 +334,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             case GpuRemoteMessage.OverlayLayer:
                 GuestOverlayLayers.Take(payload);
+                break;
+
+            case GpuRemoteMessage.SystemUiRequest:
+                SystemUiWindowSink.TakeRequest(GpuSplitWire.Read<SystemUiRequestMessage>(payload));
+                break;
+
+            case GpuRemoteMessage.PausedFrame:
+                SystemUiWindowSink.TakePausedPiece(payload);
                 break;
 
             case GpuRemoteMessage.GamepadOutput:
@@ -345,7 +405,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 PendingWritebacks = PendingWritebackPages.Enabled ? new PendingWritebackPages(_state) : null,
             };
             _memory = new GuestGpuMemory(_space);
-            _bridge = new RemoteVideoOutBridge(this, titleId, start.HdrRequested != 0);
+            _bridge = new RemoteVideoOutBridge(this, titleId, start.HdrRequested != 0, _state.AgcBuffers);
             if (_options.InstallGlobals)
             {
                 GuestGpuMemoryHook.Attach(_memory);
@@ -359,12 +419,19 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 OverlayLayerOutput.Source = GuestOverlayLayers;
                 OverlayLayerOutput.SurfaceChanged += SendOverlaySurface;
                 HostWindowInput.TextForwarder = SendTypedText;
+                // The window's menu and screenshot keys, pointer and state go to the guest process's system menu.
+                SystemUiWindow.Sink = SystemUiWindowSink;
+                // The window's mouse capture follows the guest process's wish; its motion and controller go there.
+                InputWindow.Sink = InputWindowSink;
                 // The console model the guest process runs, for what the backend decides by it (PSSR, its capture).
                 ConsoleHardware.Configure(pro);
                 // The window here reads the screen's refresh rate; the video-out exports there answer from it.
                 HostVideoHost.DisplayRefreshRateChanged += SendDisplayRefreshRate;
                 // The GPU worker's compile waits hold the guest process's long sleeps (SplitSharedState).
                 HostCompileStall.Shared.Publisher = _state;
+                // The guest clock holds made here (compile waits, the frame pacer) hold the guest process's clock.
+                _forwardGuestClock = ForwardGuestClock;
+                GuestClockHold.Forward = _forwardGuestClock;
                 _globalsInstalled = true;
             }
 
@@ -926,6 +993,15 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         _ = _writer.Write(GpuRemoteMessage.FlipEvent, in message);
     }
 
+    /// <summary>A flip step the video-out bridge reports to the guest process (as a record or a call), for <see cref="Summary"/>.</summary>
+    internal void NoteFlipEvent(GpuSplitFlipEvent kind)
+    {
+        if ((uint)kind < (uint)_flipEventsSent.Length)
+        {
+            Interlocked.Increment(ref _flipEventsSent[(uint)kind]);
+        }
+    }
+
     /// <summary>The drawable took a new size: the guest process paints the overlay layers for it.</summary>
     internal void SendOverlaySurface(int width, int height)
     {
@@ -939,14 +1015,27 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     /// <summary>The refresh rate of the window's screen, for the guest process's video-out exports.</summary>
     internal void SendDisplayRefreshRate(int refreshRate)
     {
+        // From the window thread when the screen changes: queued for the window's sender, never written here.
         if (refreshRate > 0)
         {
-            SendNotice(GpuSplitNotice.DisplayRefreshRate, refreshRate.ToString(CultureInfo.InvariantCulture));
+            SystemUiWindowSink.QueueNotice(GpuSplitNotice.DisplayRefreshRate, refreshRate.ToString(CultureInfo.InvariantCulture));
         }
     }
 
-    /// <summary>Text typed into the window, for the guest process's system dialog.</summary>
-    internal void SendTypedText(string text) => SendNotice(GpuSplitNotice.TypedText, text);
+    /// <summary>
+    /// Text typed into the window, for the guest process's system dialog. The window thread calls this for every key:
+    /// it is queued for the window's sender, so a full ring never holds the window's event handling.
+    /// </summary>
+    internal void SendTypedText(string text) => SystemUiWindowSink.QueueNotice(GpuSplitNotice.TypedText, text);
+
+    private Action<bool>? _forwardGuestClock;
+
+    /// <summary>
+    /// <see cref="GuestClockHold.Forward"/> here: an outer pause or resume of this process's guest clock, as a notice the
+    /// guest process applies to its own clock in the order sent (from any thread, the ring thread included: a record).
+    /// </summary>
+    internal void ForwardGuestClock(bool held) =>
+        SendNotice(held ? GpuSplitNotice.GuestClockHeld : GpuSplitNotice.GuestClockReleased);
 
     internal void SendNotice(GpuSplitNotice kind, string? text = null)
     {
@@ -1157,6 +1246,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     public void Stop()
     {
         _stopping = true;
+        // Nothing holds the cursor for a guest process that is gone.
+        InputWindowSink.PeerLost();
+        SystemUiWindowSink.PeerLost();
         _writer.Close();
         lock (_barrierGate)
         {
@@ -1186,10 +1278,26 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
 
             HostWindowInput.TextForwarder = null;
             HostWindowInput.SetPeerWantsText(false);
+            SystemUiWindowSink.Close();
+            if (ReferenceEquals(SystemUiWindow.Sink, SystemUiWindowSink))
+            {
+                SystemUiWindow.Sink = null!;
+            }
+
+            if (ReferenceEquals(InputWindow.Sink, InputWindowSink))
+            {
+                InputWindow.Sink = null!;
+            }
+
             HostVideoHost.DisplayRefreshRateChanged -= SendDisplayRefreshRate;
             if (ReferenceEquals(HostCompileStall.Shared.Publisher, _state))
             {
                 HostCompileStall.Shared.Publisher = null;
+            }
+
+            if (_forwardGuestClock is not null && ReferenceEquals(GuestClockHold.Forward, _forwardGuestClock))
+            {
+                GuestClockHold.Forward = null;
             }
 
             EndOfPipeEvents.Redirect = null;

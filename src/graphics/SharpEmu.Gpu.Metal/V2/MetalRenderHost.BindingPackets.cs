@@ -199,8 +199,8 @@ internal sealed partial class MetalRenderHost
         var images = info.Images.Count <= MetalBindingPacket.MaximumEntries ? info.Images.Count : 0;
         for (var index = 0; index < images; index++)
         {
-            var words = snapshot.Images[index];
             var image = info.Images[index];
+            var words = BoundImageWords(image, snapshot.Images[index]);
             var shape = ShapeOf(image);
             if (image.ResourceClass != MslImageResourceClass.Storage)
             {
@@ -219,14 +219,21 @@ internal sealed partial class MetalRenderHost
             {
                 try
                 {
-                    var resolution = ImageRequestBuilders.Texture(words, shape);
+                    TextureRequestResolution resolution;
+                    using (ImageRequestBuilders.RejectInvalidDescriptors())
+                    {
+                        resolution = ImageRequestBuilders.Texture(words, shape);
+                        resolution.Request.Description.Validate();
+                    }
+
                     (packet.Resolutions is { } held && held.Length >= images ? held : packet.Resolutions = new TextureRequestResolution[images])[index] =
                         resolution;
                     packet.ResolutionMask |= 1UL << index;
                 }
                 catch
                 {
-                    // A T# the builder refuses: the worker resolves it and stops there.
+                    // A T# the builder refuses: the worker resolves it again, and ResolveDirectTexture binds one that
+                    // describes no texture as null, counted and warned.
                 }
             }
         }

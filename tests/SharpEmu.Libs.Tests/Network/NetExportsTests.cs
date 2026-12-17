@@ -15,6 +15,20 @@ public sealed class NetExportsTests
     private readonly CpuContext _ctx = new(new FakeCpuMemory(0x1_0000_0000, 0x1000), Generation.Gen5);
 
     [Fact]
+    public void UnregisterReleasesTheNetworkCallbackId()
+    {
+        _ctx[CpuRegister.Rdi] = 0x1234;
+        _ctx[CpuRegister.Rdx] = 0x1_0000_0000;
+        Assert.Equal(0, NetCtlExports.NetCtlRegisterCallback(_ctx));
+        Assert.True(_ctx.TryReadUInt32(0x1_0000_0000, out var id));
+        _ctx[CpuRegister.Rdi] = id;
+        Assert.Equal(0, NetCtlExports.NetCtlUnregisterCallback(_ctx));
+        Assert.Equal(unchecked((int)0x80412104), NetCtlExports.NetCtlUnregisterCallback(_ctx));
+        _ctx[CpuRegister.Rdi] = ulong.MaxValue;
+        Assert.Equal(unchecked((int)0x80412105), NetCtlExports.NetCtlUnregisterCallback(_ctx));
+    }
+
+    [Fact]
     public void SocketDescriptorsFitGuestFdSet()
     {
         _ctx[CpuRegister.Rsi] = 2; // AF_INET
@@ -37,6 +51,36 @@ public sealed class NetExportsTests
             _ctx[CpuRegister.Rdi] = first;
             NetExports.NetSocketClose(_ctx);
             _ctx[CpuRegister.Rdi] = second;
+            NetExports.NetSocketClose(_ctx);
+        }
+    }
+
+    [Fact]
+    public void SocketInfoIncludesABoundDatagramWithoutAPeer()
+    {
+        const ulong address = 0x1_0000_0000;
+        _ctx[CpuRegister.Rsi] = 2;
+        _ctx[CpuRegister.Rdx] = 2;
+        _ctx[CpuRegister.Rcx] = 17;
+        Assert.Equal(0, NetExports.NetSocket(_ctx));
+        var fd = _ctx[CpuRegister.Rax];
+        try
+        {
+            Assert.True(_ctx.Memory.TryWrite(address, new byte[] { 16, 2, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 }));
+            _ctx[CpuRegister.Rdi] = fd;
+            _ctx[CpuRegister.Rsi] = address;
+            _ctx[CpuRegister.Rdx] = 16;
+            Assert.Equal(0, NetExports.NetBind(_ctx));
+            _ctx[CpuRegister.Rdx] = 1;
+            _ctx[CpuRegister.Rcx] = 0;
+            Assert.Equal(1, NetExports.NetGetSockInfo(_ctx));
+            Assert.True(_ctx.TryReadUInt32(address + 60, out var ports));
+            Assert.NotEqual(0u, ports & 0xFFFFu);
+            Assert.Equal(0u, ports >> 16);
+        }
+        finally
+        {
+            _ctx[CpuRegister.Rdi] = fd;
             NetExports.NetSocketClose(_ctx);
         }
     }
@@ -141,5 +185,77 @@ public sealed class NetExportsTests
         _ctx[CpuRegister.Rdi] = 0x0102;
         NetExports.NetHtons(_ctx);
         Assert.NotEqual(0UL, _ctx[CpuRegister.Rax]);
+    }
+
+    private const ulong OptionValueAddress = 0x1_0000_0800;
+
+    private int SetOption(ulong socket, ulong level, ulong option, int value)
+    {
+        Assert.True(_ctx.Memory.TryWrite(OptionValueAddress, BitConverter.GetBytes(value)));
+        _ctx[CpuRegister.Rdi] = socket;
+        _ctx[CpuRegister.Rsi] = level;
+        _ctx[CpuRegister.Rdx] = option;
+        _ctx[CpuRegister.Rcx] = OptionValueAddress;
+        _ctx[CpuRegister.R8] = 4;
+        return NetExports.NetSetsockopt(_ctx);
+    }
+
+    private ulong OpenSocket(ulong type, ulong protocol)
+    {
+        _ctx[CpuRegister.Rsi] = 2;
+        _ctx[CpuRegister.Rdx] = type;
+        _ctx[CpuRegister.Rcx] = protocol;
+        Assert.Equal(0, NetExports.NetSocket(_ctx));
+        return _ctx[CpuRegister.Rax];
+    }
+
+    private void CloseSocket(ulong socket)
+    {
+        _ctx[CpuRegister.Rdi] = socket;
+        NetExports.NetSocketClose(_ctx);
+    }
+
+    [Fact]
+    public void SocketOptionsAreAppliedToTheHostSocket()
+    {
+        var fd = OpenSocket(1, 6);
+        try
+        {
+            Assert.True(NetExports.TryGetHostSocket((int)fd, out var host));
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1006, 1500)); // SO_RCVTIMEO, microseconds
+            Assert.Equal(2, host!.ReceiveTimeout);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1005, 2_000_000)); // SO_SNDTIMEO
+            Assert.Equal(2000, host.SendTimeout);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1006, 0));
+            Assert.Equal(0, host.ReceiveTimeout);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1002, 65536)); // SO_RCVBUF
+            Assert.True(host.ReceiveBufferSize >= 65536);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x0008, 1)); // SO_KEEPALIVE
+            // Darwin's getsockopt reports an enabled boolean option as its flag bit (SO_KEEPALIVE = 8), Linux and
+            // Windows as 1: enabled means nonzero.
+            Assert.NotEqual(0, (int)host.GetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.KeepAlive)!);
+            Assert.Equal(0, SetOption(fd, 6, 1, 1)); // TCP_NODELAY
+            Assert.True(host.NoDelay);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x0800, 1)); // SO_NOSIGPIPE
+            Assert.Equal(unchecked((int)0x80410116), SetOption(fd, 0xFFFF, 0x1006, -1));
+        }
+        finally
+        {
+            CloseSocket(fd);
+        }
+    }
+
+    [Fact]
+    public void TcpNoDelayOnADatagramSocketReportsNoProtocolOption()
+    {
+        var fd = OpenSocket(2, 17);
+        try
+        {
+            Assert.Equal(unchecked((int)0x8041012A), SetOption(fd, 6, 1, 1));
+        }
+        finally
+        {
+            CloseSocket(fd);
+        }
     }
 }

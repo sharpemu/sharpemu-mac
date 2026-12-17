@@ -216,6 +216,7 @@ public sealed unsafe class ChunkedBackingTests : IDisposable
             var basePointer = store.AliasBase + objectBytes / 2;
             for (uint sequence = 1; Volatile.Read(ref stop) == 0; sequence++)
             {
+                GcSafePoint.Poll();
                 var slot = (int)(sequence * 2654435761u % (uint)slots);
                 *(uint*)(basePointer + (ulong)slot * 0x1000) = sequence;
                 last[slot] = sequence;

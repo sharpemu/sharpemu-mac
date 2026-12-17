@@ -57,6 +57,43 @@ public sealed class FontGlyphBitmap
 }
 
 /// <summary>
+/// A glyph outline in pixels at the requested scale, in FreeType's convention: pen origin at (0, 0), y up.
+/// <see cref="Points"/> holds x, y pairs; each tag's bit 0 marks an on-curve point, an off-curve point with bit 1 clear
+/// is a conic (quadratic) control and one with bit 1 set a cubic control; <see cref="ContourEnds"/> holds the index of
+/// each contour's last point. A glyph without contours (a space) has an empty outline. Construction copies the arrays.
+/// </summary>
+public sealed class FontGlyphOutline
+{
+    private readonly float[] _points;
+    private readonly byte[] _tags;
+    private readonly ushort[] _contourEnds;
+    public float[] Points => (float[])_points.Clone();
+    public byte[] Tags => (byte[])_tags.Clone();
+    public ushort[] ContourEnds => (ushort[])_contourEnds.Clone();
+    public static FontGlyphOutline Empty { get; } = new([], [], []);
+    public FontGlyphOutline(ReadOnlySpan<float> points, ReadOnlySpan<byte> tags, ReadOnlySpan<ushort> contourEnds)
+    {
+        if (points.Length != tags.Length * 2 || tags.Length > ushort.MaxValue + 1)
+            throw new ArgumentException("A font outline needs one x, y pair per tag.");
+        var previous = -1;
+        foreach (var end in contourEnds)
+        {
+            if (end <= previous || end >= tags.Length)
+                throw new ArgumentException("Font outline contour ends must rise and name existing points.");
+            previous = end;
+        }
+        if (tags.Length != 0 && previous != tags.Length - 1)
+            throw new ArgumentException("The last font outline contour must end at the last point.");
+        foreach (var value in points)
+        {
+            if (!float.IsFinite(value))
+                throw new ArgumentException("Font outline points must be finite.");
+        }
+        _points = points.ToArray(); _tags = tags.ToArray(); _contourEnds = contourEnds.ToArray();
+    }
+}
+
+/// <summary>
 /// Owns one face. Calls and disposal must be serialized by its owner. Pixel width
 /// scales horizontal geometry independently of pixel height; no shaping is implied.
 /// Glyph-ID requests never select a fallback face. Scalar requests may use coverage
@@ -68,6 +105,11 @@ public interface IFontFace : IDisposable
     FontGlyphBitmap GetGlyph(FontCharacter character, float pixelWidth, float pixelHeight);
     FontGlyphMetrics GetGlyphMetrics(FontCharacter character, float pixelWidth, float pixelHeight) =>
         GetGlyph(character, pixelWidth, pixelHeight).Metrics;
+    /// <summary>
+    /// The glyph's contours at the pixel scale (sceFontGenerateCharGlyph's outline, used by titles that rasterise
+    /// glyphs themselves). A scalar the face cannot map has an empty outline, as a glyph without contours does.
+    /// </summary>
+    FontGlyphOutline GetOutline(FontCharacter character, float pixelWidth, float pixelHeight);
 }
 
 /// <summary>Creates owned faces; font bytes are copied or retained independently before returning.</summary>

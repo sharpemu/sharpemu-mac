@@ -140,6 +140,180 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         AssertCompiles(shader);
     }
 
+    // Twin of upstream Gen5MeshShaderTests.MeshViewportIndexWritesThePackedFieldPerPrimitive on the device: the viewport
+    // index is bits 16..19 of the misc vector's layer word and selects the viewport of the whole primitive. The same
+    // triangle under index 0 (the full target) and index 1 (the top-left quadrant) must land in that viewport.
+    [Fact]
+    public void MeshViewportIndexSelectsThePrimitivesViewport()
+    {
+        if (!MetalNative.IsAvailable)
+        {
+            Assert.False(
+                Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1",
+                "The required gate cannot run the mesh viewport test without a Metal device.");
+            return;
+        }
+
+        MetalNative.MtlViewport[] viewports =
+        [
+            new() { OriginX = 0, OriginY = 0, Width = TargetSize, Height = TargetSize, ZNear = 0, ZFar = 1 },
+            new() { OriginX = 0, OriginY = 0, Width = TargetSize / 2, Height = TargetSize / 2, ZNear = 0, ZFar = 1 },
+        ];
+        var full = RenderViewportMesh(0u, viewports);
+        var quadrant = RenderViewportMesh(1u << 16, viewports);
+        var fullCovered = 0;
+        var quadrantCovered = 0;
+        for (uint y = 0; y < TargetSize; y++)
+        for (uint x = 0; x < TargetSize; x++)
+        {
+            var inFull = Green(full, 0, x, y) > 0.5f;
+            var inQuadrant = Green(quadrant, 0, x, y) > 0.5f;
+            fullCovered += inFull ? 1 : 0;
+            quadrantCovered += inQuadrant ? 1 : 0;
+            if (x >= TargetSize / 2 || y >= TargetSize / 2)
+            {
+                Assert.False(inQuadrant, $"pixel ({x}, {y}) outside viewport 1 was drawn");
+            }
+        }
+
+        Assert.True(quadrantCovered > 0, "the primitive under viewport index 1 drew nothing");
+        Assert.True(quadrantCovered < fullCovered, $"viewport 1 covered {quadrantCovered}, viewport 0 covered {fullCovered}");
+    }
+
+    private static float[] RenderViewportMesh(uint layerWord, IReadOnlyList<MetalNative.MtlViewport> viewports)
+    {
+        var shader = Gen5NggFixtures.CompileOrThrow(MeshWithPos1(layerWord), positionExportControl:
+            MiscVector | UseVertexViewport);
+        var mesh = shader.MeshInfo!;
+        Assert.True(
+            MetalNative.TryCompileLibrary(shader.Source + FragmentSource, out var library, out var compileError),
+            compileError);
+        var drawInfo = new uint[Gen5MslMeshInfo.DrawInfoDwordCount];
+        drawInfo[0] = mesh.MaxVertices;
+        drawInfo[1] = mesh.MaxPrimitives;
+        drawInfo[6] = 1;
+        drawInfo[8] = mesh.MaxVertices;
+        drawInfo[9] = mesh.MaxPrimitives;
+        var drawInfoBytes = new byte[drawInfo.Length * sizeof(uint)];
+        Buffer.BlockCopy(drawInfo, 0, drawInfoBytes, 0, drawInfoBytes.Length);
+        Assert.True(
+            MetalNative.TryRenderMesh(
+                library,
+                shader.EntryPoint,
+                "gen5_export_test_fs",
+                [
+                    (new byte[Math.Max(shader.ArgumentLayout?.ByteSize ?? 0, 8)], 0u),
+                    (new byte[64], 1u),
+                    (drawInfoBytes, mesh.DrawInfoBufferIndex),
+                    (new byte[16], mesh.IndexBufferIndex),
+                ],
+                threadgroups: 1,
+                mesh.ThreadsPerThreadgroup,
+                TargetSize,
+                TargetSize,
+                out var pixels,
+                out var renderError,
+                viewports: viewports),
+            renderError);
+        return pixels;
+    }
+
+    // A mesh vertex whose lane skips the point-size export draws a 1.0 point, not a zero-size one (upstream
+    // Gen5MeshShaderTests.MeshPointSizeStartsAtOne: the PointSize output starts at 1.0). Programs that write no point
+    // size keep their source unchanged.
+    [Fact]
+    public void MeshPointSizeStartsAtOne()
+    {
+        var points = Gen5NggFixtures.StageInfo with { OutputPrimitiveType = Gen5NggExports.OutputPrimitivePointList };
+        var shader = Gen5NggFixtures.CompileOrThrow(MeshWithPos1(Bits(4.0f), enableMask: 0x1), points, positionExportControl:
+            MiscVector | UseVertexPointSize);
+        Assert.Contains("topology::point", shader.Source);
+        const string init = "    sharpemu_out.sharpemu_point_size = 1.0f;";
+        var start = shader.Source.IndexOf(init, StringComparison.Ordinal);
+        Assert.True(start >= 0, shader.Source);
+        var declared = shader.Source.IndexOf("Gen5MeshVertex sharpemu_out = {};", StringComparison.Ordinal);
+        Assert.InRange(declared, 0, start);
+        var written = shader.Source.IndexOf("sharpemu_out.sharpemu_point_size = as_type<float>(", StringComparison.Ordinal);
+        Assert.True(written > start, "the export must overwrite the initial 1.0, not precede it");
+        AssertCompiles(shader);
+
+        var noPointSize = Gen5NggFixtures.CompileOrThrow(MeshWithPos1(layer: 1u), positionExportControl:
+            MiscVector | UseVertexLayer);
+        Assert.DoesNotContain("sharpemu_point_size", noPointSize.Source);
+
+        // A triangle mesh that exports a point size compiles (Metal refuses [[point_size]] outside topology::point)
+        // and drops the size, which only point primitives use.
+        var triangles = Gen5NggFixtures.CompileOrThrow(MeshWithPos1(Bits(4.0f), enableMask: 0x1), positionExportControl:
+            MiscVector | UseVertexPointSize);
+        Assert.DoesNotContain("sharpemu_point_size", triangles.Source);
+        AssertCompiles(triangles);
+    }
+
+    // Upstream's rectangle geometry shader treats the layer and viewport index (built-ins 9 and 10) as flat: every
+    // corner takes the guest rectangle's v0, whatever the pixel program reads.
+    [Fact]
+    public void TheRectangleFormGivesTheLayerAndViewportTheFirstVertexAtEveryCorner()
+    {
+        var shader = CompileVertex(
+            MiscVector | UseVertexLayer | UseVertexViewport,
+            (Pos1, 0x5, [Vector(30), Vector(30), Vector(31), Vector(30)]));
+        var source = Gen5MslRectangleList.BuildSource(shader);
+        Assert.Contains("corner.sharpemu_layer = guest[0].sharpemu_layer;", source);
+        Assert.Contains("corner.sharpemu_viewport = guest[0].sharpemu_viewport;", source);
+        AssertCompiles(shader with { Source = source, EntryPoint = Gen5MslRectangleList.EntryPoint });
+    }
+
+    // ---- point form (Gen5MslPointSize) ----
+
+    [Fact]
+    public void ThePointFormOfAProgramWithoutASizeWritesTheRegisterSize()
+    {
+        var shader = CompileVertex(0);
+        var before = shader.Source;
+        Assert.False(Gen5MslPointSize.ExportsPointSize(shader));
+        var source = Gen5MslPointSize.BuildSource(shader);
+
+        // The program's own MSL, which every other pipeline compiles, is untouched.
+        Assert.Equal(before, shader.Source);
+        Assert.DoesNotContain("[[point_size]]", before);
+        Assert.Contains("float sharpemu_point_size [[point_size]];", source);
+        Assert.Contains("static inline Gen5VsOut gen5_vs_point_guest(", source);
+        Assert.DoesNotContain($"vertex Gen5VsOut {shader.EntryPoint}(", source);
+        Assert.Contains($"vertex Gen5VsOut {Gen5MslPointSize.EntryPoint}(", source);
+        Assert.Contains($"constant float4& sharpemu_point_state [[buffer({Gen5MslPointSize.PointStateBufferIndex})]])", source);
+        Assert.Contains("sharpemu_point_out.sharpemu_point_size = sharpemu_point_state.x;", source);
+        AssertCompiles(shader with { Source = source, EntryPoint = Gen5MslPointSize.EntryPoint });
+    }
+
+    [Fact]
+    public void ThePointFormOfAProgramWithASizeClampsItToTheRegisterRange()
+    {
+        var shader = CompileVertex(MiscVector | UseVertexPointSize, (Pos1, 0x1, [Vector(30), Vector(30), Vector(30), Vector(30)]));
+        Assert.True(Gen5MslPointSize.ExportsPointSize(shader));
+        var source = Gen5MslPointSize.BuildSource(shader);
+
+        // One point-size field: the program's own.
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(source, @"\[\[point_size\]\]"));
+        Assert.Contains(
+            "sharpemu_point_out.sharpemu_point_size = clamp(sharpemu_point_out.sharpemu_point_size, sharpemu_point_state.y, sharpemu_point_state.z);",
+            source);
+        AssertCompiles(shader with { Source = source, EntryPoint = Gen5MslPointSize.EntryPoint });
+    }
+
+    // The point form is a separate library: the translation every non-point pipeline compiles (and the shader caches
+    // hold) is byte-identical to the one before point pipelines existed. Golden digest of a fixture program's MSL,
+    // taken from the translator at the base of the port (13a3d9369).
+    [Fact]
+    public void TheTranslatedVertexProgramIsByteIdenticalForNonPointPipelines()
+    {
+        var shader = CompileVertex(ClipDistance0, (Pos1, 0x1, [Vector(30), Vector(30), Vector(30), Vector(30)]));
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(shader.Source)));
+        output.WriteLine(digest);
+        Assert.Equal(PinnedVertexDigest, digest);
+    }
+
+    private const string PinnedVertexDigest = "975BF335FFC3766D3C7D8B768493BCE28C000F35B1BA293102542C4A2F961232";
+
     // ---- device ----
 
     [Fact]
@@ -413,7 +587,7 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
 
     /// <summary>The NGG culling triangle with a POS1 export of <paramref name="layer"/> in z
     /// (the misc vector's layer/viewport component) ahead of its end.</summary>
-    private static Gen5ShaderProgram MeshWithPos1(uint layer)
+    private static Gen5ShaderProgram MeshWithPos1(uint layer, uint enableMask = 0x4)
     {
         var program = Gen5NggFixtures.CullingTriangle();
         var instructions = program.Instructions.Take(program.Instructions.Count - 1).ToList();
@@ -424,7 +598,7 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         instructions.Add(new Gen5ShaderInstruction(
             pc + 4, Gen5ShaderEncoding.Exp, "Exp", [0u],
             [Vector(40), Vector(40), Vector(40), Vector(40)], [],
-            new Gen5ExportControl(Gen5NggExports.FirstPositionTarget + 1, 0x4, false, false, false)));
+            new Gen5ExportControl(Gen5NggExports.FirstPositionTarget + 1, enableMask, false, false, false)));
         instructions.Add(end with { Pc = pc + 8 });
         return new Gen5ShaderProgram(program.Address, instructions);
     }

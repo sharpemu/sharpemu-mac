@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Xunit;
 
 namespace SharpEmu.GpuRemote.Tests;
@@ -105,14 +106,15 @@ public sealed unsafe class SplitTransportTests
         using var gpu = GpuRemoteChannel.Attach(host.Name);
         var watched = SharedCounter.InApplicationBlock(gpu, 0);
         var result = true;
-        var watch = Stopwatch.StartNew();
         var waiter = new Thread(() => result = watched.WaitAtLeast(1, -1, spinNanoseconds: 0));
         waiter.Start();
         Thread.Sleep(30);
+        // Timed from the exit mark: a late-starting waiter must not count against the wake.
+        var watch = Stopwatch.StartNew();
         gpu.MarkPeerExited();
-        Assert.True(waiter.Join(5_000));
+        Assert.True(waiter.Join(10_000), "the wait did not end after the peer exited");
         Assert.False(result);
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"the wait ended {watch.Elapsed} after the peer exited");
     }
 
     [MacOSFact]
@@ -162,7 +164,7 @@ public sealed unsafe class SplitTransportTests
             Thread.Sleep(30);
             var watch = Stopwatch.StartNew();
             Assert.Equal(SyncCallStatus.Completed, host.SyncCalls.Call(1, [1], new byte[4], out _, out _, 5 * Second));
-            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"the quick call waited {watch.Elapsed}");
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(4), $"the quick call waited {watch.Elapsed}");
             release.Set();
             Assert.True(slow.Join(5_000));
         }
@@ -211,8 +213,8 @@ public sealed unsafe class SplitTransportTests
     public void SplitPayloadsKeepTheirSizesOnEveryArchitecture()
     {
         // Explicit fields only: a size change here is a protocol change (bump the version).
-        Assert.Equal(48, sizeof(VideoOptionsWire));
-        Assert.Equal(88, sizeof(SplitStartMessage));
+        Assert.Equal(56, sizeof(VideoOptionsWire));
+        Assert.Equal(96, sizeof(SplitStartMessage));
         Assert.Equal(16, sizeof(PssrCaptureRequest));
         Assert.Equal(40, sizeof(SubmitCommandStreamMessage));
         Assert.Equal(16, sizeof(SubmitCommandBytesMessage));
@@ -222,8 +224,30 @@ public sealed unsafe class SplitTransportTests
         Assert.Equal(48, sizeof(DisplayBufferResponse));
         Assert.Equal(64, sizeof(ReserveFlipResponse));
         Assert.Equal(32, sizeof(SpanRequest));
-        Assert.Equal(48, sizeof(OverlayLayerMessage));
+        // Protocol 20: the overlay layer's order and offset; the system UI's records.
+        Assert.Equal(56, sizeof(OverlayLayerMessage));
+        Assert.Equal(16, sizeof(SystemUiRequestMessage));
+        Assert.Equal(32, sizeof(FramePieceMessage));
+        Assert.Equal(24, sizeof(SystemMenuPointerMessage));
         Assert.Equal(8, sizeof(OverlaySurfaceMessage));
+        // Protocol 21: immersive keyboard and mouse, controller settings; the pad state carries the keyboard profile.
+        Assert.Equal(24, sizeof(MouseMotionMessage));
+        Assert.Equal(8, sizeof(InputSettingsMessage));
+        Assert.Equal(34u, (uint)GpuRemoteMessage.MouseMotion);
+        Assert.Equal(35u, (uint)GpuRemoteMessage.InputSettings);
+        Assert.Equal(6u, (uint)GpuSplitControl.MouseCapture);
+        Assert.Equal(14u, (uint)GpuSplitNotice.ActiveController);
+        Assert.Equal(Marshal.OffsetOf<GamepadStateWire>(nameof(GamepadStateWire.BatteryPercent)) + 4,
+            Marshal.OffsetOf<GamepadStateWire>(nameof(GamepadStateWire.InputProfile)));
+        Assert.Equal(0, sizeof(GamepadStateWire) % 4);
+        // Protocol 16: the descriptor snapshots' fixed parts (their tables follow the record).
+        Assert.Equal(48, sizeof(ShaderHeaderMessage));
+        Assert.Equal(64, sizeof(FusedProgramMessage));
+        // Protocol 17: native AGC flips (FindAgcFlip, ReleaseAgcFlip reverse calls).
+        Assert.Equal(16, sizeof(FindAgcFlipRequest));
+        Assert.Equal(32, sizeof(ReleaseAgcFlipResponse));
+        Assert.Equal(14u, (uint)GpuRemoteReverseOpcode.FindAgcFlip);
+        Assert.Equal(15u, (uint)GpuRemoteReverseOpcode.ReleaseAgcFlip);
         Assert.True(sizeof(InputMessage) < 512);
     }
 

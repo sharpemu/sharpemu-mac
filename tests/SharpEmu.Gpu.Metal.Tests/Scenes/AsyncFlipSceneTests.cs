@@ -116,6 +116,127 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         return published.Select(frame => frame.Bytes).ToList();
     }
 
+    // Native AGC flips (upstream #1210): sceAgcDcbSetFlip reserves the flip in video-out and records a release-memory
+    // packet naming it; the interpreter releases it at its stream position and the host captures it under that request
+    // (MetalRenderHost.PrepareRecordedGpuFlip). Each recorded flip must capture the same frame the NOP flip packet
+    // captures, posted to the worker with SHARPEMU_METAL_V2_ASYNC_FLIP and at once without it, under its own request
+    // (no second reservation, no id taken), completing once and in order.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RecordedFlipsCaptureTheFramesTheNopFlipCaptures(bool asyncFlip)
+    {
+        const int frames = 6;
+        var reference = RunFrames(asyncFlip: false, frames, out _);
+        if (reference is null) return;
+        using var session = Open(asyncFlip)!;
+        session.Target.DelayMilliseconds = 20;
+        var state = new SceneState(Side, Side).ColorTarget(0, session.Display, Side, Side, format: 10, tileMode: 27);
+        var pm4 = new ScenePm4();
+        var recorded = new List<ulong>();
+        for (var frame = 0; frame <= frames; frame++)
+        {
+            var (r, g, b) = Shade(frame);
+            session.Rig.DrawMesh(pm4, state, SceneDraws.Quad(0.5f, r / 255f, g / 255f, b / 255f));
+            if (frame < frames)
+            {
+                var id = session.VideoOut.ReserveRecorded(Handle, 0, mode: 1, argument: frame + 1);
+                recorded.Add(id);
+                RecordedFlip(pm4, id, RecordedVideoOut.LabelBase);
+            }
+        }
+
+        session.Rig.Submit(pm4);
+
+        var published = session.Target.Frames;
+        Assert.Equal(recorded, published.Select(frame => frame.RequestId));
+        Assert.Equal(reference, published.Select(frame => frame.Bytes));
+        Assert.Empty(session.VideoOut.Reservations);
+        Assert.Empty(session.VideoOut.Allocations);
+        Assert.Equal(recorded, session.VideoOut.Released.Select(release => release.Id));
+        Assert.Equal(Enumerable.Range(1, frames).Select(order => (ulong)order), session.VideoOut.Released.Select(release => release.Order));
+        var completions = session.VideoOut.Completions;
+        Assert.Equal(recorded, completions.Select(completion => completion.Id));
+        Assert.Equal(asyncFlip ? frames : 0, session.Rig.Host.PostedFlips);
+        Assert.Empty(session.VideoOut.Cancelled);
+    }
+
+    // A recorded flip the packet does not name (another label, or one released already) is no flip: the packet is an
+    // ordinary release-memory and nothing is captured or reserved.
+    [Fact]
+    public void ARecordedFlipPacketThatNamesNoReservationIsAnOrdinaryRelease()
+    {
+        using var session = Open(asyncFlip: true);
+        if (session is null) return;
+        var id = session.VideoOut.ReserveRecorded(Handle, 0, mode: 1, argument: 7);
+        var pm4 = new ScenePm4();
+        Fill(pm4, session.Display, DisplayBytes, Color(0));
+        RecordedFlip(pm4, id, RecordedVideoOut.LabelBase + 8);
+        session.Rig.Submit(pm4);
+        Assert.Empty(session.Target.Frames);
+        Assert.Empty(session.VideoOut.Released);
+        Assert.Empty(session.VideoOut.Completions);
+    }
+
+    // A flip to buffer -2 blanks the display (upstream's PresentSpecialFlip): a black frame the size of the last flipped
+    // frame follows the frames before it while the blank flip's presentation is pending; -1, or a blank flip already
+    // presented, shows nothing new.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ABlankFlipShowsBlackWhileItsPresentationIsPending(bool asyncFlip)
+    {
+        using var session = Open(asyncFlip);
+        if (session is null) return;
+        session.VideoOut.PresentationPending = true;
+        var pm4 = new ScenePm4();
+        Fill(pm4, session.Display, DisplayBytes, Color(1));
+        var shown = session.VideoOut.ReserveRecorded(Handle, 0, mode: 1, argument: 1);
+        RecordedFlip(pm4, shown, RecordedVideoOut.LabelBase);
+        var blank = session.VideoOut.ReserveRecorded(Handle, -2, mode: 1, argument: 2);
+        RecordedFlip(pm4, blank, label: 0); // a flip naming no buffer has no buffer label
+        var keep = session.VideoOut.ReserveRecorded(Handle, -1, mode: 1, argument: 3);
+        RecordedFlip(pm4, keep, label: 0); // a flip naming no buffer has no buffer label
+        session.Rig.Submit(pm4);
+
+        var frames = session.Target.Frames;
+        Assert.Equal([shown, 0UL], frames.Select(frame => frame.RequestId));
+        var black = frames[1].Bytes;
+        Assert.Equal((int)DisplayBytes, black.Length);
+        for (var pixel = 0; pixel < black.Length; pixel += 4)
+        {
+            Assert.True(black[pixel] == 0 && black[pixel + 1] == 0 && black[pixel + 2] == 0 && black[pixel + 3] == 0xFF,
+                $"pixel {pixel / 4} is not opaque black");
+        }
+
+        Assert.Equal(1, session.Rig.Host.BlankFlipsPresented);
+        Assert.Equal([shown, blank, keep], session.VideoOut.Released.Select(release => release.Id));
+
+        // Presented already: the blank flip leaves the screen as it is.
+        session.VideoOut.PresentationPending = false;
+        var again = new ScenePm4();
+        var late = session.VideoOut.ReserveRecorded(Handle, -2, mode: 1, argument: 4);
+        RecordedFlip(again, late, label: 0); // a flip naming no buffer has no buffer label
+        session.Rig.Submit(again);
+        Assert.Equal(2, session.Target.Frames.Count);
+        Assert.Equal(1, session.Rig.Host.BlankFlipsPresented);
+    }
+
+    // The frame pacer (SHARPEMU_MIN_GUEST_FPS) starts with the command thread and polls the host's shared event from its own
+    // thread: disposing the host stops it first, even without StopCommandThread (the scene rig disposes the host directly).
+    [Fact]
+    public void DisposingTheHostStopsTheFramePacer()
+    {
+        using var session = Open(asyncFlip: true);
+        if (session is null) return;
+        var pm4 = new ScenePm4();
+        Fill(pm4, session.Display, DisplayBytes, Color(0));
+        session.Rig.Submit(pm4);
+        Assert.Equal(SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps > 0, session.Rig.Host.FramePacerRunning);
+        session.Rig.Host.Dispose();
+        Assert.False(session.Rig.Host.FramePacerRunning);
+    }
+
     [Fact]
     public void ABurstOfPostedFlipsCompletesEveryFlipOnceInOrder()
     {
@@ -286,6 +407,8 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         HostCompileStall.Shared.Publisher = recorder;
         try
         {
+            // The scope count is the process's: a scope an earlier host left open is not this case's.
+            Assert.True(recorder.Last.Active == 0, $"a compile-stall scope was open before the case: active={recorder.Last.Active}");
             long activeDuringCapture = -1;
             // With the switch off the command thread waits in PrepareFlip while the worker captures.
             session.Target.OnPublish = () => activeDuringCapture = recorder.Last.Active;
@@ -294,6 +417,40 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
             Flip(pm4, 0, 1);
             session.Rig.Submit(pm4);
             Assert.True(activeDuringCapture >= 1, $"active={activeDuringCapture}");
+            Assert.Equal(0, recorder.Last.Active);
+        }
+        finally
+        {
+            HostCompileStall.Shared.Publisher = previous;
+        }
+    }
+
+    // A case that fails while its command thread waits for the worker (a timed-out Drain) disposes the host with the
+    // compile-stall scope of that wait still open. The scope count is process-wide: a disposed host that left it open
+    // held every later long guest sleep and failed the next case that counts scopes. The host's dispose runs the
+    // waited-for item, so the scope closes with the host.
+    [Fact]
+    public void AHostDisposedWhileItsCommandThreadWaitsForTheWorkerClosesTheCompileStallScope()
+    {
+        var recorder = new StallRecorder();
+        var previous = HostCompileStall.Shared.Publisher;
+        HostCompileStall.Shared.Publisher = recorder;
+        try
+        {
+            using (var session = Open(asyncFlip: false))
+            {
+                if (session is null) return;
+                Assert.True(recorder.Last.Active == 0, $"a compile-stall scope was open before the case: active={recorder.Last.Active}");
+                var pm4 = new ScenePm4();
+                Fill(pm4, session.Display, DisplayBytes, Color(0));
+                Flip(pm4, 0, 1);
+                session.Rig.Enqueue(pm4.ToArray());
+                // One worker pass starts the command thread and runs only the items queued when it began: the flip's
+                // waits for the worker come after it, and nothing serves them until the host is disposed.
+                session.Rig.Step();
+                Assert.True(SpinWait.SpinUntil(() => recorder.Last.Active >= 1, 10_000), "the command thread never waited for the worker");
+            }
+
             Assert.Equal(0, recorder.Last.Active);
         }
         finally
@@ -385,12 +542,69 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         Assert.True(completions.Zip(completions.Skip(1)).All(pair => pair.First.Timestamp <= pair.Second.Timestamp));
     }
 
+    // A frame is drawn into the display buffer, then WRITE_DATA rewrites every byte of it, then the buffer is flipped;
+    // a later submission flips it again with nothing new drawn. Both captures are the write (upstream stores it at the
+    // packet, before the flip reads the buffer). With GPU labels off the CPU lands the store when its submission
+    // completes: the flip's refresh of the display image read guest memory before that, presented the bytes from
+    // before the write and left the image clean over them, so the second flip showed them too. The refresh now waits
+    // for the store (MetalImageCache.RefreshImage -> LandCompletionStoresUnder).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFlipAfterACommandProcessorWriteIntoTheDisplayBufferShowsTheWrite(bool gpuLabels)
+    {
+        using var session = Open(asyncFlip: false);
+        if (session is null) return;
+        session.Rig.Host.GpuTimedLabels = gpuLabels;
+        const uint written = 0xFF00FF00; // green and opaque: the same bytes in RGBA and BGRA order
+        var state = new SceneState(Side, Side).ColorTarget(0, session.Display, Side, Side, format: 10, tileMode: 27);
+        using var gate = new CompletionLandedWriteSceneTests.StoreGate(session.Rig.Host);
+        var pm4 = new ScenePm4();
+        session.Rig.DrawMesh(pm4, state, SceneDraws.Quad(0.5f, 1, 0, 0));
+        const uint chunkWords = 4096;
+        for (uint offset = 0; offset < DisplayBytes; offset += chunkWords * 4)
+        {
+            var address = session.Display + offset;
+            pm4.Packet(ScenePm4.OpWriteData, [1u << 8, (uint)address, (uint)(address >> 32), .. Enumerable.Repeat(written, (int)chunkWords)]);
+        }
+
+        Flip(pm4, 0, 1);
+        session.Rig.Submit(pm4);
+        var again = new ScenePm4();
+        Flip(again, 0, 2);
+        session.Rig.Submit(again);
+
+        var published = session.Target.Frames;
+        Assert.Equal(2, published.Count);
+        for (var frame = 0; frame < published.Count; frame++)
+        {
+            var bytes = published[frame].Bytes;
+            for (var texel = 0; texel < bytes.Length; texel += 4)
+            {
+                var value = BitConverter.ToUInt32(bytes, texel);
+                Assert.True(value == written,
+                    $"gpuLabels={gpuLabels} flip {frame} texel {texel / 4}: 0x{value:X8}, expected 0x{written:X8} (the write)");
+            }
+        }
+
+        Assert.Equal(0, gate.LandedAtDeadline);
+        Assert.Equal(0L, session.Rig.Host.TakeCompletionStoreOrderFailures());
+        Assert.Equal(0L, session.Rig.Host.TakeCompletionStoreEarlyUploads());
+    }
+
     private static void Fill(ScenePm4 pm4, ulong address, uint bytes, uint value) =>
         pm4.Packet(0x50, 2u << 29, value, 0u, (uint)address, (uint)(address >> 32), bytes);
 
     private static void Flip(ScenePm4 pm4, int index, long argument) =>
         pm4.Raw(PacketHeader.Make(6, PacketOpcode.Nop, PacketCustomCode.Flip),
             (uint)Handle, (uint)index, 1u, (uint)argument, (uint)((ulong)argument >> 32));
+
+    // The release-memory packet sceAgcDcbSetFlip records (AgcExports.Events.cs): end-of-pipe, label destination, data
+    // 1, interrupt context 0x08000000 | the flip id's low byte.
+    private static void RecordedFlip(ScenePm4 pm4, ulong id, ulong label) =>
+        pm4.Raw(PacketHeader.Make(8, PacketOpcode.ReleaseMemory),
+            0x06200504u, label == 0 ? 0x02010000u : 0x42010000u, (uint)label, (uint)(label >> 32),
+            label == 0 ? 0u : 1u, 0u, 0x08000000u | (uint)(id & 255));
 
     private Session? Open(bool asyncFlip)
     {
@@ -594,7 +808,10 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
             }
         }
 
-        public bool IsFlipPresentationPending(ulong requestId) => false;
+        // Whether a flip's presentation is still pending (a blank flip shows black only then).
+        public bool PresentationPending { get; set; }
+
+        public bool IsFlipPresentationPending(ulong requestId) => PresentationPending;
 
         public void MarkFlipPresented(ulong requestId)
         {
@@ -608,7 +825,76 @@ public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBas
         {
         }
 
-        public bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) => bufferIndex == -1;
+        public bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) => bufferIndex is -1 or -2;
+
+        // Where video-out keeps the display buffers' labels (VideoOutExports.TryGetAgcBufferLabel): one qword per buffer.
+        public const ulong LabelBase = 0x7000_0000;
+
+        private readonly Dictionary<ulong, (int Handle, int Index, int Mode, long Argument)> _recorded = [];
+        private readonly Dictionary<ulong, ulong> _releaseOrders = [];
+        private readonly List<(ulong Id, ulong Order, int Thread)> _released = [];
+        private ulong _order;
+
+        public List<(ulong Id, ulong Order, int Thread)> Released { get { lock (_gate) return [.. _released]; } }
+
+        // sceAgcDcbSetFlip in the guest process: a GPU-queued flip reserved before the packet is submitted.
+        public ulong ReserveRecorded(int handle, int index, int mode, long argument)
+        {
+            lock (_gate)
+            {
+                var id = ++_next;
+                _recorded.Add(id, (handle, index, mode, argument));
+                _pending.Add(id, (handle, index));
+                return id;
+            }
+        }
+
+        public ulong FindAgcFlip(uint context, ulong label)
+        {
+            lock (_gate)
+            {
+                foreach (var (id, flip) in _recorded)
+                {
+                    var expected = flip.Index < 0 ? 0 : LabelBase + (ulong)flip.Index * 8;
+                    if (!_releaseOrders.ContainsKey(id) && context == (0x08000000u | (uint)(id & 255)) && label == expected)
+                        return id;
+                }
+
+                return 0;
+            }
+        }
+
+        public bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info)
+        {
+            lock (_gate)
+            {
+                info = default;
+                if (!_recorded.TryGetValue(requestId, out var flip) || _releaseOrders.ContainsKey(requestId)) return false;
+                _releaseOrders.Add(requestId, ++_order);
+                _released.Add((requestId, _order, Environment.CurrentManagedThreadId));
+                info = new VideoOutExports.FlipRequestInfo(flip.Handle, flip.Index, flip.Mode, flip.Argument);
+                return true;
+            }
+        }
+
+        public ulong CurrentEopOrder { get { lock (_gate) return _order; } }
+
+        public bool IsAgcBufferSafe(int handle, int index, ulong before, ulong order)
+        {
+            lock (_gate)
+            {
+                foreach (var (id, slot) in _pending)
+                {
+                    if (slot != (handle, index)) continue;
+                    if (_recorded.ContainsKey(id)
+                        ? _releaseOrders.TryGetValue(id, out var released) && released <= order
+                        : id < before)
+                        return false;
+                }
+
+                return !_unpublished.Any(pair => pair.Key < before && pair.Value == (handle, index));
+            }
+        }
 
         public void ReportPresentedFrame()
         {

@@ -3,14 +3,15 @@
 
 using System.Buffers.Binary;
 using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
-// The fixed pipeline state packed into 167 bytes; two draws with equal bytes share a pipeline.
+// The fixed pipeline state packed into 168 bytes; two draws with equal bytes share a pipeline.
 public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParameters>
 {
-    public const int ByteSize = 167;
+    public const int ByteSize = 168;
     public const int ColorAttachmentCount = 8;
 
     private const int NegativeOneToOneOffset = 0;
@@ -18,6 +19,7 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     private const int TopologyOffset = 2;
     private const int PrimitiveRestartOffset = 6;
     private const int SamplesOffset = 7;
+    private const int ProvokingVertexLastOffset = SamplesOffset + 2;
     private const int SampleShadingOffset = 11;
     private const int WithDepthOffset = 12;
     private const int DepthBoundsTestOffset = 13;
@@ -41,6 +43,7 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     private const int BlendEnableOffset = 150;
     private const int BlendBypassOffset = 158;
     private const int AlphaToCoverageOffset = 166;
+    private const int PolygonModeOffset = 167;
 
     private readonly byte[] _bytes = new byte[ByteSize];
 
@@ -97,10 +100,19 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
 
     public bool NegativeOneToOne { get => GetBool(NegativeOneToOneOffset); set => SetBool(NegativeOneToOneOffset, value); }
     public bool DepthClipEnable { get => GetBool(DepthClipEnableOffset); set => SetBool(DepthClipEnableOffset, value); }
+    internal bool ProvokingVertexLast { get => GetBool(ProvokingVertexLastOffset); set => SetBool(ProvokingVertexLastOffset, value); }
+
+    // For a host outside this assembly (Metal rewrites the draw's vertex order). A method, not a property: the prewarm
+    // schema fingerprints list this type's properties, and the value is already recorded in Bytes.
+    public static bool ProvokingVertexLastOf(PipelineStaticParameters parameters) => parameters.ProvokingVertexLast;
     public GpuPrimitiveTopology Topology { get => (GpuPrimitiveTopology)GetUInt(TopologyOffset); set => SetUInt(TopologyOffset, (uint)value); }
     public bool PrimitiveRestartEnable { get => GetBool(PrimitiveRestartOffset); set => SetBool(PrimitiveRestartOffset, value); }
-    public uint Samples { get => GetUInt(SamplesOffset); set => SetUInt(SamplesOffset, value); }
+    // The sample count sits in the low byte of its word; the color attachments' count, when mixed with a larger depth
+    // count, sits in the next byte (0 otherwise). The third byte records the provoking vertex mode. Older lists read first.
+    public uint Samples { get => GetUInt(SamplesOffset) & 0xFF; set => SetUInt(SamplesOffset, (GetUInt(SamplesOffset) & ~0xFFu) | (value & 0xFF)); }
+    internal uint ColorSamples { get => (GetUInt(SamplesOffset) >> 8) & 0xFF; set => SetUInt(SamplesOffset, (GetUInt(SamplesOffset) & ~0xFF00u) | ((value & 0xFF) << 8)); }
     public bool SampleShadingEnable { get => GetBool(SampleShadingOffset); set => SetBool(SampleShadingOffset, value); }
+    public bool AlphaToCoverageEnable { get => GetBool(AlphaToCoverageOffset); set => SetBool(AlphaToCoverageOffset, value); }
     public bool WithDepth { get => GetBool(WithDepthOffset); set => SetBool(WithDepthOffset, value); }
     public bool DepthBoundsTestEnable { get => GetBool(DepthBoundsTestOffset); set => SetBool(DepthBoundsTestOffset, value); }
     public float DepthMinBounds { get => GetFloat(DepthMinBoundsOffset); set => SetFloat(DepthMinBoundsOffset, value); }
@@ -112,7 +124,9 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     public bool CullFront { get => GetBool(CullFrontOffset); set => SetBool(CullFrontOffset, value); }
     public bool CullBack { get => GetBool(CullBackOffset); set => SetBool(CullBackOffset, value); }
     public bool FrontFaceClockwise { get => GetBool(FaceOffset); set => SetBool(FaceOffset, value); }
-    public bool AlphaToCoverageEnable { get => GetBool(AlphaToCoverageOffset); set => SetBool(AlphaToCoverageOffset, value); }
+
+    // Fill is zero, so a zeroed key rasterizes solid like every pipeline did before the mode was tracked.
+    public GpuPolygonMode PolygonMode { get => (GpuPolygonMode)_bytes[PolygonModeOffset]; set => _bytes[PolygonModeOffset] = (byte)value; }
 
     public uint GetColorMask(int index) => GetUInt(ColorMaskOffset + index * 4);
     public void SetColorMask(int index, uint value) => SetUInt(ColorMaskOffset + index * 4, value);
@@ -130,6 +144,9 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     public void SetAlphaDestinationBlend(int index, byte value) => _bytes[AlphaDestinationBlendOffset + index] = value;
     public bool GetSeparateAlphaBlend(int index) => GetBool(SeparateAlphaBlendOffset + index);
     public void SetSeparateAlphaBlend(int index, bool value) => SetBool(SeparateAlphaBlendOffset + index, value);
+    internal bool BlendsAttachment(int index, GpuFormat format) =>
+        GetBlendEnable(index) && !GetBlendBypass(index) && !ViewFormatRules.IsIntegerFormat(format);
+
     public bool GetBlendEnable(int index) => GetBool(BlendEnableOffset + index);
     public void SetBlendEnable(int index, bool value) => SetBool(BlendEnableOffset + index, value);
     public bool GetBlendBypass(int index) => GetBool(BlendBypassOffset + index);

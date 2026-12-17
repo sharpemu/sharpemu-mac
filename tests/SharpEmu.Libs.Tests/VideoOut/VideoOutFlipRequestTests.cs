@@ -5,6 +5,9 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Tests.Gpu.GpuCommands;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Xunit;
@@ -32,6 +35,216 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         _context[CpuRegister.Rcx] = 0;
         _handle = VideoOutExports.VideoOutOpen(_context);
         Assert.True(_handle > 0);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void AgcWaitTracksOlderReleasesAndTheFlipKeepsItsRecordedRequest(int nextBuffer) =>
+        RunAgcWaitSequence(nextBuffer, check: null);
+
+    // The two-process split's GPU process answers the same waits from the holds the guest process publishes
+    // (AgcBufferStateTable): after every step of the sequence above the table agrees with the flip requests for every
+    // buffer and every pair of thresholds around the live ids and release orders.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public unsafe void ThePublishedBufferStateAnswersEveryAgcWaitAsTheFlipRequestsDo(int nextBuffer)
+    {
+        var memory = System.Runtime.InteropServices.NativeMemory.AlignedAlloc(AgcBufferStateTable.Bytes, 64);
+        try
+        {
+            System.Runtime.InteropServices.NativeMemory.Clear(memory, AgcBufferStateTable.Bytes);
+            var table = new AgcBufferStateTable(memory);
+            VideoOutExports.AttachAgcBufferState(table);
+            var checks = 0;
+            RunAgcWaitSequence(nextBuffer, () =>
+            {
+                checks++;
+                var nextId = VideoOutExports.NextFlipRequestId;
+                var order = VideoOutExports.CurrentEopOrder;
+                Assert.Equal(order, table.CurrentEopOrder);
+                ulong[] befores = [0, 1, nextId > 2 ? nextId - 2 : 0, nextId - 1, nextId, nextId + 1, ulong.MaxValue];
+                ulong[] orders = [0, 1, order > 0 ? order - 1 : 0, order, order + 1, ulong.MaxValue];
+                for (var index = 0; index < 16; index++)
+                {
+                    foreach (var before in befores)
+                    {
+                        foreach (var at in orders)
+                        {
+                            Assert.True(VideoOutExports.IsAgcBufferSafe(_handle, index, before, at) ==
+                                table.IsBufferSafe(_handle, index, before, at),
+                                $"step {checks}: buffer {index} before={before} order={at}");
+                        }
+                    }
+                }
+            });
+            Assert.True(checks >= 10);
+            _context[CpuRegister.Rdi] = unchecked((ulong)_handle);
+            _ = VideoOutExports.VideoOutClose(_context);
+            for (var index = 0; index < 16; index++)
+            {
+                Assert.True(table.IsBufferSafe(_handle, index, ulong.MaxValue, ulong.MaxValue));
+            }
+        }
+        finally
+        {
+            VideoOutExports.AttachAgcBufferState(null);
+            System.Runtime.InteropServices.NativeMemory.AlignedFree(memory);
+        }
+    }
+
+    private void RunAgcWaitSequence(int nextBuffer, Action? check)
+    {
+        // Register two slots without starting a window. Packet recording and playback use the guest entry points.
+        var ports = (System.Collections.IDictionary)typeof(VideoOutExports).GetField("_ports",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+        var port = ports[_handle]!;
+        var slots = (Array)port.GetType().GetProperty("BufferSlots")!.GetValue(port)!;
+        for (var index = 0; index < 2; index++)
+        {
+            var slot = slots.GetValue(index)!;
+            slot.GetType().GetProperty("GroupIndex")!.SetValue(slot, 0);
+        }
+
+        const ulong buffer = MemoryBase + 0x300, data = MemoryBase + 0x500;
+        uint[] Record(bool flip, int index = 0)
+        {
+            Assert.True(_context.TryWriteUInt64(buffer + 16, data));
+            Assert.True(_context.TryWriteUInt64(buffer + 24, data + 256));
+            _context[CpuRegister.Rdi] = buffer;
+            _context[CpuRegister.Rsi] = (uint)_handle;
+            _context[CpuRegister.Rdx] = unchecked((ulong)index);
+            _context[CpuRegister.Rcx] = 1;
+            _context[CpuRegister.R8] = 42;
+            if (flip) AgcExports.DcbSetFlip(_context);
+            else AgcExports.DcbWaitUntilSafeForRendering(_context);
+            Assert.True(_context.TryReadUInt64(buffer + 16, out var cursor));
+            if (_context[CpuRegister.Rax] == 0)
+            {
+                Assert.Equal(data, cursor);
+                return [];
+            }
+            Assert.Equal(data, _context[CpuRegister.Rax]);
+            Assert.Equal(data + (flip ? 256ul : 128ul), cursor);
+            var words = new uint[(cursor - data) / 4];
+            Assert.True(_memory.TryRead(data, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan())));
+            return words;
+        }
+
+        Assert.Empty(Record(false, 16));
+        Assert.Empty(Record(true, -3));
+        var firstWait = Record(false);
+        var flip = Record(true);
+        var stream = new StreamRunner();
+        var wait = new StreamRunner();
+        var first = VideoOutExports.NextFlipRequestId - 1;
+        Assert.Equal(SubmissionProgress.Complete, wait.Run(firstWait)); // A reservation without a release never holds it.
+        check?.Invoke();
+        Assert.Equal(0xc0064900u, flip[10]);
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(flip));
+        check?.Invoke();
+        Assert.Equal(first, Assert.Single(stream.Host.EndOfPipeWrites).FlipRequestId);
+        var label = flip[13] | ((ulong)flip[14] << 32);
+        Assert.True(_context.TryReadUInt64(label, out var busy));
+        Assert.Equal(1ul, busy);
+        Assert.Equal(SubmissionProgress.Blocked, wait.Run(Record(false)));
+        check?.Invoke();
+        var later = Record(true, nextBuffer);
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(later));
+        check?.Invoke();
+        VideoOutExports.CompleteFlip(first);
+        check?.Invoke();
+        Assert.Equal(SubmissionProgress.Blocked, wait.Run()); // Completion alone does not release the surface.
+        check?.Invoke();
+        VideoOutExports.MarkFlipPresented(first);
+        check?.Invoke();
+        Assert.Equal(SubmissionProgress.Complete, wait.Run()); // This wait only saw the first release.
+        check?.Invoke();
+        Assert.True(_context.TryReadUInt64(label, out busy));
+        Assert.Equal(nextBuffer == 0 ? 1ul : 0ul, busy);
+        Assert.Equal(SubmissionProgress.Blocked, wait.Run(Record(false, nextBuffer)));
+        check?.Invoke();
+        var latest = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
+        VideoOutExports.CompleteFlip(latest);
+        check?.Invoke();
+        Assert.Equal(SubmissionProgress.Blocked, wait.Run());
+        check?.Invoke();
+        VideoOutExports.MarkFlipPresented(latest);
+        check?.Invoke();
+        Assert.Equal(SubmissionProgress.Complete, wait.Run());
+        check?.Invoke();
+        Assert.Equal(SubmissionProgress.Complete, wait.Run(Record(false, -2)));
+        check?.Invoke();
+        var blankPacket = Record(true, -1);
+        stream.Host.FlipSlot = false;
+        Assert.Equal(SubmissionProgress.Blocked, stream.Run(blankPacket));
+        check?.Invoke();
+        stream.Host.FlipSlot = true;
+        Assert.Equal(SubmissionProgress.Complete, stream.Run());
+        check?.Invoke();
+        var blank = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
+        var accepted = stream.Host.EndOfPipeWrites.Count;
+        stream.Host.FlipSlot = false;
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(blankPacket));
+        check?.Invoke();
+        var replay = Assert.Single(stream.Host.EndOfPipeWrites.Skip(accepted));
+        Assert.Equal(EndOfPipeWriteKind.InterruptOnly, replay.Kind);
+        Assert.Equal(blankPacket[17] & 0xff, replay.ContextId);
+        VideoOutExports.CompleteFlip(blank);
+        check?.Invoke();
+        VideoOutExports.MarkFlipPresented(blank);
+        check?.Invoke();
+        Assert.True(_context.TryReadUInt64(label, out busy));
+        Assert.Equal(0ul, busy);
+    }
+
+    [Fact]
+    public void DeletedFlipEventCannotBeDeliveredByAnOlderRequest()
+    {
+        _context[CpuRegister.Rdi] = StatusAddress;
+        _context[CpuRegister.Rsi] = 0;
+        Assert.Equal(0, KernelEventQueueCompatExports.KernelCreateEqueue(_context));
+        Assert.True(_context.TryReadUInt64(StatusAddress, out var queue));
+        try
+        {
+            _context[CpuRegister.Rdi] = queue;
+            _context[CpuRegister.Rsi] = (ulong)_handle;
+            Assert.Equal(0, VideoOutExports.VideoOutAddFlipEvent(_context));
+            var delivered = Reserve(1);
+            VideoOutExports.CompleteFlip(delivered);
+            VideoOutExports.MarkFlipPresented(delivered);
+            var delayed = Reserve(2);
+            Assert.Equal(0, VideoOutExports.VideoOutDeleteFlipEvent(_context));
+            Assert.Equal(0, VideoOutExports.VideoOutAddFlipEvent(_context));
+            VideoOutExports.CompleteFlip(delayed);
+            VideoOutExports.MarkFlipPresented(delayed);
+            _context[CpuRegister.Rsi] = MemoryBase + 0x200;
+            _context[CpuRegister.Rdx] = 1;
+            _context[CpuRegister.Rcx] = MemoryBase + 0x300;
+            _context[CpuRegister.R8] = MemoryBase + 0x400;
+            Assert.NotEqual(0, KernelEventQueueCompatExports.KernelWaitEqueue(_context));
+            var fresh = Reserve(3);
+            VideoOutExports.CompleteFlip(fresh);
+            VideoOutExports.MarkFlipPresented(fresh);
+            Assert.Equal(0, KernelEventQueueCompatExports.KernelWaitEqueue(_context));
+        }
+        finally
+        {
+            _context[CpuRegister.Rdi] = queue;
+            KernelEventQueueCompatExports.KernelDeleteEqueue(_context);
+        }
+    }
+
+    [Fact]
+    public void MainPortHasNoFlipMaster()
+    {
+        _context[CpuRegister.Rdi] = (ulong)_handle;
+        _context[CpuRegister.Rsi] = ulong.MaxValue;
+        Assert.Equal(unchecked((int)0x8029000B), VideoOutExports.VideoOutSetFlipMaster(_context));
+        Assert.Equal(unchecked((int)0x8029001C), VideoOutExports.VideoOutClearFlipMaster(_context));
+        _context[CpuRegister.Rdi] = ulong.MaxValue;
+        Assert.Equal(unchecked((int)0x8029000B), VideoOutExports.VideoOutClearFlipMaster(_context));
     }
 
     public void Dispose()
@@ -184,6 +397,29 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         VideoOutExports.MarkFlipPresented(request);
     }
 
+    [Fact]
+    public void CompletingAnOlderFlipReportsItsOwnSubmissionTimestamp()
+    {
+        ulong ReadSubmissionTimestamp()
+        {
+            _ = FlipCount();
+            Assert.True(_context.TryReadUInt64(StatusAddress + 0x40, out var time));
+            return time;
+        }
+
+        var first = Reserve(1);
+        var firstTime = ReadSubmissionTimestamp();
+        var second = Reserve(2);
+        var secondTime = ReadSubmissionTimestamp();
+        Assert.True(secondTime > firstTime);
+        VideoOutExports.CompleteFlip(first);
+        Assert.Equal(firstTime, ReadSubmissionTimestamp());
+        VideoOutExports.MarkFlipPresented(first);
+        VideoOutExports.CompleteFlip(second);
+        Assert.Equal(secondTime, ReadSubmissionTimestamp());
+        VideoOutExports.MarkFlipPresented(second);
+    }
+
     private ulong Reserve(long flipArg)
     {
         Assert.Equal(0, VideoOutExports.TryReserveFlipRequest(_handle, -1, 0, flipArg, gpuQueued: true, out var requestId));
@@ -305,7 +541,7 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         Assert.True(BinaryPrimitives.ReadUInt64LittleEndian(status) >= 1);
         var processCounter = BinaryPrimitives.ReadUInt64LittleEndian(status[0x18..]);
         Assert.NotEqual(0UL, processCounter);
-        Assert.Equal((ulong)((UInt128)processCounter * 1_000_000 / (ulong)Stopwatch.Frequency),
+        Assert.Equal((ulong)((UInt128)processCounter * 1_000_000 / KernelRuntimeCompatExports.TscFrequency),
             BinaryPrimitives.ReadUInt64LittleEndian(status[0x08..]));
         Assert.NotEqual(0UL, BinaryPrimitives.ReadUInt64LittleEndian(status[0x10..]));
     }
@@ -607,6 +843,65 @@ public sealed class VideoOutFlipRequestTests : IDisposable
     }
 
     [Fact]
+    public void RecordedFlipsKeepDistinctReleaseTokensAcrossWrap()
+    {
+        uint[] RecordFlip(int index)
+        {
+            const ulong buffer = MemoryBase + 0x300, data = MemoryBase + 0x500;
+            Assert.True(_context.TryWriteUInt64(buffer + 16, data));
+            Assert.True(_context.TryWriteUInt64(buffer + 24, data + 256));
+            _context[CpuRegister.Rdi] = buffer;
+            _context[CpuRegister.Rsi] = (uint)_handle;
+            _context[CpuRegister.Rdx] = unchecked((ulong)index);
+            _context[CpuRegister.Rcx] = 1;
+            AgcExports.DcbSetFlip(_context);
+            Assert.Equal(data, _context[CpuRegister.Rax]);
+            var words = new uint[64];
+            Assert.True(_memory.TryRead(data, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan())));
+            return words;
+        }
+
+        var stream = new StreamRunner();
+        var older = RecordFlip(-1);
+        var olderId = VideoOutExports.NextFlipRequestId - 1;
+        for (var i = 0; i < 255; i++)
+        {
+            Assert.Equal(SubmissionProgress.Complete, stream.Run(RecordFlip(-1)));
+            var request = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
+            VideoOutExports.CompleteFlip(request);
+            VideoOutExports.MarkFlipPresented(request);
+        }
+
+        var newer = RecordFlip(-2); // Both special indices have label zero.
+        var newerId = VideoOutExports.NextFlipRequestId - 1;
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(newer));
+        Assert.Equal(newerId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(older));
+        Assert.Equal(olderId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
+    }
+
+    [Fact]
+    public void AnAsyncCommandBufferFlipRecordsTheDrawBufferPacketsAndSubmitsTheFlip()
+    {
+        const ulong buffer = MemoryBase + 0x300, data = MemoryBase + 0x500;
+        Assert.True(_context.TryWriteUInt64(buffer + 16, data));
+        Assert.True(_context.TryWriteUInt64(buffer + 24, data + 256));
+        _context[CpuRegister.Rdi] = buffer;
+        _context[CpuRegister.Rsi] = (uint)_handle;
+        _context[CpuRegister.Rdx] = unchecked((ulong)-1);
+        _context[CpuRegister.Rcx] = 1;
+        AgcExports.AcbSetFlip(_context);
+        Assert.Equal(data, _context[CpuRegister.Rax]);
+        var requestId = VideoOutExports.NextFlipRequestId - 1;
+        var words = new uint[64];
+        Assert.True(_memory.TryRead(data, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan())));
+
+        var stream = new StreamRunner();
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(words));
+        Assert.Equal(requestId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
+    }
+
+    [Fact]
     public void AbandonedReservationDoesNotPublishCompletion()
     {
         var before = FlipCount();
@@ -686,5 +981,37 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         VideoOutExports.CompleteFlipOnGpu(request);
         Assert.NotEqual(long.MaxValue, VideoOutExports.NextFlipPresentTimestamp(request, Stopwatch.GetTimestamp()));
         VideoOutExports.MarkFlipPresented(request);
+    }
+
+    // The writer is the guest process's managed code: the scheduler or a GC may stop it inside a write for far longer
+    // than a spin. The GPU process's reader waits that out, and refuses only a write that never ends.
+    [Fact]
+    public unsafe void AnAgcStateReaderWaitsOutAStalledWriteAndRefusesOneThatNeverEnds()
+    {
+        var memory = (long*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)AgcBufferStateTable.Bytes, 8);
+        try
+        {
+            System.Runtime.InteropServices.NativeMemory.Clear(memory, (nuint)AgcBufferStateTable.Bytes);
+            var table = new AgcBufferStateTable(memory);
+            table.PublishEopOrder(5);
+            var sequence = Volatile.Read(ref memory[0]);
+            Volatile.Write(ref memory[0], sequence + 1);
+            var finisher = Task.Run(() =>
+            {
+                Thread.Sleep(200);
+                Volatile.Write(ref memory[0], sequence + 2);
+            });
+            Assert.Equal(5UL, table.CurrentEopOrder);
+            finisher.Wait();
+
+            var stuck = new AgcBufferStateTable(memory, giveUpMilliseconds: 50);
+            Volatile.Write(ref memory[0], sequence + 3);
+            Assert.Throws<InvalidOperationException>(() => stuck.CurrentEopOrder);
+            Assert.Throws<InvalidOperationException>(() => stuck.IsBufferSafe(1, 0, 0, 0));
+        }
+        finally
+        {
+            System.Runtime.InteropServices.NativeMemory.AlignedFree(memory);
+        }
     }
 }

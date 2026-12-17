@@ -125,14 +125,11 @@ public sealed class NativeRangeDecisionTests
             Assert.False(GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17));
         // A per-call allocation shows in every round; a collection started by a parallel test charges the
         // thread's unused allocation context (5968 bytes seen on CI) to one round at most.
-        var allocated = long.MaxValue;
-        for (var round = 0; round < 5 && allocated != 0; round++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            var before = GC.GetAllocatedBytesForCurrentThread();
             for (var index = 0; index < 1000; index++)
                 _ = GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17);
-            allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
-        }
+        });
         Assert.Equal(0L, allocated);
         fixture.SetBuffer(fixture.Buffer);
         for (var index = 0; index < 100; index++)
@@ -146,11 +143,17 @@ public sealed class NativeRangeDecisionTests
         using var fixture = new Fixture(true, new Range(0x8120, 16, 0));
         for (var index = 0; index < 10; index++)
             _ = GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < 30; index++)
-            _ = GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17);
-        Assert.Equal(before, GC.GetAllocatedBytesForCurrentThread());
-        Assert.Equal(80, fixture.Decisions.Length);
+        // The recorder's buffer holds 128 records, so each round makes few calls and the rounds together stay at the
+        // original 30 (two decisions per call), which keeps every decision unexpired and nothing dropped.
+        var calls = 0;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var index = 0; index < 6; index++)
+                _ = GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17);
+            calls += 6;
+        });
+        Assert.Equal(0L, allocated);
+        Assert.Equal(2 * (10 + calls), fixture.Decisions.Length);
         Assert.Equal(0L, Value<long>(fixture.Buffer, "Dropped"));
     }
 

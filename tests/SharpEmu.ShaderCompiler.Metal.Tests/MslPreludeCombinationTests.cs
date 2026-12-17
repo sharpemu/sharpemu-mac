@@ -25,6 +25,13 @@ public sealed class MslPreludeCombinationTests(ITestOutputHelper output)
                 continue;
             }
 
+            // The format prelude carries the normalized conversions, so with a format flag the flag adds no text.
+            if ((preludes & Gen5MslPreludes.NormalizedConversions) != 0 &&
+                (preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch)) != 0)
+            {
+                continue;
+            }
+
             yield return [bits];
         }
     }

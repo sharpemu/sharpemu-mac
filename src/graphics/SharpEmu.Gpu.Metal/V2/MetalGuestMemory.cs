@@ -155,7 +155,8 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
 
     private const string DemonsSoulsTitleId = "PPSA01342";
 
-    private static readonly bool StageEverything = string.Equals(
+    // Settable for tests (a written binding's held/in-place choice under it); otherwise only the environment sets it.
+    internal static bool StageEverything { get; set; } = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_STAGE_ALL"), "1", StringComparison.Ordinal);
 
     private static readonly nuint HazardTrackingMode =
@@ -1658,6 +1659,18 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         }
 
         return new MetalGuestRange(ring.Buffer, offset, size, ring.GpuAddress + offset);
+    }
+
+    /// <summary>
+    /// Test seam: every ring as if its cursor had reached the end, so the next reservation recycles a ring the GPU is
+    /// done with (the wrap a busy frame reaches). On the recording thread.
+    /// </summary>
+    internal void FillRingsForTest()
+    {
+        foreach (var ring in _rings)
+        {
+            ring.Cursor = ring.Size;
+        }
     }
 
     private RingBuffer Reserve(ulong size, ulong alignment, out ulong offset)

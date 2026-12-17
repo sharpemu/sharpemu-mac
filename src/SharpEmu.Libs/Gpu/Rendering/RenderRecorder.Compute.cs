@@ -146,13 +146,28 @@ internal sealed partial class RenderRecorder
         var input = computeProgram.Input;
         var program = input.Stage.Program!;
         var shader = record.ShaderAddress;
+        if (DiagnosticComputeSkip.Matches(program.Hash, input.Stage.ShaderBase))
+        {
+            _host.ResetBindings();
+            return;
+        }
+
         if (record.IndirectArgumentsAddress == 0 && !record.Retried)
         {
+            if (_host.OwesStoresBeforePreparation && !record.WritesFetchedArguments)
+            {
+                LandOwedStoresBeforeConsume(record);
+            }
+
             bool consumed;
             DispatchEffectKind effect;
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DispatchConsume))
             {
-                consumed = TryConsume(record, program, out var disposition, out effect);
+                // A dispatch that writes its fetched indirect arguments back is never consumed: the host stand-ins write
+                // nothing there.
+                string? disposition = null;
+                effect = DispatchEffectKind.Unknown;
+                consumed = !record.WritesFetchedArguments && TryConsume(record, program, out disposition, out effect);
                 if (consumed)
                 {
                     RenderExecutor.TraceFrameDispatch(_host, disposition!, shader, program.Hash, record.GroupsX, record.GroupsY, record.GroupsZ, 0);
@@ -196,11 +211,24 @@ internal sealed partial class RenderRecorder
             _host.AwaitProgramsBeforePreparation(computeProgram.Program, default);
         }
 
+        // A suspended dispatch reaches these again when it runs: the host calls must take a repeat.
+        NoteWholeWrites(record);
         ReleaseFragmentWrites();
         _host.EndRendering("dispatch");
+        if (record.MaskedHtileClear is { } pendingHtile)
+            _host.PrepareMaskedHtileDepthClear(pendingHtile.Address, pendingHtile.Size);
         if (program.UsesDeviceAddresses)
         {
             _host.BeforeDeviceAddressPreparation([input.Stage]);
+        }
+
+        if (_host.OwesStoresBeforePreparation)
+        {
+            // The indirect arguments, 3 dwords as the host reads them, and the stage's resources.
+            ReadOnlySpan<(ulong, ulong)> arguments = record.IndirectArgumentsAddress != 0
+                ? [(record.IndirectArgumentsAddress, 3 * sizeof(uint))]
+                : [];
+            _host.LandOwedStoresBeforePreparation([input.Stage], arguments);
         }
 
         using (_host.BeginPreparation())
@@ -239,6 +267,9 @@ internal sealed partial class RenderRecorder
                         while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
                         {
                             using var waitScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ComputePipelineWait);
+                            // The stream waits for a pipeline build: the guest clock stands still (GuestClockHold), and
+                            // the draw waits for a host compile (HostCompileStall).
+                            using var clockHold = SharpEmu.HLE.GuestClockHold.Scope.Begin();
                             using var stall = HostCompileStall.Shared.Begin();
                             var completion = _pipelines.GetComputePipelineCompletion(computeProgram.Program);
                             if (completion is null)
@@ -263,6 +294,12 @@ internal sealed partial class RenderRecorder
             }
         }
 
+        if (record.BoundedCopy is { } wordCopy)
+            _host.NoteGpuWordCopy(wordCopy.Destination, wordCopy.Words * sizeof(uint));
+
+        if (record.MaskedHtileClear is { } htile)
+            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth);
+
         _host.ResetBindings();
     }
 
@@ -270,12 +307,12 @@ internal sealed partial class RenderRecorder
         in PipelineHandle pipeline)
     {
         _dispatchReplayValid = false;
+        _host.TraceComputeInputs(input.Stage, record.IndirectArgumentsAddress, record.GroupsX, record.GroupsY, record.GroupsZ);
         {
             // The indirect arguments are registered before the resources bind, so acquiring them merges no owner the
             // dispatch already bound.
-            using var arguments = record.IndirectArgumentsAddress != 0
-                ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress)
-                : null;
+            using var arguments = record.FetchedArguments is { } fetched ? _host.PrepareFetchedDispatchArguments(fetched)
+                : record.IndirectArgumentsAddress != 0 ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress) : null;
             var bindings = PrepareBindings(input.Stage);
             if (program.UsesDeviceAddresses)
             {
@@ -499,8 +536,64 @@ internal sealed partial class RenderRecorder
         return true;
     }
 
+    // A compute fill or copy the host did not take runs as a dispatch that writes every dword of its range. The images inside the
+    // range take the written bytes, those with GPU writes of their own too, which a raw binding alone leaves them.
+    private void NoteWholeWrites(ResolvedDispatch record)
+    {
+        if (record.BoundedFill is { } fill)
+        {
+            _host.NoteWholeWrite(fill.Address, fill.Size);
+        }
+
+        if (record.BoundedCopy is { } copy)
+        {
+            _host.NoteWholeWrite(copy.Destination, copy.Words * sizeof(uint));
+        }
+    }
+
     // The host consumers, in the order the dispatch is offered to them. disposition names the one
     // that took it, for the frame trace.
+    // A host stand-in below reads or writes these ranges in the dispatch's place, before the dispatch's own pass over its
+    // resources (LandOwedStoresBeforePreparation further down), and the dispatch is then gone. So a store the host still
+    // owes into them lands first, as for any reader recorded after it: a copy's source (the host copies the texture, or
+    // compares or reads the words on the CPU), and every destination, whose host-made result the store would otherwise
+    // overwrite when it lands (the copy, fill or clear came after it). The ranges are the candidates' own, which a
+    // pointer-sourced copy can take from outside the stage's buffers.
+    private void LandOwedStoresBeforeConsume(ResolvedDispatch record)
+    {
+        var ranges = new List<(ulong Address, ulong Size)>(4);
+        foreach (ref readonly var probe in record.MetadataClear)
+        {
+            ranges.Add((probe.Address, probe.Bytes));
+        }
+
+        if (record.ConstantFill is { } fill)
+        {
+            ranges.Add((fill.Address, fill.Size));
+        }
+
+        if (record.BoundedFill is { } bounded)
+        {
+            ranges.Add((bounded.Address, bounded.Size));
+        }
+
+        if (record.BoundedCopy is { } copy && copy.Words <= ulong.MaxValue / sizeof(uint))
+        {
+            ranges.Add((copy.Destination, copy.Words * sizeof(uint)));
+            ranges.Add((copy.Source, Math.Min(copy.Modulus, copy.Words) * sizeof(uint)));
+        }
+
+        if (record.ImageClear is { } clear)
+        {
+            ranges.Add((clear.Descriptor.Address, clear.Size));
+        }
+
+        if (ranges.Count != 0)
+        {
+            _host.LandOwedStoresBeforePreparation([], System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges));
+        }
+    }
+
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program, out string? disposition, out DispatchEffectKind effect)
     {
         disposition = null;

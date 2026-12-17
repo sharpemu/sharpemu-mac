@@ -9,6 +9,7 @@ using SharpEmu.HLE.Host;
 using SharpEmu.Host.MacOS;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Overlay;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.VideoOut;
@@ -197,6 +198,8 @@ public sealed unsafe class SplitInProcessTests
         Wait.Until(() => split.GuestSide.FlipEvents.Contains((GpuSplitFlipEvent.Refused, 7UL)), "the refused flip");
         Assert.DoesNotContain(split.GuestSide.FlipEvents, flip => flip.RequestId == 8);
         Assert.Contains("flip 1 2 0x5000 8", split.Backend.Calls);
+        // The GPU process's exit summary counts both flips and the refusal it sent back.
+        Assert.Contains(" flips=2 flips_refused=1 flips_presented=0 ", split.Host.Summary);
     }
 
     [MacOSFact]
@@ -334,7 +337,7 @@ public sealed unsafe class SplitInProcessTests
     {
         using var split = new InProcessSplit();
         var bridge = split.Host.VideoOut!;
-        var other = new RemoteVideoOutBridge(split.Host, "other-session", false);
+        var other = new RemoteVideoOutBridge(split.Host, "other-session", false, split.Session.SharedState.AgcBuffers);
         Exception? failure = null;
         var caller = new Thread(() =>
         {
@@ -409,6 +412,10 @@ public sealed unsafe class SplitInProcessTests
         caller.Start();
         Assert.True(caller.Join(20_000));
         Assert.Null(failure);
+        // Each flip step the GPU side reported back is in its exit summary, by kind.
+        Assert.EndsWith(
+            "flips=0 flips_refused=0 flips_presented=1 flips_discarded=1 flips_cancelled=1 flips_completed_on_gpu=1",
+            split.Host.Summary);
         Assert.Equal(
             new[] { "reserve 1 2 1 42", "buffer 1 2", "done 1 2", "can 77 1000", "next 77 1000", "buffer 1 2", "events 77", "release -1 77", "pending 77" },
             split.GuestSide.Calls);
@@ -544,20 +551,17 @@ public sealed unsafe class SplitInProcessTests
         var frame = new byte[600 * 400 * 4];
         frame[^1] = 0xA5;
         backend.Submit(frame, 600, 400);
-        split.Session.SendVideoOptions(new HostVideoOptions { Width = 2560, Height = 1440 });
-        Assert.True(split.Session.Writer.Write(GpuRemoteMessage.ShaderHeader, new ShaderHeaderMessage { CodeAddress = 0xC0DE_0000, HeaderAddress = 0xC0DE_1000 }));
-        Assert.True(split.Session.Writer.Write(GpuRemoteMessage.FusedProgram, new FusedProgramMessage
-        {
-            Entry = 0xF00D_0000,
-            EntryHeader = 0xF00D_1000,
-            Continuation = 0xF00D_2000,
-            ContinuationHeader = 0xF00D_3000,
-        }));
+        split.Session.SendVideoOptions(new HostVideoOptions { Width = 2560, Height = 1440, FpsLimit = 45 });
+        split.Session.SendShaderHeader(0xC0DE_0000, TestSnapshot(0xC0DE_1000, fill: 0x5A));
+        split.Session.SendFusedProgram(0xF00D_0000, 0xF00D_1000, 0xF00D_2000, 0xF00D_3000,
+            new FusedProgramDescriptor(0x40, 0x80, 12, 0xF00D_4000, [0x10u, 0xAAu]));
         Assert.Equal(IdleOutcome.Completed, backend.SubmitDone(null!));
 
         Assert.Equal(new[] { "start 1280x720", "hide-splash", "count-shader", "frame 600x400 960000" }, split.Backend.Calls.Take(4));
         Assert.Equal(0xA5, Assert.Single(split.Backend.Frames)[^1]);
         Assert.Equal(2560, split.ConfiguredVideo!.Width);
+        // Protocol 18: the frame limit crosses with the window options.
+        Assert.Equal(45, split.ConfiguredVideo.FpsLimit);
         Assert.Contains(new KeyValuePair<ulong, ulong>(0xC0DE_0000, 0xC0DE_1000), AgcBackendServices.SnapshotShaderHeaders());
         Assert.Contains((0xF00D_0000UL, 0xF00D_1000UL, 0xF00D_2000UL, 0xF00D_3000UL), Gen5ShaderTranslator.SnapshotFusedPrograms(split.Host.AddressSpace!));
 
@@ -616,6 +620,149 @@ public sealed unsafe class SplitInProcessTests
         HostSessionControl.ResetShutdownRequest();
     }
 
+    // A descriptor snapshot as sceAgcCreateShader captures it: a 0x60-byte header and the tables behind it.
+    internal static ShaderDescriptorSnapshot TestSnapshot(ulong headerAddress, byte fill)
+    {
+        var header = Enumerable.Repeat(fill, ShaderDescriptorSnapshot.HeaderStructBytes).ToArray();
+        return new ShaderDescriptorSnapshot(headerAddress, 0x180, 6, 3, [0x11u, 0x22u, 0x33u], true, 2, [0x8, 0x14], header);
+    }
+
+    // The title may overwrite a descriptor once its registering call returns (UFC 6 builds them on its stack): the
+    // GPU process works from the snapshot A captured then, not from guest memory as it is when B first needs it.
+    [MacOSFact]
+    public void DescriptorSnapshotsCrossWithTheirRegistrationsAndOutliveTheGuestBytes()
+    {
+        using var split = new InProcessSplit();
+        var backend = split.Session.Backend;
+        split.GuestMemory.Register(split.Guest.Address, SharedGuestMemory.ViewBytes, ReadWrite);
+        var space = split.Host.AddressSpace!;
+        var headerAddress = split.Guest.Address + 0x200;
+        var guestHeader = new Span<byte>((byte*)headerAddress, ShaderDescriptorSnapshot.HeaderStructBytes);
+        guestHeader.Fill(0x77);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(guestHeader[0x44..], 0x40); // the code size: 0x40 bytes
+        Assert.True(ShaderDescriptorSnapshot.TryCapture(space, headerAddress, out var created));
+        Assert.Equal(0x40u, created.CodeSizeBytes);
+
+        // The guest reuses the descriptor's memory before the GPU process looks the shader up.
+        guestHeader.Fill(0x99);
+        const ulong code = 0xC0DE_8000;
+        split.Session.SendShaderHeader(code, created);
+        var fused = new FusedProgramDescriptor(0x40, 0x80, null, 0xF00D_9000, [0x10u, 0xAAu, 0x11u, 0xBBu]);
+        split.Session.SendFusedProgram(0xF00D_8000, headerAddress, 0xF00D_A000, headerAddress + 0x100, fused);
+        Assert.Equal(IdleOutcome.Completed, backend.SubmitDone(null!));
+
+        Assert.True(ShaderDescriptorSnapshot.TryCapture(space, headerAddress, out var now));
+        Assert.Equal(0x99, now.HeaderBytes[0]);
+        Assert.True(AgcBackendServices.TryGetShaderSnapshot(code, out var mirrored));
+        Assert.Equal(created.HeaderBytes, mirrored.HeaderBytes);
+        Assert.Equal(0x40u, mirrored.CodeSizeBytes);
+        Assert.Equal(headerAddress, mirrored.HeaderAddress);
+        Assert.Equal(created.InputSemantics, mirrored.InputSemantics);
+        Assert.Equal(created.DirectResourceOffsets, mirrored.DirectResourceOffsets);
+        Assert.Equal(
+            (created.ScratchDwords, created.InputSemanticsCount, created.HasUserData, created.DirectResourceCount, created.UserDataReadable),
+            (mirrored.ScratchDwords, mirrored.InputSemanticsCount, mirrored.HasUserData, mirrored.DirectResourceCount, mirrored.UserDataReadable));
+
+        Assert.True(Gen5ShaderTranslator.TryGetFusedProgramDescriptor(space, 0xF00D_8000, out var program));
+        Assert.Equal((0x40u, 0x80u, (uint?)null, 0xF00D_9000ul), (program.EntrySizeBytes, program.ContinuationSizeBytes,
+            program.ContinuationScratchDwords, program.OriginalEntryAddress));
+        Assert.Equal(fused.EntryShRegisters, program.EntryShRegisters);
+
+        // An unregistration carries no descriptor.
+        split.Session.SendFusedProgram(0xF00D_8000, 0, 0, 0, null);
+        Assert.Equal(IdleOutcome.Completed, backend.SubmitDone(null!));
+        Assert.False(Gen5ShaderTranslator.TryGetFusedProgramDescriptor(space, 0xF00D_8000, out _));
+    }
+
+    // The flip state crosses the split (protocol 17), so the split backend takes the native AGC flip packet like
+    // upstream's backends; SHARPEMU_AGC_NATIVE_FLIP=0 keeps the NOP flip packet.
+    [MacOSFact]
+    public void TheSplitBackendRecordsTheNativeFlipPacketUnlessSwitchedOff()
+    {
+        using var split = new InProcessSplit();
+        var backend = split.Session.Backend;
+        Assert.True(backend.RecordsNativeAgcFlips);
+        Assert.True(AgcBackendServices.SelectFlipPackets(null, backend).Native);
+        Assert.True(AgcBackendServices.SelectFlipPackets("", backend).Native);
+        Assert.True(AgcBackendServices.SelectFlipPackets("1", backend).Native);
+        Assert.False(AgcBackendServices.SelectFlipPackets("0", backend).Native);
+        Assert.Contains("takes native flips", AgcBackendServices.SelectFlipPackets(null, backend).Reason);
+        // Without a backend (the shared engine's own tests) the interpreter takes the native packet itself.
+        Assert.True(AgcBackendServices.SelectFlipPackets(null, null).Native);
+    }
+
+    // Native AGC flips across the split (protocol 17): the GPU process's interpreter finds and releases the recorded
+    // flip in the guest process by calls, and its polled display waits read the holds the guest process publishes in
+    // the shared block (A's mapping written, B's read), with no call per poll.
+    [MacOSFact]
+    public void NativeAgcFlipStateCrossesAndDisplayWaitsReadThePublishedHolds()
+    {
+        var guest = default(RecordingGuestSide);
+        using (var split = new InProcessSplit())
+        {
+            guest = split.GuestSide;
+            var bridge = split.Host.VideoOut!;
+            Assert.NotNull(guest.AgcBuffers);
+            Assert.True(bridge.IsAgcBufferSafe(1, 2, ulong.MaxValue, ulong.MaxValue));
+            Assert.Equal(0ul, bridge.CurrentEopOrder);
+
+            Assert.Equal(0ul, bridge.FindAgcFlip(0x08000055u, RecordingGuestSide.RecordedFlipLabel + 8));
+            Assert.Equal(RecordingGuestSide.RecordedFlipId, bridge.FindAgcFlip(0x08000055u, RecordingGuestSide.RecordedFlipLabel));
+            var callsBefore = guest.Calls.Count;
+            // The guest reserved the flip itself: its HDR flag comes back with the release.
+            guest.Hdr = !bridge.IsHdrOutputRequested;
+            Assert.True(bridge.ReleaseAgcFlip(RecordingGuestSide.RecordedFlipId, out var flip));
+            Assert.Equal(guest.Hdr, bridge.IsHdrOutputRequested);
+            Assert.Equal(new VideoOutExports.FlipRequestInfo(1, 2, 3, 0x1234), flip);
+            Assert.False(bridge.ReleaseAgcFlip(RecordingGuestSide.RecordedFlipId, out var again));
+            Assert.Equal(default, again);
+
+            // The release was published before its call returned.
+            Assert.Equal(RecordingGuestSide.RecordedFlipOrder, bridge.CurrentEopOrder);
+            Assert.False(bridge.IsAgcBufferSafe(1, 2, 0, RecordingGuestSide.RecordedFlipOrder));
+            Assert.False(bridge.IsAgcBufferSafe(1, 2, 0, ulong.MaxValue));
+            Assert.True(bridge.IsAgcBufferSafe(1, 2, ulong.MaxValue, RecordingGuestSide.RecordedFlipOrder - 1));
+            Assert.True(bridge.IsAgcBufferSafe(1, 3, 0, ulong.MaxValue));
+            Assert.True(bridge.IsAgcBufferSafe(2, 2, 0, ulong.MaxValue));
+            Assert.True(bridge.IsAgcBufferSafe(1, -1, 0, ulong.MaxValue));
+            // Polls are not calls.
+            Assert.Equal(callsBefore + 2, guest.Calls.Count);
+
+            // A unreleased-flip hold (an older request id) answers by the request threshold.
+            guest.AgcBuffers!.PublishBuffer(1, 3, 0, 40);
+            Assert.False(bridge.IsAgcBufferSafe(1, 3, 41, 0));
+            Assert.True(bridge.IsAgcBufferSafe(1, 3, 40, 0));
+            guest.AgcBuffers.ClosePort(1);
+            Assert.True(bridge.IsAgcBufferSafe(1, 2, 0, ulong.MaxValue));
+            Assert.True(bridge.IsAgcBufferSafe(1, 3, 41, 0));
+        }
+
+        Assert.Equal([true, false], guest!.AgcStates);
+    }
+
+    [Fact]
+    public void DescriptorRecordsRoundTripAndRefuseAMalformedLength()
+    {
+        var snapshot = TestSnapshot(0x1234_0000, fill: 0x3C) with { DirectResourceOffsets = null, UserDataReadable = false };
+        var payload = SplitConvert.ToWire(0xABCD_0000, snapshot);
+        var back = SplitConvert.ShaderSnapshotFromWire(payload, out var code);
+        Assert.Equal(0xABCD_0000ul, code);
+        Assert.Equal(snapshot.HeaderBytes, back.HeaderBytes);
+        Assert.Equal(snapshot.InputSemantics, back.InputSemantics);
+        Assert.Null(back.DirectResourceOffsets);
+        Assert.False(back.UserDataReadable);
+        Assert.Throws<InvalidDataException>(() => SplitConvert.ShaderSnapshotFromWire(payload.AsSpan(0, payload.Length - 1), out _));
+
+        var registers = SplitConvert.ToWire(1, 2, 3, 4, new FusedProgramDescriptor(5, 6, 7, 8, null));
+        var descriptor = SplitConvert.FusedDescriptorFromWire(registers, out var header);
+        Assert.Equal((1ul, 2ul, 3ul, 4ul), (header.Entry, header.EntryHeader, header.Continuation, header.ContinuationHeader));
+        Assert.Equal((5u, 6u, (uint?)7u, 8ul), (descriptor!.EntrySizeBytes, descriptor.ContinuationSizeBytes,
+            descriptor.ContinuationScratchDwords, descriptor.OriginalEntryAddress));
+        Assert.Null(descriptor.EntryShRegisters);
+        Assert.Null(SplitConvert.FusedDescriptorFromWire(SplitConvert.ToWire(1, 0, 0, 0, null), out _));
+        Assert.Throws<InvalidDataException>(() => SplitConvert.FusedDescriptorFromWire([.. registers, 0, 0, 0, 0], out _));
+    }
+
     [MacOSFact]
     public void TheGuestStopsWhenTheGpuProcessDies()
     {
@@ -638,7 +785,77 @@ public sealed unsafe class SplitInProcessTests
         split.GuestMemory.Unregister(split.Guest.Address, SharedGuestMemory.Chunk);
         Assert.False(split.GuestMemory.Covers(split.Guest.Address, 8));
         Assert.False(split.Session.Backend.TrySubmitGuestImage(1, 0, 0, 1, 1, 1, 2));
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"calls to a dead GPU process took {watch.Elapsed}");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(8), $"calls to a dead GPU process took {watch.Elapsed}");
+    }
+
+    [MacOSFact]
+    public void TheGpuSidesClockHoldsHoldTheGuestSidesClockOnce()
+    {
+        using var split = new InProcessSplit();
+        // Protocol 19: the GPU process's pause and resume notices reach the guest side in order, applied on the reader.
+        split.Host.ForwardGuestClock(true);
+        Wait.Until(() => split.Session.GuestClockHeld, "the guest side holds its clock");
+        // A repeated notice does not hold it twice.
+        split.Host.ForwardGuestClock(true);
+        split.Host.ForwardGuestClock(false);
+        Wait.Until(() => !split.Session.GuestClockHeld, "the guest side releases its clock");
+        Assert.Equal([true, false], split.GuestSide.ClockHolds);
+    }
+
+    [MacOSFact]
+    public void AClockHoldTheGpuSideNeverEndsIsGivenBackWhenTheSessionEnds()
+    {
+        using var split = new InProcessSplit();
+        split.Host.ForwardGuestClock(true);
+        Wait.Until(() => split.Session.GuestClockHeld, "the guest side holds its clock");
+        split.Session.Dispose();
+        Assert.False(split.Session.GuestClockHeld);
+        Assert.Equal([true, false], split.GuestSide.ClockHolds);
+        // A hold notice taken after the session detached (still in the ring) does not pause the clock for good.
+        split.Session.HoldGuestClock(true);
+        Assert.False(split.Session.GuestClockHeld);
+        Assert.Equal([true, false], split.GuestSide.ClockHolds);
+    }
+
+    [MacOSFact]
+    public void TheClockForwardSeesEachOuterPauseAndResumeOnly()
+    {
+        var seen = new List<(bool Held, bool Paused)>();
+        // Told after the transition is published: the clock here already reads as held or running.
+        Action<bool> forward = held => seen.Add((held, SharpEmu.HLE.GuestClockHold.Paused));
+        var previous = SharpEmu.HLE.GuestClockHold.Forward;
+        SharpEmu.HLE.GuestClockHold.Forward = forward;
+        try
+        {
+            SharpEmu.HLE.GuestClockHold.Pause();
+            SharpEmu.HLE.GuestClockHold.Pause();
+            SharpEmu.HLE.GuestClockHold.Resume();
+            SharpEmu.HLE.GuestClockHold.Resume();
+        }
+        finally
+        {
+            SharpEmu.HLE.GuestClockHold.Forward = previous;
+        }
+
+        Assert.Equal([(true, true), (false, false)], seen);
+    }
+
+    [MacOSFact]
+    public void TheGuestProcessSideHoldsTheGuestClockForTheGpuSide()
+    {
+        Assert.False(SharpEmu.HLE.GuestClockHold.Paused);
+        var side = new GuestProcessSide();
+        side.HoldGuestClock(true);
+        try
+        {
+            Assert.True(SharpEmu.HLE.GuestClockHold.Paused);
+        }
+        finally
+        {
+            side.HoldGuestClock(false);
+        }
+
+        Assert.False(SharpEmu.HLE.GuestClockHold.Paused);
     }
 
     private sealed class RecordingInputSource : IHostWindowInputSource

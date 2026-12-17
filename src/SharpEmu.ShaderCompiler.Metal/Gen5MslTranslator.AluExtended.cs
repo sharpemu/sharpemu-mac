@@ -24,7 +24,11 @@ public static partial class Gen5MslTranslator
         /// MAC/MAD forms are not fused: the product is rounded before the add (gfx10.3 replaced
         /// them with V_FMAC/FMA_LEGACY_F32), and they flush their denormal sources in every
         /// FLOAT_MODE, so a denormal factor takes the zero rule too. The zero product is then
-        /// added to the addend (+0 + -0 = +0).
+        /// added to the addend (+0 + -0 = +0). Measured on gfx1010 hardware (RX 5700 XT):
+        /// (1 + 2^-12)^2 - 1 is 2^-11 (fused: 2^-11 + 2^-24), and a denormal addend, product and
+        /// result are flushed to a zero of their sign in every FLOAT_MODE, like V_MAD_F32. On
+        /// gfx1031 the same encoding is the fused V_FMA_LEGACY_F32; upstream's SPIR-V lowering
+        /// followed that reading, which is not the console's family (see the ledger).
         /// </summary>
         private string EmitLegacyMultiply(Gen5ShaderInstruction instruction, string? addend)
         {
@@ -39,10 +43,40 @@ public static partial class Gen5MslTranslator
                 return FloatResult(instruction, $"({zero} ? 0.0f : ({left} * {right}))");
             }
 
-            var c = Temp("float", addend);
-            // Its own statement: Metal contracts a * b + c written as one expression into an fma.
-            var product = Temp("float", $"{zero} ? 0.0f : ({left} * {right})");
-            return FloatResult(instruction, $"({product} + {c})");
+            var c = FlushToSignedZeroF32(addend);
+            // Its own statement (and a flush between): Metal contracts a * b + c written as one
+            // expression into an fma.
+            var product = FlushToSignedZeroF32($"{zero} ? 0.0f : ({left} * {right})");
+            return FloatResult(instruction, FlushToSignedZeroF32($"{product} + {c}"));
+        }
+
+        /// <summary>An f32 value whose zero-exponent bit patterns (zeros and denormals) become a
+        /// zero of their sign, on the bits so no device denormal mode is involved.</summary>
+        private string FlushToSignedZeroF32(string value)
+        {
+            var bits = Temp("uint", $"as_type<uint>((float)({value}))");
+            return Temp("float", $"as_type<float>((({bits} & 0x7F800000u) == 0u) ? ({bits} & 0x80000000u) : {bits})");
+        }
+
+        /// <summary>The accumulator of V_MAC_F32 / V_FMAC_F32 / V_MAC_LEGACY_F32: the destination
+        /// register, with a VOP3 form's src2 abs and neg applied to it (the accumulator is src2).</summary>
+        private string Accumulator(Gen5ShaderInstruction instruction, uint destination)
+        {
+            var value = $"as_type<float>(v[{destination}])";
+            if (instruction.Control is Gen5Vop3Control control)
+            {
+                if ((control.AbsoluteMask & 4u) != 0)
+                {
+                    value = $"fabs({value})";
+                }
+
+                if ((control.NegateMask & 4u) != 0)
+                {
+                    value = $"(-{value})";
+                }
+            }
+
+            return value;
         }
 
         /// <summary>V_MAD_F32 / V_MADMK_F32 / V_MADAK_F32 / V_MAC_F32: the product is rounded

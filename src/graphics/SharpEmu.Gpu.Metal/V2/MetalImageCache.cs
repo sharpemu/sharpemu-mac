@@ -34,6 +34,29 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // An upload is about to read these guest bytes into a texture that is then clean over them: a command-processor
+    // store into them still owed is an order failure, counted (MetalRenderHost.NoteUploadOverCompletionStores).
+    void NoteUploadFromGuest(ulong address, ulong size)
+    {
+    }
+
+    // Waits until the command-processor stores into these guest bytes that a completion lands on the CPU (no GPU copy:
+    // GPU labels off, or held behind an owed host label) have landed, so a reload reading the bytes next sees them
+    // (MetalRenderHost.LandCompletionStores). On the worker, without the cache lock: the completion takes it.
+    void LandCompletionStores(ulong address, ulong size)
+    {
+    }
+
+    // Whether a GPU write recorded ahead of now and held to an encoder boundary or the commit - a command-processor copy,
+    // a guest fill the open pass holds - lands in these guest bytes (MetalImageCache.OrderWindowViewAfterHeldWrites).
+    // With nothing held this is a count read.
+    bool HeldWritesTouch(ulong address, ulong size) => false;
+
+    // A window view is bound over a held write that did not land ahead of it: an error line and a counter.
+    void NoteWindowViewOverHeldWrite(ulong address, ulong size)
+    {
+    }
+
     // The same, for a transfer that reads or writes only these textures (zero for an
     // unused one). A clear still waiting for its pass has to land before the transfer
     // only when the transfer touches the cleared texture; every other one keeps waiting.
@@ -182,7 +205,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// <summary>The staged guest ranges whose page watches and invalidations share this cache's hooks.</summary>
     public MetalStagedRangeCache? StagedRanges { get; set; }
     private readonly SortedDictionary<ulong, SurfaceMetadata> _surfaceMetadata = new();
-    private readonly Dictionary<(GpuFormat Format, bool Volume), ResourceSlotIdentifier> _nullImages = new();
+    private readonly Dictionary<(GpuFormat Format, bool Volume, bool Storage), ResourceSlotIdentifier> _nullImages = new();
 
     // Evicted images whose Metal objects a recorded submission still names.
     private readonly List<(ulong Serial, MetalCachedImage Image)> _retiring = new();
@@ -273,21 +296,25 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ResourceSlotIdentifier result;
         bool scanDcc;
         long imageWriteSequence;
+        // The scanned slices' write order (AdoptDccMetadataLocked); a request with more slices brings its own array.
+        Span<long> layerWrites = stackalloc long[DccLayerWriteStackSlices];
         // One hold for the lookup and the DCC metadata the request brings: a texture
         // binding takes the lock once, and only a DCC slice scan takes it again.
         using (var held = _lock.Hold())
         {
             result = LookUpImageLocked(ref request, exactFormat);
-            scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence);
+            scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence, ref layerWrites);
         }
 
         if (scanDcc)
         {
-            MaterializeDccClear(result, in request, metadataBaseLayer, imageWriteSequence);
+            MaterializeDccClear(result, in request, metadataBaseLayer, imageWriteSequence, layerWrites);
         }
 
         return result;
     }
+
+    private const int DccLayerWriteStackSlices = 64;
 
     // Caller holds the lock.
     private ResourceSlotIdentifier LookUpImageLocked(ref ImageRequest request, bool exactFormat)
@@ -582,7 +609,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     internal long TakeAliasWritesDiscarded() => Interlocked.Exchange(ref _aliasWritesDiscarded, 0);
 
     internal static bool SameTexelLayout(in ImageDescription a, in ImageDescription b) =>
-        a.TileMode == b.TileMode && a.BytesPerBlock == b.BytesPerBlock &&
+        a.SameTiling(in b) && a.BytesPerBlock == b.BytesPerBlock &&
         ((ulong)a.BlockExtent.Width * a.BytesPerBlock == (ulong)b.BlockExtent.Width * b.BytesPerBlock ||
          IsOneLevelOf(in a, in b) || IsOneLevelOf(in b, in a));
 
@@ -641,7 +668,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // role names the use for the alias trace: rt, rt-overwrite, rt-load, depth, depth-read, storage, texture, other.
     private void SynchronizeAliases(
         ResourceSlotIdentifier imageIdentifier, bool takesGpuOwnership, bool keepsDepthPlane = false,
-        string role = "other")
+        string role = "other", bool claimsStencil = true)
     {
         var image = _slots[imageIdentifier];
         _aliasSyncRole = role;
@@ -653,7 +680,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             NoteGpuWrittenImageLocked(image);
         }
 
-        SynchronizeStencilPlanes(imageIdentifier, image, takesGpuOwnership);
+        SynchronizeStencilPlanes(imageIdentifier, image, takesGpuOwnership, claimsStencil);
         if (ImageDescription.IsEmptyRange(image.Description.Data) || !_pageOwners.MayHaveOwners(address, size))
         {
             return;
@@ -1007,7 +1034,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// Caller holds the lock.
     /// </summary>
     private void SynchronizeStencilPlanes(
-        ResourceSlotIdentifier imageIdentifier, MetalCachedImage image, bool takesGpuOwnership)
+        ResourceSlotIdentifier imageIdentifier, MetalCachedImage image, bool takesGpuOwnership, bool claimsStencil = true)
     {
         if (!StencilPlaneSyncEnabled || _stencilOwners.Count == 0 ||
             ImageDescription.IsEmptyRange(image.Description.Data))
@@ -1042,7 +1069,9 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
                 var (start, end) = image.OverlapWithin(depth.Description.Stencil.Address, depth.Description.Stencil.Size);
                 var copiedOnDevice = false;
-                if (depth.IsGpuModified && !depth.StencilPlaneStale)
+                // A plane the depth image left to the guest (StencilPlaneUnclaimed) holds nothing newer in its texture.
+                var depthOwesStencil = !depth.StencilPlaneStale && !depth.StencilPlaneUnclaimed;
+                if (depth.IsGpuModified && depthOwesStencil)
                 {
                     // Only the depth image's texture holds the stencil: copied straight into this
                     // texture when the device can, and otherwise both planes go out together.
@@ -1065,7 +1094,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     // scene depth as garbage or zeros, every pass that tests or samples it with it.
                     // A depth image that handed its stencil over on the device, or had already
                     // given it up, still owes guest memory its depth plane and keeps it.
-                    if (!copiedOnDevice && !depth.StencilPlaneStale)
+                    if (!copiedOnDevice && depthOwesStencil)
                     {
                         depth.ClearGpuModified();
                     }
@@ -1076,6 +1105,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     }
                     else
                     {
+                        // An unclaimed plane was not published above: the depth plane goes out (without the stencil)
+                        // before both reload.
+                        if (depth.IsGpuModified)
+                        {
+                            WriteBackToGuest(depth, MetalWritebackCause.ImageOverlap);
+                        }
+
                         depth.MarkCpuDirty(MetalImageDirtyCause.AliasWrite);
                     }
                 }
@@ -1091,6 +1127,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             return;
         }
+
+        if (!claimsStencil)
+        {
+            LeaveStencilPlaneToGuest(imageIdentifier, image);
+            return;
+        }
+
+        image.StencilPlaneUnclaimed = false;
+        ClaimSharedStencilPlaneLocked(imageIdentifier, image);
 
         // A depth image binds: an image that wrote its stencil bytes since hands them over,
         // on the device when it can (the depth plane stays as the texture holds it), and
@@ -1168,6 +1213,57 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.MarkCpuDirty(MetalImageDirtyCause.AliasWrite);
         }
     }
+
+    // Upstream's DepthTargetUse (GuestImageCache.AcquireDepthTargetCore): the DB reads the stencil plane only with the
+    // stencil test enabled and writes it only on a stencil write or clear, so a depth bind that does neither leaves that
+    // memory to the guest, which can keep other data there (a colour texture). Such a bind takes no image's bytes over
+    // and claims no GPU ownership of the plane: when another image over the plane holds bytes guest memory does not, the
+    // depth image's stencil is marked stale (its writeback leaves the plane alone, and the next bind that uses stencil
+    // takes the bytes over as above). Caller holds the lock.
+    private void LeaveStencilPlaneToGuest(ResourceSlotIdentifier imageIdentifier, MetalCachedImage image)
+    {
+        // The image owes guest memory nothing: its texture's stencil is what guest memory held at the last upload or
+        // publish, so from now on the plane is the guest's and neither the writeback nor a hand-over carries it (upstream:
+        // no record claims, uploads or owns the plane). A GPU-modified image that claimed the plane before still owes the
+        // stencil that bind wrote, and keeps it until published.
+        if (!image.IsGpuModified && !image.StencilPlaneUnclaimed)
+        {
+            image.StencilPlaneUnclaimed = true;
+            _stencilPlanesUnclaimed++;
+        }
+
+        var stencil = image.Description.Stencil;
+        foreach (var otherIdentifier in FindImagesInRange(stencil.Address, stencil.Size, pageOverlap: false))
+        {
+            if (otherIdentifier == imageIdentifier || _slots.TryGet(otherIdentifier) is not { } other ||
+                !other.Overlaps(stencil.Address, stencil.Size) || image.Overlaps(other.Description.Data.Address, other.Description.Data.Size))
+            {
+                continue;
+            }
+
+            if (other.IsGpuModified && !image.StencilPlaneStale)
+            {
+                image.StencilPlaneStale = true;
+                _stencilPlanesLeft++;
+            }
+        }
+    }
+
+    private long _stencilPlanesLeft;
+    private long _stencilPlanesUnclaimed;
+
+    /// <summary>Depth binds that left a plane their image held nothing newer of to the guest (StencilPlaneUnclaimed).</summary>
+    public long TakeStencilPlanesUnclaimed() => Interlocked.Exchange(ref _stencilPlanesUnclaimed, 0);
+
+    /// <summary>
+    /// SHARPEMU_METAL_V2_STENCIL_USE=0 makes every depth bind of a surface with stencil claim its plane again, as before
+    /// the port of upstream's DepthTargetUse. Tests switch it.
+    /// </summary>
+    internal static bool StencilUseClaims { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_STENCIL_USE") != "0";
+
+    /// <summary>Depth binds that used no stencil and left a plane another image holds to it (LeaveStencilPlaneToGuest).</summary>
+    public long TakeStencilPlanesLeft() => Interlocked.Exchange(ref _stencilPlanesLeft, 0);
 
     // SHARPEMU_METAL_V2_TRACE_STENCIL_PLANE=<hex address>: every hand-over decision into the depth image whose
     // stencil plane starts there.
@@ -1267,7 +1363,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             depth.IsCpuDirty || image.IsGpuModified ||
             depth.IsWindowLinearView || image.IsWindowLinearView ||
             depth.FirstLevel != 0 || image.FirstLevel != 0 ||
-            image.Description.TileMode != depth.Description.TileMode ||
+            !image.Description.SameTiling(in depth.Description) ||
             image.Description.Data.Address != depth.Description.Stencil.Address ||
             image.Description.Data.Size > depth.Description.Stencil.Size)
         {
@@ -1418,6 +1514,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// <summary>The texture a shader binds for one image request, with its cached gpuResourceID.</summary>
     public nint AcquireTextureView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ulong resourceId)
     {
+        LandCompletionStoresUnder(in request.Description);
         using var held = _lock.Hold();
         return AcquireTextureViewLocked(imageIdentifier, in request, out resourceId);
     }
@@ -1433,6 +1530,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore,
         out ulong resourceId, out TextureMemoStamp? stamp)
     {
+        LandCompletionStoresUnder(in request.Description);
         using var held = _lock.Hold();
         var view = AcquireTextureViewLocked(imageIdentifier, in request, out resourceId);
         stamp = TryStampTextureLocked(imageIdentifier, in request, requestPagesBefore);
@@ -1537,6 +1635,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// </summary>
     public bool StampHoldsUnlocked(in TextureMemoStamp stamp, bool imageSetUnchanged) =>
         Volatile.Read(ref stamp.Image.BindingVersion) == stamp.ImageVersion &&
+        !WindowViewOwesHeldWrites(stamp.Image) &&
         stamp.StencilOwners == Volatile.Read(ref _stencilOwnersVersion) &&
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
@@ -1552,6 +1651,33 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
         _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions;
+
+    /// <summary>
+    /// A window view reads (or a storage binding of one writes) guest memory in place, so guest memory is never newer
+    /// than it (MetalCachedImage.MarkCpuDirty) and a write into its bytes leaves nothing to reload. A GPU write recorded
+    /// ahead of the bind and held to an encoder boundary or the commit - a command-processor copy (EncodeOrderedCopies),
+    /// a guest fill the open pass holds - is not in guest memory yet when the bound draw or dispatch runs, though, and on
+    /// the PS5 (upstream stores a command-processor write at its packet) every later reader sees it. So the bind lands
+    /// those writes first, as a buffer binding over them does (OrderAfterDeferredCopies). False when one would still
+    /// land after the bind: the caller does the full acquire, which lands it. With nothing held: a count read.
+    /// </summary>
+    private bool WindowViewOwesHeldWrites(MetalCachedImage image) =>
+        image.IsWindowLinearView && _owner.HeldWritesTouch(image.Description.Data.Address, image.Description.Data.Size);
+
+    private void OrderWindowViewAfterHeldWrites(MetalCachedImage image)
+    {
+        if (!WindowViewOwesHeldWrites(image))
+        {
+            return;
+        }
+
+        ref readonly var data = ref image.Description.Data;
+        _owner.LandHeldCopies(data.Address, data.Size);
+        if (_owner.HeldWritesTouch(data.Address, data.Size))
+        {
+            _owner.NoteWindowViewOverHeldWrite(data.Address, data.Size);
+        }
+    }
 
     private nint AcquireTextureViewLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ulong resourceId)
     {
@@ -1577,6 +1703,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             EnsureSparseBacked(image);
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "storage");
+            OrderWindowViewAfterHeldWrites(image);
             RefreshFromGuest(image);
             // Read or written is not known here: counted as a read (conservative), and as a write of unknown extent.
             NoteRefusedRead(
@@ -1585,6 +1712,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             NoteRefusedRewrite(image, whole: false);
             image.Uses.Storage = true;
             image.MarkGpuModified();
+            image.NoteLayerWrite(request.View.BaseLayer, Math.Max(request.View.LayerCount, 1));
             NoteLinearGpuWrite(image);
             image.GpuWriteSerial = _owner.CurrentSerial;
             image.NoteUse(image.GpuWriteSerial);
@@ -1612,6 +1740,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false, role: "texture");
+            OrderWindowViewAfterHeldWrites(image);
             RefreshFromGuest(image);
             NoteRefusedSampled(image, request.View.BaseLayer, request.View.LayerCount);
             image.Uses.Texture = true;
@@ -1697,7 +1826,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.BindingVersion != stamp.ImageVersion || _stencilOwnersVersion != stamp.StencilOwners ||
             (stamp.Others is not null && AliasVersion(image, stamp.Others) != stamp.OthersVersion) ||
             !SampledDepthClearStampHolds(stamp.DepthClears) ||
-            _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions)
+            _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ||
+            WindowViewOwesHeldWrites(image))
         {
             return false;
         }
@@ -1758,7 +1888,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     _owner.HasPendingGpuWrite(metadataAddress + sliceSize * layer, sliceSize) ||
                     !TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code) ||
                     !PackedClearValue.TryDecodeDccColor(
-                        view.Format, code * 0x01010101u, description.Metadata,
+                        request.ColorMetadataFormat, code * 0x01010101u, description.Metadata,
                         allowClearToRegister: false, out clear))
                 {
                     continue;
@@ -1773,7 +1903,29 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 }
             }
 
-            ClearImageRange(imageIdentifier, view.Format, new SubresourceRange(view.BaseLevel, 1, layer, 1), in clear);
+            // The late rule of DecideDccClear: keys a host fill wrote stand for the layer as it was then; a layer the GPU
+            // wrote after the fill keeps that write, and the keys are consumed without the clear.
+            if (_dccKeyFills.Count != 0 && sliceSize != 0)
+            {
+                var sliceAddress = metadataAddress + sliceSize * layer;
+                var keys = _dccKeyFills.Newest(sliceAddress, sliceSize);
+                if (keys >= 0)
+                {
+                    _dccKeyFills.Forget(sliceAddress, sliceSize);
+                    if (image.LayerWriteSequence(layer) > keys)
+                    {
+                        Interlocked.Increment(ref _dccLateClearsSkipped);
+                        if (tracked)
+                        {
+                            SetMetadataSliceLocked(metadataAddress, layer, false);
+                        }
+
+                        continue;
+                    }
+                }
+            }
+
+            ClearImageRange(imageIdentifier, request.ColorMetadataFormat, new SubresourceRange(view.BaseLevel, 1, layer, 1), in clear);
             Interlocked.Increment(ref _sampledDccClears);
             if (tracked)
             {
@@ -1832,6 +1984,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public nint AcquireColorTargetView(
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, bool deferRefresh = false)
     {
+        LandCompletionStoresUnder(in request.Description);
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
         DrainOverlappingDeferredRefreshesLocked(image);
@@ -1888,11 +2041,57 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.MarkGpuModified();
         }
 
+        image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
         image.NoteUse(image.GpuWriteSerial);
         return image.GetOrCreateView(request.View);
     }
+
+    /// <summary>
+    /// A depth bind acquired as read-only (<see cref="AcquireDepthTargetView"/> with writes false) that loads the clear
+    /// its HTile state holds, which the acquisition itself registered: the load writes the surface, so the image takes
+    /// ownership of its bytes and is GPU-modified as after a writing bind (upstream GuestImageCache.MarkDepthTargetCleared:
+    /// MarkImageGpuWrite of the whole image). A bind that neither tests, writes nor clears stencil
+    /// (<paramref name="usesStencil"/> false) leaves the stencil plane to the guest here too (upstream DepthTargetUse).
+    /// </summary>
+    public void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, bool usesStencil = true)
+    {
+        using var held = _lock.Hold();
+        if (_slots.TryGet(imageIdentifier) is not { } image)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _readOnlyDepthClearLoads);
+        WatchImage(imageIdentifier);
+        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "depth-clear-load",
+            claimsStencil: usesStencil || !StencilUseClaims);
+        RefreshFromGuest(image);
+        MapSparseLayers(image, request.View.BaseLayer, request.View.LayerCount);
+        image.MarkGpuModified();
+        NoteLinearGpuWrite(image);
+        image.GpuWriteSerial = _owner.CurrentSerial;
+    }
+
+    /// <summary>
+    /// Tests: a writeback of an image this answers true for records nothing (<see cref="MetalWritebackOutcome.Failed"/>), as
+    /// one whose guest memory has no window does. Null in the emulator.
+    /// </summary>
+    internal Func<MetalCachedImage, bool>? RefuseWritebackForTest { get; set; }
+
+    private long _readOnlyDepthClearLoads;
+    private long _movedStencilPlanes;
+    private long _stencilPlaneMovesRefused;
+
+    /// <summary>Stencil plane moves put off because the old plane's writeback recorded nothing (AcquireDepthTargetView).</summary>
+    public long TakeStencilPlaneMovesRefused() => Interlocked.Exchange(ref _stencilPlaneMovesRefused, 0);
+
+    /// <summary>Depth binds that moved the image's stencil plane (AcquireDepthTargetView).</summary>
+    public long TakeMovedStencilPlanes() => Interlocked.Exchange(ref _movedStencilPlanes, 0);
+
+    /// <summary>Read-only depth binds that loaded an HTile clear their acquisition registered (MarkDepthTargetCleared).</summary>
+    public long TakeReadOnlyDepthClearLoads() => Interlocked.Exchange(ref _readOnlyDepthClearLoads, 0);
 
     /// <param name="writes">
     /// False when the pass only tests against the target: no depth or stencil write and
@@ -1906,13 +2105,19 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// stays what it was, and so does every alias that holds a copy of it.
     /// </param>
     /// <param name="deferRefresh">As for <see cref="AcquireColorTargetView"/>.</param>
+    /// <param name="usesStencil">
+    /// False when the pass neither tests nor writes stencil: the stencil plane stays the guest's memory
+    /// (LeaveStencilPlaneToGuest, upstream DepthTargetUse).
+    /// </param>
     public nint AcquireDepthTargetView(
         ResourceSlotIdentifier imageIdentifier,
         in ImageRequest request,
         bool writes = true,
         bool writesDepth = true,
-        bool deferRefresh = false)
+        bool deferRefresh = false,
+        bool usesStencil = true)
     {
+        LandCompletionStoresUnder(in request.Description);
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
         DrainOverlappingDeferredRefreshesLocked(image);
@@ -1930,8 +2135,35 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var stencil = request.Description.HasStencil
             ? ImageStencilPlane(in image.Description, in request.Description)
             : default;
+        // The surface bound again with its stencil plane somewhere else (upstream 8b5ac76eb, DetachMovedStencilPlane): the
+        // stencil the GPU wrote belongs to the former plane, so it goes there before the image takes the other plane, and
+        // the image then loads the new plane's bytes (below) instead of writing its old stencil over them.
+        var stencilMoved = request.Description.HasStencil && image.Description.HasStencil &&
+            ImageDescription.IsValidRange(image.Description.Stencil) && stencil != image.Description.Stencil;
+        if (stencilMoved)
+        {
+            Interlocked.Increment(ref _movedStencilPlanes);
+            if (image.IsGpuModified && WriteBackToGuest(image, MetalWritebackCause.ImageOverlap) == MetalWritebackOutcome.Failed)
+            {
+                // Nothing went out: the texture alone holds the GPU's depth and the old plane's stencil, and the reload
+                // below would destroy them. The image keeps its plane for this bind (counted, warned once); a later bind
+                // moves it once the writeback can be recorded.
+                Interlocked.Increment(ref _stencilPlaneMovesRefused);
+                MetalV2Diagnostics.WarnOnce(
+                    "stencil-plane-move-refused",
+                    $"A depth surface bound with its stencil plane moved could not publish its old plane first; it keeps " +
+                    $"the old plane for now: address=0x{image.Description.Data.Address:X16} " +
+                    $"old=0x{image.Description.Stencil.Address:X16} new=0x{stencil.Address:X16}.");
+                stencil = image.Description.Stencil;
+                stencilMoved = false;
+            }
+        }
+
+        // A bind that neither tests nor writes stencil leaves the plane to the guest (LeaveStencilPlaneToGuest); one that
+        // moves the plane has already published the old one and reloads the new one below either way.
         SynchronizeAliases(
-            imageIdentifier, takesGpuOwnership: writes, keepsDepthPlane: stencilOnly, role: writes ? "depth" : "depth-read");
+            imageIdentifier, takesGpuOwnership: writes, keepsDepthPlane: stencilOnly, role: writes ? "depth" : "depth-read",
+            claimsStencil: usesStencil || stencilMoved || !StencilUseClaims);
         // Only a target the pass writes can be one it clears. The refresh reads the
         // stencil plane from where the image has it, so a request that moves the plane
         // refreshes now, before the description changes.
@@ -1967,7 +2199,22 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         if (request.Description.HasStencil)
         {
+            var planeChanged = image.Description.Stencil != stencil;
             image.Description.Stencil = stencil;
+            if (planeChanged && image.Registered)
+            {
+                RebuildStencilPlaneSpansLocked();
+            }
+
+            if (stencilMoved)
+            {
+                image.BindingVersion++;
+                // Another plane's memory is this image's now: the foreign-plane memos (NoForeignStencilVersion) of
+                // images over either plane are stale.
+                _stencilOwnersVersion++;
+                image.MarkCpuDirty(MetalImageDirtyCause.Invalidated);
+                RefreshFromGuest(image);
+            }
         }
 
         if (defer)
@@ -1990,6 +2237,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 image.MarkGpuModified(depthPlaneChanged: !stencilOnly);
             }
 
+            image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
             NoteLinearGpuWrite(image);
             image.GpuWriteSerial = _owner.CurrentSerial;
         }
@@ -2051,6 +2299,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     public void MarkGpuWritten(ResourceSlotIdentifier imageIdentifier)
     {
+        LandCompletionStoresUnder(imageIdentifier);
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { } image)
         {
@@ -2085,6 +2334,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return;
         }
 
+        // The promotion copies the guest bytes into an owned texture.
+        LandCompletionStoresUnder(in image.Description);
         using var held = _lock.Hold();
         PromoteLinearView(image);
         EnsureSparseBacked(image);
@@ -2092,6 +2343,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     public void RefreshImage(ResourceSlotIdentifier imageIdentifier, string? readRole = null)
     {
+        LandCompletionStoresUnder(imageIdentifier);
         using var held = _lock.Hold();
         DrainDeferredRefreshesLocked();
         if (_slots.TryGet(imageIdentifier) is { } image)
@@ -2116,12 +2368,23 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public bool FlushGpuWrites(ulong address, ulong size, MetalWritebackCause cause, bool written = false)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.GpuWriteFlush);
-        if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size))
+        // HTile words of rendered depth are what the consumer reads (MetalImageCache.Htile.cs).
+        PublishStaleHtiles(address, size);
+        // A depth image's stencil plane is not in the page index: its pending stencil goes out here too, and a written
+        // consumer leaves the plane in the texture stale (MetalImageCache.StencilPlaneWrites.cs).
+        var planes = false;
+        if (IsValidRange(address, size) && MayHaveStencilPlane(address, size))
         {
-            return false;
+            using var planeHeld = _lock.Hold();
+            planes = PublishStencilPlanesLocked(address, size, written, cause);
         }
 
-        var found = false;
+        if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size))
+        {
+            return planes;
+        }
+
+        var found = planes;
         using var held = _lock.Hold();
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
@@ -2141,7 +2404,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     }
 
     /// <summary>A GPU shader or transfer wrote these guest bytes: the images reload.</summary>
-    public void InvalidateMemoryFromGpu(ulong address, ulong size)
+    /// <param name="held">
+    /// False for a store the GPU makes into guest memory in place, in stream order with the work recorded after it (a
+    /// written storage binding or device-address range a window covers): a window view over the bytes then only moves its
+    /// own binding version, and memos keyed on the global binding epoch keep holding. True (every other caller) for a
+    /// store that is not in guest memory when later work runs - one the CPU lands at completion, a copy or fill held to an
+    /// encoder boundary or the commit, a staged copy written back later - which moves the global epoch too.
+    /// </param>
+    public void InvalidateMemoryFromGpu(ulong address, ulong size, bool held = true)
     {
         if (!IsValidRange(address, size))
         {
@@ -2172,17 +2442,36 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             _gpuWrittenBytes.Mark(address, size);
         }
 
+        if (MayHaveStencilPlane(address, size))
+        {
+            using var planeHeld = _lock.Hold();
+            NoteStencilPlanesWrittenLocked(address, size);
+        }
+
         if (!_pageOwners.MayHaveOwners(address, size))
         {
             return;
         }
 
-        using var held = _lock.Hold();
+        using var hold = _lock.Hold();
+        InvalidateImagesUnderGpuWriteLocked(address, size, held);
+    }
+
+    // The images over a GPU or command-processor write: a window view's memos stop holding; an owned image keeps the
+    // texture's other bytes where it can and goes stale over the written ones, or gives the texture up to guest memory
+    // and goes stale over them. Caller holds the lock.
+    private void InvalidateImagesUnderGpuWriteLocked(ulong address, ulong size, bool held)
+    {
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true))
         {
             if (_slots.TryGet(imageIdentifier) is not { } image || !image.Overlaps(address, size))
             {
                 continue;
+            }
+
+            if (image.IsWindowLinearView)
+            {
+                image.NoteWindowWrittenByGpu(held);
             }
 
             if (TryKeepGpuOwnershipOverGpuWriteLocked(image, address, size))
@@ -2226,28 +2515,43 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// Whether a live image covers these pages. Lock-free and never wrong in the
     /// direction that matters: a false answer means no image can own the bytes,
     /// which is what lets the command stream read a packet without the full test.
+    /// A depth image's stencil plane is not in the page index (MetalImageCache.StencilPlaneWrites.cs), so its span
+    /// counts too: otherwise a synchronized read of a plane the depth image still owes took guest memory's older
+    /// bytes without publishing the stencil (upstream keeps the plane as a record in its page index).
     /// </summary>
     public bool MayOwn(ulong address, ulong size) =>
-        IsValidRange(address, size) && _pageOwners.MayHaveOwners(address, size);
+        IsValidRange(address, size) && (_pageOwners.MayHaveOwners(address, size) || MayHaveStencilPlane(address, size));
 
+    // A depth image that owes guest memory the stencil a pass wrote owns its plane's bytes too (the page index holds the
+    // depth plane only): a host store or fill there must not land before that stencil is published.
     /// <summary>True while a GPU-modified image owns bytes in the range.</summary>
     public bool HasGpuModifiedImageBytes(ulong address, ulong size)
     {
-        if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size))
+        if (!IsValidRange(address, size))
+        {
+            return false;
+        }
+
+        var pages = _pageOwners.MayHaveOwners(address, size);
+        var planes = MayHaveStencilPlane(address, size);
+        if (!pages && !planes)
         {
             return false;
         }
 
         using var held = _lock.Hold();
-        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
+        if (pages)
         {
-            if (_slots.TryGet(imageIdentifier) is { } image && image.GpuOverlaps(address, size))
+            foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
             {
-                return true;
+                if (_slots.TryGet(imageIdentifier) is { } image && image.GpuOverlaps(address, size))
+                {
+                    return true;
+                }
             }
         }
 
-        return false;
+        return planes && OwesStencilPlaneInRangeLocked(address, size);
     }
 
     /// <summary>
@@ -2534,7 +2838,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     {
         if (cached.Data.Address != requested.Data.Address || cached.Data.Size != requested.Data.Size ||
             !SameExtent(cached.Extent, requested.Extent) || cached.Samples != requested.Samples ||
-            cached.BytesPerBlock != requested.BytesPerBlock || cached.TileMode != requested.TileMode ||
+            cached.BytesPerBlock != requested.BytesPerBlock || !cached.SameTiling(in requested) ||
             cached.Resources != requested.Resources ||
             !ViewFormatRules.AreCompatible(cached.PixelFormat, requested.PixelFormat))
         {
@@ -2591,7 +2895,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         // the left half of its tiles was ever written.
         if (sameSurface && !exactFormat && requested.Data.Size == cachedInfo.Data.Size &&
             SameExtent(requested.Extent, cachedInfo.Extent) &&
-            requested.Resources == cachedInfo.Resources && requested.TileMode == cachedInfo.TileMode &&
+            requested.Resources == cachedInfo.Resources && requested.SameTiling(in cachedInfo) &&
             requested.Type == cachedInfo.Type && requested.IsBlock == cachedInfo.IsBlock &&
             ViewFormatRules.AreCompatible(cachedInfo.PixelFormat, requested.PixelFormat))
         {
@@ -2642,6 +2946,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
+        // Two read-only copies of a streamed area stay side by side (ResidentLevels.cs, KeepsStreamedNeighbour).
+        if (KeepsStreamedNeighbour(cached, in request))
+        {
+            return new OverlapResolution(mergedImageIdentifier);
+        }
+
         if (sameSurface)
         {
             // Anything else at the same address needs its own texture. A surface the
@@ -2688,13 +2998,16 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
     }
 
-    // A descriptor with no memory still needs something to bind; one 1x1 image per format serves.
+    // A descriptor with no memory still needs something to bind; one 1x1 image per format serves. Storage bindings get
+    // their own (upstream 3b5896ee4): a shader's store through a null storage descriptor must not reach the texel a
+    // sampled or depth-compare null descriptor reads (a depth-compare view takes no zero swizzle).
     private ResourceSlotIdentifier GetNullImage(in ImageRequest request)
     {
         var format = request.Description.PixelFormat;
         // A volume's binding takes a volume: Metal has no 3D view of a flat texture.
         var volume = request.View.Type == GpuImageViewType.Type3D;
-        if (_nullImages.TryGetValue((format, volume), out var found) && _slots.TryGet(found) is not null)
+        var storage = request.Role == ImageRole.StorageImage || (request.View.Usage & GpuImageUsage.StorageBit) != 0;
+        if (_nullImages.TryGetValue((format, volume, storage), out var found) && _slots.TryGet(found) is not null)
         {
             return found;
         }
@@ -2710,9 +3023,9 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         description.Samples = 1;
         description.TileMode = GuestTileMode.Linear;
         description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = description.BytesPerBlock, Pitch = 1, Height = 1 };
-        var imageIdentifier = InsertImage(description);
+        var imageIdentifier = InsertImage(description, role: storage ? ImageRole.StorageImage : ImageRole.Texture);
         _slots[imageIdentifier].RefreshComplete();
-        _nullImages[(format, volume)] = imageIdentifier;
+        _nullImages[(format, volume, storage)] = imageIdentifier;
         return imageIdentifier;
     }
 
@@ -3076,7 +3389,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         if (!hoisted)
         {
             PrepareSparseUpload(image, residentStart, residentEnd);
+            NoteUploadFromGuest(description.Data.Address + residentStart, residentEnd - residentStart);
             _owner.LandHeldCopies(description.Data.Address + residentStart, residentEnd - residentStart);
+            if (description.HasStencil)
+            {
+                // The upload reads the stencil plane too: a command-processor store held for the commit over it lands first.
+                NoteUploadFromGuest(description.Stencil.Address, description.Stencil.Size);
+                _owner.LandHeldCopies(description.Stencil.Address, description.Stencil.Size);
+            }
+
             context = _owner.BeginTransfer(MetalTransferCause.Upload, image.Texture);
             var residentSize = residentEnd - residentStart;
             var whole = residentSize <= TransferPieceBytes
@@ -3244,6 +3565,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 }
 
                 PrepareSparseUpload(image, start, end);
+                NoteUploadFromGuest(description.Data.Address + start, end - start);
                 _owner.LandHeldCopies(description.Data.Address + start, end - start);
                 context = _owner.BeginTransfer(MetalTransferCause.Upload, image.Texture);
                 moved = EncodeUpload(
@@ -3528,6 +3850,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // since. The run is reloaded from guest memory first, so the writeback puts back
     // what guest memory already holds. It stays stale afterwards: the alias may not have
     // published yet, and when it does this image has to reload the run again.
+    // Set (under the lock) while RefreshBeforeWriteback reloads: its runs go stale again, so the reload is no early read.
+    private int _refreshingBeforeWriteback;
+
+    private void NoteUploadFromGuest(ulong address, ulong size)
+    {
+        if (_refreshingBeforeWriteback == 0)
+        {
+            _owner.NoteUploadFromGuest(address, size);
+        }
+    }
+
     private void RefreshBeforeWriteback(MetalCachedImage image)
     {
         if (!image.IsCpuDirty)
@@ -3539,7 +3872,16 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[MetalCachedImage.MaxRuns];
         var count = image.StaleRuns.Length;
         image.StaleRuns.CopyTo(runs);
-        RefreshFromGuest(image);
+        _refreshingBeforeWriteback++;
+        try
+        {
+            RefreshFromGuest(image);
+        }
+        finally
+        {
+            _refreshingBeforeWriteback--;
+        }
+
         foreach (var (start, end) in runs[..count])
         {
             image.MarkCpuDirty(cause, start, end);
@@ -3590,6 +3932,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return MetalWritebackOutcome.Complete;
         }
 
+        if (RefuseWritebackForTest?.Invoke(image) == true)
+        {
+            // A writeback that records nothing, as one without a guest window does below.
+            Interlocked.Increment(ref _unrecordedWritebacks);
+            return MetalWritebackOutcome.Failed;
+        }
+
         RefreshBeforeWriteback(image);
         NoteRefusedRead(image, RefusedRead.Writeback, cause.ToString());
         ref readonly var description = ref image.Description;
@@ -3607,8 +3956,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ulong written;
         if (destination.IsValid && destination.Size >= description.Data.Size)
         {
-            // A stencil plane another image took over is that image's to publish.
-            var stencil = description.HasStencil && !image.StencilPlaneStale
+            // A stencil plane another image took over is that image's to publish; one left to the guest is the guest's.
+            var stencil = description.HasStencil && !image.StencilPlaneStale && !image.StencilPlaneUnclaimed
                 ? _guestMemory.ResolveWritable(description.Stencil.Address, description.Stencil.Size)
                 : default;
             var range = new SubresourceRange(0, description.Resources.Levels, 0, description.TransferLayers);
@@ -3685,7 +4034,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         var batch = (uint)Math.Clamp(TransferPieceBytes / layerBytes, 1, layers);
-        var stencilLayerBytes = description.HasStencil && !image.StencilPlaneStale && layers != 0 ? description.Stencil.Size / layers : 0;
+        var stencilLayerBytes = description.HasStencil && !image.StencilPlaneStale && !image.StencilPlaneUnclaimed && layers != 0 ? description.Stencil.Size / layers : 0;
         var written = 0UL;
         for (uint first = 0; first < layers; first += batch)
         {
@@ -3737,7 +4086,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         // run's stencil bytes are its layers' stencil bytes.
         var layers = description.TransferLayers;
         var layerBytes = layers != 0 ? description.Data.Size / layers : 0;
-        var stencilLayerBytes = description.HasStencil && !image.StencilPlaneStale && layers != 0 ? description.Stencil.Size / layers : 0;
+        var stencilLayerBytes = description.HasStencil && !image.StencilPlaneStale && !image.StencilPlaneUnclaimed && layers != 0 ? description.Stencil.Size / layers : 0;
         var written = 0UL;
         StringBuilder? trace = null;
         foreach (var run in runs)
@@ -4119,6 +4468,47 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         _unpublishedLinearWrites.Clear();
+    }
+
+    // Upstream 4c7d4b550 "[GPU] Keep small linear image readbacks current" (SmallLinearReadbackBytes): a linear image of
+    // at most 256 bytes is a word or a small block the guest CPU polls (a counter, a constants block a shader filled),
+    // and it may poll it with no end-of-pipe label in between, so it is published at the end of every guest
+    // submission too, as upstream reads such an image back on every collection pass after the submission.
+    internal const ulong SmallLinearPublishBytes = 256;
+
+    private readonly List<MetalCachedImage> _smallLinearPublishScratch = [];
+
+    /// <summary>
+    /// Writes back the small linear images (<see cref="SmallLinearPublishBytes"/> or less) the GPU wrote since the last
+    /// publication; the command stream runs it after every completed guest submission. Larger linear images keep
+    /// waiting for an end-of-pipe write (<see cref="PublishLinearGpuWrites"/>) or a host read.
+    /// </summary>
+    public int PublishSmallLinearGpuWrites()
+    {
+        using var held = _lock.Hold();
+        if (_unpublishedLinearWrites.Count == 0)
+        {
+            return 0;
+        }
+
+        var small = _smallLinearPublishScratch;
+        foreach (var image in _unpublishedLinearWrites)
+        {
+            if (image.Description.Data.Size <= SmallLinearPublishBytes)
+            {
+                small.Add(image);
+            }
+        }
+
+        foreach (var image in small)
+        {
+            _unpublishedLinearWrites.Remove(image);
+            WriteBackToGuest(image, MetalWritebackCause.HostRead);
+        }
+
+        var published = small.Count;
+        small.Clear();
+        return published;
     }
 
     /// <summary>Writes every GPU-modified image back, then lets the CPU read guest memory.</summary>

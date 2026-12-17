@@ -55,16 +55,28 @@ internal sealed partial class MetalRenderHost
     {
         if (_commandThread is null)
         {
-            _commandThread = new DeferredCommandThread(CommandStream, _memory, RunDeferredWork, _translation!.Prefetch, WakeWorker,
-                useHostQos: CommandThreadQosEnabled)
+            lock (_commandThreadStart)
             {
-                ProducerIdle = RequestIdleCommit,
-            };
-            _betweenCommandItems = RunRelayBetweenCommandItems;
-            _translation.Sink = _commandThread;
-            _commandThread.Start();
-            if (CommandThreadQosEnabled)
-                Console.Error.WriteLine($"[METAL-V2][QOS] command_stream requested=UserInteractive applied={_commandThread.HasHostQos}.");
+                // A host whose stream was shut down (Dispose, or the presenter's shutdown) starts no command thread: one
+                // started now would have nobody to stop it, and would run against a host releasing what it uses.
+                if (Volatile.Read(ref _commandThreadStopped) != 0)
+                {
+                    throw new ObjectDisposedException(nameof(MetalRenderHost),
+                        "The render host's command stream was shut down: no command thread starts after it.");
+                }
+
+                _commandThread = new DeferredCommandThread(CommandStream, _memory, RunDeferredWork, _translation!.Prefetch, WakeWorker,
+                    useHostQos: CommandThreadQosEnabled)
+                {
+                    ProducerIdle = RequestIdleCommit,
+                };
+                _betweenCommandItems = RunRelayBetweenCommandItems;
+                _translation.Sink = _commandThread;
+                _commandThread.Start();
+                if (CommandThreadQosEnabled)
+                    Console.Error.WriteLine($"[METAL-V2][QOS] command_stream requested=UserInteractive applied={_commandThread.HasHostQos}.");
+                StartFramePacer(_commandThread);
+            }
         }
 
         var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 100;
@@ -95,7 +107,7 @@ internal sealed partial class MetalRenderHost
 
         var culture = System.Globalization.CultureInfo.InvariantCulture;
         var (runs, runWaitMs, spaceWaitMs, items) = thread.TakeCounters();
-        return $"runs={runs} run_wait_ms={runWaitMs.ToString("F1", culture)} space_wait_ms={spaceWaitMs.ToString("F1", culture)} items={items} sites=({TakeSyncSites()}) fill_reads={Interlocked.Exchange(ref _queuedFillReads, 0)} fill_image_refusals={Interlocked.Exchange(ref _queuedFillImageRefusals, 0)}{thread.TakeItemSites()}";
+        return $"runs={runs} run_wait_ms={runWaitMs.ToString("F1", culture)} space_wait_ms={spaceWaitMs.ToString("F1", culture)} items={items} sites=({TakeSyncSites()}) fill_reads={Interlocked.Exchange(ref _queuedFillReads, 0)} fill_image_refusals={Interlocked.Exchange(ref _queuedFillImageRefusals, 0)} indirect_settle_waits={TakeIndirectSettleWaits()}{thread.TakeItemSites()}";
     }
 
     private int _idleCommitQueued;
@@ -178,17 +190,100 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    /// <summary>Ends the command thread, running its items until it has.</summary>
-    internal void StopCommandThread()
+    /// <summary>
+    /// The worker's shutdown of the stream (MetalV2Presenter.Shutdown, and Dispose for a host nobody shut down):
+    /// no new submissions, the queued ones discarded, then the command thread ended with the items it already
+    /// handed over run (StopCommandThread).
+    /// </summary>
+    /// <returns>Whether the command thread has ended (or never started).</returns>
+    internal bool ShutdownCommandStream()
     {
-        if (_commandThread is not { } thread)
+        if (_commandStream is { } stream)
+        {
+            stream.StopAccepting();
+            stream.DiscardAll();
+        }
+
+        return StopCommandThread();
+    }
+
+    // Set (0 to 1) by the first StopCommandThread, under _commandThreadStart: no command thread starts after it. Read
+    // and written across threads (the worker's shutdown, a Dispose on another thread), so only through Interlocked.
+    private int _commandThreadStopped;
+    private readonly object _commandThreadStart = new();
+
+    // A frame pacer StopCommandThread stopped was left running (reported): it still polls the shared event.
+    private bool _framePacerLeft;
+
+    // Whether the command thread has ended, or never started.
+    private bool CommandThreadEnded => _commandThread is not { IsAlive: true };
+
+    /// <summary>
+    /// Ends the command thread, running its items until it has; returns whether it ended (or never started). Runs
+    /// once: a second call (the presenter's shutdown, then Dispose) answers from the thread's state. After the first,
+    /// no command thread starts.
+    /// </summary>
+    internal bool StopCommandThread()
+    {
+        DeferredCommandThread? thread;
+        lock (_commandThreadStart)
+        {
+            if (Interlocked.Exchange(ref _commandThreadStopped, 1) != 0)
+            {
+                return CommandThreadEnded;
+            }
+
+            thread = _commandThread;
+        }
+
+        if (thread is null)
+        {
+            return true;
+        }
+
+        bool ended;
+        try
+        {
+            ended = thread.Stop(() => thread.RunBatch(long.MaxValue, int.MaxValue, _betweenCommandItems ?? (() => { })));
+        }
+        finally
+        {
+            // The pacer's hold ends with the stream that produced the frame (GuestFramePacer.Stop resumes the clock),
+            // even when the stream failed.
+            if (Interlocked.Exchange(ref _framePacer, null) is { } pacer && !pacer.Stop())
+            {
+                _framePacerLeft = true;
+            }
+        }
+
+        CancelUncapturedFlips("the command thread stopped");
+        return ended;
+    }
+
+    // SHARPEMU_MIN_GUEST_FPS (upstream's GuestFramePacer, default 4): the guest clock holds while a frame overruns its budget
+    // and the stream (or the GPU work the blocked stream waits on) is still producing it. Under the GPU process the hold
+    // reaches the guest process's clock through GuestClockHold.Forward (split protocol 19).
+    private SharpEmu.Libs.VideoOut.GuestFramePacer? _framePacer;
+
+    /// <summary>Whether the frame pacer runs (tests).</summary>
+    internal bool FramePacerRunning => Volatile.Read(ref _framePacer) is not null;
+
+    private void StartFramePacer(DeferredCommandThread producer)
+    {
+        if (SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps <= 0 || _framePacer is not null)
         {
             return;
         }
 
-        thread.Stop(() => thread.RunBatch(long.MaxValue, int.MaxValue, _betweenCommandItems ?? (() => { })));
-        CancelUncapturedFlips("the command thread stopped");
+        _framePacer = new SharpEmu.Libs.VideoOut.GuestFramePacer(() => producer.Producing,
+            SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps,
+            () => producer.Blocked && GpuWorkOutstanding());
+        Console.Error.WriteLine(FormattableString.Invariant(
+            $"[LOADER][INFO] Guest frame pacer: the guest clock holds once a frame takes longer than {1000 / SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps:F0} ms (SHARPEMU_MIN_GUEST_FPS={SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps})"));
     }
+
+    // Committed GPU work not finished yet (read on the pacer's thread: the shared event and the published serial only).
+    private bool GpuWorkOutstanding() => !_disposed && SignaledSerial() < Volatile.Read(ref _submittedSerial);
 
     // Host work for the worker, queued behind the work before it when called on the command thread.
     private bool PostToWorker(Action action,
@@ -374,7 +469,10 @@ internal sealed partial class MetalRenderHost
     {
         var size = (ulong)destination.Length;
         _commandThread!.WaitForPendingRange(address, size);
-        if (IsOwnedConcurrent(ConcurrentQuery.Word, address, size))
+        // The items that wrote the range have run, so a command-processor store among them that lands at completion is
+        // owed by now: the worker's read waits for it (TryReadGuest).
+        var storeOwed = Volatile.Read(ref _imageCache.PendingCompletionStores) != 0 && CompletionStoresMayOverlap(address, size);
+        if (storeOwed || IsOwnedConcurrent(ConcurrentQuery.Word, address, size) || _imageCache.HasStaleHtile(address, size))
         {
             if (CommandThreadReadReasons)
             {

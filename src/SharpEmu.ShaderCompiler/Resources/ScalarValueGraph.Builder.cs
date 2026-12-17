@@ -25,6 +25,8 @@ public sealed partial class ScalarValueGraph
     {
         private readonly ScalarValueGraph _graph = graph;
         private readonly Gen5ShaderProgram _program = graph.Program;
+        private HashSet<uint>? _firstLaneSources;
+        private bool _hasImageAccess;
         private readonly Dictionary<(int Block, int Slot), ScalarValue> _phis = [];
         private readonly Dictionary<uint, int> _blockByPc = [];
         private RegisterState?[] _entry = [];
@@ -47,6 +49,9 @@ public sealed partial class ScalarValueGraph
             var blockInstructions = new List<Gen5ShaderInstruction>[blockCount];
             foreach (var instruction in _program.Instructions)
             {
+                if (instruction.Control is Gen5ImageControl) _hasImageAccess = true;
+                if (instruction.Opcode == "VReadfirstlaneB32" && instruction.Sources is [{ Kind: Gen5OperandKind.VectorRegister } lane])
+                    (_firstLaneSources ??= []).Add(lane.Value);
                 var block = controlFlow.BlockOf(instruction.Pc);
                 if (block >= 0)
                 {
@@ -263,8 +268,16 @@ public sealed partial class ScalarValueGraph
                 merged.Scalars[register] = MergeSlot(block, register, visited, pending, SlotKind.Scalar, register);
             }
 
+            var emptyExec = !pending && _hasImageAccess && _firstLaneSources is { Count: >= 8 } ? EmptyExecEdge(block, visited) : null;
             for (var register = 0; register < VectorRegisterCount; register++)
             {
+                if (emptyExec is { } edge && _firstLaneSources!.Contains((uint)register) &&
+                    edge.Arm.Vectors[register] is { Kind: ScalarValueKind.Select } write && write.Operands[0] == edge.Skip.Exec)
+                {
+                    // Skipping a masked write with empty EXEC leaves exactly its false arm in every lane.
+                    merged.Vectors[register] = _graph.Select(edge.Skip.Exec, write.Operands[1], edge.Skip.Vectors[register]);
+                    continue;
+                }
                 merged.Vectors[register] = MergeSlot(block, ScalarRegisterCount + register, visited, pending, SlotKind.Vector, register);
             }
 
@@ -378,6 +391,23 @@ public sealed partial class ScalarValueGraph
             var instructions = _blockInstructions[block];
             terminator = instructions.Length != 0 ? instructions[^1] : null!;
             return terminator is not null;
+        }
+
+        private (RegisterState Skip, RegisterState Arm)? EmptyExecEdge(int join, List<(int Block, RegisterState State)> inputs)
+        {
+            if (inputs.Count != 2) return null;
+            var flow = _graph.ControlFlow;
+            for (var i = 0; i < 2; i++)
+            {
+                var (head, skip) = inputs[i];
+                var (arm, written) = inputs[1 - i];
+                if (head < 0 || arm < 0 || flow.Predecessors[arm].Count != 1 || flow.Predecessors[arm][0] != head ||
+                    flow.Successors[arm].Count != 1 || flow.Successors[arm][0] != join) continue;
+                if (TryGetTerminator(head, out var branch) && branch.Opcode == "SCbranchExecz" &&
+                    BranchTarget(branch) == flow.Blocks[join].StartPc &&
+                    _blockInstructions[arm] is { Length: 8 } moves && moves.All(op => op.Opcode == "VMovB32" && op.Control is null)) return (skip, written);
+            }
+            return null;
         }
 
         private static uint BranchTarget(Gen5ShaderInstruction branch) =>
@@ -658,9 +688,9 @@ public sealed partial class ScalarValueGraph
                 }
             }
 
-            if (opcode.EndsWith("SaveexecB64", StringComparison.Ordinal) || opcode.EndsWith("SaveexecB32", StringComparison.Ordinal))
+            if (opcode.Contains("Saveexec", StringComparison.Ordinal) || opcode.Contains("Wrexec", StringComparison.Ordinal))
             {
-                ApplySaveExec(instruction, state, destinationRegister);
+                ApplyExecOperation(instruction, state, destinationRegister);
                 return;
             }
 
@@ -1077,7 +1107,7 @@ public sealed partial class ScalarValueGraph
             }
         }
 
-        private void ApplySaveExec(Gen5ShaderInstruction instruction, RegisterState state, uint destinationRegister)
+        private void ApplyExecOperation(Gen5ShaderInstruction instruction, RegisterState state, uint destinationRegister)
         {
             var opcode = instruction.Opcode;
             var wide = opcode.EndsWith("B64", StringComparison.Ordinal);
@@ -1086,7 +1116,8 @@ public sealed partial class ScalarValueGraph
             var oldHigh = state.Scalars[ExecHigh];
             var source = MaskOf(instruction.Sources[0], state);
             var (sourceLow, sourceHigh) = wide ? ReadPair(instruction.Sources[0], state) : (Read(instruction.Sources[0], state), _graph.Constant(0u));
-            var name = opcode[1..opcode.IndexOf("Saveexec", StringComparison.Ordinal)];
+            var writeExec = opcode.Contains("Wrexec", StringComparison.Ordinal);
+            var name = opcode[1..opcode.IndexOf(writeExec ? "Wrexec" : "Saveexec", StringComparison.Ordinal)];
             ScalarValue Combine(ScalarValue oldMask, ScalarValue sourceMask, ScalarValue oldBits, ScalarValue sourceBits, out ScalarValue raw)
             {
                 switch (name)
@@ -1126,6 +1157,25 @@ public sealed partial class ScalarValueGraph
 
             var newExec = Combine(oldExec, source, oldLow, sourceLow, out var newLow);
             Combine(oldExec, source, oldHigh, sourceHigh, out var newHigh);
+            if (writeExec)
+            {
+                if (wide)
+                {
+                    WriteMaskPair(state, destinationRegister, newLow, newHigh, newExec);
+                    WriteMaskPair(state, ExecLow, newLow, newHigh, newExec);
+                    state.Scc = NotZero(Binary(ScalarOperation.Or32, newLow, newHigh));
+                }
+                else
+                {
+                    state.WriteScalar(destinationRegister, newLow);
+                    state.WriteScalar(ExecLow, newLow);
+                    if (state.Scalars[ExecHigh] is { IsConstant: true, ConstantU32: 0 })
+                        state.Exec = newExec;
+                    state.Scc = NotZero(newLow);
+                }
+                return;
+            }
+
             if (wide)
             {
                 state.WritePair(destinationRegister, oldLow, oldHigh);
@@ -1936,6 +1986,9 @@ public sealed partial class ScalarValueGraph
                     _graph.MemoryAperture(operand.Value));
             }
 
+            if (operand.Kind == Gen5OperandKind.EncodedConstant && Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits))
+                return (_graph.Constant((uint)bits), _graph.Constant((uint)(bits >> 32)));
+
             var low = Read(operand, state);
             var negative = operand.Kind == Gen5OperandKind.EncodedConstant && operand.Value is >= 193 and <= 208;
             return (low, _graph.Constant(negative ? uint.MaxValue : 0u));
@@ -1962,6 +2015,26 @@ public sealed partial class ScalarValueGraph
             }
 
             var (low, high) = ReadPair(operand, state);
+            // A constant is one mask for every lane only when it is empty or covers the whole wave. Any other constant
+            // (one lane, every lane but one) sets some lanes and not others, which a single mask value cannot hold: read
+            // as "nonzero", -2 made S_NOR_B64 of EXEC-or-0 an empty EXEC where it keeps lane 0, and the S_CBRANCH_EXECZ
+            // after it a branch that always skips.
+            if (low.IsConstant && high.IsConstant)
+            {
+                var wave64 = _graph.WaveSize != 32;
+                if (low.ConstantU32 == 0 && (!wave64 || high.ConstantU32 == 0))
+                {
+                    return _graph.Constant(false);
+                }
+
+                if (low.ConstantU32 == FullWaveMask && (!wave64 || high.ConstantU32 == FullWaveMask))
+                {
+                    return _graph.Constant(true);
+                }
+
+                return _graph.Undefined(ScalarValueType.Bool);
+            }
+
             return NotZero(Binary(ScalarOperation.Or32, low, high));
         }
 

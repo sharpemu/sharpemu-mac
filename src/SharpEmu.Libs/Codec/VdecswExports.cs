@@ -9,7 +9,9 @@ namespace SharpEmu.Libs.Codec;
 
 /// <summary>
 /// libSceVdecsw (software-assisted video decoder, asynchronous set/sync API).
-/// H.264 only, decoded by the FFmpeg session behind <see cref="IVdecswCodec"/>.
+/// H.264 and HEVC (The Last of Us Part I, upstream #1235), decoded by the FFmpeg session behind
+/// <see cref="IVdecswCodec"/>. The v1 structure sizes (DecoderConfigInfo 0x48, OutputInfo 0x30, AvcPictureInfo
+/// 0x68) are accepted next to the current ones.
 /// Decoding is synchronous inside the set/sync calls: an access unit is decoded
 /// when it is submitted (or as soon as the picture queue has room), so a "Sync"
 /// call can never be satisfied later than the matching "TrySync" call; the
@@ -71,34 +73,38 @@ public static class VdecswExports
     internal const int ErrorFrameWidthHeight = unchecked((int)0x8151020A);
 
     internal const uint CodecTypeAvc = 1;
+    internal const uint CodecTypeHevc = 974921;
     internal const ulong MinimumMemoryBytes = 16UL * 1024 * 1024;
     internal const uint FrameBufferAlignment = 0x100;
     internal const int MaxQueuedPictures = 4;
 
     private const int ComputeMemoryInfoSize = 0x18;
     private const int ComputeConfigInfoSize = 0x10;
-    private const int DecoderConfigInfoSize = 0x50;
+    private const int DecoderConfigInfoV1Size = 0x48;
     private const int DecoderMemoryInfoSize = 0x48;
     private const int InputDataSize = 0x30;
     private const int InputResultSize = 0x18;
     private const int FrameBufferSize = 0x18;
     private const int OutputInfoSize = 0x38;
+    private const int OutputInfoV1Size = 0x30;
     private const int AvcPictureInfoSize = 0x78;
+    private const int HevcPictureInfoSize = 0xB8;
     private const ulong MaxAccessUnitBytes = 32UL * 1024 * 1024;
     private const int MaxFrameDimension = 8192;
     private const int MaxOutputBuffers = 64;
 
     private static readonly ConcurrentDictionary<ulong, Decoder> Decoders = new();
     private static readonly ConcurrentDictionary<ulong, byte> ComputeQueues = new();
-    private static readonly ConcurrentDictionary<ulong, (ulong Handle, byte[] Info)> PictureInfos = new();
+    private static readonly ConcurrentDictionary<ulong, (ulong Handle, uint CodecType, byte[] Info)> PictureInfos = new();
     private static long _nextDecoder = unchecked((long)0x5644_5357_0000_0000UL);
     private static long _nextQueue = unchecked((long)0x5644_5351_0000_0000UL);
-    private static Func<IVdecswCodec?> _codecFactory = FfmpegVdecswCodec.TryCreate;
+    private static Func<uint, IVdecswCodec?> _codecFactory = FfmpegVdecswCodec.TryCreate;
 
-    private sealed class Decoder(ulong handle, IVdecswCodec codec, ulong maxFrameBufferSize) : IDisposable
+    private sealed class Decoder(ulong handle, uint codecType, IVdecswCodec codec, ulong maxFrameBufferSize) : IDisposable
     {
         public readonly object Gate = new();
         public ulong Handle { get; } = handle;
+        public uint CodecType { get; } = codecType;
         public IVdecswCodec Codec { get; } = codec;
         public ulong MaxFrameBufferSize { get; } = maxFrameBufferSize;
         public readonly Queue<PendingInput> Inputs = new();
@@ -201,7 +207,7 @@ public static class VdecswExports
             return ctx.SetReturn(ErrorArgumentPointer);
         }
 
-        var status = ReadConfig(ctx, configAddress, out var width, out var height);
+        var status = ReadConfig(ctx, configAddress, out _, out var width, out var height);
         if (status == 0 &&
             (!ctx.TryReadUInt64(memoryAddress, out var memorySize) || memorySize < DecoderMemoryInfoSize))
         {
@@ -241,7 +247,7 @@ public static class VdecswExports
             return ctx.SetReturn(ErrorArgumentPointer);
         }
 
-        var status = ReadConfig(ctx, configAddress, out _, out _);
+        var status = ReadConfig(ctx, configAddress, out var codecType, out _, out _);
         if (status != 0)
         {
             return ctx.SetReturn(status);
@@ -257,15 +263,16 @@ public static class VdecswExports
             return ctx.SetReturn(ErrorMemorySize);
         }
 
-        var codec = _codecFactory();
+        var codec = _codecFactory(codecType);
         if (codec is null)
         {
-            // FFmpeg (or its H.264 decoder) is not loadable on this host.
+            // FFmpeg (or its H.264/HEVC decoder) is not loadable on this host.
+            Console.Error.WriteLine($"[VDECSW][ERROR] sceVdecswCreateDecoder: FFmpeg could not open a decoder for codec type {codecType}.");
             return ctx.SetReturn(ErrorApiFail);
         }
 
         var handle = unchecked((ulong)Interlocked.Increment(ref _nextDecoder));
-        var decoder = new Decoder(handle, codec, maxFrameBytes);
+        var decoder = new Decoder(handle, codecType, codec, maxFrameBytes);
         Decoders[handle] = decoder;
         if (!ctx.TryWriteUInt64(handleAddress, handle))
         {
@@ -490,11 +497,13 @@ public static class VdecswExports
             return ErrorArgumentPointer;
         }
 
-        if (!ctx.TryReadUInt64(outputAddress, out var size) || size < OutputInfoSize)
+        if (!ctx.TryReadUInt64(outputAddress, out var size) || size < OutputInfoV1Size)
         {
             return ErrorStructSize;
         }
 
+        // A v1 OutputInfo (0x30) ends before the frame buffer offset and pitch fields.
+        var infoLength = (int)Math.Min(size, (ulong)OutputInfoSize);
         lock (decoder.Gate)
         {
             Advance(decoder, ignoreCapacity: false);
@@ -512,7 +521,7 @@ public static class VdecswExports
                 var marker = new byte[OutputInfoSize];
                 BinaryPrimitives.WriteUInt64LittleEndian(marker, size);
                 marker[0x09] = 1;
-                if (!ctx.Memory.TryWrite(outputAddress, marker))
+                if (!ctx.Memory.TryWrite(outputAddress, marker.AsSpan(0, infoLength)))
                 {
                     return ErrorArgumentPointer;
                 }
@@ -538,7 +547,7 @@ public static class VdecswExports
             info[0x09] = (byte)(ended && decoder.Pictures.Count == 0 ? 1 : 0);
             info[0x0A] = (byte)(picture.ErrorFrame ? 1 : 0);
             info[0x0B] = 1;
-            BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x0C), CodecTypeAvc);
+            BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x0C), decoder.CodecType);
             BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x10), picture.Width);
             BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x14), picture.Pitch);
             BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x18), picture.Height);
@@ -546,12 +555,15 @@ public static class VdecswExports
             BinaryPrimitives.WriteUInt64LittleEndian(info.AsSpan(0x28), (ulong)picture.Nv12.Length);
             BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x30), 0);
             BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x34), picture.Pitch);
-            if (!ctx.Memory.TryWrite(outputAddress, info))
+            if (!ctx.Memory.TryWrite(outputAddress, info.AsSpan(0, infoLength)))
             {
                 return ErrorArgumentPointer;
             }
 
-            PictureInfos[target.Pointer] = (decoder.Handle, BuildAvcPictureInfo(picture));
+            PictureInfos[target.Pointer] = (
+                decoder.Handle,
+                decoder.CodecType,
+                decoder.CodecType == CodecTypeHevc ? BuildHevcPictureInfo(picture) : BuildAvcPictureInfo(picture));
             return 0;
         }
     }
@@ -562,7 +574,7 @@ public static class VdecswExports
         Target = Generation.Gen5,
         LibraryName = "libSceVdecsw")]
     public static int VdecswGetAvcPictureInfo(CpuContext ctx) =>
-        ctx.SetReturn(GetPictureInfo(ctx, requireAvcCodec: false));
+        ctx.SetReturn(GetPictureInfo(ctx, requireHeaderCodec: false, pictureCodec: CodecTypeAvc));
 
     [SysAbiExport(
         Nid = "FzECy3Wxxas",
@@ -570,20 +582,17 @@ public static class VdecswExports
         Target = Generation.Gen5,
         LibraryName = "libSceVdecsw")]
     public static int VdecswGetPictureInfo(CpuContext ctx) =>
-        ctx.SetReturn(GetPictureInfo(ctx, requireAvcCodec: true));
+        ctx.SetReturn(GetPictureInfo(ctx, requireHeaderCodec: true, pictureCodec: null));
 
-    // The decoder only produces AVC pictures, so an OutputInfo can never refer
-    // to an HEVC or VP9 picture.
     [SysAbiExport(
         Nid = "PzF+L5zXoyg",
         ExportName = "sceVdecswGetHevcPictureInfo",
         Target = Generation.Gen5,
         LibraryName = "libSceVdecsw")]
     public static int VdecswGetHevcPictureInfo(CpuContext ctx) =>
-        ctx.SetReturn(ctx[CpuRegister.Rdi] == 0 || ctx[CpuRegister.Rsi] == 0
-            ? ErrorArgumentPointer
-            : ErrorOutputInfo);
+        ctx.SetReturn(GetPictureInfo(ctx, requireHeaderCodec: false, pictureCodec: CodecTypeHevc));
 
+    // The decoder produces AVC and HEVC pictures only, so an OutputInfo can never refer to a VP9 picture.
     [SysAbiExport(
         Nid = "LEqH+dkMszo",
         ExportName = "sceVdecswGetVp9PictureInfo",
@@ -594,7 +603,9 @@ public static class VdecswExports
             ? ErrorArgumentPointer
             : ErrorOutputInfo);
 
-    private static int GetPictureInfo(CpuContext ctx, bool requireAvcCodec)
+    // pictureCodec: the codec the getter's info structure belongs to (null for the generic getter, which answers with
+    // the delivered picture's own info).
+    private static int GetPictureInfo(CpuContext ctx, bool requireHeaderCodec, uint? pictureCodec)
     {
         var outputAddress = ctx[CpuRegister.Rdi];
         var firstAddress = ctx[CpuRegister.Rsi];
@@ -604,7 +615,7 @@ public static class VdecswExports
             return ErrorArgumentPointer;
         }
 
-        if (!ctx.TryReadUInt64(outputAddress, out var outputSize) || outputSize < OutputInfoSize ||
+        if (!ctx.TryReadUInt64(outputAddress, out var outputSize) || outputSize < OutputInfoV1Size ||
             !ctx.TryReadUInt64(firstAddress, out var firstSize) || firstSize < sizeof(ulong))
         {
             return ErrorStructSize;
@@ -619,7 +630,8 @@ public static class VdecswExports
 
         var pictureCount = header[0x0B];
         var codecType = BinaryPrimitives.ReadUInt32LittleEndian(header[0x0C..]);
-        if (pictureCount > 1 || (requireAvcCodec && codecType != CodecTypeAvc && pictureCount != 0))
+        if (pictureCount > 1 ||
+            (requireHeaderCodec && codecType is not (CodecTypeAvc or CodecTypeHevc) && pictureCount != 0))
         {
             // Field pictures (a second picture info) are not produced.
             return ErrorOutputInfo;
@@ -629,10 +641,12 @@ public static class VdecswExports
         if (pictureCount == 0 || header[0x08] == 0)
         {
             // No picture (end-of-sequence marker): an invalid, otherwise empty info.
-            info = new byte[AvcPictureInfoSize];
+            info = new byte[pictureCodec == CodecTypeHevc ? HevcPictureInfoSize : AvcPictureInfoSize];
         }
-        else if (!PictureInfos.TryGetValue(framePointer, out var found))
+        else if (!PictureInfos.TryGetValue(framePointer, out var found) ||
+                 (pictureCodec is { } expected && found.CodecType != expected))
         {
+            // A frame buffer no decoder returned, or a picture of the other codec.
             return ErrorOutputInfo;
         }
         else
@@ -652,7 +666,7 @@ public static class VdecswExports
                 return ErrorStructSize;
             }
 
-            if (!WriteInfo(ctx, secondAddress, secondSize, new byte[AvcPictureInfoSize]))
+            if (!WriteInfo(ctx, secondAddress, secondSize, new byte[info.Length]))
             {
                 return ErrorArgumentPointer;
             }
@@ -664,7 +678,7 @@ public static class VdecswExports
     // Writes the body after thisSize, clamped to the caller's declared size.
     private static bool WriteInfo(CpuContext ctx, ulong address, ulong declaredSize, byte[] info)
     {
-        var length = (int)Math.Min(declaredSize, AvcPictureInfoSize) - sizeof(ulong);
+        var length = (int)Math.Min(declaredSize, (ulong)info.Length) - sizeof(ulong);
         return length <= 0 ||
             ctx.Memory.TryWrite(address + sizeof(ulong), info.AsSpan(sizeof(ulong), length));
     }
@@ -744,6 +758,22 @@ public static class VdecswExports
         }
     }
 
+    // The leading SceVdecswHevcPictureInfo fields (upstream #1235): validity, timestamps, attached data, coded size
+    // and an unspecified video format (5).
+    private static byte[] BuildHevcPictureInfo(Videodec2DecodedFrame picture)
+    {
+        var info = new byte[HevcPictureInfoSize];
+        BinaryPrimitives.WriteUInt64LittleEndian(info, HevcPictureInfoSize);
+        info[0x08] = 1;
+        BinaryPrimitives.WriteUInt64LittleEndian(info.AsSpan(0x10), picture.Pts);
+        BinaryPrimitives.WriteUInt64LittleEndian(info.AsSpan(0x18), picture.Dts);
+        BinaryPrimitives.WriteUInt64LittleEndian(info.AsSpan(0x20), picture.AttachedData);
+        BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x28), picture.Width);
+        BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(0x2C), picture.Height);
+        info[0x47] = 5;
+        return info;
+    }
+
     private static byte[] BuildAvcPictureInfo(Videodec2DecodedFrame picture)
     {
         var info = new byte[AvcPictureInfoSize];
@@ -762,24 +792,26 @@ public static class VdecswExports
         return info;
     }
 
-    private static int ReadConfig(CpuContext ctx, ulong address, out int width, out int height)
+    private static int ReadConfig(CpuContext ctx, ulong address, out uint codecType, out int width, out int height)
     {
+        codecType = 0;
         width = 0;
         height = 0;
-        if (!ctx.TryReadUInt64(address, out var size) || size < DecoderConfigInfoSize)
+        if (!ctx.TryReadUInt64(address, out var size) || size < DecoderConfigInfoV1Size)
         {
             return ErrorStructSize;
         }
 
-        if (!ctx.TryReadUInt32(address + 0x0C, out var codecType) ||
+        if (!ctx.TryReadUInt32(address + 0x0C, out codecType) ||
             !ctx.TryReadInt32(address + 0x18, out width) ||
             !ctx.TryReadInt32(address + 0x1C, out height))
         {
             return ErrorConfigInfo;
         }
 
-        if (codecType != CodecTypeAvc)
+        if (codecType is not (CodecTypeAvc or CodecTypeHevc))
         {
+            Console.Error.WriteLine($"[VDECSW][ERROR] unsupported codec type {codecType}.");
             return ErrorCodecType;
         }
 
@@ -820,5 +852,7 @@ public static class VdecswExports
         _codecFactory = FfmpegVdecswCodec.TryCreate;
     }
 
-    internal static void SetCodecFactoryForTests(Func<IVdecswCodec?> factory) => _codecFactory = factory;
+    internal static void SetCodecFactoryForTests(Func<IVdecswCodec?> factory) => _codecFactory = _ => factory();
+
+    internal static void SetCodecFactoryForTests(Func<uint, IVdecswCodec?> factory) => _codecFactory = factory;
 }

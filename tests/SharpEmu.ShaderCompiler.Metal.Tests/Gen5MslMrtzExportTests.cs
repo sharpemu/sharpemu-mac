@@ -57,6 +57,11 @@ public sealed class Gen5MslMrtzExportTests(ITestOutputHelper output)
     // UINT16_ABGR: stencil in X[23:16].
     [InlineData(Gen5ColorExportFormat.Uint16Abgr, 0x3u, Compressed, 0x00A51234u, 0xA5u)]
     [InlineData(null, 0x3u, Compressed, 0x00A51234u, 0xA5u)]
+    // COMPR enables are per VGPR (RDNA2 ISA, EXP fields: "COMPR==1: export half-dword enable. Valid values are
+    // 0x0,3,c,f; [0] enables VSRC0 : R,G from one VGPR"). EN bit 0 alone therefore still enables the stencil half
+    // of VSRC0 (upstream 3b5896ee4 gates it on bit 1 only and drops it), and VSRC1 alone (0xC) carries no stencil.
+    [InlineData(Gen5ColorExportFormat.Uint16Abgr, 0x1u, Compressed, 0x00A51234u, 0xA5u)]
+    [InlineData(Gen5ColorExportFormat.Uint16Abgr, 0xCu, Compressed, 0x00A51234u, EncoderReference)]
     // 32_R carries no stencil, and a disabled Y channel exports none: the reference stays.
     [InlineData(Gen5ColorExportFormat.R32, 0xFu, 0u, 0x1A5u, EncoderReference)]
     [InlineData(Gen5ColorExportFormat.Abgr32, 0x1u, 0u, 0x1A5u, EncoderReference)]
@@ -107,26 +112,40 @@ public sealed class Gen5MslMrtzExportTests(ITestOutputHelper output)
         Assert.DoesNotContain("[[sample_mask]]", shader.Source, StringComparison.Ordinal);
     }
 
-    // The guest asked for the depth test before the shader, but a depth, stencil or coverage export decides
-    // the fragment after the shader ran, and Metal rejects depth or stencil outputs with
-    // [[early_fragment_tests]]: no export may get the attribute; without one the request's flag does.
+    // An early-depth request with an export comes only from DEPTH_BEFORE_SHADER (PixelStageInputResolver
+    // .TestsDepthBeforeShader), which tests and writes depth and stencil before the shader: the attribute is declared,
+    // the depth and stencil exports (which Metal rejects beside it, and which have no test left to feed) are dropped,
+    // and a coverage export, which Metal accepts beside it, stays. The library compiles on the device.
     [Theory]
-    [InlineData(true, false, false, false)]
-    [InlineData(false, true, false, false)]
-    [InlineData(false, false, true, false)]
-    [InlineData(true, true, true, false)]
-    [InlineData(false, false, false, true)]
-    public void AnEarlyDepthRequestGetsTheAttributeOnlyWithoutDepthStencilOrCoverageExports(
-        bool depth, bool stencil, bool sampleMask, bool attribute)
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    public void AnEarlyDepthRequestGetsTheAttributeAndDropsDepthAndStencilExports(bool depth, bool stencil, bool sampleMask)
     {
         var shader = Compile(Program([Depth, 0x1A5, 0xFFFF, 0], 0xF, 0), Gen5ColorExportFormat.Abgr32, stencil, sampleMask,
             depth, earlyDepth: true);
-        Assert.Equal(attribute, shader.Source.Contains("[[early_fragment_tests]]", StringComparison.Ordinal));
+        Assert.Contains("[[early_fragment_tests]]", shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain("[[depth(", shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain("[[stencil]]", shader.Source, StringComparison.Ordinal);
+        Assert.Equal(sampleMask, shader.Source.Contains("[[sample_mask]]", StringComparison.Ordinal));
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1")
         {
             Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var error), $"{error}\n{shader.Source}");
             MetalNative.ReleaseCollisionLibrary(library);
         }
+    }
+
+    // Without the early request the exports stay outputs.
+    [Fact]
+    public void ALateRequestKeepsDepthAndStencilExports()
+    {
+        var shader = Compile(Program([Depth, 0x1A5, 0xFFFF, 0], 0xF, 0), Gen5ColorExportFormat.Abgr32, stencil: true, sampleMask: false,
+            depth: true, earlyDepth: false);
+        Assert.DoesNotContain("[[early_fragment_tests]]", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("[[depth(", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("[[stencil]]", shader.Source, StringComparison.Ordinal);
     }
 
     private static Gen5MslShader Compile(uint[] words, Gen5ColorExportFormat? format, bool stencil, bool sampleMask,

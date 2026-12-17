@@ -128,7 +128,8 @@ public sealed class Gen5MslDivisionTests(ITestOutputHelper output)
         var shader = Gen5ComputeFixtures.CompileRequestOrThrow(
             new Gen5ComputeFixture("rcp-iflag", IntegerReciprocal, StoreScalarResourceBase: 8, StoreBackingBytes: Threads * 4),
             localSizeX: Threads);
-        Assert.Contains("fma(", shader.Source, StringComparison.Ordinal);
+        // In the kernel: the prelude's V_LOG_F32 polynomial (sharpemu_log2_f32) is built of fmas.
+        Assert.Contains("fma(", shader.Source[shader.Source.IndexOf("kernel void", StringComparison.Ordinal)..], StringComparison.Ordinal);
         if (!DeviceGateOpen())
         {
             return;

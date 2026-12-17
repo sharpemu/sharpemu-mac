@@ -135,7 +135,9 @@ internal sealed partial class MetalRenderHost
 
         _labelTouchClass = -1;
         var labels = _deferredLabelCopies.Count != 0;
-        if (labels && (_computeEncoder != 0 || LabelsAtCommit) && DeferredLabelCopiesTouch(address, size))
+        // The same question OrderAfterDeferredCopies asks: a copy held for the open render pass lands before the draw
+        // that binds its bytes too, so a hit there would leave the draw reading the bytes before the copy.
+        if (labels && HeldCopiesOrderBeforeBinds && DeferredLabelCopiesTouch(address, size))
         {
             return MissReadBinding(ref memo.RefusedLabel);
         }

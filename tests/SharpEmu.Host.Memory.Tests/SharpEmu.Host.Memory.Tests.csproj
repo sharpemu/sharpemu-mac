@@ -14,4 +14,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))"><ProjectReference Include="../../src/platforms/windows/SharpEmu.Host.Windows/SharpEmu.Host.Windows.csproj" /></ItemGroup>
   <ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /><PackageReference Include="xunit" /><PackageReference Include="xunit.runner.visualstudio"><PrivateAssets>all</PrivateAssets></PackageReference></ItemGroup>
   <ItemGroup><Compile Include="../SharpEmu.Libs.Tests/Memory/NativePageProtection.cs" Link="NativePageProtection.cs" /></ItemGroup>
+  <!-- Under Rosetta, keeps the GC's process-wide barrier off thread_get_state in this x86-64 test process. -->
+  <ItemGroup><Compile Include="../Shared/RosettaSafeFlushInitializer.cs" Link="Shared/RosettaSafeFlushInitializer.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../Shared/AllocationMeasurement.cs" Link="Shared/AllocationMeasurement.cs" /><Using Include="SharpEmu.Tests.Shared" /></ItemGroup>
 </Project>

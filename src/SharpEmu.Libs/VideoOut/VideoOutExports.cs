@@ -30,6 +30,7 @@ public static partial class VideoOutExports
     private const int OrbisVideoOutErrorUnsupportedOutputMode = unchecked((int)0x80290016);
     private const int OrbisVideoOutErrorUnavailableOutputMode = unchecked((int)0x80290019);
     private const int OrbisVideoOutErrorInvalidOption = unchecked((int)0x8029001A);
+    private const int OrbisVideoOutErrorUnsupportedOperation = unchecked((int)0x8029001C);
     private const int SceVideoOutBusTypeMain = 0;
     private const int SceVideoOutBufferAttributeOptionNone = 0;
     private const int MaxOpenPorts = 4;
@@ -158,7 +159,7 @@ public static partial class VideoOutExports
     public static void ConfigureApplicationInfo(string? title, string? titleId, string? version) =>
         ConfigureApplicationInfo(title, titleId, version, proMode: false);
 
-    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version, bool proMode)
+    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version, bool proMode, bool homebrew = false)
     {
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(title))
@@ -169,6 +170,11 @@ public static partial class VideoOutExports
         if (!string.IsNullOrWhiteSpace(titleId))
         {
             parts.Add($"[{titleId.Trim()}]");
+        }
+
+        if (homebrew)
+        {
+            parts.Add("[Homebrew]");
         }
 
         if (proMode)
@@ -283,6 +289,16 @@ public static partial class VideoOutExports
         RequestHostShutdown("host-interrupt");
     }
 
+    internal static void RequestQuitFromSystemMenu()
+    {
+        if (Interlocked.Exchange(ref _presentationWindowCloseNotified, 1) != 0)
+        {
+            return;
+        }
+
+        RequestHostShutdown("system-menu-quit");
+    }
+
     private static void RequestHostShutdown(string reason)
     {
         Console.Error.WriteLine($"[LOADER][INFO] Host shutdown requested: {reason}");
@@ -349,6 +365,11 @@ public static partial class VideoOutExports
         // whether it took the advertised display or went its own way.
         public uint RegisteredWidth { get; set; }
         public uint RegisteredHeight { get; set; }
+
+        // The display-buffer labels the AGC flip packets write (TryGetAgcBufferLabel), in guest memory.
+        public ICpuMemory? LabelMemory;
+        public IGuestMemoryAllocator? LabelAllocator;
+        public ulong Labels;
         public uint RefreshRate { get; set; } = GuestRefreshRate;
         public ulong OutputMode { get; set; } = SceVideoOutOutputModeDefault;
         public float Gamma { get; set; } = 1.0f;
@@ -383,7 +404,8 @@ public static partial class VideoOutExports
         public ulong AddressRight { get; set; }
     }
 
-    private readonly record struct FlipEventRegistration(ulong Equeue, ulong UserData);
+    private readonly record struct FlipEventRegistration(ulong Equeue, ulong UserData,
+        KernelEventQueueCompatExports.DisplayEventSubscription? Subscription = null);
 
     private readonly record struct BufferAttribute(
         ulong PixelFormat,
@@ -440,8 +462,10 @@ public static partial class VideoOutExports
                 Handle = handle,
                 OpenTimestamp = openedAt,
                 DisplayClock = new VideoOutDisplayClock(openedAt,
-                    KernelRuntimeCompatExports.ReadProcessTimeCounterAt(openedAt),
-                    KernelRuntimeCompatExports.ReadTscCounter(), timestampFrequency),
+                    KernelRuntimeCompatExports.ReadProcessTimeCounter(),
+                    KernelRuntimeCompatExports.ReadTscCounter(), timestampFrequency,
+                    KernelRuntimeCompatExports.ReadProcessTimeCounter,
+                    KernelRuntimeCompatExports.ProcessTimeCounterFrequency),
             };
             return handle;
         }
@@ -509,7 +533,9 @@ public static partial class VideoOutExports
                 {
                     CancelFlipLocked(request);
                 }
-                _ports.Remove(handle);
+                if (_ports.Remove(handle, out var port) && port.Labels != 0)
+                    port.LabelAllocator!.TryFreeGuestMemory(port.Labels);
+                _agcBufferState?.ClosePort(handle);
                 Monitor.PulseAll(_stateGate);
             }
         });
@@ -1094,11 +1120,11 @@ public static partial class VideoOutExports
             var existingIndex = port.FlipEvents.FindIndex(registration => registration.Equeue == equeue);
             if (existingIndex >= 0)
             {
-                port.FlipEvents[existingIndex] = new FlipEventRegistration(equeue, userData);
+                port.FlipEvents[existingIndex] = port.FlipEvents[existingIndex] with { UserData = userData };
             }
             else
             {
-                port.FlipEvents.Add(new FlipEventRegistration(equeue, userData));
+                port.FlipEvents.Add(new FlipEventRegistration(equeue, userData, new()));
             }
         }
 
@@ -1108,6 +1134,9 @@ public static partial class VideoOutExports
         }
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
+
+    // sceVideoOutSetFlipMaster, sceVideoOutClearFlipMaster and sceVideoOutDeleteFlipEvent live in
+    // VideoOutExports.Extended.cs.
 
     #pragma warning disable SHEM006
     [SysAbiExport(
@@ -2221,6 +2250,7 @@ public static partial class VideoOutExports
     private static bool PaceFlip(int handle, int flipMode)
     {
         long? readyAt = null;
+        long? scheduled = null;
         while (true)
         {
             long target;
@@ -2229,14 +2259,17 @@ public static partial class VideoOutExports
                 if (!_ports.TryGetValue(handle, out var port)) return false;
                 var now = Stopwatch.GetTimestamp();
                 readyAt ??= now;
+                var fpsInterval = VideoOutDisplayClock.FpsLimitInterval(HostVideoHost.EffectiveFpsLimit(port.RefreshRate));
                 target = VideoOutDisplayClock.NextFlipTimestamp(port.DisplayClock.AnchorTimestamp, port.LastCpuFlipTimestamp,
-                    now, port.RefreshRate, port.FlipRate, flipMode, port.OutputHeight, port.WindowTop, port.WindowBottom, readyAt.Value);
+                    now, port.RefreshRate, port.FlipRate, flipMode, port.OutputHeight, port.WindowTop, port.WindowBottom, readyAt.Value,
+                    fpsInterval);
                 if (_flipPacingDisabled || target <= now)
                 {
-                    port.LastCpuFlipTimestamp = now;
+                    port.LastCpuFlipTimestamp = VideoOutDisplayClock.FlipAnchor(now, scheduled, fpsInterval);
                     return true;
                 }
             }
+            scheduled = target;
             HostTiming.SleepUntil(target);
         }
     }

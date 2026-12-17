@@ -20,6 +20,10 @@ public sealed class DrawResolutionInputsTests
 
     private static Exception Fatal(string message) => new RenderExecutorFatalException(message);
 
+    // Colour target resolution is an executor instance method since packed colour targets consult the host's format
+    // support (PackedColorTarget.Select); RecordingRenderHost accepts every format, as the static resolver did.
+    private static readonly RenderExecutor Executor = new(new RecordingRenderHost(), new FakePipelineProvider(), strictDrawResources: false);
+
     [Theory]
     [InlineData(0xFFFF_FFFFu)]
     [InlineData(0x1234_5678u)]
@@ -83,7 +87,7 @@ public sealed class DrawResolutionInputsTests
         int count;
         try
         {
-            count = RenderExecutor.ResolveColorTargets(context, colors, slots);
+            count = Executor.ResolveColorTargets(context, colors, slots);
             depth = DepthTargetResolver.Resolve(context, Formats, Fatal);
         }
         catch (Exception exception) when (exception is RenderExecutorFatalException or ArgumentException or InvalidOperationException)

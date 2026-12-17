@@ -240,11 +240,16 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     public GpuCommandInterpreter(ICommandStreamHost host, int queueId, int interruptEventId)
     {
         _host = host;
+        _indirectArguments = new(host);
         QueueId = queueId;
         InterruptEventId = interruptEventId;
         TypedRegisters = new RegisterBanks(host.Fatal);
         UsePacketBlocks = PacketBlockReads.Enabled && host.SupportsCommandBlocks;
     }
+
+    private readonly IndirectArgumentWindow _indirectArguments;
+    internal IndirectArgumentWindow? IndirectArguments => ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) &&
+        _host.IndirectArgumentWrites is not null ? _indirectArguments : null;
 
     public int QueueId { get; }
 
@@ -390,8 +395,10 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     {
         var before = TypedRegisters.Context;
         _lastWriteLength = 0;
+        _displayWaitAddress = 0;
         // A register reset leaves labels in memory as they are; only this queue's own soft wait ends.
         EndSoftWait();
+        IndirectArguments?.Clear();
         Registers.Reset();
         TypedRegisters.Reset();
         IndexTypeAndSize = 0;
@@ -437,6 +444,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
 
         if (execution.IsEmpty && dwordCount != 0)
         {
+            IndirectArguments?.Clear();
             execution.Push(new PacketCursor(address, dwordCount, ringChunkBase: address));
         }
 
@@ -473,6 +481,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         }
         finally
         {
+            if (execution.IsEmpty) IndirectArguments?.Clear();
             _execution = null;
             _submittedCommands = default;
             _submittedRegisterTables = null;
@@ -497,7 +506,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         }
 
         var stopDepth = execution.Depth;
-        ReadBehindEarlierWork(address);
+        ReadBehindEarlierWork(address, dwordCount);
         execution.Push(new PacketCursor(address, dwordCount, ringChunkBase: address));
         RunPackets(execution, stopDepth);
     }
@@ -508,7 +517,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         var execution = RequireExecution();
         if (!followedChunkAdvance)
         {
-            ReadBehindEarlierWork(address);
+            ReadBehindEarlierWork(address, dwordCount);
         }
 
         execution.Pop();
@@ -553,7 +562,8 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
             _ => false,
         };
 
-    private void ReadBehindEarlierWork(ulong address)
+    // The read names the whole buffer, so a host that waits for that work brings all of it in at once.
+    private void ReadBehindEarlierWork(ulong address, uint dwordCount)
     {
         if (!_callReadsBehindWork && !CallsReadBehindAllWork)
         {
@@ -562,8 +572,17 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
 
         _callReadsBehindWork = false;
         Span<byte> first = stackalloc byte[sizeof(uint)];
-        _ = _host.TryReadGuestOperand(address, first);
+        _ = _host.TryReadCommandSpan(address, first, CommandSpan(address, BufferEnd(address, dwordCount)), operand: true);
     }
+
+    // The most of a command buffer one read names to the host (ICommandStreamHost.TryReadCommandSpan).
+    internal const ulong MaxCommandSpanBytes = 1UL << 20;
+
+    private static ulong BufferEnd(ulong address, uint dwordCount) => address + (ulong)dwordCount * sizeof(uint);
+
+    // The bytes from the address to the end of its buffer, bounded; zero when the address is at or past the end.
+    private static ulong CommandSpan(ulong address, ulong bufferEnd) =>
+        bufferEnd > address ? Math.Min(bufferEnd - address, MaxCommandSpanBytes) : 0;
 
     public void Suspend() => SuspendOn(CommandWaitCondition.Unknown);
 
@@ -720,7 +739,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
             var remaining = cursor.Remaining;
             var offset = cursor.Offset;
 
-            if (header == PacketHeader.FillerHeader)
+            if (header == PacketHeader.FillerHeader || PacketHeader.IsHeaderOnlyNop(header))
             {
                 Trace(PacketTraceOutcome.Filler, in cursor, offset, header, 1, 1, cursorIndex);
                 cursor.Offset++;
@@ -812,7 +831,8 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
             {
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketRead))
                 {
-                    payload = ReadPayload(cursorIndex, packetAddress, length - 1, remaining);
+                    payload = ReadPayload(cursorIndex, packetAddress, length - 1, remaining,
+                        cursor.FollowedChunkAdvance ? 0 : BufferEnd(cursor.Address, cursor.DwordCount));
                 }
             }
 
@@ -823,7 +843,8 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
 
             // Any packet but a run packet closes an open run first, and breaks the chain of same-program dispatches that
             // opens one.
-            if (_runs is { } runs && !IsRunPacket(header, payload))
+            if (_runs is { } runs && (!IsRunPacket(header, payload) || (_indirectArguments.HasReads &&
+                opcode == PacketOpcode.EventWrite && (payload[0] & 0x3Fu) is 0x07 or 0x0F or 0x10)))
             {
                 runs.BreakChain();
                 if (runs.Active && CloseRun(execution))
@@ -1129,7 +1150,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         window.Generation = -1;
         var words = window.Words.AsSpan(0, (int)dwords);
         RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.Header, words.Length * sizeof(uint));
-        if (!TryReadCommand(packetAddress, MemoryMarshal.AsBytes(words)))
+        if (!TryReadCommand(packetAddress, MemoryMarshal.AsBytes(words), BufferEnd(cursor.Address, cursor.DwordCount)))
         {
             return null;
         }
@@ -1147,7 +1168,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         {
             return PacketHeader.CustomCode(header) switch
             {
-                PacketCustomCode.Zero => payload.IsEmpty || (payload[0] & 0xFFFF_0000u) != MarkerMagic,
+                PacketCustomCode.Zero => payload.IsEmpty || (payload[0] & 0xFFFF_0000u) != MarkerMagic || !MarkerHasSideEffect(payload[0] & 0xFFFu),
                 PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.IndexCount or PacketCustomCode.DrawIndexAuto or
                     PacketCustomCode.ShaderRegisterTable or PacketCustomCode.ContextRegisterTable or PacketCustomCode.UserConfigRegisterTable => true,
                 _ => false,
@@ -1209,7 +1230,9 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         return scratch;
     }
 
-    private ReadOnlySpan<uint> ReadPayload(int depth, ulong packetAddress, uint payloadDwords, uint remaining)
+    // bufferEnd ends the packet's buffer, or is zero for a ring chunk the guest still appends to: the host may bring the
+    // rest of the buffer in with this read (TryReadCommand).
+    private ReadOnlySpan<uint> ReadPayload(int depth, ulong packetAddress, uint payloadDwords, uint remaining, ulong bufferEnd)
     {
         var blockWords = BlockWords(depth, packetAddress, remaining, payloadDwords + 1, payloadDwords + 1);
         if (!blockWords.IsEmpty)
@@ -1232,7 +1255,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         {
             RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.Payload, scratch.Length * sizeof(uint));
         }
-        if (payloadDwords != 0 && !TryReadCommand(packetAddress + sizeof(uint), MemoryMarshal.AsBytes(scratch)))
+        if (payloadDwords != 0 && !TryReadCommand(packetAddress + sizeof(uint), MemoryMarshal.AsBytes(scratch), bufferEnd))
         {
             throw _host.Fatal($"The command stream cannot read a packet: address=0x{packetAddress:X16} dwords={payloadDwords + 1}.");
         }
@@ -1255,7 +1278,9 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         }
     }
 
-    private bool TryReadCommand(ulong address, Span<byte> destination)
+    // bufferEnd, when nonzero, ends the command buffer the read starts into: the host may bring the rest of it in with this
+    // read (ICommandStreamHost.TryReadCommandSpan).
+    private bool TryReadCommand(ulong address, Span<byte> destination, ulong bufferEnd = 0)
     {
         if (!_submittedCommands.IsEmpty && address >= _submittedCommandAddress)
         {
@@ -1266,7 +1291,11 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
                 return true;
             }
         }
-        return _host.TryReadGuest(address, destination);
+
+        var span = CommandSpan(address, bufferEnd);
+        return span > (ulong)destination.Length
+            ? _host.TryReadCommandSpan(address, destination, span, operand: false)
+            : _host.TryReadGuest(address, destination);
     }
 
     // A register table embedded in the root comes from the submit-time copy only when the copy was made for tables too.
@@ -1492,6 +1521,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     internal void WriteBytes(ulong address, ReadOnlySpan<byte> source, string kind = "WRITE_BYTES", [CallerMemberName] string caller = "")
     {
         NotePacketBlockWrite();
+        _host.IndirectArgumentWrites?.Invalidate(address, (ulong)source.Length);
         if (_host.TryDeferOrderedWrite(QueueId, address, source))
         {
             _lastWriteLength = 0;

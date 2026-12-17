@@ -291,7 +291,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     // Short queues are the query/barrier pattern where the renderer otherwise waits
     // for a newly woken thread to resolve only a handful of jobs.
     private const int MaximumCallerOutstanding = 8;
+    // Set by Stop: the resolvers leave, queued jobs are released and new ones are not queued.
     private bool _stopping;
+    // Set by Stop once it has waited for the resolvers (ended or left): no wait on this prefetch waits any longer.
+    private bool _stopped;
 
     public ParallelProgramPrefetch(RenderExecutor executor, IRenderHost host, IConcurrentResolveHost concurrent)
         : this(executor, host, concurrent, concurrent.AllowsCallerResolution)
@@ -318,12 +321,15 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         // worker's stack, since they resolve what the worker would resolve itself.
         foreach (var shard in _shards)
         {
-            shard.Thread = SharpEmu.HLE.Host.HostHelperThread.Start(count == 1 ? "SharpEmu program resolve" : $"SharpEmu program resolve {shard.Index}",
+            shard.Thread = SharpEmu.HLE.Host.HostHelperThread.Start(count == 1 ? ThreadName : $"{ThreadName} {shard.Index}",
                 16 * 1024 * 1024, () => Run(shard));
         }
     }
 
     internal int ShardCount => _shards.Length;
+
+    // For tests: whether every resolver thread has returned.
+    internal bool ResolversEnded => _shards.All(shard => shard.Thread?.Join(TimeSpan.Zero) ?? true);
 
     // For tests: whether a shard's thread holds its head's claim (under _lock).
     internal bool IsWorkerClaimed(int shard)
@@ -612,6 +618,16 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         lock (_lock)
         {
             job.Index = Submitted;
+            if (_stopping)
+            {
+                // Stopped: no resolver is left to take it. It is returned finished and abandoned (State 2), as a job
+                // whose resolution threw, so its take refuses it and the draw or dispatch resolves its own programs.
+                Submitted++;
+                job.State = 2;
+                Volatile.Write(ref _finished, FinishedPrefix());
+                return job;
+            }
+
             shard.Queue.Enqueue(job);
             Submitted++;
             _outstanding++;
@@ -648,7 +664,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         using var profile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPrefetchDrainWait);
         lock (_lock)
         {
-            while (_outstanding != 0)
+            while (_outstanding != 0 && !_stopped)
             {
                 _waiters++;
                 Monitor.Wait(_lock);
@@ -689,7 +705,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         using var profile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPrefetchOrderWait);
         lock (_lock)
         {
-            while (_finished < count)
+            while (_finished < count && !_stopped)
             {
                 _waiters++;
                 Monitor.Wait(_lock);
@@ -706,7 +722,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         {
             _paused = true;
             // Every shard's running resolution, its thread's or the caller's.
-            while (AnyRunning())
+            while (AnyRunning() && !_stopped)
             {
                 _waiters++;
                 Monitor.Wait(_lock);
@@ -1444,7 +1460,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
         lock (_lock)
         {
-            while (job.State == 0)
+            // Stopped with the job still unresolved (a resolver left running in it): the take refuses it as abandoned.
+            while (job.State == 0 && !_stopped)
             {
                 _waiters++;
                 Monitor.Wait(_lock);
@@ -1763,7 +1780,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
             var drawMark = MarkAllocation(AllocationStep.Begin, 0);
             job.Inputs = RenderExecutor.ProgramInputsOf(job.Banks, _host.FormatSupport, WorkerScratch.Enabled ? _fatal : _host.Fatal, job.Indexed,
-                job.StartInstanceUserData);
+                job.StartInstanceUserData, _host.SupportsShaderStencilExport);
             drawMark = MarkAllocation(AllocationStep.Inputs, drawMark);
             job.ProgramState = _executor.ProgramState;
             job.Programs = _executor.ResolveGraphicsPrograms(job.Banks, in job.Inputs);
@@ -1822,12 +1839,68 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
     }
 
-    public void Dispose()
+    /// <summary>The resolver threads' name (and their HostThreadLifetime kind); several shards add an index.</summary>
+    public const string ThreadName = "SharpEmu program resolve";
+
+    // How long Stop waits for each resolver to leave its resolution before reporting it (tests shorten it).
+    internal TimeSpan StopTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Ends the resolver threads: they leave at their next look at the queue, a resolution in progress first
+    /// finishing. The jobs still queued are released abandoned (State 2), and a job submitted afterwards is returned
+    /// abandoned without being queued, so each take refuses it and its draw or dispatch resolves its own programs, as
+    /// for a job whose resolution threw. Waits for each resolver a bounded time (one still resolving then is reported
+    /// and left); after that no wait on this prefetch (WaitIdle, WaitFinished, Pause, a take's wait for its job)
+    /// waits any longer. Returns whether every resolver ended: only then may the host release what they read.
+    /// A second call returns the first one's answer.
+    /// </summary>
+    public bool Stop()
     {
         lock (_lock)
         {
+            if (_stopping)
+            {
+                // Another call is waiting for the resolvers (bounded): its answer.
+                while (!_stopped)
+                {
+                    Monitor.Wait(_lock);
+                }
+
+                return _resolversEnded;
+            }
+
             _stopping = true;
+            foreach (var shard in _shards)
+            {
+                while (shard.Queue.TryDequeue(out var queued))
+                {
+                    queued.State = 2;
+                    _outstanding--;
+                }
+            }
+
+            Volatile.Write(ref _finished, FinishedPrefix());
             Monitor.PulseAll(_lock);
         }
+
+        var ended = true;
+        foreach (var shard in _shards)
+        {
+            ended &= shard.Thread?.JoinOrReport(StopTimeout) ?? true;
+        }
+
+        lock (_lock)
+        {
+            _resolversEnded = ended;
+            _stopped = true;
+            Monitor.PulseAll(_lock);
+        }
+
+        return ended;
     }
+
+    /// <summary>Stop, for an owner that does not need to know whether the resolvers ended.</summary>
+    public void Dispose() => _ = Stop();
+
+    private bool _resolversEnded;
 }

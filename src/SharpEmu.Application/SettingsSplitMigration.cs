@@ -36,6 +36,7 @@ public static class SettingsSplitMigration
         nameof(PerGameSettings.Resolution),
         nameof(PerGameSettings.DisplayIndex),
         nameof(PerGameSettings.RefreshRate),
+        nameof(PerGameSettings.FpsLimit),
         nameof(PerGameSettings.ScalingMode),
         nameof(PerGameSettings.VSync),
         nameof(PerGameSettings.HdrMode),
@@ -140,6 +141,7 @@ public static class SettingsSplitMigration
         if (legacy.OverlayMode == "TitleBar") legacy.OverlayMode = null;
         legacy.DisplayIndex = legacy.DisplayIndex is { } displayIndex ? Math.Max(0, displayIndex) : null;
         legacy.RefreshRate = legacy.RefreshRate is { } refreshRate ? Math.Clamp(refreshRate, 0, 1000) : null;
+        legacy.FpsLimit = legacy.FpsLimit is { } fpsLimit ? Math.Clamp(fpsLimit, 0, 1000) : null;
         // SHARPEMU_DEFAULT_PROFILE is the launcher's DefaultProfile setting now, set at every launch;
         // an old per-game switch for it must not override that.
         legacy.EnvironmentToggles?.RemoveAll(entry => string.Equals(
@@ -167,6 +169,7 @@ public static class SettingsSplitMigration
         game.Resolution = Fill(game.Resolution, carried.Resolution, ref changed);
         game.DisplayIndex = Fill(game.DisplayIndex, carried.DisplayIndex, ref changed);
         game.RefreshRate = Fill(game.RefreshRate, carried.RefreshRate, ref changed);
+        game.FpsLimit = Fill(game.FpsLimit, carried.FpsLimit, ref changed);
         game.ScalingMode = Fill(game.ScalingMode, carried.ScalingMode, ref changed);
         game.VSync = Fill(game.VSync, carried.VSync, ref changed);
         game.HdrMode = Fill(game.HdrMode, carried.HdrMode, ref changed);

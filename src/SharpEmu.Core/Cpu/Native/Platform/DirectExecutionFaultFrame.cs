@@ -20,6 +20,14 @@ public static unsafe class DirectExecutionFaultFrame
     public const int RipOffset = 248;
     public const int Xmm0Offset = 0x1A0;
 
+    /// <summary>CONTEXT.MxCsr, a copy of the FXSAVE image's MXCSR.</summary>
+    public const int MxcsrOffset = 0x34;
+
+    /// <summary>CONTEXT.FltSave: the 512-byte FXSAVE image (x87, MXCSR, XMM0-15).</summary>
+    public const int FltSaveOffset = 0x100;
+    public const int FxsaveSize = 512;
+    public const int FxsaveMxcsrOffset = 24;
+
     /// <summary>
     /// Exception code a POSIX bridge reports for SIGSYS: the host kernel
     /// refused a syscall (on macOS, a raw guest syscall with no class bits).

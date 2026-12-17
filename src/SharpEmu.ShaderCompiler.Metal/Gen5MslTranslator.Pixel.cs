@@ -9,8 +9,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 
 public static partial class Gen5MslTranslator
 {
-    /// <summary>Bit position of a storage image's store width code in its store channel map (whose maps use 12 bits).</summary>
-    public const int StoreWidthCodeShift = 12;
+    /// <summary>Bit position of a storage image's 2-bit store width code in its store channel map: the maps use bits 0-11
+    /// and bit 12 is the shared RuntimeImageSwizzle.HalfFloatStoreBit, so the code takes bits 13-14.</summary>
+    public const int StoreWidthCodeShift = 13;
 
     /// <summary>
     /// The width code of an image store's components for a T# format, which the host puts in the image's store channel map
@@ -71,6 +72,11 @@ public static partial class Gen5MslTranslator
             SamplerResource? samplerInfo;
             int resourceIndex;
             {
+                if (TryEmitCompareViewPair(instruction, image, out var pairEmitted, out error))
+                {
+                    return pairEmitted;
+                }
+
                 if (TryGetImageElementCases(instruction, image, out var selector, out var elements, out error))
                 {
                     if (TryIndexImageCandidates(instruction, selector, elements))
@@ -167,7 +173,19 @@ public static partial class Gen5MslTranslator
 
             if (instruction.Opcode.StartsWith("ImageAtomic", StringComparison.Ordinal))
             {
-                return TryEmitImageAtomic(instruction, image, texture, imageClass, out error);
+                // An integer atomic on an R8_UINT image is a locked byte read-modify-write (ImageAtomicLocks).
+                return resourceIndex >= 0 && resourceIndex < _request.Resources.Info.Images.Count &&
+                    _request.Resources.Info.Images[resourceIndex].ConversionFormat == GuestImageFormat.Format8Uint
+                    ? TryEmitByteImageAtomic(instruction, image, texture, imageClass, out error)
+                    : TryEmitImageAtomic(instruction, image, texture, imageClass, out error);
+            }
+
+            // Besides its atomics, an image typed ulong for 64-bit atomics takes only a whole-texel store (upstream
+            // 8b5ac76eb refuses the rest the same way); a load would read the R64 view as one 32-bit channel.
+            if (kind == "ulong" && (!isStorage || image.D16 || instruction.Opcode is not ("ImageStore" or "ImageStoreMip")))
+            {
+                error = $"{instruction.Opcode} addresses an image that only 64-bit atomics use";
+                return false;
             }
 
             if ((flags & Gen5ImageOp.Store) != 0)
@@ -199,7 +217,21 @@ public static partial class Gen5MslTranslator
                 }
 
                 var components = new string[4];
-                if (packed16Format != DescriptorConstants.InvalidFormat)
+                if (kind == "ulong")
+                {
+                    // A store to the 32_32 texel of a 64-bit atomic image goes through its ulong (R64) texture
+                    // (upstream 8b5ac76eb EmitWideImageStore): the enabled data dwords are the low and high halves
+                    // in order, and a half without one is written as zero.
+                    var halves = new string[2];
+                    var next = 0u;
+                    for (var half = 0; half < halves.Length; half++)
+                    {
+                        halves[half] = (image.Dmask & (1u << half)) != 0 ? $"(ulong)v[{image.VectorData + next++}]" : "0ul";
+                    }
+
+                    components = [Temp("ulong", $"{halves[0]} | ({halves[1]} << 32)"), "0ul", "0ul", "0ul"];
+                }
+                else if (packed16Format != DescriptorConstants.InvalidFormat)
                 {
                     // The R16Uint view of a packed 16-bit UNORM image takes the guest's 16-bit word: a _PCK store's
                     // raw low bits of its first texel dword, any other store its channels packed after the select.
@@ -371,6 +403,15 @@ public static partial class Gen5MslTranslator
                 sampled = Temp($"vec<{kind}, 4>", $"{texture}.read({arguments})");
                 if (packed)
                 {
+                    // A heap record's T# is read when the shader runs: with no format known here there is no texel
+                    // layout to pack, and the record is not a null T# (TryPackImageTexel's zero). Refused, as upstream
+                    // refuses a raw load of a float view whose format is unknown (TryGetRawImageComponents).
+                    if (packedFormat == DescriptorConstants.InvalidFormat && _heapRecordIndex is not null)
+                    {
+                        error = $"{instruction.Opcode} reads a bindless heap record whose format translation does not know";
+                        return false;
+                    }
+
                     // DMASK selects texel dwords rather than components.
                     if (!TryPackImageTexel(sampled, kind, packedFormat, (flags & Gen5ImageOp.PackedSigned) != 0, out sampled, out error))
                     {
@@ -548,29 +589,7 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            // The address is bounds-checked like a store: Metal leaves an atomic on
-            // an out-of-range texel undefined, so an invalid guest address drops.
-            var spatial = new string[imageClass.SpatialComponents];
-            var guards = new List<string>(4);
-            for (var component = 0; component < spatial.Length; component++)
-            {
-                spatial[component] = Temp("int", $"as_type<int>({ImageIntegerAddress(image, component)})");
-                guards.Add($"{spatial[component]} >= 0");
-                guards.Add($"{spatial[component]} < (int){ImageExtentQuery(texture, imageClass, component, null)}");
-            }
-
-            var layerArgument = string.Empty;
-            if (imageClass.Arrayed)
-            {
-                var layer = Temp("int", $"as_type<int>({ImageIntegerAddress(image, imageClass.SpatialComponents)})");
-                guards.Add($"{layer} >= 0");
-                guards.Add($"{layer} < (int){texture}.get_array_size()");
-                layerArgument = $", (uint){layer}";
-            }
-
-            var coordinate = spatial.Length == 1
-                ? $"uint2((uint){spatial[0]}, 0u)"
-                : $"{imageClass.IntegerCoordinateType}({string.Join(", ", spatial.Select(part => $"(uint){part}"))})";
+            var (spatial, guards, coordinate, layerArgument) = ImageAtomicAddress(image, texture, imageClass);
             var data = Temp("uint", $"v[{image.VectorData}]");
             // IMAGE_ATOMIC_CMPSWAP and FCMPSWAP read the new value from VDATA and
             // the comparator from the register after it. VDATA is an 8-bit field,
@@ -665,6 +684,37 @@ public static partial class Gen5MslTranslator
             _indent--;
             Line("}");
             return true;
+        }
+
+        // The address is bounds-checked like a store: Metal leaves an atomic on
+        // an out-of-range texel undefined, so an invalid guest address drops.
+        private (string[] Spatial, List<string> Guards, string Coordinate, string LayerArgument) ImageAtomicAddress(
+            Gen5ImageControl image,
+            string texture,
+            MslImageClass imageClass)
+        {
+            var spatial = new string[imageClass.SpatialComponents];
+            var guards = new List<string>(4);
+            for (var component = 0; component < spatial.Length; component++)
+            {
+                spatial[component] = Temp("int", $"as_type<int>({ImageIntegerAddress(image, component)})");
+                guards.Add($"{spatial[component]} >= 0");
+                guards.Add($"{spatial[component]} < (int){ImageExtentQuery(texture, imageClass, component, null)}");
+            }
+
+            var layerArgument = string.Empty;
+            if (imageClass.Arrayed)
+            {
+                var layer = Temp("int", $"as_type<int>({ImageIntegerAddress(image, imageClass.SpatialComponents)})");
+                guards.Add($"{layer} >= 0");
+                guards.Add($"{layer} < (int){texture}.get_array_size()");
+                layerArgument = $", (uint){layer}";
+            }
+
+            var coordinate = spatial.Length == 1
+                ? $"uint2((uint){spatial[0]}, 0u)"
+                : $"{imageClass.IntegerCoordinateType}({string.Join(", ", spatial.Select(part => $"(uint){part}"))})";
+            return (spatial, guards, coordinate, layerArgument);
         }
 
         // Reads the texel, derives the replacement from what it observed and swaps
@@ -868,13 +918,26 @@ public static partial class Gen5MslTranslator
             var map = Temp("uint",
                 $"{ShaderDataDword(_request.Bindings.StorageImageSwizzlesDword + (uint)slot / 2)} >> {(uint)slot % 2 * 16}u");
             // An integer store keeps the low bits of each register, where a Metal write saturates: each component is
-            // narrowed to the width its T# format gives (the map's bits 12-13, StoreComponentWidthCode) first, a signed
+            // narrowed to the width its T# format gives (the map's bits 13-14, StoreComponentWidthCode) first, a signed
             // one sign-extended from it.
             var width = kind == "float" ? null : Temp("uint", $"(({map}) >> {StoreWidthCodeShift}u) & 3u");
+            // A float store to a 16-bit float format (RuntimeImageSwizzle.HalfFloatStoreBit, bit 12) keeps the
+            // console's range: a finite value beyond +-65504 stores +-65504, not the infinity Metal's conversion
+            // makes; infinity and NaN pass unchanged (upstream's SaturateToHalfRange).
+            var halfFloat = kind == "float"
+                ? Temp("bool", $"((({map}) >> {System.Numerics.BitOperations.TrailingZeroCount(RuntimeImageSwizzle.HalfFloatStoreBit)}u) & 1u) != 0u")
+                : null;
             for (var channel = 0u; channel < 4; channel++)
             {
                 var code = Temp("uint", $"((({map}) >> {channel * 3}u) & 7u) ^ {channel}u");
                 var raw = $"({code} < 4u ? {words}[{code} & 3u] : 0u)";
+                if (halfFloat is not null)
+                {
+                    var bits = Temp("uint", raw);
+                    var magnitude = Temp("uint", $"{bits} & 0x7FFFFFFFu");
+                    raw = $"(({halfFloat} && {magnitude} > 0x477FE000u && {magnitude} < 0x7F800000u) ? (({bits} & 0x80000000u) | 0x477FE000u) : {bits})";
+                }
+
                 components[channel] = width is null ? ImageTexelComponent(kind, raw) : NarrowStoreComponent(kind, raw, width, channel);
             }
         }
@@ -1170,8 +1233,13 @@ public static partial class Gen5MslTranslator
                 (_, Gen5PixelOutputKind.Uint) => $"uint({unsigned})",
                 (Gen5ColorExportFormat.Uint16Abgr, Gen5PixelOutputKind.Sint) => $"int({unsigned})",
                 (_, Gen5PixelOutputKind.Sint) => $"int({signed})",
-                (Gen5ColorExportFormat.Unorm16Abgr, _) => $"(float({unsigned}) * (1.0f / 65535.0f))",
-                (Gen5ColorExportFormat.Snorm16Abgr, _) => $"max(float({signed}) * (1.0f / 32767.0f), -1.0f)",
+                // Guest precision (upstream 3b5896ee4 LoadPackedNormExportComponent): code / 65535, or the magnitude
+                // min(|code|, 32767) / 32767 with the code's sign (-32768 is -1), rounded once (norm_prelude.msl).
+                (Gen5ColorExportFormat.Unorm16Abgr, _) =>
+                    $"as_type<float>(sharpemu_norm_decode_magnitude(uint({unsigned}), 16u))",
+                (Gen5ColorExportFormat.Snorm16Abgr, _) =>
+                    $"as_type<float>(sharpemu_norm_decode_magnitude(min(uint(abs(int({signed}))), 32767u), 15u) | " +
+                    $"(int({signed}) < 0 ? 0x80000000u : 0u))",
                 (Gen5ColorExportFormat.Uint16Abgr, _) => $"float({unsigned})",
                 _ => $"(float)as_type<half2>({packed})[{half}]",
             };
@@ -1412,6 +1480,7 @@ public static partial class Gen5MslTranslator
         private void EmitPixelInputState(StringBuilder source)
         {
             EmitBarycentricReconstruction(source);
+            EmitSampleZeroState(source);
             uint vgpr = 0;
 
             void Advance(int bit, uint dwordCount)
@@ -1458,8 +1527,9 @@ public static partial class Gen5MslTranslator
             Advance(6, 2);  // LINEAR_CENTROID
             // LINE_STIPPLE_TEX reads 0: line stipple is not emulated (as AnyPS5).
             Input(7, "0u");
-            Input(8, $"as_type<uint>({fragCoord}.x)");
-            Input(9, $"as_type<uint>({fragCoord}.y)");
+            // With PixelSampleZero.PositionFlag POS_X/Y_FLOAT sit at sample 0's programmed location.
+            Input(8, SampleZeroMovesPosition ? $"as_type<uint>({fragCoord}.x + {SampleZeroOffset}.x)" : $"as_type<uint>({fragCoord}.x)");
+            Input(9, SampleZeroMovesPosition ? $"as_type<uint>({fragCoord}.y + {SampleZeroOffset}.y)" : $"as_type<uint>({fragCoord}.y)");
             Input(10, $"as_type<uint>({fragCoord}.z)");
             // POS_W_FLOAT is W; [[position]].w is 1/W, like Vulkan's FragCoord.w.
             Input(11, $"as_type<uint>(1.0f / {fragCoord}.w)");

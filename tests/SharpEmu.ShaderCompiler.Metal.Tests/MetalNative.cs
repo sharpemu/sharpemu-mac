@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -49,6 +50,12 @@ internal static partial class MetalNative
 
     [LibraryImport(MetalFramework)]
     private static partial nint MTLCreateSystemDefaultDevice();
+
+    [LibraryImport(ObjCLibrary)]
+    private static partial nint objc_autoreleasePoolPush();
+
+    [LibraryImport(ObjCLibrary)]
+    private static partial void objc_autoreleasePoolPop(nint pool);
 
     [LibraryImport(ObjCLibrary, StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint objc_getClass(string name);
@@ -239,35 +246,52 @@ internal static partial class MetalNative
         IReadOnlyList<(uint Index, uint Value)>? constants = null,
         (DeviceTable Elements, DeviceTable Feedback)? heap = null,
         DeviceTable? callFaults = null,
-        Func<int, bool>? nullBuffer = null)
+        Func<int, bool>? nullBuffer = null,
+        Func<int, nint>? samplerOfElement = null,
+        Func<DescriptorBindingKind, int, nint>? textureOfElement = null)
     {
         result = [];
         stepCapHits = 0;
-        var buffer = SharedBuffer(bufferContents);
-        if (buffer == 0)
+        // Every object made for this one execution is released when it returns, and the autoreleased
+        // ones (strings, the command buffer and encoder) are drained: a test runs this thousands of times.
+        var pool = objc_autoreleasePoolPush();
+        var made = new List<nint>(5);
+        try
         {
-            error = "failed to create the data buffer";
-            return false;
+            return ExecuteWithArgumentBuffer(
+                library, entryPoint, bufferContents, pushData, layout, threadsPerThreadgroup, made,
+                out result, out stepCapHits, out error, texture, sampler, threadgroupCount, tables, bindlessTables,
+                textureOfClass, constants, heap, callFaults, nullBuffer, samplerOfElement, textureOfElement);
         }
-
-        var address = SendULong(buffer, Selector("gpuAddress"));
-        var stepReport = SharedBuffer(new byte[sizeof(uint)]);
-        if (stepReport == 0)
+        finally
         {
-            error = "failed to create the step-report buffer";
-            return false;
-        }
+            foreach (var created in made)
+            {
+                SendVoid(created, Selector("release"));
+            }
 
-        var stepReportAddress = SendULong(stepReport, Selector("gpuAddress"));
-        // The zeroed pair-lock table the v2 host binds for every program.
-        var pairLocks = SharedBuffer(new byte[Gen5MslArgumentLayout.PairLockTableWords * sizeof(uint)]);
-        if (pairLocks == 0)
-        {
-            error = "failed to create the pair-lock table";
-            return false;
+            objc_autoreleasePoolPop(pool);
         }
+    }
 
-        var pairLocksAddress = SendULong(pairLocks, Selector("gpuAddress"));
+    // The argument buffer of one execution: every buffer field points at the one data buffer.
+    private static byte[] FillArguments(
+        Gen5MslArgumentLayout layout,
+        ulong address,
+        uint dataLength,
+        ulong stepReportAddress,
+        ulong pairLocksAddress,
+        nint texture = 0,
+        nint sampler = 0,
+        IReadOnlyList<DeviceTable>? tables = null,
+        IReadOnlyList<DeviceTable>? bindlessTables = null,
+        Func<DescriptorBindingKind, nint>? textureOfClass = null,
+        (DeviceTable Elements, DeviceTable Feedback)? heap = null,
+        DeviceTable? callFaults = null,
+        Func<int, bool>? nullBuffer = null,
+        Func<int, nint>? samplerOfElement = null,
+        Func<DescriptorBindingKind, int, nint>? textureOfElement = null)
+    {
         var arguments = new byte[Math.Max(layout.ByteSize, 8)];
         foreach (var field in layout.Fields)
         {
@@ -282,7 +306,8 @@ internal static partial class MetalNative
                         break;
                     case MslArgumentFieldKind.Textures:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
-                            SendULong(textureOfClass?.Invoke(field.Kind) ?? texture, Selector("gpuResourceID")));
+                            SendULong(textureOfElement?.Invoke(field.Kind, element) ?? textureOfClass?.Invoke(field.Kind) ?? texture,
+                                Selector("gpuResourceID")));
                         break;
                     case MslArgumentFieldKind.BindlessImageTables:
                         // One device handle table per slot, in slot order.
@@ -291,7 +316,7 @@ internal static partial class MetalNative
                         break;
                     case MslArgumentFieldKind.Samplers:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 8)),
-                            SendULong(sampler, Selector("gpuResourceID")));
+                            SendULong(samplerOfElement?.Invoke(element) ?? sampler, Selector("gpuResourceID")));
                         break;
                     case MslArgumentFieldKind.BindlessHeapElements:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), SendULong(heap!.Value.Elements.Buffer, Selector("gpuAddress")));
@@ -301,7 +326,7 @@ internal static partial class MetalNative
                         break;
                     case MslArgumentFieldKind.BufferByteCounts:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset + (element * 4)),
-                            nullBuffer?.Invoke(element) == true ? 0u : (uint)bufferContents.Length);
+                            nullBuffer?.Invoke(element) == true ? 0u : dataLength);
                         break;
                     case MslArgumentFieldKind.StepReport:
                         BitConverter.TryWriteBytes(arguments.AsSpan((int)field.ByteOffset), stepReportAddress);
@@ -332,8 +357,66 @@ internal static partial class MetalNative
             }
         }
 
-        var argumentBuffer = SharedBuffer(arguments);
-        var pushBuffer = SharedBuffer(pushData.Length == 0 ? new byte[4] : pushData);
+        return arguments;
+    }
+
+    private static bool ExecuteWithArgumentBuffer(
+        nint library,
+        string entryPoint,
+        byte[] bufferContents,
+        byte[] pushData,
+        Gen5MslArgumentLayout layout,
+        uint threadsPerThreadgroup,
+        List<nint> made,
+        out byte[] result,
+        out uint stepCapHits,
+        out string error,
+        nint texture,
+        nint sampler,
+        uint threadgroupCount,
+        IReadOnlyList<DeviceTable>? tables,
+        IReadOnlyList<DeviceTable>? bindlessTables,
+        Func<DescriptorBindingKind, nint>? textureOfClass,
+        IReadOnlyList<(uint Index, uint Value)>? constants,
+        (DeviceTable Elements, DeviceTable Feedback)? heap,
+        DeviceTable? callFaults,
+        Func<int, bool>? nullBuffer,
+        Func<int, nint>? samplerOfElement,
+        Func<DescriptorBindingKind, int, nint>? textureOfElement)
+    {
+        result = [];
+        stepCapHits = 0;
+        var buffer = Made(made, SharedBuffer(bufferContents));
+        if (buffer == 0)
+        {
+            error = "failed to create the data buffer";
+            return false;
+        }
+
+        var address = SendULong(buffer, Selector("gpuAddress"));
+        var stepReport = Made(made, SharedBuffer(new byte[sizeof(uint)]));
+        if (stepReport == 0)
+        {
+            error = "failed to create the step-report buffer";
+            return false;
+        }
+
+        var stepReportAddress = SendULong(stepReport, Selector("gpuAddress"));
+        // The zeroed pair-lock table the v2 host binds for every program.
+        var pairLocks = Made(made, SharedBuffer(new byte[Gen5MslArgumentLayout.PairLockTableWords * sizeof(uint)]));
+        if (pairLocks == 0)
+        {
+            error = "failed to create the pair-lock table";
+            return false;
+        }
+
+        var pairLocksAddress = SendULong(pairLocks, Selector("gpuAddress"));
+        var arguments = FillArguments(layout, address, (uint)bufferContents.Length, stepReportAddress, pairLocksAddress,
+            texture, sampler, tables, bindlessTables, textureOfClass, heap, callFaults, nullBuffer, samplerOfElement,
+            textureOfElement);
+
+        var argumentBuffer = Made(made, SharedBuffer(arguments));
+        var pushBuffer = Made(made, SharedBuffer(pushData.Length == 0 ? new byte[4] : pushData));
         if (argumentBuffer == 0 || pushBuffer == 0)
         {
             error = "failed to create the argument or push buffer";
@@ -355,7 +438,11 @@ internal static partial class MetalNative
                     .. callFaults is { } faultTable ? (nint[])[faultTable.Buffer] : [],
                     .. textureOfClass is null ? Array.Empty<nint>() : layout.Fields
                         .Where(static field => field.FieldKind == MslArgumentFieldKind.Textures)
-                        .Select(field => textureOfClass(field.Kind)).Distinct(),
+                        .Select(field => textureOfClass(field.Kind)).Where(static bound => bound != 0).Distinct(),
+                    .. textureOfElement is null ? Array.Empty<nint>() : layout.Fields
+                        .Where(static field => field.FieldKind == MslArgumentFieldKind.Textures)
+                        .SelectMany(field => Enumerable.Range(0, (int)field.Count).Select(element => textureOfElement(field.Kind, element)))
+                        .Where(static bound => bound != 0).Distinct(),
                 ],
                 threadsPerThreadgroup,
                 buffer,
@@ -712,6 +799,60 @@ internal static partial class MetalNative
     private static ulong SharedTableAddress() =>
         SendULong(SharedTable.Value, Selector("gpuAddress"));
 
+    private static nint Made(List<nint> made, nint created)
+    {
+        if (created != 0)
+        {
+            made.Add(created);
+        }
+
+        return created;
+    }
+
+    // One compute pipeline per library, entry point and constants: a test runs the same kernel for
+    // thousands of cases, and making the function and pipeline each time was most of its run time.
+    // The library is retained while its pipeline is cached, so its address cannot name another one.
+    private static readonly ConcurrentDictionary<(nint Library, string EntryPoint, string Constants), nint> Pipelines = new();
+
+    private static nint Pipeline(nint library, string entryPoint, IReadOnlyList<(uint Index, uint Value)>? constants, out string error)
+    {
+        error = string.Empty;
+        var key = (library, entryPoint, constants is null ? "plain" : string.Join(',', constants.Select(static c => $"{c.Index}={c.Value}")));
+        if (Pipelines.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        var function = NewFunction(library, entryPoint, constants, out error);
+        if (function == 0)
+        {
+            return 0;
+        }
+
+        nint nsError = 0;
+        var pipeline = Send(
+            Device.Value,
+            Selector("newComputePipelineStateWithFunction:error:"),
+            function,
+            ref nsError);
+        SendVoid(function, Selector("release"));
+        if (pipeline == 0)
+        {
+            error = $"pipeline creation failed: {DescribeError(nsError)}";
+            return 0;
+        }
+
+        Send(library, Selector("retain"));
+        if (Pipelines.TryAdd(key, pipeline))
+        {
+            return pipeline;
+        }
+
+        SendVoid(pipeline, Selector("release"));
+        SendVoid(library, Selector("release"));
+        return Pipelines[key];
+    }
+
     // options 0 = MTLResourceStorageModeShared: CPU-visible for readback.
     private static nint SharedBuffer(byte[] contents)
     {
@@ -781,23 +922,35 @@ internal static partial class MetalNative
         IReadOnlyList<(uint Index, uint Value)>? constants = null)
     {
         result = [];
-        error = string.Empty;
-
-        var function = NewFunction(library, entryPoint, constants, out error);
-        if (function == 0)
+        var pool = objc_autoreleasePoolPush();
+        try
         {
-            return false;
+            return RunKernelInPool(library, entryPoint, bindings, residentBuffers, threadsPerThreadgroup,
+                resultBuffer, resultLength, out result, out error, threadgroupCount, constants);
         }
+        finally
+        {
+            objc_autoreleasePoolPop(pool);
+        }
+    }
 
-        nint nsError = 0;
-        var pipeline = Send(
-            Device.Value,
-            Selector("newComputePipelineStateWithFunction:error:"),
-            function,
-            ref nsError);
+    private static bool RunKernelInPool(
+        nint library,
+        string entryPoint,
+        IReadOnlyList<(nint Buffer, nuint Index)> bindings,
+        IReadOnlyList<nint> residentBuffers,
+        uint threadsPerThreadgroup,
+        nint resultBuffer,
+        int resultLength,
+        out byte[] result,
+        out string error,
+        uint threadgroupCount,
+        IReadOnlyList<(uint Index, uint Value)>? constants)
+    {
+        result = [];
+        var pipeline = Pipeline(library, entryPoint, constants, out error);
         if (pipeline == 0)
         {
-            error = $"pipeline creation failed: {DescribeError(nsError)}";
             return false;
         }
 

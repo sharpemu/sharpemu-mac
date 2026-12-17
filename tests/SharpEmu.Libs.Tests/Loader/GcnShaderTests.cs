@@ -85,11 +85,11 @@ public sealed class GcnShaderTests
         var memory = Binary(0x7E000280, 0xBF810000);
         var context = new CpuContext(memory, Generation.Gen4);
         var frontend = new GcnShaderFrontend();
-        var registry = new ShaderHeaderRegistry(context, _ => 0, _ => null, frontend);
+        var registry = new ShaderHeaderRegistry(context, _ => null, _ => null, frontend);
         var shader = registry.Require(Address, "compute");
         Assert.Equal(Address + 32, shader.HeaderAddress);
         Assert.Equal(16u, shader.CodeSizeBytes);
-        Assert.Equal(0UL, shader.UserDataAddress);
+        Assert.False(shader.HasUserData);
         Assert.Same(frontend, shader.Frontend);
         Assert.True(frontend.TryDecode(context, shader, out var program, out var error), error);
         Assert.Equal(0u, program.VertexIndexRegister);
@@ -104,7 +104,7 @@ public sealed class GcnShaderTests
     {
         var memory = new Bytes(new byte[256]);
         memory.Write(0x44, 4);
-        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen5), _ => Address, _ => null, new GcnShaderFrontend());
+        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen5), _ => ShaderDescriptorSnapshot.TryCapture(memory, Address, out var snapshot) ? snapshot : null, _ => null, new GcnShaderFrontend());
         var shader = registry.Require(Address + 128, "compute");
         Assert.Null(shader.Frontend);
         Assert.Equal(4u, shader.CodeSizeBytes);
@@ -459,7 +459,7 @@ public sealed class GcnShaderTests
         memory.Write(0x184, 0x7E1002F2); // second layout also supplies v8
         memory.Write(0x188, 0xBE802000);
         var frontend = new GcnShaderFrontend();
-        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen4), _ => 0, _ => null, frontend);
+        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen4), _ => null, _ => null, frontend);
         uint[] firstData = [unchecked((uint)(Address + 0x100)), (uint)(Address >> 32)];
         uint[] secondData = [unchecked((uint)(Address + 0x180)), (uint)(Address >> 32)];
         var first = registry.Require(Address, "vertex", firstData);
@@ -764,6 +764,39 @@ public sealed class GcnShaderTests
         Assert.Throws<InvalidDataException>(() => GcnBufferDescriptor.Normalize([0, 0, 4, (1u << 15) | (6u << 12)]));
         Assert.Throws<InvalidDataException>(() => GcnBufferDescriptor.Normalize([0, 0x80000000, 4, 0]));
     }
+
+    // Word 3 bits 27-29 of a GCN V# are MTYPE; bits 28-29 are where RDNA keeps OOB_SELECT. No MTYPE value may select an
+    // RDNA bounds mode: the normalized V# carries OOB_SELECT 0 and keeps every other field, and its range is the byte
+    // footprint upstream bounds a GCN buffer by (stride == 0 ? NUM_RECORDS : NUM_RECORDS * stride).
+    [Theory]
+    [InlineData(0u, 0u, false)]
+    [InlineData(1u, 0u, false)]
+    [InlineData(2u, 0u, false)]
+    [InlineData(3u, 0u, false)]
+    [InlineData(0u, 16u, false)]
+    [InlineData(1u, 16u, false)]
+    [InlineData(2u, 16u, false)]
+    [InlineData(3u, 16u, true)]
+    [InlineData(2u, 0u, true)]
+    public void MemoryTypeBitsDoNotBecomeAnOutOfBoundsSelect(uint memoryType, uint stride, bool lowMemoryTypeBit)
+    {
+        const uint records = 12;
+        var flags = Identity | (1u << 23) | (memoryType << 28) | (lowMemoryTypeBit ? 1u << 27 : 0);
+        uint[] words = [0x12345678, 0x00000001 | (stride << 16), records, flags | (4u << 15) | (4u << 12)];
+        var original = words.ToArray();
+        var normalized = BufferDescriptorWords.From(GcnBufferDescriptor.Normalize(words));
+
+        Assert.Equal(original, words);
+        Assert.Equal(0u, normalized.OutOfBounds);
+        Assert.Equal(0u, normalized.Word3 & (7u << 27));
+        Assert.Equal(Identity | (1u << 23), normalized.Word3 & ~(127u << 12));
+        Assert.Equal(20u, normalized.Format);
+        Assert.Equal(stride, normalized.Stride);
+        Assert.Equal(records, normalized.RecordCount);
+        Assert.Equal(stride == 0 ? records : records * stride, normalized.Footprint());
+    }
+
+    private const uint Identity = 4 | (5 << 3) | (6 << 6) | (7 << 9);
 
     [Fact]
     public void FormattedBufferMaterializationAndCacheUseNormalizedFormatsButPreserveRawUserData()

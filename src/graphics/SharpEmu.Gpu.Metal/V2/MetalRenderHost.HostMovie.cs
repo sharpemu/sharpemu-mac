@@ -99,7 +99,7 @@ internal sealed partial class MetalRenderHost
         for (var index = 0; index < info.Images.Count; index++)
         {
             var storage = info.Images[index].ResourceClass == MslImageResourceClass.Storage;
-            textures.Add(AgcBackendServices.TryDecodeTextureDescriptor(snapshot.Images[index], out var descriptor)
+            textures.Add(AgcBackendServices.TryDecodeTextureDescriptor(BoundImageWords(info.Images[index], snapshot.Images[index]), out var descriptor)
                 ? new GuestDrawTexture(
                     descriptor.Address, descriptor.Width, descriptor.Height, descriptor.Format, descriptor.NumberType,
                     [], false, storage, DstSelect: descriptor.DstSelect)
@@ -111,10 +111,10 @@ internal sealed partial class MetalRenderHost
 
     // A movie plane takes no cache image: the request is kept only for the sampler's
     // numeric class, and the texture is bound when the stage's resources are.
-    private static void PrepareHostMovieBinding(MetalStageBindings prepared, ImageResource image, uint[] words, int index)
+    private void PrepareHostMovieBinding(MetalStageBindings prepared, ImageResource image, uint[] words, int index)
     {
         prepared.Images[index] = ResourceSlotIdentifier.Invalid;
-        prepared.Requests[index] = ImageRequestBuilders.Texture(words, ShapeOf(image)).Request;
+        prepared.Requests[index] = ResolveDirectTexture(words, ShapeOf(image), prepared.Program.Hash, index).Request;
         prepared.IsStorage[index] = false;
         prepared.Textures[index] = 0;
     }

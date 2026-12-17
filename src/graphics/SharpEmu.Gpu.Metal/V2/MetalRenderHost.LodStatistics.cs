@@ -253,6 +253,7 @@ internal sealed partial class MetalRenderHost
         }
 
         EnsureLodStatisticsBank();
+        _imageCache.PublishUnderGpuWrite(destination, reportBytes);
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(MetalTransferCause.GuestCopy);
         EncodeLodStatisticsPack(context.CommandBuffer, in target, resetCounters);
         context.ProfileEncoded("lod stats");

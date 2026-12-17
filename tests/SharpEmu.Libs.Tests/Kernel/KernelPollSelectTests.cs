@@ -24,6 +24,7 @@ public sealed class KernelPollSelectTests
 
     private const short PollIn = 0x1;
     private const short PollOut = 0x4;
+    private const short PollHup = 0x10;
     private const short PollNval = 0x20;
 
     [Fact]
@@ -96,6 +97,65 @@ public sealed class KernelPollSelectTests
         {
             ctx[CpuRegister.Rdi] = unchecked((uint)fd);
             _ = KernelMemoryCompatExports.KernelClose(ctx);
+        }
+    }
+
+    // Upstream #1242 made poll pipe-aware: a pipe's read end is readable once bytes are buffered and a poll that waits
+    // on it wakes when the writer writes, its write end is writable, and the read end hangs up once every writer is gone.
+    [Fact]
+    public void Poll_ReportsPipeReadinessAndWakesWhenTheWriterWrites()
+    {
+        var (memory, ctx) = NewContext();
+        ctx[CpuRegister.Rdi] = PathAddress;
+        Assert.Equal(0, KernelMemoryCompatExports.PosixPipe(ctx));
+        Span<byte> fds = stackalloc byte[8];
+        Assert.True(memory.TryRead(PathAddress, fds));
+        var readFd = BinaryPrimitives.ReadInt32LittleEndian(fds);
+        var writeFd = BinaryPrimitives.ReadInt32LittleEndian(fds[4..]);
+        var writerOpen = true;
+        try
+        {
+            WritePollFd(memory, 0, readFd, PollIn);
+            WritePollFd(memory, 1, writeFd, PollOut);
+            Assert.Equal(1, Poll(ctx, 2, timeoutMs: 0));
+            Assert.Equal(0, ReadRevents(memory, 0));
+            Assert.Equal(PollOut, ReadRevents(memory, 1));
+
+            var writer = new Thread(() =>
+            {
+                Thread.Sleep(50);
+                var (writerMemory, writerCtx) = NewContext();
+                Assert.True(writerMemory.TryWrite(PathAddress, [0x42, 0x43]));
+                writerCtx[CpuRegister.Rdi] = unchecked((uint)writeFd);
+                writerCtx[CpuRegister.Rsi] = PathAddress;
+                writerCtx[CpuRegister.Rdx] = 2;
+                Assert.Equal(0, KernelMemoryCompatExports.PosixWrite(writerCtx));
+            });
+            WritePollFd(memory, 0, readFd, PollIn);
+            var stopwatch = Stopwatch.StartNew();
+            writer.Start();
+            Assert.Equal(1, Poll(ctx, 1, timeoutMs: 10_000));
+            Assert.True(stopwatch.ElapsedMilliseconds < 9_000, $"woke after {stopwatch.ElapsedMilliseconds} ms");
+            Assert.Equal(PollIn, ReadRevents(memory, 0));
+            Assert.True(writer.Join(TimeSpan.FromSeconds(10)));
+
+            ctx[CpuRegister.Rdi] = unchecked((uint)writeFd);
+            Assert.Equal(0, KernelMemoryCompatExports.KernelClose(ctx));
+            writerOpen = false;
+            WritePollFd(memory, 0, readFd, PollIn);
+            Assert.Equal(1, Poll(ctx, 1, timeoutMs: 0));
+            Assert.Equal(PollHup, ReadRevents(memory, 0) & PollHup);
+            Assert.Equal(PollIn, ReadRevents(memory, 0) & PollIn);
+        }
+        finally
+        {
+            ctx[CpuRegister.Rdi] = unchecked((uint)readFd);
+            _ = KernelMemoryCompatExports.KernelClose(ctx);
+            if (writerOpen)
+            {
+                ctx[CpuRegister.Rdi] = unchecked((uint)writeFd);
+                _ = KernelMemoryCompatExports.KernelClose(ctx);
+            }
         }
     }
 

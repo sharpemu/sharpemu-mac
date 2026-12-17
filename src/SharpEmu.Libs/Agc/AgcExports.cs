@@ -61,7 +61,6 @@ public static partial class AgcExports
     private const uint RZero = 0x00;
     private const uint RDrawIndexAuto = 0x04;
     private const uint RDrawReset = 0x05;
-    private const uint RWaitFlipDone = 0x06;
     private const uint RAcbReset = 0x09;
     private const uint RWaitMem32 = 0x0A;
     private const uint RPushMarker = 0x0B;
@@ -72,7 +71,6 @@ public static partial class AgcExports
     private const uint RAcquireMem = 0x14;
     private const uint RWriteData = 0x15;
     private const uint RWaitMem64 = 0x16;
-    private const uint RFlip = 0x17;
     private const uint RReleaseMem = 0x18;
     private const uint RDmaData = 0x19;
 
@@ -207,7 +205,7 @@ public static partial class AgcExports
     // Every PM4 opcode with no handler, logged once with its first two
     // payload dwords as a possible target address.
     // Read by the render thread for every draw; written by guest threads creating shaders.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, ulong> _shaderHeadersByCode = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, Gpu.Pipelines.ShaderDescriptorSnapshot> _shaderHeadersByCode = new();
     private static readonly bool _traceAgc = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_AGC"),
         "1",
@@ -277,7 +275,7 @@ public static partial class AgcExports
 
         // The banks' colour-target stamp (the target words and CB_TARGET_MASK) when KnownColorTargets last took
         // them: under the same stamp the registers hold the same words, which are recorded already.
-        public ulong KnownColorTargetsStamp { get; set; }
+        public ulong KnownColorTargetStamp;
 
         // A draw without targets kept for the next flip, with the banks it was issued under.
         public RetainedTargetlessDraw? RetainedTargetlessDraw { get; set; }
@@ -324,6 +322,8 @@ public static partial class AgcExports
         public uint DefaultOwner { get; set; } = DefaultAgcOwner;
         public uint NextOwner { get; set; } = 1;
         public uint NextResource { get; set; } = 1;
+        // Each reset of the resource registry advances this generation.
+        public ulong ResourceRegistrationEpoch { get; set; }
         public ulong WorkSequence { get; set; }
         public ulong SubmissionSequence { get; set; }
     }

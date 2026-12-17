@@ -12,6 +12,33 @@ namespace SharpEmu.ShaderCompiler.Tests.Resources;
 public sealed class DescriptorBindingAliasTests
 {
     [Theory]
+    [InlineData(8u, true)]
+    [InlineData(7u, false)]
+    public void GraphicsSamplersKeepIndependentBindingsWhenAllCopiesFit(uint samplerSlots, bool independent)
+    {
+        var program = Program(ScalarLoad(0, 0, 16, 8, 0), ScalarLoad(8, 0, 24, 4, 32),
+            Image(16, "ImageSampleLz", 16, 24), ScalarLoad(24, 0, 24, 4, 48),
+            Image(32, "ImageSampleLz", 16, 24), EndProgram(40));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, Hash, 0, 2,
+            stableImageLimits: new(16, 16, samplerSlots, 16, 32));
+        var memory = new TestWordMemory { Words = new uint[0x10000 / 4] };
+        ResourceTrackerTests.WriteImage(memory, 0x1000, ResourceTrackerTests.ImageDescriptor());
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], memory.Read, memory.Read),
+            ref snapshot, ref specialization));
+        Assert.Equal(independent, specialization.SamplerDescriptorGroups.Count == 0);
+        var old = specialization.Clone();
+        old.SamplerDescriptorGroups.Clear();
+        old.SamplerDescriptorGroups.AddRange([0u, 0u]);
+        Assert.Equal(specialization, ResourceMaterializer.CanonicalPrewarm(plan, old));
+        Assert.Equal(2, old.SamplerDescriptorGroups.Count);
+        var info = ResourceMaterializer.ApplyTo(plan, specialization).Info;
+        Assert.Equal(independent ? 2 : 1, BindingLayout.Allocate(info, [], false, true, false)
+            .Find(DescriptorBindingKind.Samplers)!.Resources.Count);
+    }
+
+    [Theory]
     [InlineData(16)]
     [InlineData(96)]
     public void SourceTableSharesBindingsAndSeparatesChangedDescriptors(int descriptorCount)
@@ -221,9 +248,7 @@ public sealed class DescriptorBindingAliasTests
         var descriptors = new uint[16][];
         for (var index = 0; index < descriptors.Length; index++) descriptors[index] = [(uint)index, 1, 2, 3, 4, 5, 6, 7];
         _ = DescriptorBindingAliases.Group(descriptors, descriptors.Length);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        _ = DescriptorBindingAliases.Group(descriptors, descriptors.Length);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() => _ = DescriptorBindingAliases.Group(descriptors, descriptors.Length));
         // Without the reuse this grew a dictionary through five sizes: several kilobytes.
         Assert.True(allocated <= 64, $"allocated {allocated} bytes");
     }

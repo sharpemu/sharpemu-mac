@@ -189,6 +189,9 @@ internal sealed class MetalGpuWorkerRelay : IGpuQueueRelay
 /// </summary>
 internal sealed class MetalCompletionQueue : IDisposable
 {
+    /// <summary>The queue thread's name (and its HostThreadLifetime kind).</summary>
+    internal const string ThreadName = "SharpEmu Metal completion";
+
     private const ulong WaitTimeoutMilliseconds = 50;
 
     // The safety net behind a completion handler: a missed wakeup costs this much
@@ -230,7 +233,7 @@ internal sealed class MetalCompletionQueue : IDisposable
                 : "[METAL-V2][INFO] Submission completions are polled on the shared event.");
         // TryApplyToCurrentThread in Run cannot raise a thread CoreCLR created: the class is set
         // when the thread is made.
-        _thread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu Metal completion", 4 * 1024 * 1024, Run);
+        _thread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 4 * 1024 * 1024, Run);
     }
 
     /// <summary>Whether a committed command buffer should carry the wakeup handler.</summary>
@@ -265,6 +268,65 @@ internal sealed class MetalCompletionQueue : IDisposable
     }
 
     private ulong _completedHint;
+
+    // The newest serial whose command buffer the host found finished with an error (ReleaseFailedThrough). A failed
+    // buffer never signals the event, so without this its completion work - and that of every serial before it the
+    // event has not passed - would wait for a later submission to signal, which only the waiting worker can make.
+    private ulong _failedThrough;
+
+    /// <summary>
+    /// Test seam: the highest event value the completion work treats as signalled (null: no cap), so a scene can stand
+    /// for a submission whose serial the GPU never signals.
+    /// </summary>
+    internal ulong? SignalCeilingForTest
+    {
+        get
+        {
+            var ceiling = Volatile.Read(ref _signalCeilingForTest);
+            return ceiling == ulong.MaxValue ? null : ceiling;
+        }
+        set => Volatile.Write(ref _signalCeilingForTest, value ?? ulong.MaxValue);
+    }
+
+    // One word, so the completion thread never reads half of a value a test thread is setting.
+    private ulong _signalCeilingForTest = ulong.MaxValue;
+
+    // What the completion work runs up to and what WaitFor waits for: the event, or a failed serial the host released.
+    // Only this queue's own waits read it; SignaledValue and the completed hint stay the event's own value.
+    private ulong ReachedValue
+    {
+        get
+        {
+            var signaled = SignaledValue;
+            signaled = Math.Min(signaled, Volatile.Read(ref _signalCeilingForTest));
+
+            return Math.Max(signaled, Volatile.Read(ref _failedThrough));
+        }
+    }
+
+    /// <summary>
+    /// The command buffer of <paramref name="serial"/> finished with an error and will never signal it: its completion
+    /// work, and every earlier serial's, runs now, in serial order on this thread, as if the event had passed it. The
+    /// stores, labels and interrupts it carries then land in the order the guest made them, after the earlier
+    /// submissions' and before the later ones'.
+    /// </summary>
+    public void ReleaseFailedThrough(ulong serial)
+    {
+        lock (_gate)
+        {
+            if (serial > _failedThrough)
+            {
+                Volatile.Write(ref _failedThrough, serial);
+            }
+
+            Monitor.PulseAll(_gate);
+        }
+
+        lock (_wakeGate)
+        {
+            Monitor.PulseAll(_wakeGate);
+        }
+    }
 
     /// <summary>
     /// The newest value of the shared event any reader has seen: never above the event's own,
@@ -372,7 +434,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         // same test here the wait becomes a hot spin that never ends: the worker
         // then misses its five-second shutdown deadline.
         var complainAfter = started + (System.Diagnostics.Stopwatch.Frequency * StallSeconds);
-        while (SignaledValue < serial && !_stopping)
+        while (ReachedValue < serial && !_stopping)
         {
             WaitForSignal(serial);
             if (System.Diagnostics.Stopwatch.GetTimestamp() < complainAfter)
@@ -450,6 +512,11 @@ internal sealed class MetalCompletionQueue : IDisposable
                 target = MinimumPendingSerial();
                 if (target == ulong.MaxValue || target > _publishedSerial)
                 {
+                    if (GiveUpAfterStopLocked())
+                    {
+                        return;
+                    }
+
                     continue;
                 }
             }
@@ -458,7 +525,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             // This thread has no pool, and the completions it runs call into Metal: each
             // pass frees what the event reads and the completion work autorelease.
             using var pool = MetalAutoreleasePool.Enter();
-            if (SignaledValue < target)
+            if (ReachedValue < target)
             {
                 var waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 WaitForSignal(target);
@@ -471,8 +538,65 @@ internal sealed class MetalCompletionQueue : IDisposable
             }
 
             Interlocked.Exchange(ref _lastSignalObserved, System.Diagnostics.Stopwatch.GetTimestamp());
-            Drain(SignaledValue);
+            Drain(ReachedValue);
+            if (_stopping && ReachedValue < target)
+            {
+                lock (_gate)
+                {
+                    if (GiveUpAfterStopLocked())
+                    {
+                        return;
+                    }
+                }
+            }
         }
+    }
+
+    /// <summary>How long a stopped queue still waits for the GPU to reach the work it holds. Less than Dispose's join.</summary>
+    internal const int StopGraceMilliseconds = 1000;
+
+    private long _stopGraceDeadline;
+    private int _droppedAtStop;
+
+    internal bool ThreadIsAliveForTest => !_thread.Join(TimeSpan.Zero);
+
+    /// <summary>The completion work a stopped queue gave up on: its serial was never published or never reached.</summary>
+    internal int DroppedAtStop => Volatile.Read(ref _droppedAtStop);
+
+    // After Dispose the thread still runs the work the GPU reaches, but the waits above return at once when the queue
+    // is stopping, so work nothing will reach (a serial never published, a discarded command buffer) made this loop
+    // spin on a core for the rest of the process. It waits without spinning for a bounded time, then drops that work
+    // and ends. Called with _gate held; true when the thread must end.
+    private bool GiveUpAfterStopLocked()
+    {
+        if (!_stopping)
+        {
+            return false;
+        }
+
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_stopGraceDeadline == 0)
+        {
+            _stopGraceDeadline = now + (System.Diagnostics.Stopwatch.Frequency * StopGraceMilliseconds / 1000);
+        }
+
+        if (now < _stopGraceDeadline)
+        {
+            Monitor.Wait(_gate, 1);
+            return false;
+        }
+
+        var dropped = _pending.Count;
+        _pending.Clear();
+        Volatile.Write(ref _droppedAtStop, dropped);
+        Monitor.PulseAll(_gate);
+        if (dropped != 0)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN] The completion queue stopped with {dropped} completion(s) the GPU never reached; they are dropped.");
+        }
+
+        return true;
     }
 
     // The event carries a flip and the interrupts the guest is waiting on, so the
@@ -492,7 +616,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             return;
         }
 
-        while (SignaledValue < target)
+        while (ReachedValue < target)
         {
             if (System.Diagnostics.Stopwatch.GetTimestamp() < spinDeadline)
             {
@@ -504,7 +628,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             {
                 // Inside the lock the handler cannot pulse between the test and the
                 // wait, so a completion is never missed.
-                if (SignaledValue >= target || _stopping)
+                if (ReachedValue >= target || _stopping)
                 {
                     return;
                 }
@@ -603,7 +727,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private void PollForSignal(ulong target, long started, long spinDeadline, long pollDeadline)
     {
         _ = started;
-        while (SignaledValue < target)
+        while (ReachedValue < target)
         {
             var now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (now < spinDeadline)
@@ -701,8 +825,24 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
     }
 
-    public void Dispose()
+    public void Dispose() => _ = Stop();
+
+    private int _stopRequested;
+    private bool _ended = true;
+
+    /// <summary>
+    /// Ends the queue's thread (a bounded wait: one still waiting on the event or running completion work is reported
+    /// and left). Returns whether it ended: one left running still reads the shared event, which this queue does not
+    /// retain, and runs completion work that may touch any of the host's state. A second call returns the first
+    /// one's answer.
+    /// </summary>
+    public bool Stop()
     {
+        if (Interlocked.Exchange(ref _stopRequested, 1) != 0)
+        {
+            return Volatile.Read(ref _ended);
+        }
+
         MetalCompletionSignal.Unbind(_wakeHandler);
         lock (_gate)
         {
@@ -715,7 +855,9 @@ internal sealed class MetalCompletionQueue : IDisposable
             Monitor.PulseAll(_wakeGate);
         }
 
-        _thread.Join(TimeSpan.FromSeconds(2));
+        var ended = _thread.JoinOrReport(TimeSpan.FromSeconds(2)) && !_thread.IsCurrentThread;
+        Volatile.Write(ref _ended, ended);
+        return ended;
     }
 }
 

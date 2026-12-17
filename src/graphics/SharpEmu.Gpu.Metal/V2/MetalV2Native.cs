@@ -28,6 +28,7 @@ internal static class Mtl
     public const ulong TextureType2DArray = 3;
     public const ulong TextureType2DMultisample = 4;
     public const ulong TextureTypeCube = 5;
+    public const ulong TextureTypeCubeArray = 6;
     public const ulong TextureType3D = 7;
     public const ulong TextureType2DMultisampleArray = 8;
 
@@ -84,6 +85,8 @@ internal static class Mtl
     public const nint CullModeBack = 2;
     public const nint DepthClipModeClip = 0;
     public const nint DepthClipModeClamp = 1;
+    public const nint TriangleFillModeFill = 0;
+    public const nint TriangleFillModeLines = 1;
 
     // MTLBarrierScope and MTLRenderStages.
     public const nuint BarrierScopeBuffers = 1;

@@ -105,7 +105,9 @@ public sealed class AgcBuilderLeafTests
     }
 
     [Theory]
-    [InlineData("DrawIndex", 40u)]
+    // DrawIndex writes one DRAW_INDEX_2 packet since upstream 3b5896ee4 (no INDEX_BASE/INDEX_BUFFER_SIZE ahead of it):
+    // room for all but the last dword of that packet.
+    [InlineData("DrawIndex", 20u)]
     [InlineData("CbSetShRegisterRangeDirect", 16u)]
     public void SplitAllocationBuildersDeclineBeforeTheirFirstPacket(string name, uint remainingBytes)
     {

@@ -35,7 +35,30 @@ public readonly record struct ColorAttachmentAcquisition(
     GpuImageHandle View,
     uint Samples,
     bool MetadataClear,
-    GpuClearColor MetadataClearValue);
+    GpuClearColor MetadataClearValue)
+{
+    // Upstream types these as the Vulkan image cache's PackedColorBinding and CachedImage, which live in the Vulkan backend
+    // assembly here; they implement the neutral interfaces below. Packed is the proxy binding of a packed color format the
+    // backend cannot attach directly (null otherwise); the recorder converts the clear with its Encoding and passes it
+    // through to RenderingAttachment.
+    internal IPackedColorAttachment? Packed { get; init; }
+
+    // The image the view belongs to.
+    internal IAttachmentImage? Backing { get; init; }
+}
+
+// A backend's binding of a packed color target through a proxy attachment (upstream's PackedColorBinding): the shared
+// recorder reads only the encoding, to convert the clear value into the proxy's channel order.
+internal interface IPackedColorAttachment
+{
+    PackedColorTarget Encoding { get; }
+}
+
+// A backend image an attachment view belongs to (upstream's CachedImage): passed through the shared recorder to the
+// rendering state for the backend's mixed-sample scope, never read here.
+internal interface IAttachmentImage
+{
+}
 
 public readonly record struct DepthAttachmentAcquisition(GpuImageHandle View, uint Samples, bool MetadataClear);
 
@@ -92,7 +115,16 @@ public readonly record struct DynamicDrawState(
     uint DepthCountControl = 0,
     // The stencil operations and compares of front- and back-facing triangles (DB_STENCIL_CONTROL, DB_DEPTH_CONTROL).
     StencilOperations FrontStencilOperations = default,
-    StencilOperations BackStencilOperations = default);
+    StencilOperations BackStencilOperations = default,
+    // The guest's depth clamp range (Vulkan: VK_EXT_depth_clamp_control); the defaults leave [0, 1].
+    float DepthClampMin = 0f,
+    float DepthClampMax = 1f,
+    // PA_SU_POINT_SIZE and PA_SU_POINT_MINMAX in pixels (full sizes: the registers hold half sizes in 12.4 fixed point).
+    // A point whose vertex program exports no size takes Width x Height; an exported size is clamped to [Min, Max].
+    float PointWidth = 1f,
+    float PointHeight = 1f,
+    float PointSizeMin = 0f,
+    float PointSizeMax = 8191.875f);
 
 // The host-side descriptors of one shader stage, prepared before the draw or dispatch records.
 public interface IPreparedBindings
@@ -124,6 +156,8 @@ public interface IRenderHost
 
     void EndComputeImageSnapshot(int sequence, IPreparedBindings bindings) { }
 
+    void TraceComputeInputs(in ShaderStageResources stage, ulong indirectArguments, uint groupsX, uint groupsY, uint groupsZ) { }
+
     void EndImageSnapshot(int sequence, ReadOnlySpan<ColorTargetState> targets) { }
 
     // Records a draw's color-target base for the image-clear trace; see docs/image-clear-tracing.md.
@@ -151,6 +185,36 @@ public interface IRenderHost
 
     bool SupportsTessellation => false;
 
+    bool SupportsLastProvokingVertex => false;
+
+    // The host draws last-provoking-vertex draws whose pixel program reads a flat or per-vertex input, and point
+    // polygon-mode draws, by rewriting their vertex order on the CPU as it records them (Metal: MetalPrimitiveRewrite), so
+    // such a draw has to reach it with its counts and its indices known: the executor reads an indirect draw's arguments
+    // itself, and an indexed draw's indices when GPU work may still write them, in stream order
+    // (RenderExecutor.RoutesForVertexOrderRewrite). Whether the pixel program reads a flat or per-vertex input is decided
+    // from the draw's resolved program; an indirect draw routed to the GPU on an earlier draw's answer that no longer holds
+    // is started again on the CPU path before any of it is recorded (RenderExecutor.ResolvedDrawRoutesForVertexOrderRewrite).
+    bool RewritesVertexOrderOnCpu => false;
+
+    // A draw routed for that rewrite reads [address, address + size) on the CPU: an indirect record (indirect: true), read
+    // whatever this returns, or an index range, which the executor copies in stream order only when this returns true.
+    // True when recorded GPU work may still write the range, so the read waits for it (on Metal a queue drain). The host
+    // counts both (rewrite_cpu_reads, rewrite_cpu_waits on Metal's PERF line). It is the only host question for such an
+    // indirect record: NoteIndirectArgumentsReadOnCpu is not also called for it (RenderExecutor.NoteCpuArgumentsRead).
+    bool NoteVertexOrderRead(ulong address, ulong size, bool indirect) => true;
+
+    // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
+    bool SupportsShaderStencilExport => false;
+
+    // A draw may bind color attachments with fewer samples than its depth attachment
+    // (VK_NV_framebuffer_mixed_samples or VK_AMD_mixed_attachment_samples).
+    bool SupportsMixedAttachmentSamples => false;
+
+    // Called before the attachments of a draw whose one-sample color attachments pair with a multisample depth attachment on a
+    // device without SupportsMixedAttachmentSamples: the host draws the scope through multisample temporaries
+    // (RenderingState.SubstitutedColorSamples). A host that cannot refuses here, before the draw consumes any state.
+    void PrepareMixedSampleFallback() { }
+
     IImageFormatSupport FormatSupport { get; }
 
     // True while a command buffer is recording.
@@ -166,6 +230,7 @@ public interface IRenderHost
     ulong ClampMappedSize(ulong address, ulong size);
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
+    ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref GpuExtent2D extent, bool exactFormat);
 
     void BindRenderTarget(ResourceSlotIdentifier image);
 
@@ -247,6 +312,19 @@ public interface IRenderHost
     // guest memory such a program may reach (and end its command buffer) while that is safe.
     // The stages carry the programs and the device-address ranges evaluated for this draw.
     void BeforeDeviceAddressPreparation(ReadOnlySpan<ShaderStageResources> stages)
+    {
+    }
+
+    // Whether the host still owes a store into guest memory that a reader recorded now must wait for (a
+    // command-processor write the host lands when its submission completes). With none owed this is one field
+    // read, and a draw or dispatch skips LandOwedStoresBeforePreparation and the walk of its ranges.
+    bool OwesStoresBeforePreparation => false;
+
+    // A draw or dispatch is about to be prepared while OwesStoresBeforePreparation: called before BeginPreparation
+    // with its stages and the other guest ranges it reads (vertex, index and indirect-argument buffers, colour and
+    // depth targets), so the host lands the stores into them where ending the command buffer is safe. Inside the
+    // preparation the draw has taken ring space and bound resources that belong to the open command buffer.
+    void LandOwedStoresBeforePreparation(ReadOnlySpan<ShaderStageResources> stages, ReadOnlySpan<(ulong Address, ulong Size)> ranges)
     {
     }
 
@@ -454,6 +532,11 @@ public interface IRenderHost
     // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback.
     IIndirectDispatchArguments? PrepareIndirectDispatchArguments(ulong argumentsAddress) => null;
 
+    // The three group-count words the command processor fetched for an indirect dispatch whose own shader then overwrote
+    // its record (ResolvedDispatch.FetchedArguments): the dispatch runs these counts, not what the record holds when it runs.
+    IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>
+        throw new NotSupportedException("The render host cannot bind fetched indirect arguments.");
+
     // Records the command from prepared arguments without acquiring more guest resources; the group counts are
     // permuted to the pipeline's physical axis order as for TryDispatchIndirect(ulong, ...).
     bool TryDispatchIndirect(IIndirectDispatchArguments arguments, ReadOnlySpan<int> physicalAxisOfLogical) => false;
@@ -564,6 +647,16 @@ public interface IRenderHost
     void NoteKernelFillFallback(string reason) { }
 
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
+
+    void NoteGpuWordCopy(ulong destination, ulong size) { }
+    void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
+    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
+
+    // A dispatch proven to write every byte of the range (a compute fill or copy the host did not take) is about to run: the
+    // images entirely inside the range take its bytes, those with GPU writes of their own too.
+    void NoteWholeWrite(ulong address, ulong size)
+    {
+    }
 
     Exception Fatal(string message);
 }

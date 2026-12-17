@@ -17,6 +17,14 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // read is skipped and its registers take zero, as a null descriptor reads (texel, size, levels all zero).
 public static partial class Gen5MslTranslator
 {
+    /// <summary>
+    /// SHARPEMU_MSL_HEAP_REQUESTS=0: a heap read past its view only takes the null element; otherwise it also reports the
+    /// records it needs in the feedback's request words (BindlessHeap.ImageRequestWordBase), so the host grows the view
+    /// (upstream 458c18e18). The Metal host reads the same switch as the default of its own.
+    /// </summary>
+    public static readonly bool HeapRequestsEnabled =
+        Environment.GetEnvironmentVariable("SHARPEMU_MSL_HEAP_REQUESTS") != "0";
+
     private sealed partial class CompilationContext
     {
         private const string HeapSamplerStruct = "sharpemu_heap_sampler";
@@ -65,8 +73,9 @@ public static partial class Gen5MslTranslator
         // The element of the heap a read picks: the dynamic offset its key read kept plus the read's immediate is a byte
         // offset in the heap, whose record the draw's heap view has an element for. A read the view has no element for
         // (past its records, or not at its descriptor's offset in a record) takes the null element, and no index is past
-        // the table whatever the view's words say.
-        private string HeapRecordIndex(HeapRecordUse use)
+        // the table whatever the view's words say. A read at the view's descriptor offset past its records also tells the
+        // host how many records it needs (ReportHeapRecordRequest), so the view a later draw gets holds them.
+        private string HeapRecordIndex(HeapRecordUse use, bool sampler)
         {
             // The same use's index, still in scope and unchanged, is the same value (HeapMarks).
             if (TryKeptHeapRecordIndex(use, out var keptIndex))
@@ -74,12 +83,12 @@ public static partial class Gen5MslTranslator
                 return keptIndex;
             }
 
-            var index = NewHeapRecordIndex(use);
+            var index = NewHeapRecordIndex(use, sampler);
             KeepHeapRecordIndex(use, index);
             return index;
         }
 
-        private string NewHeapRecordIndex(HeapRecordUse use)
+        private string NewHeapRecordIndex(HeapRecordUse use, bool sampler)
         {
             var key = _indirectKeyScratch.TryGetValue(use.KeyMemoryIndex, out var scratch) ? scratch : "0u";
             var viewDword = _request.Bindings.HeapViewsDword + (uint)use.View * HeapView.DwordCount;
@@ -92,15 +101,42 @@ public static partial class Gen5MslTranslator
             // The host never gives a view a stride of zero; a zero read from a short shader data block divides by one.
             var stride = Temp("uint", $"max({word0} >> {elementBits}, 1u)");
             var record = Temp("uint", $"{offset} / {stride}");
-            var inView = Temp("bool",
-                $"{offset} - {record} * {stride} == ({word1} >> {elementBits}) && {record} < ({word1} & {elementMask})");
-            return Temp("uint", $"{inView} ? min(({word0} & {elementMask}) + {record}, {nullIndex}) : {nullIndex}");
+            if (!HeapRequestsEnabled)
+            {
+                var inView = Temp("bool",
+                    $"{offset} - {record} * {stride} == ({word1} >> {elementBits}) && {record} < ({word1} & {elementMask})");
+                return Temp("uint", $"{inView} ? min(({word0} & {elementMask}) + {record}, {nullIndex}) : {nullIndex}");
+            }
+
+            var atField = Temp("bool", $"{offset} - {record} * {stride} == ({word1} >> {elementBits})");
+            var records = Temp("uint", $"{word1} & {elementMask}");
+            var first = Temp("uint", $"{word0} & {elementMask}");
+            ReportHeapRecordRequest(sampler, first, record, records, atField);
+            return Temp("uint", $"{atField} && {record} < {records} ? min({first} + {record}, {nullIndex}) : {nullIndex}");
+        }
+
+        // A lane that reads a record its view has no element for raises the view's requested record count (the feedback word
+        // of the view's first element after BindlessHeap.ImageRequestWordBase or SamplerRequestWordBase) to the record it
+        // needs, and sets BindlessHeap.RequestFlagWord, which the host reads with the marks to grow the view. Only a lane the
+        // guest runs reports, since the idle lanes of a waterfall hold keys nothing reads, and a view without records is the
+        // placeholder of a heap the host has no V# for, whose first element belongs to no view. The atomics are
+        // conditional, so a read inside its view pays nothing. The port of Gen5SpirvTranslator.ReportHeapRecordRequest.
+        private void ReportHeapRecordRequest(bool sampler, string first, string record, string records, string atField)
+        {
+            var requestBase = HeapLiteral(sampler ? BindlessHeap.SamplerRequestWordBase : BindlessHeap.ImageRequestWordBase);
+            Line($"if ({ExecCondition($"{atField} && {record} >= {records} && {records} != 0u && {first} < {HeapLiteral(BindlessHeap.Capacity)}")})");
+            Line("{");
+            _indent++;
+            Line($"atomic_fetch_max_explicit(&{HeapFeedbackWord($"{requestBase} + {first}")}, {record} + 1u, memory_order_relaxed);");
+            Line($"atomic_fetch_or_explicit(&{HeapFeedbackWord(HeapLiteral(BindlessHeap.RequestFlagWord))}, 1u, memory_order_relaxed);");
+            _indent--;
+            Line("}");
         }
 
         // The numeric class of an image element (BindlessHeap.ClassCode), which the host keeps after the mark bitsets.
         private string HeapElementClass(string index)
         {
-            var word = HeapFeedbackWord($"{HeapLiteral(BindlessHeap.MarkWords)} + ({index} >> {HeapLiteral(BindlessHeap.ClassWordShift)})");
+            var word = HeapFeedbackWord($"{HeapLiteral(BindlessHeap.ClassWordBase)} + ({index} >> {HeapLiteral(BindlessHeap.ClassWordShift)})");
             return Temp("uint",
                 $"(atomic_load_explicit(&{word}, memory_order_relaxed) >> (({index} & {HeapLiteral(BindlessHeap.ClassesPerWord - 1)}) * " +
                 $"{HeapLiteral(BindlessHeap.ClassBits)})) & {HeapLiteral(BindlessHeap.ClassMask)}");
@@ -165,7 +201,7 @@ public static partial class Gen5MslTranslator
         // A sampler element is never zero: the host fills the sampler arrays with the null sampler.
         private string HeapSampler(int slot, HeapRecordUse use)
         {
-            var index = HeapRecordIndex(use);
+            var index = HeapRecordIndex(use, sampler: true);
             MarkHeapElement(slot, index);
             _usesHeapSamplers = true;
             var elements = $"{ResourcesName}.{Gen5MslArgumentLayout.HeapElementsName}";
@@ -231,10 +267,12 @@ public static partial class Gen5MslTranslator
             return slot >= 0;
         }
 
-        // A heap record can hold an integer texture, which shaders read with loads and size queries: a load of a class
-        // with integer forms reads the record through the declaration of the element's numeric class.
+        // A heap record can hold an integer texture, which shaders read with loads (plain, mip and the PCK forms) and size
+        // queries: a load of a class with integer forms reads the record through the declaration of the element's numeric
+        // class (upstream ad3cecef7 IsImageLoadOperation).
         private static bool IsHeapLoad(Gen5ShaderInstruction instruction, int slot) =>
-            instruction.Opcode is "ImageLoad" or "ImageLoadMip" or "ImageGetResinfo" && BindlessHeap.HoldsIntegers(slot);
+            (Gen5ShaderTranslator.IsImageLoadOperation(instruction.Opcode) || instruction.Opcode == "ImageGetResinfo") &&
+            BindlessHeap.HoldsIntegers(slot);
 
         // A heap record a 3D read picks can hold a 2D texture, whose 3D element stays null; the hardware then takes the
         // third coordinate as the array layer. Reads that place their operands alike in both shapes (no gradients) try
@@ -242,7 +280,7 @@ public static partial class Gen5MslTranslator
         private static bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, int slot)
         {
             var opcode = instruction.Opcode;
-            var sameOperands = opcode is "ImageLoad" or "ImageLoadMip" || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
+            var sameOperands = Gen5ShaderTranslator.IsImageLoadOperation(opcode) || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
                 (opcode.StartsWith("ImageSample", StringComparison.Ordinal) && !opcode.Contains("SampleD", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCD", StringComparison.Ordinal) && !opcode.Contains("SampleCd", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCCd", StringComparison.Ordinal));
@@ -253,7 +291,7 @@ public static partial class Gen5MslTranslator
         // that read it through each numeric class or shape.
         private bool TryEmitHeapImage(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse use, int slot, out string error)
         {
-            _heapRecordIndex = HeapRecordIndex(use);
+            _heapRecordIndex = HeapRecordIndex(use, sampler: false);
             try
             {
                 if (!IsHeapLoad(instruction, slot))

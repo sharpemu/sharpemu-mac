@@ -19,7 +19,11 @@ public readonly record struct ColorTargetResolution(
     ColorComponentMap ExportMapping,
     bool MetadataClearSupported,
     bool MetadataFixedClearSupported,
-    GpuClearColor ColorClearValue);
+    GpuClearColor ColorClearValue)
+{
+    internal PackedColorTarget? Proxy { get; init; }
+    public GpuFormat AttachmentFormat => Proxy?.AttachmentFormat ?? Request.View.Format;
+}
 
 // One layer window of a target view; the whole image has LastLayer + 1 layers.
 public readonly record struct TargetViewRange(uint BaseLayer, uint LayerCount, uint ImageLayers)
@@ -39,6 +43,7 @@ public readonly record struct TargetViewRange(uint BaseLayer, uint LayerCount, u
 
 public static partial class ImageRequestBuilders
 {
+    // One event per successful color request that returns a normalized view, including a request-cache hit.
     private static long _normalizedSliceRanges;
 
     /// <summary>
@@ -94,6 +99,7 @@ public static partial class ImageRequestBuilders
         public bool Enabled;
         public uint DrawLayerOffset;
         public bool NativeClearMetadata;
+        public uint NormalizedDepth;
         public ColorTargetResolution? Result;
     }
 
@@ -116,7 +122,7 @@ public static partial class ImageRequestBuilders
     {
         if (Rendering.RenderTrace.Enabled)
         {
-            return ColorTargetCore(in words, targetMask, drawLayerOffset, ignoreTargetMask);
+            return ColorTargetCore(in words, targetMask, drawLayerOffset, ignoreTargetMask, out _);
         }
 
         // The mask only decides whether a target exists; channel write masks are applied by
@@ -133,11 +139,12 @@ public static partial class ImageRequestBuilders
             if (held.Valid && held.Enabled == enabled && held.DrawLayerOffset == drawLayerOffset &&
                 held.NativeClearMetadata == nativeClearMetadata && held.Words.Equals(words))
             {
+                if (held.NormalizedDepth != 0) ReportNormalizedSliceRange(held.NormalizedDepth);
                 return held.Result;
             }
         }
 
-        var result = ColorTargetCore(in words, targetMask, drawLayerOffset, ignoreTargetMask);
+        var result = ColorTargetCore(in words, targetMask, drawLayerOffset, ignoreTargetMask, out var normalizedDepth);
         var next = _colorTargetMemoNext ??= new byte[TargetMemoCount];
         var slot = start + next[bucket];
         next[bucket] = (byte)((next[bucket] + 1) % TargetMemoWays);
@@ -148,13 +155,26 @@ public static partial class ImageRequestBuilders
             Enabled = enabled,
             DrawLayerOffset = drawLayerOffset,
             NativeClearMetadata = nativeClearMetadata,
+            NormalizedDepth = normalizedDepth,
             Result = result,
         };
         return result;
     }
 
-    private static ColorTargetResolution? ColorTargetCore(in ColorTargetWords words, uint targetMask, uint drawLayerOffset, bool ignoreTargetMask)
+    private static void ReportNormalizedSliceRange(uint depth)
     {
+        var normalized = Interlocked.Increment(ref _normalizedSliceRanges);
+        if (normalized <= 8 || (normalized & (normalized - 1)) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] normalized an exclusive 3D color-target slice range to depth={depth} count={normalized}");
+        }
+    }
+
+    private static ColorTargetResolution? ColorTargetCore(in ColorTargetWords words, uint targetMask, uint drawLayerOffset, bool ignoreTargetMask,
+        out uint normalizedDepth)
+    {
+        normalizedDepth = 0;
         var mask = targetMask & 0xF;
         if (ignoreTargetMask && words.BaseAddress != 0 && mask == 0)
         {
@@ -200,9 +220,9 @@ public static partial class ImageRequestBuilders
             throw GpuFatal.Fatal($"A 1D render target has a nonzero height: height={words.Height}.");
         }
 
-        if (!volume && words.Depth != 0)
+        if (is1D && words.Depth + 1 > view.ImageLayers)
         {
-            throw GpuFatal.Fatal($"A render target that is not 3D has a nonzero depth: depth={words.Depth}.");
+            view = view with { ImageLayers = words.Depth + 1 };
         }
 
         if (is1D && samples != 1)
@@ -224,24 +244,25 @@ public static partial class ImageRequestBuilders
         if (volume && view.BaseLayer == 0 && view.LayerCount == depth + 1)
         {
             view = new TargetViewRange(0, depth, depth);
-            var normalized = Interlocked.Increment(ref _normalizedSliceRanges);
-            if (normalized <= 8 || (normalized & (normalized - 1)) == 0)
-            {
-                Console.Error.WriteLine(
-                    $"[LOADER][INFO] normalized an exclusive 3D color-target slice range to depth={depth} count={normalized}");
-            }
+            normalizedDepth = depth;
         }
         var tileMode = words.TileMode;
+        var standard256 = tileMode == GuestTileMode.Standard256B;
         var standard4 = tileMode == GuestTileMode.Standard4KB;
         var standard64 = tileMode == GuestTileMode.Standard64KB;
         var depthTile = tileMode == GuestTileMode.Depth;
-        var textureTile = standard4 || standard64 || depthTile;
+        var xorTile = tileMode is GuestTileMode.Display4KBXor or GuestTileMode.Display64KBXor or GuestTileMode.Standard4KBXor;
+        var textureTile = standard256 || standard4 || standard64 || depthTile || xorTile;
         bool tiled;
         switch (tileMode)
         {
             case GuestTileMode.Linear:
+            case GuestTileMode.Standard256B:
             case GuestTileMode.Standard4KB:
             case GuestTileMode.Standard64KB:
+            case GuestTileMode.Display4KBXor:
+            case GuestTileMode.Display64KBXor:
+            case GuestTileMode.Standard4KBXor:
             case GuestTileMode.Depth:
             case GuestTileMode.RenderTarget:
                 tiled = tileMode != GuestTileMode.Linear;
@@ -277,12 +298,13 @@ public static partial class ImageRequestBuilders
         }
 
         var transferFormat = ImageDescription.RenderTargetTransferFormat(bytesPerElement);
+        var baseAddress = ImageDescription.SplitPipeBankXor(tileMode, words.BaseAddress, out var pipeBankXor);
         TileTextureBlockLayout textureTileLayout = default;
         if (textureTile &&
             (!TileGeometry.TryGetTextureBlockLayout(transferFormat, tileMode, volume, out textureTileLayout) ||
-             (words.BaseAddress & (textureTileLayout.Block.BlockSize - 1UL)) != 0 ||
+             (baseAddress & (textureTileLayout.Block.BlockSize - 1UL)) != 0 ||
              words.FmaskCompression || words.FmaskCompressionDisabled || words.FmaskOneFragment || words.FastClear || words.DccEnabled ||
-             words.CmaskAddress != 0 || words.FmaskAddress != 0 || words.DccAddress != 0 || words.DataWriteOnDccClearToRegister))
+             words.DccAddress != 0 || words.DataWriteOnDccClearToRegister))
         {
             throw GpuFatal.Fatal(
                 $"The texture-tiled render target is not supported: address=0x{words.BaseAddress:X16} tile={(uint)tileMode} info=0x{words.Info:X8} " +
@@ -375,6 +397,8 @@ public static partial class ImageRequestBuilders
 
         if (!volume)
         {
+            // A 2D attachment needs the array prefix through CB_COLOR_VIEW.SLICE_MAX. MIP0_DEPTH
+            // can describe trailing layers that the current view does not access.
             backingSize = size * view.ImageLayers;
         }
 
@@ -383,7 +407,7 @@ public static partial class ImageRequestBuilders
             throw GpuFatal.Fatal($"The render-target backing is empty: address=0x{words.BaseAddress:X16}.");
         }
 
-        if (!new GuestSpan(words.BaseAddress, backingSize).IsValid)
+        if (!new GuestSpan(baseAddress, backingSize).IsValid)
         {
             throw GpuFatal.Fatal($"The render-target backing range is invalid: address=0x{words.BaseAddress:X16} size=0x{backingSize:X}.");
         }
@@ -413,7 +437,7 @@ public static partial class ImageRequestBuilders
         }
 
         var description = ImageDescription.Create();
-        description.Data = new GuestSpan(words.BaseAddress, backingSize);
+        description.Data = new GuestSpan(baseAddress, backingSize);
         description.PixelFormat = targetFormat.HostFormat;
         description.GuestFormat = transferFormat;
         description.Type = imageType;
@@ -423,6 +447,7 @@ public static partial class ImageRequestBuilders
         description.BytesPerBlock = bytesPerElement;
         description.Samples = samples;
         description.TileMode = tileMode;
+        description.PipeBankXor = pipeBankXor;
         var hasDcc = words.DccEnabled && words.DccAddress != 0;
         if (hasDcc)
         {
@@ -507,8 +532,9 @@ public static partial class ImageRequestBuilders
                 $"info=0x{words.Info:X8} control=0x{words.DccControl:X8} clear0=0x{words.ClearWord0:X8} " +
                 $"packedSupported={clearSupported} fixedSupported={fixedClearSupported}");
         }
+        if (normalizedDepth != 0) ReportNormalizedSliceRange(normalizedDepth);
         return new ColorTargetResolution(
-            request, words.BaseAddress, backingSize, viewExtent, words.MipLevel, view.BaseLayer, samples, targetFormat.ExportMapping,
+            request, baseAddress, backingSize, viewExtent, words.MipLevel, view.BaseLayer, samples, targetFormat.ExportMapping,
             clearSupported, fixedClearSupported, clearValue);
     }
 }

@@ -77,8 +77,12 @@ public static class HostWindowInput
     }
 
     /// <summary>Replaces the pressed keys with <paramref name="keys"/> (the guest process's side of <see cref="CopyState"/>).</summary>
+    /// <remarks>Under the GPU split the window, and with it the poll of <see cref="LiveInputSettings"/>, lives in the GPU
+    /// process; this per-input call is the guest process's tick, so the guest's keyboard layout and mouse settings follow
+    /// launcher changes too (the poll is rate-limited to one channel read per 50 ms).</remarks>
     public static void SetKeys(ReadOnlySpan<int> keys)
     {
+        LiveInputSettings.Poll(System.Diagnostics.Stopwatch.GetTimestamp());
         bool changed;
         List<int>? pressed = null;
         lock (Gate)
@@ -188,6 +192,18 @@ public static class HostWindowInput
     // happens: the pad keeps the states between two reads of the game (PadExports.RecordInputChange), so a press and
     // its release in between both reach it.
     internal static Action? Changed;
+
+    /// <summary>Whether the window has focus (in the split's guest process: as the GPU process last reported it).</summary>
+    public static bool Focused
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _focused;
+            }
+        }
+    }
 
     public static void SetFocused(bool focused)
     {

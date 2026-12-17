@@ -120,7 +120,11 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         var request = Request(Sample, bindlessHeap: true, out var snapshot);
         Assert.True(request.UsesBindlessHeap);
         Assert.Single(request.HeapImageByMemoryIndex);
-        Assert.Equal([new BindlessHeapDescriptor(false, TableAddress, Entries * 32, 0)], snapshot.Heaps);
+        // Demand names the program's view (upstream 3b5896ee4, #1210): never 0 for a planned view, compared apart as
+        // upstream's BindlessHeapTests do.
+        Assert.Equal([new BindlessHeapDescriptor(false, TableAddress, Entries * 32, 0)],
+            snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
+        Assert.NotEqual(0ul, snapshot.Heaps[0].Demand);
 
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var layout = shader.ArgumentLayout!;
@@ -203,7 +207,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         for (var pass = 0; pass < 5; pass++)
         {
             var feedbackWords = new uint[BindlessHeap.FeedbackWords];
-            classes.CopyTo(feedbackWords, (int)BindlessHeap.MarkWords);
+            classes.CopyTo(feedbackWords, (int)BindlessHeap.ClassWordBase);
             var feedback = MetalNative.CreateHeapFeedback(feedbackWords);
             var keys = Enumerable.Range(0, Lanes).Select(lane => Key(pass, lane)).ToArray();
             var data = new byte[KeyOffset + Lanes * 4];
@@ -259,8 +263,13 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         const string Mark = "atomic_fetch_or_explicit(&sharpemu_resources.heap_feedback[";
         Assert.True(Gen5MslTranslator.TryCompileProgram(Request(Sample, bindlessHeap: true, out _), out var single, out var error), error);
         Assert.True(Gen5MslTranslator.TryCompileProgram(Request(DoubleSample(), bindlessHeap: true, out _), out var twice, out error), error);
-        Assert.Equal(1, Count(single!.Source, Mark));
-        Assert.Equal(1, Count(twice!.Source, Mark));
+        // A read past the view also ORs the request flag (ReportHeapRecordRequest), once per record index as the mark.
+        const string RequestMax = "atomic_fetch_max_explicit(&sharpemu_resources.heap_feedback[";
+        var requests = Gen5MslTranslator.HeapRequestsEnabled ? 1 : 0;
+        Assert.Equal(requests, Count(single!.Source, RequestMax));
+        Assert.Equal(requests, Count(twice!.Source, RequestMax));
+        Assert.Equal(1 + requests, Count(single.Source, Mark));
+        Assert.Equal(1 + requests, Count(twice.Source, Mark));
         Assert.Equal(2 * Count(single.Source, ".sample("), Count(twice.Source, ".sample("));
     }
 
@@ -295,6 +304,13 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
             }
 
             AssertMarks(feedback, slot, keys.Select(ElementOf), pass);
+            // A key past the view raises the view's request word (indexed by its first element) to the records it needs,
+            // and sets the request flag; reads inside the view leave both zero (upstream 458c18e18).
+            var past = keys.Where(key => key >= Entries).ToArray();
+            var requested = Gen5MslTranslator.HeapRequestsEnabled && past.Length != 0;
+            Assert.Equal(requested ? (uint)past.Max() + 1 : 0u, feedback[BindlessHeap.ImageRequestWordBase + First]);
+            Assert.Equal(requested ? 1u : 0u, feedback[BindlessHeap.RequestFlagWord]);
+            Assert.Equal(0u, feedback[BindlessHeap.SamplerRequestWordBase + First]);
         }
     }
 
@@ -339,6 +355,51 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
             }
 
             AssertMarks(feedback, slot, keys.Select(ElementOf), pass);
+        }
+    }
+
+    // A heap record's format is only known when the shader runs (the materializer leaves the image's PackedFormat
+    // unset even when the table holds typed records), so a PCK load has no texel layout: it is refused, not read as the
+    // zero of a null T# as before; upstream refuses the float view of an unknown format (TryGetRawImageComponents).
+    // image_load_pck / image_load_mip_pck v[20:23], v[4:7], s[12:19] dmask:0xf dim:2D_ARRAY.
+    [Theory]
+    [InlineData(0xF0081F28u)]
+    [InlineData(0xF0101F28u)]
+    public void APackedLoadOfAnUnknownRecordFormatIsRefused(uint load)
+    {
+        var request = Request(Patch(Load(), (29, load)), bindlessHeap: true, out _);
+        Assert.True(request.UsesBindlessHeap);
+        Assert.Equal(DescriptorConstants.InvalidFormat, request.Resources.Info.Images[0].PackedFormat);
+        Assert.False(Gen5MslTranslator.TryCompileProgram(request, out _, out var error));
+        Assert.Contains("bindless heap record whose format", error);
+    }
+
+    // IMAGE_GET_RESINFO reports the T#'s own size whatever dimension it names; compilers commonly encode it 1D. A 1D heap
+    // query reads the record through the 2D-array class (upstream d06586e7f), whose element every one-row, 2D and
+    // 2D-array texture has; the 1D array stays empty here. image_get_resinfo v[20:23], v4, s[12:19] dmask:0xf dim:1D.
+    [Fact]
+    public void AOneDimensionalSizeQueryReadsTheRecordsLayeredElement()
+    {
+        if (!DeviceGate()) return;
+
+        var request = Request(Patch(SizeQuery(), (29, 0xF0381F00)), bindlessHeap: true, out var snapshot, imageType: 8);
+        var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
+        Assert.Equal(BindlessHeap.OneDimensionalSlot, slot);
+        var texture = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
+        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * 8];
+        for (var record = 0; record < Entries; record += 2)
+            SetElement(elements, BindlessHeap.VolumeLayerSlot, First + (uint)record, texture);
+
+        foreach (var (pass, (keys, result, feedback)) in Run(request, snapshot, elements, [texture], [], texture).Index().Take(2))
+        {
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                var key = keys[lane];
+                AssertLane(result, pass, lane, key, key < Entries && key % 2 == 0 ? [1u, 1u, 2u, 1u] : new uint[4]);
+            }
+
+            // The query marks the layered element it read, which is the one the host makes resident.
+            AssertMarks(feedback, BindlessHeap.VolumeLayerSlot, keys.Select(ElementOf), pass);
         }
     }
 

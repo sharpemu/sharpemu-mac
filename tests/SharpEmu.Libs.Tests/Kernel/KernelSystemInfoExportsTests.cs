@@ -305,6 +305,121 @@ public sealed class KernelSystemInfoExportsTests
         Assert.InRange(usec, 0, 999_999);
     }
 
+    // RUSAGE_THREAD and CLOCK_THREAD_CPUTIME_ID charge the calling thread its CPU time, and only
+    // its own. Under Rosetta 2 the host's CLOCK_THREAD_CPUTIME_ID reports ~2% of it (7 ms for a
+    // 300 ms spin, measured; roughly 40x under), which is why the exports read Mach thread_info.
+    // The test spins until the thread's own CPU time, read here straight from thread_info, has
+    // advanced by a fixed amount (however long that takes on a loaded host), then holds both
+    // exports to that reference within a few milliseconds; the reference reads bracket the
+    // export reads, so the exports can only trail it by what the reads in between cost. An idle
+    // thread's value must not move meanwhile. Wall time plays no part in the bounds.
+    [Fact]
+    public void GetrusageThreadChargesTheCallingThreadsCpu()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        const long TargetMicroseconds = 200_000;
+        const long ToleranceMicroseconds = 5_000;
+        const long IdleLimitMicroseconds = 10_000;
+
+        using var idleReady = new ManualResetEvent(false);
+        using var spinDone = new ManualResetEvent(false);
+        long idleBefore = 0, idleAfter = 0;
+        Exception? idleError = null;
+        var idle = new Thread(() =>
+        {
+            try
+            {
+                var idleCtx = NewContext(out var idleMemory);
+                idleCtx[CpuRegister.Rdi] = 1; // RUSAGE_THREAD
+                idleCtx[CpuRegister.Rsi] = StructAddress;
+                Assert.Equal(0, KernelSystemInfoExports.PosixGetrusage(idleCtx));
+                Assert.Equal(0, KernelSystemInfoExports.PosixGetrusage(idleCtx));
+                idleBefore = ThreadMicroseconds(idleMemory);
+                idleReady.Set();
+                spinDone.WaitOne();
+                Assert.Equal(0, KernelSystemInfoExports.PosixGetrusage(idleCtx));
+                idleAfter = ThreadMicroseconds(idleMemory);
+            }
+            catch (Exception e)
+            {
+                idleError = e;
+                idleReady.Set();
+            }
+        });
+        idle.Start();
+        Assert.True(idleReady.WaitOne(TimeSpan.FromSeconds(60)));
+
+        var ctx = NewContext(out var memory);
+        ctx[CpuRegister.Rdi] = 1; // RUSAGE_THREAD
+        ctx[CpuRegister.Rsi] = StructAddress;
+        // Warm every path once so the bracketed reads below cost microseconds, not JIT time.
+        Assert.Equal(0, KernelSystemInfoExports.PosixGetrusage(ctx));
+        Assert.Equal(0, KernelClocks.TryGetTime(KernelClocks.ThreadCputime, out _, out _));
+        _ = MachThreadCpuMicroseconds();
+
+        var referenceBefore = MachThreadCpuMicroseconds();
+        Assert.Equal(0, KernelSystemInfoExports.PosixGetrusage(ctx));
+        var before = ThreadMicroseconds(memory);
+        Assert.Equal(0, KernelClocks.TryGetTime(KernelClocks.ThreadCputime, out var clockSeconds, out var clockNanos));
+        var clockBefore = clockSeconds * 1_000_000_000L + clockNanos;
+
+        var wall = System.Diagnostics.Stopwatch.StartNew();
+        var sink = 0UL;
+        while (MachThreadCpuMicroseconds() - referenceBefore < TargetMicroseconds)
+        {
+            for (var i = 0; i < 10_000; i++)
+            {
+                sink = sink * 6364136223846793005UL + 1442695040888963407UL;
+            }
+
+            Assert.True(wall.Elapsed < TimeSpan.FromSeconds(120),
+                $"the thread got {MachThreadCpuMicroseconds() - referenceBefore} us of CPU in 120 s");
+        }
+
+        Assert.Equal(0, KernelClocks.TryGetTime(KernelClocks.ThreadCputime, out clockSeconds, out clockNanos));
+        var clockCharged = (clockSeconds * 1_000_000_000L + clockNanos - clockBefore) / 1000;
+        Assert.Equal(0, KernelSystemInfoExports.PosixGetrusage(ctx));
+        var charged = ThreadMicroseconds(memory) - before;
+        var reference = MachThreadCpuMicroseconds() - referenceBefore;
+        spinDone.Set();
+        Assert.True(idle.Join(TimeSpan.FromSeconds(60)));
+
+        Assert.NotEqual(0UL, sink);
+        Assert.Null(idleError);
+        Assert.InRange(charged, reference - ToleranceMicroseconds, reference + 1);
+        Assert.InRange(clockCharged, reference - ToleranceMicroseconds, reference + 1);
+        Assert.InRange(idleAfter - idleBefore, 0, IdleLimitMicroseconds);
+        Assert.InRange((long)ReadUInt64(memory, StructAddress + 8), 0, 999_999);
+        Assert.InRange((long)ReadUInt64(memory, StructAddress + 24), 0, 999_999);
+    }
+
+    // The calling thread's user + system CPU time from Mach thread_info(THREAD_BASIC_INFO), read
+    // independently of the implementation under test.
+    private static unsafe long MachThreadCpuMicroseconds()
+    {
+        var info = stackalloc int[10];
+        var count = 10u;
+        Assert.Equal(0, MachThreadInfo(MachThreadPort(MachPthreadSelf()), 3, info, &count));
+        return info[0] * 1_000_000L + info[1] + info[2] * 1_000_000L + info[3];
+    }
+
+    [System.Runtime.InteropServices.DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "pthread_self")]
+    private static extern nint MachPthreadSelf();
+
+    [System.Runtime.InteropServices.DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "pthread_mach_thread_np")]
+    private static extern uint MachThreadPort(nint thread);
+
+    [System.Runtime.InteropServices.DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "thread_info")]
+    private static extern unsafe int MachThreadInfo(uint thread, int flavor, int* info, uint* count);
+
+    private static long ThreadMicroseconds(FakeCpuMemory memory) =>
+        (long)ReadUInt64(memory, StructAddress) * 1_000_000 + (long)ReadUInt64(memory, StructAddress + 8) +
+        (long)ReadUInt64(memory, StructAddress + 16) * 1_000_000 + (long)ReadUInt64(memory, StructAddress + 24);
+
     [Fact]
     public void GetrusageRejectsUnknownWho()
     {

@@ -14,11 +14,16 @@ public static class ShaderPrewarmCompiler
         bool hostWave64Supported = false, bool hostComputeSubgroup32 = false, bool imageInt64Atomics = false, bool tableBlocks = false,
         Func<ulong, IShaderFrontend?>? frontendOf = null, bool runtimeImageSwizzles = false,
         StableImageDescriptorLimits stableImageLimits = default, bool bindlessHeap = false,
-        bool nonUniformSampledImageIndexing = false) =>
+        bool nonUniformSampledImageIndexing = false,
+        // As the live request carries them (IShaderPipelineHost): every request field is part of the translation cache key,
+        // so a prewarmed program built under other values misses the live one's translation.
+        uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
+        bool roundingModeRteFloat32 = false) =>
         ShaderProgramCache.TryCompilePrewarm(record, code, compiler, sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, out compiled, out layout, out error,
             hostWave64Supported, hostComputeSubgroup32, imageInt64Atomics, bindlessHeap: bindlessHeap, stableImageLimits: stableImageLimits,
             tableBlocks: tableBlocks, frontendOf: frontendOf, runtimeImageSwizzles: runtimeImageSwizzles,
-            nonUniformSampledImageIndexing: nonUniformSampledImageIndexing);
+            nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes,
+            subgroupVotesAsBallots: subgroupVotesAsBallots, roundingModeRteFloat32: roundingModeRteFloat32);
 
     /// <summary>
     /// Translates a recorded graphics program through the shared plan, layout and request builders

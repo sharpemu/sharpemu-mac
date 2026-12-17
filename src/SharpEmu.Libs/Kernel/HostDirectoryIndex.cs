@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using System.Text;
+using SharpEmu.HLE.FileSystem;
 using SharpEmu.Libs.Ampr;
 
 namespace SharpEmu.Libs.Kernel;
@@ -81,10 +82,6 @@ internal static partial class HostDirectoryIndex
     }
 
     private static readonly ConcurrentDictionary<string, DirectoryListing> _directories =
-        new(HostFsPath.Comparer);
-
-    // Volume root (or the deepest probed directory) -> whether names fold case.
-    private static readonly ConcurrentDictionary<string, bool> _caseFolding =
         new(HostFsPath.Comparer);
 
     private static int _indexedEntries;
@@ -622,7 +619,7 @@ internal static partial class HostDirectoryIndex
     internal static void ClearForTests()
     {
         _directories.Clear();
-        _caseFolding.Clear();
+        HostVolumeCase.Reset();
         Volatile.Write(ref _indexedEntries, 0);
         Volatile.Write(ref _warmStarted, 0);
         _snapshotPhase.Set();
@@ -731,46 +728,6 @@ internal static partial class HostDirectoryIndex
         };
     }
 
-    // POSIX _PC_CASE_SENSITIVE as macOS numbers it. Linux does not define the
-    // name at all, which pathconf reports as EINVAL (-1).
-    private const int PcCaseSensitive = 11;
-
-    [LibraryImport("libc", EntryPoint = "pathconf", StringMarshalling = StringMarshalling.Utf8)]
-    private static partial long PathConf(string path, int name);
-
-    /// <summary>
-    /// Whether the volume holding <paramref name="directory"/> folds name case.
-    /// Probed once per directory and memoized; an unanswerable probe reports
-    /// false, which only costs the caller an extra stat on a case mismatch.
-    /// </summary>
-    internal static bool FoldsCase(string directory)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return true;
-        }
-
-        if (_caseFolding.TryGetValue(directory, out var folds))
-        {
-            return folds;
-        }
-
-        folds = false;
-        if (OperatingSystem.IsMacOS())
-        {
-            try
-            {
-                // 0 = names are folded, 1 = distinct by case, -1 = no answer.
-                folds = PathConf(directory, PcCaseSensitive) == 0;
-            }
-            catch (Exception exception) when (
-                exception is DllNotFoundException or EntryPointNotFoundException)
-            {
-                folds = false;
-            }
-        }
-
-        _caseFolding[directory] = folds;
-        return folds;
-    }
+    /// <summary>Whether the volume holding <paramref name="directory"/> folds name case (<see cref="HostVolumeCase"/>).</summary>
+    internal static bool FoldsCase(string directory) => HostVolumeCase.Folds(directory);
 }

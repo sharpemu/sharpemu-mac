@@ -102,6 +102,8 @@ public sealed class MemoryAccessInfo
     public bool ImageHasMip { get; init; }
     // A _PCK load or store: raw texel bits, which need the guest format to pack.
     public bool ImagePacked { get; init; }
+    // IMAGE_LOAD_*_PCK*: the load returns the texel's raw component bits, so the compiled shader needs the descriptor's format.
+    public bool ImageRawLoad { get; init; }
     public bool ImageR128 { get; init; }
     public bool Glc { get; init; }
     public bool Slc { get; init; }
@@ -141,7 +143,7 @@ public sealed class MemoryAccessInfo
         ImageSampleFlags == other.ImageSampleFlags && ImageDimension == other.ImageDimension && ImageCube == other.ImageCube &&
         ImageClass == other.ImageClass && NeedsSampler == other.NeedsSampler && AddressIsFull == other.AddressIsFull &&
         DataSigned == other.DataSigned && Typed == other.Typed && Formatted == other.Formatted &&
-        ImageHasMip == other.ImageHasMip && ImagePacked == other.ImagePacked && ImageR128 == other.ImageR128 && Glc == other.Glc && Slc == other.Slc &&
+        ImageHasMip == other.ImageHasMip && ImagePacked == other.ImagePacked && ImageRawLoad == other.ImageRawLoad && ImageR128 == other.ImageR128 && Glc == other.Glc && Slc == other.Slc &&
         IndexEnabled == other.IndexEnabled && OffsetEnabled == other.OffsetEnabled &&
         Resource == other.Resource && Sampler == other.Sampler && PlanningOnly == other.PlanningOnly &&
         DeviceDescriptor == other.DeviceDescriptor && AddressSpace == other.AddressSpace;
@@ -195,8 +197,8 @@ public sealed class MemoryAccessTable
                 case Gen5ImageControl image:
                     table.Add(FromImage(instruction, image));
                     break;
-                case Gen5RayIntersectControl:
-                    table.Add(FromRayIntersect(instruction));
+                case Gen5RayIntersectControl ray:
+                    table.Add(FromRayIntersect(instruction, ray));
                     break;
                 case Gen5DataShareControl share:
                     if (instruction.Opcode is "DsSwizzleB32" or "DsBpermuteB32" or "DsPermuteB32" or "DsNop")
@@ -209,7 +211,7 @@ public sealed class MemoryAccessTable
                         Opcode = instruction.Opcode,
                         Kind = share.Gds ? MemoryResourceKind.GlobalDataShare : MemoryResourceKind.LocalDataShare,
                         Access = DataShareAccess(instruction.Opcode),
-                        Offset = share.SingleOffsetBytes,
+                        Offset = instruction.Opcode == "DsBvhStackPush8Pop1RtnB32" ? 0 : share.SingleOffsetBytes,
                     });
                     break;
             }
@@ -248,7 +250,7 @@ public sealed class MemoryAccessTable
         uint numberFormat = 0;
         if (control.Typed)
         {
-            Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out dataFormat, out numberFormat);
+            Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out dataFormat, out numberFormat);
         }
 
         return new MemoryAccessInfo
@@ -310,16 +312,21 @@ public sealed class MemoryAccessTable
 
     // A BVH T# is not an image descriptor: the backend reads the nodes through device
     // addresses, so nothing is materialized here. The decoder gives the BVH opcodes a
-    // Gen5RayIntersectControl, never a Gen5ImageControl.
-    private static MemoryAccessInfo FromRayIntersect(Gen5ShaderInstruction instruction) => new()
+    // Gen5RayIntersectControl, never a Gen5ImageControl. IMAGE_BVH8_INTERSECT_RAY returns
+    // more dwords than the other forms (Gen5RayIntersectControl.DestinationDwords).
+    private static MemoryAccessInfo FromRayIntersect(Gen5ShaderInstruction instruction, Gen5RayIntersectControl ray) => new()
     {
         Pc = instruction.Pc,
         Opcode = instruction.Opcode,
         Kind = MemoryResourceKind.None,
         Access = MemoryAccess.None,
-        DataDwords = 4,
-        ComponentCount = 4,
+        DataDwords = ray.DestinationDwords,
+        ComponentCount = ray.DestinationDwords,
     };
+
+    // A depth-reference (z-compare) access, from the opcode table: SAMPLE_CL, SAMPLE_CD and GATHER4_CL are not
+    // comparisons, which a name-prefix test (ImageSampleC*, ImageGather4C*) would take them for.
+    public static bool IsImageComparison(string opcode) => Gen5ImageOpcodes.Has(opcode, Gen5ImageOp.Compare);
 
     private static MemoryAccessInfo FromImage(Gen5ShaderInstruction instruction, Gen5ImageControl control)
     {
@@ -348,6 +355,8 @@ public sealed class MemoryAccessTable
                 (adjust ? ImageSampleFlags.Adjust : ImageSampleFlags.None),
             ImageHasMip = (flags & Gen5ImageOp.Mip) != 0,
             ImagePacked = (flags & Gen5ImageOp.Packed) != 0,
+            // IMAGE_LOAD_*_PCK* only; a PCK store packs but returns nothing.
+            ImageRawLoad = (flags & (Gen5ImageOp.Load | Gen5ImageOp.Packed)) == (Gen5ImageOp.Load | Gen5ImageOp.Packed),
             ImageR128 = instruction.Words.Count != 0 && ((instruction.Words[0] >> 15) & 1) != 0,
             Glc = control.Glc,
             Slc = control.Slc,
@@ -383,7 +392,7 @@ public sealed class MemoryAccessTable
     }
 
     private static MemoryAccess DataShareAccess(string opcode) =>
-        Gen5ShaderTranslator.IsDataShareAtomic(opcode) ||
+        opcode == "DsBvhStackPush8Pop1RtnB32" || Gen5ShaderTranslator.IsDataShareAtomic(opcode) ||
         opcode is "DsCondxchg32RtnB64" or "DsOrderedCount" ||
         opcode.StartsWith("DsGws", StringComparison.Ordinal) ? MemoryAccess.Atomic
         : opcode.StartsWith("DsWrite", StringComparison.Ordinal) ? MemoryAccess.Write

@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.GnmMode;
+using SharpEmu.GpuRemote;
 
 namespace SharpEmu.CLI;
 
@@ -30,14 +31,13 @@ internal static partial class Program
     private static int RunGnmChild(string[] args)
     {
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot find the emulator executable.");
-        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
-        foreach (var argument in args)
-            start.ArgumentList.Add(argument);
-        using var child = Process.Start(start) ?? throw new InvalidOperationException("Cannot start the emulator process.");
+        // posix_spawn on macOS: this x86-64 process runs under Rosetta, where a fork makes a GC stall likelier.
+        // The child shares this process group and stdio, as a Process.Start child did.
+        using var child = HostChildProcess.Start(new HostChildProcessStartInfo(executable, args) { OwnProcessGroup = false });
         void StopChild()
         {
-            try { if (!child.HasExited) child.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
+            try { if (!child.HasExited) child.Kill(); }
+            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception) { }
         }
         ConsoleCancelEventHandler cancel = (_, eventArgs) => { eventArgs.Cancel = true; StopChild(); };
         EventHandler exiting = (_, _) => StopChild();

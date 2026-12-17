@@ -16,7 +16,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // at 1, the tessellator emits the patch's four corners as two triangles, and each corner
 // invocation gets all three control points - their [[stage_in]] attributes fetched by the
 // vertex descriptor, so a program with vertex buffers works unchanged. Each invocation runs
-// the guest program for the three guest vertices and returns its own corner.
+// the guest program for the three guest vertices and returns its own corner, except that an
+// output the pixel program reads flat takes the first guest vertex's value at every corner, as
+// upstream's rectangle geometry shader gives it (so the form is per flat-location set).
 //
 // The program body is the translated vertex entry turned into a plain function, so this
 // form needs nothing from the translator but its output, and a library is only built for
@@ -54,8 +56,62 @@ public static partial class Gen5MslRectangleList
     [GeneratedRegex(@"^\s*(float4|float|uint4|uint)\s+(\w+)\s*\[\[([^\]]*)\]\]\s*(?:\[(\d+)\])?\s*;\s*$")]
     private static partial Regex OutputFieldPattern();
 
-    /// <summary>The rectangle-list form of a translated vertex program's source.</summary>
-    public static string BuildSource(Gen5MslShader shader)
+    [GeneratedRegex(@"\[\[user\(locn(\d+)\)\s*,\s*flat\s*\]\]")]
+    private static partial Regex FlatInputPattern();
+
+    [GeneratedRegex(@"^user\(locn(\d+)\)$")]
+    private static partial Regex LocationAttributePattern();
+
+    /// <summary>
+    /// The user locations a translated pixel program reads flat (<c>[[user(locnN), flat]]</c> in its
+    /// <c>Gen5PsIn</c>), one bit each: the outputs <see cref="BuildSource"/> gives the rectangle's first vertex's
+    /// value at every corner. Upstream's RectangleGeometryShader reads the same thing from the fragment module's Flat
+    /// decorations.
+    /// </summary>
+    public static uint FlatLocations(Gen5MslShader pixel)
+    {
+        if (pixel.Stage != Gen5MslStage.Pixel)
+        {
+            throw new ArgumentException($"Flat inputs are a pixel program's, not a {pixel.Stage} one's.", nameof(pixel));
+        }
+
+        var lines = pixel.Source.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var start = Array.IndexOf(lines, "struct Gen5PsIn");
+        if (start < 0)
+        {
+            return 0;
+        }
+
+        var mask = 0u;
+        for (var index = start + 1; index < lines.Length && lines[index] != "};"; index++)
+        {
+            var match = FlatInputPattern().Match(lines[index]);
+            if (!match.Success)
+            {
+                continue;
+            }
+
+            var location = int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            if (location >= 32)
+            {
+                throw new InvalidOperationException($"A flat pixel input is at user location {location}, past the 32 a vertex program exports.");
+            }
+
+            mask |= 1u << location;
+        }
+
+        return mask;
+    }
+
+    /// <summary>
+    /// The rectangle-list form of a translated vertex program's source. An output at a location in
+    /// <paramref name="flatLocations"/> (see <see cref="FlatLocations"/>), and the layer and viewport index, take the
+    /// guest rectangle's first vertex's value at all four corners, whichever corner is the right angle and whatever
+    /// the provoking-vertex mode (upstream's RectangleGeometryShader: <c>LoadVertex(index, 0)</c> for a flat output
+    /// and for built-ins 9 and 10). Every other output takes its own corner's value, and the generated corner
+    /// v1 + v2 - v0 about the right angle.
+    /// </summary>
+    public static string BuildSource(Gen5MslShader shader, uint flatLocations = 0)
     {
         if (shader.Stage != Gen5MslStage.Vertex)
         {
@@ -167,19 +223,23 @@ public static partial class Gen5MslRectangleList
         source.Append("    const Gen5VsOut o2 = guest[(first + 2u) % 3u];\n");
         source.Append("    const bool far_u = sharpemu_rect_uv.x > 0.5f;\n");
         source.Append("    const bool far_v = sharpemu_rect_uv.y > 0.5f;\n");
+        source.Append("    Gen5VsOut corner;\n");
         source.Append("    if (!far_v)\n");
         source.Append("    {\n");
-        source.Append("        return far_u ? o1 : o0;\n");
-        source.Append("    }\n\n");
-        source.Append("    if (!far_u)\n");
+        source.Append("        corner = far_u ? o1 : o0;\n");
+        source.Append("    }\n");
+        source.Append("    else if (!far_u)\n");
         source.Append("    {\n");
-        source.Append("        return o2;\n");
-        source.Append("    }\n\n");
-        // Per-primitive values (layer, viewport, point size) stay the first corner's.
-        source.Append("    Gen5VsOut o3 = o0;\n");
+        source.Append("        corner = o2;\n");
+        source.Append("    }\n");
+        source.Append("    else\n");
+        source.Append("    {\n");
+        // Per-primitive values (point size, and a non-float output, as upstream's Corner
+        // takes the right angle's) stay the first corner's.
+        source.Append("        Gen5VsOut o3 = o0;\n");
         foreach (var field in fields)
         {
-            if (field.Type == "uint" || field.Attribute == "point_size")
+            if (field.Type == "uint" || field.Attribute == "point_size" || IsFlat(field, flatLocations))
             {
                 continue;
             }
@@ -188,21 +248,48 @@ public static partial class Gen5MslRectangleList
             {
                 for (var element = 0; element < count; element++)
                 {
-                    source.Append($"    o3.{field.Name}[{element}] = sharpemu_rect_corner(o0.{field.Name}[{element}], o1.{field.Name}[{element}], o2.{field.Name}[{element}]);\n");
+                    source.Append($"        o3.{field.Name}[{element}] = sharpemu_rect_corner(o0.{field.Name}[{element}], o1.{field.Name}[{element}], o2.{field.Name}[{element}]);\n");
                 }
 
                 continue;
             }
 
-            source.Append($"    o3.{field.Name} = sharpemu_rect_corner(o0.{field.Name}, o1.{field.Name}, o2.{field.Name});\n");
+            source.Append($"        o3.{field.Name} = sharpemu_rect_corner(o0.{field.Name}, o1.{field.Name}, o2.{field.Name});\n");
         }
 
-        source.Append("    return o3;\n");
+        source.Append("        corner = o3;\n");
+        source.Append("    }\n\n");
+        // A flat output is the guest rectangle's first vertex's at every corner, so both host
+        // triangles show it whichever corner Metal's rasterizer takes it from.
+        foreach (var field in fields)
+        {
+            if (IsFlat(field, flatLocations))
+            {
+                source.Append($"    corner.{field.Name} = guest[0].{field.Name};\n");
+            }
+        }
+
+        source.Append("    return corner;\n");
         source.Append("}\n");
         return source.ToString();
     }
 
     private sealed record OutputField(string Type, string Name, string Attribute, int? Count);
+
+    // A location the pixel program reads flat, or the layer or viewport index (upstream's
+    // built-ins 9 and 10, flat whatever the pixel program reads).
+    private static bool IsFlat(OutputField field, uint flatLocations)
+    {
+        if (field.Attribute is "render_target_array_index" or "viewport_array_index")
+        {
+            return true;
+        }
+
+        var match = LocationAttributePattern().Match(field.Attribute);
+        return match.Success &&
+            int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) is var location and < 32 &&
+            (flatLocations & (1u << location)) != 0;
+    }
 
     private static List<OutputField> OutputFields(string[] lines, int end)
     {

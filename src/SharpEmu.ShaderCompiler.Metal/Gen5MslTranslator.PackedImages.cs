@@ -18,7 +18,8 @@ public static partial class Gen5MslTranslator
         // 8 USCALED view is 8 UNORM and 11_11_10 UINT one 32-bit UINT, with the same bits).
         // _PCK accesses move a texel's bits without format conversion (RDNA2 ISA, MIMG
         // opcodes 2-5, 10, 11), which the view's conversion can only be undone for when it
-        // is exact: integer components, UNORM up to 16 bits and 16- or 32-bit floats.
+        // is exact: integer components, UNORM up to 16 bits and 10-, 11-, 16- or 32-bit floats. SNORM is not: its view
+        // decodes codes -2^(n-1) and -2^(n-1)+1 both to -1.0.
         private static bool TryGetPackedLayout(
             uint unifiedFormat,
             out PackedComponent[] components,
@@ -50,7 +51,9 @@ public static partial class Gen5MslTranslator
                 {
                     0 => bits <= 16,
                     4 or 5 => true,
-                    7 => bits is 16 or 32,
+                    // 10/11-bit floats share half's 5-bit exponent with the top of its mantissa, so the fetched value
+                    // converts back exactly (upstream ad3cecef7 TryRawImageTexel).
+                    7 => bits is 10 or 11 or 16 or 32,
                     _ => false,
                 };
                 if (!exact)
@@ -94,6 +97,10 @@ public static partial class Gen5MslTranslator
                 {
                     0 => $"(uint)({scalar} * {(1u << bits) - 1u}.0f + 0.5f)",
                     7 when bits == 16 => $"(uint)as_type<ushort>(half({scalar}))",
+                    // Unsigned 10/11-bit float: half's exponent and the top 5/6 mantissa bits, half bits 14..(15 - bits).
+                    // Upstream shifts by 16 - bits, which keeps half's sign bit and drops the low mantissa bit.
+                    7 when bits is 10 or 11 =>
+                        $"(((uint)as_type<ushort>(half(max({scalar}, 0.0f))) & 0x7FFFu) >> {15 - bits}u)",
                     _ => kind == "uint" ? scalar : $"as_type<uint>({scalar})",
                 };
                 if (bits < 32)
@@ -151,6 +158,7 @@ public static partial class Gen5MslTranslator
                 {
                     (0, _) => $"(float)({field}) / {(1u << bits) - 1u}.0f",
                     (7, _) when bits == 16 => $"(float)as_type<half>((ushort)({field}))",
+                    (7, _) when bits is 10 or 11 => $"(float)as_type<half>((ushort)(({field}) << {15 - bits}u))",
                     (7, _) => $"as_type<float>({field})",
                     (5, "int") => bits == 32 ? $"as_type<int>({word})" : $"extract_bits(as_type<int>({word}), {bit % 32}u, {bits}u)",
                     (_, "int") => $"as_type<int>({field})",
@@ -162,20 +170,21 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        // A packed 16-bit UNORM storage image (5_6_5, 1_5_5_5, 4_4_4_4; ResourceMaterializer keeps the format as its
+        // A packed 16-bit UNORM storage image (5_6_5, 5_5_5_1, 1_5_5_5, 4_4_4_4; ResourceMaterializer keeps the format as its
         // conversion format) is bound through an R16Uint view of its texture: Metal cannot write the packed formats
         // (Apple GPUs list no shader write for B5G6R5Unorm, A1BGR5Unorm, ABGR4Unorm, BGR5A1Unorm, and the validation
         // layer refuses the binding), but an R16Uint view of them is valid and holds the same bits. The texel is
         // converted here, with the layout and rounding of Gen5SpirvTranslator.TryGetPackedImageConversion (upstream
-        // 40d6eee47e): each component a field of the 16-bit word, read as bits * (1 / max) and written as
-        // round(clamp(x, 0, 1) * max).
+        // 40d6eee47e, low field first since 3b5896ee4): each component a field of the 16-bit word, the first component
+        // in the low bits, written as clamp(x, 0, 1) * max rounded once on the exact product, ties to even.
         private static bool TryGetPacked16Layout(uint format, out uint[] bits, out uint[] offsets)
         {
             (bits, offsets) = format switch
             {
                 GuestImageFormat.Format5x6x5Unorm => (new uint[] { 5, 6, 5 }, new uint[] { 0, 5, 11 }),
-                GuestImageFormat.Format5x3x1Unorm => (new uint[] { 5, 5, 5, 1 }, new uint[] { 11, 6, 1, 0 }),
-                GuestImageFormat.Format4x4Unorm => (new uint[] { 4, 4, 4, 4 }, new uint[] { 12, 8, 4, 0 }),
+                GuestImageFormat.Format5x3x1Unorm => (new uint[] { 5, 5, 5, 1 }, new uint[] { 0, 5, 10, 15 }),
+                GuestImageFormat.Format1x5x3Unorm => (new uint[] { 1, 5, 5, 5 }, new uint[] { 0, 1, 6, 11 }),
+                GuestImageFormat.Format4x4Unorm => (new uint[] { 4, 4, 4, 4 }, new uint[] { 0, 4, 8, 12 }),
                 _ => ([], []),
             };
             return bits.Length != 0;
@@ -191,12 +200,16 @@ public static partial class Gen5MslTranslator
         // The four float channels of a store as the 16-bit word written through the view.
         private string PackPacked16Texel(IReadOnlyList<string> channels, uint format)
         {
-            TryGetPacked16Layout(format, out var bits, out var offsets);
+            if (!TryGetPacked16Layout(format, out var bits, out var offsets))
+            {
+                throw new InvalidOperationException($"packed 16-bit storage format {format} has no component layout");
+            }
+
             var parts = new string[bits.Length];
             for (var component = 0; component < bits.Length; component++)
             {
-                var maximum = (1u << (int)bits[component]) - 1u;
-                var quantized = $"(uint)round(clamp({channels[component]}, 0.0f, 1.0f) * {maximum}.0f)";
+                // The exact product rounded once, ties to even, NaN and negatives 0 (upstream SpirvNormalized.Encode).
+                var quantized = $"sharpemu_norm_encode(as_type<uint>({channels[component]}), {bits[component]}u, false)";
                 parts[component] = offsets[component] == 0 ? $"({quantized})" : $"(({quantized}) << {offsets[component]}u)";
             }
 

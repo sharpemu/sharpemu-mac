@@ -44,33 +44,46 @@ public sealed class OrderedAppendRegisters
 
     public OrderedAppendRegisters() => Counters = new OrderedAppendCounter[CounterCount];
 
-    private OrderedAppendRegisters(uint control, OrderedAppendCounter[] counters)
+    private OrderedAppendRegisters(OrderedAppendRegisters source)
     {
-        Control = control;
-        Counters = counters;
+        Control = source.Control;
+        var counters = source.Counters;
+        Counters = new OrderedAppendCounter[counters.Length];
+        counters.AsSpan().CopyTo(Counters);
     }
 
     public uint Index => Control & (CounterCount - 1u);
 
-    // The public constructor would allocate an empty array that the clone immediately replaces.
-    public OrderedAppendRegisters Copy() => new(Control, (OrderedAppendCounter[])Counters.Clone());
+    public OrderedAppendRegisters Copy() => new(this);
 }
 
 // The user-config bank: primitive assembly and the ordered-append counters.
 public sealed class UserConfigRegisters
 {
+    public uint ThreadTraceUserData2 { get; set; }
+    public uint ThreadTraceUserData3 { get; set; }
     public uint PrimitiveType;
     public uint IndexOffset;
     public uint ObjectId;
     public uint PrimitiveResetControl;
     public GeometryEngineControlRegisters GeometryEngineControl;
     public GeometryEngineUserVectorEnableRegisters GeometryEngineUserVectorEnable;
-    public OrderedAppendRegisters OrderedAppend = new();
+    public OrderedAppendRegisters OrderedAppend;
 
-    public UserConfigRegisters Copy()
+    public UserConfigRegisters() => OrderedAppend = new();
+
+    private UserConfigRegisters(UserConfigRegisters source)
     {
-        var copy = (UserConfigRegisters)MemberwiseClone();
-        copy.OrderedAppend = OrderedAppend.Copy();
-        return copy;
+        ThreadTraceUserData2 = source.ThreadTraceUserData2;
+        ThreadTraceUserData3 = source.ThreadTraceUserData3;
+        PrimitiveType = source.PrimitiveType;
+        IndexOffset = source.IndexOffset;
+        ObjectId = source.ObjectId;
+        PrimitiveResetControl = source.PrimitiveResetControl;
+        GeometryEngineControl = source.GeometryEngineControl;
+        GeometryEngineUserVectorEnable = source.GeometryEngineUserVectorEnable;
+        OrderedAppend = source.OrderedAppend.Copy();
     }
+
+    public UserConfigRegisters Copy() => new(this);
 }

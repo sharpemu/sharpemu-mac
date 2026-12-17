@@ -129,10 +129,23 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    internal uint SetShaderRegisterPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
+    internal uint SetShaderRegisterIndexPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        var index = payload[0] >> 28;
+        if (index is not (0 or 3))
+        {
+            throw _host.Fatal($"The shader register index mode is not supported: index={index} raw=0x{payload[0]:X8} address=0x{packet.PacketAddress:X16}.");
+        }
+
+        return WriteShaderRegisters(in packet, payload[0] & 0x0FFF_FFFFu, payload);
+    }
+
+    internal uint SetShaderRegisterPacket(in PacketContext packet, ReadOnlySpan<uint> payload) =>
+        WriteShaderRegisters(in packet, payload[0], payload);
+
+    private uint WriteShaderRegisters(in PacketContext packet, uint offset, ReadOnlySpan<uint> payload)
     {
         using var registerScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandRegisterWrite);
-        var offset = payload[0];
         if (offset == RegisterBankLayout.ShaderRegisterNop)
         {
             return 2;
@@ -181,6 +194,14 @@ public sealed partial class GpuCommandInterpreter
     internal uint SetUserConfigRegisterPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {
         using var registerScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandRegisterWrite);
+        if (payload[0] == 0x342 && payload.Length is 2 or 3)
+        {
+            TypedRegisters.PrepareUserConfigWrite();
+            TypedRegisters.UserConfig.ThreadTraceUserData2 = payload[1];
+            if (payload.Length == 3) TypedRegisters.UserConfig.ThreadTraceUserData3 = payload[2];
+            TypedRegisters.MarkWritten(RegisterStamps.UserConfigBits);
+            return packet.Length - 1;
+        }
         if (InternalDataPacket.Matches(packet.Header, payload))
         {
             return packet.Length - 1;

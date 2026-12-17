@@ -60,8 +60,41 @@ internal sealed unsafe class SceneRig : IDisposable
     }
 
     /// <summary>A rig whose flips publish to <paramref name="flipTarget"/> (none: a target that keeps nothing).</summary>
-    public SceneRig(nint device, IMetalFlipTarget? flipTarget)
+    public SceneRig(nint device, IMetalFlipTarget? flipTarget) : this(device, flipTarget, ownMemory: false)
     {
+    }
+
+    // A rig with its own guest memory sits at slots of 256 MiB from here, one per live rig: parallel scenes never share a range.
+    private const ulong OwnBase = 0x5_0000_0000;
+    private const ulong OwnStride = 0x1000_0000;
+    private const ulong OwnLength = 16 * 1024 * 1024;
+    private static readonly SortedSet<int> OwnSlots = [];
+    private readonly int _ownSlot = -1;
+
+    /// <summary>
+    /// A rig with its own guest GPU memory registration when <paramref name="ownMemory"/> is set: the rig's block lives at an
+    /// address range no other rig uses (<see cref="SceneMemory.Origin"/>, <see cref="SceneMemory.Length"/>), registered
+    /// in the guest GPU memory registry as one mapping, and <see cref="UnmapRange"/> / <see cref="MapRange"/> unmap and map
+    /// sub-ranges of it the way the emulator's memory manager does (backing, device-address table, image store). Scenes that
+    /// do not ask keep the shared block at <see cref="SceneMemory.Base"/> and are unchanged.
+    /// </summary>
+    public SceneRig(nint device, IMetalFlipTarget? flipTarget, bool ownMemory)
+    {
+        if (ownMemory)
+        {
+            lock (OwnSlots)
+            {
+                _ownSlot = 0;
+                while (!OwnSlots.Add(_ownSlot)) _ownSlot++;
+            }
+
+            Memory = new SceneMemory(OwnBase + ((ulong)_ownSlot * OwnStride), OwnLength);
+        }
+        else
+        {
+            Memory = new SceneMemory();
+        }
+
         _savedBackend = BackendFields.Select(field => field.GetValue(null)).ToArray();
         // A loud refusal ends the process in the emulator; here it fails the scene instead.
         _savedFatal = FatalHook.GetValue(null);
@@ -90,20 +123,30 @@ internal sealed unsafe class SceneRig : IDisposable
                 _registry.Register(SceneMemory.Base, SceneMemory.Size, SharpEmu.HLE.GuestPageProtection.Read | SharpEmu.HLE.GuestPageProtection.Write);
                 GuestGpuMemoryHook.Attach(_registry);
             }
+
+            if (ownMemory)
+            {
+                _registry!.Register(Memory.Origin, Memory.Length, SharpEmu.HLE.GuestPageProtection.Read | SharpEmu.HLE.GuestPageProtection.Write);
+            }
         }
         Host = new MetalRenderHost(device, _queue, Memory, Memory, _pages, _relay);
         _relay.BindCurrentThread();
         Host.InitializeCommandStream(flipTarget ?? new FlipTarget());
     }
 
-    public SceneMemory Memory { get; } = new();
+    public SceneMemory Memory { get; }
+
+    /// <summary>Whether this rig registered a block of its own (see the constructor).</summary>
+    public bool OwnsMemory => _ownSlot >= 0;
 
     /// <summary>Every GPU fatal raised while this rig ran (each also threw <see cref="SceneFatalException"/>).</summary>
     public List<string> Fatals { get; } = [];
 
     public MetalRenderHost Host { get; }
 
-    private static ConcurrentDictionary<ulong, ulong> Headers => (ConcurrentDictionary<ulong, ulong>)HeaderTable.GetValue(null)!;
+    // Since upstream ae261989d the table holds the descriptor captured at registration (ShaderDescriptorSnapshot), not its address.
+    private static ConcurrentDictionary<ulong, SharpEmu.Libs.Gpu.Pipelines.ShaderDescriptorSnapshot> Headers =>
+        (ConcurrentDictionary<ulong, SharpEmu.Libs.Gpu.Pipelines.ShaderDescriptorSnapshot>)HeaderTable.GetValue(null)!;
 
     /// <summary>
     /// Places a program in guest memory and registers its AGC shader header, as
@@ -125,9 +168,72 @@ internal sealed unsafe class SceneRig : IDisposable
         BitConverter.TryWriteBytes(header.AsSpan(0x44), (uint)(code.Length * 4));
         BitConverter.TryWriteBytes(header.AsSpan(0x50), (ushort)(inputSemantics?.Length ?? 0));
         var headerAddress = Memory.Upload(header, 16);
-        Headers[codeAddress] = headerAddress;
+        if (!SharpEmu.Libs.Gpu.Pipelines.ShaderDescriptorSnapshot.TryCapture(Memory, headerAddress, out var snapshot))
+        {
+            throw new InvalidOperationException($"The scene's shader header at 0x{headerAddress:X16} could not be captured.");
+        }
+
+        Headers[codeAddress] = snapshot;
         _registeredShaders.Add(codeAddress);
         return codeAddress;
+    }
+
+    /// <summary>
+    /// Unmaps a sub-range of an own-memory rig the way the memory manager does: the image store drops what it holds there, the
+    /// registry stops listing it (the device-address table is rebuilt without it) and the backing no longer reads or writes it.
+    /// Drains the GPU first, as an unmap waits for the queue.
+    /// </summary>
+    public void UnmapRange(ulong address, ulong size)
+    {
+        RequireOwnMemory();
+        Drain();
+        var end = address + size;
+        foreach (var (start, stop) in Memory.MappedRanges())
+        {
+            var from = Math.Max(start, address);
+            var to = Math.Min(stop, end);
+            if (from >= to) continue;
+            ((IGuestImageStore)Host.ImageCache).Unregister(from, to - from);
+            lock (RegistryGate) _registry!.Unregister(from, to - from);
+        }
+
+        Memory.UnmapRange(address, size);
+    }
+
+    /// <summary>
+    /// Maps a sub-range of an own-memory rig (new guest mapping): the backing reads it, the registry lists it, and the image
+    /// store is told the mapped bytes are new, as GuestGpuMemory.Register does.
+    /// </summary>
+    public void MapRange(ulong address, ulong size)
+    {
+        RequireOwnMemory();
+        var end = address + size;
+        var holes = Memory.UnmappedRanges;
+        Memory.MapRange(address, size);
+        foreach (var (start, stop) in holes)
+        {
+            var from = Math.Max(start, address);
+            var to = Math.Min(stop, end);
+            if (from >= to) continue;
+            lock (RegistryGate)
+                _registry!.Register(from, to - from, SharpEmu.HLE.GuestPageProtection.Read | SharpEmu.HLE.GuestPageProtection.Write);
+            ((IGuestImageStore)Host.ImageCache).MarkCpuWrite(from, to - from);
+        }
+    }
+
+    /// <summary>
+    /// A CPU write the image store hears of, as the page guard reports a guest store: the bytes are written and every image over
+    /// them is stale. (A plain <c>Memory.Write</c> changes the bytes only.)
+    /// </summary>
+    public void WriteGuest(ulong address, ReadOnlySpan<byte> data)
+    {
+        Memory.Write(address, data);
+        ((IGuestImageStore)Host.ImageCache).MarkCpuWrite(address, (ulong)data.Length);
+    }
+
+    private void RequireOwnMemory()
+    {
+        if (!OwnsMemory) throw new InvalidOperationException("Only a rig created with ownMemory can map and unmap ranges.");
     }
 
     /// <summary>Writes the stream into guest memory, runs it on the graphics queue to completion and waits for the GPU.</summary>
@@ -198,10 +304,19 @@ internal sealed unsafe class SceneRig : IDisposable
                 () => Volatile.Write(ref producerDrained, -1)))
             throw new InvalidOperationException("The scene could not enqueue its producer barrier.");
         var deadline = DateTime.UtcNow.AddSeconds(30);
+        var steps = 0L;
         while (true)
         {
-            if (DateTime.UtcNow > deadline || Volatile.Read(ref producerDrained) < 0)
-                throw new TimeoutException("The scene's command stream did not finish its producer barrier.");
+            // Which of the three it was: the barrier cancelled (the stream failed or stopped), never reached, or
+            // reached with the worker still running items at the deadline.
+            var barrier = Volatile.Read(ref producerDrained);
+            if (barrier < 0)
+                throw new TimeoutException("The scene's command stream cancelled its producer barrier (the stream failed or stopped).");
+            if (DateTime.UtcNow > deadline)
+                throw new TimeoutException(barrier == 0
+                    ? $"The scene's command stream did not finish its producer barrier: worker steps={steps} {DescribeStream()}."
+                    : $"The scene's command stream finished its producer barrier but still had work: worker steps={steps} {DescribeStream()}.");
+            steps++;
             RunWorkerStep();
             if (Host.CommandStream.HasUnblockedPending || Host.CommandThreadHasWork || _relay.HasPendingCommands)
             {
@@ -227,6 +342,10 @@ internal sealed unsafe class SceneRig : IDisposable
             Host.CommandStream.RetryBlocked();
         }
     }
+
+    private string DescribeStream() =>
+        $"pending={Host.CommandStream.HasPending} runnable={Host.CommandStream.HasUnblockedPending} " +
+        $"command_thread_work={Host.CommandThreadHasWork} relay={_relay.HasPendingCommands}";
 
     /// <summary>Guest bytes after every GPU write to them landed (the host's synchronized read).</summary>
     public byte[] Read(ulong address, int length)
@@ -265,6 +384,12 @@ internal sealed unsafe class SceneRig : IDisposable
 
             lock (RegistryGate)
             {
+                if (OwnsMemory)
+                {
+                    foreach (var (start, stop) in Memory.MappedRanges()) _registry!.Unregister(start, stop - start);
+                    lock (OwnSlots) OwnSlots.Remove(_ownSlot);
+                }
+
                 if (--_registryUsers == 0)
                 {
                     GuestGpuMemoryHook.Attach(null);

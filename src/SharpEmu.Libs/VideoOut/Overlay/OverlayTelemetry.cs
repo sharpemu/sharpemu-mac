@@ -1020,7 +1020,9 @@ public static partial class OverlayTelemetry
 
         private static void SampleThreads(long now, float frameMs, ulong renderThreadId)
         {
-            if (Sampler is null)
+            // A frame a test builds by hand holds the times the test gave it. The threads of the test process are
+            // not the emulator's: one of them named like a shader compiler would add its CPU time to the frame.
+            if (Sampler is null || ManualBuildForTests)
             {
                 return;
             }

@@ -24,7 +24,9 @@ internal enum Gen5MslPreludes
     ScalarConstants = 1 << 8,
     DecodedFormatLoads = 1 << 9,
     FormatFetch = 1 << 10,
-    All = (1 << 11) - 1,
+    // The exact normalized conversions (norm_prelude.msl) without the format tables; the format prelude carries them.
+    NormalizedConversions = 1 << 11,
+    All = (1 << 12) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -34,6 +36,10 @@ public static partial class Gen5MslTranslator
     /// Every helper block a module with <paramref name="preludes"/> carries, in emission
     /// order, without the per-request resource struct (no prelude refers to it).
     /// </summary>
+    /// <summary>The exact normalized conversions (Templates/norm_prelude.msl: sharpemu_norm_decode_magnitude,
+    /// sharpemu_norm_encode, upstream SpirvNormalized) for host kernels that convert guest UNORM/SNORM data.</summary>
+    public static string NormalizedConversionPrelude => MslTemplates.Render("norm_prelude");
+
     internal static string RenderModulePreludes(Gen5MslPreludes preludes) =>
         RenderModulePreludes(preludes, Gen5MslCodegenOptions.FromEnvironment);
 
@@ -403,6 +409,8 @@ public static partial class Gen5MslTranslator
         private int _formatBufferLoads;
         private bool _usesDecodedFormatLoads;
         private bool _usesFormatFetch;
+        // A formatted access through a split (GCN) runtime V#: the program carries sharpemu_gcn_split_formats.
+        private bool _usesGcnSplitFormats;
         private bool _usesBufferOffset;
         // A GLC load or store: the program carries coherent_load_prelude.
         private bool _usesCoherentLoads;
@@ -421,11 +429,52 @@ public static partial class Gen5MslTranslator
         /// several whole waves at each wave's pair barrier (<see cref="IsBridgedComputeWaves"/>).
         /// Any other workgroup runs each 32-wide simdgroup as a wave.</summary>
         private bool IsWave64 =>
-            (_waveLaneCount == 64 && _stage == Gen5MslStage.Compute && ComputeThreads == 64) ||
+            (_waveLaneCount == 64 && _stage == Gen5MslStage.Compute && (ComputeThreads == 64 || PadsPartialWave)) ||
             IsBridgedComputeWaves ||
             IsBridgedMeshWave64;
 
         private ulong ComputeThreads => (ulong)_localSizeX * _localSizeY * _localSizeZ;
+
+        /// <summary>Upstream's PadPartialWave: a wave64 group of fewer than 64 threads that writes EXEC
+        /// (<see cref="CanExpandLaunchMask"/>) runs as one whole 64-thread wave when running it as 32-wide simdgroups
+        /// could be told apart from one wave. The padding threads are the wave's lanes past the group: they run with
+        /// their EXEC bit clear and registers that no launched write touched, so a later EXEC write brings them in as
+        /// the hardware's lanes come.
+        /// The rule: pad when (a) the program can tell it ran as two wave32s (<see cref="NeedsWholeWaves"/>: a
+        /// cross-lane read or write, LDS seen within the wave, a scalar op on wave state, or a lane mask read as data;
+        /// upstream pads on its subgroup-operation set, Gen5SpirvTranslator.cs:226), or (b) some EXEC write can set a
+        /// lane the launch left off (<see cref="Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch"/> fails: a constant or
+        /// loaded mask, S_WQM, a 32-bit half, a lane read). An EXEC write that can only narrow the launch mask (if/else
+        /// through s_and_saveexec/s_xor/s_or_saveexec, loop masks s_and*/s_andn2* of EXEC with a compare, the restore
+        /// of an EXEC saved in the program) does not pad: such a group never runs a lane past the group, and each
+        /// simdgroup computes lane for lane what the wave would, so it keeps the cheap wave32 layout, its guard
+        /// elision and its unobserved-write elisions (<see cref="LaunchesWithExecMask"/> stays false).
+        /// Deliberately narrower than upstream, whose subgroup set includes every EXEC/VCC operand and V_CMP
+        /// (UsesWaveControl) and so pads every group that writes EXEC.</summary>
+        private bool PadsPartialWave => _padsPartialWave ??=
+            CanExpandLaunchMask && ComputeThreads < 64 && _request.Tessellation is null &&
+            (NeedsWholeWaves || !Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch(_request.Program));
+
+        private bool? _padsPartialWave;
+
+        /// <summary>A one-wave64 group that can widen its launch mask starts with EXEC holding only the launched
+        /// lanes (upstream's _partialExecAtEntry): those of the group inside the dispatch. The others run with
+        /// EXEC clear instead of leaving, as upstream's lanes do, so the elisions that take EXEC as full at entry are
+        /// off.</summary>
+        private bool LaunchesWithExecMask =>
+            CanExpandLaunchMask && _request.Tessellation is null && (PadsPartialWave || ComputeThreads == 64);
+
+        /// <summary>The one wave64 of the group starts with EXEC = the lanes the dispatch launched (computed for all
+        /// 64 lanes by every thread): a group that can widen its launch mask (<see cref="LaunchesWithExecMask"/>), or a
+        /// 64-thread group a dispatch by thread count can end inside. The hardware launches only the threads inside
+        /// the dispatch, so their EXEC has no bit for the others (upstream EmulatedWave64Lowering.StartWithRunningLanes
+        /// stores the running lanes' ballot as s[126:127]). In the second case the lanes outside still leave at entry
+        /// and every running lane keeps its EXEC bit, so the elisions that take EXEC as full for running lanes stay
+        /// on.</summary>
+        private bool EntryExecIsLaunchMask =>
+            LaunchesWithExecMask ||
+            (_stage == Gen5MslStage.Compute && _waveLaneCount == 64 && _request.Tessellation is null &&
+                ComputeThreads == 64 && ComputeGroupCanBePartial);
 
         /// <summary>A wave64 compute workgroup of several whole waves, each bridged across its
         /// two simdgroups. Run as 32-wide simdgroup waves, a program that needs its whole wave
@@ -706,6 +755,12 @@ public static partial class Gen5MslTranslator
                         error = $"no manual interpolation plan: {failure}";
                         return false;
                     }
+
+                    if (ProvokingVertexLastFailure() is { } provokingFailure)
+                    {
+                        error = provokingFailure;
+                        return false;
+                    }
                 }
 
                 if (_stage == Gen5MslStage.Mesh)
@@ -784,9 +839,9 @@ public static partial class Gen5MslTranslator
                         Gen5MslStage.Vertex or Gen5MslStage.Mesh => (uint)_vertexOutputs.Count,
                         _ => 0,
                     },
-                    _stage == Gen5MslStage.Mesh ? Mesh.ThreadsPerThreadgroup : _localSizeX,
-                    _localSizeY,
-                    _localSizeZ,
+                    _stage == Gen5MslStage.Mesh ? Mesh.ThreadsPerThreadgroup : PadsPartialWave ? 64u : _localSizeX,
+                    PadsPartialWave ? 1u : _localSizeY,
+                    PadsPartialWave ? 1u : _localSizeZ,
                     ArgumentLayout: _argumentLayout,
                     MeshInfo: _meshInfo,
                     WritesLayer: _writesLayer,
@@ -891,7 +946,7 @@ public static partial class Gen5MslTranslator
         /// is not declared.</summary>
         private string ThreadgroupSizeAttribute()
         {
-            var threads = (ulong)_localSizeX * _localSizeY * _localSizeZ;
+            var threads = PadsPartialWave ? 64ul : (ulong)_localSizeX * _localSizeY * _localSizeZ;
             return _options.ThreadgroupSizeHint && _stage == Gen5MslStage.Compute && threads is > 1 and <= 1024
                 ? $"[[max_total_threads_per_threadgroup({threads})]] "
                 : string.Empty;
@@ -938,6 +993,7 @@ public static partial class Gen5MslTranslator
             }
 
             AppendBufferWordConstants(source);
+            AppendGcnSplitFormats(source);
 
             source.AppendLine();
 
@@ -1061,13 +1117,12 @@ public static partial class Gen5MslTranslator
 
                 source.AppendLine("};");
                 source.AppendLine();
-                // The guest asked for the depth test before the shader and nothing the shader does
-                // can change its outcome (the request clears kill and every export), so the test
-                // runs first here too: Metal does that on its own only for a function that
-                // writes no memory, and a shader with buffer or image stores would run, and
-                // store, for fragments the guest hardware rejects before it starts.
-                var earlyFragmentTests = _options.EarlyFragmentTests && _request.PixelEarlyDepth &&
-                    !_pixelDepthExport && !_pixelStencilExport && !_pixelSampleMaskExport;
+                // The guest asked for the depth test before the shader (PixelStageInputResolver.TestsDepthBeforeShader:
+                // DEPTH_BEFORE_SHADER, or an early Z order nothing in the shader can overrule), so the test runs first
+                // here too: Metal does that on its own only for a function that writes no memory, and a shader with
+                // buffer or image stores would run, and store, for fragments the guest hardware rejects before it
+                // starts. A kill and a sample mask compile beside it; a depth or stencil export was dropped above.
+                var earlyFragmentTests = _options.EarlyFragmentTests && _request.PixelEarlyDepth;
                 source.AppendLine($"{(earlyFragmentTests ? "[[early_fragment_tests]] " : string.Empty)}fragment Gen5PsOut {EntryPointName}(");
                 source.AppendLine("    Gen5PsIn sharpemu_in [[stage_in]],");
             }
@@ -1087,7 +1142,10 @@ public static partial class Gen5MslTranslator
 
             if (_stage == Gen5MslStage.Compute)
             {
-                source.AppendLine("    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
+                // A padded wave is dispatched as one 64-thread row; the body numbers its threads in the guest group.
+                source.AppendLine(PadsPartialWave
+                    ? "    uint3 sharpemu_padded_id [[thread_position_in_threadgroup]],"
+                    : "    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
                 source.AppendLine("    uint3 sharpemu_group_id [[threadgroup_position_in_grid]],");
             }
 
@@ -1456,13 +1514,26 @@ public static partial class Gen5MslTranslator
         // ballot holds them too — the SPIR-V translator's subgroup model, and what
         // keeps the EXEC guard elision's "EXEC starts full" premise true. Helper
         // threads' stores and atomics have no effect and their outputs are
-        // dropped, so only a guest ballot of the entry mask can tell.
+        // dropped, so only a guest ballot of the entry mask can tell. A program
+        // with memory atomics leaves them out (PixelExecExcludesHelpers).
+        // UNORM16/SNORM16 colour exports (HalfExportValue) and packed 16-bit UNORM storage images (PackPacked16Texel)
+        // convert with the exact helpers.
+        private bool UsesNormalizedConversions =>
+            (_stage == Gen5MslStage.Pixel && _request.PixelOutputs.Any(static binding =>
+                binding.ExportFormat is Gen5ColorExportFormat.Unorm16Abgr or Gen5ColorExportFormat.Snorm16Abgr)) ||
+            _request.Resources.Info.Images.Any(static image => GuestImageFormat.IsPacked16Unorm(image.ConversionFormat));
+
         private Gen5MslPreludes ModulePreludes()
         {
             var preludes = Gen5MslPreludes.None;
             if (_usesFormatLoads)
             {
                 preludes |= Gen5MslPreludes.FormatLoads;
+            }
+
+            if (UsesNormalizedConversions)
+            {
+                preludes |= Gen5MslPreludes.NormalizedConversions;
             }
 
             if (HasRealWaveLanes)
@@ -1525,8 +1596,12 @@ public static partial class Gen5MslTranslator
             {
                 EmitFormatLoadPrelude(source);
             }
+            else if ((preludes & Gen5MslPreludes.NormalizedConversions) != 0)
+            {
+                source.AppendLine(MslTemplates.Render("norm_prelude"));
+            }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0);
         }
 
         // The helpers after the resource struct. A pair lock reads through the coherent
@@ -1576,7 +1651,9 @@ public static partial class Gen5MslTranslator
 
             if ((preludes & (Gen5MslPreludes.CoherentLoads | Gen5MslPreludes.PairLocks)) != 0)
             {
-                source.Append(MslTemplates.Render("coherent_load_prelude"));
+                source.Append(MslTemplates.Render(
+                    "coherent_load_prelude",
+                    ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0))));
             }
 
             if ((preludes & Gen5MslPreludes.PairLocks) != 0)
@@ -1610,7 +1687,7 @@ public static partial class Gen5MslTranslator
             var table = new StringBuilder();
             for (uint format = 0; format < 128; format++)
             {
-                Gfx10UnifiedFormat.TryDecode(format, out var dataFormat, out var numberFormat);
+                Gfx10UnifiedFormat.TryDecodeBuffer(format, out var dataFormat, out var numberFormat);
                 if ((format & 15) == 0)
                 {
                     if (format != 0)
@@ -1647,6 +1724,7 @@ public static partial class Gen5MslTranslator
 
             source.AppendLine(MslTemplates.Render(
                 "format_prelude",
+                ("norm_prelude", MslTemplates.Render("norm_prelude")),
                 ("format_table", table.ToString()),
                 ("layout_table", layoutTable.ToString())));
         }
@@ -1680,19 +1758,64 @@ public static partial class Gen5MslTranslator
             }
             else if (_stage == Gen5MslStage.Compute)
             {
+                if (PadsPartialWave)
+                {
+                    // Thread i of the row is the guest group's thread i; one past the group has a z past the last.
+                    source.AppendLine(
+                        $"    const uint3 sharpemu_local_id = uint3(sharpemu_padded_id.x % {_localSizeX}u, " +
+                        $"(sharpemu_padded_id.x / {_localSizeX}u) % {_localSizeY}u, " +
+                        $"sharpemu_padded_id.x / {_localSizeX * _localSizeY}u);");
+                }
+
                 source.AppendLine("    v[0] = sharpemu_local_id.x;");
                 source.AppendLine("    v[1] = sharpemu_local_id.y;");
                 source.AppendLine("    v[2] = sharpemu_local_id.z;");
 
-                // Partial-group guard: lanes whose global id falls outside the
-                // guest dispatch stay inactive, matching the SPIR-V bounds
-                // check driven by the same uniform.
-                source.AppendLine(
-                    $"    active = (sharpemu_group_id.x * {_localSizeX}u + sharpemu_local_id.x) < {ComputeThreadLimit(0)}");
-                source.AppendLine(
-                    $"        && (sharpemu_group_id.y * {_localSizeY}u + sharpemu_local_id.y) < {ComputeThreadLimit(1)}");
-                source.AppendLine(
-                    $"        && (sharpemu_group_id.z * {_localSizeZ}u + sharpemu_local_id.z) < {ComputeThreadLimit(2)};");
+                if (EntryExecIsLaunchMask)
+                {
+                    // The launch EXEC of the one wave: the group's lanes inside the dispatch. Every thread works it
+                    // out for all 64 lanes, so the scalar mask is uniform without an exchange.
+                    source.AppendLine("    uint sharpemu_launch_lo = 0u;");
+                    source.AppendLine("    uint sharpemu_launch_hi = 0u;");
+                    source.AppendLine($"    for (uint lane = 0u; lane < {ComputeThreads}u; lane++)");
+                    source.AppendLine("    {");
+                    source.AppendLine(
+                        $"        const uint3 id = uint3(lane % {_localSizeX}u, (lane / {_localSizeX}u) % {_localSizeY}u, " +
+                        $"lane / {_localSizeX * _localSizeY}u);");
+                    source.AppendLine(
+                        $"        if ((sharpemu_group_id.x * {_localSizeX}u + id.x) < {ComputeThreadLimit(0)} && " +
+                        $"(sharpemu_group_id.y * {_localSizeY}u + id.y) < {ComputeThreadLimit(1)} && " +
+                        $"(sharpemu_group_id.z * {_localSizeZ}u + id.z) < {ComputeThreadLimit(2)})");
+                    source.AppendLine("        {");
+                    source.AppendLine("            if (lane < 32u) sharpemu_launch_lo |= 1u << lane; else sharpemu_launch_hi |= 1u << (lane - 32u);");
+                    source.AppendLine("        }");
+                    source.AppendLine("    }");
+                }
+
+                if (LaunchesWithExecMask)
+                {
+                    // The wave runs when a lane launched; the lanes that did not run with EXEC clear and can be
+                    // turned on later.
+                    source.AppendLine("    active = (sharpemu_launch_lo | sharpemu_launch_hi) != 0u;");
+                    source.AppendLine(
+                        $"    const uint sharpemu_wave_lane = sharpemu_local_id.x + sharpemu_local_id.y * {_localSizeX}u + " +
+                        $"sharpemu_local_id.z * {_localSizeX * _localSizeY}u;");
+                    source.AppendLine(
+                        "    exec = ((sharpemu_wave_lane < 32u ? (sharpemu_launch_lo >> sharpemu_wave_lane) : " +
+                        "(sharpemu_launch_hi >> (sharpemu_wave_lane - 32u))) & 1u) != 0u;");
+                }
+                else
+                {
+                    // Partial-group guard: lanes whose global id falls outside the
+                    // guest dispatch stay inactive, matching the SPIR-V bounds
+                    // check driven by the same uniform.
+                    source.AppendLine(
+                        $"    active = (sharpemu_group_id.x * {_localSizeX}u + sharpemu_local_id.x) < {ComputeThreadLimit(0)}");
+                    source.AppendLine(
+                        $"        && (sharpemu_group_id.y * {_localSizeY}u + sharpemu_local_id.y) < {ComputeThreadLimit(1)}");
+                    source.AppendLine(
+                        $"        && (sharpemu_group_id.z * {_localSizeZ}u + sharpemu_local_id.z) < {ComputeThreadLimit(2)};");
+                }
 
                 if (_request.ComputeSystemRegisters is { } registers)
                 {
@@ -1739,11 +1862,16 @@ public static partial class Gen5MslTranslator
             // first instruction.
             source.AppendLine($"    s[{VccLoRegister}] = 0u;");
             source.AppendLine($"    s[{VccHiRegister}] = 0u;");
-            if (IsWave64)
+            if (EntryExecIsLaunchMask)
             {
-                // A bridged wave is one 64-thread threadgroup, or a whole wave of a
-                // group that cannot be partial, and dispatchThreadgroups always
-                // launches every thread of it, so at
+                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_launch_lo;");
+                source.AppendLine($"    s[{ExecHiRegister}] = sharpemu_launch_hi;");
+            }
+            else if (IsWave64)
+            {
+                // A bridged wave is one 64-thread threadgroup the dispatch cannot end
+                // inside, or a whole wave of a group that cannot be partial, and
+                // dispatchThreadgroups always launches every thread of it, so at
                 // entry (before the dispatcher masks any off) all 64 lanes are
                 // active: the mask is a constant and needs no ballot, no bridge and
                 // none of its two threadgroup barriers.
@@ -1752,7 +1880,7 @@ public static partial class Gen5MslTranslator
             }
             else
             {
-                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_ballot(true);");
+                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_ballot({EntryLaneCondition});");
                 source.AppendLine($"    s[{ExecHiRegister}] = 0u;");
                 InitializeGuestExec(source);
             }
@@ -1878,6 +2006,14 @@ public static partial class Gen5MslTranslator
         private bool LocksPersistentRecords => _options.PersistentRecordLocks && IsPersistentThreadsKernel();
 
         private bool? _persistentThreads;
+
+        /// <summary>S_WAITCNT_VSCNT with SDST = null (125) and a zero count (word 0xBBFD0000).</summary>
+        private static bool IsVectorStoreCompletion(Gen5ShaderInstruction instruction)
+        {
+            var word = instruction.Words.Count == 0 ? 0u : instruction.Words[0];
+            return instruction.Encoding == Gen5ShaderEncoding.Sopk &&
+                ((word >> 23) & 0x1F) == 0x17 && ((word >> 16) & 0x7F) == 125 && (word & 0x3F) == 0;
+        }
 
         private bool IsPersistentThreadsKernel() => _persistentThreads ??=
             _stage == Gen5MslStage.Compute &&
@@ -2342,7 +2478,7 @@ public static partial class Gen5MslTranslator
                 case "SIncperflevel":
                 case "SDecperflevel":
                 case "SWaitIdle":
-                case "STtracedataImm":
+                case "STtraceDataImm":
                 case "SVersion":
                 case "VPipeflush":
                 case "VClrexcp":
@@ -2367,6 +2503,13 @@ public static partial class Gen5MslTranslator
                 // (Gen5MslCodegenOptions.PersistentWaitFences).
                 case "SWaitcnt" when _options.PersistentWaitFences && IsPersistentThreadsKernel():
                     Line("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);");
+                    return true;
+                // S_WAITCNT_VSCNT null, 0 (SOPK 0x17, SDST null, count 0): every earlier vector store has
+                // completed, so a later atomic or GLC store that publishes them (a BVH refit's parent count
+                // after its children's bounds) must not pass them: a device-scope fence over buffer and
+                // texture memory (upstream EmitVectorStoreCompletion). Other counts order nothing.
+                case "SWaitcnt" when IsVectorStoreCompletion(instruction):
+                    Line("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);");
                     return true;
                 case "SNop":
                 case "SWaitcnt":
@@ -3228,7 +3371,7 @@ public static partial class Gen5MslTranslator
             uint componentCount,
             bool glc)
         {
-            if (!Gfx10UnifiedFormat.TryDecode((word3 >> 12) & 0x7Fu, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer((word3 >> 12) & 0x7Fu, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -3341,7 +3484,7 @@ public static partial class Gen5MslTranslator
             uint transferred,
             FormatD16 d16)
         {
-            if (!Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -3417,7 +3560,7 @@ public static partial class Gen5MslTranslator
             uint transferred,
             FormatD16 d16)
         {
-            if (!Gfx10UnifiedFormat.TryDecode(unifiedFormat, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer(unifiedFormat, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -3612,6 +3755,8 @@ public static partial class Gen5MslTranslator
                     return TryEmitDataSharePermute(instruction, control, out error);
                 case "DsNop":
                     return true;
+                case "DsBvhStackPush8Pop1RtnB32":
+                    return TryEmitBvhStack(instruction, control, out error);
                 case "DsWriteB8":
                 case "DsWriteB16":
                 case "DsWriteB8D16Hi":

@@ -9,9 +9,34 @@ Small freestanding PS5-style guest programs that reproduce the wait/sync pattern
 CPU in SharpEmu, plus a headless harness that measures what a run costs the host. They are the A/B bench for CPU fixes:
 same guest, two emulator settings (or two builds), compare.
 
-The guests are plain ET_DYN ELFs (clang + ld.lld, OSABI 9 / ABI version 2, every import is a NID symbol name) and
-run unchanged on any SharpEmu host, Linux or macOS. The harness (`run.sh`, `ab.sh`, `compare.py`) is Linux-only
-(it uses `/proc` and `perf`).
+The guests are PS5 executable images that SharpEmu's loader accepts like a title's eboot, and run unchanged on any
+SharpEmu host, Linux or macOS. The harness (`run.sh`, `ab.sh`, `compare.py`) is Linux-only (it uses `/proc` and `perf`).
+
+### Image format
+
+clang + ld.lld link each guest as an x86-64 shared object; `ps5-image.py` makes it a PS5 executable (build.sh runs it in
+two steps, see its docstring). What the loader requires (`SelfLoader`: `ValidateElfHeader`, `ValidateDynamicTable`,
+`IsPs5ImportName`) and what the guests carry:
+
+* ELF header: `e_type` 0xFE10 (PS5 executable), `EI_OSABI` 9 (FreeBSD), `EI_ABIVERSION` 2 (PS5: loaded as Gen5 at
+  0x800000000), `EI_VERSION` / `e_version` 1, `e_shentsize` 64. Section headers stay, so `objdump` still disassembles
+  by symbol.
+* Imports are named `NID#<library id>#<module id>` (ids in the NID alphabet, `B` = 1). `prelink` renames the bare-NID
+  symbols in the objects before the link (`llvm-objcopy --redefine-sym`), so `.dynstr`, `.dynsym` and `.hash` are the
+  linker's own. Each NID's export name and library come from the emulator's export registry (`[SysAbiExport]`
+  `LibraryName`; `tools/re/nidmap.py` resolves every guest import to its name, library and module); the module is the
+  system module that exports the library: `libKernel` in `libkernel`, `libSceAgc` in `libSceAgc`. `SharpEmuNap` is
+  SharpEmu's own `libKernel` NID (`IdleNapExports`). A symbol missing from `IMPORTS` in `ps5-image.py` fails the build.
+* Dynamic table: the standard tags lld writes (`DT_STRTAB`/`STRSZ`, `DT_SYMTAB`/`SYMENT` 24, `DT_RELA`/`RELASZ`/
+  `RELAENT` 24, `DT_JMPREL`/`PLTRELSZ`, `DT_PLTREL` = `DT_RELA`, `DT_PLTGOT`, `DT_HASH`; no `DT_TEXTREL`, `DT_DEBUG`, or
+  PS4 offset twin of any of them), plus `DT_SCE_MODULE_INFO` (0x61000043, this guest, id 0), one `DT_SCE_NEEDED_MODULE`
+  (0x61000045) per module and one `DT_SCE_IMPORT_LIB` (0x61000049) per library (value `id << 48 | version << 32 |
+  .dynstr offset`), and `DT_SCE_SYMTABSZ` (0x6100003F). lld cannot write SCE tags, so the link reserves their slots
+  and strings with `-soname` / `--auxiliary=<name>` placeholders, and `finish` rewrites those entries in place.
+* Not emitted, because the loader does not require them: `PT_SCE_PROCPARAM` (optional; the guests never call
+  `sceKernelGetProcParam`), the `*_ATTR` tags and `DT_SCE_FINGERPRINT` (nothing reads them), and a fake-SELF wrapper
+  (the loader takes a bare ELF). Defined symbols the guests export (`_start`, `memcpy`, ...) keep their plain names:
+  the loader resolves them locally, and hiding them would change the generated code.
 
 Specs referenced below are the P1 static model of DS (`p1-static-model.md`, section numbers).
 
@@ -26,8 +51,53 @@ Specs referenced below are the P1 static model of DS (`p1-static-model.md`, sect
 | `agcbuild.c` | AGC command-buffer building on render-job workers (lever L1): THREADS workers each build DCBs with `sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`, the `sceAgcSet{Cx,Sh,Uc}RegIndirectPatch{SetAddress,AddRegisters}` / `SetCxRegIndirectPatchSetNumRegisters` calls DS makes on those packets, and a draw packet (`DcbDrawIndexAuto`, optionally `DcbDrawIndex`). The guest checks the DCB the exports wrote (cursor advance, PM4 header, address, count, before and after patching). | `src/SharpEmu.Libs/Agc` exports; DS imports in `re-ds/imports.tsv` |
 | `tbbburst.c` | A burst of `THREADS` (12) joinable guest threads named `tbb_thead`, as Astro Bot starts them: each blocks on a start gate, computes a checksum, spins `SPIN_MS`, takes a shared mutex, sleeps 1 ms and reports. Pass/fail test, not a bench: prints `@@ tbbburst.verdict ok ran=12/12 joined=12` only if every thread ran, its checksum matches and every join returned its value; otherwise `verdict FAIL` and a deliberate null write so the run does not end `ORBIS_GEN2_OK`. | Astro Bot (PPSA21567) tester log: `tbb_native_worker unavailable` on macOS |
 | `baseline.c` | Warm-up, then `sceKernelUsleep(100000)` for the whole measured phase: the emulator's idle floor. | - |
+| `gpuflip.c` | The one guest that makes the GPU process (B) work. Pass/fail test, not a bench. Direct memory (`sceKernelAllocateDirectMemory` + `MapDirectMemory`, CPU+GPU read/write) for three 1920x1080 display buffers, `sceVideoOutOpen`, an event queue with `sceVideoOutAddFlipEvent`, `sceVideoOutRegisterBuffers2` (64-bit Gen5 format B8G8R8A8 sRGB, tiling 0); then per frame (`FRAMES=120`): a frame-dependent pattern written on the CPU, with `AGC=1` (default) a DCB built with `sceAgcDcbWriteData` (four known dwords) and `sceAgcCbReleaseMem` (bottom-of-pipe 64-bit label), submitted with `sceAgcDriverSubmitDcb`, the label polled and the four dwords verified; then `sceVideoOutSubmitFlip` (vsync), the flip event waited for and `sceVideoOutGetFlipStatus` checked (count, arg, buffer). Any wrong or missing value prints `@@ ERROR gpuflip_verify ...` and faults. | `src/SharpEmu.Libs/VideoOut`, `src/SharpEmu.Libs/Agc` exports |
 
 The GPU staging-copy guest (e) is out of scope: Linux runs Vulkan, the Mac runs Metal.
+
+### gpuflip: what it proves and how to run it
+
+The other guests never start B's GPU worker or presenter. gpuflip does: `AGC=0` (step 1) only flips CPU-written buffers, which
+starts the presenter and the flip path; `AGC=1` (default, step 2) also runs the command processor, the command thread, the
+worker, the completion queue and the store ordering across the two processes (a label seen means the data written before it
+landed). The pixels are written in the display tiling's layout (`SWIZZLE=1`, a port of the emulator's
+`Gen5RenderTargetOffset` for 4-byte elements), so the window shows eight colour bars under the frame-index band; `SWIZZLE=0`
+writes them linear and the window shows them scrambled (the control for the picture check below). A draw (a clear and a
+triangle) is not part of it yet: `sceAgcCreateShader` would take a hand-assembled program with the header the scene tests
+write, but the context state for a draw into a display surface is not written. Knobs: `FRAMES=120` `WIDTH` `HEIGHT`
+`BUFFERS=3` `AGC=1` `SLOTS=4` `SWIZZLE=1` `WAIT_US=2000000` (a flip event or label later than this is an error) `HOLD_MS=300`
+`VERIFY_CORRUPT=1` (test hook: expects wrong values, so the run must fail).
+
+On macOS, `macrun.py` is the pass/fail runner (the CPU harness below is Linux-only):
+
+```
+python3 tools/synth-guests/macrun.py artifacts/synth-guests/gpuflip.bin [--env SHARPEMU_SANDBOX=1] [--sigterm-after 1.0]
+```
+
+It refuses to start while another `SharpEmu` or `SharpEmu.GpuHost` runs (waits up to `--wait-idle`), caps the run (`--timeout`
+120 s, then SIGTERM; it never sends SIGKILL and reports a pair still alive 30 s later), and fails on: no `Result=ORBIS_GEN2_OK` / `@@ DONE` / exit 0, any `@@ ERROR`, fatal line or thread-left / could-not-stop
+warning, a process of the pair still alive `--exit-grace` (5 s) after the end, or a crash report newer than the run (in `~/Library/Logs/DiagnosticReports` or `/Library/Logs/DiagnosticReports`). For gpuflip
+it also reads the GPU process's exit line `[GPU-SPLIT] GPU host summary ... flips=N flips_presented=P ...` and requires
+`P == N == frames` and, with `AGC=1`, B's `submissions` >= the guest's. `--sigterm-after S` sends SIGTERM S seconds after the
+guest's `@@ MARK start` (inside the flip loop); then only the shutdown and the summary are checked (and the picture, if a
+probe line was printed). macrun sets `SHARPEMU_WINDOW_BACKGROUND=1`: the window opens behind the others, windowed, never
+takes focus, and the cursor is never held.
+
+Picture check (gpuflip): macrun sets `SHARPEMU_PRESENT_PROBE=60x34` (`docs/macos/configuration.md`). The GPU process's
+presenter then reads back each newly shown guest frame through its screenshot path (the frame drawn again with the present
+pipelines at the drawable's size: after B's tiling decode, format conversion and scaling, without overlays) and, when its
+window closes, prints `[METAL-V2][INFO] present_probe sequence=S presented=P grid=60x34 ... pixels=RRGGBB,...`: one pixel at
+the centre of each cell of a 60x34 grid over the frame's area. Row 0 (y = 15.9) hits the centre of each 32x32 block of the
+band's first block row: the 16 frame-index bits (white 1, dark grey 0x20 0), the red marker, then black; rows 2-33 sample
+the bars. macrun requires `S == P == frames` (the window last drew the last flip and the samples come from it), the band to
+decode to `frames - 1` (so a stale or wrong buffer, or a flipped image, fails), and every judged cell within 16 per channel
+(`PICTURE_TOLERANCE`: bar channels are 0 or 255, which the sRGB decode and the 8-bit readback keep exact; the band's 0x20
+grey would read about 0x04 or 0x63 after an sRGB/linear mix-up). Cells within 4 frame pixels of an edge, and the band's
+lower block row, are not judged. A missing line, an HDR frame or a cropped cell (`none`) fails too. A `--sigterm-after` run
+is judged on the picture only (any index, `S` may trail `P`), and only if the line was printed. `--env
+SHARPEMU_PRESENT_PROBE=0` turns the check off (the result line says `picture=off`). The `SWIZZLE=0` build must fail this
+check and nothing else. No screenshot of the screen is taken; F5, the pause menu and a held Share button still save
+screenshots as before.
 
 ### jobpool NAP: DS's shipped idle nap (default on)
 
@@ -95,11 +165,13 @@ tools/synth-guests/build.sh jobpool -- -DWORKERS=13 -DPARKED=3 -DDURATION_S=20
 tools/synth-guests/build.sh -o /tmp/g scream -- -DRATE=0
 ```
 
-Needs clang, ld.lld, objdump, python3. The emulator build is described in the repo docs (profile `linux`:
+Needs clang, ld.lld, llvm-objcopy, objdump (GNU or LLVM; `OBJDUMP` picks it, build.sh prefers `llvm-objdump`)
+and python3. On macOS: `brew install llvm lld` (build.sh finds them in Homebrew's kegs; Apple's clang compiles
+fine). The emulator build is described in the repo docs (profile `linux`:
 `dotnet build src/SharpEmu.CLI -c Release -p:SharpEmuBuildProfile=linux`); the harness looks for it at
 `artifacts/profiles/linux/bin/Release/net10.0/linux-x64/SharpEmu` (override with `SHARPEMU_BIN` or `--bin`).
-Build fails if a guest has a non-NID undefined symbol (a compiler helper such as `__udivti3` would become an unresolved
-import at run time) or if jobpool's loop shapes drift.
+Build fails if a guest has an undefined symbol that is not a known NID (a compiler helper such as `__udivti3` would
+become an unresolved import at run time) or if jobpool's loop shapes drift.
 
 ## Knobs (all `-D`; defaults in the source headers)
 
@@ -113,6 +185,7 @@ running after the end marker so the harness can snapshot them.
 | scream | `THREADS=15` `RATE=193000` guards/s (0 = flat out) `OWNER_PCT=50` `NCA_HZ=3500` `NCA_WORK_US=100` `CS_NS=500` `PERIOD_US=2000` `PACE=1` (busy-work to the deadline; 0 = usleep) `CONTENDED=1` (0 = one mutex per thread) |
 | wakeping | `MODE=2` both (each half of the duration), `0` evf only, `1` cond only `PERIOD_US=0` (sleep between round trips) |
 | sleeplat | `SWEEP_N="0,1,50,100,250,1000,4000"` `GAP_US=2000` `YIELD=1` `ONLY_N=<n>` `ONLY_GAP=0\|1` |
+| gpuflip | `FRAMES=120` `WIDTH=1920` `HEIGHT=1080` `BUFFERS=3` `AGC=1` `SLOTS=4` `SWIZZLE=1` `WAIT_US=2000000` `HOLD_MS=300` `VERIFY_CORRUPT=0`; `WARMUP_S` defaults to 0 here |
 | agcbuild | `THREADS=4` `DRAWS_HZ=50000` total draws/s (0 = flat out) `FRAME_DRAWS=512` (draws per DCB) `PACE=1` `PERIOD_US=2000` `REGS=4`; per-draw call counts `N_CX_IND N_SH_IND N_UC_IND P_CX_ADDR P_SH_ADDR P_UC_ADDR P_CX_ADD P_SH_ADD P_UC_ADD P_CX_NUM N_DRAW_AUTO` (1 each) `N_DRAW_INDEX` (0); the DS mix: `-DN_CX_IND=3 -DP_CX_ADD=6 ...`. `SHARPEMU_AGC_PACKET_STUBS=0` (run.sh `--env`) keeps the Dcb builders on the managed exports instead of native stubs |
 | baseline | `SLEEP_US=100000` |
 

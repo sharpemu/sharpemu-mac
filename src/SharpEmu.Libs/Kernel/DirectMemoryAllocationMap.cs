@@ -18,9 +18,8 @@ internal sealed class DirectMemoryAllocationMap
         Reset();
     }
 
-    public ulong AvailableBytes { get; private set; }
-
     public ulong Capacity => _capacity;
+    public ulong AvailableBytes { get; private set; }
 
     public void Reset()
     {

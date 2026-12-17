@@ -37,8 +37,9 @@ public enum SandboxConfinement
 }
 
 /// <summary>One path the sandboxed emulator may touch and how. A file entry covers that file alone.</summary>
+/// <param name="IsData">A data file read in place (never mapped executable), such as the live input-settings channel.</param>
 public sealed record SandboxFolder(
-    string Path, SandboxAccess Access, string Purpose, bool IsFile = false, bool IsGame = false)
+    string Path, SandboxAccess Access, string Purpose, bool IsFile = false, bool IsGame = false, bool IsData = false)
 {
     public string Describe() =>
         $"{Label(Access)} {Path} ({Purpose})";
@@ -72,7 +73,10 @@ public sealed record SandboxInputs(
     IReadOnlyList<string> Arguments,
     Func<string, string?> GetVariable,
     SandboxConfinement Confinement = SandboxConfinement.AppContainer,
-    IReadOnlyList<string>? RuntimeDirectories = null);
+    IReadOnlyList<string>? RuntimeDirectories = null)
+{
+    public string? HomebrewModulePath { get; init; }
+}
 
 /// <summary>
 /// The folders an AppContainer child gets and the environment that makes it use exactly those folders. Inside the
@@ -107,6 +111,10 @@ public sealed record SandboxPlan(
 
     /// <summary>The folder named by <c>TMPDIR</c> (Seatbelt) or <c>TEMP</c>/<c>TMP</c> (AppContainer).</summary>
     public const string SeatbeltTempVariable = "TMPDIR";
+
+    /// <summary>The live input-settings channel file the launcher made for this game (InputSettingsFileChannel in
+    /// SharpEmu.Libs, which this assembly does not reference: the two names must stay equal).</summary>
+    public const string InputChannelVariable = "SHARPEMU_INPUT_CHANNEL_FILE";
 
     /// <summary>
     /// The launch error when the game the launcher was given does not exist, else null. Without it a missing .zar would
@@ -156,7 +164,11 @@ public sealed record SandboxPlan(
             }
         }
 
-        var game = AddGame(builder, inputs, normalize, inheritedFiles);
+        var game = AddGame(builder, inputs, normalize, inheritedFiles, environment);
+        if (inputs.HomebrewModulePath is { } modulePath && File.Exists(modulePath))
+        {
+            builder.Add(normalize(modulePath), SandboxAccess.ReadExecute, "homebrew runtime library", isFile: true);
+        }
 
         // Everything the emulator keeps (settings read, saves, caches, logs, mods, temp) lives under user/. The data
         // root itself is not granted: it may be the emulator folder (read-only here) or a folder of the user's own.
@@ -164,6 +176,7 @@ public sealed record SandboxPlan(
         // saves of another one; without a title id the whole folder is granted, as before.
         var userWarnings = new List<string>();
         AddUserFolders(builder, inputs, userDirectory, game, userWarnings, normalize);
+        AddInputChannel(builder, inputs, userDirectory, normalize, userWarnings);
         if (!string.Equals(dataRoot, executableDirectory, StringComparison.OrdinalIgnoreCase) &&
             System.IO.Path.Combine(dataRoot, "gui-settings.json") is { } settingsFile && File.Exists(settingsFile))
         {
@@ -318,7 +331,9 @@ public sealed record SandboxPlan(
         {
             [SeatbeltTempVariable] = tempDirectory,
         };
-        return new SandboxPlan(builder.Folders, environment, tempDirectory, builder.Warnings, []);
+        var hostWarnings = new List<string>();
+        AddInputChannel(builder, inputs, userDirectory, NormalizeRealPath, hostWarnings);
+        return new SandboxPlan(builder.Folders, environment, tempDirectory, [.. builder.Warnings, .. hostWarnings], []);
     }
 
     public string Describe()
@@ -393,6 +408,8 @@ public sealed record SandboxPlan(
 
         builder.Add(System.IO.Path.Combine(gameLogs, cacheSegment), SandboxAccess.ReadWrite, $"game logs of {titleId}");
         builder.Add(User("temp", game.AppName ?? "default"), SandboxAccess.ReadWrite, "per-game scratch (/download0)");
+        // The system menu's screenshots (Screenshots.Write: user/screenshots/<title id, invalid characters as '_'>).
+        builder.Add(User("screenshots", saveSegment), SandboxAccess.ReadWrite, $"screenshots of {titleId}");
         builder.Add(logsRoot, SandboxAccess.ReadWrite, "logs");
         builder.Add(User("sandbox-temp"), SandboxAccess.ReadWrite, "sandbox temp");
         builder.Add(User("ampr-index"), SandboxAccess.ReadWrite, "APR index cache");
@@ -430,7 +447,8 @@ public sealed record SandboxPlan(
     }
 
     private static GameInfo AddGame(
-        Builder builder, SandboxInputs inputs, Func<string, string> normalize, List<string> inheritedFiles)
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, List<string> inheritedFiles,
+        IDictionary<string, string> environment)
     {
         var seatbelt = inputs.Confinement == SandboxConfinement.Seatbelt;
         var dataRoot = normalize(inputs.DataRoot);
@@ -439,9 +457,9 @@ public sealed record SandboxPlan(
         if (!string.IsNullOrWhiteSpace(inputs.EbootPath))
         {
             var ebootPath = seatbelt ? normalize(inputs.EbootPath) : System.IO.Path.GetFullPath(inputs.EbootPath);
-            if (ZArchive.IsArchivePath(ebootPath) || (seatbelt && ZArchiveCache.IsMountablePath(ebootPath)))
+            if (App0SourceFactory.IsMountableImage(ebootPath))
             {
-                // AppContainer: the launcher opens the archive and the child reads it through the inherited handle (no
+                // AppContainer: the launcher opens the archive, package or disk image (.zar, .pkg, .exfat) and the child reads it through the inherited handle (no
                 // ACE, so it works on any drive). Seatbelt matches paths on any file system: the archive is granted by
                 // path. The runtime mounts it at a folder under the data root's user/zar-cache (ZArchiveCache).
                 if (seatbelt)
@@ -477,6 +495,9 @@ public sealed record SandboxPlan(
             builder.Add(app0Root, SandboxAccess.ReadExecute, "SHARPEMU_APP0_DIR", isGame: true);
         }
 
+        AddPatch(builder, inputs, normalize, dataRoot, inheritedFiles, environment);
+        AddDlcPackages(builder, inputs, normalize, dataRoot, inheritedFiles);
+
         // Add-on content: SHARPEMU_ADDCONT_DIR, else the addcont folder beside the game folder, when there is one.
         var addcont = inputs.GetVariable("SHARPEMU_ADDCONT_DIR");
         if (!string.IsNullOrWhiteSpace(addcont))
@@ -504,8 +525,117 @@ public sealed record SandboxPlan(
         return new GameInfo(SandboxTitleId.Read(inputs.EbootPath, app0Root), appName);
     }
 
+    // A patch of the game (an image's or a game folder's): a package is handed over like the game image (an
+    // inherited handle under AppContainer, a path grant under Seatbelt), a folder is granted for reading and named
+    // in SHARPEMU_PATCH_DIR (the child cannot list the folders around it).
+    private static void AddPatch(
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, string dataRoot, List<string> inheritedFiles,
+        IDictionary<string, string> environment)
+    {
+        var patchDirectory = inputs.GetVariable(GamePatches.PatchDirectoryVariable);
+        if (!string.IsNullOrWhiteSpace(patchDirectory))
+        {
+            builder.Add(normalize(patchDirectory), SandboxAccess.ReadExecute, GamePatches.PatchDirectoryVariable);
+        }
+
+        if (string.IsNullOrWhiteSpace(inputs.EbootPath) ||
+            System.IO.Path.GetFullPath(inputs.EbootPath) is not { } image ||
+            GamePatches.Find(image, patchDirectory) is not { } patch)
+        {
+            return;
+        }
+
+        if (patch.IsFolder)
+        {
+            builder.Add(normalize(patch.Path), SandboxAccess.ReadExecute, "game patch");
+            if (string.IsNullOrWhiteSpace(patchDirectory))
+            {
+                environment[GamePatches.PatchDirectoryVariable] = normalize(patch.Path);
+            }
+        }
+        else
+        {
+            HandOverPackage(builder, inputs, normalize, inheritedFiles, patch.Path, "game patch package");
+        }
+
+        builder.Add(System.IO.Path.Combine(dataRoot, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
+    }
+
+    // The DLC packages next to the game image or game folder are handed over like the image itself: the child cannot
+    // list their folder, and an exFAT drive has no ACLs to grant. Mounting one needs the archive cache folder.
+    private static void AddDlcPackages(
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, string dataRoot, List<string> inheritedFiles)
+    {
+        if (string.IsNullOrWhiteSpace(inputs.EbootPath) ||
+            System.IO.Path.GetFullPath(inputs.EbootPath) is not { } image ||
+            SandboxTitleId.Read(image, null) is not { } titleId)
+        {
+            return;
+        }
+
+        var found = AddonPackages.Find(image, titleId, inputs.GetVariable(AddonPackages.AddcontDirectoryVariable));
+        if (found.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var addon in found)
+        {
+            HandOverPackage(builder, inputs, normalize, inheritedFiles, addon.Path, "add-on package");
+        }
+
+        builder.Add(System.IO.Path.Combine(dataRoot, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
+    }
+
+    // AppContainer: the launcher opens the file and the child inherits the handle. Seatbelt: the file is granted by path.
+    private static void HandOverPackage(
+        Builder builder, SandboxInputs inputs, Func<string, string> normalize, List<string> inheritedFiles, string path,
+        string purpose)
+    {
+        if (inputs.Confinement == SandboxConfinement.Seatbelt)
+        {
+            builder.Add(normalize(path), SandboxAccess.ReadExecute, purpose, isFile: true);
+        }
+        else if (!inheritedFiles.Contains(path, StringComparer.OrdinalIgnoreCase))
+        {
+            inheritedFiles.Add(path);
+        }
+    }
+
     private static string Normalize(string path) =>
         System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(path));
+
+    /// <summary>
+    /// Grants the live input-settings channel (<see cref="InputChannelVariable"/>): read-only, never mapped executable,
+    /// that one file, and only a file directly in the data root's <c>user/input-channel</c> folder, so the variable
+    /// cannot open anything else. The game and, under the GPU split, the GPU host (which reads the pad) both poll it.
+    /// </summary>
+    private static void AddInputChannel(
+        Builder builder, SandboxInputs inputs, string userDirectory, Func<string, string> normalize, List<string> warnings)
+    {
+        if (inputs.GetVariable(InputChannelVariable)?.Trim() is not { Length: > 0 } value)
+        {
+            return;
+        }
+
+        var path = normalize(value);
+        var directory = System.IO.Path.Combine(userDirectory, "input-channel");
+        if (!string.Equals(System.IO.Path.GetDirectoryName(path), directory, StringComparison.Ordinal) ||
+            !path.EndsWith(".bin", StringComparison.Ordinal) || !File.Exists(path))
+        {
+            warnings.Add($"{InputChannelVariable}={value} is not a channel file in {directory}: input settings changed while the game runs will not reach it");
+            return;
+        }
+
+        // A writable grant of user/ (a launch without a title id) already reaches it.
+        if (builder.Folders.Any(folder => !folder.IsFile && folder.Access == SandboxAccess.ReadWrite &&
+                path.StartsWith(folder.Path.TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        builder.Add(path, SandboxAccess.ReadExecute, "live input settings", isFile: true, isData: true);
+    }
 
     /// <summary>
     /// The full path with every link resolved, as the kernel sees it when Seatbelt checks an access. A path that does
@@ -561,7 +691,7 @@ public sealed record SandboxPlan(
 
         public IReadOnlyList<string> Warnings => _warnings;
 
-        public void Add(string path, SandboxAccess access, string purpose, bool isFile = false, bool isGame = false)
+        public void Add(string path, SandboxAccess access, string purpose, bool isFile = false, bool isGame = false, bool isData = false)
         {
             foreach (var existing in _folders)
             {
@@ -613,7 +743,7 @@ public sealed record SandboxPlan(
                 }
             }
 
-            _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame));
+            _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame, isData));
         }
 
         // A hidden folder at or above path and below outer: outer's grant does not reach path.

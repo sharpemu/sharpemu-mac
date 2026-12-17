@@ -52,6 +52,129 @@ public sealed class DeferredCommandThreadTests
         Assert.False(producer.IsAlive);
     }
 
+    // A render host stops its command thread when it is disposed, whether or not its worker ever started it: Stop on a
+    // producer never started runs the consumer's items once and returns at once, and Stop twice is harmless.
+    [Fact]
+    public void StopOnAProducerNeverStartedRunsTheItemsOnceAndReturns()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        var runs = 0;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        producer.Stop(() => runs++);
+        producer.Stop(() => runs++);
+
+        Assert.Equal(2, runs);
+        Assert.False(producer.IsAlive);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(1), $"Stop took {started.Elapsed.TotalMilliseconds:F0} ms.");
+    }
+
+    // A render host releases what the producer uses once Stop returns: an item that fails while it stops the producer
+    // must not end the wait early. The failure is thrown once the producer has ended.
+    [Fact]
+    public void StopWaitsForTheProducerEvenWhenAnItemFails()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        using var entered = new ManualResetEventSlim();
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            entered.Set();
+            // The producer waits for the consumer to run this: it cannot end before it has.
+            producer.Run(() => { });
+        }, () => { }));
+        producer.Start();
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        var calls = 0;
+
+        var thrown = Assert.Throws<InvalidOperationException>(() => producer.Stop(() =>
+        {
+            if (calls++ == 0) throw new InvalidOperationException("the first batch failed");
+            producer.RunBatch(long.MaxValue, 64, () => { });
+        }));
+
+        Assert.Equal("the first batch failed", thrown.Message);
+        Assert.False(producer.IsAlive);
+    }
+
+    // Stop called on the command thread itself (from an item it interprets) neither waits for itself (the whole 5 s
+    // bound) nor runs the consumer's items: it answers false at once, since the thread has not ended, and the thread
+    // leaves at its next look at the stop flag once the call has returned.
+    [Fact]
+    public void StopOnTheCommandThreadItselfReturnsAtOnceAndTheThreadThenEnds()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        using var done = new ManualResetEventSlim();
+        bool? ended = null;
+        var itemRuns = 0;
+        var took = TimeSpan.MaxValue;
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            ended = producer.Stop(() => itemRuns++);
+            took = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            done.Set();
+        }, () => { }));
+        producer.Start();
+
+        Assert.True(done.Wait(TimeSpan.FromSeconds(20)), "Stop on the command thread never returned");
+        Assert.False(ended);
+        Assert.Equal(0, itemRuns);
+        Assert.True(took < TimeSpan.FromSeconds(1), $"Stop on the command thread took {took.TotalMilliseconds:F0} ms");
+        Assert.True(SpinWait.SpinUntil(() => !producer.IsAlive, TimeSpan.FromSeconds(10)), "The command thread did not end");
+    }
+
+    // The guest frame pacer reads these (GuestFramePacer, Metal): interpreting and waiting on the consumer produce the
+    // frame; a stream with nothing queued does not, nor a stopped one.
+    [Fact]
+    public void TheProducerSaysWhetherItIsProducingAFrame()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        using var completed = new ManualResetEventSlim();
+        bool interpreting = false, waitingOnConsumer = false;
+        var stateInRun = -1;
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            interpreting = producer.Producing && !producer.Blocked;
+            producer.Run(() =>
+            {
+                stateInRun = producer.ProducerState;
+                waitingOnConsumer = producer.Producing;
+            });
+            completed.Set();
+        }, () => { }));
+        Assert.False(producer.Producing);
+        producer.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                producer.RunBatch(long.MaxValue, 64, () => { });
+                return completed.IsSet;
+            }, TimeSpan.FromSeconds(10)));
+            producer.ThrowIfFailed();
+            Assert.True(interpreting);
+            Assert.Equal(DeferredCommandThread.ProducerRunWait, stateInRun);
+            Assert.True(waitingOnConsumer);
+            Assert.True(SpinWait.SpinUntil(() => !producer.Producing, TimeSpan.FromSeconds(10)), "an empty stream stops producing");
+            Assert.False(producer.Blocked);
+        }
+        finally
+        {
+            producer.Stop(() => producer.RunBatch(long.MaxValue, 64, () => { }));
+        }
+
+        Assert.Equal(DeferredCommandThread.ProducerIdleState, producer.ProducerState);
+        Assert.False(producer.Producing);
+    }
+
     // A barrier or pass end only orders GPU commands: it runs in stream order like any other
     // item, but the draws after it do not wait for it to resolve their programs.
     [Fact]

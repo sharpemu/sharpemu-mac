@@ -24,6 +24,13 @@ public enum GpuSplitControl : uint
 
     /// <summary>Width 1 while a system dialog in A takes typed text, 0 when it stops (<c>SystemDialogInput.WantsText</c>).</summary>
     TextInput = 5,
+
+    /// <summary>
+    /// Protocol 21. Width 1 while A's game side wants the mouse held (immersive mouse on, no system menu or dialog taking
+    /// input), 0 when it stops; at the start and on every change. Any other width is refused. B holds the cursor while
+    /// this is on and its window has focus.
+    /// </summary>
+    MouseCapture = 6,
 }
 
 /// <summary>The steps of a flip that B reports to A's video-out state (<see cref="GpuRemoteMessage.FlipEvent"/>).</summary>
@@ -69,6 +76,55 @@ public enum GpuSplitNotice : uint
     /// every change (<c>HostVideoHost.PublishDisplayRefreshRate</c>).
     /// </summary>
     DisplayRefreshRate = 6,
+
+    /// <summary>
+    /// The GPU process's guest clock hold began (a compile wait, the frame pacer; <c>GuestClockHold.Forward</c>): the guest
+    /// process holds its clock until <see cref="GuestClockReleased"/>. Sent at each outer pause, in order (protocol 19).
+    /// </summary>
+    GuestClockHeld = 7,
+
+    /// <summary>The GPU process's guest clock hold ended (protocol 19).</summary>
+    GuestClockReleased = 8,
+
+    // Protocol 20: the system UI. B's window routes its keys and state to the menu, which runs in A.
+
+    /// <summary>The system menu key (<c>SystemUiKeys.MenuKeyName</c>) went down in B's window.</summary>
+    ToggleSystemMenu = 9,
+
+    /// <summary>The screenshot key went down in B's window.</summary>
+    TakeScreenshot = 10,
+
+    /// <summary>B's window entered (text "1") or left ("0") fullscreen; sent at the start and on every change.</summary>
+    FullscreenState = 11,
+
+    /// <summary>B's performance overlay was turned on ("1") or off ("0"); at the start and on every change.</summary>
+    PerformanceOverlayState = 12,
+
+    /// <summary>The backing scale of B's window's screen (invariant decimal); at the start and on every change.</summary>
+    HostDisplayScale = 13,
+
+    /// <summary>
+    /// Protocol 21. The controller B reads (<c>LiveInputSettings.Controller</c>): <c>guid\tname</c>, empty for none; at
+    /// the start and on every change. A's in-game menu shows that controller's dead-zone controls.
+    /// </summary>
+    ActiveController = 14,
+}
+
+/// <summary>Kinds of <see cref="SystemUiRequestMessage"/> (protocol 20).</summary>
+public enum GpuSplitSystemUiRequest : uint
+{
+    /// <summary>Capture the next presented frame; <see cref="SystemUiRequestMessage.Serial"/> names the request.</summary>
+    CaptureFrame = 1,
+
+    /// <summary>No capture is wanted any more.</summary>
+    CancelCapture = 2,
+
+    /// <summary>The menu closed: present the guest's frames again.</summary>
+    ClearPausedFrame = 3,
+
+    ToggleFullscreen = 4,
+
+    TogglePerformanceOverlay = 5,
 }
 
 /// <summary>Bits of <see cref="SplitStartMessage.ConsoleFlags"/>.</summary>
@@ -164,6 +220,10 @@ public struct VideoOptionsWire
     public int OverlayEnabled;
     public int OverlayCorner;
     public int OverlayMode;
+
+    /// <summary>The frame limit (<c>--fps-limit</c>, 0 none; protocol 18).</summary>
+    public int FpsLimit;
+    public int Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -264,11 +324,36 @@ public struct CpuWriteMessage
     public ulong Size;
 }
 
+/// <summary>
+/// One registration of the shader-header table with the descriptor snapshot the guest process captured while
+/// sceAgcCreateShader ran (the guest may reuse the descriptor's memory afterwards). Followed by
+/// <see cref="HeaderLength"/> header bytes, <see cref="SemanticsLength"/> input-semantic dwords and
+/// <see cref="DirectOffsetsLength"/> direct-resource offsets (u16), back to back.
+/// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct ShaderHeaderMessage
 {
     public ulong CodeAddress;
     public ulong HeaderAddress;
+    public uint CodeSizeBytes;
+    public uint ScratchDwords;
+    public uint InputSemanticsCount;
+    public uint DirectResourceCount;
+    /// <summary><see cref="ShaderHeaderFlags"/>.</summary>
+    public uint Flags;
+    public uint HeaderLength;
+    public uint SemanticsLength;
+    public uint DirectOffsetsLength;
+}
+
+[Flags]
+public enum ShaderHeaderFlags : uint
+{
+    None = 0,
+    HasUserData = 1 << 0,
+    UserDataReadable = 1 << 1,
+    /// <summary>The direct-resource offset table was read (it may be empty); clear: unreadable or absent.</summary>
+    HasDirectOffsets = 1 << 2,
 }
 
 /// <summary>What sceAgcDriverSetTFRing and sceAgcDriverSetHsOffchipParam set (TessellationRings).</summary>
@@ -281,7 +366,11 @@ public struct TessellationRingsMessage
     public uint OffchipParameter;
 }
 
-/// <summary>A fused program registered (all four set) or unregistered (only <see cref="Entry"/> set).</summary>
+/// <summary>
+/// A fused program registered (all four addresses set, with the descriptor values its registering call captured) or
+/// unregistered (only <see cref="Entry"/> set, the rest zero). A registration is followed by
+/// <see cref="EntryShRegisterCount"/> dwords of the entry's SH register pairs.
+/// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct FusedProgramMessage
 {
@@ -289,6 +378,22 @@ public struct FusedProgramMessage
     public ulong EntryHeader;
     public ulong Continuation;
     public ulong ContinuationHeader;
+    public ulong OriginalEntryAddress;
+    public uint EntrySizeBytes;
+    public uint ContinuationSizeBytes;
+    public uint ContinuationScratchDwords;
+    /// <summary><see cref="FusedProgramFlags"/>.</summary>
+    public uint Flags;
+    public uint EntryShRegisterCount;
+    public uint Reserved;
+}
+
+[Flags]
+public enum FusedProgramFlags : uint
+{
+    None = 0,
+    HasContinuationScratch = 1 << 0,
+    HasEntryShRegisters = 1 << 1,
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -337,6 +442,120 @@ public struct OverlayLayerMessage
 
     /// <summary>Where this record's piece goes in the layer.</summary>
     public uint Offset;
+
+    /// <summary>The layer's draw order (<c>OverlayLayer.Order</c>); B draws by it, then by id (protocol 20).</summary>
+    public int Order;
+
+    /// <summary>How far right of <see cref="Left"/> the layer is drawn (a banner sliding; protocol 20).</summary>
+    public int HorizontalOffset;
+}
+
+/// <summary>Values of <see cref="OverlayLayerMessage.Visible"/>.</summary>
+public static class OverlayLayerVisibility
+{
+    public const uint Hidden = 0;
+    public const uint Painted = 1;
+
+    /// <summary>The layer B holds only moved: no pixels follow, B takes the new offset (protocol 20).</summary>
+    public const uint Moved = 2;
+}
+
+/// <summary>A → B <see cref="GpuRemoteMessage.SystemUiRequest"/> (protocol 20).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SystemUiRequestMessage
+{
+    /// <summary><see cref="GpuSplitSystemUiRequest"/>.</summary>
+    public uint Kind;
+    public uint Reserved;
+    public ulong Serial;
+}
+
+/// <summary>
+/// The header of each piece of a frame crossing the split: <see cref="GpuRemoteMessage.PausedFrame"/> (A → B) and
+/// <see cref="GpuRemoteMessage.CapturedFrame"/> (B → A). BGRA8 rows, <see cref="Width"/> * 4 bytes each (protocol 20).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FramePieceMessage
+{
+    /// <summary>The widest or tallest frame either side accepts.</summary>
+    public const uint MaxSide = 16384;
+
+    /// <summary>The largest frame either side assembles (an 8K frame is about 133 MB).</summary>
+    public const uint MaxTotalBytes = 160u * 1024 * 1024;
+
+    /// <summary>
+    /// Whether the header names a frame a receiver may allocate: both sides 1..<see cref="MaxSide"/>, its bytes exactly
+    /// Width * Height * 4 and at most <see cref="MaxTotalBytes"/>. Checked before the frame's buffer is allocated.
+    /// </summary>
+    public static bool IsValidFrame(in FramePieceMessage header) =>
+        header.Width is > 0 and <= MaxSide && header.Height is > 0 and <= MaxSide &&
+        header.TotalBytes <= MaxTotalBytes && (ulong)header.Width * header.Height * 4 == header.TotalBytes;
+
+    public uint Width;
+    public uint Height;
+
+    /// <summary>1: the pixels are PQ code values of an HDR presentation.</summary>
+    public uint IsHdr;
+
+    /// <summary>The SDR white level of an HDR capture, in units of 80 nits.</summary>
+    public float SdrWhiteLevel;
+
+    /// <summary>Bytes of the whole frame (Width * Height * 4); 0 on a captured frame: the capture failed.</summary>
+    public uint TotalBytes;
+
+    /// <summary>Where this record's piece goes in the frame.</summary>
+    public uint Offset;
+
+    /// <summary>A captured frame: the serial of the capture request B answered.</summary>
+    public ulong Serial;
+}
+
+/// <summary>B → A <see cref="GpuRemoteMessage.SystemMenuPointer"/>: content-view points, top-left origin (protocol 20).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SystemMenuPointerMessage
+{
+    /// <summary><c>SystemMenuPointer</c>: Move, Click, WheelUp, WheelDown.</summary>
+    public uint Action;
+    public float X;
+    public float Y;
+    public float WindowWidth;
+    public float WindowHeight;
+    public uint Reserved;
+}
+
+/// <summary>
+/// B → A <see cref="GpuRemoteMessage.MouseMotion"/> (protocol 21): relative mouse motion while B holds the cursor, the
+/// events since the last record summed (no displacement is lost), stamped with the newest event's time.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MouseMotionMessage
+{
+    /// <summary>The most mouse counts one record may carry on either axis; more is refused as corrupt.</summary>
+    public const float MaxCounts = 1_000_000f;
+
+    public float CountsX;
+    public float CountsY;
+
+    /// <summary>The newest summed event's time on the host's uptime clock (<c>CLOCK_UPTIME_RAW</c>), in nanoseconds.</summary>
+    public long TimestampNanoseconds;
+
+    /// <summary>How many window events were summed (at least 1).</summary>
+    public uint EventCount;
+    public uint Reserved;
+}
+
+/// <summary>
+/// A → B <see cref="GpuRemoteMessage.InputSettings"/> (protocol 21), followed by <see cref="Length"/> bytes of UTF-8 JSON
+/// (<c>InputSettings.Serialize</c>).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct InputSettingsMessage
+{
+    /// <summary>The most JSON bytes one record may carry (the launcher channel's slot size).</summary>
+    public const int MaxBytes = 64 * 1024;
+
+    public uint Length;
+    public uint Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -464,6 +683,11 @@ public struct GamepadStateWire
     public float SecondTouchX;
     public float SecondTouchY;
     public uint BatteryPercent;
+
+    /// <summary>Protocol 21: the keyboard profile index B's bindings chose (<c>HostGamepadState.InputProfile</c>).</summary>
+    public byte InputProfile;
+    public byte Reserved0;
+    public ushort Reserved1;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -685,6 +909,30 @@ public struct ReleaseNoBufferRequest
     public int BufferIndex;
     public int Reserved;
     public ulong RequestId;
+}
+
+/// <summary>B → A: a native release-memory packet's interrupt context and destination (<see cref="GpuRemoteReverseOpcode.FindAgcFlip"/>).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FindAgcFlipRequest
+{
+    public uint Context;
+    public uint Reserved;
+    public ulong Label;
+}
+
+/// <summary>A → B: the recorded flip <see cref="GpuRemoteReverseOpcode.ReleaseAgcFlip"/> released (<see cref="Released"/> 1), or none (0).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct ReleaseAgcFlipResponse
+{
+    public uint Released;
+
+    /// <summary>A's <c>IsHdrOutputRequested</c>: the guest reserved the flip itself, so B learns its HDR flag here.</summary>
+    public uint HdrRequested;
+    public int Handle;
+    public int BufferIndex;
+    public int FlipMode;
+    public int Reserved;
+    public long FlipArgument;
 }
 
 [StructLayout(LayoutKind.Sequential)]

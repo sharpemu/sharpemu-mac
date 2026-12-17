@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Reflection;
 using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -25,8 +27,17 @@ public sealed class RenderExecutorDrawTests : IDisposable
 
     private readonly InputsCheckingPrefetch _prefetch;
 
+    // The shared engine's native color-clear metadata (ImageRequestBuilders.NativeColorClearMetadata, on by default) is
+    // process-wide, and on macOS the test assembly applies the Metal backend's shared settings before any test runs
+    // (FakeCpuMemory module initializer, MetalGpuBackend.ConfigureSharedGpuCode), which turn it off, as macOS ships.
+    // These tests describe the engine with its default, so they pin it: without it a pending CMASK clear has no
+    // metadata and ColorMetadataModes(mode 2) acquires nothing. (Before the settings were applied up front, the
+    // backend's lazy factory flipped it under these tests at a random point, and the test failed in some full runs only.)
+    private readonly bool _nativeColorClearMetadata = ImageRequestBuilders.NativeColorClearMetadata;
+
     public RenderExecutorDrawTests()
     {
+        ImageRequestBuilders.NativeColorClearMetadata = true;
         _executor = new RenderExecutor(_host, _pipelines);
         _prefetch = new InputsCheckingPrefetch(_host);
         _executor.Prefetch = _prefetch;
@@ -35,8 +46,45 @@ public sealed class RenderExecutorDrawTests : IDisposable
     // Every draw of these tests also checks that its program inputs follow from its registers.
     public void Dispose()
     {
+        ImageRequestBuilders.NativeColorClearMetadata = _nativeColorClearMetadata;
         _fatal.Dispose();
         Assert.Empty(_prefetch.Mismatches);
+    }
+
+    [Theory]
+    [InlineData(0x800000)] // Same builder cache slot as the volume.
+    [InlineData(0x801000)] // The volume stays cached.
+    public void CountsRealExclusiveColorRequestsWhetherTheBuilderMemoHitsOrMisses(uint offset)
+    {
+        var banks = Banks();
+        var slots = banks.ColorTargetsForWrite;
+        slots[0] = RegisterWords.Color(ColorBase, 64, 64, GuestTileMode.RenderTarget, dimension: 2, depth: 7, sliceMax: 8);
+        slots[1] = RegisterWords.Color(ColorBase + offset, 64, 64);
+        banks.Context.RenderTargetMask = 0xFF;
+        var counter = typeof(ImageRequestBuilders).GetField("_normalizedSliceRanges", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var expected = (long)counter.GetValue(null)!;
+        Assert.True(_executor.DrawHasTargets(banks));
+        Assert.Equal(++expected, (long)counter.GetValue(null)!);
+
+        banks.MarkWritten(1u << (int)RegisterStamp.ShaderPrograms);
+        Assert.True(_executor.DrawHasTargets(banks));
+        if (RenderTrace.Enabled) expected++;
+        Assert.Equal(expected, (long)counter.GetValue(null)!);
+
+        slots[1] = RegisterWords.Color(ColorBase + offset, 32, 32);
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        Assert.True(_executor.DrawHasTargets(banks));
+        Assert.Equal(++expected, (long)counter.GetValue(null)!);
+
+        slots[0] = RegisterWords.Color(ColorBase, 64, 64, GuestTileMode.RenderTarget, dimension: 2, depth: 7, sliceMax: 7);
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        Assert.True(_executor.DrawHasTargets(banks));
+        Assert.Equal(expected, (long)counter.GetValue(null)!);
+
+        // The range is exclusive, but a linear mip chain is rejected after decoding the range.
+        var rejected = RegisterWords.Color(ColorBase, 64, 64, GuestTileMode.Linear, dimension: 2, depth: 7, sliceMax: 8, maxMip: 1);
+        Assert.Throws<SchedulerFatalException>(() => ImageRequestBuilders.ColorTarget(rejected, 0xF, 0, false));
+        Assert.Equal(expected, (long)counter.GetValue(null)!);
     }
 
     private void AssertOrder(params string[] prefixes)
@@ -716,6 +764,41 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     [Theory]
+    [InlineData(2, true)]
+    [InlineData(5, false)]
+    [InlineData(6, false)]
+    public void ColorMetadataModes_AcquireATargetWithAPendingFastClearOnlyForEliminateFastClear(byte mode, bool acquires)
+    {
+        var banks = Banks();
+        var words = RegisterWords.Color(ColorBase, 64, 64, GuestTileMode.RenderTarget);
+        banks.Context.ColorTargets[0] = words with { Info = words.Info | (1u << 13), CmaskAddress = ColorBase + 0x40_0000 };
+        banks.Context.ColorControl.Mode = mode;
+        _executor.DrawAuto(1, banks, Auto(3));
+
+        Assert.Equal(acquires, _host.Calls.Contains("find_image 100000000 ColorTarget exact=False -> 1"));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw", StringComparison.Ordinal));
+        Assert.Contains("reset_bindings", _host.Calls);
+    }
+
+    // The fixture holds the engine's default whatever the composed backend set process-wide before it.
+    [Fact]
+    public void ColorMetadataModes_AcquireAPendingFastClearAfterTheBackendTurnedTheMetadataOff()
+    {
+        ImageRequestBuilders.NativeColorClearMetadata = false;
+        var fixture = new RenderExecutorDrawTests();
+        try
+        {
+            fixture.ColorMetadataModes_AcquireATargetWithAPendingFastClearOnlyForEliminateFastClear(2, acquires: true);
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+
+        Assert.False(ImageRequestBuilders.NativeColorClearMetadata);
+    }
+
+    [Theory]
     [InlineData(2)]
     [InlineData(5)]
     [InlineData(6)]
@@ -723,7 +806,7 @@ public sealed class RenderExecutorDrawTests : IDisposable
     {
         var banks = Banks(withDepth: true);
         banks.Context.ColorControl.Mode = mode;
-        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 0 };
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 2 };
 
         Assert.False(_executor.DrawHasTargets(banks));
         _executor.DrawIndexed(1, banks, Indexed(3));
@@ -732,6 +815,17 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Equal(2, _host.Calls.Count(call => call == "reset_bindings"));
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("find_image", StringComparison.Ordinal));
         Assert.Empty(_pipelines.Calls);
+    }
+
+    [Fact]
+    public void NormalDraws_StillRejectAnUnsupportedDepthFormat()
+    {
+        var banks = Banks(withDepth: true);
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 2 };
+
+        var exception = Assert.Throws<SchedulerFatalException>(() => _executor.DrawHasTargets(banks));
+
+        Assert.Contains("zFormat=2 stencil=False", exception.Message);
     }
 
     [Theory]
@@ -1058,6 +1152,25 @@ public sealed class RenderExecutorDrawTests : IDisposable
         _executor.DrawIndexed(1, banks, Indexed(3));
 
         Assert.Contains(_host.Calls, c => c.StartsWith("draw_indexed", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NggPassthroughWithAnExportStageAndPrimitiveGroupsUsesVertexDraws(bool indexed)
+    {
+        _pipelines.MeshShadersSupported = true;
+        var banks = Banks();
+        banks.Context.ShaderStages = 0x02012010;
+        banks.Context.ShaderInterface.PrimitiveShaderSubgroupControl = 1;
+        banks.Context.ShaderInterface.MaxOutputPerSubgroup = 128;
+        banks.Context.ShaderInterface.GeometryOutputPrimitiveType = 3;
+
+        if (indexed) _executor.DrawIndexed(1, banks, Indexed(6));
+        else _executor.DrawAuto(1, banks, Auto(6));
+
+        Assert.Contains("get_graphics_programs pixelActive=True", _pipelines.Calls);
+        Assert.Contains(_host.Calls, call => call.StartsWith(indexed ? "draw_indexed " : "draw ", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -1561,6 +1674,54 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("prepare_bindings Pixel", StringComparison.Ordinal));
     }
 
+    // Alpha to mask gates the depth write by MRT0's alpha, so a depth-only cutout keeps its pixel shader unless the shader's
+    // ALPHA_TO_MASK_DISABLE turns alpha to mask off.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void DepthOnlyDraw_WithAlphaToMask_KeepsItsPixelShader(bool shaderDisablesAlphaToMask, bool pixelActive)
+    {
+        var banks = Banks(withDepth: true);
+        banks.Context.RenderTargetMask = 0;
+        banks.Context.ShaderInterface.DepthShaderControl = new DepthShaderControlRegisters { AlphaToMaskDisable = shaderDisablesAlphaToMask };
+        banks.Context.ShaderInterface.AlphaToMaskEnable = true;
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        Assert.Single(_host.BegunRenderings);
+        Assert.Equal(pixelActive, Assert.Single(_pipelines.PipelineRequests).PixelActive);
+    }
+
+    [Theory]
+    [InlineData(true, false, GpuImageAspect.DepthBit)]
+    [InlineData(false, true, GpuImageAspect.StencilBit)]
+    [InlineData(true, true, GpuImageAspect.DepthBit | GpuImageAspect.StencilBit)]
+    public void DepthStencilCopyModeRecordsOnlyTheRequestedAspects(bool depth, bool stencil, GpuImageAspect aspects)
+    {
+        var banks = Banks();
+        var context = banks.Context;
+        context.ColorControl.Mode = 0;
+        context.DepthRenderOverride = new DepthRenderOverrideRegisters
+        {
+            ForceZDirty = depth,
+            ForceZValid = depth,
+            ForceStencilDirty = stencil,
+            ForceStencilValid = stencil
+        };
+        const ulong destination = DepthBase + 0x10000;
+        context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, stencilBase: DepthBase + 0x20000) with
+        {
+            ZWriteBase = destination,
+            StencilWriteBase = DepthBase + 0x30000
+        };
+
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var source = _host.ImageOf(DepthBase);
+        var target = _host.ImageOf(destination);
+        Assert.Contains($"mark_written {target.Index}", _host.Calls);
+        Assert.Contains($"copy_depth_stencil {source.Index} -> {target.Index} {aspects}", _host.Calls);
+    }
+
     [Fact]
     public void MultisampleResolveMode_ResolvesSlotZeroIntoSlotOneInsteadOfDrawing()
     {
@@ -1571,6 +1732,25 @@ public sealed class RenderExecutorDrawTests : IDisposable
 
         AssertOrder("find_image 100000000 ColorTarget exact=True -> 1", "bind_target 1", "find_image 100100000 ColorTarget exact=True -> 2", "bind_target 2", "mark_written 2", "resolve 1:0:0 -> 2:0:0", "reset_bindings");
         Assert.Empty(_pipelines.Calls);
+    }
+
+    [Fact]
+    public void DrawAndResolveUseTheBackingSubresourceReturnedByLookup()
+    {
+        var banks = Banks();
+        _host.ResolvedAttachment = (1, 2, new GpuExtent2D(16, 8));
+        _host.Scope = new DrawScopeToken(1, 1, 1);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+        _host.Calls.Clear();
+        _executor.DrawIndexed(2, banks, Indexed(3));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("find_image", StringComparison.Ordinal));
+        Assert.All(_host.BegunRenderings, state => Assert.Equal((16u, 8u), (state.Width, state.Height)));
+
+        banks.Context.ColorControl.Mode = 3;
+        banks.Context.ColorTargets[1] = RegisterWords.Color(SecondColorBase, 64, 64);
+        banks.MarkWritten(RegisterStamps.ContextBits);
+        _executor.DrawIndexed(3, banks, Indexed(3));
+        Assert.Contains("resolve 1:1:2 -> 2:1:2", _host.Calls);
     }
 
     [Fact]
@@ -1632,6 +1812,160 @@ public sealed class RenderExecutorDrawTests : IDisposable
         banks.MarkWritten(RegisterStamps.ContextBits);
         _executor.DrawIndexed(1, banks, Indexed(3));
         Assert.True(TargetLayoutVersion() > resolved);
+    }
+
+    [Fact]
+    public void TargetLayout_ResolvesIndependentRegisterChangesAndOlderSnapshots()
+    {
+        var banks = Banks(withDepth: true);
+        var original = banks.Snapshot();
+        Assert.True(_executor.DrawHasTargets(banks));
+
+        banks.PrepareContextWrite();
+        banks.Context.DepthTarget = default;
+        banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
+        Assert.True(_executor.DrawHasTargets(banks));
+        banks.Context.RenderTargetMask = 0;
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        Assert.False(_executor.DrawHasTargets(banks));
+
+        Assert.True(_executor.DrawHasTargets(original));
+        _executor.DrawIndexed(1, original, Indexed(3));
+        Assert.Contains("begin_rendering 64x64x1 colors=1 samples=1", _host.Calls);
+        Assert.Contains("create_graphics_pipeline colors=1 depth=True topology=TriangleList restart=False", _pipelines.Calls);
+        Assert.False(_executor.DrawHasTargets(banks));
+    }
+
+    [Fact]
+    public void TargetRestoreWitnessFollowsRebuiltAttachmentsAndResetsWithTheDraw()
+    {
+        var banks = Banks(withDepth: true);
+        Assert.True(_executor.DrawHasTargets(banks));
+        var layout = (DrawResolution)typeof(RenderExecutor).GetField("_drawResolution", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_executor)!;
+        var first = layout.Targets;
+        Assert.NotNull(first.Epoch);
+        banks.MarkWritten(1u << (int)RegisterStamp.ShaderPrograms);
+        Assert.True(_executor.DrawHasTargets(banks));
+        if (!RenderTrace.Enabled) Assert.Equal(first, layout.Targets);
+        // The fork keeps the targets, and their witness, when the target registers are written again with the values
+        // they held (RenderExecutor.TargetValueReuse); a rebuild needs a value that changed.
+        banks.Context.DepthClearValue = 0.5f;
+        banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
+        Assert.True(_executor.DrawHasTargets(banks));
+        Assert.NotEqual(first, layout.Targets);
+        var wrapped = (first with { Revision = uint.MaxValue }).Next();
+        Assert.NotSame(first.Epoch, wrapped.Epoch);
+        var state = DrawState.Create();
+        state.Targets = wrapped;
+        state.Begin(-1);
+        Assert.Null(state.Targets.Epoch);
+    }
+
+    [Theory]
+    [InlineData("unadjusted")]
+    [InlineData("epoch")]
+    [InlineData("revision")]
+    [InlineData("unstamped")]
+    [InlineData("filtered")]
+    [InlineData("dcc")]
+    [InlineData("trace")]
+    [InlineData("mip")]
+    [InlineData("depth")]
+    public void RestoreFoundAttachmentsKeepsAliasMetadataAndCurrentDepthState(string change)
+    {
+        var recorder = new RenderRecorder(_host, _pipelines, strictDrawResources: false);
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var note = typeof(RenderRecorder).GetMethod("NoteFoundTargets", flags)!;
+        var restore = typeof(RenderRecorder).GetMethod("RestoreFoundTargets", flags)!;
+        var original = DrawState.Create();
+        original.Targets = new TargetLayoutStamp(new object(), 1);
+        original.ColorCount = 1;
+        original.DepthResolved = true;
+        original.Depth.Target = new DepthTargetState(default(DepthTargetResolution) with { Format = GpuFormat.D32Sfloat, Width = 64 }, default);
+        var found = original;
+        found.Colors[0].Image = new(12, 1);
+        found.Depth.Image = new(14, 1);
+        var foundRequest = found.Colors[0].Resolution.Request;
+        if (change == "dcc") foundRequest.Description.Metadata.DccClearWord = 7;
+        if (change == "trace") foundRequest.TraceTextureDescriptor = "alias";
+        found.Colors[0].Resolution = found.Colors[0].Resolution with { Request = foundRequest, BaseMipLevel = change == "mip" ? 1u : 0u };
+        if (change == "depth") found.Depth.Target = found.Depth.Target with { Target = found.Depth.Target.Target with { Width = 32 } };
+        note.Invoke(recorder, [original, found]);
+        var current = original;
+        if (change is "epoch" or "revision" or "unstamped" or "filtered")
+        {
+            if (change == "epoch") current.Targets = new TargetLayoutStamp(new object(), 1);
+            if (change == "revision") current.Targets = current.Targets.Next();
+            if (change == "unstamped") current.Targets = default;
+            if (change == "filtered") current.Colors[0].Slot = 3;
+            var request = current.Colors[0].Resolution.Request;
+            request.Description.Metadata.DccClearWord = 99;
+            current.Colors[0].Resolution = current.Colors[0].Resolution with { Request = request };
+        }
+        current.Depth.Target = current.Depth.Target with { State = default(DepthStencilState) with { DepthMaxBounds = 0.75f } };
+        var kept = typeof(RenderRecorder).GetField("_inPlace", flags)!.GetValue(recorder)!;
+        var token = new DrawScopeToken(1, 2, 3);
+        kept.GetType().GetField("Valid")!.SetValue(kept, true);
+        kept.GetType().GetField("PixelActive")!.SetValue(kept, current.PixelActive);
+        kept.GetType().GetField("Token")!.SetValue(kept, token);
+        object?[] predicate = [new ResolvedDraw(), current, token, 0u];
+        var byTargets = (bool)typeof(RenderRecorder).GetField("InPlaceByTargets", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+        uint mask = uint.MaxValue;
+        if (byTargets)
+        {
+            var matched = (bool)typeof(RenderRecorder).GetMethod("RepeatsPreviousTargets", flags)!.Invoke(recorder, predicate)!;
+            if (change == "filtered") { Assert.False(matched); return; }
+            Assert.True(matched);
+            mask = (uint)predicate[3]!;
+        }
+        object?[] args = [current, mask];
+        restore.Invoke(recorder, args);
+        current = (DrawState)args[0]!;
+        Assert.Equal(found.Colors[0].Resolution.Request.Description.Metadata.DccClearWord, current.Colors[0].Resolution.Request.Description.Metadata.DccClearWord);
+        Assert.Same(found.Colors[0].Resolution.Request.TraceTextureDescriptor, current.Colors[0].Resolution.Request.TraceTextureDescriptor);
+        Assert.Equal(found.Colors[0].Resolution.BaseMipLevel, current.Colors[0].Resolution.BaseMipLevel);
+        Assert.Equal(found.Depth.Target.Target.Width, current.Depth.Target.Target.Width);
+        Assert.Equal(0.75f, current.Depth.Target.State.DepthMaxBounds);
+        Assert.Equal(found.Colors[0].Image, current.Colors[0].Image);
+        Assert.Equal(found.Depth.Image, current.Depth.Image);
+        Assert.Equal(["bind_target 12", "bind_target 14"], _host.Calls);
+    }
+
+    [Fact]
+    public void LayoutWitnessRespectsScopeSlotAndTheOriginalRequestedAttachment()
+    {
+        var recorder = new RenderRecorder(_host, _pipelines, strictDrawResources: false);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        if (!(bool)typeof(RenderRecorder).GetField("InPlaceByTargets", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!) return;
+        var original = DrawState.Create();
+        original.Targets = new TargetLayoutStamp(new object(), 1);
+        original.ColorCount = 1;
+        original.Colors[0].Slot = 2;
+        var found = original;
+        found.Colors[0].Resolution = found.Colors[0].Resolution with { Extent = new(64, 32) };
+        typeof(RenderRecorder).GetMethod("NoteFoundTargets", flags)!.Invoke(recorder, [original, found]);
+        var kept = typeof(RenderRecorder).GetField("_inPlace", flags)!.GetValue(recorder)!;
+        var token = new DrawScopeToken(1, 2, 3);
+        kept.GetType().GetField("Valid")!.SetValue(kept, true);
+        kept.GetType().GetField("PixelActive")!.SetValue(kept, original.PixelActive);
+        kept.GetType().GetField("Token")!.SetValue(kept, token);
+        var match = typeof(RenderRecorder).GetMethod("RepeatsPreviousTargets", flags)!;
+        bool Repeats(DrawState draw, DrawScopeToken scope) => (bool)match.Invoke(recorder, [new ResolvedDraw(), draw, scope, 0u])!;
+        Assert.True(Repeats(original, token));
+        Assert.False(Repeats(original, token with { Metadata = 4 }));
+        var current = original;
+        current.Colors[0].Slot = 3;
+        Assert.False(Repeats(current, token));
+        current = original;
+        current.Targets = current.Targets.Next();
+        Assert.True(Repeats(current, token));
+        current.Colors[0].Resolution = found.Colors[0].Resolution;
+        Assert.False(Repeats(current, token));
+        var nonreflexive = original.Colors[0].Resolution.Request;
+        nonreflexive.View = nonreflexive.View with { MinLod = float.NaN };
+        original.Colors[0].Resolution = original.Colors[0].Resolution with { Request = nonreflexive };
+        typeof(RenderRecorder).GetMethod("NoteFoundTargets", flags)!.Invoke(recorder, [original, original]);
+        Assert.False(Repeats(original, token));
     }
 
     private uint TargetLayoutVersion() =>

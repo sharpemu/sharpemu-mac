@@ -455,7 +455,8 @@ public sealed class VideoOutExtendedExportsTests : IDisposable
 
             Assert.Equal(0, Call(VideoOutExports.VideoOutClearFlipMaster, (ulong)_handle));
             Assert.Equal(0, VideoOutExports.GetFlipMasterForTests(_handle));
-            Assert.Equal(0, Call(VideoOutExports.VideoOutClearFlipMaster, (ulong)_handle));
+            // Nothing left to clear (upstream's MainPortHasNoFlipMaster).
+            Assert.Equal(UnsupportedOperation, Call(VideoOutExports.VideoOutClearFlipMaster, (ulong)_handle));
             Assert.Equal(InvalidHandle, Call(VideoOutExports.VideoOutClearFlipMaster, NeverOpenedHandle));
 
             // Closing the master dissolves the remaining link.

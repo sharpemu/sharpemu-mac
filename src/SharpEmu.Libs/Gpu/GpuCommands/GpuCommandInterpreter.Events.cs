@@ -8,6 +8,9 @@ namespace SharpEmu.Libs.Gpu.GpuCommands;
 
 public sealed partial class GpuCommandInterpreter
 {
+    private PacketCursorStack? _displayWaitExecution;
+    private ulong _displayWaitAddress;
+    private ulong _displayWaitOrder;
     private const uint MarkerMagic = 0x6875_0000u;
 
     private static bool MarkerHasSideEffect(uint markerId) =>
@@ -98,6 +101,33 @@ public sealed partial class GpuCommandInterpreter
     internal uint ReleaseMemoryNativePacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {
         RequireHeader(packet, PacketHeader.Make(8, PacketOpcode.ReleaseMemory));
+        if ((payload[6] & 0xffffff00) == 0x08000000 && payload[0] == 0x06200504 &&
+            payload[1] is 0x02010000 or 0x42010000)
+        {
+            var id = VideoOut.VideoOutBackendServices.FindAgcFlip(payload[6], Address(payload[2], payload[3]));
+            if (id != 0 && !TryReserveFlipSlot()) return 7;
+            if (id == 0 || !VideoOut.VideoOutBackendServices.ReleaseAgcFlip(id, out var flip))
+            {
+                ReleaseMemoryFromNativeFields(payload);
+                return 7;
+            }
+
+            IndirectArguments?.Clear();
+            try
+            {
+                _host.PrepareRecordedGpuFlip(QueueId, flip.Handle, flip.Index, id, flip.Mode, flip.Arg);
+                var completion = new EndOfPipeWrite(EndOfPipeWriteKind.Flip, SubmitId, FlipHandle: flip.Handle,
+                    FlipIndex: flip.Index, FlipMode: flip.Mode, FlipArgument: flip.Arg, FlipRequestId: id);
+                if (!_host.TryDeferEndOfPipe(QueueId, completion)) RecordHostEndOfPipe(completion);
+                _host.Flush();
+            }
+            catch
+            {
+                VideoOut.VideoOutBackendServices.CancelFlip(id);
+                throw;
+            }
+            return 7;
+        }
         ReleaseMemoryFromNativeFields(payload);
         return 7;
     }
@@ -194,6 +224,7 @@ public sealed partial class GpuCommandInterpreter
     // ordered, which is never weaker.
     internal void AcquireMemory(uint coherControl, uint gcrControl)
     {
+        IndirectArguments?.Clear();
         var unknown = gcrControl & ~AcquireGcrKnownMask;
         if (unknown != 0 && Interlocked.Increment(ref _unknownAcquireGcrWarnings) <= 16)
         {
@@ -281,6 +312,26 @@ public sealed partial class GpuCommandInterpreter
         var customCode = packet.CustomCode;
         if (customCode == PacketCustomCode.Zero)
         {
+            if (packet.Length == 17 && payload[0] == VideoOut.VideoOutExports.WaitFlipPadMagic)
+            {
+                // A display wait ends the indirect-argument window, as WaitForFlip does.
+                IndirectArguments?.Clear();
+                // It orders the queue's earlier work too, so the next dispatch does not run beside the one before it
+                // (DispatchOverlap.Keeps passes every plain NOP; this one is told apart by its payload).
+                _dispatchMayOverlap = false;
+                // Retried waits keep the GPU release order from their first visit.
+                if (_displayWaitExecution != _execution || _displayWaitAddress != packet.PacketAddress)
+                {
+                    _displayWaitExecution = _execution;
+                    _displayWaitAddress = packet.PacketAddress;
+                    _displayWaitOrder = VideoOut.VideoOutBackendServices.CurrentEopOrder;
+                }
+                _host.Flush();
+                if (VideoOut.VideoOutBackendServices.IsAgcBufferSafe((int)payload[1], (int)payload[2],
+                    Address(payload[3], payload[4]), _displayWaitOrder)) _displayWaitAddress = 0;
+                else Suspend();
+                return packet.Length - 1;
+            }
             if ((payload[0] & 0xFFFF_0000u) == MarkerMagic)
             {
                 return MarkerPacket(packet, payload);
@@ -424,6 +475,9 @@ public sealed partial class GpuCommandInterpreter
     internal uint PfpSyncMePacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {
         RequireHeader(packet, PacketHeader.Make(2, PacketOpcode.PfpSyncMe));
+        // The prefetch parser waits for the micro engine, so later indirect operands are fetched after every earlier
+        // packet: this ends the indirect-argument window.
+        IndirectArguments?.Clear();
         return 1;
     }
 }

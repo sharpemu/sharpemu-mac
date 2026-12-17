@@ -13,7 +13,6 @@ namespace SharpEmu.Libs.VideoOut;
 // master links, and the colour and buffer-attribute helpers without a size argument.
 public static partial class VideoOutExports
 {
-    private const int OrbisVideoOutErrorUnsupportedOperation = unchecked((int)0x8029001C);
     // 0x80291000 | ENOMEM, as kytyps5's errno table names it.
     private const int OrbisVideoOutErrorNoMemory = unchecked((int)0x8029100C);
     private const int VideoOutResolutionStatusSize = 0x30;
@@ -385,8 +384,9 @@ public static partial class VideoOutExports
     }
 
     // int sceVideoOutClearFlipMaster(int slaveHandle). Neither reference establishes the
-    // signature; it is taken as the slave handle sceVideoOutSetFlipMaster linked. Clearing a
-    // port without a link succeeds, as deleting an absent event does.
+    // signature; it is taken as the slave handle sceVideoOutSetFlipMaster linked. A port with
+    // no link has no flip master to clear: UNSUPPORTED_OPERATION, as upstream answers for a
+    // main port (3b5896ee4); an unknown handle is INVALID_HANDLE.
     [SysAbiExport(
         Nid = "T0ynQY3mH-0",
         ExportName = "sceVideoOutClearFlipMaster",
@@ -402,10 +402,12 @@ public static partial class VideoOutExports
                 return OrbisVideoOutErrorInvalidHandle;
             }
 
-            if (_portExtendedState.TryGetValue(slave, out var state))
+            if (GetFlipMasterLocked(slave) == 0)
             {
-                state.FlipMasterHandle = 0;
+                return OrbisVideoOutErrorUnsupportedOperation;
             }
+
+            GetExtendedStateLocked(slave).FlipMasterHandle = 0;
         }
 
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
@@ -503,9 +505,19 @@ public static partial class VideoOutExports
         }
 
         bool lastRegistration;
+        List<KernelEventQueueCompatExports.DisplayEventSubscription> subscriptions = [];
         lock (_stateGate)
         {
-            if (selectEvents(port).RemoveAll(registration => registration.Equeue == equeue) == 0)
+            var events = selectEvents(port);
+            foreach (var registration in events)
+            {
+                if (registration.Equeue == equeue && registration.Subscription is { } subscription)
+                {
+                    subscriptions.Add(subscription);
+                }
+            }
+
+            if (events.RemoveAll(registration => registration.Equeue == equeue) == 0)
             {
                 return (int)OrbisGen2Result.ORBIS_GEN2_OK;
             }
@@ -514,6 +526,13 @@ public static partial class VideoOutExports
             // still feeds stays queued.
             lastRegistration = !_ports.Values.Any(other =>
                 selectEvents(other).Exists(registration => registration.Equeue == equeue));
+        }
+
+        // An occurrence this registration raised is withdrawn even while another port still
+        // feeds the slot (upstream #1210); an occurrence another port raised stays.
+        foreach (var subscription in subscriptions)
+        {
+            KernelEventQueueCompatExports.CancelDisplayEvent(equeue, ident, OrbisKernelEventFilterVideoOut, subscription);
         }
 
         if (lastRegistration)

@@ -199,9 +199,8 @@ public sealed class ResourceMaterializationExactComparisonTests
         }
         for (var warmup = 0; warmup < 20; warmup++) Assert.True(draws.Run(final));
         Assert.True(draws.Compares > 0);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var result = draws.Run(final);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var result = true;
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() => result &= draws.Run(final));
         Assert.True(result);
         Assert.Equal(0, allocated);
 

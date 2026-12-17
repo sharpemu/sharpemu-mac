@@ -38,6 +38,7 @@ public static class DescriptorConstants
     public const uint IdentityDestinationSelect = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     public const uint IdentityImageSwizzle = 0xFAC;
     public const uint InvalidFormat = 0;
+    public const uint IndirectMapPointer = 1u << 31;
     public const uint NoIndex = uint.MaxValue;
 }
 
@@ -60,6 +61,7 @@ public sealed class BufferResource
     // A load or a store through the buffer that is not an atomic: without one, every access is an atomic.
     public bool PlainAccess { get; set; }
     public bool Formatted { get; set; }
+    public int FormatSlot { get; set; } = -1;
     public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
 
@@ -84,10 +86,21 @@ public sealed class ImageResource
     // An image atomic on 64-bit texels (DMASK 0x3, or 0xF for a compare-swap pair), such
     // as a visibility buffer packing depth and an ID into one 32_32_UINT texel.
     public bool Atomic64 { get; set; }
+    // A float min, max or compare-swap atomic, which compares the texel as a float.
+    public bool FloatAtomic { get; set; }
+    // Read by an IMAGE_GATHER4 instruction (diagnostic: the hardware gathers 2D, cube and 2D-array images only).
+    public bool Gather { get; set; }
     public bool DepthCompare { get; set; }
+    // A PCK load reads the image: its descriptor's 9-bit format (RawFormat) is part of the specialization, so the
+    // emitter can turn the converted texel back into the raw component bits.
+    public bool RawLoad { get; set; }
+    public uint RawFormat { get; set; }
     // Guest compare function (0..7) evaluated in the shader for a depth-compare
     // image whose format has no Vulkan depth equivalent; -1 when not emulated.
     public int EmulatedCompareFunction { get; set; } = -1;
+    // The two sampled views of a direct compare use the same guest T#.
+    public int ColorCompareView { get; set; } = -1;
+    public int NativeCompareView { get; set; } = -1;
     public bool Cube { get; set; }
     // Every access is a DIM_CUBE instruction: a table candidate that is not a cube cannot be read.
     public bool CubeAccess { get; set; }
@@ -240,6 +253,10 @@ public sealed class ShaderResourceInfo
     // Some image access reads its image or sampler from a bindless heap through descriptor set 1.
     public bool UsesBindlessHeap { get; set; }
 
+    // The host indexes sampled image arrays with a non-uniform index, so an access over several candidate
+    // descriptors of one class can pick its element at run time instead of one case per candidate.
+    public bool NonUniformImageIndexing { get; set; }
+
     // The heap views of those accesses (ShaderResourcePlan.HeapRecordSources); the layout carries where each one's
     // elements are as shader data (BindingLayout.HeapViewsDword).
     public uint HeapViewCount { get; set; }
@@ -280,6 +297,7 @@ public sealed class ShaderResourceInfo
         UsesDeviceAddresses = UsesDeviceAddresses,
         WritesDeviceAddresses = WritesDeviceAddresses,
         UsesBindlessHeap = UsesBindlessHeap,
+        NonUniformImageIndexing = NonUniformImageIndexing,
         HeapViewCount = HeapViewCount,
         UsesCallRecords = UsesCallRecords,
         UsesCallMarks = UsesCallMarks,

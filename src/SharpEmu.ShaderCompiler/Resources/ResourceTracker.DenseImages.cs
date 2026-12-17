@@ -61,7 +61,7 @@ public sealed partial class ResourceTracker
 
         for (var dword = 0; dword < 8; dword++)
         {
-            var read = handle.Operands[dword];
+            var read = Invariant(handle.Operands[dword]);
             if (read.Kind != readKind || read.MemoryIndex < 0 ||
                 read.MemoryIndex >= _plan.Memory.Count || !MemoryIndexBelongsTo(read.MemoryIndex, read))
                 return false;
@@ -183,11 +183,13 @@ public sealed partial class ResourceTracker
         // A V#-described table needs no proven key bound: the scalar buffer load is range checked
         // against the V#'s size, so the host enumerates exactly the entries it reaches and a key
         // past them reads the null descriptor the hardware returns.
-        var bound = DenseKeyBound(key);
+        var loadBlock = _graph.ControlFlow.BlockOf(_plan.Memory[reads[0].MemoryIndex].Pc);
+        var bound = DenseKeyBound(key, loadBlock);
         WaveIndexedImageSelector? waveIndexed = null;
+        ScalarValue? samplerHeapHandle = null;
         if (!bufferHeap)
         {
-            bound = BoundBySamplerLoads(bound, heapHandle, tableOffset);
+            bound = BoundBySamplerLoads(bound, heapHandle, tableOffset, out samplerHeapHandle);
             waveIndexed = TryCreateWaveIndexedImageSelector(key, reads);
             if (bound == 0 && waveIndexed is null)
             {
@@ -195,18 +197,26 @@ public sealed partial class ResourceTracker
             }
         }
 
-        // The value graph merges a register's live ranges at joins, so a descriptor dword whose register a
-        // waterfall loop reuses as a lane mask on another path seems to feed that mask; the walk of the
-        // register along the control flow settles whether anything but an image reads what was loaded.
+        // Accesses after a loop's inner branches name the same descriptor through invariant phis, so each gets a handle
+        // of its own over the same reads; those handles are the reads' other users. The value graph also merges a
+        // register's live ranges at joins, so a descriptor dword whose register a waterfall loop reuses as a lane mask
+        // on another path seems to feed that mask; the walk of the register along the control flow settles whether
+        // anything but an image reads what was loaded.
+        var users = DenseSiblingHandles(handle, reads);
         foreach (var read in reads)
-            if (!UsesOnly(read, [handle]) && !HasOnlyImageConsumers(_plan.Memory[read.MemoryIndex], handle))
+            if (!UsesOnly(read, users) && !HasOnlyImageConsumers(_plan.Memory[read.MemoryIndex], handle))
                 return false;
 
+        // A table read inside a loop names its base through loop phis; the sampler loads before the loop name the
+        // same user data directly, and a source is made from that handle.
+        var sourceHandle = samplerHeapHandle is not null && heapHandle.Operands.Any(static operand => operand.Kind == ScalarValueKind.Phi)
+            ? samplerHeapHandle
+            : heapHandle;
         uint heapSourceIndex;
         DescriptorSource heapSource;
         if (bufferHeap
                 ? !MakeRuntimeBufferSource(heapHandle, pc, out heapSourceIndex, out heapSource)
-                : !MakeRuntimeAddressSource(heapHandle, pc, out heapSourceIndex, out heapSource))
+                : !MakeRuntimeAddressSource(sourceHandle, pc, out heapSourceIndex, out heapSource))
             return false;
 
         // The table's handle words lead; the key fills the rest so tables differing only in key stay distinct.
@@ -254,8 +264,31 @@ public sealed partial class ResourceTracker
         return true;
     }
 
-    private uint BoundBySamplerLoads(uint bound, ScalarValue heapHandle, uint tableOffset)
+    private List<ScalarValue> DenseSiblingHandles(ScalarValue handle, ScalarValue[] reads)
     {
+        List<ScalarValue> users = [handle];
+        foreach (var access in _plan.Accesses)
+        {
+            if (access?.Handle is not { Kind: ScalarValueKind.ImageHandle } other || other.Operands.Length != reads.Length ||
+                users.Any(user => ReferenceEquals(user, other)))
+                continue;
+
+            var same = true;
+            for (var dword = 0; dword < reads.Length && same; dword++)
+                same = ReferenceEquals(Invariant(other.Operands[dword]), reads[dword]);
+            if (same)
+                users.Add(other);
+        }
+
+        return users;
+    }
+
+    // Samplers the program loads at constant offsets past the table tighten a bound the key has proven. A key with no
+    // bound of its own (one a waterfall loop reads from a lane-varying value) stays unbounded: where the samplers sit says
+    // nothing about which entries the shader reads, so no dense table is planned for it.
+    private uint BoundBySamplerLoads(uint bound, ScalarValue heapHandle, uint tableOffset, out ScalarValue? samplerHeapHandle)
+    {
+        samplerHeapHandle = null;
         foreach (var access in _plan.Accesses)
         {
             if (access?.SamplerHandle is not { } sampler)
@@ -267,22 +300,30 @@ public sealed partial class ResourceTracker
                 if (word.Kind == ScalarValueKind.ResourceTableWord && word.Payload < (ulong)_plan.TableReads.Count)
                     word = _plan.TableReads[(int)word.Payload].Value;
                 if (word.Kind != ScalarValueKind.ScalarAddressWord || word.MemoryIndex < 0 || word.MemoryIndex >= _plan.Memory.Count ||
-                    !word.Operands[1].IsConstant || !_graph.Equivalent(word.Operands[0], heapHandle))
+                    !word.Operands[1].IsConstant || !SameAddressHandle(word.Operands[0], heapHandle))
                     continue;
 
                 var offset = (ulong)word.Operands[1].ConstantU32 + _plan.Memory[word.MemoryIndex].Offset;
                 if (offset > tableOffset)
-                    bound = (uint)Math.Min(bound, (offset - tableOffset) >> (int)DenseIndirectImageShift);
+                {
+                    var samplerBound = (uint)Math.Min(MaxDenseIndirectImageEntries, (offset - tableOffset) >> (int)DenseIndirectImageShift);
+                    if (bound != 0)
+                    {
+                        bound = Math.Min(bound, samplerBound);
+                    }
+
+                    samplerHeapHandle ??= word.Operands[0];
+                }
             }
         }
 
         return bound;
     }
 
-    private uint DenseKeyBound(ScalarValue key)
+    private uint DenseKeyBound(ScalarValue key, int loadBlock)
     {
         if (key.Kind == ScalarValueKind.Operation && key.Operation == ScalarOperation.FindLowestBit32 &&
-            _graph.HasNonZeroBitScanInput(key))
+            _graph.ExcludesNoBitScanResult(key, loadBlock))
             return 32;
 
         if (!_uses.TryGetValue(key, out var uses))
@@ -668,5 +709,24 @@ public sealed partial class ResourceTracker
 
         constant = 0;
         return false;
+    }
+
+    // Two address handles name the same base when their words are equivalent once loop-invariant phis are resolved.
+    private bool SameAddressHandle(ScalarValue left, ScalarValue right)
+    {
+        if (_graph.Equivalent(left, right))
+            return true;
+        if (left.Kind != ScalarValueKind.AddressHandle || right.Kind != ScalarValueKind.AddressHandle ||
+            left.Operands.Length != right.Operands.Length)
+            return false;
+        for (var index = 0; index < left.Operands.Length; index++)
+        {
+            var leftWord = ScalarValueEquivalence.ResolveInvariantPhi(_plan.Memory, left.Operands[index]);
+            var rightWord = ScalarValueEquivalence.ResolveInvariantPhi(_plan.Memory, right.Operands[index]);
+            if (leftWord is null || rightWord is null || !_graph.Equivalent(leftWord, rightWord))
+                return false;
+        }
+
+        return true;
     }
 }

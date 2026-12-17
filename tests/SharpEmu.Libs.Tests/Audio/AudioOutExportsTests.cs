@@ -578,6 +578,23 @@ public sealed class AudioOutExportsTests : IDisposable
     }
 
     [Fact]
+    public void PadMixLevelScalesControllerSamples()
+    {
+        var controller = new RecordingAudioStream();
+        AudioOutExports.SetControllerFactoryForTests(_ => controller);
+        var handle = Open(type: 4, bufferLength: 1);
+        _ctx[CpuRegister.Rdi] = (ulong)handle;
+        _ctx[CpuRegister.Rsi] = 16384;
+        Assert.Equal(0, AudioOutExports.AudioOutSetMixLevelPadSpk(_ctx));
+        Assert.True(_memory.TryWrite(FirstSourceAddress, new byte[] { 0, 64, 0, 192 }));
+        // The fork's sceAudioOutOutput returns the frames it accepted (one here), where upstream returns 0.
+        Assert.Equal(1, SubmitSingle(handle, FirstSourceAddress));
+        var submitted = Assert.Single(controller.Submissions);
+        Assert.Equal(new float[] { 0.25f, -0.25f, 0, 0 },
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(submitted.AsSpan()).ToArray());
+    }
+
+    [Fact]
     public void ControllerPortsWithoutAControllerStaySilent()
     {
         // Without a controller output a vibration port falls back to PadHaptics, never to the speakers.

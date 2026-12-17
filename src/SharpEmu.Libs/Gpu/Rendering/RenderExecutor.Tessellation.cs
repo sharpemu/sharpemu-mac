@@ -69,6 +69,7 @@ public sealed partial class RenderExecutor
         record.TessellationIndexSize = indexSize;
         record.TessellationVertexOffset = vertexOffset;
         record.WritesMemory = true;
+        record.WritesGuestMemory = true;
         Record(record);
     }
 }

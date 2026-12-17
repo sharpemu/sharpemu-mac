@@ -15,7 +15,7 @@ namespace SharpEmu.Gpu.Vulkan;
 internal static class VulkanLoaderEnvironment
 {
     private static readonly string[] Names =
-        ["VK_LOADER_DEBUG", "VK_LOADER_LAYERS_DISABLE", "VK_LOADER_LAYERS_ALLOW"];
+        ["VK_LOADER_LAYERS_DISABLE", "VK_LOADER_LAYERS_ALLOW"];
 
     /// <summary>Returns the variables it set, or an empty list when the opt-in is absent.</summary>
     public static IReadOnlyList<string> Apply()
@@ -28,7 +28,6 @@ internal static class VulkanLoaderEnvironment
             return [];
         }
 
-        Environment.SetEnvironmentVariable("VK_LOADER_DEBUG", "error,warn,layer");
         Environment.SetEnvironmentVariable("VK_LOADER_LAYERS_DISABLE", "~implicit~");
         Environment.SetEnvironmentVariable("VK_LOADER_LAYERS_ALLOW", "*RENDERDOC*");
         return Names;

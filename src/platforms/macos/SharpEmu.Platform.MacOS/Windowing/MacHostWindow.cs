@@ -10,6 +10,8 @@ using SharpEmu.Libs.VideoOut;
 using SharpEmu.Libs.VideoOut.Overlay;
 using SharpEmu.Platform.MacOS.Input;
 
+using SharpEmu.Libs.SystemUi;
+
 namespace SharpEmu.Platform.MacOS.Windowing;
 
 /// <summary>
@@ -73,6 +75,10 @@ public sealed class MacHostWindow : IMetalHostWindow
     private const nuint EventScrollWheel = 22;
     private const nuint EventKeyDown = 10;
     private const nuint EventKeyUp = 11;
+    private const nuint EventFlagsChanged = 12;
+    private const nuint EventOtherMouseDown = 25;
+    private const nuint EventOtherMouseUp = 26;
+    private const nuint EventOtherMouseDragged = 27;
 
     // NSEventModifierFlags
     private const nuint ModifierShift = 1 << 17;
@@ -88,6 +94,13 @@ public sealed class MacHostWindow : IMetalHostWindow
     private readonly Action? _toggleBackendHud;
     private readonly nint _defaultRunLoopMode;
     private readonly MacGameControllerGamepad _gamepad = new();
+    private readonly MouseCaptureController _mouseCapture;
+    // Each Caps Lock toggle is a press held for about two frames at 30 fps, then released by the window's pass.
+    private readonly MacCapsLockPulse _capsLock = new(Stopwatch.Frequency / 15);
+    private nint _processInfo;
+    private double _eventUptime;
+    private long _eventTicks;
+    private double _heldSinceUptime = double.PositiveInfinity;
 
     private nint _application;
     private nint _window;
@@ -98,7 +111,8 @@ public sealed class MacHostWindow : IMetalHostWindow
     private int _closeRequested;
     private bool _closedByUser;
     private bool _fullscreen;
-    private bool _focused = true;
+    private readonly MacWindowActivation _activation = MacWindowActivation.FromEnvironment();
+    private bool _focused;
     private bool _cursorVisible = true;
     private long _cursorHideDeadline;
     private bool _surfaceRestorePending = true;
@@ -119,6 +133,9 @@ public sealed class MacHostWindow : IMetalHostWindow
         _options = options.Normalize();
         _toggleBackendHud = toggleBackendHud;
         _baseTitle = title;
+        _focused = _activation.StartsFocused;
+        // Immersive keyboard and mouse (upstream #1244): the window holds the cursor while the game side wants it.
+        _mouseCapture = new MouseCaptureController(HoldCursor, FreeCursor, captured => InputWindow.Sink.SetCaptured(captured));
 
         NativeLibrary.Load(MacObjC.AppKitFramework);
         NativeLibrary.Load(MacObjC.QuartzCoreFramework);
@@ -131,13 +148,18 @@ public sealed class MacHostWindow : IMetalHostWindow
             CreateWindow();
             PublishScreenRefreshRate(force: true);
             PerfOverlay.Configure(_options);
-            ApplyConfiguredMode(_options.WindowMode);
+            // The pause menu and screenshots (upstream #1212): in the guest process under the split, here otherwise.
+            SystemUiWindow.Attach(ToggleFullscreen, () => _fullscreen);
+            SystemUiWindow.SetHostDisplayScale((float)ContentsScale);
+            ApplyConfiguredMode(_activation.OpeningMode(_options.WindowMode));
             HostWindowInput.Connect(_gamepad);
+            // The launch's mouse settings (in the guest process under the split, here otherwise).
+            InputWindow.Sink.Attach();
             _gamepad.Poll();
             Console.Error.WriteLine(
                 $"[LOADER][INFO] AppKit window ready: mode={_options.WindowMode} " +
                 $"size={_options.Width}x{_options.Height} display={_options.DisplayIndex} " +
-                $"scale={_contentsScale:F2}");
+                $"scale={_contentsScale:F2} background={(_activation.Background ? 1 : 0)}");
         }
         finally
         {
@@ -234,8 +256,12 @@ public sealed class MacHostWindow : IMetalHostWindow
                         break;
                     }
 
+                    UpdateMouseCapture();
+                    ReleaseCapsLockWhenDue();
                     UpdateCursorAutoHide();
                     _gamepad.Poll();
+                    SystemUiWindow.Poll(Stopwatch.GetTimestamp());
+                    InputWindow.Sink.Poll(Stopwatch.GetTimestamp());
                 }
                 finally
                 {
@@ -257,6 +283,8 @@ public sealed class MacHostWindow : IMetalHostWindow
         }
         finally
         {
+            // The cursor is never left held behind a closing window.
+            _mouseCapture.Close();
             closing();
         }
     }
@@ -272,7 +300,10 @@ public sealed class MacHostWindow : IMetalHostWindow
         var pool = MacObjC.objc_autoreleasePoolPush();
         try
         {
+            // The menu closes with its window: the guest's pause and clock hold end here, not after the process.
+            SystemUiWindow.Detach();
             PerfOverlay.Shutdown();
+            _mouseCapture.Close();
             SetCursorVisible(true);
             HostWindowInput.Disconnect();
             _gamepad.Dispose();
@@ -312,7 +343,11 @@ public sealed class MacHostWindow : IMetalHostWindow
         BuildMenuBar();
         // finishLaunching rather than run: the loop below owns event dispatch.
         MacObjC.SendVoid(_application, MacObjC.Selector("finishLaunching"));
-        MacObjC.SendVoidBool(_application, MacObjC.Selector("activateIgnoringOtherApps:"), true);
+        // SHARPEMU_WINDOW_BACKGROUND=1: an automated run never takes the frontmost app from the person using the Mac.
+        if (_activation.ActivatesApplication)
+        {
+            MacObjC.SendVoidBool(_application, MacObjC.Selector("activateIgnoringOtherApps:"), true);
+        }
         _distantPast = MacObjC.Send(
             MacObjC.Send(MacObjC.Class("NSDate"), MacObjC.Selector("distantPast")),
             MacObjC.Selector("retain"));
@@ -461,7 +496,12 @@ public sealed class MacHostWindow : IMetalHostWindow
         MacObjC.SendVoidBool(_view, MacObjC.Selector("setWantsLayer:"), true);
         MacObjC.SendVoid(_window, MacObjC.Selector("setContentView:"), _view);
         MacObjC.SendVoid(_window, MacObjC.Selector("makeFirstResponder:"), _view);
-        MacObjC.SendVoid(_window, MacObjC.Selector("makeKeyAndOrderFront:"), 0);
+        // In background mode the window is still ordered in (visible, so it presents and SyncWindowState does not read
+        // it as closed) but behind every other window and never key.
+        MacObjC.SendVoid(
+            _window,
+            MacObjC.Selector(_activation.OrdersFrontAsKey ? "makeKeyAndOrderFront:" : "orderBack:"),
+            0);
         SyncLayerGeometry(force: true);
     }
 
@@ -554,7 +594,7 @@ public sealed class MacHostWindow : IMetalHostWindow
         {
             _focused = focused;
             UpdateCursorVisibility();
-            HostWindowInput.SetFocused(focused);
+            MacFocusInput.Changed(focused, focused ? MacModifierKeys.CurrentFlags() : 0);
         }
 
         var nativeFullscreen = (MacObjC.SendUInt(_window, MacObjC.Selector("styleMask")) & StyleFullScreen) != 0;
@@ -646,6 +686,12 @@ public sealed class MacHostWindow : IMetalHostWindow
         }
 
         _layerSize = bounds.Size;
+        if (scale != _contentsScale)
+        {
+            // Banners and the menu's hints are sized by the screen's backing scale (OverlayStyle.HostDisplayScale).
+            SystemUiWindow.SetHostDisplayScale((float)scale);
+        }
+
         _contentsScale = scale;
         MacObjC.SendVoidRect(_metalLayer, MacObjC.Selector("setFrame:"), bounds);
         MacObjC.SendVoidDouble(_metalLayer, MacObjC.Selector("setContentsScale:"), scale);
@@ -667,6 +713,9 @@ public sealed class MacHostWindow : IMetalHostWindow
             return;
         }
 
+        // One sample of both clocks per pump: event times convert against it (MacEventClock).
+        _eventTicks = Stopwatch.GetTimestamp();
+        _eventUptime = SystemUptime();
         while (true)
         {
             var nsEvent = MacObjC.SendNextEvent(
@@ -697,19 +746,36 @@ public sealed class MacHostWindow : IMetalHostWindow
     private bool HandleEvent(nint nsEvent)
     {
         var type = MacObjC.SendUInt(nsEvent, MacObjC.Selector("type"));
+        if (_mouseCapture.Captured && HandleHeldPointer(nsEvent, type))
+        {
+            return true;
+        }
+
         switch (type)
         {
             case EventKeyDown:
             case EventKeyUp:
                 return HandleKeyEvent(nsEvent, type == EventKeyDown);
+            case EventFlagsChanged:
+                HandleFlagsChanged(nsEvent);
+                // AppKit keeps its own modifier state for the menu bar.
+                return false;
             case EventMouseMoved:
             case EventLeftMouseDragged:
             case EventRightMouseDragged:
                 ShowCursorTemporarily();
+                PointAtSystemMenu(nsEvent, SystemMenuPointer.Move);
                 return ForwardPointer(nsEvent, OverlayPointerKind.Move,
                     type == EventRightMouseDragged ? OverlayMouseButton.Right : OverlayMouseButton.Left);
             case EventLeftMouseDown:
                 ShowCursorTemporarily();
+                // While the system menu is open it takes the clicks (no double-click fullscreen), unless the
+                // performance overlay is being edited.
+                if (!PerfOverlay.WantsPointer && PointAtSystemMenu(nsEvent, SystemMenuPointer.Click))
+                {
+                    return true;
+                }
+
                 // The overlay's widgets take clicks first; a double-click elsewhere toggles fullscreen.
                 if (ForwardPointer(nsEvent, OverlayPointerKind.Down, OverlayMouseButton.Left))
                 {
@@ -731,7 +797,16 @@ public sealed class MacHostWindow : IMetalHostWindow
             case EventRightMouseUp:
                 return ForwardPointer(nsEvent, OverlayPointerKind.Up, OverlayMouseButton.Right);
             case EventScrollWheel:
+            {
+                var delta = MacObjC.SendDouble(nsEvent, MacObjC.Selector("scrollingDeltaY"));
+                if (delta != 0 && !PerfOverlay.WantsPointer &&
+                    PointAtSystemMenu(nsEvent, delta > 0 ? SystemMenuPointer.WheelUp : SystemMenuPointer.WheelDown))
+                {
+                    return true;
+                }
+
                 return ForwardPointer(nsEvent, OverlayPointerKind.Scroll, OverlayMouseButton.None);
+            }
             case EventMouseExited:
                 PerfOverlay.HandlePointer(new OverlayPointerEvent(OverlayPointerKind.Leave, -1, -1, OverlayMouseButton.None));
                 return false;
@@ -748,6 +823,24 @@ public sealed class MacHostWindow : IMetalHostWindow
         var repeat = down && MacObjC.SendBool(nsEvent, MacObjC.Selector("isARepeat"));
         if (down && !repeat)
         {
+            // The system UI keys (one definition, SystemUiKeys: the menu on F6, screenshots on F5, the GPU capture on
+            // F12); their releases stay here too.
+            switch (MacSystemUiKeys.Route(keyCode, command))
+            {
+                case MacSystemUiKeyAction.ToggleMenu:
+                    SystemUiWindow.ToggleMenu();
+                    _overlayKeysDown.Add(keyCode);
+                    return true;
+                case MacSystemUiKeyAction.Screenshot:
+                    SystemUiWindow.TakeScreenshot(ScreenshotTrigger.Keyboard);
+                    _overlayKeysDown.Add(keyCode);
+                    return true;
+                case MacSystemUiKeyAction.GpuCapture:
+                    PresenterFrameCapture.RequestGpuCapture();
+                    _overlayKeysDown.Add(keyCode);
+                    return true;
+            }
+
             switch (keyCode)
             {
                 case MacVirtualKeyCode.Q when command:
@@ -829,6 +922,152 @@ public sealed class MacHostWindow : IMetalHostWindow
 
     private readonly HashSet<ushort> _overlayKeysDown = [];
 
+    // Shift, Control, Option, Command and Caps Lock arrive only as flags-changed events (MacModifierKeys).
+    private void HandleFlagsChanged(nint nsEvent)
+    {
+        var keyCode = MacObjC.SendUShort(nsEvent, MacObjC.Selector("keyCode"));
+        if (MacModifierKeys.IsCapsLock(keyCode))
+        {
+            if (_capsLock.Toggle(Stopwatch.GetTimestamp()) && MacKeyMap.TryMapVirtualKey(keyCode, out var capsKey))
+            {
+                HostWindowInput.SetKey(capsKey, true);
+            }
+
+            return;
+        }
+
+        MacInputEvents.ReadModifier(nsEvent, out _, out var modifierFlags);
+        MacFocusInput.ModifierChanged(keyCode, modifierFlags);
+    }
+
+    private void ReleaseCapsLockWhenDue()
+    {
+        if (_capsLock.ReleaseDue(Stopwatch.GetTimestamp()) &&
+            MacKeyMap.TryMapVirtualKey(MacVirtualKeyCode.CapsLock, out var capsKey))
+        {
+            HostWindowInput.SetKey(capsKey, false);
+        }
+    }
+
+    // ---- Immersive keyboard and mouse ----
+
+    // Upstream's UpdateMouseCapture: held while the game side wants it (immersive mouse on, no system menu or dialog
+    // taking input) and the window has focus; here also never under the open menu or the overlay's edit mode, which
+    // need the cursor in this window.
+    private void UpdateMouseCapture()
+    {
+        var allowed = MacPointerRouting.CaptureAllowed(
+            InputWindow.Sink.GameWantsCapture, SystemUiWindow.IsMenuOpen, PerfOverlay.Editing);
+        _mouseCapture.Update(allowed, _focused);
+    }
+
+    // While the cursor is held every pointer event belongs to the game: motion is mouse look, buttons are guest keys
+    // (upstream's HandleMouseButton), the wheel is dropped as upstream drops it. True when the event was taken.
+    private bool HandleHeldPointer(nint nsEvent, nuint type)
+    {
+        switch (type)
+        {
+            case EventMouseMoved:
+            case EventLeftMouseDragged:
+            case EventRightMouseDragged:
+            case EventOtherMouseDragged:
+            {
+                MacInputEvents.ReadMotion(nsEvent, out var deltaX, out var deltaY, out var seconds);
+                // Motion queued before the hold (and the warp to the centre) belongs to the free cursor.
+                if ((deltaX != 0 || deltaY != 0) && MacEventClock.IsAfterHold(seconds, _heldSinceUptime))
+                {
+                    var timestamp = MacEventClock.ToStopwatch(seconds, _eventUptime, _eventTicks, Stopwatch.Frequency);
+                    InputWindow.Sink.AddMotion((float)deltaX, (float)deltaY, timestamp);
+                }
+
+                return true;
+            }
+
+            case EventLeftMouseDown:
+            case EventRightMouseDown:
+            case EventOtherMouseDown:
+            case EventLeftMouseUp:
+            case EventRightMouseUp:
+            case EventOtherMouseUp:
+            {
+                var down = type is EventLeftMouseDown or EventRightMouseDown or EventOtherMouseDown;
+                if (MacInputEvents.ReadButtonKey(nsEvent) is { } key)
+                {
+                    HostWindowInput.SetKey(key, down);
+                }
+
+                return true;
+            }
+
+            case EventScrollWheel:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // SDL's Cocoa relative mode: the cursor warped to the content view's centre (held clicks land in this window),
+    // detached from the mouse (AppKit keeps reporting the hardware deltas) and hidden.
+    private bool HoldCursor()
+    {
+        if (_window == 0 || _view == 0)
+        {
+            return false;
+        }
+
+        var held = true;
+        if (TryContentCentre(out var centre))
+        {
+            held &= MacCursorHold.CGWarpMouseCursorPosition(centre) == 0;
+        }
+
+        held &= MacCursorHold.CGAssociateMouseAndMouseCursorPosition(0) == 0;
+        _heldSinceUptime = SystemUptime();
+        _cursorHideDeadline = 0;
+        SetCursorVisible(false);
+        return held;
+    }
+
+    private void FreeCursor()
+    {
+        _ = MacCursorHold.CGAssociateMouseAndMouseCursorPosition(1);
+        UpdateCursorVisibility();
+    }
+
+    // The content view's centre in global display coordinates (top-left origin of the primary screen), as
+    // CGWarpMouseCursorPosition takes them; AppKit's screen coordinates have their origin bottom-left.
+    private bool TryContentCentre(out MacPoint centre)
+    {
+        centre = default;
+        var screens = MacObjC.Send(MacObjC.Class("NSScreen"), MacObjC.Selector("screens"));
+        var primary = screens == 0 ? 0 : MacObjC.Send(screens, MacObjC.Selector("firstObject"));
+        if (primary == 0)
+        {
+            return false;
+        }
+
+        var window = MacObjC.SendRect(_window, MacObjC.Selector("frame"));
+        var view = MacObjC.SendRect(_view, MacObjC.Selector("frame"));
+        var primaryHeight = MacObjC.SendRect(primary, MacObjC.Selector("frame")).Size.Height;
+        if (view.Size.Width <= 0 || view.Size.Height <= 0)
+        {
+            return false;
+        }
+
+        centre = MacCursorHold.ContentCentre(window, view, primaryHeight);
+        return true;
+    }
+
+    private double SystemUptime()
+    {
+        if (_processInfo == 0)
+        {
+            _processInfo = MacObjC.Send(MacObjC.Class("NSProcessInfo"), MacObjC.Selector("processInfo"));
+        }
+
+        return _processInfo == 0 ? double.NaN : MacObjC.SendDouble(_processInfo, MacObjC.Selector("systemUptime"));
+    }
+
     // Hands a mouse event to the performance overlay in content-view points, top-left origin
     // (the drawable's layout space). True when the overlay consumed it. Mouse input never
     // reaches the guest, so an unconsumed event only goes on to AppKit.
@@ -855,6 +1094,28 @@ public sealed class MacHostWindow : IMetalHostWindow
         // A drag that starts on a widget keeps going to the overlay; plain moves stay unconsumed
         // so the cursor logic keeps running.
         return consumed && kind != OverlayPointerKind.Move;
+    }
+
+    // Hands a pointer event to the system menu while it is open, in content-view points (top-left origin) with the view's
+    // size, as upstream's SDL window passes window coordinates. True when the menu is open and the event was in the view.
+    private bool PointAtSystemMenu(nint nsEvent, SystemMenuPointer action)
+    {
+        if (!SystemUiWindow.IsMenuOpen || _view == 0 || MacObjC.Send(nsEvent, MacObjC.Selector("window")) != _window)
+        {
+            return false;
+        }
+
+        var location = MacObjC.SendPoint(nsEvent, MacObjC.Selector("locationInWindow"));
+        var frame = MacObjC.SendRect(_view, MacObjC.Selector("frame"));
+        if (frame.Size.Width <= 0 || frame.Size.Height <= 0)
+        {
+            return false;
+        }
+
+        var x = (float)(location.X - frame.Origin.X);
+        var y = (float)(frame.Size.Height - (location.Y - frame.Origin.Y));
+        SystemUiWindow.Pointer(action, x, y, (float)frame.Size.Width, (float)frame.Size.Height);
+        return true;
     }
 
     private bool IsInsideContentView(nint nsEvent)
@@ -912,12 +1173,13 @@ public sealed class MacHostWindow : IMetalHostWindow
     private void UpdateCursorVisibility()
     {
         _cursorHideDeadline = 0;
-        SetCursorVisible(!_fullscreen || !_focused);
+        // A held cursor stays hidden until the capture ends (FreeCursor shows it again).
+        SetCursorVisible(!_mouseCapture.Captured && (!_fullscreen || !_focused));
     }
 
     private void ShowCursorTemporarily()
     {
-        if (!_fullscreen || !_focused)
+        if (!_fullscreen || !_focused || _mouseCapture.Captured)
         {
             return;
         }

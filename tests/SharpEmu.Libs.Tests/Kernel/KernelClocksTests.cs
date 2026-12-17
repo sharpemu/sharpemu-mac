@@ -135,7 +135,7 @@ public sealed class KernelClocksTests
     [InlineData(KernelClocks.Prof, 0L, 1_000_000L)]
     [InlineData(KernelClocks.Second, 1L, 0L)]
     [InlineData(KernelClocks.ThreadCputime, 0L, 1_000L)]
-    [InlineData(KernelClocks.ProcessCputime, 0L, 1_000L)]
+    [InlineData(KernelClocks.ProcTime, 0L, 1_000L)]
     public void ResolutionMatchesFreeBsd(int clockId, long expectedSeconds, long expectedNanoseconds)
     {
         var ctx = NewContext(out var memory);
@@ -163,17 +163,19 @@ public sealed class KernelClocksTests
     }
 
     [Fact]
-    public void ProcessTimeCounterRunsAtTheFixedFrequency()
+    public void ProcessTimeCounterRunsAtTheTscFrequency()
     {
+        // The console reports the process time counter in TSC ticks: its frequency is the TSC frequency.
         var ctx = NewContext(out _);
         Assert.Equal(0, KernelRuntimeCompatExports.KernelGetProcessTimeCounterFrequency(ctx));
-        Assert.Equal(1_000_000_000UL, ctx[CpuRegister.Rax]);
+        var frequency = ctx[CpuRegister.Rax];
+        Assert.Equal(KernelRuntimeCompatExports.TscFrequency, frequency);
 
         var start = Stopwatch.GetTimestamp();
         var later = start + Stopwatch.Frequency / 2; // half a second of host time
         var delta = KernelRuntimeCompatExports.ReadProcessTimeCounterAt(later) -
             KernelRuntimeCompatExports.ReadProcessTimeCounterAt(start);
-        Assert.InRange(delta, 499_999_000UL, 500_001_000UL);
+        Assert.InRange(delta, frequency / 2 - frequency / 1_000_000, frequency / 2 + frequency / 1_000_000);
     }
 
     [Fact]

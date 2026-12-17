@@ -124,6 +124,7 @@ public sealed partial class GpuCommandInterpreter
         uint interruptSelector,
         uint interruptContextId)
     {
+        IndirectArguments?.Clear();
         _ = cachePolicy;
         if (eventWriteDestination > 1)
         {
@@ -446,6 +447,7 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        IndirectArguments?.Clear();
         WarnUnknownReleaseMemGcr(gcrControl);
 
         // Selectors 5 and 6 raise the context-id interrupt only when the label at the
@@ -533,6 +535,7 @@ public sealed partial class GpuCommandInterpreter
             case 0x07:
             case 0x0F:
             case 0x10:
+                IndirectArguments?.Clear();
                 Diagnostics.DispatchRunTally.NoteSync();
                 EmitOrderingBarrier();
                 if (eventType == PsPartialFlushEvent)
@@ -551,6 +554,8 @@ public sealed partial class GpuCommandInterpreter
                     throw FatalUnknownEvent(eventType, eventIndex);
                 }
 
+                // The global barrier orders every earlier write before later work, the indirect operands included.
+                IndirectArguments?.Clear();
                 Diagnostics.DispatchRunTally.NoteSync();
                 EmitOrderingBarrier();
                 if (eventType == CacheFlushAndInvalidateEvent)
@@ -567,6 +572,8 @@ public sealed partial class GpuCommandInterpreter
             case 0x19:
             case 0x1A:
             case 0x1B:
+            case 0x24:
+            case 0x26:
                 break;
             case 0x38 or 0x3A when _host.PublishesSyntheticOcclusionDumps:
                 break;
@@ -733,6 +740,7 @@ public sealed partial class GpuCommandInterpreter
 
     private void FinishFlip(EndOfPipeWrite write, bool deferred)
     {
+        IndirectArguments?.Clear();
         var hasLabel = write.Kind != EndOfPipeWriteKind.Flip;
         if (deferred && _host.TryPostPublicationFlip(QueueId,
             write with { WaitForGpu = hasLabel && CompletionLabelsRequireGpu }, out var immediate))
@@ -763,6 +771,7 @@ public sealed partial class GpuCommandInterpreter
 
     internal void WaitForFlip(uint videoOutHandle, uint displayBufferIndex)
     {
+        IndirectArguments?.Clear();
         _host.Flush();
         if (!_host.IsFlipDone((int)videoOutHandle, (int)displayBufferIndex))
         {

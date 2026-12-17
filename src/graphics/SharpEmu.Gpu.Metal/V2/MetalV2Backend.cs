@@ -29,6 +29,11 @@ internal sealed class MetalV2Backend : IGuestGpuBackend
 
     public string BackendName => "Metal v2";
 
+    // The native AGC flip (sceAgcDcbSetFlip's release-memory packet, upstream #1210) reaches the host through
+    // ICommandStreamHost.PrepareRecordedGpuFlip, captured under the request video-out reserved, posted to the worker like
+    // every GPU flip (MetalCommandStream.cs). SHARPEMU_AGC_NATIVE_FLIP=0 records the NOP flip packet instead.
+    public bool RecordsNativeAgcFlips => true;
+
     // Linked shader calls lower to MSL (Gen5MslTranslator.ShaderCalls.cs); SHARPEMU_METAL_SHADER_CALLS=0 compiles callers alone.
     public bool LinkedShaderCallsSupported => MetalRenderHost.ShaderCallsEnabled;
 
@@ -99,14 +104,15 @@ internal sealed class MetalV2Backend : IGuestGpuBackend
         _ = height;
         _ = pitchInPixel;
         MetalShaderPrewarm.Gate.Wait("first flip");
-        if (!MetalV2Presenter.IsStarted)
+        // A flip before any GPU submission creates the render host (a CPU-drawn frame is still a frame).
+        if (MetalV2Presenter.HostForFlip() is not { } host)
         {
             return false;
         }
 
         Interlocked.Increment(ref _flipSubmissions);
         // The flip queues behind the graphics submissions before it.
-        var stream = MetalV2Presenter.Host.CommandStream;
+        var stream = host.CommandStream;
         if (!stream.TryEnqueueFlipPreparation(videoOutHandle, displayBufferIndex, flipRequestId))
         {
             Interlocked.Increment(ref _flipsRefused);

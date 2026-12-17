@@ -163,15 +163,20 @@ public sealed class DirectImageTableTests
 
     public static (ShaderResourcePlan Plan, ResourceSnapshot Snapshot, ShaderCompileRequest Request) PrepareDirect(uint mask = 1, bool split = true, bool guarded = false)
     {
-        var program = guarded ? CreateGuardedProgram(mask, split) : CreateProgram(mask, split);
+        return PrepareDirectProgram(guarded ? CreateGuardedProgram(mask, split) : CreateProgram(mask, split));
+    }
+
+    internal static (ShaderResourcePlan Plan, ResourceSnapshot Snapshot, ShaderCompileRequest Request) PrepareDirectProgram(
+        Gen5ShaderProgram program, uint threads = 1, bool subgroup32 = false, GuestWordReader? read = null)
+    {
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
-        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], readCleanMemory: ReadDescriptor), ref snapshot, ref specialization));
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], readCleanMemory: read ?? ReadDescriptor), ref snapshot, ref specialization));
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
             false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
-        return (plan, snapshot, new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 1, ThreadCountX = 1 });
+        return (plan, snapshot, new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = threads, ThreadCountX = threads, WaveSize = threads == 1 ? 32u : 64u, HostComputeSubgroup32 = subgroup32 });
     }
 
     [Fact]
@@ -689,7 +694,7 @@ public sealed class DirectImageTableTests
 
     // The descriptor table holds `records` bytes at 0x2000: entry 3 repeats entry 0, and a read
     // past the V#'s reach fails, so the host must not probe beyond it.
-    private static GuestWordReader BufferHeapMemory(uint records) => (ulong address, out uint word) =>
+    private static GuestWordReader BufferHeapMemory(uint records, uint format = 20) => (ulong address, out uint word) =>
     {
         word = 0;
         switch (address)
@@ -711,7 +716,7 @@ public sealed class DirectImageTableTests
         word = (relative % 32 / 4) switch
         {
             0 => 0x3000u + (uint)entry * 0x100u,
-            1 => 20u << 20,
+            1 => format << 20,
             3 => 0xFACu | (9u << 28),
             _ => 0,
         };
@@ -753,6 +758,34 @@ public sealed class DirectImageTableTests
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var metal, out var metalError), metalError);
         Assert.Contains("bindless_images[0u]", metal!.Source);
         // Only the Metal backend binds a handle table; SPIR-V reads the null root, as it did before.
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var spirvError), spirvError);
+    }
+
+    // A compare through a V# table of colour textures compares in the shader with the S# function it reads at run
+    // time (RuntimeDepthCompare.SamplerFunction), as a direct image does, so the live specialization is the one its
+    // prewarm record canonicalizes to and the prewarmed program is the one the draw looks up.
+    [Fact]
+    public void ACompareThroughAVSharpTableMatchesItsCanonicalPrewarmRecord()
+    {
+        var program = CreateBufferHeapWaterfallProgram(imageOpcode: "ImageSampleCL");
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2);
+        Assert.True(plan.DescriptorSources[(int)plan.Info.Images[0].Source].IndirectImage!.Bindless, "bindless");
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        var memory = BufferHeapMemory(4 * 32, format: 1); // 8_UNORM: no depth view, the shader compares
+        var inputs = Inputs([0x1000, 0], readMemory: memory, readCleanMemory: memory);
+        Assert.True(ResourceMaterializer.Materialize(plan, inputs, ref snapshot, ref specialization, out var failure), $"materialize {failure}");
+        Assert.Contains(specialization.Images, image => image.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction);
+        Assert.DoesNotContain(specialization.Images, image => image.EmulatedCompareFunction is >= 0 and < RuntimeDepthCompare.SamplerFunction);
+        Assert.Equal(specialization, ResourceMaterializer.CanonicalPrewarm(plan, specialization));
+
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        Assert.NotEqual(0u, layout.CompareSamplerCount);
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 64 };
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var metal, out var metalError), metalError);
+        Assert.Contains("0xAAu", metal!.Source);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var spirvError), spirvError);
     }
 
@@ -858,5 +891,89 @@ public sealed class DirectImageTableTests
             Assert.Equal([0, BindlessImageTable.NullEntry, 1, 0], table.Entries);
             Assert.Equal(2, table.Descriptors.Length);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PostScanLoopGuardExcludesTheMinusOneOffset(bool execMaskGuard)
+    {
+        var minusOne = new Gen5Operand(Gen5OperandKind.LiteralConstant, uint.MaxValue);
+        var instructions = new List<Gen5ShaderInstruction>
+        {
+            Vop2(0, "VAddU32", 12, Operand(1), Gen5Operand.Vector(0)),
+            ReadFirstLane(4, 18, 12),
+            // Loop header (pc = 8): s_ff1_i32_b32 runs before checking for -1.
+            Sop1(8, "SFF1I32B32", 19, Gen5Operand.Scalar(18)),
+        };
+        if (execMaskGuard)
+        {
+            // Horizon Zero Dawn Remastered (compute 0xDC366447C39CD54A): selects a lane mask when bit != -1, else 0,
+            // then exits the loop on s_cbranch_execz before loading the T# at (bit << 5).
+            instructions.AddRange([
+                new(12, Gen5ShaderEncoding.Vop3, "VCmpEqU32", [0u, 0u],
+                    [Gen5Operand.Scalar(19), Gen5Operand.Vector(0)], [Gen5Operand.Scalar(14)], new Gen5Vop3Control(0, 0, 0, false, 0, 14)),
+                Sopc(20, "SCmpLgI32", minusOne, Gen5Operand.Scalar(19)),
+                new(24, Gen5ShaderEncoding.Sop2, "SCselectB64", [0u],
+                    [Gen5Operand.Scalar(14), Operand(0)], [Gen5Operand.Scalar(14)], null),
+                Sop1(28, "SAndSaveexecB64", 28, Gen5Operand.Scalar(14)),
+                Branch(32, "SCbranchExecz", 12),
+            ]);
+        }
+        else
+        {
+            instructions.AddRange([
+                MoveScalar(12, 14, 0),
+                MoveScalar(20, 15, 0),
+                MoveScalar(24, 28, 0),
+                Sopc(28, "SCmpEqI32", Gen5Operand.Scalar(19), minusOne),
+                Branch(32, "SCbranchScc1", 12),
+            ]);
+        }
+
+        instructions.AddRange([
+            Sop2(36, "SLshlB32", 106, Gen5Operand.Scalar(19), Operand(5)),
+            ScalarLoad(40, 0, 4, 8, immediateOffset: 0, dynamicOffsetRegister: 106),
+            MoveVector(48, 1, 0),
+            MoveVector(52, 2, 0),
+            Image(56, "ImageLoad", 4, dmask: 1, vectorAddress: 1),
+            Sop2(64, "SLshlB32", 20, Operand(1), Gen5Operand.Scalar(19)),
+            Sop2(68, "SAndn2B32", 18, Gen5Operand.Scalar(18), Gen5Operand.Scalar(20)),
+            execMaskGuard ? Sop1(72, "SMovB64", 126, Gen5Operand.Scalar(28)) : Nop(72),
+            // Next instruction pc = 80; target pc = 8 -> wordOffset = (8 - 80) / 4 = -18.
+            Branch(76, "SBranch", -18),
+            // Exit target from Branch(32, ..., 12): 36 + 12 * 4 = 84 -> adjust exit pc to 84.
+            Nop(80),
+            MoveScalar(84, 20, 0),
+            MoveScalar(88, 21, 0),
+            MoveScalar(92, 22, 64),
+            MoveScalar(96, 23, 0),
+            BufferAccess(100, "BufferStoreDword", 20, vectorData: 4),
+            EndProgram(108),
+        ]);
+
+        var program = Program([.. instructions]);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2);
+        var selector = plan.DescriptorSources[(int)plan.Info.Images[0].Source].IndirectImage!;
+        Assert.True(selector.Dense);
+        Assert.Equal(32u, selector.KeyBound);
+        Assert.Equal(0u, selector.TableOffset);
+
+        bool ReadZeroBasedTable(ulong address, out uint word)
+        {
+            // With TableOffset == 0, an unexcluded -1 bit-scan result would read 0x1000 + 0xFFFFFFE0.
+            Assert.InRange(address, 0x1000ul, 0x1000ul + 32 * 32 - 4);
+            return ReadDescriptor(address + 344, out word);
+        }
+
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], readCleanMemory: ReadZeroBasedTable),
+            ref snapshot, ref specialization));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 64 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var spirvError), spirvError);
     }
 }

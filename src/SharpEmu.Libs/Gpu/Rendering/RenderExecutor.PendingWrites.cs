@@ -11,57 +11,129 @@ public sealed partial class RenderExecutor
 {
     public PendingGpuWrites PendingWrites { get; }
 
+    internal GpuCommands.IndirectArgumentWindow? IndirectArguments { get; set; }
+    private readonly List<PendingMark> _argumentWriteRanges = new();
+
+    // The indirect-argument window of a draw or dispatch this executor records behind the thread that interprets its stream
+    // (a host that defers whole draws and dispatches: CommandStreamTranslation.RunDeferred, DrainPendingDraws), as its
+    // packet saw it: the window of the packet's queue (IndirectArguments belongs to the interpreting thread, which moves it
+    // to another queue at each submission) and its generation, the record the packet fetched for itself while the window
+    // held it (Keeper: the work's own writes over it keep its operand) and the operand the packet fetched (Operand).
+    internal readonly record struct DeferredArgumentWindow(GpuCommands.IndirectArgumentWindow? Window, long Generation,
+        GpuCommands.IndirectArgumentWindow.Read? Keeper, byte[]? Operand);
+
+    // Set around the recording of deferred work; null while records are made on the interpreting thread.
+    internal DeferredArgumentWindow? DeferredArguments { get; set; }
+
+    // The window's thread-safe counterpart of PreserveIndirectReads for deferred work.
+    private long NoteDeferredWrites(in DeferredArgumentWindow deferred, out bool overlaps)
+    {
+        overlaps = false;
+        if (deferred.Window is { } window)
+            foreach (var mark in _argumentWriteRanges)
+                overlaps |= window.BeforeDeferredWrite(mark.Address, mark.Size, deferred.Keeper, deferred.Generation);
+
+        var sequence = _recorder.NextSequence();
+        if (sequence != 0)
+            foreach (var mark in _argumentWriteRanges)
+                PendingWrites.Mark(mark.Address, mark.Size, sequence, mark.Kind);
+        return sequence;
+    }
+
+    // An operand read can post work to the render thread. Take the writer's sequence only
+    // after the read, and publish all its marks together.
+    private long PreserveIndirectReads(out bool overlaps)
+    {
+        overlaps = false;
+        foreach (var mark in _argumentWriteRanges)
+            overlaps |= IndirectArguments!.BeforeShaderWrite(mark.Address, mark.Size);
+        var sequence = _recorder.NextSequence();
+        if (sequence != 0)
+            foreach (var mark in _argumentWriteRanges)
+                PendingWrites.Mark(mark.Address, mark.Size, sequence, mark.Kind);
+        return sequence;
+    }
+
     private void Record(ResolvedDraw record)
     {
-        record.Sequence = _recorder.NextSequence();
-        if (record.Sequence != 0)
+        if (DeferredArguments is { } deferred)
         {
-            MarkPendingWrites(record);
+            _argumentWriteRanges.Clear();
+            MarkPendingWrites(record, _argumentWriteRanges);
+            record.Sequence = NoteDeferredWrites(deferred, out _);
         }
-
+        else if (IndirectArguments is not null)
+        {
+            // A previous record can fail during collection, preservation or sequence allocation.
+            _argumentWriteRanges.Clear();
+            MarkPendingWrites(record, _argumentWriteRanges);
+            record.Sequence = PreserveIndirectReads(out _);
+        }
+        else
+        {
+            record.Sequence = _recorder.NextSequence();
+            if (record.Sequence != 0) MarkPendingWrites(record);
+        }
         _recorder.Record(record);
     }
 
     private void Record(ResolvedDispatch record)
     {
-        record.Sequence = _recorder.NextSequence();
-        if (record.Sequence != 0)
+        if (!record.Skipped && DeferredArguments is { } deferred)
         {
-            MarkPendingWrites(record);
+            // The packet's fetch settled every earlier writer of a held record first (IndirectArgumentWindow.Fetch).
+            if (record.IndirectArgumentsAddress != 0)
+                record.FetchedArguments = deferred.Operand;
+            _argumentWriteRanges.Clear();
+            CollectDispatchWrites(record, _argumentWriteRanges);
+            record.Sequence = NoteDeferredWrites(deferred, out record.WritesFetchedArguments);
         }
-
+        else if (!record.Skipped && IndirectArguments is { } window)
+        {
+            if (record.IndirectArgumentsAddress != 0)
+                record.FetchedArguments = window.DispatchOperand;
+            _argumentWriteRanges.Clear();
+            CollectDispatchWrites(record, _argumentWriteRanges);
+            record.Sequence = PreserveIndirectReads(out record.WritesFetchedArguments);
+        }
+        else
+        {
+            record.Sequence = _recorder.NextSequence();
+            if (record.Sequence != 0) MarkPendingWrites(record);
+        }
         _recorder.Record(record);
     }
 
-    private void MarkPendingWrites(ResolvedDraw record)
+    private void MarkPendingWrites(ResolvedDraw record, List<PendingMark>? into = null)
     {
         var sequence = record.Sequence;
         switch (record.Kind)
         {
             case ResolvedDrawKind.Draw:
             case ResolvedDrawKind.Tessellation:
-                MarkTargets(record, sequence);
-                MarkStageWrites(record.State.Programs.VertexInput.Stage, sequence);
+                MarkTargets(record, sequence, into);
+                MarkStageWrites(record.State.Programs.VertexInput.Stage, sequence, into);
                 if (record.State.Programs.Tessellation is { } tessellation)
                 {
-                    MarkStageWrites(tessellation.Hull.Input.Stage, sequence);
+                    MarkStageWrites(tessellation.Hull.Input.Stage, sequence, into);
                     if (tessellation.Hull.Input.Stage.Program?.Frontend?.TessellationLocalDataRing is { } ring)
-                        PendingWrites.Mark(ring.Address, ring.Bytes, sequence, PendingWriteKind.Buffer);
+                        MarkRange(ring.Address, ring.Bytes, sequence, PendingWriteKind.Buffer, into);
                 }
                 if (record.State.PixelActive)
                 {
-                    MarkStageWrites(record.State.Programs.PixelInput.Stage, sequence);
+                    MarkStageWrites(record.State.Programs.PixelInput.Stage, sequence, into);
                 }
 
                 break;
             case ResolvedDrawKind.ClearColorTargets:
-                MarkTargets(record, sequence);
+            case ResolvedDrawKind.ColorFastClearElimination:
+                MarkTargets(record, sequence, into);
                 break;
             case ResolvedDrawKind.MultisampleResolve:
-                Mark(record.ResolveDestination.Resolution.Request.Description.Data, sequence, PendingWriteKind.Target);
+                Mark(record.ResolveDestination.Resolution.Request.Description.Data, sequence, PendingWriteKind.Target, into);
                 break;
             case ResolvedDrawKind.DepthStencilCopy:
-                Mark(record.CopyWrite.Description.Data, sequence, PendingWriteKind.Target);
+                Mark(record.CopyWrite.Description.Data, sequence, PendingWriteKind.Target, into);
                 break;
         }
     }
@@ -117,21 +189,24 @@ public sealed partial class RenderExecutor
         }
     }
 
-    private void MarkTargets(ResolvedDraw record, long sequence)
+    private void MarkTargets(ResolvedDraw record, long sequence, List<PendingMark>? into)
     {
         ref var state = ref record.State;
         for (var index = 0; index < state.ColorCount; index++)
         {
-            Mark(state.Colors[index].Resolution.Request.Description.Data, sequence, PendingWriteKind.Target);
+            Mark(state.Colors[index].Resolution.Request.Description.Data, sequence, PendingWriteKind.Target, into);
         }
 
         if (state.Depth.HasTarget)
         {
-            Mark(state.Depth.Target.Target.Request.Description.Data, sequence, PendingWriteKind.Target);
+            // A read-only depth bind can still consume an HTile load clear.
+            Mark(state.Depth.Target.Target.Request.Description.Data, sequence, PendingWriteKind.Target, into);
+            if (state.WritesStencil)
+                Mark(state.Depth.Target.Target.Request.Description.Stencil, sequence, PendingWriteKind.Target, into);
         }
     }
 
-    private void Mark(in GuestSpan data, long sequence, PendingWriteKind kind) => PendingWrites.Mark(data.Address, data.Size, sequence, kind);
+    private void Mark(in GuestSpan data, long sequence, PendingWriteKind kind, List<PendingMark>? into) => MarkRange(data.Address, data.Size, sequence, kind, into);
 
     private void MarkStageWrites(in ShaderStageResources stage, long sequence, List<PendingMark>? into = null)
     {

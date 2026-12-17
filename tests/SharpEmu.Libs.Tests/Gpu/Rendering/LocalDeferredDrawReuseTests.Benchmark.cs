@@ -19,25 +19,29 @@ public sealed partial class LocalDeferredDrawReuseTests
     private static Measurement Measure(Fixture fixture, int batches, int burst)
     {
         fixture.Prefetch.TakeCounters();
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var started = Stopwatch.GetTimestamp();
-        for (var batch = 0; batch < batches; batch++)
+        var elapsed = long.MaxValue;
+        var rounds = 0;
+        var bytes = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            for (var draw = 0; draw < burst; draw++) fixture.Draw(3);
-            fixture.Drain();
-            fixture.Host.Calls.Clear();
-            fixture.Host.DrawTargets.Clear();
-            fixture.Pipelines.Calls.Clear();
-            fixture.Pipelines.ExportMappings.Clear();
-        }
-        var elapsed = Stopwatch.GetTimestamp() - started;
-        var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            rounds++;
+            var started = Stopwatch.GetTimestamp();
+            for (var batch = 0; batch < batches; batch++)
+            {
+                for (var draw = 0; draw < burst; draw++) fixture.Draw(3);
+                fixture.Drain();
+                fixture.Host.Calls.Clear();
+                fixture.Host.DrawTargets.Clear();
+                fixture.Pipelines.Calls.Clear();
+                fixture.Pipelines.ExportMappings.Clear();
+            }
+            elapsed = Math.Min(elapsed, Stopwatch.GetTimestamp() - started);
+        });
         var counters = fixture.Prefetch.TakeCounters();
-        Assert.Equal((long)batches * burst, counters.Taken);
+        Assert.Equal((long)rounds * batches * burst, counters.Taken);
         Assert.Equal(0, counters.Refused);
         Assert.Equal(0, counters.Abandoned);
         return new(elapsed * 1e9 / Stopwatch.Frequency / (batches * burst),
-            (double)bytes / (batches * burst), counters.Taken);
+            (double)bytes / (batches * burst), counters.Taken / rounds);
     }
 
     [Fact]

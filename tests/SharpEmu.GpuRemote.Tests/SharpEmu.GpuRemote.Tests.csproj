@@ -24,4 +24,5 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
   </ItemGroup>
+  <ItemGroup><Compile Include="../Shared/AllocationMeasurement.cs" Link="Shared/AllocationMeasurement.cs" /><Using Include="SharpEmu.Tests.Shared" /></ItemGroup>
 </Project>

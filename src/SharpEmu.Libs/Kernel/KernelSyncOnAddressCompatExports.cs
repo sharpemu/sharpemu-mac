@@ -211,6 +211,9 @@ public static class KernelSyncOnAddressCompatExports
         return operation switch
         {
             UmtxOpWait => UmtxValueWait(ctx, obj, value, is64Bit: true, uaddr1, uaddr2, "_umtx_op.wait"),
+            // kern_umtx.c do_wait compares the zero-extended 32-bit word with the full u_long
+            // value, so a value above 32 bits never matches and returns at once.
+            UmtxOpWaitUint or UmtxOpWaitUintPrivate when value > uint.MaxValue => Libc(ctx, 0),
             UmtxOpWaitUint or UmtxOpWaitUintPrivate =>
                 UmtxValueWait(ctx, obj, unchecked((uint)value), is64Bit: false, uaddr1, uaddr2, "_umtx_op.wait_uint"),
             UmtxOpWake or UmtxOpWakePrivate => UmtxWake(ctx, obj, value),
@@ -231,8 +234,21 @@ public static class KernelSyncOnAddressCompatExports
             UmtxOpSemWake => Libc(ctx, UsemWake(ctx, obj, legacy: true)),
             UmtxOpSem2Wait => UsemWait(ctx, obj, legacy: false, uaddr1, uaddr2),
             UmtxOpSem2Wake => Libc(ctx, UsemWake(ctx, obj, legacy: false)),
-            _ => Libc(ctx, GuestErrno.EINVAL),
+            _ => UnsupportedUmtxOperation(ctx, operation),
         };
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> _reportedUmtxOperations = new();
+
+    private static int UnsupportedUmtxOperation(CpuContext ctx, int operation)
+    {
+        if (_reportedUmtxOperations.TryAdd(operation, 0))
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] _umtx_op: operation {operation} is not supported; returning EINVAL.");
+        }
+
+        return Libc(ctx, GuestErrno.EINVAL);
     }
 
     private static int Libc(CpuContext ctx, int errno) => GuestErrno.ReturnLibc(ctx, errno);

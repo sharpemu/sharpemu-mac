@@ -683,7 +683,7 @@ public sealed unsafe class SplitGuestMemoryTests : IDisposable
         return bytes;
     }
 
-    // A decrypted PS5 module (ET_DYN, OSABI 9, ABI 2) with the four segments of the layout above,
+    // A decrypted PS5 module (e_type 0xFE18, OSABI 9, ABI 2) with the four segments of the layout above,
     // each at a file offset congruent to its address modulo a guest page.
     private static byte[] BuildModule(byte[] text, byte[] rodata, byte[] data)
     {
@@ -700,7 +700,7 @@ public sealed unsafe class SplitGuestMemoryTests : IDisposable
         elf[6] = 1;
         elf[7] = 9;
         elf[8] = 2;
-        BinaryPrimitives.WriteUInt16LittleEndian(elf[0x10..], 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(elf[0x10..], 0xFE18); // PS5 module
         BinaryPrimitives.WriteUInt16LittleEndian(elf[0x12..], 62);
         BinaryPrimitives.WriteUInt32LittleEndian(elf[0x14..], 1);
         BinaryPrimitives.WriteUInt64LittleEndian(elf[0x18..], 0);

@@ -24,6 +24,25 @@ public static partial class KernelMemoryCompatExports
                 return false;
             }
 
+            if (stream is GuestPipeEndStream { ReadPipe: { } pipe })
+            {
+                // filt_piperead: the bytes buffered; EOF (and ready, whatever the low-water mark) once every writer
+                // is gone, with any bytes still buffered.
+                var buffered = pipe.Available;
+                availableBytes = unchecked((ulong)buffered);
+                if (pipe.WriterClosed)
+                {
+                    ready = true;
+                    eventFlags = KernelEventQueueCompatExports.KernelEventFlagEof;
+                }
+                else
+                {
+                    ready = buffered != 0 && availableBytes >= Math.Max(1UL, lowWater);
+                }
+
+                return true;
+            }
+
             try
             {
                 var remaining = Math.Max(0L, stream.Length - stream.Position);
@@ -65,7 +84,11 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    /// <summary>Write readiness of a file: a vnode is always writable (data 0).</summary>
+    /// <summary>
+    /// Write readiness of a file: a vnode is always writable (data 0). A pipe's write end
+    /// is too, because its buffer grows instead of filling (deviations.md), and a write
+    /// with no reader left reports EPIPE at once.
+    /// </summary>
     internal static bool TryGetFileWriteEventState(int fileDescriptor, out bool ready)
     {
         lock (_fdGate)

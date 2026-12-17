@@ -82,7 +82,7 @@ public static partial class Gen5MslTranslator
             // Only pure ALU destination writes participate. Memory, exports and
             // mask updates retain their guards even when their result is dead.
             if (_options.UnobservedAluWrites && _options.ExecGuardElision && _request.EnableExecGuardElision &&
-                UnobservedWritesApply() &&
+                !PixelExecExcludesHelpers && !LaunchesWithExecMask && UnobservedWritesApply() &&
                 instruction.Encoding is (Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or
                     Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vop3p) &&
                 instruction.Control is not (Gen5DppControl or Gen5Dpp8Control))
@@ -104,9 +104,32 @@ public static partial class Gen5MslTranslator
                 : _waveLaneCount == 32 && (_stage == Gen5MslStage.Compute ||
                     (_stage == Gen5MslStage.Mesh && Mesh.ThreadsPerThreadgroup <= 32));
 
+        // Upstream 8b5ac76eb: a pixel wave starts with only its covered lanes in EXEC. A helper thread's memory atomic
+        // has no effect and returns an undefined value, so a helper kept in the entry EXEC can spin for ever in a lock
+        // its atomic never takes; a pixel program with a memory atomic (or DS_APPEND/DS_CONSUME) leaves its helpers out
+        // of the entry EXEC. Whole-quad mode still brings them back for derivatives (ClampExecToLanes ballots every
+        // running thread). EXEC then does not start full, so the elisions that assume it does are off.
+        private bool PixelExecExcludesHelpers => _pixelExecExcludesHelpers ??=
+            _stage == Gen5MslStage.Pixel &&
+            _request.Program.Instructions.Any(static instruction => instruction.Opcode is "DsAppend" or "DsConsume" ||
+                instruction.Opcode.StartsWith("ImageAtomic", StringComparison.Ordinal) ||
+                instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
+                instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal) ||
+                instruction.Opcode.StartsWith("FlatAtomic", StringComparison.Ordinal));
+
+        private bool? _pixelExecExcludesHelpers;
+
+        // The lanes the entry EXEC ballots: every running thread, or only the covered ones (PixelExecExcludesHelpers).
+        // A compute thread outside the dispatch is in its simdgroup at entry (it leaves at the program's first
+        // statement) but the hardware never launched it, so it has no EXEC bit.
+        private string EntryLaneCondition =>
+            _stage == Gen5MslStage.Compute ? "active" :
+            PixelExecExcludesHelpers ? "!simd_is_helper_thread()" : "true";
+
         private bool IsExecKnownFull(uint pc)
         {
-            if (!_options.ExecGuardElision || !_request.EnableExecGuardElision)
+            if (!_options.ExecGuardElision || !_request.EnableExecGuardElision || PixelExecExcludesHelpers ||
+                LaunchesWithExecMask)
             {
                 return false;
             }
@@ -130,6 +153,7 @@ public static partial class Gen5MslTranslator
         private bool IsUnobservedAluInstruction(Gen5ShaderInstruction instruction)
         {
             if (!_options.LaneExactUnobservedWrites || !_options.ExecGuardElision || !_request.EnableExecGuardElision ||
+                PixelExecExcludesHelpers || LaunchesWithExecMask ||
                 !(_stage is Gen5MslStage.Compute or Gen5MslStage.Pixel or Gen5MslStage.Vertex ||
                     (_stage == Gen5MslStage.Mesh && _waveLaneCount == 32 && Mesh.ThreadsPerThreadgroup <= 32)) ||
                 IsExecKnownFull(instruction.Pc) || !IsLaneLocalAlu(instruction))

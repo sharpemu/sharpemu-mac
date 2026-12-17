@@ -121,6 +121,23 @@ public sealed class Gen5InterpolationParameterTests
     }
 
     [Fact]
+    public void LastProvokingVertex_FlatP10UsesTheNativeFlatInput()
+    {
+        var request = Request(0, false, lastProvokingVertex: true);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        Assert.DoesNotContain(instructions, instruction => instruction.Opcode == SpirvOp.Capability &&
+            instruction.Operands[0] == (uint)SpirvCapability.FragmentBarycentricKhr);
+        var input = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.Location).Operands[0];
+        Assert.Contains(instructions, instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[0] == input && instruction.Operands[1] == (uint)SpirvDecoration.Flat);
+        Assert.Contains(instructions, instruction => instruction.Opcode == SpirvOp.Load && instruction.Operands[2] == input);
+        Assert.DoesNotContain(instructions, instruction => instruction.Opcode == SpirvOp.FSub);
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Fact]
     public void ProvokingVertexMove_UsesAFlatInputWithoutPerVertexSupport()
     {
         var request = Request(2, false, inputCntl: 0x1, supportsPerVertex: false);
@@ -168,6 +185,29 @@ public sealed class Gen5InterpolationParameterTests
         Assert.Contains((uint)SpirvBuiltIn.Layer, builtIns);
         Assert.Contains((uint)SpirvBuiltIn.SampleMask, builtIns);
         Assert.Contains(instructions, instruction => instruction.Opcode == SpirvOp.ShiftLeftLogical);
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
+    // FRONT_FACE reads +1.0 and -1.0, or all bits and zero with SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS.
+    [Theory]
+    [InlineData(false, 0x3F800000u, 0xBF800000u)]
+    [InlineData(true, 0xFFFFFFFFu, 0u)]
+    public void FrontFaceInput_SelectsTheBarycentricControlFormat(bool allBits, uint front, uint back)
+    {
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(
+            Request(0, false, inputs: 0x1002, opcode: "VInterpP2F32", frontFaceAllBits: allBits), out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        var constants = instructions.Where(instruction => instruction.Opcode == SpirvOp.Constant &&
+            instruction.Operands.Length == 3).ToDictionary(instruction => instruction.Operands[1], instruction => instruction.Operands[2]);
+        var frontFacing = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.BuiltIn &&
+            instruction.Operands[2] == (uint)SpirvBuiltIn.FrontFacing).Operands[0];
+        var loaded = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Load &&
+            instruction.Operands[2] == frontFacing).Operands[1];
+        var select = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Select &&
+            instruction.Operands[2] == loaded);
+        Assert.Equal(front, constants[select.Operands[3]]);
+        Assert.Equal(back, constants[select.Operands[4]]);
         ValidateWhenAvailable(shader.Spirv);
     }
 
@@ -297,9 +337,45 @@ public sealed class Gen5InterpolationParameterTests
         ValidateWhenAvailable(shader.Spirv);
     }
 
+    [Theory]
+    [InlineData(0x3u, false)]
+    [InlineData(0x3u, true)]
+    [InlineData(0x12u, false)]
+    [InlineData(0x12u, true)]
+    public void SampleRateBarycentrics_ReadTheSampleIdUnlessTheDrawShadesOncePerPixel(uint inputs, bool perPixel)
+    {
+        const uint interpolateAtSample = 77, interpolateAtOffset = 78;
+        var request = Request(0, custom: true, inputs: inputs, perPixelSamples: perPixel);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        var sampleIds = instructions.Count(instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.BuiltIn && instruction.Operands[2] == (uint)SpirvBuiltIn.SampleId);
+        var sampleRate = instructions.Count(instruction => instruction.Opcode == SpirvOp.Capability &&
+            instruction.Operands[0] == (uint)SpirvCapability.SampleRateShading);
+        var atSample = instructions.Count(instruction => instruction.Opcode == SpirvOp.ExtInst && instruction.Operands[3] == interpolateAtSample);
+        var atOffset = instructions.Count(instruction => instruction.Opcode == SpirvOp.ExtInst && instruction.Operands[3] == interpolateAtOffset);
+        if (perPixel)
+        {
+            Assert.Equal(0, sampleIds);
+            Assert.Equal(0, sampleRate);
+            Assert.Equal(0, atSample);
+            // PERSP_SAMPLE (bit 0) and PERSP_CENTER (bit 1) each read at the pixel center.
+            Assert.True(atOffset >= 1);
+        }
+        else
+        {
+            Assert.Equal(1, sampleIds);
+            Assert.Equal(1, sampleRate);
+            Assert.True(atSample >= 1);
+        }
+
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
     private static ShaderCompileRequest Request(
         uint selector, bool custom, uint inputs = 2, string opcode = "VInterpMovF32",
-        uint inputCntl = 0x401, bool supportsPerVertex = true, uint? enabledInputs = null)
+        uint inputCntl = 0x401, bool supportsPerVertex = true, uint? enabledInputs = null, bool frontFaceAllBits = false,
+        bool perPixelSamples = false, bool lastProvokingVertex = false)
     {
         var interpolation = new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vintrp, opcode,
             [selector], [Gen5Operand.Vector(selector)], [Gen5Operand.Vector(4)], new Gen5InterpolationControl(1, 2) { Parameter = selector });
@@ -312,6 +388,9 @@ public sealed class Gen5InterpolationParameterTests
             PixelInputCntl = [0, inputCntl],
             PixelCustomInterpolationMask = custom ? 2u : 0u,
             SupportsPerVertexPixelInputs = supportsPerVertex,
+            PixelFrontFaceAllBits = frontFaceAllBits,
+            PixelPerPixelSampleInputs = perPixelSamples,
+            PixelProvokingVertexLast = lastProvokingVertex,
         };
     }
 

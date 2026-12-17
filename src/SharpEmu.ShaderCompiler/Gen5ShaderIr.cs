@@ -279,6 +279,14 @@ public readonly record struct Gen5NggStageInfo(
     /// per thread. Black Myth: Wukong's Nanite hardware rasterizer is one. Zero otherwise.</summary>
     public uint AmplifiedVerticesOut { get; init; }
 
+    /// <summary>VGT_ESGS_RING_ITEMSIZE (low 15 bits): the dwords one ES vertex takes in the ES->GS ring. The GS
+    /// vertex offsets the geometry engine hands a GS half (v0/v1) are vertex indices in units of this size
+    /// (upstream Gen5SpirvTranslator.Mesh, MeshShaderConfiguration.ExportRingItemSize). 4 when unset.</summary>
+    public uint ExportRingItemSize { get; init; } = DefaultExportRingItemSize;
+
+    /// <summary>The ring item size of a stage that does not set one (and of <c>default</c>, whose field reads 0).</summary>
+    public const uint DefaultExportRingItemSize = 4;
+
     /// <summary>The most primitives one amplified subgroup emits
     /// (GE_NGG_SUBGRP_CNTL.PRIM_AMP_FACTOR).</summary>
     public uint AmplifiedPrimitivesOut => PrimitiveAmplificationFactor & 0x1FFu;
@@ -370,6 +378,8 @@ public sealed record Gen5RayIntersectControl(
     bool A16) : Gen5InstructionControl
 {
     public const uint ResultDwords = 4;
+    public bool Bvh8 { get; init; }
+    public uint DestinationDwords => Bvh8 ? 10u : ResultDwords;
 
     public uint GetAddressRegister(int component) =>
         component < AddressRegisters.Count

@@ -282,6 +282,8 @@ internal sealed partial class MetalImageCache
             image.MarkGpuModified();
         }
 
+        image.NoteLayerWrite(entry.BaseLayer, entry.LayerCount);
+
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
         image.NoteUse(image.GpuWriteSerial);

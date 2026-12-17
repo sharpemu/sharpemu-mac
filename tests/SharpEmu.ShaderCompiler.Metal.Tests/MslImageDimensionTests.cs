@@ -229,6 +229,41 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         Assert.Contains("float2(", shader.Source);
     }
 
+    // Twin of upstream Gen5ImageTests.CubeSampleWithGradients_RebasesOnlyTheFaceCoordinates: a cube SAMPLE_D addresses
+    // the face as a 2D-array layer, so only the two face coordinates are rebased (the -1 body bias of every cube
+    // sample) and the gradients are 2D.
+    [Fact]
+    public void CubeGradientSample_RebasesTheFaceCoordinatesAndUsesGradient2d()
+    {
+        var shader = Gen5ImageFixtures.CompileOrThrow("ImageSampleD", Gen5ImageFixtures.ImageTypeCube,
+            stage: SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel);
+        var line = Assert.Single(Lines(shader.Source, ".sample("));
+        Assert.Contains("gradient2d(", line);
+        Assert.DoesNotContain("gradientcube(", shader.Source);
+        Assert.Contains(") - 1.0f", shader.Source);
+        Assert.Contains(">> 3u) << 1u)", shader.Source);
+    }
+
+    // The _CL clamp: with an explicit LOD (a compute stage has no derivatives) the clamp raises the LOD itself, as
+    // upstream's SPIR-V takes FMax(lod, minLod) and drops the MinLod operand; with implicit derivatives it is the
+    // sample's min_lod_clamp.
+    [Theory]
+    [InlineData("ImageSampleCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Compute, false)]
+    [InlineData("ImageSampleCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, true)]
+    [InlineData("ImageSampleDCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Compute, true)]
+    public void AClampWithAnExplicitLodRaisesTheLevelInsteadOfClampingTheSample(string opcode,
+        SharpEmu.ShaderCompiler.Resources.ShaderStage stage, bool samplerClamp)
+    {
+        var shader = Gen5ImageFixtures.CompileOrThrow(opcode, Gen5ImageFixtures.ImageType2D, stage: stage);
+        var line = Assert.Single(Lines(shader.Source, ".sample("));
+        Assert.Equal(samplerClamp, line.Contains("min_lod_clamp(", StringComparison.Ordinal));
+        if (!samplerClamp)
+        {
+            Assert.Contains("level(", line);
+            Assert.Contains("max(", shader.Source);
+        }
+    }
+
     // A volume sample needs gradient3d, not gradient2d.
     [Fact]
     public void VolumeGradientSample_UsesGradient3d()
@@ -322,9 +357,10 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         Assert.True(Gen5ImageFixtures.TryCompile(opcode, Gen5ImageFixtures.ImageType2D, out var shader, out var error,
             samplerWords: [3u << 12, 0, 0, 0]), error);
         Assert.Equal(gradients, shader!.Source.Contains("gradient2d(", StringComparison.Ordinal));
-        // A colour-format image compares the filtered value, so the reference
-        // shows up as the comparison rather than as a sample_compare argument.
-        Assert.Equal(compare, shader.Source.Contains("<= (float)", StringComparison.Ordinal));
+        // A colour-format image compares the filtered value with the S# function it reads
+        // at run time (RuntimeDepthCompare), so the reference shows up in the function-mask
+        // select rather than as a sample_compare argument.
+        Assert.Equal(compare, shader.Source.Contains("), 0xAAu, ", StringComparison.Ordinal));
     }
 
     // A 32-bit single-channel uint image: the only class BindingLayout gives an
@@ -410,14 +446,16 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         Assert.Contains("invalid binding class", failure.Message, StringComparison.Ordinal);
     }
 
+    // Metal has no texture3d::gather: a 3D gather samples the four footprint texels of the nearest
+    // slice (upstream ad3cecef7, EmitVolumeGather); a horizontal 3D gather has no footprint and is refused.
     [Fact]
-    public void VolumeGather_IsRefusedWithTheDimensionInTheMessage()
+    public void VolumeGather_SamplesTheFootprintAndAHorizontalOneIsRefused()
     {
-        Assert.False(
-            Gen5ImageFixtures.TryCompile("ImageGather4", Gen5ImageFixtures.ImageType3D, out _, out var error),
-            "Metal has no texture3d::gather");
-        Assert.Contains("Dim3D", error);
-        Assert.Contains("ImageGather4", error);
+        var shader = Gen5ImageFixtures.CompileOrThrow("ImageGather4", Gen5ImageFixtures.ImageType3D);
+        Assert.DoesNotContain(".gather(", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("get_depth(0)", shader.Source, StringComparison.Ordinal);
+        Assert.False(Gen5ImageFixtures.TryCompile("ImageGather4H", Gen5ImageFixtures.ImageType3D, out _, out var error));
+        Assert.Contains("3D horizontal", error);
     }
 
     // The size query reports the spatial extent, then the layer count, then the mip count.
@@ -529,7 +567,7 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
             uint[] types = (flags & Gen5ImageOp.Horizontal) != 0
                 ? [Gen5ImageFixtures.ImageType2D, Gen5ImageFixtures.ImageType2DArray]
                 : (flags & Gen5ImageOp.Gather) != 0
-                    ? [Gen5ImageFixtures.ImageType1D, Gen5ImageFixtures.ImageType2DArray, Gen5ImageFixtures.ImageTypeCube]
+                    ? [Gen5ImageFixtures.ImageType1D, Gen5ImageFixtures.ImageType2DArray, Gen5ImageFixtures.ImageTypeCube, Gen5ImageFixtures.ImageType3D]
                     : [Gen5ImageFixtures.ImageType1D, Gen5ImageFixtures.ImageType2DArray, Gen5ImageFixtures.ImageTypeCube, Gen5ImageFixtures.ImageType3D];
             uint[] formats = (flags & Gen5ImageOp.Compare) != 0 ? [71u, 22u] : [71u];
             foreach (var stage in new[] { ShaderStage.Compute, ShaderStage.Pixel })

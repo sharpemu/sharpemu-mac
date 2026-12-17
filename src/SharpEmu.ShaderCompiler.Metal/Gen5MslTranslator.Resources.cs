@@ -66,6 +66,7 @@ public static partial class Gen5MslTranslator
             error = "the layout of a program that reads call records holds no call records or bindless heap";
             return false;
         }
+
         try
         {
             BindingLayoutValidator.Validate(
@@ -288,6 +289,11 @@ public static partial class Gen5MslTranslator
                     _meshInfo = _meshInfo with { ThreadgroupMemoryBytes = MeshHotLdsWords * sizeof(uint) };
             }
 
+            if (_stage == Gen5MslStage.Compute)
+            {
+                NoteOversizeLds(request, request.LocalDataShareDwords);
+            }
+
             _computeLdsDwords = options.DispatchThreadgroupMemory
                 ? ComputeLdsDwordCount(request)
                 : LdsDwordCount;
@@ -304,9 +310,13 @@ public static partial class Gen5MslTranslator
                     .Where(static instruction => instruction.Control is Gen5ExportControl { Target: MrtzExportTarget })
                     .ToArray()
                 : [];
-            _pixelDepthExport = request.PixelDepthExportEnable &&
+            // DEPTH_BEFORE_SHADER tests (and writes) depth and stencil before the shader, so an exported depth or stencil
+            // reference has no test left to feed (PixelStageInputResolver.TestsDepthBeforeShader): dropped, as Metal must to
+            // declare [[early_fragment_tests]].
+            var exportsAfterTheTest = !(_stage == Gen5MslStage.Pixel && options.EarlyFragmentTests && request.PixelEarlyDepth);
+            _pixelDepthExport = exportsAfterTheTest && request.PixelDepthExportEnable &&
                 mrtzExports.Any(instruction => MrtzDepth(instruction) is not null);
-            _pixelStencilExport = request.PixelStencilExportEnable &&
+            _pixelStencilExport = exportsAfterTheTest && request.PixelStencilExportEnable &&
                 mrtzExports.Any(instruction => MrtzStencil(instruction) is not null);
             _pixelSampleMaskExport = request.PixelSampleMaskExportEnable &&
                 mrtzExports.Any(instruction => MrtzSampleMask(instruction) is not null);
@@ -368,6 +378,9 @@ public static partial class Gen5MslTranslator
                         break;
                     case DescriptorBindingKind.CallMarks:
                         _hasCallMarks = true;
+                        break;
+                    case DescriptorBindingKind.ImageAtomicLocks:
+                        // The byte image atomics lock pair-lock slots (Gen5MslTranslator.ByteImageAtomics.cs).
                         break;
                     default:
                         DeclareImageClass(binding, info);
@@ -463,14 +476,24 @@ public static partial class Gen5MslTranslator
         // sharpemu_resolve_device_address, which a multi-dword record resolves once, stays inline,
         // and only the programs CompactMemoryAccessPolicy selects take this form. Below its threshold
         // both stay static inline and the module text is unchanged.
-        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false) =>
+        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
                 ("device_address_linkage", outOfLineDeviceAddresses ? "__attribute__((noinline)) static" : "static inline"),
+                ("missing_device_word", MissingDeviceWord(walksBvh)),
                 ("address_mask", FormatULong(DeviceAddressPaging.AddressMask)),
                 ("page_bits", DeviceAddressPaging.PageBits.ToString(CultureInfo.InvariantCulture)),
                 ("page_offset_mask", FormatULong(DeviceAddressPaging.PageOffsetMask)),
                 ("search_steps", AddressRangeSearchSteps.ToString(CultureInfo.InvariantCulture))));
+
+        // What a dword of a page the dispatch has not mapped reads (resource_prelude.msl and
+        // coherent_load_prelude.msl): all ones in a program with a BVH intersection (upstream
+        // 3b5896ee4 MissingDeviceWord), the null-node value, so the guest's list walks, which end
+        // on a negative link, stop over a missing page instead of spinning on zeros until the GPU
+        // times out with the fault never processed; zero elsewhere. Either value is a placeholder:
+        // the fault bitmap names the page and the host maps it. The templates carry no comment for
+        // this so the source of a program without a BVH stays byte-identical (MslGoldenTests).
+        internal static string MissingDeviceWord(bool walksBvh) => walksBvh ? "0xFFFFFFFFu" : "0u";
 
         // The argument buffer struct: one field per layout descriptor in layout order.
         private void EmitResourceStruct(StringBuilder source)
@@ -846,7 +869,7 @@ public static partial class Gen5MslTranslator
         // The range check of a MUBUF/MTBUF access through a V# in scalar registers (RDNA2 ISA
         // 8.1.5, Table 35), per element of payload bytes at unswizzled offset o (the VGPR
         // offset plus the instruction offset, no SGPR offset), by the OOB_SELECT of word 3
-        // bits 28-29:
+        // bits 28-29 of an RDNA V# (a split GCN V# has MTYPE there: GcnDeviceBufferRangeCheck):
         //   0: index < NUM_RECORDS and o < stride (o + payload <= stride when formatted)
         //   1: index < NUM_RECORDS
         //   2: NUM_RECORDS != 0
@@ -854,6 +877,50 @@ public static partial class Gen5MslTranslator
         //      swizzled, index < that and o + payload <= stride, else o + payload <= that.
         // A V# whose FORMAT is 0 (invalid) is out of range in every mode. Mode 3's SOFFSET
         // reduction follows the ISA's raw-buffer rule; Mesa and LLVM do not describe it.
+        // A split (GCN, GcnStorageImageLowering) V# keeps DATA_FORMAT << 3 | NUM_FORMAT in word 3's format field
+        // (bits 15-18 and 12-14), which the device reads unconverted (upstream SplitDescriptorFormat, 3b5896ee4).
+        // A formatted access rewrites the field into the unified format GCN descriptor normalization maps the pair
+        // to (GcnBufferDescriptor), zero for a pair without one or with DATA_FORMAT INVALID: such a V# loads zeros
+        // and stores nothing. A typed access converts with its own format and only asks whether the V# is bound,
+        // which on GCN is DATA_FORMAT != INVALID whatever NUM_FORMAT says: the field keeps DATA_FORMAT alone.
+        private string SplitDescriptorWord3(string descriptorWord3, bool typed)
+        {
+            if (typed)
+            {
+                return $"({descriptorWord3} & ~0x7000u)";
+            }
+
+            _usesGcnSplitFormats = true;
+            return $"(({descriptorWord3} & ~0x7F000u) | (sharpemu_gcn_split_formats[({descriptorWord3} >> 12u) & 0x7Fu] << 12u))";
+        }
+
+        // The unified format of each split field value (upstream BuildSplitDescriptorFormats).
+        internal static uint[] GcnSplitDescriptorFormats()
+        {
+            var formats = new uint[0x80];
+            for (var unified = 1u; unified <= 77; unified++)
+            {
+                if (Gfx10UnifiedFormat.TryDecodeBuffer(unified, out var dataFormat, out var numberFormat))
+                {
+                    formats[(dataFormat << 3) | numberFormat] = unified;
+                }
+            }
+
+            return formats;
+        }
+
+        private void AppendGcnSplitFormats(StringBuilder source)
+        {
+            if (!_usesGcnSplitFormats)
+            {
+                return;
+            }
+
+            source.Append("static constant uint sharpemu_gcn_split_formats[128] = {");
+            source.Append(string.Join(", ", GcnSplitDescriptorFormats().Select(static format => $"{format}u")));
+            source.AppendLine("};");
+        }
+
         private Func<string, string, string> DeviceBufferOutOfRangeCheck(
             Dictionary<string, string> unswizzledOffsets,
             string descriptorWord3,
@@ -885,6 +952,37 @@ public static partial class Gen5MslTranslator
                     $"({payload} <= {rawRecords} && {at} <= {rawRecords} - {payload}))";
                 return $"({formatValid} && ({mode} == 0u ? ({indexInRange} && {structured}) : {mode} == 1u ? {indexInRange} : " +
                     $"{mode} == 2u ? {records} != 0u : ({scalarInRange} && {raw})))";
+            };
+        }
+
+        // The range check of a MUBUF/MTBUF access through a split (GCN) V# in scalar registers. Word 3 bits 27-29 of
+        // a GCN V# are MTYPE, a cache policy, not RDNA's OOB_SELECT, so they never select a mode: as upstream's device
+        // path (Gen5SpirvTranslator.LoadDeviceBufferDescriptor and IsDeviceBufferByteRangeInRange), an access is in
+        // range when its bytes at soffset + offset + index * stride end within stride == 0 ? NUM_RECORDS :
+        // NUM_RECORDS * stride bytes, the byte size the host gives a bound GCN V# (BufferDescriptorWords.Footprint).
+        // The format field says only whether a formatted or typed access is bound (DATA_FORMAT INVALID is not); a raw
+        // access ignores it, as GCN normalization reads DATA_FORMAT 0 as an untyped byte buffer.
+        private Func<string, string, string> GcnDeviceBufferRangeCheck(
+            Dictionary<string, string> unswizzledOffsets,
+            string descriptorWord3,
+            string size,
+            string stride,
+            string soffset,
+            string index,
+            bool formatted)
+        {
+            var formatValid = formatted ? Temp("bool", $"(({descriptorWord3} >> 12u) & 0x7Fu) != 0u") : null;
+            var element = Temp("uint", $"{soffset} + {index} * {stride}");
+            return (byteOffset, bytes) =>
+            {
+                if (!unswizzledOffsets.TryGetValue(byteOffset, out var offset))
+                {
+                    throw new InvalidOperationException($"device buffer offset {byteOffset} was not placed by its access");
+                }
+
+                var at = $"(ulong)(uint)({element} + {offset})";
+                var fits = $"((ulong){bytes} <= {size} && {at} <= {size} - (ulong){bytes})";
+                return formatValid is null ? fits : $"({formatValid} && {fits})";
             };
         }
 
@@ -1066,6 +1164,10 @@ public static partial class Gen5MslTranslator
             var records = Temp("uint", ScalarExpression(resource + 2));
             var soffset = Temp("uint", scalarOffset);
             var recordIndex = Temp("uint", BufferIndex(control, $"((({descriptorWord3} >> 23u) & 1u) != 0u)"));
+            if (control.SplitDescriptorFormat && (isFormatLoad || isFormatStore))
+            {
+                descriptorWord3 = Temp("uint", SplitDescriptorWord3(descriptorWord3, control.Typed));
+            }
             var placedAddress = PlacedBufferAddress(
                 soffset,
                 recordIndex,
@@ -1086,15 +1188,24 @@ public static partial class Gen5MslTranslator
                     unswizzledOffsets[placed] = $"({placedAddress.Base} + {distance})";
                     return placed;
                 });
-            _deviceBufferFits = DeviceBufferOutOfRangeCheck(
-                unswizzledOffsets,
-                descriptorWord3,
-                descriptor.Stride,
-                records,
-                soffset,
-                recordIndex,
-                swizzled,
-                isFormatLoad || isFormatStore);
+            _deviceBufferFits = control.SplitDescriptorFormat
+                ? GcnDeviceBufferRangeCheck(
+                    unswizzledOffsets,
+                    descriptorWord3,
+                    descriptor.Size,
+                    descriptor.Stride,
+                    soffset,
+                    recordIndex,
+                    isFormatLoad || isFormatStore)
+                : DeviceBufferOutOfRangeCheck(
+                    unswizzledOffsets,
+                    descriptorWord3,
+                    descriptor.Stride,
+                    records,
+                    soffset,
+                    recordIndex,
+                    swizzled,
+                    isFormatLoad || isFormatStore);
 
             if (control.Tfe)
             {
@@ -1126,7 +1237,9 @@ public static partial class Gen5MslTranslator
                 // Word 3 carries the unified format and dst_sel, the same layout the bound
                 // path's specialized word takes; it is read before any destination is written.
                 var memory = DeviceFormatMemory(descriptor, control.Glc);
-                var word3 = Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
+                var word3 = control.SplitDescriptorFormat
+                    ? descriptorWord3
+                    : Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
                 if (!control.Typed)
                 {
                     EmitDecodedBufferFormatLoad(memory, byteOffset, word3, control.VectorData, components, d16);
@@ -1144,7 +1257,7 @@ public static partial class Gen5MslTranslator
 
             var mask = DeviceAddressPaging.AddressMask;
             if (isFormatStore && d16.Enabled && control.Typed &&
-                !(Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out var d16DataFormat, out _) &&
+                !(Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out var d16DataFormat, out _) &&
                   Gfx10UnifiedFormat.ComponentCount(d16DataFormat) != 0))
             {
                 // A D16 store packs halves; no raw dword store stands in for its format.
@@ -1155,10 +1268,12 @@ public static partial class Gen5MslTranslator
             // A typed store whose format does not decode is a raw dword store, as on the bound path.
             if (isFormatStore &&
                 (!control.Typed ||
-                 (Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out var typedDataFormat, out _) &&
+                 (Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out var typedDataFormat, out _) &&
                   Gfx10UnifiedFormat.ComponentCount(typedDataFormat) != 0)))
             {
-                var word3 = Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
+                var word3 = control.SplitDescriptorFormat
+                    ? descriptorWord3
+                    : Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
                 EmitDeviceFormatStore(
                     descriptor,
                     byteOffset,
@@ -2298,7 +2413,8 @@ public static partial class Gen5MslTranslator
                     candidateElements.Add((candidate, (uint)candidateElement));
                 }
 
-                selector = SelectIndirectCandidate(imageInfo, keyMemoryIndex, (uint)candidateElements.Count);
+                selector = SelectIndirectCandidate(imageInfo, IndirectCandidateKey(memoryIndex, keyMemoryIndex, image),
+                    (uint)candidateElements.Count);
                 elements = candidateElements;
                 return true;
             }
@@ -2416,11 +2532,13 @@ public static partial class Gen5MslTranslator
             out int resourceIndex,
             (uint Resource, uint Element)? fixedElement = null,
             bool heapVolumeLayers = false,
-            ImageNumericClass heapNumericClass = ImageNumericClass.Float)
+            ImageNumericClass heapNumericClass = ImageNumericClass.Float,
+            int? compareView = null)
         {
             error = string.Empty;
             resourceIndex = -1;
             compareFunction = -1;
+            _compareSampler = -1;
             samplerInfo = null;
             packedFormat = DescriptorConstants.InvalidFormat;
             texture = string.Empty;
@@ -2443,7 +2561,8 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            resourceIndex = (int)(fixedElement?.Resource ?? entry.Resource);
+            // A compare pair's access reads the view TryEmitCompareViewPair selected.
+            resourceIndex = compareView ?? (int)(fixedElement?.Resource ?? entry.Resource);
             var imageInfo = info.Images[resourceIndex];
             var bindingKind = ImageDescriptorBinding.ForImage(imageInfo);
             if (bindingKind is null || !_imageClasses.TryGetValue(bindingKind.Value, out var imageClass))
@@ -2455,7 +2574,8 @@ public static partial class Gen5MslTranslator
             // Metal multisampled textures expose read() with a sample index and nothing
             // else: no sampling, no writes. The binding layout already refuses storage
             // MSAA classes, so only the sampled fetch paths can reach one.
-            if (imageClass.Multisampled && instruction.Opcode is not ("ImageLoad" or "ImageLoadMip" or "ImageMsaaLoad" or "ImageGetResinfo"))
+            if (imageClass.Multisampled && !Gen5ShaderTranslator.IsImageLoadOperation(instruction.Opcode) &&
+                instruction.Opcode is not ("ImageMsaaLoad" or "ImageGetResinfo"))
             {
                 error = $"multisampled image opcode {instruction.Opcode} is not supported on Metal";
                 return false;
@@ -2497,6 +2617,14 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
+                heapSlot = BindlessHeap.VolumeLayerSlot;
+                imageClass = HeapVolumeLayerClass();
+            }
+            else if (fromHeap && heapSlot == BindlessHeap.OneDimensionalSlot && instruction.Opcode == "ImageGetResinfo")
+            {
+                // IMAGE_GET_RESINFO reports the T#'s own size whatever dimension the instruction names, and compilers
+                // commonly encode it 1D. A record's 2D texture has no 1D view, so the query reads it through the 2D-array
+                // class, which serves one-row, 2D and 2D-array textures alike (upstream d06586e7f).
                 heapSlot = BindlessHeap.VolumeLayerSlot;
                 imageClass = HeapVolumeLayerClass();
             }
@@ -2575,6 +2703,23 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
+                // The colour twin of a compare pair samples through the plain copy of its S#, the native view through
+                // the comparison copy (ResourceMaterializer splits a sampler both use).
+                if (compareView.HasValue && samplerIndex < (uint)info.Samplers.Count &&
+                    info.Samplers[(int)samplerIndex].DepthCompare != imageInfo.DepthCompare)
+                {
+                    var first = info.Samplers[(int)samplerIndex];
+                    var slot = info.Samplers.FindIndex(sampler => sampler.Source == first.Source &&
+                        sampler.ForcePointFiltering == first.ForcePointFiltering && sampler.DepthCompare == imageInfo.DepthCompare);
+                    if (slot < 0)
+                    {
+                        error = "compare pair view has no matching plain or comparison sampler";
+                        return false;
+                    }
+
+                    samplerIndex = (uint)slot;
+                }
+
                 var samplerElement = request.Bindings.Find(DescriptorBindingKind.Samplers)!.Resources.ToList()
                     .IndexOf(info.SamplerBinding(samplerIndex));
                 samplerName = Temp("sampler", $"{ResourcesName}.samplers[{samplerElement}]");
@@ -2585,6 +2730,9 @@ public static partial class Gen5MslTranslator
             // A compare access of a format with no host depth view tests the texel in the
             // shader with the paired S#'s function, which the materializer recorded.
             compareFunction = imageInfo.EmulatedCompareFunction;
+            // A run-time function (RuntimeDepthCompare.SamplerFunction) is read from the CompareSamplers entry of the
+            // record's plan sampler, the index RuntimeDepthCompare.Write packs (Gen5MslTranslator.DepthCompare.cs).
+            _compareSampler = entry.Sampler == MemoryAccessInfo.NoResource ? -1 : (int)entry.Sampler;
             packedFormat = imageInfo.PackedFormat;
             return true;
         }
@@ -2661,9 +2809,33 @@ public static partial class Gen5MslTranslator
 
         // Searches the sorted key mapping of an indirect table for the captured key; the
         // result is the candidate-local index, candidate 0 when the key is absent or out of range.
-        private string SelectIndirectCandidate(ImageResource imageInfo, int keyMemoryIndex, uint candidateCount)
+        // The key an indirect access looks its candidate up by. A first-lane descriptor that selects between two table
+        // entries (ShaderCompileRequest.AlternateImageSlots, ResourceTracker.FirstLaneImages) has no captured key: the
+        // access compares its eight live descriptor SGPRs with the alternate entry's unmodified table words and takes
+        // key 1 (the alternate candidate) when all match, 0 (the primary) otherwise, as upstream's SPIR-V does. Any
+        // other access reads the key its key load captured, or 0 (candidate 0) without one.
+        private string IndirectCandidateKey(int memoryIndex, int keyMemoryIndex, Gen5ImageControl image)
         {
-            var key = _indirectKeyScratch.TryGetValue(keyMemoryIndex, out var scratch) ? scratch : "0u";
+            if (_request.AlternateImageSlots.TryGetValue(memoryIndex, out var slots))
+            {
+                var matches = slots.Select((slot, word) =>
+                    $"{ScalarExpression(image.ScalarResource + (uint)word)} == {LoadFlattenedWord($"{slot}u")}");
+                return Temp("uint", $"({string.Join(" && ", matches)}) ? 1u : 0u");
+            }
+
+            return _indirectKeyScratch.TryGetValue(keyMemoryIndex, out var scratch) ? scratch : "0u";
+        }
+
+        private string SelectIndirectCandidate(ImageResource imageInfo, string key, uint candidateCount)
+        {
+            if ((imageInfo.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
+            {
+                // An indexed sampled table (ResourceMaterializer.IndexSampledTables): the flattened-table word at the
+                // pointer slot holds where this draw's key map starts, and the map's length varies per draw.
+                var pointer = imageInfo.IndirectMappingOffset & ~DescriptorConstants.IndirectMapPointer;
+                return SearchImageKey(Temp("uint", LoadFlattenedWord($"{pointer}u")), key, candidateCount);
+            }
+
             var mapping = imageInfo.IndirectMappingOffset;
             var count = Temp("uint", LoadFlattenedWord($"{mapping}u"));
             var low = Temp("uint", "0u");
@@ -2686,6 +2858,28 @@ public static partial class Gen5MslTranslator
             // The mapping holds candidate-local indices: the root's candidate list in order.
             var mapped = Temp("uint", LoadFlattenedWord(mappedSlot));
             return Temp("uint", $"{found} && {mapped} < {candidateCount}u ? {mapped} : 0u");
+        }
+
+        // Lower bound in a sorted list of key/candidate pairs at a map the draw places (upstream SearchImageKey): word
+        // `mapping` holds the pair count, the pairs follow. A key with no pair, or a candidate past the list, is
+        // candidate 0 (the missing-key view). The search halves a range the table bounds, so it ends.
+        private string SearchImageKey(string mapping, string key, uint capacity)
+        {
+            var count = Temp("uint", LoadFlattenedWord(mapping));
+            var low = Temp("uint", "0u");
+            var high = Temp("uint", count);
+            Line($"while ({low} < {high})");
+            Line("{");
+            _indent++;
+            var middle = Temp("uint", $"{low} + (({high} - {low}) >> 1u)");
+            var probe = Temp("uint", LoadFlattenedWord($"{mapping} + 1u + ({middle} << 1u)"));
+            Line($"if ({probe} < {key}) {{ {low} = {middle} + 1u; }} else {{ {high} = {middle}; }}");
+            _indent--;
+            Line("}");
+            var inside = Temp("bool", $"{low} < {count}");
+            var pair = Temp("uint", $"{mapping} + 1u + (({inside} ? {low} : 0u) << 1u)");
+            var slot = Temp("uint", LoadFlattenedWord($"{pair} + 1u"));
+            return Temp("uint", $"{inside} && {LoadFlattenedWord(pair)} == {key} && {slot} < {capacity}u ? {slot} : 0u");
         }
 
         // ---- global data share ----

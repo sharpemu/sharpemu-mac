@@ -1014,6 +1014,9 @@ internal static class MetalShaderPrewarm
             stableImageLimits: stableImageLimits,
             runtimeImageSwizzles: MetalRenderHost.PrewarmRuntimeImageSwizzles,
             nonUniformSampledImageIndexing: MetalRenderHost.PrewarmNonUniformSampledImageIndexing,
+            // As the live request carries it (MetalRenderHost's IShaderPipelineHost.MaxComputeSharedMemoryBytes); Metal leaves
+            // SubgroupVotesAsBallots, ShaderRoundingModeRteFloat32Supported and TableBlocks at their defaults, as here.
+            maxComputeSharedMemoryBytes: SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.MaxComputeSharedMemoryBytes,
             // As the live dispatch plans it (IShaderPipelineHost.SupportsBindlessHeap): a linked record holds the
             // heap policy it was linked with and is refused under another.
             bindlessHeap: MetalRenderHost.BindlessHeapEnabled);

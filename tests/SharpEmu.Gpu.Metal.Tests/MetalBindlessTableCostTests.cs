@@ -199,6 +199,35 @@ public sealed unsafe class MetalBindlessTableCostTests(ITestOutputHelper output)
         Assert.Equal(count - 1, rig.Host.BindlessIncrementalSkipped - skipped);
     }
 
+    // A GPU or command-processor write recorded into the bytes of an entry the cache serves as a window view (a linear
+    // texture that samples guest memory in place: nothing to reload) makes the table memo miss and that entry resolve
+    // again, so its full acquire orders the bind after the write (waits for the completion that lands a CPU store, lands a
+    // held copy). The table memo used to hold: the view's binding version and the epoch stayed, and the bind read the
+    // bytes from before the write (review-cachefix3).
+    [Fact]
+    public void AWriteIntoAWindowViewEntryResolvesThatEntryAgain()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig();
+        const int count = 16;
+        const int written = 5;
+        var table = rig.Table(count);
+        rig.Bind(table);
+        rig.Bind(table);
+        rig.Bind(table);
+        var image = rig.Host.ImageCache.GetImage(rig.Field<ResourceSlotIdentifier[]>(table, "Images")[written]);
+        Assert.True(image.IsWindowLinearView, "the entry's linear texture is not a window view, so the scene does not test one");
+        var hits = rig.Host.BindlessTableMemoHits;
+        rig.Bind(table);
+        Assert.Equal(hits + 1, rig.Host.BindlessTableMemoHits);
+        var skipped = rig.Host.BindlessIncrementalSkipped;
+
+        rig.Host.ImageCache.InvalidateMemoryFromGpu(Rig.TextureAddress(written), 256);
+        rig.Bind(table);
+        Assert.Equal(hits + 1, rig.Host.BindlessTableMemoHits);
+        Assert.Equal(count - 1, rig.Host.BindlessIncrementalSkipped - skipped);
+    }
+
     // A table entry whose T# names memory the guest has not mapped binds the null texture, as upstream's heap records
     // do, instead of an image whose upload would stop the GPU; it is looked at again at every bind and takes its texture
     // once the memory is mapped. With SHARPEMU_METAL_V2_BINDLESS_UNMAPPED_NULL=0 the upload stops the GPU.

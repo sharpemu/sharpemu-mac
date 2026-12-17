@@ -14,7 +14,8 @@ public sealed partial class VertexInputResolverTests
 {
     private (RegisteredShader Shader, uint[] UserData) PrepareHistoryFixture()
     {
-        var shader = RegisterTables(semanticCount: 2);
+        // The registered shader carries the semantics captured from its header when it was registered.
+        var shader = RegisterTables(semanticCount: 2, semantics: [SemanticWord(0, 0, 2), SemanticWord(1, 4, 2)]);
         WriteWord(Semantics, SemanticWord(0, 0, 2));
         WriteWord(Semantics + 4, SemanticWord(1, 4, 2));
         WriteWord(AttributeTable, AttributeWord(0, AttributeFormat32x2Float, 0));
@@ -89,7 +90,7 @@ public sealed partial class VertexInputResolverTests
         Assert.True(VertexInputResolver.TryReadTables(_context, shader, 32, out var empty, out _));
         Assert.NotNull(empty);
         Assert.Equal(VertexTableMetadata.NoRegister, empty.VertexBufferRegister);
-        Assert.False(VertexInputResolver.TryReadTables(_context, shader with { UserDataAddress = 0 }, 32, out var failed, out _));
+        Assert.False(VertexInputResolver.TryReadTables(_context, shader with { HasUserData = false }, 32, out var failed, out _));
         Assert.NotNull(failed);
         Assert.Empty(failed.InputSemantics);
     }
@@ -162,7 +163,9 @@ public sealed partial class VertexInputResolverTests
         VertexInputResolver.ResolveVertexInputs(_context, shader, userData, metadataCache: cache, codeHash: 1);
         WriteBuffer(0, StreamBase, 16, 3);
         WriteWord(Semantics, SemanticWord(0, 12, 2));
-        var changed = VertexInputResolver.ResolveVertexInputs(_context, shader, userData, metadataCache: cache, codeHash: 2);
+        // The new code identity is a new registration, whose captured semantics are the rewritten header's.
+        var rewritten = shader with { InputSemantics = [SemanticWord(0, 12, 2), SemanticWord(1, 4, 2)] };
+        var changed = VertexInputResolver.ResolveVertexInputs(_context, rewritten, userData, metadataCache: cache, codeHash: 2);
         Assert.NotSame(first.Attributes, changed.Attributes);
         Assert.Equal(12, changed.Attributes[0].RegisterStart);
         Assert.Equal(0, first.Attributes[0].RegisterStart);

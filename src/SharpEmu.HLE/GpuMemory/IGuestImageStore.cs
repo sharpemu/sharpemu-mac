@@ -16,5 +16,8 @@ public interface IGuestImageStore
     // read the bytes before it. Unlike a fault, nothing may be put under these bytes now.
     bool MarkCpuWriteLanded(ulong address, ulong size) => MarkCpuWrite(address, size);
 
+    // Called on the GPU queue before changing a mapping. Unknown stores retain the lifetime barrier.
+    bool IsRangeUncached(ulong address, ulong size) => false;
+
     void Unregister(ulong address, ulong size);
 }

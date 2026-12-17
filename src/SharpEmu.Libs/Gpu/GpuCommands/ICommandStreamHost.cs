@@ -125,6 +125,17 @@ public interface ICommandStreamHost
 {
     ICpuMemory Memory { get; }
 
+    // The indirect-argument window (IndirectArgumentWindow): a host that returns a tracker keeps the operand an indirect
+    // packet fetched when its own shader overwrites the record. Public so an extracted backend can take part.
+    IndirectArgumentWrites? IndirectArgumentWrites => null;
+    // The record's bytes as the CPU holds them, without waiting for GPU work; false when the host cannot tell.
+    bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
+    // A host that records whole draws and dispatches behind the interpreter (on another thread, or later on this one)
+    // runs all of that work before returning, and says whether there was any. The window asks before it answers a
+    // packet that fetches a record it already holds again: the work queued since may keep that record's operand or end
+    // it, as the same work recorded in stream order would have before the packet was reached.
+    bool SettleDeferredWork() => false;
+
     IRenderHost? RenderHost => this as IRenderHost;
 
     bool TryRecordLodStatistics(ulong destination, uint size) => false;
@@ -137,6 +148,13 @@ public interface ICommandStreamHost
     /// </summary>
     bool TryRecordLodStatistics(ulong destination, uint size, bool resetCounters) =>
         TryRecordLodStatistics(destination, size);
+
+    // The same on the queue that recorded the packet (the Vulkan presenter records the report on that queue's stream).
+    bool TryRecordLodStatistics(int queueId, ulong destination, uint size) => TryRecordLodStatistics(destination, size);
+
+    // The interpreter's call. The Metal host implements the reset form; a host that records per queue implements this.
+    bool TryRecordLodStatistics(int queueId, ulong destination, uint size, bool resetCounters) =>
+        TryRecordLodStatistics(destination, size, resetCounters);
 
     // Reads guest memory the GPU may have written; the host synchronizes GPU-owned pages first.
     bool TryReadGuest(ulong address, Span<byte> destination);
@@ -174,6 +192,12 @@ public interface ICommandStreamHost
     // What the host knows about a guest range a read of the stream could not read (mapped, unmapped since, private),
     // for the fatal that ends the stream. Diagnostics only.
     string DescribeGuestRead(ulong address, ulong size) => string.Empty;
+    // A read of a command buffer whose packets the stream reads next, through TryReadGuestOperand or TryReadGuest:
+    // spanBytes from the address on are that buffer. A host that must wait for earlier work before this read also
+    // brings in the whole span then, so the reads of the packets that follow need no wait of their own. The bytes
+    // read are the same.
+    bool TryReadCommandSpan(ulong address, Span<byte> destination, ulong spanBytes, bool operand) =>
+        operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
 
     // Reads the label a wait polls. A stale value only suspends the wait until a retry, so a host
     // that runs work behind the stream need not complete it first.
@@ -192,6 +216,10 @@ public interface ICommandStreamHost
 
     // Accept the complete run or leave every packet for the normal draw handler.
     bool TryDrawIndexedRun(ulong submitId, in DrawIndexedArguments first, ReadOnlySpan<uint> offsets) => false;
+
+    // The render host rewrites the vertex order of last-provoking-vertex and polygon-mode draws on the CPU
+    // (IRenderHost.RewritesVertexOrderOnCpu): such draws need their counts, so they never form an indexed draw run.
+    bool RewritesVertexOrderOnCpu => false;
 
     // Reads on this thread now serve a draw at this stream position: a range earlier work may still
     // write refuses with SerialResolveRequiredException, every other read lands in the log.
@@ -279,6 +307,13 @@ public interface ICommandStreamHost
     // Starts a slice of a submission; the geometry snapshots were captured when it was submitted.
     void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots);
 
+    // The stream passed a point the guest CPU orders its stores against without a new submission: a wait met by a
+    // label in guest memory, or a rewind whose valid bit is set. Commands after it must see the CPU's earlier stores, so
+    // a host that captures guest memory once per stretch of the stream starts a new stretch here.
+    void NoteGuestOrderPoint()
+    {
+    }
+
     void Flush();
 
     void FlushSlice() => Flush();
@@ -358,6 +393,12 @@ public interface ICommandStreamHost
     bool HasPendingPublications(int queueId) => false;
 
     bool HasGpuWrittenCommandData(ulong address, ulong size) => true;
+
+    // The indirect-argument window's question (IndirectArgumentWindow.Fetch, PreserveReads): may GPU work still write
+    // this record? Separate from HasGpuWrittenCommandData, which also decides whether a register or ticket table captured
+    // at submit may be used: a host that answers the window exactly but cannot answer for tables (work it holds
+    // unrecorded, GPU stores that already landed) keeps re-reading tables.
+    bool HasGpuWrittenIndirectArguments(ulong address, ulong size) => HasGpuWrittenCommandData(address, size);
 
     bool HasPendingMemoryPublication(ulong address, ulong size) => false;
 
@@ -469,6 +510,8 @@ public interface ICommandStreamHost
     bool IsFlipDone(int handle, int index);
 
     // A video-out export flip reached its place in the graphics queue: capture the buffer now.
+    void PrepareRecordedGpuFlip(int queueId, int handle, int index, ulong requestId, int mode, long argument) =>
+        PrepareCpuFlip(handle, index, requestId);
     void PrepareCpuFlip(int handle, int index, ulong requestId);
 
     void DrawIndexed(ulong submitId, in DrawIndexedArguments arguments);

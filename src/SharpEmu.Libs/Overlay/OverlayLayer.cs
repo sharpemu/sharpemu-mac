@@ -7,9 +7,30 @@ namespace SharpEmu.Libs.Overlay;
 
 public abstract class OverlayLayer
 {
+    public const int SystemOrder = 100;
+
+    private static int _nextLayerId;
     private long _revision;
 
-    public long Revision => Interlocked.Read(ref _revision);
+    /// <summary>
+    /// The layer's identity for presenters and the split: given once, at registration, and never reused, so a layer
+    /// registered later (anywhere in the draw order) never takes the frame another layer painted.
+    /// </summary>
+    public int LayerId { get; private set; } = -1;
+
+    internal void AssignLayerId()
+    {
+        if (LayerId < 0)
+        {
+            LayerId = Interlocked.Increment(ref _nextLayerId);
+        }
+    }
+
+    public virtual long Revision => Interlocked.Read(ref _revision);
+
+    public virtual int Order => 0;
+
+    internal virtual int HorizontalOffset => 0;
 
     public abstract bool IsVisible { get; }
 
@@ -43,7 +64,9 @@ public static class OverlayLayers
     {
         lock (Gate)
         {
-            _layers = [.. _layers, layer];
+            layer.AssignLayerId();
+            var index = Array.FindIndex(_layers, existing => existing.Order > layer.Order);
+            _layers = index < 0 ? [.. _layers, layer] : [.. _layers[..index], layer, .. _layers[index..]];
         }
 
         NoteChanged();

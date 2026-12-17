@@ -9,6 +9,9 @@ public static class GcnBufferDescriptor
 {
     private static readonly uint[] Formats = BuildFormats();
 
+    // GCN V# word 3 bits 27-29 (MTYPE).
+    internal const uint MemoryTypeMask = 7u << 27;
+
     internal static bool TryNormalizeFormat(uint legacy, out uint unified)
     {
         unified = legacy < 8 ? 0u : legacy < Formats.Length ? Formats[legacy] : uint.MaxValue;
@@ -33,7 +36,10 @@ public static class GcnBufferDescriptor
         var unified = format < 8 ? 0u : Formats[format];
         if (unified == uint.MaxValue)
             throw new InvalidDataException($"Unsupported GCN buffer format: data={format >> 3} number={format & 7}.");
-        result[3] = (words[3] & ~(127u << 12)) | (unified << 12);
+        // Word 3 bits 27-29 are GCN MTYPE, a cache policy with no unified meaning; left in place, bits 28-29 read as
+        // RDNA OOB_SELECT. A GCN V#'s range is its byte footprint (stride == 0 ? NUM_RECORDS : NUM_RECORDS * stride)
+        // whatever MTYPE says, so the unified words carry OOB_SELECT 0 and no consumer selects a bounds mode from it.
+        result[3] = (words[3] & ~(127u << 12) & ~MemoryTypeMask) | (unified << 12);
         return result;
     }
 
@@ -44,7 +50,7 @@ public static class GcnBufferDescriptor
         // GFX6/7 DATA_FORMAT uses the same component layouts as the common format table.
         // Preserve only exact pairs: legacy SNORM_OGL has no equivalent here.
         for (var unified = 0u; unified <= 77; unified++)
-            if (Gfx10UnifiedFormat.TryDecode(unified, out var data, out var number))
+            if (Gfx10UnifiedFormat.TryDecodeBuffer(unified, out var data, out var number))
                 result[(data << 3) | number] = unified;
         return result;
     }

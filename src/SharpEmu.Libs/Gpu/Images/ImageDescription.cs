@@ -39,6 +39,15 @@ public struct MetadataDescription
     public uint ColorMetadataBaseLayer;
     public bool PackedColorClearSupported;
     public GpuClearColor PackedColorClear;
+
+    internal readonly bool SameAs(in MetadataDescription other) =>
+        Range == other.Range && Kind == other.Kind && Control == other.Control && DccClearWord == other.DccClearWord &&
+        Compression == other.Compression && StencilCompressed == other.StencilCompressed &&
+        DccClearRegisterValid == other.DccClearRegisterValid && DccAlphaMsb == other.DccAlphaMsb &&
+        NativeColorClear == other.NativeColorClear && ColorAlphaOnLeastSignificantBits == other.ColorAlphaOnLeastSignificantBits &&
+        ColorMetadataBaseLayer == other.ColorMetadataBaseLayer && PackedColorClearSupported == other.PackedColorClearSupported &&
+        PackedColorClear.Uint32_0 == other.PackedColorClear.Uint32_0 && PackedColorClear.Uint32_1 == other.PackedColorClear.Uint32_1 &&
+        PackedColorClear.Uint32_2 == other.PackedColorClear.Uint32_2 && PackedColorClear.Uint32_3 == other.PackedColorClear.Uint32_3;
 }
 
 public readonly record struct SubresourceCount(uint Levels, uint Layers) : IComparable<SubresourceCount>
@@ -81,6 +90,24 @@ public struct MipLevelLayout
 public struct MipLevelLayouts
 {
     private MipLevelLayout[]? _levels;
+
+    // The same table: one shared array (copies of a description share it until a write), or equal levels. Conservative
+    // enough for RenderRecorder's attachment-request identity, which may only answer true when nothing differs.
+    internal readonly bool SameAs(in MipLevelLayouts other)
+    {
+        if (ReferenceEquals(_levels, other._levels)) return true;
+        ReadOnlySpan<MipLevelLayout> left = _levels, right = other._levels;
+        var count = Math.Max(left.Length, right.Length);
+        for (var i = 0; i < count; i++)
+        {
+            var a = i < left.Length ? left[i] : default;
+            var b = i < right.Length ? right[i] : default;
+            if (a.Offset != b.Offset || a.Size != b.Size || a.Pitch != b.Pitch || a.Height != b.Height || a.TailOffset != b.TailOffset)
+                return false;
+        }
+
+        return true;
+    }
 
     // Build a chain with one owned array instead of copying an increasingly long array for
     // every level. Existing value copies and the caller's input remain independent. As with
@@ -144,6 +171,7 @@ public struct ImageDescription
     public uint BytesPerBlock;
     public uint Samples;
     public GuestTileMode TileMode;
+    public uint PipeBankXor;
     public bool Bgra16;
     public MipLevelLayouts MipLayout;
 
@@ -161,11 +189,15 @@ public struct ImageDescription
     // The bytes of the guest range the image's levels occupy: the whole range, or for an image of
     // resident levels only the span of those levels (the levels before FirstLevel are not part of
     // the image and take no memory in the working-set accounting).
-    public readonly ulong HeldGuestSize => HeldGuestRange.Size;
+    public readonly ulong HeldGuestSize => ResidentLevelFootprint.Size;
 
-    // The guest range the image's levels occupy (HeldGuestSize). A streamed texture's missing levels
-    // lie in memory that other resources may own, so only this range holds the image's data.
-    public readonly GuestSpan HeldGuestRange
+    // The guest range the image's levels occupy. A streamed texture's missing levels lie in memory that
+    // other resources may own, so only this range holds the image's data. Array mip sizes include all
+    // layers, but their bytes can be separated by the full guest slice stride, so an array holds its
+    // whole range (its HeldGuestSize still counts the resident levels only).
+    public readonly GuestSpan HeldGuestRange => Resources.Layers > 1 ? Data : ResidentLevelFootprint;
+
+    private readonly GuestSpan ResidentLevelFootprint
     {
         get
         {
@@ -229,6 +261,20 @@ public struct ImageDescription
     public readonly bool IsCompatible(in ImageDescription other) =>
         PixelFormat == other.PixelFormat && Samples == other.Samples && BytesPerBlock == other.BytesPerBlock;
 
+    public readonly bool SameTiling(in ImageDescription other) => TileMode == other.TileMode && PipeBankXor == other.PipeBankXor;
+
+    public static ulong SplitPipeBankXor(GuestTileMode tileMode, ulong address, out uint pipeBankXor)
+    {
+        var blockMask = tileMode switch
+        {
+            GuestTileMode.Display4KBXor or GuestTileMode.Standard4KBXor => 0xFFFUL,
+            GuestTileMode.Display64KBXor => 0xFFFFUL,
+            _ => 0UL,
+        };
+        pipeBankXor = (uint)(address & blockMask);
+        return address & ~blockMask;
+    }
+
     // Return the matching mip level in the containing image, or -1 if none matches.
     public readonly int FindMatchingMipLevel(in ImageDescription container)
     {
@@ -254,7 +300,7 @@ public struct ImageDescription
         // A view inside another image's chain is found by guest level; an image holding only the
         // resident tail of its chain numbers its levels from another one, so it never matches.
         if (FirstLevel != 0 || container.FirstLevel != 0 ||
-            !IsCompatible(container) || TileMode != container.TileMode || Type != container.Type || IsVolume ||
+            !IsCompatible(container) || !SameTiling(container) || Type != container.Type || IsVolume ||
             Resources.Levels != 1 || Resources.Layers == 0 || container.Resources.Layers == 0 || mip < 0 ||
             (uint)mip >= container.Resources.Levels || container.Resources.Levels > MaxLevels ||
             !IsValidRange(Data) || !IsValidRange(container.Data) || Data.Address < container.Data.Address || Data.End > container.Data.End)
@@ -417,12 +463,12 @@ public struct ImageDescription
     {
         if (!IsValidOptionalRange(Data))
         {
-            throw GpuFatal.Fatal($"The image data range is invalid: address=0x{Data.Address:X16} size=0x{Data.Size:X16}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"The image data range is invalid: address=0x{Data.Address:X16} size=0x{Data.Size:X16}.");
         }
 
         if (!IsValidOptionalRange(Stencil))
         {
-            throw GpuFatal.Fatal($"The image stencil range is invalid: address=0x{Stencil.Address:X16} size=0x{Stencil.Size:X16}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"The image stencil range is invalid: address=0x{Stencil.Address:X16} size=0x{Stencil.Size:X16}.");
         }
 
         if (PixelFormat == GpuFormat.Undefined)
@@ -432,7 +478,7 @@ public struct ImageDescription
                 Extent.Width == 0 || Extent.Height == 0 || Extent.Depth == 0 ||
                 Resources.Levels != 1 || Resources.Layers != 1 || Samples != 1 || Pitch != 0 || BytesPerBlock != 0)
             {
-                throw GpuFatal.Fatal("A stencil-association image must carry only a data range and an extent.");
+                throw ImageRequestBuilders.InvalidDescriptor("A stencil-association image must carry only a data range and an extent.");
             }
 
             return;
@@ -442,38 +488,38 @@ public struct ImageDescription
             Resources.Levels > MaxLevels || Resources.Layers == 0 || VulkanSampleCount(Samples) == 0 ||
             BytesPerBlock == 0 || (Data.Address != 0 && Pitch == 0))
         {
-            throw GpuFatal.Fatal($"The image geometry or format is invalid: extent={Extent.Width}x{Extent.Height}x{Extent.Depth} levels={Resources.Levels} layers={Resources.Layers} samples={Samples} bytesPerBlock={BytesPerBlock} pitch={Pitch}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"The image geometry or format is invalid: extent={Extent.Width}x{Extent.Height}x{Extent.Depth} levels={Resources.Levels} layers={Resources.Layers} samples={Samples} bytesPerBlock={BytesPerBlock} pitch={Pitch}.");
         }
 
         switch (Type)
         {
             case GuestImageType.Color1D when Extent.Height != 1 || Extent.Depth != 1:
-                throw GpuFatal.Fatal($"A 1D image must have a height and depth of one: extent={Extent.Width}x{Extent.Height}x{Extent.Depth}.");
+                throw ImageRequestBuilders.InvalidDescriptor($"A 1D image must have a height and depth of one: extent={Extent.Width}x{Extent.Height}x{Extent.Depth}.");
             case GuestImageType.Color3D when Resources.Layers != 1:
-                throw GpuFatal.Fatal($"A 3D image cannot have array layers: layers={Resources.Layers}.");
+                throw ImageRequestBuilders.InvalidDescriptor($"A 3D image cannot have array layers: layers={Resources.Layers}.");
             case GuestImageType.Color2D when Extent.Depth != 1:
-                throw GpuFatal.Fatal($"A 2D image must have a depth of one: extent={Extent.Width}x{Extent.Height}x{Extent.Depth}.");
+                throw ImageRequestBuilders.InvalidDescriptor($"A 2D image must have a depth of one: extent={Extent.Width}x{Extent.Height}x{Extent.Depth}.");
             case GuestImageType.Color1D:
             case GuestImageType.Color2D:
             case GuestImageType.Color3D:
                 break;
             default:
-                throw GpuFatal.Fatal($"The image type is not a base type: type={(uint)Type}.");
+                throw ImageRequestBuilders.InvalidDescriptor($"The image type is not a base type: type={(uint)Type}.");
         }
 
         if (FirstLevel != 0 && (Samples != 1 || IsVolume || FirstLevel + Resources.Levels > MaxLevels))
         {
-            throw GpuFatal.Fatal($"A resident-mip image needs a single-sample 2D chain: firstLevel={FirstLevel} levels={Resources.Levels} samples={Samples} type={Type}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"A resident-mip image needs a single-sample 2D chain: firstLevel={FirstLevel} levels={Resources.Levels} samples={Samples} type={Type}.");
         }
 
         if (Samples > 1 && Resources.Levels != 1)
         {
-            throw GpuFatal.Fatal($"A multisampled image cannot have mip levels: samples={Samples} levels={Resources.Levels}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"A multisampled image cannot have mip levels: samples={Samples} levels={Resources.Levels}.");
         }
 
         if (Metadata.StencilCompressed && !HasStencil)
         {
-            throw GpuFatal.Fatal("Compressed stencil metadata needs a stencil plane.");
+            throw ImageRequestBuilders.InvalidDescriptor("Compressed stencil metadata needs a stencil plane.");
         }
 
         switch (Metadata.Kind)
@@ -483,19 +529,19 @@ public struct ImageDescription
                     Metadata.DccClearWord != 0 || Metadata.Compression != DisplayCompression.Uncompressed || Metadata.StencilCompressed ||
                     Metadata.DccClearRegisterValid || Metadata.DccAlphaMsb)
                 {
-                    throw GpuFatal.Fatal("An image without metadata carries metadata state.");
+                    throw ImageRequestBuilders.InvalidDescriptor("An image without metadata carries metadata state.");
                 }
 
                 break;
             case MetadataKind.Htile:
                 if (!IsValidRange(Metadata.Range) || Metadata.Compression != DisplayCompression.Uncompressed)
                 {
-                    throw GpuFatal.Fatal($"The HTile metadata is invalid: address=0x{Metadata.Range.Address:X16} size=0x{Metadata.Range.Size:X16}.");
+                    throw ImageRequestBuilders.InvalidDescriptor($"The HTile metadata is invalid: address=0x{Metadata.Range.Address:X16} size=0x{Metadata.Range.Size:X16}.");
                 }
 
                 if (Metadata.DccClearWord != 0 || Metadata.DccClearRegisterValid || Metadata.DccAlphaMsb)
                 {
-                    throw GpuFatal.Fatal("HTile metadata carries DCC clear state.");
+                    throw ImageRequestBuilders.InvalidDescriptor("HTile metadata carries DCC clear state.");
                 }
 
                 break;
@@ -504,7 +550,7 @@ public struct ImageDescription
                     Metadata.Range.Size > TrackerLayout.SpaceBytes - Metadata.Range.Address ||
                     Metadata.Compression == DisplayCompression.Unsupported)
                 {
-                    throw GpuFatal.Fatal($"The DCC metadata is invalid: address=0x{Metadata.Range.Address:X16} size=0x{Metadata.Range.Size:X16} compression={Metadata.Compression}.");
+                    throw ImageRequestBuilders.InvalidDescriptor($"The DCC metadata is invalid: address=0x{Metadata.Range.Address:X16} size=0x{Metadata.Range.Size:X16} compression={Metadata.Compression}.");
                 }
 
                 break;
@@ -530,9 +576,19 @@ public sealed record DepthFormatRule(GuestDepthFormat DepthFormat, GuestPixelFor
         new(GuestDepthFormat.Z32Float, GuestPixelFormat.Bits32Float, 4, GpuFormat.D32Sfloat, [GpuFormat.D32SfloatS8Uint, GpuFormat.Undefined, GpuFormat.Undefined]),
     ];
 
-    public static DepthFormatRule? Find(GuestDepthFormat depthFormat) => Array.Find(Table, rule => rule.DepthFormat == depthFormat);
+    public static DepthFormatRule? Find(GuestDepthFormat depthFormat)
+    {
+        foreach (var rule in Table)
+            if (rule.DepthFormat == depthFormat) return rule;
+        return null;
+    }
 
-    public static DepthFormatRule? FindByGuestFormat(GuestPixelFormat guestFormat) => Array.Find(Table, rule => rule.GuestFormat == guestFormat);
+    public static DepthFormatRule? FindByGuestFormat(GuestPixelFormat guestFormat)
+    {
+        foreach (var rule in Table)
+            if (rule.GuestFormat == guestFormat) return rule;
+        return null;
+    }
 
     public bool IsStencilAttachmentFormat(GpuFormat format) =>
         format != GpuFormat.Undefined && Array.IndexOf(StencilAttachmentFormats, format) >= 0;
@@ -686,6 +742,7 @@ public static class PackedClearValue
             case GpuFormat.R5G6B5UnormPack16:
                 (channels[0], channels[2]) = (channels[2], channels[0]);
                 break;
+            case GpuFormat.R5G5B5A1UnormPack16:
             case GpuFormat.R4G4B4A4UnormPack16:
                 (channels[0], channels[3]) = (channels[3], channels[0]);
                 (channels[1], channels[2]) = (channels[2], channels[1]);
@@ -704,10 +761,10 @@ public static class PackedClearValue
     {
         GpuFormat.R8Unorm or GpuFormat.R16Unorm or GpuFormat.R16Sfloat or GpuFormat.R32Sfloat => 1,
         GpuFormat.R8G8Unorm or GpuFormat.R16G16Unorm or GpuFormat.R16G16Sfloat or GpuFormat.R32G32Sfloat => 2,
-        GpuFormat.R5G6B5UnormPack16 or GpuFormat.B10G11R11UfloatPack32 => 3,
+        GpuFormat.R5G6B5UnormPack16 or GpuFormat.B10G11R11UfloatPack32 or GpuFormat.E5B9G9R9UfloatPack32 => 3,
         GpuFormat.R8G8B8A8Unorm or GpuFormat.R8G8B8A8Srgb or GpuFormat.B8G8R8A8Unorm or GpuFormat.B8G8R8A8Srgb or
         GpuFormat.A2B10G10R10UnormPack32 or GpuFormat.A2R10G10B10UnormPack32 or GpuFormat.A1R5G5B5UnormPack16 or
-        GpuFormat.R4G4B4A4UnormPack16 or GpuFormat.R16G16B16A16Unorm or GpuFormat.R16G16B16A16Sfloat or
+        GpuFormat.R4G4B4A4UnormPack16 or GpuFormat.R5G5B5A1UnormPack16 or GpuFormat.R16G16B16A16Unorm or GpuFormat.R16G16B16A16Sfloat or
         GpuFormat.R32G32B32A32Sfloat => 4,
         _ => 0,
     };
@@ -727,6 +784,10 @@ public static class PackedClearValue
                 clear.Float32_0 = clear.Float32_2 = (float)low;
                 clear.Float32_1 = clear.Float32_3 = (float)high;
                 return true;
+            case GpuFormat.R4G4B4A4UnormPack16 or GpuFormat.R5G5B5A1UnormPack16 when (ushort)packed != (packed >> 16):
+            case GpuFormat.E5B9G9R9UfloatPack32:
+                // A raw fill can alternate 16-bit texels or use a noncanonical shared exponent.
+                return false;
             case GpuFormat.R32G32Uint:
             case GpuFormat.R32G32B32A32Uint:
                 clear.Uint32_0 = clear.Uint32_1 = clear.Uint32_2 = clear.Uint32_3 = packed;
@@ -744,10 +805,25 @@ public static class PackedClearValue
             var encoded = (value & 0xff) / 255.0f;
             return encoded <= 0.04045f ? encoded / 12.92f : MathF.Pow((encoded + 0.055f) / 1.055f, 2.4f);
         }
+        static GpuClearColor Rgba(float red, float green, float blue, float alpha) =>
+            new() { Float32_0 = red, Float32_1 = green, Float32_2 = blue, Float32_3 = alpha };
 
         clear = default;
         switch (format)
         {
+            case GpuFormat.R4G4B4A4UnormPack16:
+                clear = Rgba(((packed >> 12) & 15) / 15f, ((packed >> 8) & 15) / 15f,
+                    ((packed >> 4) & 15) / 15f, (packed & 15) / 15f);
+                return true;
+            case GpuFormat.R5G5B5A1UnormPack16:
+                clear = Rgba(((packed >> 11) & 31) / 31f, ((packed >> 6) & 31) / 31f,
+                    ((packed >> 1) & 31) / 31f, (float)(packed & 1));
+                return true;
+            case GpuFormat.E5B9G9R9UfloatPack32:
+                var scale = MathF.ScaleB(1, (int)(packed >> 27) - 24);
+                clear = Rgba((packed & 511) * scale, ((packed >> 9) & 511) * scale,
+                    ((packed >> 18) & 511) * scale, 1f);
+                return true;
             // A single-plane float target carries its clear as raw float bits.
             case GpuFormat.R32Sfloat:
                 clear.Float32_0 = BitConverter.UInt32BitsToSingle(packed);

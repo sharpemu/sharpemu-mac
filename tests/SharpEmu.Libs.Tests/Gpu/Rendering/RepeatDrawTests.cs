@@ -3,6 +3,7 @@
 
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Vulkan;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -85,6 +86,92 @@ public sealed class RepeatDrawTests : IDisposable
         Assert.NotSame(repeat, full);
         Assert.Equal(full.Sequence - 1, repeat.Sequence);
         return (repeat, full);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public void DrawWriteFlagsFollowTheCurrentStageDescriptors(bool pixelActive, bool storageImage, bool deviceAddresses)
+    {
+        var banks = Banks(withPixel: pixelActive);
+        var buffer = new BufferResourceInfo(false, true, false, false, false, 16);
+        var pixel = Program(ShaderStageKind.Pixel, buffers: [buffer], images: [new(ImageResourceClass.Storage, storageImage)],
+            usesDeviceAddresses: deviceAddresses);
+        var vertex = Program(ShaderStageKind.Vertex, buffers: [buffer]);
+        foreach (var (vertexAddress, pixelAddress) in new[] { (0ul, VertexBase), (VertexBase, 0ul), (0ul, 0ul) })
+        {
+            var vs = Stage(vertex, buffers: [BufferDescriptor(vertexAddress, 4, 16)]);
+            var ps = Stage(pixel, buffers: [BufferDescriptor(pixelAddress, 4, 16)]);
+            _pipelines.Graphics = Programs(vertexBuffers: [new(VertexBase, 16, 4)], vertexStage: vs, pixelStage: ps);
+            _executor.DrawIndexed(7, banks, IndirectIndexed(40));
+            var draw = _sink.Draws[^1];
+            var stages = (vertexAddress != 0 ? Silk.NET.Vulkan.PipelineStageFlags.VertexShaderBit : 0) |
+                (pixelActive && pixelAddress != 0 ? Silk.NET.Vulkan.PipelineStageFlags.FragmentShaderBit : 0);
+            // The fork also counts the fragment stage's storage-image stores as fragment writes, so a tile-based host
+            // defers their pass end (RenderExecutor.FillDraw, RenderRecorder.NoteFragmentWrites).
+            var writeStages = stages.ToNeutral() | (pixelActive && storageImage ? SharpEmu.Libs.Gpu.Abstractions.GpuPipelineStage.FragmentShaderBit : SharpEmu.Libs.Gpu.Abstractions.GpuPipelineStage.None);
+            Assert.Equal(ResolvedDrawKind.Draw, draw.Kind);
+            Assert.Equal(writeStages, draw.WriteStages);
+            Assert.Equal(stages != 0 || (pixelActive && (storageImage || deviceAddresses)), draw.WritesMemory);
+        }
+    }
+
+    [Fact]
+    public void VertexWriteDoesNotHideInvalidPixelBuffer()
+    {
+        var buffer = new BufferResourceInfo(false, true, false, false, false, 16);
+        var vs = Stage(Program(ShaderStageKind.Vertex, buffers: [buffer]), buffers: [BufferDescriptor(VertexBase, 4, 16)]);
+        var ps = Stage(Program(ShaderStageKind.Pixel, buffers: [buffer]), buffers: [[0u]]);
+        _pipelines.Graphics = Programs(vertexBuffers: [new(VertexBase, 16, 4)], vertexStage: vs, pixelStage: ps);
+        var error = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(7, Banks(), IndirectIndexed(40)));
+        Assert.Contains("written buffer descriptor is too short", error.Message);
+        Assert.Empty(_sink.Draws);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReusedDrawTakesOnlyTheNewDrawsOffsetsAndTargets(bool indexed)
+    {
+        _pipelines.Graphics = Programs(vertexBuffers: [new(VertexBase, 16, 4)]);
+        _executor.DrawIndexed(7, Banks(withDepth: true),
+            IndirectIndexed(40) with { StartInstanceUserData = 3, BaseVertexUserData = 4 });
+        var previous = Assert.Single(_sink.Draws);
+        Assert.True(previous.State.Depth.HasTarget);
+        _pool.Return(previous);
+
+        if (indexed)
+            _executor.DrawIndexed(8, Banks(), IndirectIndexed(24) with { StartInstanceUserData = 5, BaseVertexUserData = 6 });
+        else
+            _executor.DrawAuto(8, Banks(), Auto(24) with { StartInstanceUserData = 5, BaseVertexUserData = 6 });
+
+        var next = _sink.Draws[1];
+        Assert.Same(previous, next);
+        Assert.Equal(ResolvedDrawKind.Draw, next.Kind);
+        Assert.False(next.State.Depth.HasTarget);
+        Assert.Equal(1u, next.State.ColorCount);
+        Assert.Equal(5, next.State.StartInstanceUserData);
+        Assert.Equal(6, next.State.BaseVertexUserData);
+    }
+
+    [Fact]
+    public void RepeatedIndirectDrawKeepsItsOriginalAttachmentWitness()
+    {
+        var banks = Banks(withDepth: true).Snapshot();
+        var template = Template(banks, IndirectIndexed(40));
+        var (repeat, full) = RepeatAndResolve(template, banks, IndirectIndexed(24));
+        Assert.NotNull(template.State.Targets.Epoch);
+        Assert.Equal(template.State.Targets, repeat.State.Targets);
+        Assert.Equal(template.State.Targets, full.State.Targets);
+        // The fork keeps the targets, and their witness, when the target registers are written again with the values
+        // they held (RenderExecutor.TargetValueReuse); a rebuild needs a value that changed.
+        banks.Context.DepthClearValue = 0.5f;
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        _executor.DrawIndexed(9, banks, IndirectIndexed(24));
+        Assert.NotEqual(template.State.Targets, _sink.Draws[^1].State.Targets);
     }
 
     [Fact]
@@ -262,7 +349,7 @@ public sealed class RepeatDrawTests : IDisposable
         if (a.WritesMemory != b.WritesMemory) return "writes_memory";
         if (a.WriteStages != b.WriteStages) return "write_stages";
         if (a.SetBindDebug != b.SetBindDebug || a.SetAutoDebug != b.SetAutoDebug) return "debug_flags";
-        if (!ReferenceEquals(a.IndexedTrace, b.IndexedTrace)) return "indexed_trace";
+        if (a.IndexedTrace != b.IndexedTrace) return "indexed_trace";
         if (a.PacketAddress != b.PacketAddress) return "packet";
         if (a.RepeatableArguments != b.RepeatableArguments || a.RepeatsCpuArguments != b.RepeatsCpuArguments) return "repeatable";
         ref var stateA = ref a.State;

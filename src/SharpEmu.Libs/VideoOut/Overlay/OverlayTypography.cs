@@ -362,16 +362,49 @@ internal sealed class BuiltInBitmapFontFactory : IFontFactory
             return new FontMetrics(-Rows * s, 2 * s, 0);
         }
 
+        private static char Normalize(FontCharacter character)
+        {
+            var c = character.IsGlyphId ? '?' : (char)Math.Min(character.Value, 0xFFFF);
+            c = c switch { '×' => 'X', '·' => '-', '…' => '.', _ => char.ToUpperInvariant(c) };
+            return c < ' ' || c > 'Z' ? '?' : c;
+        }
+
+        // One square contour per lit dot (clockwise, y up, all points on the curve), the same dots GetGlyph covers.
+        public FontGlyphOutline GetOutline(FontCharacter character, float pixelWidth, float pixelHeight)
+        {
+            var s = PixelsPerDot(pixelHeight);
+            var width = Columns * s + (bold ? 1 : 0);
+            var glyph = PerfOverlay.Font.Slice((Normalize(character) - ' ') * Columns, Columns);
+            var points = new List<float>();
+            var tags = new List<byte>();
+            var ends = new List<ushort>();
+            for (var col = 0; col < Columns; col++)
+            {
+                for (var row = 0; row < Rows; row++)
+                {
+                    if ((glyph[col] & (1 << row)) == 0)
+                    {
+                        continue;
+                    }
+
+                    float left = col * s;
+                    float right = Math.Min(width, col * s + s + (bold ? 1 : 0));
+                    float top = (Rows - row) * s;
+                    float bottom = top - s;
+                    points.AddRange([left, top, right, top, right, bottom, left, bottom]);
+                    tags.AddRange([1, 1, 1, 1]);
+                    ends.Add((ushort)(tags.Count - 1));
+                }
+            }
+
+            return new FontGlyphOutline(points.ToArray(), tags.ToArray(), ends.ToArray());
+        }
+
         public FontGlyphBitmap GetGlyph(FontCharacter character, float pixelWidth, float pixelHeight)
         {
             var s = PixelsPerDot(pixelHeight);
-            var c = character.IsGlyphId ? '?' : (char)Math.Min(character.Value, 0xFFFF);
-            c = c switch { '×' => 'X', '·' => '-', '…' => '.', _ => char.ToUpperInvariant(c) };
+            var c = Normalize(character);
             var advance = (Columns + 1) * s;
-            if (c < ' ' || c > 'Z')
-            {
-                c = '?';
-            }
 
             var width = Columns * s + (bold ? 1 : 0);
             var height = Rows * s;

@@ -42,7 +42,6 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
     private string? _version;
     private int _versionCount = 1;
     private bool _compatibilityMode;
-    private bool _needsInstall;
     private string? _coverPath;
     private string? _backgroundPath;
     private string _initials;
@@ -51,16 +50,16 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
 
     public GameEntry(
         string name, string? titleId, string? version, string path, long sizeBytes,
-        string? coverPath, string? backgroundPath, bool compatibilityMode = false, bool needsInstall = false,
-        bool supportsPs5Pro = false)
+        string? coverPath, string? backgroundPath, bool compatibilityMode = false,
+        bool supportsPs5Pro = false, bool isHomebrew = false)
     {
-        _needsInstall = needsInstall;
         _name = name;
         _titleId = titleId;
         _version = version;
         _compatibilityMode = compatibilityMode;
         SupportsPs5Pro = supportsPs5Pro;
         HasProVersion = supportsPs5Pro;
+        IsHomebrew = isHomebrew;
         Path = path;
         _sizeBytes = sizeBytes;
         _coverPath = coverPath;
@@ -82,18 +81,22 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
     public string Path { get; }
 
     // Keep an archive's type while the library watcher catches up with a moved or removed file.
-    // A .pkg is run in place like an archive: one file holds the whole game.
-    public bool IsArchive => Path.EndsWith(".zar", StringComparison.OrdinalIgnoreCase) || IsPackage;
+    // A .pkg or .exfat is run in place like an archive: one file holds the whole game.
+    public bool IsArchive => Path.EndsWith(".zar", StringComparison.OrdinalIgnoreCase) || IsPackage || IsDiskImage;
 
     public bool IsPackage => Path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>A package that cannot run in place (PS4): listed dimmed, launching it offers to install it.</summary>
-    public bool NeedsInstall => _needsInstall;
+    /// <summary>A raw exFAT volume holding the game folder.</summary>
+    public bool IsDiskImage => SharpEmu.HLE.FileSystem.App0SourceFactory.IsDiskImage(Path);
 
-    /// <summary>A package the emulator runs straight from the file (PS5): shows the "PKG" badge.</summary>
-    public bool RunsFromPackage => IsPackage && !_needsInstall;
+    /// <summary>The file kind shown on the tile badge and in the version list.</summary>
+    public string ImageBadge =>
+        IsPackage ? "PKG" :
+        Path.EndsWith(".exfat", StringComparison.OrdinalIgnoreCase) ? "EXFAT" :
+        "ZAR";
 
-    public double TileOpacity => _needsInstall ? 0.5 : 1;
+    /// <summary>A package or disk image the emulator runs straight from the file: shows a badge with its kind.</summary>
+    public bool RunsFromPackage => IsPackage || IsDiskImage;
 
     /// <summary>
     /// Total size of the game. Initially the eboot's own size from the scan;
@@ -168,6 +171,8 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
 
     public bool HasProVersion { get; private set; }
 
+    public bool IsHomebrew { get; private set; }
+
     internal void SetVersionCount(int count)
     {
         _versionCount = count;
@@ -230,15 +235,6 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
             changes |= GameEntryChanges.Metadata;
         }
 
-        if (_needsInstall != scanned._needsInstall)
-        {
-            _needsInstall = scanned._needsInstall;
-            RaisePropertyChanged(nameof(NeedsInstall));
-            RaisePropertyChanged(nameof(RunsFromPackage));
-            RaisePropertyChanged(nameof(TileOpacity));
-            changes |= GameEntryChanges.Metadata;
-        }
-
         if (_compatibilityMode != scanned.CompatibilityMode)
         {
             _compatibilityMode = scanned.CompatibilityMode;
@@ -249,6 +245,13 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
         if (SupportsPs5Pro != scanned.SupportsPs5Pro)
         {
             SupportsPs5Pro = scanned.SupportsPs5Pro;
+            changes |= GameEntryChanges.Metadata;
+        }
+
+        if (IsHomebrew != scanned.IsHomebrew)
+        {
+            IsHomebrew = scanned.IsHomebrew;
+            RaisePropertyChanged(nameof(IsHomebrew));
             changes |= GameEntryChanges.Metadata;
         }
 

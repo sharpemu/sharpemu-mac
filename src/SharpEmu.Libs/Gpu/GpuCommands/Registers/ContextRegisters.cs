@@ -260,14 +260,17 @@ public struct DepthShaderControlRegisters
     public byte DepthExportOrder;
     public bool KillEnable;
     public bool DepthExportEnable;
-    public bool StencilExportEnable;
+    public bool StencilRefExportEnable;
+    // STENCIL_TEST_VAL_EXPORT_ENABLE (bit 1) under the name the fork's pipeline keys and run checks used.
+    public readonly bool StencilExportEnable => StencilRefExportEnable;
     public bool MaskExportEnable;
     // EXEC_ON_HIER_FAIL (bit 9) and EXEC_ON_NOOP (bit 10): the shader still runs for a fragment the
     // early depth test or HiZ rejects, so its memory writes happen.
     public bool ExecuteOnHierFail;
     public bool ExecuteOnNoop;
     public bool AlphaToMaskDisable;
-    // DEPTH_BEFORE_SHADER (bit 12): the depth test is forced ahead of the shader ([earlydepthstencil]).
+    // DEPTH_BEFORE_SHADER: the depth and stencil tests, writes included, run before the pixel shader even when it
+    // can kill, so a fragment that fails them never runs the shader or its memory writes.
     public bool DepthBeforeShader;
 
     public static DepthShaderControlRegisters Decode(uint value) => new()
@@ -277,7 +280,7 @@ public struct DepthShaderControlRegisters
         DepthExportOrder = (byte)RegisterField.Get(value, 4, 0x3),
         KillEnable = RegisterField.Bit(value, 6),
         DepthExportEnable = RegisterField.Bit(value, 0),
-        StencilExportEnable = RegisterField.Bit(value, 1),
+        StencilRefExportEnable = RegisterField.Bit(value, 1),
         MaskExportEnable = RegisterField.Bit(value, 8),
         ExecuteOnHierFail = RegisterField.Bit(value, 9),
         ExecuteOnNoop = RegisterField.Bit(value, 10),
@@ -323,7 +326,8 @@ public sealed class ScreenViewportRegisters
     public const int ViewportCount = 16;
     public const int ClipRectangleCount = 4;
 
-    public ViewportRegisters Primary;
+    // The depth bounds of a cleared context are 0 and 1.
+    public ViewportRegisters Primary = new() { MaxDepth = 1f };
     public ViewportRegisters[] Secondary = new ViewportRegisters[ViewportCount - 1];
     public uint TransformControl = 1087;
     public int ScreenScissorLeft;
@@ -380,6 +384,10 @@ public sealed class ContextRegisters
     public const int UserClipPlaneCount = 6;
 
     public float LineWidth = 1f;
+    // PA_SU_POINT_SIZE (HEIGHT 15:0, WIDTH 31:16) and PA_SU_POINT_MINMAX (MIN_SIZE 15:0, MAX_SIZE 31:16), raw: half sizes
+    // in 12.4 fixed point, so a field of 8 is a 1-pixel point. The defaults are AGC's (AgcPrimaryRegisterDefaults).
+    public uint PointSize = 0x0008_0008u;
+    public uint PointMinMax = 0xFFFF_0000u;
     public uint PrimitiveResetIndex = 0xFFFF_FFFFu;
     // AGC's initial/clear context enables Z-pass counter zero on both slices.
     public uint DepthCountControl = 0x1100_0100u;
@@ -393,6 +401,8 @@ public sealed class ContextRegisters
 
     // DB_ALPHA_TO_MASK: bit 0 enables alpha to coverage, the offsets and OFFSET_ROUND set its dither.
     public uint AlphaToMask;
+    // PA_SC_MODE_CNTL_1, raw (diagnostic: PS_ITER_SAMPLE, bit 16, turns on per-sample shading for DB_EQAA.PS_ITER_SAMPLES).
+    public uint ScanModeControl1;
     public ScreenViewportRegisters ScreenViewport = new();
     public ClipControlRegisters Clip;
     public ColorControlRegisters ColorControl = new();

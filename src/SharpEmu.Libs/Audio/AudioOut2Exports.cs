@@ -690,6 +690,14 @@ public static class AudioOut2Exports
         }
 
         DrivePadVibrationPorts(ctx, context);
+
+        // A blocking push waits while the guest clock stands still (GuestClockHold): the device would otherwise take the
+        // game's audio through a hold in which no guest time passes.
+        if (blocking != 0)
+        {
+            GuestClockHold.WaitWhilePaused();
+        }
+
         _lastPushTimestamp = Stopwatch.GetTimestamp();
 
         // Host Submit already blocks on the output queue; software pacing covers grains with nothing

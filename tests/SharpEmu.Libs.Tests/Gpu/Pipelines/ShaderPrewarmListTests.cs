@@ -255,14 +255,19 @@ public sealed class ShaderPrewarmListTests : IDisposable
     // record, so it may only change with a deliberate format change. These are the values the recorded lists carry.
     // The macOS fork's merge of upstream f1af467a6 changed every schema (the fork's buffer PackedStride and the merged
     // record fields of both parents), so neither parent's lists load; upstream's values were 0x24DB2A98, 0x31C0D60D,
-    // 0x31C5863B and 0x25C0DD56.
+    // 0x31C5863B and 0x25C0DD56. The merge of upstream ae261989d changes them again (captured descriptor fields, image raw
+    // format, front-face and MRTZ flag bytes, per-pixel sample, sample-zero and provoking-vertex record fields); upstream's
+    // values there are 0x02CF5B84, 0xA551E1DB, 0x4B232CD0 and 0xE97A53DF. Against the fork's previous values (0xED32237B,
+    // 0x8310BACE, 0x5190EAC3, 0x4A03CFB5) the schema text gains ImageSpecialization.RawFormat, PixelPrewarmRecord.SampleZeroState
+    // and StageCompileOptions.PixelSampleZeroState (ad3cecef7), PipelineStaticParameters.PolygonMode (458c18e18), and drops
+    // PixelInputInfo.FrontFaceAllBits, now written in the FrontFaceFlags byte (3b5896ee4).
     [Fact]
     public void TheSchemaFingerprintsKeepTheValuesOfTheRecordedLists()
     {
-        Assert.Equal(0xED32237Bu, ShaderPrewarmList.SchemaFingerprint);
-        Assert.Equal(0x8310BACEu, ShaderPrewarmList.PixelSchemaFingerprint);
-        Assert.Equal(0x5190EAC3u, ShaderPrewarmList.VertexSchemaFingerprint);
-        Assert.Equal(0x4A03CFB5u, ShaderPrewarmList.GraphicsSchemaFingerprint);
+        Assert.Equal(0x0E22C46Eu, ShaderPrewarmList.SchemaFingerprint);
+        Assert.Equal(0x5984AD2Au, ShaderPrewarmList.PixelSchemaFingerprint);
+        Assert.Equal(0xF2D4F2B1u, ShaderPrewarmList.VertexSchemaFingerprint);
+        Assert.Equal(0xFD07B939u, ShaderPrewarmList.GraphicsSchemaFingerprint);
     }
 
     private sealed class SchemaSample
@@ -404,6 +409,49 @@ public sealed class ShaderPrewarmListTests : IDisposable
         foreach (var (record, code) in records)
             Assert.Equal(record.ContinuationAddressOffset,
                 code.Fused is { } fused ? unchecked(fused.ContinuationAddress - code.Address) : 0);
+    }
+
+    // The descriptor is an optional trailing field: a record written before it existed loads without one (and replays from
+    // its captured header bytes), and a record that has one keeps it across a reload.
+    [Fact]
+    public void AFusedDescriptorSurvivesAReloadAndAnOlderRecordLoadsWithoutOne()
+    {
+        var descriptor = new SharpEmu.ShaderCompiler.FusedProgramDescriptor(0x40, 0x80, 12, 0x1234_5678, [0x10u, 0xAAu]);
+        using (var list = Open())
+            CompileAtRuntime(list, BufferDescriptorWords.Format32UInt);
+        using (var list = Open())
+        {
+            var (original, code) = Assert.Single(list.LoadedComputes());
+            foreach (var (offset, withDescriptor) in new[] { (0x100UL, true), (0x200UL, false) })
+            {
+                var capture = new ShaderCodeCapture
+                {
+                    Hash = code.Hash, CodeSize = code.CodeSize, Address = code.Address,
+                    Generation = code.Generation, Ranges = code.Ranges,
+                    Fused = new FusedCodeParts(HeaderAddress, code.Address + offset, HeaderAddress + offset)
+                    {
+                        Descriptor = withDescriptor ? descriptor : null,
+                    },
+                };
+                list.RecordCompute(capture, new ComputePrewarmRecord
+                {
+                    Hash = original.Hash, CodeSize = original.CodeSize, Address = original.Address,
+                    ContinuationAddressOffset = offset, UserDataBase = original.UserDataBase,
+                    UserDataCount = original.UserDataCount, PushDataCursor = original.PushDataCursor,
+                    Info = original.Info, SystemRegisters = original.SystemRegisters,
+                    Specialization = original.Specialization,
+                });
+            }
+        }
+
+        using var reloaded = Open();
+        var fused = reloaded.LoadedComputes().Where(entry => entry.Code.Fused is not null)
+            .ToDictionary(entry => entry.Record.ContinuationAddressOffset, entry => entry.Code.Fused!.Value);
+        Assert.Null(fused[0x200].Descriptor);
+        var loaded = Assert.IsType<SharpEmu.ShaderCompiler.FusedProgramDescriptor>(fused[0x100].Descriptor);
+        Assert.Equal((descriptor.EntrySizeBytes, descriptor.ContinuationSizeBytes, descriptor.ContinuationScratchDwords, descriptor.OriginalEntryAddress),
+            (loaded.EntrySizeBytes, loaded.ContinuationSizeBytes, loaded.ContinuationScratchDwords, loaded.OriginalEntryAddress));
+        Assert.Equal(descriptor.EntryShRegisters, loaded.EntryShRegisters);
     }
 
     [Fact]

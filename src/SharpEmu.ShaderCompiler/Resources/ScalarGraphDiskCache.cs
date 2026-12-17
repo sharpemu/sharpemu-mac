@@ -240,23 +240,13 @@ internal static class ScalarGraphDiskCache
         return total;
     }
 
-    // An entry's snapshot, inflated (at most MaxEntryBytes; the reader needs a seekable stream).
-    private static MemoryStream Inflate(byte[] compressed, int length)
+    // An entry's snapshot, inflated (at most MaxEntryBytes; the reader needs a seekable stream) into chunks below the large
+    // object heap's threshold: a growing MemoryStream left several large arrays per hit, megabytes for a large program.
+    // The first length bytes of compressed hold the entry (the caller's buffer is pooled and can be longer).
+    private static ChunkedReadStream Inflate(byte[] compressed, int length)
     {
-        var inflated = new MemoryStream();
-        using (var zlib = new ZLibStream(new MemoryStream(compressed, 0, length, false), CompressionMode.Decompress))
-        {
-            var buffer = new byte[81920];
-            int read;
-            while ((read = zlib.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                if (inflated.Length + read > MaxEntryBytes) throw new InvalidDataException("Graph cache entry too large.");
-                inflated.Write(buffer, 0, read);
-            }
-        }
-
-        inflated.Position = 0;
-        return inflated;
+        using var zlib = new ZLibStream(new MemoryStream(compressed, 0, length, false), CompressionMode.Decompress);
+        return ChunkedReadStream.ReadAll(zlib, MaxEntryBytes, "Graph cache entry too large.");
     }
 
     // A hit marks its entry used: Trim drops the entries used longest ago, not the ones written longest ago.

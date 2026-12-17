@@ -31,7 +31,7 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 13; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 21; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
@@ -45,6 +45,57 @@ the hello exchange; both processes must use revision 12.
 Revision 13 adds the `AllocateFlipId` reverse call and `ReserveFlipRequest.AllocatedId` (below), for the Metal host's
 posted flips (`SHARPEMU_METAL_V2_ASYNC_FLIP`). The request record grows by eight bytes, so a revision-12 peer is
 refused on attach and in the hello exchange; both processes must use revision 13.
+
+Revision 16 makes the `ShaderHeader` and `FusedProgram` records carry the descriptor snapshots A captured when the guest
+registered the shader (below). The guest owns a shader's descriptors only for the registering call (UFC 6 builds them
+on its stack), so B must not read them from guest memory later. Both records grow and gain variable-length tails, so a
+revision-15 peer is refused on attach and in the hello exchange; both processes must use revision 16.
+
+Revision 17 carries native AGC flips (upstream #1210, `sceAgcDcbSetFlip`'s release-memory packet): the reverse calls
+`FindAgcFlip` and `ReleaseAgcFlip`, and the AGC display buffers' holds in the application block (below), which B's
+display waits read. A revision-16 peer is refused on attach and in the hello exchange; both processes must use
+revision 17.
+
+Revision 18 adds `FpsLimit` to the video options in the start record (upstream #1233), so B's copy of the options
+carries the frame limit (`--fps-limit`, `SHARPEMU_FPS_LIMIT`). A paces flips by it (`FlipPresentableAt`), and B's flip
+pacer already sleeps until that time through `NextFlipPresentTimestamp`. The start record grows from 88 to 96 bytes, so
+a revision-17 peer is refused; both processes must use revision 18.
+
+Revision 19 adds the notices `GuestClockHeld` and `GuestClockReleased`. B's guest clock holds (its shader compile waits,
+`SHARPEMU_PAUSE_ON_COMPILE`, and the guest frame pacer, `SHARPEMU_MIN_GUEST_FPS`) reach A, whose clock the guest reads:
+B sends one notice at each outer pause and resume of its clock (`GuestClockHold.Forward`), in order, and A's reader holds
+A's clock (`GuestClockHold.Pause`/`Resume`) at once, not on the guest-call thread. A's hold is one pause however many B
+sends, and it is given back when B releases it, the session ends or B is lost. The TSC state B's clock keeps is not
+carried: B runs no guest code. A revision-18 peer is refused; both processes must use revision 19.
+
+Revision 20 adds the system UI (upstream #1212: the pause menu and screenshots). The menu, `Screenshots` and the PNG
+write are A's (`SplitSystemUi`, its own thread, like the window thread in one process); the window, the presenter and the
+keys are B's (`SplitSystemUiWindow`, the window's `SystemUiWindow.Sink`). New records, kept together after
+`SubmitCommandBytes`: `SystemUiRequest` (30) and `PausedFrame` (31) A → B, `CapturedFrame` (32) and `SystemMenuPointer`
+(33) B → A; notices 9-13 (`ToggleSystemMenu`, `TakeScreenshot`, `FullscreenState`, `PerformanceOverlayState`,
+`HostDisplayScale`). No new calls: the reverse opcodes stay at 15. Frames cross in pieces on the rings: 256 KiB A → B,
+64 KiB B → A (a quarter of the 256 KiB B → A ring; a 4K frame is 33 MB, about 500 pieces). Unlike host frames and
+overlay layers, these pieces do not hold the writer's gate for the whole frame: one sender per frame kind writes them in
+order and takes the gate per piece, so guest GPU traffic, B's protection requests and replies, and the window's records
+pass between them (the receivers assemble one frame of each kind at a time, which other records do not disturb). A frame
+header is checked before anything is allocated: sides 1..16384, total exactly width × height × 4 and at most 160 MiB
+(`FramePieceMessage.IsValidFrame`); anything else is refused and reported. There is no side channel for bulk bytes: the
+only shared memory between the processes is the channel region holding the rings (`GpuRemoteChannel`), so frames use
+the rings, as host frames and overlay layers do. The
+overlay layer record grows by `Order` and `HorizontalOffset` (56 bytes), its `Id` is the layer's stable id (no longer
+its index), and `Visible` 2 moves a layer B holds without its pixels (a banner sliding). A revision-19 peer is refused;
+both processes must use revision 20.
+
+Revision 21 adds immersive keyboard and mouse and the controller settings (upstream #1244). The pad is read in B (its
+window owns `MacGameControllerGamepad`, which applies the bindings, dead zones and touch-pad halves); `MouseLook`, the
+system menu, the system dialogs and the pad state the guest reads are A's (`SplitInput`); the window's half is
+`SplitInputWindow`, the window's `InputWindow.Sink`. `GamepadStateWire` grows by `InputProfile` (the keyboard profile
+B's bindings chose) and three reserved bytes. New records after `SystemMenuPointer`: `MouseMotion` (34) B → A and
+`InputSettings` (35) A → B; control `MouseCapture` (6) A → B; notice `ActiveController` (14) B → A. A runs upstream's
+capture rule (immersive mouse on, no menu or dialog taking input, B's window focused) so `MouseLook` counts the mouse as
+held only while B can hold it; B holds the cursor while A wants it, its window has focus, and neither the menu nor the
+performance overlay's edit mode needs the cursor. No new calls. A revision-20 peer is refused; both processes must use
+revision 21.
 
 ### Start
 
@@ -63,13 +114,16 @@ fused program.
 | `SubmitCommandStream` | queue, address, dwordCount, submissionId, viewLogSequence | B first `GuestReplica.Sync(viewLogSequence)`, then `SubmitCommandStream`. |
 | `FlipRequest` | videoOutHandle, displayBufferIndex, address, width, height, pitch, hdrRequested, flipRequestId | `TrySubmitGuestImage`. A takes it as accepted when it sends; a refusal comes back as a `FlipEvent(Refused)` record, which A applies as `MarkFlipPresented` (the order against the export's own `CompleteFlip` does not matter). |
 | `CpuWrite` | address, size | A managed write that has landed, only for ranges the GPU-interest summary marks. B calls its stores' `MarkCpuWriteLanded` in ring order, before any later submission. |
-| `ShaderHeader` | codeAddress, headerAddress | Mirrors `AgcExports._shaderHeadersByCode` into B (lookups stay local in B). |
-| `FusedProgram` | entry, entryHeader, continuation, continuationHeader (zeros: unregistered) | Mirrors `Gen5ShaderTranslator`'s fused-program registry, which B's command streams read, keyed by B's address space. |
-| `Control` | EnsureStarted(w,h), HideSplashScreen, RequestClose, CountShaderCompilation, TextInput(on) | One-way calls of `IGuestGpuBackend`. RequestClose also requests B's session shutdown. TextInput follows A's `SystemDialogInput.WantsText` (the IME keyboard is up): B's window then turns key presses into typed text. |
+| `ShaderHeader` | codeAddress, headerAddress, code size, scratch dwords, input-semantics count, direct-resource count, flags (has user data, user data readable, has direct offsets), table lengths + the 0x60 header bytes, input-semantic dwords, direct-resource offsets (u16) | Mirrors `AgcExports._shaderHeadersByCode` into B (lookups stay local in B) with A's `ShaderDescriptorSnapshot` (`AgcBackendServices.MirrorShaderSnapshot`): B never captures a descriptor from guest memory. A sends the snapshot its table holds when the registration is reported; a later registration of the same code sends its own. Encoded by `SplitConvert.ToWire`, a length mismatch is refused (`InvalidDataException`). |
+| `FusedProgram` | entry, entryHeader, continuation, continuationHeader (zeros: unregistered), original entry address, entry and continuation sizes, continuation scratch dwords, flags (scratch present, SH registers present), register count + the entry's SH register pairs | Mirrors `Gen5ShaderTranslator`'s fused-program registry, which B's command streams read, keyed by B's address space, with the `FusedProgramDescriptor` the registering call captured. An unregistration carries no descriptor. |
+| `Control` | EnsureStarted(w,h), HideSplashScreen, RequestClose, CountShaderCompilation, TextInput(on), MouseCapture(on) | One-way calls of `IGuestGpuBackend`. RequestClose also requests B's session shutdown. TextInput follows A's `SystemDialogInput.WantsText` (the IME keyboard is up): B's window then turns key presses into typed text. MouseCapture (protocol 21): width 1 while A's game side wants the cursor held (`MouseLook.Enabled`, no `SystemDialogInput.MenuActive` or `Capturing`), 0 when it stops; at the start and on every change; any other width is refused, counted and reported and the cursor is not held. |
 | `HostFrame` | width, height, total, offset + piece | `Submit` of a CPU frame (splash, video), in pieces of 256 KiB written back to back. |
 | `OverlayLayer` | id, visible, revision, surface size, place, size, total, offset + piece | An in-game overlay layer (IME keyboard, save data list) A painted for B's drawable (`SplitOverlayLayerSender`), in pieces of 256 KiB written back to back; visible 0 hides it. B's presenter draws it over every frame (`RemoteOverlayLayers` is its `OverlayLayerOutput.Source`). |
 | `GamepadOutput` | rumble, trigger rumble, adaptive triggers, lightbar | To the pad, which lives with B's window. |
 | `VideoOptions` | window options | Options configured after the start. |
+| `SystemUiRequest` | kind, serial | Protocol 20. `CaptureFrame` (serial names the request; B asks its presenter once however often A asks), `CancelCapture`, `ClearPausedFrame` (the menu closed: B presents guest frames again), `ToggleFullscreen` and `TogglePerformanceOverlay` (run on B's window thread at its next poll: AppKit). |
+| `PausedFrame` | width, height, HDR, total, offset + piece | Protocol 20. The menu's dimmed backdrop, in 256 KiB pieces; B shows it (`PresenterFrameCapture.ShowPausedFrame`) once every piece arrived, and B's window counts the menu as open while it shows. |
+| `InputSettings` | length + UTF-8 JSON | Protocol 21. A change made in A's in-game menu (`LiveInputSettings.Apply(.., sendToLauncher: true)`) when A has no launcher channel (a CLI launch); with a launcher the change goes A → launcher → channel file → B instead. At most 64 KiB; the length must match the record, the bytes must be strict UTF-8 and parse as `InputSettings` (`InputSettings.TryParse`); anything else is refused, counted and reported, and nothing applies. B applies it without sending it on. |
 | `FrameBoundary` | ticket | The ordering half of a split `SubmitDone` (`BeginSubmitDone`): B queues the boundary behind the submissions before it and keeps its wait for `WaitFrameBoundary`. A sends it under its submission gate and waits after releasing it. |
 
 ### A -> B, synchronous (`SyncCalls`)
@@ -102,6 +156,11 @@ many, so they come after A's earlier records.
 | `VideoOutNotice` | kind, text | CancelOutstandingFlips, PresentationWindowClosed, ReportPresentedFrame, SelectedGpuName, TypedText (`SystemDialogInput.OnText` in A), DisplayRefreshRate (text: decimal hertz; B's `MacHostWindow` publishes the window screen's `maximumFramesPerSecond` into B's `HostVideoHost`, whose `DisplayRefreshRateChanged` sends it at the start and on every change; A publishes it into its own `HostVideoHost`, so `sceVideoOutIsOutputSupported` offers 119.88 Hz only on a screen of 119 Hz or more, unless `SHARPEMU_GUEST_REFRESH_RATE` overrides). |
 | `OverlaySurface` | width, height | B's drawable size, at the start and on every change: A paints the overlay layers for it. |
 | `Input` | focus, pressed keys, gamepad state and name | B polls its `HostWindowInput` every 4 ms and sends it when it changed; A applies it to its own `HostWindowInput`. |
+| `VideoOutNotice` 9-13 | kind, text | Protocol 20, queued to A's menu thread. `ToggleSystemMenu` (the menu key, F6 on macOS) and `TakeScreenshot` (F5) from B's window; `FullscreenState` and `PerformanceOverlayState` ("1"/"0", at the start and on every change, read at each window poll); `HostDisplayScale` (invariant decimal: the window's `backingScaleFactor`, at the start and on every change; A sets `OverlayStyle.HostDisplayScale`, which sizes banners and hints). |
+| `CapturedFrame` | width, height, HDR, SDR white level, total, offset, serial + piece | Protocol 20. B's capture of the next presented frame (guest frame only, no overlays), in 64 KiB pieces sent from a pool thread (B's window thread never waits on the ring); total 0: the capture failed. A delivers it to the waiting callbacks only when the serial is A's latest request (a late frame for a cancelled request is dropped). When the session ends or B is lost A answers a waiting capture with no frame and the menu closes, releasing the guest pause and its clock hold. |
+| `SystemMenuPointer` | action, x, y, window width, height | Protocol 20. Pointer moves, clicks and wheel steps in B's window while the menu is open, in content-view points (top-left origin) with the view's size, for `SystemMenu.Pointer` in A. |
+| `MouseMotion` | counts x, y, uptime ns, event count | Protocol 21. Relative motion (`-[NSEvent deltaX/deltaY]`, y down) while B holds the cursor, summed over at most 4 ms per record (no displacement is lost; a clamped remainder goes in the next record), stamped with the newest event's time on the uptime clock both processes' `Stopwatch` reads. A refuses non-finite counts, more than 1,000,000 counts, zero events, a time not on the uptime clock or more than 1 s ahead, and adds the rest to `MouseLook` with the event's time (never in the future). |
+| `VideoOutNotice` 14 | kind, text | Protocol 21. `ActiveController`: `guid\tname` of the controller B reads (`LiveInputSettings.Controller`), empty for none; at the start and on every change. A sets its `LiveInputSettings.Controller`, which the in-game menu's dead-zone controls use. A refuses a GUID that is not up to 64 ASCII letters, digits and dashes, or a name over 256 bytes or with control characters (B replaces them with spaces and cuts the name). |
 
 A's inbound thread applies protections itself and hands everything else to an event thread, in order, so a slow event
 (an event-queue lock, the video-out lock) never holds up a protection.
@@ -126,6 +185,16 @@ it, made only after B has the answer, always reaches A after it, whichever of A'
 reservation naming an id A does not hold (cancelled by `CancelOutstandingFlips`, or never handed out) throws in A and
 B's worker cancels the flip. Completions (`FlipEvent`) are unchanged: the worker queues the flip's end-of-pipe work
 after the capture, so they still reach A in GPU completion order.
+
+`FindAgcFlip` and `ReleaseAgcFlip` (protocol 17) are the command thread's too. `sceAgcDcbSetFlip` reserves its flip in
+A (`VideoOutExports.ReserveAgcFlip`, a GPU-queued flip whose packet carries the id's low byte in its interrupt context
+and the buffer's label address). When B's interpreter reaches the packet it asks A for the flip the context and label
+name (`FindAgcFlip`, zero: no flip, the packet is an ordinary release-memory), waits for a flip slot, and releases it
+(`ReleaseAgcFlip`: A gives it the next release order and publishes the hold before it answers, with the flip's buffer,
+mode and argument). B then captures it under that request (`MetalRenderHost.PrepareRecordedGpuFlip`; posted to the
+worker with `SHARPEMU_METAL_V2_ASYNC_FLIP`) and records its end-of-pipe completion, which reaches A as the other flips'
+`FlipEvent`s do. The display waits (`sceAgcDcbWaitUntilSafeForRendering`'s pad packet, polled while it suspends) make no
+call: they read `CurrentEopOrder` and the buffer's hold from the application block.
 
 ### The rule that keeps the threads apart
 
@@ -172,6 +241,13 @@ bridge refuses (and reports) a call from the ring thread.
   The held and released `[KERNEL][INFO][COMPILE_HOLD]` lines and `HostCompileStall.Shared.IsHolding` are A's, so the
   launcher's banner follows A's log unchanged. `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES=0` (inherited by B) turns both
   halves off.
+- **AGC display buffers** (offset 512, `AgcBufferStateTable`, 1072 bytes; protocol 17): a sequence word, the last
+  release order a recorded flip took, then four port slots (the video-out handle, then per display buffer the smallest
+  release order of a pending recorded flip the stream released and the smallest id of a pending unrecorded or
+  unreserved flip, zero for none). That answers `IsAgcBufferSafe(handle, index, before, order)` for any thresholds
+  exactly as A's flip requests do. One writer (A, under its video-out lock, on every change of a pending flip's state,
+  before the call that changed it returns); B's reads retry while the sequence is odd or changed. A port slot is freed
+  when the port closes; a zeroed slot holds nothing (every buffer safe, as for a port that does not exist).
 
 ## Teardown and failure
 

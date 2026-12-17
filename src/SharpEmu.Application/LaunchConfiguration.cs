@@ -123,6 +123,7 @@ public sealed record LaunchConfiguration(EffectiveLaunchSettings Settings, IRead
             $"--hdr={settings.HdrMode.ToLowerInvariant()}", $"--overlay={(settings.OverlayEnabled ? "on" : "off")}",
             $"--overlay-mode={settings.OverlayMode.ToLowerInvariant()}",
             $"--overlay-corner={settings.OverlayCorner.ToLowerInvariant()}",
+            $"--fps-limit={settings.FpsLimit.ToString(CultureInfo.InvariantCulture)}",
             // The GUI mirrors stdout itself; avoid a second file mirror in its child.
             "--no-log-file",
         };

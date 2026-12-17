@@ -149,14 +149,16 @@ public sealed class AvlSpanSetTests
             set.Remove(2, 1);
             set.Snapshot();
         }
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < 10000; index++)
+        var allocated = AllocationMeasurement.LeastOnCurrentThread(() =>
         {
-            set.Add(0, 1);
-            set.Remove(2, 1);
-            set.Snapshot();
-        }
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+            for (var index = 0; index < 10000; index++)
+            {
+                set.Add(0, 1);
+                set.Remove(2, 1);
+                set.Snapshot();
+            }
+        });
+        Assert.Equal(0, allocated);
         Assert.Same(snapshot, set.Snapshot());
         for (ulong index = 0; index < 2048; index++)
         {
@@ -168,13 +170,19 @@ public sealed class AvlSpanSetTests
     [Fact]
     public void ChangedSnapshotAllocatesOnlyItsExactArraysAndSnapshot()
     {
-        var set = new AvlSpanSet();
-        for (ulong index = 0; index < 2048; index++) set.Add(index * 4, 2);
-        set.Snapshot();
-        set.Remove(0, 2);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var snapshot = set.Snapshot();
-        var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Each round snapshots its own changed set, so no round sees an already published snapshot.
+        const int rounds = 5;
+        var sets = new AvlSpanSet[rounds];
+        for (var round = 0; round < rounds; round++)
+        {
+            sets[round] = new AvlSpanSet();
+            for (ulong index = 0; index < 2048; index++) sets[round].Add(index * 4, 2);
+            sets[round].Snapshot();
+            sets[round].Remove(0, 2);
+        }
+        var next = 0;
+        var snapshot = SpanSnapshot.Empty;
+        var bytes = AllocationMeasurement.LeastOnCurrentThread(() => snapshot = sets[next++].Snapshot(), rounds);
         Assert.InRange(bytes, 2047 * 16L, 2047 * 16L + 256);
         Assert.False(snapshot.Overlaps(0, 4));
         Assert.True(snapshot.Contains(8188, 2));

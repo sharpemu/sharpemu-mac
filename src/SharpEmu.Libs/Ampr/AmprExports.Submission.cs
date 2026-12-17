@@ -27,7 +27,7 @@ public static partial class AmprExports
     {
         public required AprSession Session { get; init; }
         public required uint Id { get; init; }
-        public required CapturedCommandBuffer Captured { get; init; }
+        public required CapturedCommands Captured { get; init; }
         public required ICpuMemory Memory { get; init; }
         public required Generation Generation { get; init; }
         public required ulong ResultAddress { get; init; }
@@ -150,6 +150,10 @@ public static partial class AmprExports
     }
 
     private static int _nextAprSubmissionId;
+
+    /// <summary>Whether <paramref name="id"/> names a submission this process has issued.</summary>
+    internal static bool IsIssuedAprSubmissionId(uint id) =>
+        id != 0 && id <= unchecked((uint)Volatile.Read(ref _nextAprSubmissionId));
     private static long _aprSequence;
 
     /// <summary>
@@ -180,7 +184,7 @@ public static partial class AmprExports
         try
         {
             submissionId = 0;
-            var captureResult = CaptureCommandBuffer(ctx, commandBuffer, out var captured);
+            var captureResult = TryCaptureCommands(ctx, commandBuffer, out var captured);
             if (captureResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
             {
                 return captureResult;

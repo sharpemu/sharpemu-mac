@@ -123,6 +123,11 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
     // (SubmitCapture), and the GPU process reads register tables from the shared guest memory.
     public bool ConsumesSubmittedCommandBytes => false;
 
+    // A native AGC flip is reserved in this process's VideoOut state (ReserveAgcFlip); the GPU process's interpreter finds
+    // and releases it here by reverse calls (FindAgcFlip, ReleaseAgcFlip) and its display waits read the holds published
+    // in the shared block (protocol 17). SHARPEMU_AGC_NATIVE_FLIP=0 records the NOP flip packet instead.
+    public bool RecordsNativeAgcFlips => true;
+
     // One piece of a root buffer per record, as a host frame's: a record may not be half the ring.
     private const int CommandPieceBytes = 256 * 1024;
 

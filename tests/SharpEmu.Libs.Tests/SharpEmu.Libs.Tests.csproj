@@ -8,6 +8,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <IsPackable>false</IsPackable>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- IsolatedTestWorker.Main runs one test in a process of its own (`dotnet exec` of this assembly);
+         the test host never calls an entry point, so the SDK's empty generated one is not needed. -->
+    <OutputType>Exe</OutputType>
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -111,4 +115,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Compile Include="../Fixtures/R8FourKArray/R8FourKOracle.cs" Link="Fixtures/R8FourKOracle.cs" />
     <EmbeddedResource Include="../../docs/guest-ownership-trace.md" LogicalName="GuestOwnershipTraceGuide" />
   </ItemGroup>
+  <!-- Under Rosetta, keeps the GC's process-wide barrier off thread_get_state in this x86-64 test process. -->
+  <ItemGroup><Compile Include="../Shared/RosettaSafeFlushInitializer.cs" Link="Shared/RosettaSafeFlushInitializer.cs" /></ItemGroup>
+  <!-- The watchdog-guarded GC stress RosettaSafeFlushTests runs as its own x86-64 process. -->
+  <ItemGroup><ProjectReference Include="../SharpEmu.RosettaFlushStress/SharpEmu.RosettaFlushStress.csproj" ReferenceOutputAssembly="false" /></ItemGroup>
+  <ItemGroup><Compile Include="../Shared/AllocationMeasurement.cs" Link="Shared/AllocationMeasurement.cs" /><Using Include="SharpEmu.Tests.Shared" /></ItemGroup>
+  <ItemGroup><Compile Include="../Shared/GcSafePoint.cs" Link="Shared/GcSafePoint.cs" /></ItemGroup>
 </Project>

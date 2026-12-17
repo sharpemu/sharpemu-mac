@@ -57,7 +57,51 @@ internal sealed partial class MetalImageCache
     /// page is mapped (upstream's GuestImageCache.IsBackedImageRange). A descriptor read from a table the guest no longer
     /// uses may name memory it has unmapped since.
     /// </summary>
-    public bool IsBackedImageRange(GuestSpan data) => ImageDescription.IsValidRange(data) && _backing.IsBackedRange(data.Address, 1);
+    public bool IsBackedImageRange(GuestSpan data) => GuestImageTexels.IsBackedImageRange(_backing, data);
+
+    /// <summary>Whether the texels an image of this description reads are mapped (the shared rule, GuestImageTexels).</summary>
+    public bool HoldsMappedTexels(in ImageDescription description) => GuestImageTexels.HoldsMappedTexels(_backing, description);
+
+    /// <summary>
+    /// Whether the cache can make an image of a T# without failing: its texels and the metadata it enables are mapped
+    /// (the shared rule, GuestImageTexels; upstream's GuestImageCache.CanMakeImageOf).
+    /// </summary>
+    public bool CanMakeImageOf(in ImageRequest request) => GuestImageTexels.CanMakeImageOf(_backing, request);
+
+    /// <summary>
+    /// Whether a lookup of the request would leave every image the GPU writes over its memory as it is: none of them holds
+    /// the memory, or one holds it with the same backing, which the lookup then returns. A lookup of another shape over a
+    /// target, a storage image or an image the GPU wrote would replace it, copy it across or put a new image beside it
+    /// (upstream's GuestImageCache.LookupLeavesGpuWrittenImages).
+    /// </summary>
+    public bool LookupLeavesGpuWrittenImages(in ImageRequest request, bool exactFormat)
+    {
+        var data = request.Description.Data;
+        if (!IsValidRange(data.Address, data.Size) || !_pageOwners.MayHaveOwners(data.Address, data.Size))
+        {
+            return true;
+        }
+
+        using var held = _lock.Hold();
+        var gpuWritten = false;
+        foreach (var candidate in FindImagesInRange(data.Address, data.Size, pageOverlap: false))
+        {
+            if (_slots.TryGet(candidate) is not { } image)
+            {
+                continue;
+            }
+
+            if (HasSameBacking(image.Description, request.Description, exactFormat))
+            {
+                return true;
+            }
+
+            gpuWritten |= image.IsGpuModified ||
+                (image.Shape.Usage & (Mtl.TextureUsageRenderTarget | Mtl.TextureUsageShaderWrite)) != 0;
+        }
+
+        return !gpuWritten;
+    }
 
     // A request described from its first resident level, as the whole guest chain it is part of: the same image as every
     // other request for those bytes, viewed from the same guest level (BaseLevel.cs holds the texture from there).
@@ -80,19 +124,43 @@ internal sealed partial class MetalImageCache
     /// <paramref name="level"/>, the memory policy's choice (DesiredFirstLevel), raised to the base level when that holds.
     /// Asked only when the policy chose a finer level than the binding's, which with the base-level cut on is a
     /// block-compressed base it moved to a block-aligned level, and with it off is every texture bound past mip 0.
+    /// A tiled block-compressed texture keeps the floor even when its whole chain is mapped (upstream's ad3cecef7):
+    /// the mapped space beyond a sampled BC mip tail can hold other textures, so the finer levels are taken only when a
+    /// binding needs them.
     /// </summary>
     private uint ResidentFloor(in ImageDescription description, uint baseLevel, uint level, bool gpuContents)
     {
         if (level >= baseLevel || !PartialMipChains || gpuContents || baseLevel >= description.Resources.Levels ||
             description.Resources.Levels > ImageDescription.MaxLevels || !ImageDescription.IsValidRange(description.Data) ||
             description.IsVolume || description.Samples != 1 || description.HasMetadata || description.IsDepth ||
-            _backing.IsBackedRange(description.Data.Address, description.Data.Size))
+            (!(description.IsBlock && description.IsTiled) &&
+             _backing.IsBackedRange(description.Data.Address, description.Data.Size)))
         {
             return level;
         }
 
         Interlocked.Increment(ref _residentFloors);
         return baseLevel;
+    }
+
+    /// <summary>
+    /// Upstream's streamed-chain overlap rule (GuestImageCache.ResolveOverlap, ReplacesResidentLevels): adjacent streamed
+    /// textures each describe their whole chain while only their disjoint tails are resident, so a texture over a
+    /// streamed area overlaps its neighbour's unmapped finer levels. Both are read-only copies of guest bytes that stay
+    /// coherent side by side, so a texture lookup never releases a sampled-only image when either side is streamed: the
+    /// cached texture holds a cut chain, or the request's chain is not all mapped (it was a resident-levels request).
+    /// A target, storage or depth request over a streamed texture still resolves as any other overlap.
+    /// </summary>
+    private bool KeepsStreamedNeighbour(MetalCachedImage cached, in ImageRequest request)
+    {
+        if (request.Role != ImageRole.Texture || !PartialMipChains || HoldsGpuContents(cached))
+        {
+            return false;
+        }
+
+        var data = request.Description.Data;
+        return cached.FirstLevel != 0 ||
+            (request.View.BaseLevel != 0 && ImageDescription.IsValidRange(data) && !_backing.IsBackedRange(data.Address, data.Size));
     }
 
     // Whether any image over a new texture's range holds what guest memory does not: upstream then takes the whole

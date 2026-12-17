@@ -28,13 +28,18 @@ public static class KernelSystemInfoExports
     // FreeBSD 11 KERN_* / HW_* numbers (sys/sys/sysctl.h).
     private const int KernOstype = 1;
     private const int KernOsrelease = 2;
+    private const int KernOsrevision = 3;
     private const int KernVersion = 4;
+    private const int KernArgmax = 8;
     private const int KernHostname = 10;
     private const int KernProc = 14;
+    private const int KernProcPid = 1;
     private const int KernProcPathname = 12;
+    private const int KernNgroups = 18;
     private const int KernOsreldate = 24;
     private const int KernArandom = 37;
     private const int HwMachine = 1;
+    private const int HwModel = 2;
     private const int HwNcpu = 3;
     private const int HwByteorder = 4;
     private const int HwPhysmem = 5;
@@ -57,6 +62,12 @@ public static class KernelSystemInfoExports
 
     private const string ProcessPathname = "/app0/eboot.bin";
 
+    // FreeBSD 11 amd64 struct kinfo_proc (KINFO_PROC_SIZE): ki_structsize at 0, ki_pid at 72,
+    // ki_ppid at 76, ki_comm at 447.
+    private const int KinfoProcSize = 1096;
+
+    private static readonly ConcurrentDictionary<string, byte> _reportedSysctlNames = new(StringComparer.Ordinal);
+
     private delegate int SysctlReader(CpuContext ctx, int[] mib, out byte[] value);
 
     private sealed record SysctlNode(string Name, int[] Mib, SysctlReader Read);
@@ -65,13 +76,18 @@ public static class KernelSystemInfoExports
     [
         Leaf("kern.ostype", [CtlKern, KernOstype], _ => CString("FreeBSD")),
         Leaf("kern.osrelease", [CtlKern, KernOsrelease], _ => CString("11.0-RELEASE")),
+        Leaf("kern.osrevision", [CtlKern, KernOsrevision], _ => Int32(199506)),
         Leaf("kern.version", [CtlKern, KernVersion], _ => CString("FreeBSD 11.0-RELEASE\n")),
+        Leaf("kern.argmax", [CtlKern, KernArgmax], _ => Int32(262144)),
         Leaf("kern.hostname", [CtlKern, KernHostname], _ => CString("ps5")),
+        Leaf("kern.ngroups", [CtlKern, KernNgroups], _ => Int32(1023)),
         Leaf("kern.osreldate", [CtlKern, KernOsreldate], _ => Int32(1100122)),
         new("kern.arandom", [CtlKern, KernArandom], ReadRandom),
+        new("kern.proc.pid", [CtlKern, KernProc, KernProcPid], ReadProcPid),
         new("kern.proc.pathname", [CtlKern, KernProc, KernProcPathname], ReadProcPathname),
         new("kern.sdk_version", [CtlKern, OidAutoBase], ReadSdkVersion),
         Leaf("hw.machine", [CtlHw, HwMachine], _ => CString("amd64")),
+        Leaf("hw.model", [CtlHw, HwModel], _ => CString("100-000001020                                  ")),
         Leaf("hw.ncpu", [CtlHw, HwNcpu], _ => Int32(AppVisibleCpuCount)),
         Leaf("hw.byteorder", [CtlHw, HwByteorder], _ => Int32(1234)),
         Leaf("hw.physmem", [CtlHw, HwPhysmem], _ => UInt64(ConsolePhysicalMemory)),
@@ -129,6 +145,40 @@ public static class KernelSystemInfoExports
         return 0;
     }
 
+    private static int ReadProcPid(CpuContext ctx, int[] mib, out byte[] value)
+    {
+        value = [];
+        // kern.proc.pid.<pid>: only the calling process is visible to a title.
+        if (mib.Length != 4)
+        {
+            return OrbisErrno.EINVAL;
+        }
+
+        if (mib[3] != -1 && mib[3] != KernelRuntimeCompatExports.GuestProcessId)
+        {
+            return OrbisErrno.ESRCH;
+        }
+
+        var record = new byte[KinfoProcSize];
+        BinaryPrimitives.WriteInt32LittleEndian(record, KinfoProcSize);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(72), KernelRuntimeCompatExports.GuestProcessId);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(76), KernelRuntimeCompatExports.GuestParentProcessId);
+        "eboot.bin"u8.CopyTo(record.AsSpan(447));
+        value = record;
+        return 0;
+    }
+
+    private static bool TakesTrailingPid(SysctlNode node) =>
+        node.Name is "kern.proc.pathname" or "kern.proc.pid";
+
+    private static void ReportUnsupportedSysctl(string described)
+    {
+        if (_reportedSysctlNames.TryAdd(described, 0))
+        {
+            Console.Error.WriteLine($"[LOADER][WARN] sysctl: '{described}' is not supported; returning ENOENT.");
+        }
+    }
+
     private static int ReadSdkVersion(CpuContext ctx, int[] mib, out byte[] value)
     {
         value = [];
@@ -146,9 +196,9 @@ public static class KernelSystemInfoExports
     {
         foreach (var node in SysctlNodes)
         {
-            // kern.proc.pathname takes the pid as a trailing name component;
-            // every other node is a leaf matched exactly.
-            var lengthMismatch = node.Name == "kern.proc.pathname"
+            // kern.proc.pathname and kern.proc.pid take the pid as a trailing name
+            // component; every other node is a leaf matched exactly.
+            var lengthMismatch = TakesTrailingPid(node)
                 ? mib.Length < node.Mib.Length
                 : mib.Length != node.Mib.Length;
             if (lengthMismatch)
@@ -202,6 +252,7 @@ public static class KernelSystemInfoExports
         var node = FindNode(mib);
         if (node is null)
         {
+            ReportUnsupportedSysctl(string.Join('.', mib));
             return OrbisErrno.ENOENT;
         }
 
@@ -300,10 +351,11 @@ public static class KernelSystemInfoExports
         var node = FindNode(name);
         if (node is null)
         {
+            ReportUnsupportedSysctl(name);
             return OrbisErrno.ENOENT;
         }
 
-        var mib = node.Name == "kern.proc.pathname"
+        var mib = TakesTrailingPid(node)
             ? [.. node.Mib, -1]
             : node.Mib;
         return Sysctl(ctx, mib, oldAddress, oldLengthAddress, newAddress, newLength);
@@ -526,7 +578,14 @@ public static class KernelSystemInfoExports
         ExportName = "sceKernelGetCurrentCpu",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int KernelGetCurrentCpu(CpuContext ctx) => ReturnInt(ctx, GetCurrentCpu());
+    public static int KernelGetCurrentCpu(CpuContext ctx)
+    {
+        // EA's job system indexes per-core queues with it, so the value must be a CPU the
+        // thread may run on: the stable per-thread index is folded onto the set bits of the
+        // thread's affinity mask (CPUs 0-6 unless the title chose others).
+        var mask = KernelPthreadExtendedCompatExports.GetThreadAffinityMask(KernelPthreadState.GetCurrentThreadHandle());
+        return ReturnInt(ctx, KernelCpuExports.GuestCpuOf(mask, GetCurrentCpu()));
+    }
 
     // ---- thread names -----------------------------------------------------
 
@@ -631,6 +690,18 @@ public static class KernelSystemInfoExports
         {
             case RusageChildren:
                 break; // a title has no reaped children
+            case RusageSelf when !OperatingSystem.IsWindows() && HostGetrusage(RusageSelf, buffer) == 0:
+                // macOS and Linux x64 share FreeBSD amd64's struct rusage layout, so the host
+                // fills every field (faults, context switches, ...). macOS reports ru_maxrss in
+                // bytes, FreeBSD in KiB.
+                if (OperatingSystem.IsMacOS())
+                {
+                    BinaryPrimitives.WriteInt64LittleEndian(
+                        buffer.AsSpan(32),
+                        BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(32)) / 1024);
+                }
+
+                break;
             case RusageSelf:
             {
                 using var process = Process.GetCurrentProcess();
@@ -642,8 +713,15 @@ public static class KernelSystemInfoExports
             }
 
             case RusageThread:
-                KernelClocks.TryGetTime(KernelClocks.ThreadCputime, out var seconds, out var nanoseconds);
-                WriteTimeval(buffer.AsSpan(0), seconds * 1_000_000 + nanoseconds / 1000);
+                // ru_utime and ru_stime of the calling thread, as FreeBSD fills them.
+                if (!HostThreadTimes.TryRead(out var userMicroseconds, out var systemMicroseconds))
+                {
+                    Console.Error.WriteLine("[LOADER][WARN] getrusage: RUSAGE_THREAD has no host source on this platform; returning EINVAL.");
+                    return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
+                }
+
+                WriteTimeval(buffer.AsSpan(0), userMicroseconds);
+                WriteTimeval(buffer.AsSpan(16), systemMicroseconds);
                 break;
             default:
                 return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
@@ -657,6 +735,9 @@ public static class KernelSystemInfoExports
         ctx[CpuRegister.Rax] = 0;
         return 0;
     }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "getrusage", SetLastError = true)]
+    private static extern int HostGetrusage(int who, byte[] usage);
 
     private static void WriteTimeval(Span<byte> destination, long microseconds)
     {
@@ -672,7 +753,12 @@ public static class KernelSystemInfoExports
     private const int MaxSignal = 128; // _SIG_MAXSIG
     private const int Sigkill = 9;
     private const int Sigstop = 17;
+    private const int Sigsegv = 11;
     private const ulong SigDfl = 0;
+    private const ulong SigIgn = 1;
+    private const int SigactionFlagsOffset = 8;
+    private const int SaDefinedFlags = 0x7F;
+    private static int _signalDeliveryReported;
     private static readonly object _sigactionGate = new();
     private static readonly byte[][] _sigactions = new byte[MaxSignal + 1][];
 
@@ -701,10 +787,27 @@ public static class KernelSystemInfoExports
             }
 
             // SIGKILL and SIGSTOP can't be caught or ignored.
-            if (signal is Sigkill or Sigstop &&
-                BinaryPrimitives.ReadUInt64LittleEndian(action) != SigDfl)
+            var handler = BinaryPrimitives.ReadUInt64LittleEndian(action);
+            if (signal is Sigkill or Sigstop && handler != SigDfl)
             {
                 return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
+            }
+
+            // sigaction(2): sa_flags outside SA_ONSTACK..SA_SIGINFO are refused for a handler.
+            var flags = BinaryPrimitives.ReadInt32LittleEndian(action.AsSpan(SigactionFlagsOffset));
+            if (handler > SigIgn && (flags & ~SaDefinedFlags) != 0)
+            {
+                return KernelErrno.Posix(ctx, OrbisErrno.EINVAL);
+            }
+
+            // Guest handlers run for a SIGSEGV raised by an access fault in guest code that no host
+            // handler explains (native execution on Windows and macOS); every other signal is
+            // recorded and never delivered.
+            var delivered = signal == Sigsegv && (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS());
+            if (handler > SigIgn && !delivered && Interlocked.Exchange(ref _signalDeliveryReported, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] sigaction: guest handler 0x{handler:X16} for signal {signal} is recorded, but SharpEmu delivers only SIGSEGV for guest memory faults (Windows and macOS).");
             }
         }
 
@@ -741,6 +844,45 @@ public static class KernelSystemInfoExports
             return signal is >= 1 and <= MaxSignal && _sigactions[signal] is { } action
                 ? BinaryPrimitives.ReadUInt64LittleEndian(action)
                 : SigDfl;
+        }
+    }
+
+    /// <summary>
+    /// The handler and sa_flags of <paramref name="signal"/> (set for SIG_IGN too); false for
+    /// SIG_DFL and SIG_IGN.
+    /// </summary>
+    internal static bool TryGetSignalAction(int signal, out ulong handler, out int flags)
+    {
+        handler = 0;
+        flags = 0;
+        if (signal is < 1 or > MaxSignal)
+        {
+            return false;
+        }
+
+        lock (_sigactionGate)
+        {
+            if (_sigactions[signal] is { } action)
+            {
+                handler = BinaryPrimitives.ReadUInt64LittleEndian(action);
+                flags = BinaryPrimitives.ReadInt32LittleEndian(action.AsSpan(SigactionFlagsOffset));
+            }
+        }
+
+        return handler > SigIgn;
+    }
+
+    /// <summary>Restores SIG_DFL for <paramref name="signal"/> (SA_RESETHAND).</summary>
+    internal static void ResetSignalAction(int signal)
+    {
+        if (signal is < 1 or > MaxSignal)
+        {
+            return;
+        }
+
+        lock (_sigactionGate)
+        {
+            _sigactions[signal] = null!;
         }
     }
 

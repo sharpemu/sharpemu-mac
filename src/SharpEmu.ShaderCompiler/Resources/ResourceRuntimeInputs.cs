@@ -15,10 +15,17 @@ public delegate bool GuestWordReader(ulong address, out uint word);
 // (MaterializationProgram.ReadProof); the ranges are runs of whole words, each inside one 256-byte line.
 public delegate bool GuestWordsComparer(ReadOnlySpan<ulong> addresses, ReadOnlySpan<int> lengths, ReadOnlySpan<byte> recorded);
 
+// Told the addresses a set of word reads is about to read, so a host whose reader waits for GPU-written memory can bring
+// several of them in at once. It changes no word the reads return.
+public delegate void GuestWordReadsPreparer(ReadOnlySpan<ulong> addresses);
+
 // What one draw supplies to materialise a plan: its user data, the shader base and
 // the two memory readers. The clean reader refuses memory the GPU may still own.
 public sealed class ResourceRuntimeInputs
 {
+    // An unmodified set of program inputs can also identify the plan to revalidate.
+    internal ShaderResourcePlan? OriginPlan { get; init; }
+
     // Settable so the draw path can refill one instance per lookup; nothing keeps an
     // inputs object past the call it was passed to.
     public IReadOnlyList<uint> UserData { get; set; } = [];
@@ -58,6 +65,10 @@ public sealed class ResourceRuntimeInputs
     // materialization reports the table as incompatible.
     public bool NullsOffClassLoopRecords { get; init; }
 
+    // Told the words a level of a materialization program reads through ReadMemory before it reads them; it belongs to
+    // that reader, so inputs with another reader drop it.
+    public GuestWordReadsPreparer? PrepareWordReads { get; init; }
+
     // The same readers and settings with no draw values, for a caller that fills them per use.
     public ResourceRuntimeInputs CopyReaders() => new()
     {
@@ -73,6 +84,7 @@ public sealed class ResourceRuntimeInputs
         ReadsClean = ReadsClean,
         DataWritePending = DataWritePending,
         NullsOffClassLoopRecords = NullsOffClassLoopRecords,
+        PrepareWordReads = PrepareWordReads,
     };
 
     // Whether a copy of these readers (CopyReaders) reads exactly as other does.
@@ -83,7 +95,7 @@ public sealed class ResourceRuntimeInputs
         ReferenceEquals(ReadResidentMemory, other.ReadResidentMemory) && ReferenceEquals(CompareResidentMemory, other.CompareResidentMemory) &&
         ReferenceEquals(CompareGuestWords, other.CompareGuestWords) && ReferenceEquals(ReadsSuperseded, other.ReadsSuperseded) &&
         ReadsClean == other.ReadsClean && ReferenceEquals(DataWritePending, other.DataWritePending) &&
-        NullsOffClassLoopRecords == other.NullsOffClassLoopRecords;
+        NullsOffClassLoopRecords == other.NullsOffClassLoopRecords && ReferenceEquals(PrepareWordReads, other.PrepareWordReads);
 
     internal ResourceRuntimeInputs WithComputeState(ComputeSelectorState state) => new()
     {
@@ -102,6 +114,7 @@ public sealed class ResourceRuntimeInputs
         ReadsClean = ReadsClean,
         DataWritePending = DataWritePending,
         NullsOffClassLoopRecords = NullsOffClassLoopRecords,
+        PrepareWordReads = PrepareWordReads,
     };
 
     public ResourceRuntimeInputs WithReader(GuestWordReader? reader) => new()
@@ -121,6 +134,7 @@ public sealed class ResourceRuntimeInputs
         ReadsClean = ReadsClean || ReferenceEquals(reader, ReadCleanMemory),
         DataWritePending = DataWritePending,
         NullsOffClassLoopRecords = NullsOffClassLoopRecords,
+        PrepareWordReads = ReferenceEquals(reader, ReadMemory) ? PrepareWordReads : null,
     };
 
     // The inputs of a linked plan whose call entries read their arguments from user data
@@ -164,6 +178,7 @@ public sealed class ResourceRuntimeInputs
             ReadsClean = ReadsClean,
             DataWritePending = DataWritePending,
             NullsOffClassLoopRecords = NullsOffClassLoopRecords,
+            PrepareWordReads = PrepareWordReads,
         };
     }
 }

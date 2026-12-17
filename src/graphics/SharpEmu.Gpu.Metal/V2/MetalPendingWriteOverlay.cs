@@ -25,9 +25,12 @@ internal sealed class MetalPendingWriteOverlay
     private readonly Dictionary<ulong, List<Entry>> _pages = new();
     private const int MaxSpareLists = 256;
     private readonly Stack<List<Entry>> _spareLists = new();
+    // Entries that retire by serial, oldest first. A held entry (AddHeld) is not in it: its serial never completes, so
+    // at the head it would stop every retire behind it until its landing (the 256-entry retire cap included).
     private readonly Queue<Entry> _order = new();
     private ulong _sequence;
     private int _count;
+    private int _heldCount;
     private long _version;
 
     // Every read the command stream and the resource walks make asks this overlay first (each
@@ -113,7 +116,8 @@ internal sealed class MetalPendingWriteOverlay
     private void RecycleEntry(Entry entry)
     {
         var length = entry.Bytes.Length;
-        if (length == 0 || length > MaxPooledBytes || (length & 3) != 0 ||
+        // A held entry is never reused: its handle may still be released after a forget or a clear dropped it.
+        if (length == 0 || length > MaxPooledBytes || (length & 3) != 0 || entry.Serial == HeldSerial ||
             _spareEntryCount >= MaxPooledEntries)
         {
             return;
@@ -180,10 +184,54 @@ internal sealed class MetalPendingWriteOverlay
         }
     }
 
-    private void AddLocked(ulong address, ReadOnlySpan<byte> bytes, ulong serial, ReadOnlySpan<byte> baseline)
+    /// <summary>
+    /// Records the bytes of a write the host lands itself when its submission completes (a completion-landed
+    /// command-processor store): unlike <see cref="Add"/>, the entry does not retire when the GPU has finished that
+    /// submission, which is before the host has run its completion work, but only at <see cref="Release"/>, which the
+    /// landing calls once the bytes are in memory. A later write over the bytes forgets them as for any entry. The
+    /// returned handle is for <see cref="Release"/> only.
+    /// </summary>
+    public object AddHeld(ulong address, ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+        {
+            throw new ArgumentException("A held overlay entry needs bytes.", nameof(bytes));
+        }
+
+        lock (_gate)
+        {
+            return AddLocked(address, bytes, HeldSerial, default);
+        }
+    }
+
+    /// <summary>Held entries (<see cref="AddHeld"/>) not released or forgotten yet: bytes memory does not hold yet.</summary>
+    internal int HeldCount
+    {
+        get { lock (_gate) return _heldCount; }
+    }
+
+    /// <summary>
+    /// Drops an entry <see cref="AddHeld"/> made: its bytes are in memory now. Reads answer the same bytes before and
+    /// after, so the version does not move.
+    /// </summary>
+    public void Release(object handle)
+    {
+        var entry = (Entry)handle;
+        lock (_gate)
+        {
+            RemoveLocked(entry);
+        }
+    }
+
+    // A held entry's serial: no completed serial reaches it, so only Release drops it.
+    private const ulong HeldSerial = ulong.MaxValue;
+
+    private Entry AddLocked(ulong address, ReadOnlySpan<byte> bytes, ulong serial, ReadOnlySpan<byte> baseline)
     {
         Interlocked.Increment(ref _version);
-        var entry = RentEntry(bytes.Length);
+        var held = serial == HeldSerial;
+        // A held entry is not rented: it is never given back (RecycleEntry), so renting one would drain the pool.
+        var entry = held ? new Entry { Bytes = new byte[bytes.Length] } : RentEntry(bytes.Length);
         entry.Address = address;
         bytes.CopyTo(entry.Bytes);
         entry.Serial = serial;
@@ -207,8 +255,17 @@ internal sealed class MetalPendingWriteOverlay
             }
         }
 
-        _order.Enqueue(entry);
+        if (held)
+        {
+            _heldCount++;
+        }
+        else
+        {
+            _order.Enqueue(entry);
+        }
+
         _count++;
+        return entry;
     }
 
     /// <summary>Drops every entry whose submission has completed.</summary>
@@ -281,7 +338,15 @@ internal sealed class MetalPendingWriteOverlay
         }
     }
 
-    /// <summary>Drops everything: some write of unknown extent was recorded.</summary>
+    /// <summary>
+    /// Drops every entry the GPU lands (<see cref="Add"/>): some write of unknown extent was recorded, and memory, once
+    /// the reader has waited for it, holds those bytes or the newer ones. A held entry (<see cref="AddHeld"/>) stays: its
+    /// bytes reach memory only at its landing, so a reader that went to memory instead would read the bytes from before
+    /// the store. An unbounded GPU writer lands every owed store before it is recorded
+    /// (MetalRenderHost.NoteUnboundedGuestMemoryWrite), so none is held then; one that stays is a bounded writer's
+    /// (SHARPEMU_METAL_V2_CONSERVATIVE_READS), which is ordered after the stores over its own bytes and leaves the others'
+    /// bytes the newest.
+    /// </summary>
     public void Clear()
     {
         Interlocked.Increment(ref _version);
@@ -723,6 +788,11 @@ internal sealed class MetalPendingWriteOverlay
 
         entry.Removed = true;
         _count--;
+        if (entry.Serial == HeldSerial)
+        {
+            _heldCount--;
+        }
+
         for (var page = entry.Address >> PageShift; page <= (entry.End - 1) >> PageShift; page++)
         {
             if (_pages.TryGetValue(page, out var list))

@@ -6,9 +6,12 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using SharpEmu.GpuRemote;
 using SharpEmu.HLE.Host.Sandbox;
 using SharpEmu.HLE.Host.Windows;
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Pad;
+using SharpEmu.Logging;
 
 namespace SharpEmu.GUI;
 
@@ -50,16 +53,21 @@ internal sealed class EmulatorProcess : IDisposable
     private const int GracefulStopMilliseconds = 10_000;
     private const uint WindowCloseMessage = 0x0010;
 
+    private static readonly SharpEmuLogger Log = SharpEmuLog.For("GUI");
+
     private readonly object _sync = new();
     private readonly ManualResetEventSlim _exited = new(false);
     private int _processId;
     private nint _processHandle;
     private nint _jobHandle;
     private IDisposable? _gamepadBridge;
+    private IDisposable? _inputChannel;
     // Holds the handles the sandboxed child inherited (its game archive) until it exits.
     private IDisposable? _sandbox;
     private SandboxJobMonitor? _sandboxMonitor;
     private Process? _fallbackProcess;
+    // macOS: the emulator started through posix_spawn; reaped by its exit watch (HostChildProcess.WhenExited).
+    private HostChildProcess? _spawnedChild;
     private int _fallbackProcessId;
     private ManualResetEventSlim? _fallbackExited;
     private bool _running;
@@ -93,7 +101,7 @@ internal sealed class EmulatorProcess : IDisposable
             {
                 return !_running ? 0
                     : _processHandle != 0 ? (int)GetProcessId(_processHandle)
-                    : _fallbackProcess?.Id ?? 0;
+                    : _fallbackProcess?.Id ?? _spawnedChild?.Id ?? 0;
             }
         }
     }
@@ -103,6 +111,8 @@ internal sealed class EmulatorProcess : IDisposable
     /// without it. An explicit SHARPEMU_SANDBOX=0/1 in the environment overrides it (<see cref="SandboxLaunchPolicy"/>).
     /// </summary>
     public bool SandboxEnabled { get; set; } = SandboxLaunchPolicy.GuiDefault;
+
+    internal string? HomebrewModulePath { get; init; }
 
     public void Start(string exePath, IReadOnlyList<string> arguments, string? workingDirectory,
         IReadOnlyDictionary<string, string?>? environment = null)
@@ -153,6 +163,31 @@ internal sealed class EmulatorProcess : IDisposable
                 foreach (var name in (environment?.Keys ?? []).Concat(loaderVariables).Concat(gcDefaults).Distinct(StringComparer.OrdinalIgnoreCase))
                     Environment.SetEnvironmentVariable(name, previous.GetValueOrDefault(name));
             }
+        }
+    }
+
+    public void UpdateInputSettings(InputSettings settings, bool sendToGame)
+    {
+        lock (_sync)
+        {
+            if (sendToGame && _inputChannel is ILauncherInputSettingsChannel channel)
+            {
+                channel.SendToGame(settings);
+            }
+
+            if (_gamepadBridge is IGamepadBridgeHost bridge)
+            {
+                bridge.UpdateSettings(settings.Clone());
+            }
+        }
+    }
+
+    public bool TryTakeInputSettingsFromGame(out InputSettings? settings)
+    {
+        settings = null;
+        lock (_sync)
+        {
+            return _inputChannel is ILauncherInputSettingsChannel channel && channel.TryReceiveFromGame(out settings);
         }
     }
 
@@ -278,11 +313,37 @@ internal sealed class EmulatorProcess : IDisposable
 
     private void StartFallback(string exePath, IReadOnlyList<string> arguments, string? workingDirectory)
     {
+        var directory = string.IsNullOrWhiteSpace(workingDirectory)
+            ? Path.GetDirectoryName(exePath) ?? Environment.CurrentDirectory
+            : workingDirectory;
+        // Added to this process's environment (which Start has already scoped the game's variables into).
+        var childEnvironment = new Dictionary<string, string?>(StringComparer.Ordinal);
+        if (OperatingSystem.IsMacOS())
+        {
+            childEnvironment[OwnerPidEnvironment] = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
+            // The macOS child confines itself (SeatbeltSandbox): it only needs to be told. It refuses to run when it
+            // cannot apply the profile, so the setting never ends in an unconfined game.
+            childEnvironment[SandboxLaunchPolicy.Variable] =
+                SandboxLaunchPolicy.ShouldSandbox(SandboxEnabled, Environment.GetEnvironmentVariable(SandboxLaunchPolicy.Variable)) ? "1" : "0";
+        }
+
+        // The live input-settings channel: a file the game maps read-only (its sandbox grants that one file), and the
+        // game's answers as checksummed lines on its standard output (InputSettingsFileChannel).
+        var inputChannel = InputSettingsChannels.CreateForLaunch(SharpEmu.Logging.SharpEmuPaths.DataRoot);
+        if (inputChannel is not null)
+        {
+            childEnvironment[inputChannel.ChildEnvironment.Key] = inputChannel.ChildEnvironment.Value;
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            StartSpawned(exePath, arguments, directory, childEnvironment, inputChannel);
+            return;
+        }
+
         var startInfo = new ProcessStartInfo(exePath)
         {
-            WorkingDirectory = string.IsNullOrWhiteSpace(workingDirectory)
-                ? Path.GetDirectoryName(exePath) ?? Environment.CurrentDirectory
-                : workingDirectory,
+            WorkingDirectory = directory,
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
@@ -295,24 +356,39 @@ internal sealed class EmulatorProcess : IDisposable
             startInfo.ArgumentList.Add(argument);
         }
 
-        if (OperatingSystem.IsMacOS())
+        foreach (var (name, value) in childEnvironment)
         {
-            startInfo.Environment[OwnerPidEnvironment] = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
-            // The macOS child confines itself (SeatbeltSandbox): it only needs to be told. It refuses to run when it
-            // cannot apply the profile, so the setting never ends in an unconfined game.
-            startInfo.Environment[SandboxLaunchPolicy.Variable] =
-                SandboxLaunchPolicy.ShouldSandbox(SandboxEnabled, Environment.GetEnvironmentVariable(SandboxLaunchPolicy.Variable)) ? "1" : "0";
+            startInfo.Environment[name] = value;
         }
 
-        var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Could not start the emulator process.");
+        Process process;
+        try
+        {
+            process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("Could not start the emulator process.");
+        }
+        catch
+        {
+            inputChannel?.Dispose();
+            throw;
+        }
+
         process.EnableRaisingEvents = true;
-        process.OutputDataReceived += (_, eventArgs) => ForwardOutput(eventArgs.Data, isError: false);
+        process.OutputDataReceived += (_, eventArgs) =>
+        {
+            if (eventArgs.Data is { } line && inputChannel?.OfferOutputLine(line) == true)
+            {
+                return;
+            }
+
+            ForwardOutput(eventArgs.Data, isError: false);
+        };
         process.ErrorDataReceived += (_, eventArgs) => ForwardOutput(eventArgs.Data, isError: true);
         process.Exited += (_, _) => OnExited(process.ExitCode);
 
         lock (_sync)
         {
+            _inputChannel = inputChannel;
             _fallbackProcess = process;
             _processId = process.Id;
             _fallbackProcessId = process.Id;
@@ -322,6 +398,116 @@ internal sealed class EmulatorProcess : IDisposable
 
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
+
+        // A child that exited before _running was set had its Exited event ignored (OnExited returns early when not
+        // running), which would leak the input channel file and the rest; finish the exit here. OnExited runs once.
+        if (process.HasExited)
+        {
+            OnExited(process.ExitCode);
+        }
+    }
+
+    /// <summary>
+    /// macOS: as the Process.Start path, through posix_spawn (<see cref="HostChildProcess"/>): this GUI may be the
+    /// x86-64 process, where a fork under Rosetta can freeze it against the GC. The emulator stays in this process's
+    /// group, shares its stdin, and makes itself a group leader when it starts (OwnerProcessWatch), as before.
+    /// </summary>
+    private void StartSpawned(string exePath, IReadOnlyList<string> arguments, string directory,
+        IReadOnlyDictionary<string, string?> childEnvironment, ILauncherInputSettingsChannel? inputChannel)
+    {
+        HostChildProcess child;
+        try
+        {
+            child = HostChildProcess.Start(new HostChildProcessStartInfo(exePath, arguments)
+            {
+                EnvironmentChanges = childEnvironment,
+                WorkingDirectory = directory,
+                PipeOutput = true,
+                OwnProcessGroup = false,
+            });
+        }
+        catch
+        {
+            inputChannel?.Dispose();
+            throw;
+        }
+
+        lock (_sync)
+        {
+            _inputChannel = inputChannel;
+            _spawnedChild = child;
+            _processId = child.Id;
+            _fallbackProcessId = child.Id;
+            _fallbackExited = new ManualResetEventSlim();
+            _running = true;
+        }
+
+        StartLineReader(child.StandardOutput!, line =>
+        {
+            if (inputChannel?.OfferOutputLine(line) == true)
+            {
+                return;
+            }
+
+            ForwardOutput(line, isError: false);
+        }, "SharpEmu stdout reader");
+        StartLineReader(child.StandardError!, line => ForwardOutput(line, isError: true), "SharpEmu stderr reader");
+
+        // Hooked after _running is set; a child that exited already completes it at once, so OnExited (which runs
+        // once) always runs for this child. The exit does not wait for the output's end-of-file, as Process's
+        // Exited event did not; OnExited kills the emulator's group, which closes the pipes its children hold.
+        child.WhenExited().ContinueWith(async exit =>
+        {
+            if (exit.IsCompletedSuccessfully)
+            {
+                // Nothing observes this task: an exception here (an Exited handler, a dispose) would vanish.
+                try
+                {
+                    OnExited(exit.Result);
+                }
+                catch (Exception exception)
+                {
+                    Log.Error($"Finishing the exit of the emulator process {child.Id} failed: {exception}");
+                }
+
+                return;
+            }
+
+            // The system refused the blocking wait (not seen in practice): say so, and poll for the exit instead, so
+            // the launcher does not keep a stopped game as running.
+            Log.Error($"Waiting for the emulator process {child.Id} failed; polling for its exit instead: " +
+                exit.Exception?.GetBaseException().Message);
+            try
+            {
+                while (!await child.WaitForExitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false))
+                {
+                }
+
+                OnExited(child.ExitCode);
+            }
+            catch (Exception exception)
+            {
+                Log.Error($"Lost track of the emulator process {child.Id}: {exception.Message}");
+            }
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+    }
+
+    /// <summary>Reads <paramref name="stream"/> line by line as UTF-8 on a thread of its own until end-of-file, then closes it.</summary>
+    internal static void StartLineReader(Stream stream, Action<string> onLine, string name)
+    {
+        var readerThread = new Thread(() =>
+        {
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            while (reader.ReadLine() is { } line)
+            {
+                onLine(line);
+            }
+        }, 256 * 1024)
+        {
+            IsBackground = true,
+            Name = name,
+        };
+        readerThread.Start();
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -339,12 +525,14 @@ internal sealed class EmulatorProcess : IDisposable
         WindowsAppContainerSandbox? sandbox = null;
         SandboxJobMonitor? sandboxMonitor = null;
         SharpEmu.Libs.Pad.IGamepadBridgeHost? gamepadBridge = null;
+        InputSettingsChannel? inputChannel = null;
 
         try
         {
             // The child runs in an AppContainer limited to the folders of this launch when the GUI setting is on
             // (default) or SHARPEMU_SANDBOX=1; SHARPEMU_SANDBOX=0 forces it off. Failing to set that up fails the
             // launch: it never falls back to an unconfined child.
+            inputChannel = CreateInputChannel();
             if (SandboxLaunchPolicy.ShouldSandbox(SandboxEnabled, Environment.GetEnvironmentVariable(SandboxLaunchPolicy.Variable)))
             {
                 sandbox = WindowsAppContainerSandbox.Create(new SandboxInputs(
@@ -353,7 +541,10 @@ internal sealed class EmulatorProcess : IDisposable
                     arguments.LastOrDefault(static argument => !argument.StartsWith("--", StringComparison.Ordinal)),
                     null,
                     arguments,
-                    Environment.GetEnvironmentVariable));
+                    Environment.GetEnvironmentVariable)
+                {
+                    HomebrewModulePath = HomebrewModulePath,
+                });
             }
 
             // The sandboxed child's pipe ends are not inheritable until the CreateProcessW call below (InheritListedHandles).
@@ -406,14 +597,18 @@ internal sealed class EmulatorProcess : IDisposable
                 // The AppContainer child sees no controller: this process reads it and shares it (see GamepadBridgeHost).
                 // The launcher's own menu polling stops meanwhile, so one thread uses SDL gamepads.
                 gamepadBridge = SharpEmu.Libs.Pad.GamepadBridgeHost.TryStart();
-                if (gamepadBridge is null)
+                nint[] childHandles = [stdoutWrite, stderrWrite];
+                if (gamepadBridge is not null)
                 {
-                    sandbox.AddHandleList(attributeList, stdoutWrite, stderrWrite);
+                    childHandles = [.. childHandles, gamepadBridge.Handle];
                 }
-                else
+
+                if (inputChannel is not null)
                 {
-                    sandbox.AddHandleList(attributeList, stdoutWrite, stderrWrite, gamepadBridge.Handle);
+                    childHandles = [.. childHandles, inputChannel.Handle];
                 }
+
+                sandbox.AddHandleList(attributeList, childHandles);
             }
 
             var startup = new StartupInfoEx();
@@ -430,11 +625,14 @@ internal sealed class EmulatorProcess : IDisposable
             lock (EnvironmentGate)
             {
                 var previousValue = Environment.GetEnvironmentVariable(MitigatedChildEnvironment);
+                var previousChannel = Environment.GetEnvironmentVariable(InputSettingsChannel.EnvironmentVariable);
                 IDisposable? inheritScope = null;
                 try
                 {
                     Environment.SetEnvironmentVariable(MitigatedChildEnvironment, "1");
-                    inheritScope = sandbox?.InheritListedHandles();
+                    Environment.SetEnvironmentVariable(InputSettingsChannel.EnvironmentVariable, inputChannel?.ChildEnvironment.Value);
+                    inheritScope = sandbox?.InheritListedHandles() ??
+                        (inputChannel is null ? null : WindowsAppContainerSandbox.InheritScope(inputChannel.Handle));
                     if (!CreateProcessW(
                             null,
                             commandLine,
@@ -457,6 +655,7 @@ internal sealed class EmulatorProcess : IDisposable
                 {
                     inheritScope?.Dispose();
                     Environment.SetEnvironmentVariable(MitigatedChildEnvironment, previousValue);
+                    Environment.SetEnvironmentVariable(InputSettingsChannel.EnvironmentVariable, previousChannel);
                 }
             }
 
@@ -507,11 +706,13 @@ internal sealed class EmulatorProcess : IDisposable
             lock (_sync)
             {
                 _gamepadBridge = gamepadBridge;
+                _inputChannel = inputChannel;
                 _sandbox = sandbox;
                 _sandboxMonitor = sandboxMonitor;
             }
 
             gamepadBridge = null;
+            inputChannel = null;
             sandbox = null;
             sandboxMonitor = null;
 
@@ -534,6 +735,7 @@ internal sealed class EmulatorProcess : IDisposable
         {
             sandboxMonitor?.Dispose();
             gamepadBridge?.Dispose();
+            inputChannel?.Dispose();
             sandbox?.Dispose();
             if (sandboxJob != 0)
             {
@@ -606,6 +808,10 @@ internal sealed class EmulatorProcess : IDisposable
         }
     }
 
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static InputSettingsChannel? CreateInputChannel() =>
+        InputSettingsChannels.CreateForLaunch(SharpEmu.Logging.SharpEmuPaths.DataRoot) as InputSettingsChannel;
+
     private void StartPipeReader(nint handle, bool isError)
     {
         var readerThread = new Thread(() =>
@@ -658,6 +864,7 @@ internal sealed class EmulatorProcess : IDisposable
         int exitCode;
         int groupId;
         IDisposable? bridge;
+        IDisposable? inputChannel;
         IDisposable? sandboxMonitor;
         IDisposable? sandbox;
         lock (_sync)
@@ -687,9 +894,14 @@ internal sealed class EmulatorProcess : IDisposable
 
             _fallbackProcess?.Dispose();
             _fallbackProcess = null;
+            // Reaped already; its output pipes stay with their reader threads until end-of-file.
+            _spawnedChild?.Dispose();
+            _spawnedChild = null;
             _processId = 0;
             bridge = _gamepadBridge;
             _gamepadBridge = null;
+            inputChannel = _inputChannel;
+            _inputChannel = null;
             sandbox = _sandbox;
             _sandbox = null;
             sandboxMonitor = _sandboxMonitor;
@@ -697,6 +909,7 @@ internal sealed class EmulatorProcess : IDisposable
         }
 
         bridge?.Dispose();
+        inputChannel?.Dispose();
         sandboxMonitor?.Dispose();
         sandbox?.Dispose();
 

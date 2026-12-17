@@ -14,12 +14,12 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// draws read the view, a rewritten record gets its new texture once the view is compared again, and a heap that grows
 /// past its run keeps the elements it had.
 /// </summary>
-public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     // MetalBindlessImageTests' waterfall (wave64): per lane, the key (<< 4) at +0x14000 + lane * 4 of the V# at block + 0x20,
     // s_buffer_load_dwordx8 of the T# at key * 32 through the table V# at block + 0x10, image_sample_l at
     // (0.5, 0.5, layer 1, lod 0) dim:2D_ARRAY with the S# at block + 0x30, the texel stored at lane * 16.
-    private static readonly uint[] Program =
+    internal static readonly uint[] Program =
     [
         0xF4080200, 0xFA000010, 0xF4080600, 0xFA000020, 0xF4080700, 0xFA000030, 0xBF8CC07F, 0x34020082,
         0x4A0202FF, 0x00014000, 0x34060084, 0xE0301000, 0x80060201, 0xBF8C3F70, 0x2C160484, 0x7E0802F0,
@@ -37,7 +37,7 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
     // R128 T# has no array fields, so it names a 1D or 2D image only (ResourceMaterializer.ValidImageDescriptor); a
     // table of 16-byte T#s loaded with s_buffer_load_dwordx4 is not planned as a heap (TryPlanHeapRecord takes an image
     // handle of eight loaded words, as upstream's does).
-    private static readonly uint[] R128Program = Patch(Program, (29, 0xF0908F08));
+    internal static readonly uint[] R128Program = Patch(Program, (29, 0xF0908F08));
 
     // A depth-compare read: v4 = 0.35 (the reference), v5/v6 = 0.5, v7 = layer 1, v8 = lod 0 (the four v_movs replaced
     // by five, two words longer before the loop, so the loop's branch keeps its offset), then
@@ -51,7 +51,7 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
 
     // The waterfall in a pixel shader (wave64, assembled with llvm-mc for gfx1030): user data s[0:1] the block, every
     // pixel's key the dword at +0x14000 of the V# at block + 0x20, the texel exported to mrt0.
-    private static readonly uint[] PixelProgram =
+    internal static readonly uint[] PixelProgram =
     [
         0xF4080200, 0xFA000010, 0xF4080600, 0xFA000020, 0xF4080700, 0xFA000030, 0xBF8CC07F, 0x7E0202FF,
         0x00014000, 0xE0301000, 0x80060201, 0xBF8C3F70, 0x2C160484, 0x7E0802F0, 0x7E0A02F0, 0x7E0C02F2,
@@ -60,7 +60,7 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
         0xBEFE0406, 0xBF8C3F70, 0xF800180F, 0x17161514, 0xBF810000,
     ];
 
-    private static uint[] Patch(uint[] words, params (int Index, uint Word)[] patches)
+    internal static uint[] Patch(uint[] words, params (int Index, uint Word)[] patches)
     {
         var patched = words.ToArray();
         foreach (var (index, word) in patches)
@@ -68,11 +68,11 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
         return patched;
     }
 
-    private const int Lanes = 64;
-    private const uint KeyOffset = 0x14000;
-    private const uint RecordBytes = 32;
+    internal const int Lanes = 64;
+    internal const uint KeyOffset = 0x14000;
+    internal const uint RecordBytes = 32;
     private const uint Rgba8 = 56;
-    private const uint Type2DArray = 13;
+    internal const uint Type2DArray = 13;
     // Far enough apart that no texture's range (a linear layer is padded) reaches the next one.
     private const int TextureBytes = 0x10000;
 
@@ -270,11 +270,49 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
         Assert.Equal(bulkReads, rig.Host.HeapRunReads + rig.Host.HeapRunFallbacks > 0);
     }
 
-    [Fact]
-    public void AHeapThatGrowsPastItsRunKeepsTheElementsItHad()
+    // A record the CPU rewrites before a submission is compared at the first draw of that submission that names its view
+    // (the heap memory epoch advanced), not after up to 16 submissions; with the epoch off the next pass reads the old
+    // texture.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARecordRewrittenBeforeASubmissionIsReadByItsFirstDispatch(bool epoch)
     {
         using var rig = CreateRig();
         if (rig is null) return;
+        rig.Host.HeapEpochEnabled = epoch;
+        const int textures = 4;
+        var heap = Build(rig, textures, records: 8, tableRecords: 8);
+        var keys = Enumerable.Range(0, Lanes).Select(lane => lane % 4).ToArray();
+        _ = Pass(rig, heap, keys);
+        var first = Pass(rig, heap, keys);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            AssertTexel(first[lane], Expected(keys[lane] % textures), $"lane {lane} key {keys[lane]}");
+        }
+
+        var revalidations = rig.Host.HeapEpochRevalidations;
+        WriteRecord(rig, heap, 1, 3);
+        var next = Pass(rig, heap, keys);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            var texture = keys[lane] == 1 && epoch ? 3 : keys[lane] % textures;
+            AssertTexel(next[lane], Expected(texture), $"epoch={epoch} lane {lane} key {keys[lane]}");
+        }
+
+        Assert.Equal(epoch, rig.Host.HeapEpochRevalidations > revalidations);
+    }
+
+    // With the record scan (MetalRenderHost.HeapScan.cs) the records the grown view gained count as written and read their
+    // textures at once; without it they read null until their marks come back.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AHeapThatGrowsPastItsRunKeepsTheElementsItHad(bool scan)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.HeapScanEnabled = scan;
         const int textures = 8;
         var heap = Build(rig, textures, records: 8, tableRecords: 32);
         var oldKeys = Enumerable.Range(0, Lanes).Select(lane => lane % 8).ToArray();
@@ -291,8 +329,9 @@ public sealed class BindlessHeapSceneTests(ITestOutputHelper output) : SceneTest
         var grown = Pass(rig, heap, keys);
         for (var lane = 0; lane < Lanes; lane++)
         {
-            // The records the old run held read at once; the new ones read null until their marks come back.
-            AssertTexel(grown[lane], keys[lane] < 8 ? Expected(keys[lane] % textures) : Zero, $"grown pass lane {lane} key {keys[lane]}");
+            // The records the old run held read at once; the new ones read null until their marks come back, unless the
+            // scan resolved them as written.
+            AssertTexel(grown[lane], keys[lane] < 8 || scan ? Expected(keys[lane] % textures) : Zero, $"scan={scan} grown pass lane {lane} key {keys[lane]}");
         }
 
         var later = Pass(rig, heap, keys);

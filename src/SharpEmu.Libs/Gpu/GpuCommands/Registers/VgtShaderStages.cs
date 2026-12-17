@@ -50,12 +50,28 @@ public static class VgtShaderStages
     // implements: tessellation and the legacy vertex stage.
     public const uint ForeignStageBits = 0x7u | (0x3u << 6);
 
+    // MAX_PRIMGRP_IN_WAVE (bits 15-18), EXPORT_STAGE_REAL (2 in the VS_EN field, bits 3-4) and the NGG passthrough
+    // mode (PRIMGEN_PASSTHRU_EN, bit 25, with PRIMGEN_EN, bit 13).
+    private const uint MaxPrimitiveGroupsInWaveMask = 0xFu << 15;
+    private const uint ExportStageReal = 2u << 3;
+    private const uint PrimitiveGeneration = 1u << 13;
+    private const uint NggPassthrough = (1u << 25) | PrimitiveGeneration;
+
     /// <summary>True for the compact primitive-shader masks Prospero emits when the
     /// task/mesh front end has already folded the upper enable bits away. Little Nightmares
     /// also emits 0x2030 for a primitive path with no geometry shader; the remaining bits
-    /// describe the fixed NGG setup. These are the masks the per-vertex path admits.</summary>
-    public static bool IsPrimitiveShader(uint stages) =>
-        (stages & ~WaveSizeBits) is 0x02002000 or 0x00002000 or 0x00002030;
+    /// describe the fixed NGG setup. These are the masks the per-vertex path admits.
+    /// Passthrough (0x02002000) assembles the draw's primitives after running its vertex program as the ES, also with
+    /// EXPORT_STAGE_REAL; MAX_PRIMGRP_IN_WAVE controls hardware grouping without changing the shader stages
+    /// (upstream's RenderExecutor.IsPrimitiveShaderStageMask rule).</summary>
+    public static bool IsPrimitiveShader(uint stages)
+    {
+        var mode = stages & ~WaveSizeBits;
+        var passthroughMode = mode & ~MaxPrimitiveGroupsInWaveMask;
+        return mode is 0x00002000 or 0x00002030 ||
+            passthroughMode == NggPassthrough ||
+            passthroughMode == (NggPassthrough | ExportStageReal);
+    }
 
     /// <summary>True when the mask selects the NGG primitive-shader path and nothing else,
     /// so a backend with mesh pipelines can run the draw as the merged ES/GS workgroup

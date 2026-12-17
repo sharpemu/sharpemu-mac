@@ -24,6 +24,7 @@ public static partial class KernelMemoryCompatExports
     private static ulong SparseReservationBase =>
         OperatingSystem.IsMacOS() ? 0x70_0000_0000UL : 0x40_0000_0000UL;
     private const ulong UserAddressLimit = 0xFC_0000_0000UL;
+    private static bool _titleBudgetActive;
     private static FlexibleBackingPool _flexibleBacking =
         new(GuestMemoryLayout.FlexibleOffset, GuestMemoryLayout.FlexibleBytes);
     private static IGuestBackedSpace? _backingOwner;
@@ -97,6 +98,36 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    // The title's budget from param.json (flexible size, page-table deductions, PS5 Pro extra) sets
+    // the same direct/flexible accounting as ConfigureMemoryBudget (Budget.cs): the budget fields the
+    // memory exports report, direct from offset 0, flexible at the top of the backing object, and
+    // SHARPEMU_DIRECT_MEMORY_MB still overriding the direct size.
+    public static void ConfigureTitleMemory(IGuestBackedSpace? owner, TitleMemoryBudget? budget)
+    {
+        if (owner == null || budget == null) return;
+        lock (_memoryGate)
+        {
+            if ((_backingOwner != null && !ReferenceEquals(_backingOwner, owner)) ||
+                _directAllocations.AvailableBytes != _directAllocations.Capacity || _flexibleBacking.Used != 0)
+                throw new InvalidOperationException("The previous title's memory is still active.");
+            var flexible = AlignUp(budget.Value.FlexibleBytes, OrbisPageSize);
+            if (flexible == 0 || flexible >= GuestMemoryLayout.BackingBytes)
+                throw new InvalidOperationException($"Title flexible memory 0x{flexible:X} does not fit the backing object.");
+            var direct = budget.Value.DirectBytes;
+            var overrideMegabytes = Environment.GetEnvironmentVariable(DirectMemoryOverrideVariable);
+            if (ulong.TryParse(overrideMegabytes, out var megabytes) && megabytes != 0 && megabytes <= (ulong.MaxValue >> 20))
+                direct = megabytes << 20;
+            direct = Math.Min(direct, GuestMemoryLayout.BackingBytes - flexible) & ~(OrbisPageSize - 1);
+            _backingOwner = owner;
+            _titleBudgetActive = true;
+            _directMemoryBudget = direct;
+            _flexibleMemoryBudget = flexible;
+            _directAllocations = new(direct);
+            _flexibleBacking = new(GuestMemoryLayout.BackingBytes - flexible, flexible);
+            Console.Error.WriteLine($"[LOADER] Memory budget: direct=0x{direct:X} flexible=0x{flexible:X} (title)");
+        }
+    }
+
     internal static FlexibleBackingPool SetFlexibleBackingForTests(FlexibleBackingPool pool)
     {
         lock (_memoryGate)
@@ -127,8 +158,20 @@ public static partial class KernelMemoryCompatExports
             foreach (var region in _mappedRegions.Values)
                 GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             _mappedRegions.Clear();
-            _directAllocations.Reset();
-            _flexibleBacking.Reset();
+            if (_titleBudgetActive)
+            {
+                // Back to the defaults ConfigureTitleMemory replaced (Budget.cs).
+                _directMemoryBudget = DefaultDirectMemoryBytes;
+                _flexibleMemoryBudget = DefaultFlexibleMemoryBytes;
+                _directAllocations = new(DefaultDirectMemoryBytes);
+                _flexibleBacking = new(GuestMemoryLayout.FlexibleOffset, GuestMemoryLayout.FlexibleBytes);
+                _titleBudgetActive = false;
+            }
+            else
+            {
+                _directAllocations.Reset();
+                _flexibleBacking.Reset();
+            }
             ResetMemoryPoolLocked();
             ResetJitSharedMemoryLocked();
             _nextVirtualAddress = 0;
@@ -184,7 +227,7 @@ public static partial class KernelMemoryCompatExports
     };
 
     // Empty or reserved-only address space that no GPU-registered span reaches.
-    private static bool IsUntouchedByGpu(ulong address, ulong size)
+    internal static bool IsUntouchedByGpu(ulong address, ulong size)
     {
         if (size == 0 || ulong.MaxValue - address < size)
             return false;
@@ -214,6 +257,51 @@ public static partial class KernelMemoryCompatExports
                 Math.Min(end, region.Address + region.Length)) : region);
         }
         return slices?.ToArray() ?? [];
+    }
+
+    // For a GPU read of [address, address + size) that is not mapped throughout (a buffer over a reserved range the title
+    // maps in pieces): the mapped runs inside the range, and the address span the read can cover. The span joins the table
+    // entries (mappings and reservations) that touch each other around the range, plus the unmapped gaps inside the range
+    // itself. False when the range is mapped throughout, its first byte is not mapped, or the span exceeds the limit.
+    internal static bool TryResolveSparseSpan(ulong address, ulong size, ulong limit, List<GuestSpan> mapped, out ulong begin, out ulong end)
+    {
+        mapped.Clear();
+        begin = end = 0;
+        if (size == 0 || size > ulong.MaxValue - address)
+            return false;
+        var requestEnd = address + size;
+        lock (_memoryGate)
+        {
+            var slices = GetMappingSlices(address, size);
+            if (slices.Length == 0 || slices[0].Address != address || slices[0].IsReserved)
+                return false;
+            if (MappingsCoverRange(slices, address, size) && slices.All(static region => !region.IsReserved))
+                return false;
+
+            foreach (var slice in slices)
+            {
+                if (slice.IsReserved)
+                    continue;
+                if (mapped.Count != 0 && mapped[^1].End == slice.Address)
+                    mapped[^1] = new GuestSpan(mapped[^1].Address, mapped[^1].Size + slice.Length);
+                else
+                    mapped.Add(new GuestSpan(slice.Address, slice.Length));
+            }
+
+            if (!_mappedRegions.TryFindAtOrBelow(address, out var first))
+                return false;
+            begin = first.Address;
+            while (begin != 0 && _mappedRegions.TryFindAtOrBelow(begin - 1, out var previous) &&
+                   previous.Address + previous.Length == begin && requestEnd - previous.Address <= limit)
+                begin = previous.Address;
+
+            end = requestEnd;
+            if (_mappedRegions.TryFindAtOrBelow(requestEnd - 1, out var last) && last.Address + last.Length > end)
+                end = last.Address + last.Length;
+            while (end - begin <= limit && _mappedRegions.TryGetValue(end, out var next) && next.Length != 0)
+                end = next.Address + next.Length;
+            return end - begin <= limit;
+        }
     }
 
     private static bool MappingsCoverRange(MappedRegion[] regions, ulong address, ulong size)
@@ -271,7 +359,10 @@ public static partial class KernelMemoryCompatExports
         using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapGpuNotification))
         {
             foreach (var region in regions)
-                GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
+            {
+                if (_directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
+                else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
+            }
         }
         foreach (var region in regions)
         {
@@ -435,10 +526,10 @@ public static partial class KernelMemoryCompatExports
     }
 
     private static bool TrySelectBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
-        ulong alignment, ulong flags, out ulong address, bool reuseReservation = true)
+        ulong alignment, ulong flags, out ulong address, bool reuseReservation = true, ulong searchBase = 0)
     {
         if (!TrySelectReplacingBackingAddress(space, requested, length, alignment, flags, out address, out var replaced,
-                reuseReservation))
+                reuseReservation, searchBase))
             return false;
         CommitReplacedLocked(replaced);
         return true;
@@ -446,7 +537,8 @@ public static partial class KernelMemoryCompatExports
 
     // The fixed path also reports the slices it replaced, for RestoreReplacedLocked.
     private static bool TrySelectReplacingBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
-        ulong alignment, ulong flags, out ulong address, out MappedRegion[] replaced, bool reuseReservation = true)
+        ulong alignment, ulong flags, out ulong address, out MappedRegion[] replaced, bool reuseReservation = true,
+        ulong searchBase = 0)
     {
         using var selectionProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingAddressSelection);
         address = 0;
@@ -474,17 +566,17 @@ public static partial class KernelMemoryCompatExports
         // request would land on them; only a search that found no other room goes in. A hint
         // that starts in the shadow (inside a reservation the title made there) is honoured.
         var avoidShadow = requested == 0 || !GuestVaHole.OverlapsShadow(requested, 1);
-        if (TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow, out address))
+        if (TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow, searchBase, out address))
             return true;
         return avoidShadow && GuestVaHole.Relocates &&
-            TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow: false, out address);
+            TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow: false, searchBase, out address);
     }
 
     private static bool TrySearchBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
-        ulong alignment, bool reuseReservation, bool avoidShadow, out ulong address)
+        ulong alignment, bool reuseReservation, bool avoidShadow, ulong searchBase, out ulong address)
     {
         address = 0;
-        var desired = requested != 0 ? requested : DefaultMapSearchBase;
+        var desired = requested != 0 ? requested : searchBase != 0 ? searchBase : DefaultMapSearchBase;
         while (true)
         {
             desired = GuestVaHole.SkipForSearch(desired, length, avoidShadow);
@@ -582,7 +674,31 @@ public static partial class KernelMemoryCompatExports
     [ThreadStatic]
     private static bool _directMappingTransaction;
 
-    private static int RunMappingTransaction(Func<int> transaction, Func<bool>? onlyAddsOutsideGpuMemory = null)
+    // Hold the mapping ledger across both the check and application. A competing fixed map
+    // must not turn a fresh commitment into an unmap while the caller holds its allocator lock.
+    internal static bool TryRunNewMappings(Func<bool> onlyAdds, Func<int> apply, out int result)
+    {
+        lock (_memoryGate)
+        {
+            if (onlyAdds())
+            {
+                result = _insideMappingTransaction ? apply() : RunDirectMappingTransaction(apply);
+                return true;
+            }
+        }
+        result = default;
+        return false;
+    }
+
+    private static int RunDirectMappingTransaction(Func<int> apply)
+    {
+        _insideMappingTransaction = _directMappingTransaction = true;
+        try { return apply(); }
+        finally { _insideMappingTransaction = _directMappingTransaction = false; }
+    }
+
+    internal static int RunMappingTransaction(Func<int> transaction, Func<bool>? onlyAddsOutsideGpuMemory = null,
+        Func<GuestGpuMemory, bool>? onlyUncachedUnmaps = null)
     {
         // A nested transaction (a batch entry) runs inside its batch's: the batch already holds
         // the mapping lock when it runs on the guest thread, so this test comes first.
@@ -601,22 +717,14 @@ public static partial class KernelMemoryCompatExports
         // reservation waiting for a queue slot while the change itself took a millisecond.
         if (onlyAddsOutsideGpuMemory?.Invoke() == true)
         {
-            _insideMappingTransaction = _directMappingTransaction = true;
-            try
+            // Another guest thread can map (and register with the GPU) the range between the
+            // unlocked check and the transaction. Every kernel mapping registers under this
+            // lock, so the recheck here holds until the transaction is done; when it fails
+            // the change goes through the GPU worker like any other.
+            lock (_memoryGate)
             {
-                // Another guest thread can map (and register with the GPU) the range between the
-                // unlocked check and the transaction. Every kernel mapping registers under this
-                // lock, so the recheck here holds until the transaction is done; when it fails
-                // the change goes through the GPU worker like any other.
-                lock (_memoryGate)
-                {
-                    if (onlyAddsOutsideGpuMemory())
-                        return transaction();
-                }
-            }
-            finally
-            {
-                _insideMappingTransaction = _directMappingTransaction = false;
+                if (onlyAddsOutsideGpuMemory())
+                    return RunDirectMappingTransaction(transaction);
             }
         }
 
@@ -632,7 +740,7 @@ public static partial class KernelMemoryCompatExports
             {
                 _insideMappingTransaction = false;
             }
-        });
+        }, onlyUncachedUnmaps);
         return result;
     }
 
@@ -668,7 +776,7 @@ public static partial class KernelMemoryCompatExports
             if (!selected && space is not null)
             {
                 selected = TrySelectReplacingBackingAddress(space, requested, length, alignment, flags,
-                    out address, out replaced, reuseReservation: false);
+                    out address, out replaced, reuseReservation: false, searchBase: GuestPlacementBase(ctx));
             }
 
             // A sparse reservation is only a guest mapping-table entry and
@@ -823,6 +931,7 @@ public static partial class KernelMemoryCompatExports
                 regions = GetMappingSlices(start, size);
                 if (!MappingsCoverRange(regions, start, size) || regions.Any(region => region.IsReserved) ||
                     !KernelVirtualRangeAllocator.TryResolveAddressSpace(ctx.Memory, out var space) ||
+                    ((mode & GuestPageProtection.Execute) != 0 && !space.TryAllowExecute(start, size)) ||
                     (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !space.TryProtect(start, size, mode)))
                     return MemoryAccessDenied;
             }

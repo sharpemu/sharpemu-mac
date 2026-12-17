@@ -40,12 +40,13 @@ public sealed class DepthTargetMemoTests(ITestOutputHelper output)
             : Targets();
         foreach (var words in targets) Assert.NotNull(ImageRequestBuilders.DepthTarget(words, device));
         var queries = device.Queries;
-        var before = GC.GetAllocatedBytesForCurrentThread();
         ulong sum = 0;
-        for (var repeat = 0; repeat < 128; repeat++)
-            foreach (var words in targets)
-                sum += ImageRequestBuilders.DepthTarget(words, device)!.Value.DepthSize;
-        var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        var bytes = AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var repeat = 0; repeat < 128; repeat++)
+                foreach (var words in targets)
+                    sum += ImageRequestBuilders.DepthTarget(words, device)!.Value.DepthSize;
+        });
         Assert.True(sum > 0);
         Assert.Equal(queries, device.Queries);
         Assert.True(bytes <= 512, $"Warm alternating targets allocated {bytes} bytes.");

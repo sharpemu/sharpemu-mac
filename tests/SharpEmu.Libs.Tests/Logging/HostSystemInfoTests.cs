@@ -142,13 +142,9 @@ public sealed class HostSystemInfoTests
 
     private static string Run(string path, params string[] arguments)
     {
-        using var process = Process.Start(new ProcessStartInfo(path, arguments)
-        {
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-        })!;
-        var value = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        return value;
+        // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta.
+        var result = Cpu.SpawnedProcess.Run(path, arguments, TimeSpan.FromSeconds(60));
+        Assert.True(result.Completed, $"{path} did not finish: {result.Output}");
+        return result.Output;
     }
 }

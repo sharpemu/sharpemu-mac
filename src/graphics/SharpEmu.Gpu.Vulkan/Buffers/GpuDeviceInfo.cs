@@ -11,6 +11,13 @@ namespace SharpEmu.Gpu.Vulkan.Buffers;
 // and the count of live device-memory allocations made through this object.
 public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 {
+    public bool StorageImageMultisampleSupported { get; init; }
+    public bool SupportsColorAttachment(Format format) =>
+        (GetFormatProperties(format).OptimalTilingFeatures & FormatFeatureFlags.ColorAttachmentBit) != 0;
+    // The neutral query the shared image code asks (PackedColorTarget picks a packed proxy for a format the device cannot
+    // render to): answered from the same optimal-tiling features as upstream's Vulkan code.
+    bool IImageFormatSupport.SupportsColorAttachment(GpuFormat format) => SupportsColorAttachment(format.ToVk());
+
     private PhysicalDeviceMemoryProperties _memoryProperties;
     // Queried for every draw target from the render thread and from other threads; a hit takes no lock.
     // Two threads may query the same missing key once each; the driver answers identically.
@@ -45,6 +52,9 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
     // VK_EXT_image_view_min_lod is enabled, so a view can clamp to a texture descriptor's MIN_LOD.
     public bool ImageViewMinLodSupported { get; init; }
 
+    // samplerFilterMinmax is enabled, so a sampler can take the minimum or maximum of the texels it filters.
+    public bool SamplerFilterMinmaxSupported { get; init; }
+
     public GpuDeviceInfo(Vk vk, PhysicalDevice physicalDevice, Device device)
     {
         Vk = vk;
@@ -67,6 +77,7 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
         NonCoherentAtomSize = Math.Max(properties.Limits.NonCoherentAtomSize, 1);
         MaxStorageBufferRange = properties.Limits.MaxStorageBufferRange;
         MaxMemoryAllocationCount = properties.Limits.MaxMemoryAllocationCount;
+        MaxComputeSharedMemoryBytes = properties.Limits.MaxComputeSharedMemorySize;
         MaxComputeWorkGroupCount = (properties.Limits.MaxComputeWorkGroupCount[0], properties.Limits.MaxComputeWorkGroupCount[1], properties.Limits.MaxComputeWorkGroupCount[2]);
         Slabs = new GpuMemorySlabs(this);
         MappedDeviceLocalBudget = PlanMappedDeviceLocalBudget();
@@ -169,6 +180,7 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 
     public uint MaxMemoryAllocationCount { get; }
 
+    public uint MaxComputeSharedMemoryBytes { get; }
     public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }
 
     public uint MemoryTypeCount => _memoryProperties.MemoryTypeCount;

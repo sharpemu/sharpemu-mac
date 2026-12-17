@@ -30,7 +30,8 @@ public sealed class AmprSetBufferTests
         Write(context, SecondOutput, 2);
 
         Assert.Equal(0, AmprExports.SubmitCommandBuffer(context, CommandBuffer, AmprExports.AmprEngine.Apr, 0x7201, null, out var submission));
-        Assert.True(submission!.CompletedInline);
+        Assert.Equal(!AmprExports.AsyncAprBuffers, submission!.CompletedInline);
+        Assert.True(submission.Wait(TimeSpan.FromSeconds(10)));
         Assert.Equal(1UL, Read(context, Output));
         Assert.Equal(2UL, Read(context, SecondOutput));
     }
@@ -61,23 +62,48 @@ public sealed class AmprSetBufferTests
         Assert.Equal(Records, Read(context, CommandBuffer + 0x10));
     }
 
-    private static void Construct(CpuContext context)
+    // A header the title never destroyed, whose memory later holds another buffer's records: submitting that buffer by
+    // its records' address runs the new buffer's commands, not the old header's (once a refused copied buffer).
+    [Fact]
+    public void RecordsOverAnUndestroyedHeaderSubmitTheirOwnCommands()
     {
-        context[CpuRegister.Rdi] = CommandBuffer;
+        const ulong oldHeader = MemoryBase + 0x400;
+        const ulong oldRecords = MemoryBase + 0x600;
+        var context = new CpuContext(new FakeCpuMemory(MemoryBase, 0x1000), Generation.Gen5);
+        Assert.True(context.TryWriteUInt64(Output, 0));
+        Assert.True(context.TryWriteUInt64(SecondOutput, 0));
+        Construct(context, oldHeader);
+        Assert.Equal(0, SetBuffer(context, oldHeader, oldRecords));
+        Write(context, Output, 1, oldHeader);
+
+        Construct(context);
+        Assert.Equal(0, SetBuffer(context, CommandBuffer, oldHeader));
+        Write(context, SecondOutput, 2);
+
+        Assert.Equal(0, AmprExports.SubmitCommandBuffer(context, oldHeader, AmprExports.AmprEngine.Apr, 0x7202, null, out var submission));
+        Assert.True(submission!.Wait(TimeSpan.FromSeconds(10)));
+        Assert.Equal(0, submission.ExecutionResult);
+        Assert.Equal(2UL, Read(context, SecondOutput));
+        Assert.Equal(0UL, Read(context, Output));
+    }
+
+    private static void Construct(CpuContext context, ulong commandBuffer = CommandBuffer)
+    {
+        context[CpuRegister.Rdi] = commandBuffer;
         Assert.Equal(0, AmprExports.CommandBufferConstructor(context));
     }
 
-    private static int SetBuffer(CpuContext context)
+    private static int SetBuffer(CpuContext context, ulong commandBuffer = CommandBuffer, ulong records = Records)
     {
-        context[CpuRegister.Rdi] = CommandBuffer;
-        context[CpuRegister.Rsi] = Records;
+        context[CpuRegister.Rdi] = commandBuffer;
+        context[CpuRegister.Rsi] = records;
         context[CpuRegister.Rdx] = 0x100;
         return AmprExports.CommandBufferSetBuffer(context);
     }
 
-    private static void Write(CpuContext context, ulong address, ulong value)
+    private static void Write(CpuContext context, ulong address, ulong value, ulong commandBuffer = CommandBuffer)
     {
-        context[CpuRegister.Rdi] = CommandBuffer;
+        context[CpuRegister.Rdi] = commandBuffer;
         context[CpuRegister.Rsi] = address;
         context[CpuRegister.Rdx] = value;
         Assert.Equal(0, AmprExports.CommandBufferWriteAddress0400(context));

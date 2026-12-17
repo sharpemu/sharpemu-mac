@@ -50,8 +50,11 @@ public sealed class SlicePipelineTests(HeadlessVulkanFixture fixture) : IClassFi
                 Action<AgcExports.DeferredWork> execute = work => observed.Add(((Marker)work).Position);
                 var thread = Activator.CreateInstance(type, [presenter.Instance, null, null, execute, null])!;
                 var enqueue = type.GetMethod("EnqueueDeferred")!.CreateDelegate<Func<AgcExports.DeferredWork, bool, long>>(thread);
-                for (var i = 0; i < count; i++) enqueue(new Marker(i), true);
-                type.GetMethod("Post")!.Invoke(thread, [(Action)(() => observed.Add(count)), "boundary"]);
+                PresenterUnderTest.AsCommandProducer(thread, () =>
+                {
+                    for (var i = 0; i < count; i++) enqueue(new Marker(i), true);
+                    type.GetMethod("Post")!.Invoke(thread, [(Action)(() => observed.Add(count)), "boundary"]);
+                });
                 type.GetMethod("FillUnits", PresenterUnderTest.InstanceMembers)!.Invoke(thread, null);
                 var units = (IList)type.GetField("_units", PresenterUnderTest.InstanceMembers)!.GetValue(thread)!;
                 var sliceField = units[0]!.GetType().GetField("Slice")!;
@@ -78,7 +81,9 @@ public sealed class SlicePipelineTests(HeadlessVulkanFixture fixture) : IClassFi
                 var initialUnits = units.Count;
                 Action between = () =>
                 {
-                    if (terminal && observed.Count == 1) Assert.True(units.Count > initialUnits);
+                    if (!terminal) return;
+                    if (observed.Count == 1) Assert.Equal(initialUnits, units.Count);
+                    else if (observed.Count == 2) Assert.True(units.Count > initialUnits);
                 };
                 var ran = type.GetMethod("RunBatch")!.Invoke(thread, [long.MaxValue, int.MaxValue, between]);
                 Assert.Equal(count + 1, ran);

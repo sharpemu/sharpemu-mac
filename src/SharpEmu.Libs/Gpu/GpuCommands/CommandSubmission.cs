@@ -49,7 +49,8 @@ public sealed class PacketCursorStack
 {
     public const int MaxDepth = 64;
 
-    private readonly List<PacketCursor> _cursors = new();
+    private PacketCursor _root;
+    private List<PacketCursor>? _nested;
 
     public bool Suspended { get; internal set; }
 
@@ -63,24 +64,42 @@ public sealed class PacketCursorStack
     // the submission is runnable again at once (CommandStreamQueue's yield on wake).
     public bool Yielded { get; internal set; }
 
-    public int Depth => _cursors.Count;
+    public int Depth { get; private set; }
 
-    public bool IsEmpty => _cursors.Count == 0;
+    public bool IsEmpty => Depth == 0;
 
     // The packet the top cursor points at, or zero when no cursor is loaded.
-    public ulong CurrentPacketAddress => _cursors.Count == 0 ? 0 : Top.Address + ((ulong)Top.Offset * sizeof(uint));
+    public ulong CurrentPacketAddress => IsEmpty ? 0 : Top.Address + ((ulong)Top.Offset * sizeof(uint));
 
-    internal ref PacketCursor Top => ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_cursors)[^1];
+    internal ref PacketCursor Top => ref At(Depth - 1);
 
-    internal ref PacketCursor At(int index) => ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_cursors)[index];
+    internal ref PacketCursor At(int index)
+    {
+        if (index == 0 && Depth != 0) return ref _root;
+        return ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_nested)[index - 1];
+    }
 
-    internal void Push(PacketCursor cursor) => _cursors.Add(cursor);
+    internal void Push(PacketCursor cursor)
+    {
+        if (IsEmpty) _root = cursor;
+        else (_nested ??= new()).Add(cursor);
+        Depth++;
+    }
 
-    internal void Pop() => _cursors.RemoveAt(_cursors.Count - 1);
+    internal void Pop()
+    {
+        if (Depth != 1)
+        {
+            ArgumentOutOfRangeException.ThrowIfZero(Depth);
+            _nested!.RemoveAt(Depth - 2);
+        }
+        Depth--;
+    }
 
     internal void Clear()
     {
-        _cursors.Clear();
+        _nested?.Clear();
+        Depth = 0;
         Suspended = false;
         SuspendCondition = CommandWaitCondition.Unknown;
         MadeProgress = false;

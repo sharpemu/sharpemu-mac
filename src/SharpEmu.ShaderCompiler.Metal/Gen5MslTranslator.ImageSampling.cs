@@ -8,6 +8,14 @@ namespace SharpEmu.ShaderCompiler.Metal;
 
 public static partial class Gen5MslTranslator
 {
+    private static long _unreducedSamplerAccesses;
+
+    /// <summary>
+    /// Translated sample accesses through a min/max filter-mode sampler that blend instead of reducing: cube and 3D
+    /// images, compare samples and MIRROR_ONCE_BORDER past the mirror (counted once per translation).
+    /// </summary>
+    public static long UnreducedSamplerAccesses => Interlocked.Read(ref _unreducedSamplerAccesses);
+
     private sealed partial class CompilationContext
     {
         // Where a sample's, gather's or LOD query's address operands sit, laid out by the
@@ -313,9 +321,12 @@ public static partial class Gen5MslTranslator
 
         // The guest S# DEPTH_COMPARE_FUNC (word 0 bits 14:12), reference OP texel as Vulkan
         // and Metal compare: never, less, equal, less-equal, greater, not-equal, greater-equal,
-        // always. Not-equal is unordered, so a NaN on either side passes it.
-        private static string CompareExpression(int function, string reference, string texel) => function switch
+        // always. Not-equal is unordered, so a NaN on either side passes it. The run-time
+        // function (RuntimeDepthCompare.SamplerFunction) tests the CompareSamplers entry
+        // TryRuntimeCompareWord read.
+        private static string CompareExpression(int function, string reference, string texel, string? runtimeWord = null) => function switch
         {
+            RuntimeDepthCompare.SamplerFunction when runtimeWord is not null => RuntimeCompareExpression(runtimeWord, reference, texel),
             0 => "false",
             1 => $"{reference} < {texel}",
             2 => $"{reference} == {texel}",
@@ -376,6 +387,13 @@ public static partial class Gen5MslTranslator
             if (hasCompare && !imageClass.DepthCompare && compareFunction < 0)
             {
                 error = $"{opcode} compares a color texture without its sampler's compare function";
+                return false;
+            }
+
+            string? runtimeWord = null;
+            if (hasCompare && !imageClass.DepthCompare && compareFunction == RuntimeDepthCompare.SamplerFunction &&
+                !TryRuntimeCompareWord(out runtimeWord, out error))
+            {
                 return false;
             }
 
@@ -475,10 +493,12 @@ public static partial class Gen5MslTranslator
                 if (hasCompare || imageClass.DepthCompare || imageClass.Cube || imageClass.Dimension == ImageDimension.Dim3D ||
                     pastMirror is not null)
                 {
+                    Interlocked.Increment(ref _unreducedSamplerAccesses);
                     ShaderCompilerWarnings.WarnOnce(
                         $"sampler-reduction:{opcode}:{imageClass.Dimension}:{imageClass.Cube}",
                         $"{opcode} through a min/max filter-mode sampler of a {(imageClass.Cube ? "cube" : imageClass.Dimension)} image " +
-                        $"{(hasCompare ? "with a compare " : string.Empty)}is filtered as a blend.");
+                        $"{(hasCompare ? "with a compare " : string.Empty)}is filtered as a blend " +
+                        "(counted in unported.sampler_minmax_unreduced_accesses).");
                 }
                 else
                 {
@@ -551,6 +571,11 @@ public static partial class Gen5MslTranslator
                 return true;
             }
 
+            // A run-time compare at level zero of a 2D colour view filters the verdicts, not the texels.
+            var verdict = runtimeWord is not null && hasZeroLod && !imageClass.Cube && imageClass.SupportsGather &&
+                imageClass.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray
+                ? BeginBilinearCompareAtZeroLod(texture, samplerName, coordinates, layerArgument, offsetArgument, reference, runtimeWord)
+                : null;
             sampled = Temp(
                 $"vec<{kind}, 4>",
                 $"{texture}.sample({samplerName}, {coordinates}{layerArgument}{samplerArguments}{offsetArgument})");
@@ -564,9 +589,16 @@ public static partial class Gen5MslTranslator
             {
                 // A color format has no host depth view: its first channel is compared with
                 // the S# function after filtering (exact for point sampling).
-                var passes = Temp("bool", CompareExpression(compareFunction, reference, $"(float){sampled}[0]"));
+                var passes = Temp("bool", CompareExpression(compareFunction, reference, $"(float){sampled}[0]", runtimeWord));
                 var one = kind == "float" ? "1.0f" : "1";
                 var zero = kind == "float" ? "0.0f" : "0";
+                if (verdict is not null)
+                {
+                    EndBilinearCompareAtZeroLod(verdict, passes);
+                    sampled = Temp($"vec<{kind}, 4>", $"{VectorLiteral(kind)}({verdict}, {verdict}, {verdict}, {one})");
+                    return true;
+                }
+
                 sampled = Temp(
                     $"vec<{kind}, 4>",
                     $"{VectorLiteral(kind)}({passes} ? {one} : {zero}, {passes} ? {one} : {zero}, {passes} ? {one} : {zero}, {one})");
@@ -715,9 +747,9 @@ public static partial class Gen5MslTranslator
             var hasCompare = (flags & Gen5ImageOp.Compare) != 0;
             if ((flags & Gen5ImageOp.Horizontal) != 0)
             {
-                if (imageClass.Dimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray)
+                if (imageClass.Dimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray or ImageDimension.Dim3D)
                 {
-                    error = "unsupported 1D horizontal image gather";
+                    error = $"unsupported {(imageClass.Dimension == ImageDimension.Dim3D ? "3D" : "1D")} horizontal image gather";
                     return false;
                 }
 
@@ -732,13 +764,8 @@ public static partial class Gen5MslTranslator
             }
 
             // The ISA gathers from 2D, 2D-array and cube images (Table 43); a 1D image is a
-            // height-one 2D texture here and gathers from its one row.
-            if (imageClass.Dimension == ImageDimension.Dim3D)
-            {
-                error = $"image dimension {imageClass.Dimension} does not support {opcode} on Metal";
-                return false;
-            }
-
+            // height-one 2D texture here and gathers from its one row. A 3D image (Horizon Zero
+            // Dawn gathers one) reads the footprint of its nearest slice (EmitVolumeGather).
             if (image.Unorm && imageClass.Cube)
             {
                 error = $"unnormalized-coordinate cube gather is not supported for {opcode}";
@@ -757,6 +784,13 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
+            string? runtimeWord = null;
+            if (hasCompare && !imageClass.DepthCompare && compareFunction == RuntimeDepthCompare.SamplerFunction &&
+                !TryRuntimeCompareWord(out runtimeWord, out error))
+            {
+                return false;
+            }
+
             if ((samplerInfo?.MirrorOnceBorderAxes ?? 0) != 0)
             {
                 // Documented deviation: a gather past the mirrored copy reads edge texels.
@@ -769,6 +803,15 @@ public static partial class Gen5MslTranslator
             var bias = (flags & Gen5ImageOp.Bias) != 0 ? Temp("float", SampleBias(image, address)) : "0.0f";
             var reference = hasCompare ? Temp("float", SampleReference(image, address)) : "0.0f";
             var coordinates = SampleCoordinates(image, address, imageClass);
+            if (imageClass.Dimension == ImageDimension.Dim3D)
+            {
+                sampled = EmitVolumeGather(
+                    image.Unorm ? NormalizeUnnormalizedCoordinates(coordinates, texture, imageClass) : coordinates,
+                    texture, samplerName, imageClass, offset, hasCompare ? GatherComponent(1) : GatherComponent(image.Dmask),
+                    hasCompare ? texel => CompareExpression(compareFunction, reference, $"(float){texel}", runtimeWord) : null);
+                return true;
+            }
+
             var layerArgument = SampleLayerArgument(image, address, imageClass, texture);
             var oneDimensional = imageClass.SpatialComponents == 1;
             var planar = oneDimensional ? Temp("float2", $"float2({coordinates}, 0.5f)") : coordinates;
@@ -847,7 +890,7 @@ public static partial class Gen5MslTranslator
                 var zero = kind == "float" ? "0.0f" : "0";
                 var gathered = sampled;
                 var tests = Enumerable.Range(0, 4)
-                    .Select(texel => $"({CompareExpression(compareFunction, reference, $"(float){gathered}[{texel}]")}) ? {one} : {zero}");
+                    .Select(texel => $"({CompareExpression(compareFunction, reference, $"(float){gathered}[{texel}]", runtimeWord)}) ? {one} : {zero}");
                 sampled = Temp(resultType, $"{VectorLiteral(kind)}({string.Join(", ", tests)})");
             }
 
@@ -897,6 +940,43 @@ public static partial class Gen5MslTranslator
                     : $"{texture}.sample({samplerName}, {centre}{layerArgument}, metal::level((float){mip}))[{component}]";
                 Line($"{result}[{texel}] = {value};");
             }
+        }
+
+        // Metal has no texture3d gather (nor does Vulkan, upstream ad3cecef7 EmitVolumeGather): the 2x2 footprint of
+        // the slice nearest the coordinate's z, in gather order (x0, y1), (x1, y1), (x1, y0), (x0, y0), with
+        // (x0, y0) = floor(xy * size - 0.5) plus the texel offset, each texel sampled at its centre at level 0 so the
+        // sampler still applies its addressing. A compare form tests each texel with the S# function.
+        private string EmitVolumeGather(
+            string coordinates,
+            string texture,
+            string samplerName,
+            MslImageClass imageClass,
+            string? offset,
+            uint component,
+            Func<string, string>? compare)
+        {
+            var kind = imageClass.ComponentKind;
+            var size = Temp("float3", $"float3((float){texture}.get_width(0), (float){texture}.get_height(0), (float){texture}.get_depth(0))");
+            var corner = Temp("int3", $"int3(floor({coordinates} * {size} - float3(0.5f, 0.5f, 0.0f)))");
+            if (offset is not null)
+            {
+                Line($"{corner}.xy += {offset}.xy;");
+            }
+
+            int[] columns = [0, 1, 1, 0];
+            int[] rows = [1, 1, 0, 0];
+            var texels = new string[4];
+            for (var texel = 0; texel < texels.Length; texel++)
+            {
+                var value = Temp(kind,
+                    $"{texture}.sample({samplerName}, (float3({corner} + int3({columns[texel]}, {rows[texel]}, 0)) + 0.5f) / {size}, " +
+                    $"metal::level(0.0f))[{component}]");
+                texels[texel] = compare is null
+                    ? value
+                    : $"({compare(value)}) ? {(kind == "float" ? "1.0f" : "1")} : {(kind == "float" ? "0.0f" : "0")}";
+            }
+
+            return Temp($"vec<{kind}, 4>", $"{VectorLiteral(kind)}({string.Join(", ", texels)})");
         }
 
         // GATHER4H returns four horizontally adjacent texels rather than a 2x2 footprint, which

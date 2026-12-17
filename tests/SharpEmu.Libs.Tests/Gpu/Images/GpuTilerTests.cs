@@ -137,7 +137,7 @@ internal static class TilerCases
                     }
 
                     if (!TileGeometry.TryGetBlockOffset(block, elementX, elementY, elementZ, out var offset) ||
-                        !TileGeometry.TryGetBlockXor(block, blockX, blockY, out var blockXor))
+                        !TileGeometry.TryGetBlockXor(block, blockX, blockY, blockZ, out var blockXor))
                     {
                         throw new InvalidOperationException($"No block offset for {kind} bytes={bytes} at ({elementX},{elementY},{elementZ}).");
                     }
@@ -204,7 +204,11 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
     public void CpuTwinCases_CoverEveryKindAndElementSize()
     {
         var cases = TilerCases.All().ToList();
-        Assert.Equal((44 + 39 + 9) + 15 + 10, cases.Count);
+        Assert.Equal((44 + 39 + 9) + 15 + 10 + 40, cases.Count);
+        foreach (var kind in new[] { TileBlockKind.Display4KBXor, TileBlockKind.Display64KBXor, TileBlockKind.Standard4KBXor, TileBlockKind.Standard4KB3DXor })
+        {
+            Assert.Equal(10, cases.Count(tilerCase => tilerCase.Transfer.Kind == kind));
+        }
         Assert.Equal(10, cases.Count(tilerCase => tilerCase.Transfer.Kind == TileBlockKind.GcnThin1D));
         Assert.All(cases, tilerCase => Assert.True(tilerCase.Transfer.SurfaceZ != 0 || tilerCase.Tiled.Length == (int)tilerCase.Transfer.TiledSize));
     }
@@ -447,7 +451,10 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
                 for (var x = 0; x < 37; x++)
                 {
                     uint value = values[layer, row, x];
-                    var expected = useFloat32Depth ? BitConverter.SingleToUInt32Bits(value * (1.0f / 65535.0f)) : value * 256 + (value + 128) / 257;
+                    // The shader widens as the CPU path does: code / 65535 rounded once (not a multiply by the rounded
+                    // reciprocal, which is one unit off for 512 codes), so either conversion yields the same depth.
+                    var code = (ushort)value;
+                    var expected = useFloat32Depth ? DepthFormatRule.EncodeD16AsD32(code) : DepthFormatRule.EncodeD16AsD24(code);
                     Assert.Equal(expected, BitConverter.ToUInt32(wide, layer * 2048 + row * 160 + x * 4));
                     Assert.Equal(value, BitConverter.ToUInt16(narrow, layer * 1024 + row * 80 + x * 2));
                 }

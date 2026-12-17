@@ -12,8 +12,10 @@ public static class HleDataSymbols
     private const string ProgNameNid = "djxxOmW6-aw";
     private const string LibcNeedFlagNid = "P330P3dFF68";
     private const string LibcInternalNeedFlagNid = "ZT4ODD2Ts9o";
-    // char **environ: the process starts with an empty environment.
+    // char **environ: empty unless SHARPEMU_GUEST_ENV_<NAME>=<value> host variables name entries.
     private const string EnvironNid = "+2thxYZ4syk";
+    private const string In6AddrAnyNid = "ZRAJo-A-ukc";
+    private const string GuestEnvironmentPrefix = "SHARPEMU_GUEST_ENV_";
     // FreeBSD libc FILE * variables and the Dinkumware FILE objects they
     // point at. Used only when no loaded libc module defines them
     // (SharpEmuRuntime.MergeKnownHleDataSymbols skips symbols a module has).
@@ -44,8 +46,8 @@ public static class HleDataSymbols
     private static readonly nint _argumentVectorAddress = Allocate(nint.Size * 2);
     private static readonly nint _libcNeedFlagAddress = Allocate(sizeof(uint));
     private static readonly nint _libcInternalNeedFlagAddress = Allocate(sizeof(uint));
-    private static readonly nint _environVectorAddress = Allocate(nint.Size);
     private static readonly nint _environPointerAddress = Allocate(nint.Size);
+    private static readonly nint _in6AddrAnyAddress = Allocate(16);
     private static readonly nint _stdioObjectsAddress = Allocate(StdioObjectSize * 3);
     private static readonly nint _stdioPointersAddress = Allocate(nint.Size * 3);
     private static int _processArgumentCount;
@@ -71,12 +73,6 @@ public static class HleDataSymbols
             Marshal.WriteInt32(_libcInternalNeedFlagAddress, 1);
         }
 
-        if (_environPointerAddress != 0 && _environVectorAddress != 0)
-        {
-            // environ -> { NULL }
-            WritePointer(_environPointerAddress, _environVectorAddress);
-        }
-
         if (_stdioObjectsAddress != 0 && _stdioPointersAddress != 0)
         {
             for (var i = 0; i < 3; i++)
@@ -86,6 +82,7 @@ public static class HleDataSymbols
         }
 
         ConfigureProcessImageName("eboot.bin");
+        ConfigureGuestEnvironment();
     }
 
     private static nint StdioObject(int index) =>
@@ -107,6 +104,7 @@ public static class HleDataSymbols
         yield return LibcNeedFlagNid;
         yield return LibcInternalNeedFlagNid;
         yield return EnvironNid;
+        yield return In6AddrAnyNid;
         yield return StdinPointerNid;
         yield return StdoutPointerNid;
         yield return StderrPointerNid;
@@ -173,6 +171,7 @@ public static class HleDataSymbols
             LibcNeedFlagNid => _libcNeedFlagAddress,
             LibcInternalNeedFlagNid => _libcInternalNeedFlagAddress,
             EnvironNid => _environPointerAddress,
+            In6AddrAnyNid => _in6AddrAnyAddress,
             StdinPointerNid => StdioPointer(0),
             StdoutPointerNid => StdioPointer(1),
             StderrPointerNid => StdioPointer(2),
@@ -190,6 +189,47 @@ public static class HleDataSymbols
 
         address = unchecked((ulong)pointer);
         return true;
+    }
+
+    private static void ConfigureGuestEnvironment()
+    {
+        if (_environPointerAddress == 0)
+        {
+            return;
+        }
+
+        var entries = new List<byte[]>();
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            if (entry.Key is string key &&
+                key.Length > GuestEnvironmentPrefix.Length &&
+                key.StartsWith(GuestEnvironmentPrefix, StringComparison.Ordinal) &&
+                entry.Value is string value)
+            {
+                entries.Add(Encoding.UTF8.GetBytes($"{key[GuestEnvironmentPrefix.Length..]}={value}\0"));
+            }
+        }
+
+        entries.Sort(static (left, right) => left.AsSpan().SequenceCompareTo(right));
+        var vector = Allocate(nint.Size * (entries.Count + 1));
+        if (vector == 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var text = Allocate(entries[i].Length);
+            if (text == 0)
+            {
+                break;
+            }
+
+            Marshal.Copy(entries[i], 0, text, entries[i].Length);
+            WritePointer(IntPtr.Add(vector, i * nint.Size), text);
+        }
+
+        WritePointer(_environPointerAddress, vector);
     }
 
     private static nint Allocate(int size)
