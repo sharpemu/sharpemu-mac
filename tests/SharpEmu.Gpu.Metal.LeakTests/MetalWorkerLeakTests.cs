@@ -42,10 +42,10 @@ public sealed class MetalWorkerLeakTests(ITestOutputHelper output) : SceneTestBa
 
         RunFlushes(rig, words, WarmupFlushes);
         var before = Sample();
-        var serialBefore = rig.Host.SubmissionSerial;
-        RunFlushes(rig, words, MeasuredFlushes);
+        var serialBefore = rig.Host.CommittedSerial;
+        var roundsWithoutBuffer = RunFlushes(rig, words, MeasuredFlushes);
         var after = Sample();
-        var flushes = rig.Host.SubmissionSerial - serialBefore;
+        var flushes = rig.Host.CommittedSerial - serialBefore;
 
         var growth = (long)after.MallocInUse - (long)before.MallocInUse;
         Output.WriteLine(string.Create(
@@ -54,28 +54,36 @@ public sealed class MetalWorkerLeakTests(ITestOutputHelper output) : SceneTestBa
             $"(+{growth} B, {growth / (double)Math.Max(flushes, 1):F1} B/flush); " +
             $"phys_footprint {before.PhysFootprint} -> {after.PhysFootprint} " +
             $"(+{(long)after.PhysFootprint - (long)before.PhysFootprint} B)"));
+        Assert.True(roundsWithoutBuffer == 0, $"{roundsWithoutBuffer} of {MeasuredFlushes} rounds committed no command buffer of their own.");
         Assert.True(flushes >= MeasuredFlushes, $"Only {flushes} command buffers were recorded.");
         Assert.True(
             growth < AllowedGrowthBytes,
             $"Malloc bytes in use grew by {growth} over {flushes} flushes ({growth / (double)flushes:F1} B/flush).");
     }
 
-    // Each round is one guest submission and the worker passes that run it, then the idle
-    // pass that commits it, as the worker's loop does; the wait keeps the GPU in step.
-    private static void RunFlushes(SceneRig rig, uint[] words, int count)
+    // Each round is one guest submission and the worker passes that record it (WorkerRounds),
+    // then the commit, as the worker's loop does; the wait keeps the GPU in step. Returns the
+    // rounds whose submission went out in no command buffer of their own.
+    private static int RunFlushes(SceneRig rig, uint[] words, int count)
     {
         var host = rig.Host;
+        var roundsWithoutBuffer = 0;
         for (var index = 0; index < count; index++)
         {
+            var serial = host.CommittedSerial;
             rig.Enqueue(words);
-            while (!MetalV2Presenter.RunWorkerStep(host, rig.Relay))
-            {
-            }
+            WorkerRounds.RecordQueued(rig);
 
             using var pool = MetalAutoreleasePool.Enter();
             host.FlushAndWaitForGpu();
             host.PollGpuCompletions();
+            if (host.CommittedSerial == serial)
+            {
+                roundsWithoutBuffer++;
+            }
         }
+
+        return roundsWithoutBuffer;
     }
 
     private static (ulong MallocInUse, ulong PhysFootprint) Sample()

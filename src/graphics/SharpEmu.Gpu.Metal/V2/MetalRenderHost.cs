@@ -243,6 +243,12 @@ internal sealed partial class MetalRenderHost :
 
     public nint CommandBuffer => EnsureCommandBuffer();
 
+    /// <summary>
+    /// The serial of the newest committed command buffer. Unlike <see cref="SubmissionSerial"/> it opens none, so a
+    /// caller that only counts commits (the leak tests) does not create work, or an autoreleased buffer, by asking.
+    /// </summary>
+    internal ulong CommittedSerial => Volatile.Read(ref _submittedSerial);
+
     public ulong SubmissionSerial
     {
         get
