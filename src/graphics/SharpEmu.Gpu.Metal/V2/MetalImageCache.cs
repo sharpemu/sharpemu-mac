@@ -4631,9 +4631,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     internal bool IsDisposed => _disposed;
 
     /// <summary>
-    /// Flushes GPU-owned contents and drops every image. The flush's write-backs wait for the
-    /// GPU; <paramref name="gpuFinished"/> is asked after them, and when it says the GPU has not
-    /// finished the images are left alive (the GPU may still use them) and this returns false.
+    /// Flushes GPU-owned contents and drops every image. The flush's write-backs are recorded,
+    /// and some of them committed, without anyone waiting for the GPU: <paramref name="gpuFinished"/>
+    /// is asked once after them and has to commit and wait for what they left. When it says the
+    /// GPU has not finished the images are left alive (the GPU may still use them) and this
+    /// returns false.
     /// </summary>
     public bool Shutdown(Func<bool>? gpuFinished = null)
     {

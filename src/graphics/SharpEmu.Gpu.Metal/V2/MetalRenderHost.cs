@@ -1363,9 +1363,14 @@ internal sealed partial class MetalRenderHost :
         using var teardown = _completions.BeginTeardown(timeoutMilliseconds);
         FlushAndWaitForGpu();
         var committed = _previousSerial;
-        // The image cache's write-backs wait too and commit work of their own. A deadline they
-        // ran into leaves the images alive like the rest, and is told below.
-        if (CompletedSerial >= committed && ImageCache.Shutdown(() => CompletedSerial >= _previousSerial))
+        // The image cache's write-backs record work of their own, and a write-back's transfer can
+        // commit the buffer it found over the staging budget (CommitIfTransientOverBudget) without
+        // waiting for it; the last write-backs stay in the buffer being recorded. So the cache's
+        // question is answered by committing what is open and waiting for everything committed,
+        // not by reading the event right after such a commit: that reported a GPU that "did not
+        // finish" one serial short, and leaked, while the GPU was still running the commit. A
+        // deadline the waits run into leaves the images alive like the rest, and is told below.
+        if (CompletedSerial >= committed && ImageCache.Shutdown(GpuFinishedWriteBacks))
         {
             return true;
         }
@@ -1375,6 +1380,12 @@ internal sealed partial class MetalRenderHost :
             $"committed={_previousSerial} completed={CompletedSerial} pending={_completions.PendingCount}. " +
             "What it may still use is left alive (leaked), not freed under it.");
         return false;
+
+        // Serials complete in order, so the wait for the newest covers every commit the
+        // write-backs made. It says no when the teardown's deadline passed, and when the
+        // completion queue is stopping or has work left; each leaves the cache alive.
+        bool GpuFinishedWriteBacks() =>
+            FlushAndWaitForGpuLanded(MetalWaitReason.Other) && CompletedSerial >= _previousSerial;
     }
 
     /// <summary>
