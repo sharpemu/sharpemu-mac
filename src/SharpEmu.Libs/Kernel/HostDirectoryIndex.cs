@@ -237,25 +237,23 @@ internal static partial class HostDirectoryIndex
             return;
         }
 
-        if (persistSnapshot)
-        {
-            _snapshotPhase.Reset();
-        }
+        // Each warm owns the phase it opens (see _snapshotPhase).
+        var phase = persistSnapshot ? BeginSnapshotPhase() : null;
 
         // A dedicated thread, not the pool: the walk blocks on device latency for
         // seconds, and a pool worker parked that long makes the pool inject
         // threads for everything else queued behind it.
         var warmer = new Thread(static state =>
         {
-            var (root, persist) = ((string, bool))state!;
-            Warm(root, persist);
+            var (root, persist, phase) = ((string, bool, ManualResetEventSlim?))state!;
+            Warm(root, persist, phase);
         })
         {
             IsBackground = true,
             Name = "dir-index-warm",
             Priority = ThreadPriority.BelowNormal,
         };
-        warmer.Start((hostRoot, persistSnapshot));
+        warmer.Start((hostRoot, persistSnapshot, phase));
     }
 
     // setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE): the
@@ -290,28 +288,43 @@ internal static partial class HostDirectoryIndex
     }
 
     // Unset from BeginWarm until the snapshot has been seeded or ruled out.
-    private static readonly ManualResetEventSlim _snapshotPhase = new(initialState: true);
+    //
+    // One event per warm, not one for the process: a warm sets only the phase it
+    // opened. With a single shared event, a warm that was still ending (its
+    // snapshot already saved) when the next one began closed the next one's
+    // phase before that warm had read the snapshot, and whoever waited on it
+    // went on to resolve paths from an unseeded index.
+    private static ManualResetEventSlim _snapshotPhase = new(initialState: true);
+
+    /// <summary>Opens a snapshot phase that only its owner ends; <see cref="WaitForSnapshot"/> waits on the newest.</summary>
+    internal static ManualResetEventSlim BeginSnapshotPhase()
+    {
+        var phase = new ManualResetEventSlim(initialState: false);
+        Volatile.Write(ref _snapshotPhase, phase);
+        return phase;
+    }
+
 
     /// <summary>
     /// Blocks until the persisted app0 listings are seeded (or known to be
     /// unusable), so the guest's first resolves find them in place.
     /// </summary>
     /// <returns>False when <paramref name="timeout"/> expired first.</returns>
-    internal static bool WaitForSnapshot(TimeSpan timeout) => _snapshotPhase.Wait(timeout);
+    internal static bool WaitForSnapshot(TimeSpan timeout) => Volatile.Read(ref _snapshotPhase).Wait(timeout);
 
-    private static void Warm(string root, bool persistSnapshot)
+    private static void Warm(string root, bool persistSnapshot, ManualResetEventSlim? phase)
     {
         try
         {
-            WarmWithSnapshot(root, persistSnapshot);
+            WarmWithSnapshot(root, persistSnapshot, phase);
         }
         finally
         {
-            _snapshotPhase.Set();
+            phase?.Set();
         }
     }
 
-    private static void WarmWithSnapshot(string root, bool persistSnapshot)
+    private static void WarmWithSnapshot(string root, bool persistSnapshot, ManualResetEventSlim? phase)
     {
         string? snapshotPath = null;
         long fingerprint = 0;
@@ -333,7 +346,7 @@ internal static partial class HostDirectoryIndex
 
         try
         {
-            _ = WarmCore(root, snapshotPath, fingerprint);
+            _ = WarmCore(root, snapshotPath, fingerprint, phase);
         }
         catch (Exception exception)
         {
@@ -359,11 +372,12 @@ internal static partial class HostDirectoryIndex
     /// produced stay valid for as long as the dump fingerprint the app0 id
     /// cache trusts does.
     /// </remarks>
-    internal static bool WarmCore(string root, string? snapshotPath, long fingerprint)
+    internal static bool WarmCore(
+        string root, string? snapshotPath, long fingerprint, ManualResetEventSlim? phase = null)
     {
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         var seeded = snapshotPath is not null && TryLoadSnapshot(root, snapshotPath, fingerprint);
-        _snapshotPhase.Set();
+        phase?.Set();
         if (seeded)
         {
             return true;
@@ -622,7 +636,8 @@ internal static partial class HostDirectoryIndex
         HostVolumeCase.Reset();
         Volatile.Write(ref _indexedEntries, 0);
         Volatile.Write(ref _warmStarted, 0);
-        _snapshotPhase.Set();
+        // A new, ended phase: a warm still running from before keeps its own.
+        Volatile.Write(ref _snapshotPhase, new ManualResetEventSlim(initialState: true));
     }
 
     private static DirectoryListing GetListing(string directory)
