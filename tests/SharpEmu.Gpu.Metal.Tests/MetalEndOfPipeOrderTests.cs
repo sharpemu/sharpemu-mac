@@ -917,7 +917,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
 
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write32, 1, WindowedLabel, 1));
         host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.AtomicAdd32, 1, LaterLabel, 3));
-        Assert.Equal(5u, rig.Backing.Read32(LaterLabel));
+        // No read of the label here: recording an owed label commits its own command buffer, so its
+        // completion can already have applied the add by now (seen as 8 on a loaded machine).
 
         host.FlushCommandBuffer();
         WaitForGpu(host, host.LastWorkSerial);
