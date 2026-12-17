@@ -305,6 +305,27 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     // segment of Black Myth: Wukong's every part of which it took.
     internal int? RefusesArchivesOver { get; set; }
 
+    // Tests: the next this many writes of a whole segment fail as the archiver's own refusal
+    // does (Astro Bot's "expecting 'fragment' stage in pipeline no. '14'"), while the same
+    // pipelines archive in any other archive: the shape no pipeline made here reproduces.
+    internal int RefusesNextSegmentWrites { get; set; }
+
+    /// <summary>
+    /// How the segment writes that failed ended: rewritten whole from a fresh archive, written in
+    /// pieces, and what was not persisted at all (segments none of whose new pipelines reached a
+    /// file, and pipelines in no file, refused ones included).
+    /// </summary>
+    public (long RewrittenFresh, long WrittenInPieces, long SegmentsLost, long PipelinesLost) SegmentRecovery =>
+        (Interlocked.Read(ref _segmentsRewrittenFresh), Interlocked.Read(ref _segmentsWrittenInPieces),
+            Interlocked.Read(ref _segmentsLost), Interlocked.Read(ref _pipelinesLost));
+
+    /// <summary>The recovery counters of the process's archive, for the PERF line.</summary>
+    public static (long RewrittenFresh, long WrittenInPieces, long SegmentsLost, long PipelinesLost) CurrentSegmentRecovery =>
+        Volatile.Read(ref _current)?.SegmentRecovery ?? default;
+
+    /// <summary>The last line that told how a failed segment write ended, for tests.</summary>
+    internal string? LastRecoveryOutcome { get; private set; }
+
     public (int LibraryHits, int LibraryMisses, int Rejected, int LibrariesWritten,
         int PipelineHits, int PipelineMisses, int PipelinesAdded, int LoadedSegments) Counters =>
         (Volatile.Read(ref _libraryHits), Volatile.Read(ref _libraryMisses), Volatile.Read(ref _rejected),
@@ -826,6 +847,8 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             $"[METAL-V2][ARCHIVE] closed library_hits={hits} library_misses={misses} rejected={rejected} " +
             $"libraries_written={written} pipeline_hits={pipelineHits} pipeline_misses={pipelineMisses} " +
             $"pipelines_added={added} pipelines_refused={Volatile.Read(ref _pipelinesRefused)} " +
+            $"segments_rewritten_fresh={SegmentRecovery.RewrittenFresh} segments_written_in_pieces={SegmentRecovery.WrittenInPieces} " +
+            $"segments_lost={SegmentRecovery.SegmentsLost} pipelines_lost={SegmentRecovery.PipelinesLost} " +
             $"segments_listed={segments} segments_opened={Volatile.Read(ref _segmentsOpened)} " +
             $"segment_open_ms={Stopwatch.GetElapsedTime(0, Interlocked.Read(ref _segmentOpenTicks)).TotalMilliseconds:F0} " +
             $"captures_dropped={Volatile.Read(ref _capturesDropped)} captures_skipped_at_close={Volatile.Read(ref _capturesSkippedAtClose)} acquires={Volatile.Read(ref _acquires)} " +
@@ -1081,10 +1104,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
         _segmentDirty = 0;
         var path = SegmentPath(_segmentSequence);
-        var bytes = WriteSegment(_segment, _segmentEntries, path);
+        var bytes = WriteSegment(_segment, _segmentEntries, path, out var failure);
         if (bytes < 0)
         {
-            bytes = RebuildWithoutRefused(path);
+            bytes = Recover(path, failure ?? "unknown");
+        }
+        else
+        {
+            _segmentSaved = _segmentEntries.Count;
         }
 
         if (bytes < 0 || bytes >= SegmentBytes || _closeAfterFlush)
@@ -1112,7 +1139,50 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         _segmentPairs.Clear();
         _segmentPipelines = 0;
         _segmentBytes = 0;
+        _segmentSaved = 0;
         _segmentSequence++;
+    }
+
+    /// <summary>
+    /// Writes the segment again after the archiver refused its archive whole, and says once how
+    /// that ended, with the archiver's message (the one clue to the shape it could not pack): a
+    /// warning only when pipelines were not persisted. The previous file of the segment stays
+    /// until a write replaces it (Serialize writes to a temporary file and moves it into place).
+    /// </summary>
+    private long Recover(string path, string failure)
+    {
+        var pipelines = _segmentEntries.Count;
+        var savedBefore = _segmentSaved;
+        _recoveryKind = null;
+        _recoverySaved = 0;
+        _recoveryNotSaved = 0;
+        var bytes = RebuildWithoutRefused(path);
+        long lost;
+        string outcome;
+        if (bytes < 0 || _recoveryKind is null)
+        {
+            // An earlier flush's file of this segment still holds what it held; the rest is in no file.
+            lost = pipelines - savedBefore;
+            outcome = $"not saved: {lost} of {pipelines} pipelines are in no file ({savedBefore} kept by the segment's earlier write)";
+        }
+        else
+        {
+            lost = _recoveryNotSaved;
+            outcome = $"{_recoveryKind}: {_recoverySaved} pipelines saved, {_recoveryNotSaved} not";
+            _segmentSaved = _closeAfterFlush ? 0 : _recoverySaved;
+        }
+
+        if (bytes < 0 || (_recoverySaved == 0 && pipelines != 0))
+        {
+            Interlocked.Increment(ref _segmentsLost);
+        }
+
+        Interlocked.Add(ref _pipelinesLost, lost);
+        var line = $"[METAL-V2][ARCHIVE]{(lost > 0 ? "[WARN]" : "")} A pipeline segment could not be written whole " +
+                   $"({failure}); {outcome}.";
+        LastRecoveryOutcome = line;
+        Console.Error.WriteLine(line);
+        return bytes;
     }
 
     private static void ReleaseEntries(List<SegmentEntry> entries)
@@ -1124,17 +1194,24 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     }
 
     // The archiver packs all the pipelines of an archive or none. Tests stand in for the
-    // pipelines it refuses.
-    private long WriteSegment(nint archive, List<SegmentEntry> entries, string path)
+    // pipelines it refuses. Quiet: a failure is told once, with how the recovery ended (Recover).
+    private long WriteSegment(nint archive, List<SegmentEntry> entries, string path, out string? failure)
     {
-        if ((RefusedByArchiver is { } refused && entries.Exists(entry => refused(entry.Descriptor))) ||
-            entries.Count > RefusesArchivesOver)
+        if (RefusesNextSegmentWrites > 0)
         {
-            Console.Error.WriteLine("[METAL-V2][ARCHIVE][WARN] An archive could not be written: a pipeline was refused.");
+            RefusesNextSegmentWrites--;
+            failure = "the archiver refused the archive whole (test)";
             return -1;
         }
 
-        return Serialize(archive, path, entries.Select(static entry => entry.Pair).Distinct().ToArray());
+        if ((RefusedByArchiver is { } refused && entries.Exists(entry => refused(entry.Descriptor))) ||
+            entries.Count > RefusesArchivesOver)
+        {
+            failure = "a pipeline was refused (test)";
+            return -1;
+        }
+
+        return Serialize(archive, path, entries.Select(static entry => entry.Pair).Distinct().ToArray(), quiet: true, out failure);
     }
 
     /// <summary>
@@ -1171,7 +1248,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                 Add(archive, entry.Kind, entry.Descriptor);
             }
 
-            bytes = WriteSegment(archive, good, path);
+            bytes = WriteSegment(archive, good, path, out _);
         }
 
         if (bytes < 0)
@@ -1192,6 +1269,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         _segmentPairs.Clear();
         _segmentPairs.UnionWith(good.Select(static entry => entry.Pair));
         _segmentPipelines = good.Count;
+        _recoveryKind = "written without the pipelines the archiver refuses alone";
+        _recoverySaved = good.Count;
+        _recoveryNotSaved = refused.Count;
         return bytes;
     }
 
@@ -1216,12 +1296,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             Add(fresh, entry.Kind, entry.Descriptor);
         }
 
-        var bytes = WriteSegment(fresh, entries.ToList(), path);
+        var bytes = WriteSegment(fresh, entries.ToList(), path, out _);
         if (bytes >= 0)
         {
             Interlocked.Increment(ref _segmentsRewrittenFresh);
             MetalNative.SendVoid(_segment, SelRelease);
             _segment = fresh;
+            _recoveryKind = "rewritten from a fresh archive";
+            _recoverySaved = entries.Length;
             return bytes;
         }
 
@@ -1229,6 +1311,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         var sequence = _segmentSequence;
         var written = WritePieces(entries, 0, entries.Length, ref sequence);
         Interlocked.Increment(ref _segmentsWrittenInPieces);
+        _recoveryKind = "written in pieces";
         // The pieces are segments of their own, so this one ends: the next pipeline starts the
         // segment after the last piece (CloseSegment moves past the current sequence).
         _segmentSequence = Math.Max(sequence - 1, _segmentSequence);
@@ -1244,6 +1327,8 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         var archive = NewArchive(null);
         if (archive == 0)
         {
+            // No archive to write the piece into: its pipelines are in no file.
+            _recoveryNotSaved += count;
             return 0;
         }
 
@@ -1262,6 +1347,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             if (bytes >= 0)
             {
                 sequence++;
+                _recoverySaved += count;
                 return bytes;
             }
         }
@@ -1274,6 +1360,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         {
             Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] The archiver refused a pipeline, which is not stored: {Describe(entries[start])}");
             Interlocked.Increment(ref _pipelinesRefused);
+            _recoveryNotSaved++;
             return 0;
         }
 
@@ -1283,7 +1370,15 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
     private long _segmentsRewrittenFresh;
     private long _segmentsWrittenInPieces;
+    private long _segmentsLost;
+    private long _pipelinesLost;
     private bool _closeAfterFlush;
+    // The pipelines of the open segment its file holds (its last successful write), and what the
+    // recovery of a failed write did: writer thread only.
+    private int _segmentSaved;
+    private string? _recoveryKind;
+    private int _recoverySaved;
+    private int _recoveryNotSaved;
 
     // Narrows entries[start..start + count], which do not archive as a whole, to the ones
     // that do not archive alone.
@@ -1727,8 +1822,13 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
     // Serializes to a temporary name, appends the trailer (and the pairs of a segment) and
     // moves it into place, so a reader never sees a half-written file. The final length, or -1.
-    private long Serialize(nint archive, string path, ulong[]? pairs = null, bool quiet = false)
+    private long Serialize(nint archive, string path, ulong[]? pairs = null, bool quiet = false) =>
+        Serialize(archive, path, pairs, quiet, out _);
+
+    // The same, with the reason a write failed.
+    private long Serialize(nint archive, string path, ulong[]? pairs, bool quiet, out string? failure)
     {
+        failure = null;
         // Unique per call: two archives of the process (tests) may write the same path.
         var temporary = string.Create(CultureInfo.InvariantCulture,
             $"{path}.{Environment.ProcessId}.{Interlocked.Increment(ref _temporarySerial)}.tmp");
@@ -1736,9 +1836,10 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         nint error = 0;
         if (!SendBoolError(archive, MetalNative.Selector("serializeToURL:error:"), FileUrl(temporary), ref error))
         {
+            failure = MetalNative.DescribeError(error);
             if (!quiet)
             {
-                Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] An archive could not be written: {MetalNative.DescribeError(error)}");
+                Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] An archive could not be written: {failure}");
             }
 
             TryDelete(temporary);
@@ -1761,7 +1862,12 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] An archive could not be written: {exception.Message}");
+            failure = exception.Message;
+            if (!quiet)
+            {
+                Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] An archive could not be written: {exception.Message}");
+            }
+
             TryDelete(temporary);
             return -1;
         }
