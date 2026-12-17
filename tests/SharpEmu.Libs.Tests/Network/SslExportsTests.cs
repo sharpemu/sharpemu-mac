@@ -9,6 +9,9 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Network;
 
+// libSceSsl keeps its contexts in process-wide tables, and SslOfflineLifecycleTests resets them before each of its
+// tests: in one collection the classes that use them never run at the same time.
+[Collection(SslRuntimeStateCollection.Name)]
 public sealed class SslExportsTests
 {
     private const ulong MemoryBase = 0x1_0000_0000;
@@ -180,4 +183,10 @@ public sealed class SslExportsTests
         BinaryPrimitives.WriteUInt64LittleEndian(bytes[8..], size);
         Assert.True(_memory.TryWrite(address, bytes));
     }
+}
+
+[CollectionDefinition(Name)]
+public sealed class SslRuntimeStateCollection
+{
+    public const string Name = "SslRuntimeState";
 }

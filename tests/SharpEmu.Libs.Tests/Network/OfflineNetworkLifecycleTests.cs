@@ -171,6 +171,7 @@ public sealed class NetCtlOfflineTests
     }
 }
 
+[Collection(HttpRuntimeStateCollection.Name)]
 public sealed class HttpOfflineLifecycleTests
 {
     private const ulong MemoryBase = 0x1_0000_0000;
@@ -457,6 +458,7 @@ public sealed class HttpOfflineLifecycleTests
     }
 }
 
+[Collection(SslRuntimeStateCollection.Name)]
 public sealed class SslOfflineLifecycleTests
 {
     private const ulong MemoryBase = 0x1_0000_0000;

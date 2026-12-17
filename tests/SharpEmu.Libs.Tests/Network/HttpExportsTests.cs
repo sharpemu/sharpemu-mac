@@ -7,6 +7,9 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Network;
 
+// libSceHttp keeps its contexts, templates and requests in process-wide tables, and HttpOfflineLifecycleTests resets them
+// before each of its tests: in one collection the two classes never run at the same time.
+[Collection(HttpRuntimeStateCollection.Name)]
 public sealed class HttpExportsTests
 {
     private const ulong MemoryBase = 0x1_0000_0000;
@@ -64,4 +67,10 @@ public sealed class HttpExportsTests
         var result = export(_ctx);
         return result == 0 && _ctx[CpuRegister.Rax] != 0 ? unchecked((int)_ctx[CpuRegister.Rax]) : result;
     }
+}
+
+[CollectionDefinition(Name)]
+public sealed class HttpRuntimeStateCollection
+{
+    public const string Name = "HttpRuntimeState";
 }

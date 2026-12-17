@@ -7,6 +7,7 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Network;
 
+[Collection(SslRuntimeStateCollection.Name)]
 public sealed class MemoryPoolStatsTests
 {
     private const ulong MemoryBase = 0x1_0000_0000;
