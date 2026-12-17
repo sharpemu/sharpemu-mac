@@ -331,13 +331,12 @@ public static class AcmExports
 
         Span<byte> impulse = stackalloc byte[0x20];
         Span<byte> output = stackalloc byte[0x18];
+        Span<byte> impulseEntry = stackalloc byte[0x10];
         Span<byte> gainBytes = stackalloc byte[sizeof(float)];
+        var inputBinBytes = AcmConvolution.BinBytes(format);
+        var accumulator = ConvolutionScratch.Fit(ref scratch.Accumulator, n * 2).AsSpan(0, n * 2);
         var accReal = ConvolutionScratch.Fit(ref scratch.AccumulatorReal, n).AsSpan(0, n);
         var accImaginary = ConvolutionScratch.Fit(ref scratch.AccumulatorImaginary, n).AsSpan(0, n);
-        var hReal = ConvolutionScratch.Fit(ref scratch.ImpulseReal, n).AsSpan(0, n);
-        var hImaginary = ConvolutionScratch.Fit(ref scratch.ImpulseImaginary, n).AsSpan(0, n);
-        var xReal = ConvolutionScratch.Fit(ref scratch.InputReal, n).AsSpan(0, n);
-        var xImaginary = ConvolutionScratch.Fit(ref scratch.InputImaginary, n).AsSpan(0, n);
         var samples = ConvolutionScratch.Fit(ref scratch.Samples, n * 2).AsSpan(0, n * 2);
         var tail = ConvolutionScratch.Fit(ref scratch.Tail, n).AsSpan(0, n);
         for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
@@ -365,6 +364,7 @@ public static class AcmExports
             var impulsePartitions = BinaryPrimitives.ReadUInt32LittleEndian(impulse[4..]);
             var impulseChannels = BinaryPrimitives.ReadUInt32LittleEndian(impulse[8..]);
             var impulseFormat = BinaryPrimitives.ReadUInt32LittleEndian(impulse[12..]);
+            var impulseGains = BinaryPrimitives.ReadUInt64LittleEndian(impulse[0x10..]);
             var impulseEntries = BinaryPrimitives.ReadUInt64LittleEndian(impulse[0x18..]);
             var outputChannels = BinaryPrimitives.ReadUInt32LittleEndian(output[4..]);
             var tails = BinaryPrimitives.ReadUInt64LittleEndian(output[8..]);
@@ -379,25 +379,32 @@ public static class AcmExports
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
             }
 
-            var impulseSpectrumBytes = n * AcmConvolution.BinBytes(impulseFormat);
-            var partitionsToMix = Math.Min(impulsePartitions, validBlocks);
-            var impulseByteCount = (ulong)partitionsToMix * (uint)impulseSpectrumBytes;
-            if (impulseByteCount > (ulong)Array.MaxLength)
+            var impulseBinBytes = AcmConvolution.BinBytes(impulseFormat);
+            var partitionsToMix = (int)Math.Min(impulsePartitions, validBlocks);
+            var partitionGains = ConvolutionScratch.Fit(ref scratch.PartitionGains, partitionsToMix)
+                .AsSpan(0, partitionsToMix);
+            if (impulseGains == 0)
             {
-                return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+                partitionGains.Fill(1f);
+            }
+            else if (!ctx.Memory.TryRead(
+                         impulseGains, System.Runtime.InteropServices.MemoryMarshal.AsBytes(partitionGains)))
+            {
+                return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
 
-            var impulseBytes = ConvolutionScratch.Fit(
-                ref scratch.Impulse, (int)impulseByteCount).AsSpan(0, (int)impulseByteCount);
+            var partitionBytes = ConvolutionScratch.Fit(ref scratch.PartitionBytes, partitionsToMix)
+                .AsSpan(0, partitionsToMix);
+            var sizeRecords = ConvolutionScratch.Fit(ref scratch.PartitionSizeRecords, partitionsToMix * sizeof(uint))
+                .AsSpan(0, partitionsToMix * sizeof(uint));
             for (var channel = 0u; channel < outputChannels; channel++)
             {
                 // A mono input or filter is shared across the other side's channels.
                 var inputChannel = channels == 1 ? 0u : channel;
                 var impulseChannel = impulseChannels == 1 ? 0u : channel;
-                if (!ctx.TryReadUInt64(impulseEntries + (impulseChannel * sizeof(ulong)), out var impulseEntry) ||
-                    impulseEntry == 0 ||
-                    !ctx.TryReadUInt64(impulseEntry, out var impulseBase) || impulseBase == 0 ||
-                    !ctx.Memory.TryRead(impulseBase, impulseBytes) ||
+                if (!ctx.TryReadUInt64(impulseEntries + (impulseChannel * sizeof(ulong)), out var impulseEntryAddress) ||
+                    impulseEntryAddress == 0 ||
+                    !ctx.Memory.TryRead(impulseEntryAddress, impulseEntry) ||
                     !ctx.TryReadUInt64(tails + (channel * sizeof(ulong)), out var tailAddress) ||
                     !ctx.TryReadUInt64(outputs + (channel * sizeof(ulong)), out var outputBlock) ||
                     tailAddress == 0 || outputBlock == 0 ||
@@ -406,20 +413,50 @@ public static class AcmExports
                     return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
                 }
 
-                accReal.Clear();
-                accImaginary.Clear();
-                var history = histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
-                for (var partition = 0u; partition < partitionsToMix; partition++)
+                var impulseBase = BinaryPrimitives.ReadUInt64LittleEndian(impulseEntry);
+                var partitionSizes = BinaryPrimitives.ReadUInt64LittleEndian(impulseEntry[8..]);
+                if (impulseBase == 0 || (partitionSizes != 0 && !ctx.Memory.TryRead(partitionSizes, sizeRecords)))
                 {
-                    var slot = (int)((newestBlock + partition) % partitions);
-                    AcmConvolution.ReadBins(
-                        history.Slice(slot * spectrumBytes, spectrumBytes), format, xReal, xImaginary);
-                    AcmConvolution.ReadBins(
-                        impulseBytes.Slice((int)partition * impulseSpectrumBytes, impulseSpectrumBytes),
-                        impulseFormat,
-                        hReal,
-                        hImaginary);
-                    if (!AcmConvolution.IsFiniteSpectrum(hReal, hImaginary))
+                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                }
+
+                var filterByteCount = 0L;
+                for (var partition = 0; partition < partitionsToMix; partition++)
+                {
+                    partitionBytes[partition] = partitionSizes == 0
+                        ? n * impulseBinBytes
+                        : BinaryPrimitives.ReadUInt16LittleEndian(sizeRecords[(partition * sizeof(uint))..]);
+                    if (partitionBytes[partition] % impulseBinBytes != 0 ||
+                        partitionBytes[partition] > n * impulseBinBytes)
+                    {
+                        return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+                    }
+
+                    filterByteCount += partitionBytes[partition];
+                }
+
+                if (filterByteCount > Array.MaxLength)
+                {
+                    return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+                }
+
+                var filterBytes = ConvolutionScratch.Fit(ref scratch.Impulse, (int)filterByteCount)
+                    .AsSpan(0, (int)filterByteCount);
+                if (!ctx.Memory.TryRead(impulseBase, filterBytes))
+                {
+                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                }
+
+                accumulator.Clear();
+                var history = histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
+                var filterOffset = 0;
+                for (var partition = 0; partition < partitionsToMix; partition++)
+                {
+                    var filter = filterBytes.Slice(filterOffset, partitionBytes[partition]);
+                    filterOffset += filter.Length;
+                    var partitionGain = partitionGains[partition];
+                    if (!float.IsFinite(partitionGain) ||
+                        (partitionGain != 0 && !AcmConvolution.IsFiniteSpectrum(filter, impulseFormat)))
                     {
                         // Keep the valid prefix of the filter. Data beyond a malformed partition cannot be
                         // trusted, and a NaN in the accumulator would also persist in the next block's tail.
@@ -427,15 +464,33 @@ public static class AcmExports
                         {
                             Console.Error.WriteLine(
                                 $"[LOADER][WARN] ACM reverb filter 0x{impulseAddress:X16}, channel {impulseChannel}, " +
-                                $"partition {partition + 1}/{impulsePartitions} has non-finite coefficients. " +
+                                $"partition {partition + 1}/{impulsePartitions} has a non-finite gain or coefficients. " +
                                 "Using the preceding partitions.");
                         }
 
                         break;
                     }
 
+                    if (partitionGain == 0 || filter.IsEmpty)
+                    {
+                        continue;
+                    }
+
+                    var bins = filter.Length / impulseBinBytes;
+                    var slot = (int)((newestBlock + (uint)partition) % partitions);
                     AcmConvolution.MultiplyAccumulate(
-                        xReal, xImaginary, hReal, hImaginary, accReal, accImaginary);
+                        history.Slice(slot * spectrumBytes, bins * inputBinBytes),
+                        format,
+                        filter,
+                        impulseFormat,
+                        partitionGain,
+                        accumulator[..(bins * 2)]);
+                }
+
+                for (var bin = 0; bin < n; bin++)
+                {
+                    accReal[bin] = accumulator[bin * 2];
+                    accImaginary[bin] = accumulator[(bin * 2) + 1];
                 }
 
                 AcmConvolution.InverseBlock(accReal, accImaginary, samples);
@@ -470,12 +525,12 @@ public static class AcmExports
         public float[] Block = [];
         public float[] Real = [];
         public float[] Imaginary = [];
+        public float[] Accumulator = [];
         public float[] AccumulatorReal = [];
         public float[] AccumulatorImaginary = [];
-        public float[] ImpulseReal = [];
-        public float[] ImpulseImaginary = [];
-        public float[] InputReal = [];
-        public float[] InputImaginary = [];
+        public float[] PartitionGains = [];
+        public int[] PartitionBytes = [];
+        public byte[] PartitionSizeRecords = [];
         public float[] Samples = [];
         public float[] Tail = [];
 
