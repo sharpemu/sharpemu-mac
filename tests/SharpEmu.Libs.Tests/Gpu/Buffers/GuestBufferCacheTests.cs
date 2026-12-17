@@ -1036,6 +1036,7 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         {
             while (!stop.IsSet)
             {
+                GcSafePoint.Poll();
                 if (!harness.Cache.HasGpuDirtyBytes(address + 0x80, 8) || harness.Cache.HasGpuDirtyBytes(address + 0x30000, 0x1000) ||
                     harness.Cache.HasGpuDirtyBytes(address + 0x100, 0x100))
                 {

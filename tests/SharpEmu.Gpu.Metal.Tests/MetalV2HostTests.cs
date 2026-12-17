@@ -149,6 +149,7 @@ public sealed class MetalV2HostTests
         {
             while (Volatile.Read(ref stop) == 0)
             {
+                GcSafePoint.Poll();
                 var before = Volatile.Read(ref phase);
                 var owned = owners.MayHaveOwners(address + size - 8, 8);
                 var after = Volatile.Read(ref phase);

@@ -519,7 +519,11 @@ public sealed class IndirectArgumentWindowTests
             var random = new System.Random(seed);
             try
             {
-                while (Volatile.Read(ref stop) == 0) body(random);
+                while (Volatile.Read(ref stop) == 0)
+                {
+                    body(random);
+                    GcSafePoint.Poll();
+                }
             }
             catch (Exception exception)
             {
@@ -592,7 +596,10 @@ public sealed class IndirectArgumentWindowTests
             try
             {
                 for (var probe = 0; Volatile.Read(ref stop) == 0; probe++)
+                {
                     window.Overlaps(Region + (ulong)(probe % 0x400), 64);
+                    GcSafePoint.Poll();
+                }
             }
             catch (Exception exception)
             {

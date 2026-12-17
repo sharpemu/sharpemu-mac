@@ -159,6 +159,7 @@ public sealed class SharedBackingViewsTests
             var slot = stable + (ulong)(worker * 64);
             for (var value = 1UL; Volatile.Read(ref stop) == 0; value++)
             {
+                GcSafePoint.Poll();
                 if (!store.TryWriteBacking(slot, BitConverter.GetBytes(value)) ||
                     !store.TryReadBacking(slot, bytes) ||
                     BitConverter.ToUInt64(bytes) != value)

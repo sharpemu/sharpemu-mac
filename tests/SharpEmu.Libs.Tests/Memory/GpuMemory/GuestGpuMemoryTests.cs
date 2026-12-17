@@ -423,6 +423,7 @@ public sealed class GuestGpuMemoryTests
             ready.Signal();
             while (Volatile.Read(ref stop) == 0)
             {
+                GcSafePoint.Poll();
                 if (!memory.Covers(0x10000, 0x1000) || memory.Covers(0x12000, 8))
                     Interlocked.Increment(ref failures);
                 memory.Covers(0x14000, 8);

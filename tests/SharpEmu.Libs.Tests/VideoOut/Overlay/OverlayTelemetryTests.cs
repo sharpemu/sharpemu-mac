@@ -132,6 +132,7 @@ public sealed class OverlayTelemetryTests : IDisposable
         {
             while (!stop.IsSet)
             {
+                GcSafePoint.Poll();
             }
         }) { IsBackground = true, Name = "test shader compiler" };
         busy.Start();

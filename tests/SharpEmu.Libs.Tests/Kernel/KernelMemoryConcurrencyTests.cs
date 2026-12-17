@@ -109,6 +109,7 @@ public sealed class KernelMemoryConcurrencyTests
                 var buffer = new byte[64];
                 while (!stop.IsCancellationRequested)
                 {
+                    GcSafePoint.Poll();
                     foreach (var address in live.Keys)
                     {
                         _ = KernelMemoryCompatExports.TryReadShaderGuestMemory(address + 0x4000, buffer);

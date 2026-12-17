@@ -353,6 +353,7 @@ public sealed unsafe class GuestViewTableTests
             var random = new System.Random(seed);
             while (Volatile.Read(ref stop) == 0)
             {
+                GcSafePoint.Poll();
                 var address = Base + (ulong)random.Next(Slots) * Block + (ulong)random.Next((int)Block);
                 if (translator.TryGetOffset(address, out var offset, out var contiguous) &&
                     (offset % Lane != address - Base || contiguous == 0 || contiguous > (Base + Slots * Block) - address))

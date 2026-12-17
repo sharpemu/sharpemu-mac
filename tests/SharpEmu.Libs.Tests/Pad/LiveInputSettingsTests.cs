@@ -113,6 +113,7 @@ public sealed class LiveInputSettingsTests : IDisposable
                 var settings = new InputSettings { MouseSensitivity = value, Gamepads = [new GamepadProfile { Guid = new string('b', 32), Name = new string('n', value) }] };
                 launcher.SendToGame(settings);
                 value = value >= InputSettings.MaximumMouseSensitivity ? InputSettings.MinimumMouseSensitivity : value + 1;
+                GcSafePoint.Poll();
             }
         }) { IsBackground = true };
         writer.Start();

@@ -160,6 +160,7 @@ public sealed class GuestPermissionLedgerTests
             Interlocked.Increment(ref started);
             while (!Volatile.Read(ref done))
             {
+                GcSafePoint.Poll();
                 for (var record = 0UL; record < records; record++)
                 {
                     var start = first + record * stride;
@@ -267,6 +268,7 @@ public sealed class GuestPermissionLedgerTests
         {
             for (var round = 0; !stop.IsCancellationRequested; round++)
             {
+                GcSafePoint.Poll();
                 ledger.Set(0x10000 + (ulong)(round % 16) * 0x1000, 0x1000, round % 2 == 0 ? GuestPageProtection.None : GuestPageProtection.Read);
                 ledger.Set(0x40000 + (ulong)(round % 8) * 0x1000, 0x1000, GuestPageProtection.Execute);
                 ledger.Clear(0x40000 + (ulong)(round % 8) * 0x1000, 0x1000);

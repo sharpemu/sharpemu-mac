@@ -179,7 +179,11 @@ public sealed class WindowsThreadContextCaptureTests
         {
             threadId = GetCurrentThreadId();
             ready.Set();
-            while (Volatile.Read(ref stop) == 0) GC.KeepAlive(new byte[4096]);
+            while (Volatile.Read(ref stop) == 0)
+            {
+                GC.KeepAlive(new byte[4096]);
+                GcSafePoint.Poll();
+            }
         }) { IsBackground = true };
         thread.Start();
         try
