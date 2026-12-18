@@ -447,19 +447,21 @@ internal static class TitleDisplayPatches
     internal static readonly Build DemonsSoulsV01005 =
         new("v01.005.000", DemonsSoulsV01005Sites, DemonsSoulsV01005ImageScaleSites, DemonsSoulsV01005Modes);
 
-    // v01.005 is not applied yet. Its sites verify whole on the real executable, and on main as of
-    // 2026-12-16 (a6a2c98d4) the all-sites rewrite renders character creation lit, with the UI in
-    // proportion. On main after the 2026-12-17 merge series (#82-#92) the same tables leave the
-    // character model unlit apart from scattered 32-pixel tiles (all sites) or the scene black
-    // (display mode), while the title's own 4K sizes still render lit: an emulator regression on
-    // the 1080p-scene path, not a missing site. The remaining 3840x2160 immediates (0xA3418B) are
-    // the PSSR context-size query (scePsmlMfsrGetContextBufferRequirement800M3_2, maximum output),
-    // and the 3840x2160 / 2560x1440 pool pairs at 0x2587FE0 / 0x258CAF0 have no readers. List the
-    // build here once that regression is fixed.
-    private static readonly Build[] DemonsSoulsBuilds = [DemonsSoulsV01004];
+    // v01.005's all-sites rewrite is applied. It was held back for a while: with its 1080p scene the
+    // character-creation model drew black apart from scattered lit tiles. That was the Metal image
+    // cache, not a missing site: the G-buffer's second and third targets (two- and three-layer
+    // prefixes of its four-layer array, viewing layers 1 and 2) were bound at layer 0
+    // (MetalImageCache.PlaceViewInContainer).
+    // Its display-mode profile stays held back: the sites verify on the real executable, but the
+    // scene comes out black (G-buffer, shadows and lighting are right; a later full-screen pass,
+    // vs 2B91BB / ps E0F125, writes zeros over the 1920x1080 scene colour). The applied build
+    // therefore carries no mode profile; give it one once that is fixed.
+    internal static readonly Build DemonsSoulsV01005AllSites = DemonsSoulsV01005 with { Modes = null };
 
-    // Builds whose tables exist and are deliberately not applied (see above): an executable that
-    // is one of these is reported as such, not as an unknown build.
+    private static readonly Build[] DemonsSoulsBuilds = [DemonsSoulsV01004, DemonsSoulsV01005AllSites];
+
+    // Builds with tables that are deliberately not applied, whole or for one strategy (see
+    // above): an executable that is one of these is reported as such, not as an unknown build.
     private static readonly Build[] DemonsSoulsHeldBackBuilds = [DemonsSoulsV01005];
 
     /// <summary>The builds of a title that are known and not applied; null for other titles.</summary>
@@ -555,9 +557,10 @@ internal static class TitleDisplayPatches
         {
             if (HeldBackMatch(memory, imageBase, titleId, builds, strategy, width, height, sceneLimit) is { } heldBack)
             {
+                var held = strategy == Strategy.DisplayMode ? $"display-mode profile ({EnvironmentVariable}=mode) is" : "display sizes are";
                 Console.Error.WriteLine(
                     $"[LOADER][WARN] {titleId}: display size patch skipped, the executable is build {heldBack.Name}, " +
-                    "whose display sizes are known and held back (not applied yet); the title keeps its own sizes.");
+                    $"whose {held} known and held back (not applied yet); the title keeps its own sizes.");
             }
             else if (mismatches.Count > 0)
             {
@@ -618,7 +621,8 @@ internal static class TitleDisplayPatches
     }
 
     /// <summary>The held-back build of the title (<see cref="HeldBackBuildsFor"/>) that the executable
-    /// matches whole and that <paramref name="builds"/> does not apply; null when there is none.
+    /// matches whole and that <paramref name="builds"/> does not apply under
+    /// <paramref name="strategy"/>; null when there is none.
     /// Only names the build for the skip message: nothing is written for it.</summary>
     internal static Build? HeldBackMatch(
         IVirtualMemory memory,
@@ -637,7 +641,9 @@ internal static class TitleDisplayPatches
 
         foreach (var candidate in heldBack)
         {
-            if (builds.Contains(candidate))
+            // Applied for this strategy by a build of the same name: nothing is held back.
+            if (builds.Any(build => build.Name == candidate.Name &&
+                    BuildPatchesFor(build, strategy, width, height, sceneLimit) is { Count: > 0 }))
             {
                 continue;
             }
