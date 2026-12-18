@@ -54,7 +54,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
-        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}");
+        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") +
+        (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "");
 
     // Why a draw did not get the previous draw's targets (RepeatsPreviousTargets): the previous draw left none
     // kept (dropped_by, what dropped them), no pass open or refreshes owed now (inactive), another pass (scope),
@@ -109,6 +110,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly Dictionary<ShaderProgramInfo, bool> _replayablePrograms = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ShaderProgramInfo, bool> _tableReplayablePrograms = new(ReferenceEqualityComparer.Instance);
     private bool _replayValid;
+    private readonly DrawReplayClassifier? _replayClassifier = DrawReplayClassifier.Enabled ? new() : null;
     private long _replaySequence;
     private ShaderStageResources _replayVertex;
     private ShaderStageResources _replayPixel;
@@ -896,6 +898,31 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             throw _host.Fatal("A task-launched mesh program reached a draw that is not automatic and indirect.");
         }
+
+        _replayClassifier?.Classify(
+            new DrawReplayClassifier.Snapshot
+            {
+                Vertex = vertexInput.Stage,
+                Pixel = state.PixelActive ? pixelInput.Stage : default,
+                PixelActive = state.PixelActive,
+                VertexBuffers = vertexInput.Buffers,
+                VertexAttributes = vertexInput.Attributes,
+                IndexAddress = indexSource.Enabled ? indexSource.Address : 0,
+                IndexSize = indexSource.Enabled ? indexSource.Size : 0,
+                IndexType = indexSource.Enabled ? (int)indexSource.Type + 1 : 0,
+                TargetVersion = record.TargetVersion,
+                PassSerial = _host.RenderPassSerial,
+                Sequence = _host.CurrentItemSequence,
+            },
+            meshInput is not null || indirectMesh is not null ? "mesh"
+            : record.Kind != ResolvedDrawKind.Draw ? "kind"
+            : record.WritesMemory ? "writes"
+            : record.WriteStages != GpuPipelineStage.None ? "stores"
+            : record.IndirectOffsets is not null ? "indirect_offsets"
+            : record.IndexedTrace is not null ? "trace"
+            : vertexInput.Tessellation is not null ? "tessellation"
+            : null,
+            static program => UnreplayableReason(program, ignoreFlattenedTable: true));
 
         if (meshInput is null && indirectMesh is null && TryReplayDraw(record, ref state, inPlace, vertexInput, pixelInput, in indexSource, in emission, in draw))
         {
