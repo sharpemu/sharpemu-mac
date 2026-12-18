@@ -34,7 +34,7 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // accesses per pixel (IRenderHost.OrdersOwnPixelImageAccesses, Metal's raster order groups) makes the load wait for
 // the earlier fragments of its pixel, and only a fragment at that pixel stored its bytes. In the Demon's Souls world
 // the deferred decals read-modify-write the packed G-buffer this way, about 200 draws a frame, each of which ended
-// the pass before; the face bake's layers end it still, where its loads and stores are not provably own-pixel.
+// the pass before. Loads and stores that are not provably own-pixel still end it.
 // Equal layout means the same base address, format, extent, tiling and base level (BaseArray may differ: a layer of
 // the same pixel is still that pixel's). A sample, gather or any address not proven to be the fragment's pixel ends
 // the pass as before.
@@ -142,7 +142,8 @@ internal sealed partial class RenderRecorder
     }
 
     // Adds one written span, unless a recorded span of the same or a stronger kind already holds it: a plain store
-    // that is not own-pixel holds anything, an own-pixel one holds own-pixel stores of its layout and atomics. A span
+    // that is not own-pixel holds anything; an own-pixel one holds only own-pixel stores of its layout, since an own-pixel
+    // load passes over it and the host orders nothing else (an atomic in it is kept as its own span). A span
     // of the same kind it meets or touches grows to the union, so a draw after draw storing to one image keeps one
     // span instead of reaching the cap. Spans of different kinds may overlap; a read meets each.
     private void NoteFragmentImageWrite(ulong start, ulong end, bool atomicOnly, PixelLayout? ownPixel = null)
@@ -150,7 +151,7 @@ internal sealed partial class RenderRecorder
         for (var i = 0; i < _fragmentImageWriteRanges.Count; i++)
         {
             var range = _fragmentImageWriteRanges[i];
-            var holds = range.AtomicOnly ? atomicOnly : range.OwnPixel is null || atomicOnly || range.OwnPixel == ownPixel;
+            var holds = range.AtomicOnly ? atomicOnly : range.OwnPixel is null || (!atomicOnly && range.OwnPixel == ownPixel);
             if (holds && range.Start <= start && end <= range.End)
             {
                 return;

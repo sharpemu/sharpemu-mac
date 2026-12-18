@@ -82,7 +82,9 @@ internal static class Gen5ImageFixtures
         Action<ShaderCompileRequest, ResourceSnapshot>? inspect = null,
         StableImageDescriptorLimits stableImageLimits = default,
         string? followingOpcode = null,
-        uint? storeDmask = null)
+        uint? storeDmask = null,
+        uint pixelInputs = 0,
+        Gen5ShaderInstruction[]? prologue = null)
     {
         var isArray = arrayed ?? descriptorType is ImageType1DArray or ImageType2DArray or ImageTypeCube or ImageType2DMsaaArray;
         var dimension = instructionDimension ?? descriptorType switch
@@ -126,6 +128,12 @@ internal static class Gen5ImageFixtures
         var end = new Gen5ShaderInstruction(8, Gen5ShaderEncoding.Sopp, "SEndpgm", [SEndpgm], [], [], null);
         var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
+        foreach (var instruction in prologue ?? [])
+        {
+            instructions.Add(instruction with { Pc = pc });
+            pc += 8;
+        }
+
         if (addressValues is not null)
         {
             for (uint index = 0; index < addressValues.Length; index++)
@@ -199,6 +207,8 @@ internal static class Gen5ImageFixtures
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             PixelOutputs = stage == ShaderStage.Pixel ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)] : [],
+            PixelInputAddress = pixelInputs,
+            PixelInputEnable = pixelInputs,
         };
 
         inspect?.Invoke(request, snapshot);

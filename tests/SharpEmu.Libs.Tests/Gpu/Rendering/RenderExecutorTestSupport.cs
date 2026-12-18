@@ -432,6 +432,8 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool DefersFragmentWritePassEnd { get; set; }
 
+    public bool OrdersOwnPixelImageAccesses { get; set; }
+
     public long RenderPassSerial { get; set; }
 
     public void BindPipeline(GpuBindPoint bindPoint, in PipelineHandle pipeline) => Calls.Add($"bind_pipeline {bindPoint} {pipeline.Pipeline:X}");

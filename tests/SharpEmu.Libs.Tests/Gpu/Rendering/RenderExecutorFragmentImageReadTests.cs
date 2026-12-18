@@ -53,7 +53,7 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
 
     private static ShaderStageResources ImageStage(
         ShaderStageKind stage, ImageResourceClass kind, bool read, bool written, uint[] descriptor, bool withShape = true, bool atomic = false,
-        bool plain = true, ulong hash = 0xFACE, bool deviceStores = false)
+        bool plain = true, ulong hash = 0xFACE, bool deviceStores = false, bool ownPixel = false)
     {
         var shape = new ImageResource
         {
@@ -74,7 +74,7 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
             WritesDeviceAddresses = deviceStores,
             UsesDeviceAddresses = deviceStores,
             ParameterExportMask = 1,
-            Images = [new ImageResourceInfo(kind, written)],
+            Images = [new ImageResourceInfo(kind, written, ownPixel)],
             Resources = withShape ? new SpecializedResourceInfo { Info = new ShaderResourceInfo { Images = [shape] } } : null,
         };
         return new ShaderStageResources(program, new ResourceSnapshot { Images = [descriptor] });
@@ -358,5 +358,127 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
         DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(FaceAddress)));
 
         Assert.DoesNotContain(_host.Calls, call => call == FragmentBarrier);
+    }
+
+    // Own-pixel accesses (ImageResourceInfo.OwnPixel): a host that orders them per pixel inside the pass (raster order
+    // groups) needs no pass end between an own-pixel store and a later own-pixel load of the same image layout. The
+    // Demon's Souls world runs ~200 such G-buffer decal draws a frame, each of which ended the pass before.
+    private static uint[] GBuffer(ulong address, uint width = 1920, uint baseArray = 0) =>
+        RegisterWords.Texture(address, GuestPixelFormat.Bits32UInt, width, 1080, type: GuestImageType.Color2DArray,
+            tile: GuestTileMode.RenderTarget, layers: 4, baseArray: baseArray);
+
+    private static ShaderStageResources Decal(uint[] descriptor, bool ownPixel = true) =>
+        ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Storage, read: true, written: true, descriptor, ownPixel: ownPixel);
+
+    private static ShaderStageResources OwnPixelLoad(uint[] descriptor) =>
+        ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Sampled, read: true, written: false, descriptor, ownPixel: true);
+
+    private void StoreOwnPixel(uint[] descriptor)
+    {
+        DrawWith(Decal(descriptor));
+        _host.Calls.Clear();
+    }
+
+    [Fact]
+    public void AnOwnPixelLoadAfterOwnPixelStoresKeepsThePassOpenOnAHostThatOrdersThem()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        RenderRecorder.TakeOwnPixelReads();
+        StoreOwnPixel(GBuffer(FaceAddress));
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress)));
+
+        AssertPassKeptOpen();
+        Assert.Equal(1, RenderRecorder.TakeOwnPixelReads());
+    }
+
+    [Fact]
+    public void ARunOfOwnPixelDecalsEndsNoPass()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        for (var decal = 0; decal < 200; decal++)
+        {
+            DrawWith(Decal(GBuffer(FaceAddress)));
+        }
+
+        Assert.Equal(0, Releases);
+        Assert.DoesNotContain("end_rendering", _host.Calls);
+    }
+
+    [Fact]
+    public void AnOwnPixelLoadOfAnotherLayerOfTheSameImageKeepsThePassOpen()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        StoreOwnPixel(GBuffer(FaceAddress, baseArray: 0));
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress, baseArray: 2)));
+
+        AssertPassKeptOpen();
+    }
+
+    [Fact]
+    public void AnOwnPixelLoadOnAHostThatDoesNotOrderThemEndsThePass()
+    {
+        StoreOwnPixel(GBuffer(FaceAddress));
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void AnOwnPixelLoadAfterAStoreThatIsNotOwnPixelEndsThePass()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        DrawWith(Decal(GBuffer(FaceAddress), ownPixel: false));
+        _host.Calls.Clear();
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void AStoreThatIsNotOwnPixelAfterOwnPixelOnesStillEndsThePassForAnOwnPixelLoad()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        StoreOwnPixel(GBuffer(FaceAddress));
+        DrawWith(Decal(GBuffer(FaceAddress), ownPixel: false));
+        _host.Calls.Clear();
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    // The host orders own-pixel loads and stores only, never an atomic: an atomic update of own-pixel stored bytes
+    // ends the pass (an atomic reads them), and a later own-pixel load meets the atomic's span, not only the stores'.
+    [Fact]
+    public void AnAtomicUpdateAfterOwnPixelStoresStillEndsThePassForAnOwnPixelLoad()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        StoreOwnPixel(GBuffer(FaceAddress));
+        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Storage, read: true, written: true, GBuffer(FaceAddress),
+            atomic: true, plain: false));
+        _host.Calls.Clear();
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void ASampleOfAnOwnPixelStoredImageEndsThePass()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        StoreOwnPixel(GBuffer(FaceAddress));
+        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Sampled, read: true, written: false, GBuffer(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void AnOwnPixelLoadThroughAnotherLayoutEndsThePass()
+    {
+        // The same bytes seen 960 texels wide: the loading fragment's texel is another fragment's store.
+        _host.OrdersOwnPixelImageAccesses = true;
+        StoreOwnPixel(GBuffer(FaceAddress));
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress, width: 960)));
+
+        AssertReleasedBeforeTheDraw();
     }
 }
