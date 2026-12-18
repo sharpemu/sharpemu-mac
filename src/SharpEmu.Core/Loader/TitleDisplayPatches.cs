@@ -447,13 +447,15 @@ internal static class TitleDisplayPatches
     internal static readonly Build DemonsSoulsV01005 =
         new("v01.005.000", DemonsSoulsV01005Sites, DemonsSoulsV01005ImageScaleSites, DemonsSoulsV01005Modes);
 
-    // v01.005 is not applied yet. Its sites verify whole on the real executable and the UI comes
-    // out in proportion, but with them the character-creation model renders unlit (all sites) or
-    // not at all (display mode), while it renders lit with the patch off: something still sized
-    // 4K remains. A 3840x2160 R16G16B16A16 render target is still created and shares guest bytes
-    // with a 3840x2160 R8Uint view (the stencil read that once left the player black); the lead
-    // is the 3840x2160 immediates at 0xA3418B (an init at 0xA34140, called from the renderer at
-    // 0x9C6B9C), which has no v01.004 counterpart in this table. List it here once that is fixed.
+    // v01.005 is not applied yet. Its sites verify whole on the real executable, and on main as of
+    // 2026-12-16 (a6a2c98d4) the all-sites rewrite renders character creation lit, with the UI in
+    // proportion. On main after the 2026-12-17 merge series (#82-#92) the same tables leave the
+    // character model unlit apart from scattered 32-pixel tiles (all sites) or the scene black
+    // (display mode), while the title's own 4K sizes still render lit: an emulator regression on
+    // the 1080p-scene path, not a missing site. The remaining 3840x2160 immediates (0xA3418B) are
+    // the PSSR context-size query (scePsmlMfsrGetContextBufferRequirement800M3_2, maximum output),
+    // and the 3840x2160 / 2560x1440 pool pairs at 0x2587FE0 / 0x258CAF0 have no readers. List the
+    // build here once that regression is fixed.
     private static readonly Build[] DemonsSoulsBuilds = [DemonsSoulsV01004];
 
     /// <summary>The known builds of a title, in the order they are tried; null for other titles.</summary>
