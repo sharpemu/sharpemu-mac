@@ -136,9 +136,9 @@ internal static class MetalBlockCubeDump
         var directory = Directory;
         _ = Task.Run(() =>
         {
-            while (context.CompletedSerial < serial)
+            if (!WaitForCompletion(context, serial, $"mtl-{address:X}-{sequence}.bin"))
             {
-                Thread.Sleep(20);
+                return;
             }
 
             var bytes = new byte[total];
@@ -204,9 +204,9 @@ internal static class MetalBlockCubeDump
         Console.Error.WriteLine($"[METAL-V2][BC-DUMP] write-back {name} format={description.GuestFormat} {width}x{height} serial={serial}");
         _ = Task.Run(() =>
         {
-            while (context.CompletedSerial < serial)
+            if (!WaitForCompletion(context, serial, name + ".bin"))
             {
-                Thread.Sleep(20);
+                return;
             }
 
             var bytes = new byte[total];
@@ -215,8 +215,33 @@ internal static class MetalBlockCubeDump
         });
     }
 
+    // Waits for the command buffer that copies a dump; gives the dump up, loudly, if it has not completed in time
+    // (a lost device or a stalled queue), so the task does not spin for the rest of the run.
+    private static bool WaitForCompletion(IMetalSubmissionContext context, ulong serial, string file)
+    {
+        var deadline = Environment.TickCount64 + 30_000;
+        while (context.CompletedSerial < serial)
+        {
+            if (Environment.TickCount64 > deadline)
+            {
+                Console.Error.WriteLine($"[METAL-V2][BC-DUMP][WARN] serial {serial} did not complete in 30 s; {file} not written.");
+                return false;
+            }
+
+            Thread.Sleep(20);
+        }
+
+        return true;
+    }
+
+    // A buffer copy of a multisampled or depth/stencil texture is not a plain texel copy in Metal, so those never match.
     private static bool Matches(in ImageDescription description)
     {
+        if (description.Samples > 1 || description.IsDepth || description.HasStencil)
+        {
+            return false;
+        }
+
         foreach (var (format, width, height) in MatchList)
         {
             if (description.GuestFormat == format && description.Extent.Width == width &&
@@ -236,7 +261,9 @@ internal static class MetalBlockCubeDump
         {
             var parts = item.Split(':');
             var size = parts.Length == 2 ? parts[1].Split('x') : [];
-            if (size.Length == 2 && Enum.TryParse<GuestPixelFormat>(parts[0], true, out var format) &&
+            // Names only: Enum.TryParse would also take a number, defined or not.
+            if (size.Length == 2 && Enum.GetNames<GuestPixelFormat>().Any(name => string.Equals(name, parts[0], StringComparison.OrdinalIgnoreCase)) &&
+                Enum.TryParse<GuestPixelFormat>(parts[0], true, out var format) &&
                 uint.TryParse(size[0], CultureInfo.InvariantCulture, out var width) &&
                 uint.TryParse(size[1], CultureInfo.InvariantCulture, out var height))
             {
