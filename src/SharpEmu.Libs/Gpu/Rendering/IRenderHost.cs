@@ -566,6 +566,11 @@ public interface IRenderHost
     // acquire), instead of after every such draw.
     bool DefersFragmentWritePassEnd => false;
 
+    // True when the host orders a pixel program's accesses to the images it only loads and stores at its own pixel
+    // (ImageResourceInfo.OwnPixel) against earlier fragments of the same pixel in the open pass, as Metal's raster
+    // order groups do: such a load needs no pass end after an earlier draw's own-pixel store (RenderRecorder).
+    bool OrdersOwnPixelImageAccesses => false;
+
     // Advances whenever an open render pass ends, whoever ends it. A host that defers fragment
     // write pass ends reports it, so the executor knows whether the pass that stored is still open.
     long RenderPassSerial => 0;

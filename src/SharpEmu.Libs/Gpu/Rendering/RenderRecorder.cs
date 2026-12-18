@@ -51,7 +51,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
-        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()}");
+        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}");
 
     // Why a draw did not get the previous draw's targets (RepeatsPreviousTargets): the previous draw left none
     // kept (dropped_by, what dropped them), no pass open or refreshes owed now (inactive), another pass (scope),

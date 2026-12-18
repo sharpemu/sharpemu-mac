@@ -29,6 +29,16 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // atomically (ImageResource.AtomicOnly) needs no pass end before another such update; a plain
 // store before an atomic, or an atomic before a plain sample or load, still does.
 //
+// A pixel program's load of an image it only loads and stores at its own pixel (ImageResourceInfo.OwnPixel) needs no
+// pass end after stores that were all own-pixel stores through the same image layout: a host that orders such
+// accesses per pixel (IRenderHost.OrdersOwnPixelImageAccesses, Metal's raster order groups) makes the load wait for
+// the earlier fragments of its pixel, and only a fragment at that pixel stored its bytes. In the Demon's Souls world
+// the deferred decals read-modify-write the packed G-buffer this way, about 200 draws a frame, each of which ended
+// the pass before; the face bake's layers end it still, where its loads and stores are not provably own-pixel.
+// Equal layout means the same base address, format, extent, tiling and base level (BaseArray may differ: a layer of
+// the same pixel is still that pixel's). A sample, gather or any address not proven to be the fragment's pixel ends
+// the pass as before.
+//
 // Not covered (each would end the pass before ordinary draws, or needs bytes no binding names):
 // stores through device addresses, through the bindless heap, or to a buffer whose footprint is
 // unknown (NoteFragmentWrites marks those untracked, which only indirect arguments consult); the
@@ -46,12 +56,34 @@ internal sealed partial class RenderRecorder
     // The guest bytes of the storage images the deferred fragment stores of the open pass wrote,
     // each with whether it was only updated atomically, and whether a plain store or an atomic
     // update could not be resolved (then every read, or every read but an atomic, overlaps).
-    private readonly List<(ulong Start, ulong End, bool AtomicOnly)> _fragmentImageWriteRanges = new();
+    private readonly List<(ulong Start, ulong End, bool AtomicOnly, PixelLayout? OwnPixel)> _fragmentImageWriteRanges = new();
     private bool _fragmentImageStoresUnresolved;
     private bool _fragmentImageAtomicsUnresolved;
     private ulong _fragmentImageWriter;
 
     private static readonly ThreadCounter _imageReadReleases = new();
+    private static readonly ThreadCounter _ownPixelReads = new();
+
+    /// <summary>Loads that read own-pixel stores of the open pass and left it open (ordered per pixel), since the last call.</summary>
+    internal static long TakeOwnPixelReads() => _ownPixelReads.Take();
+
+    // How an image's bytes map to pixels: two views with equal layouts put a pixel's texel at the same bytes.
+    internal readonly record struct PixelLayout(ulong Address, GuestPixelFormat Format, uint Width, uint Height, uint Depth, GuestTileMode Tile, uint BaseLevel)
+    {
+        public static PixelLayout Of(uint[] words)
+        {
+            var descriptor = new TextureDescriptorWords(words);
+            return new PixelLayout(descriptor.BaseAddress, descriptor.Format, descriptor.Width, descriptor.Height, descriptor.Depth,
+                descriptor.TileMode, descriptor.BaseLevel);
+        }
+    }
+
+    // The layout of an own-pixel image access the host orders per pixel, or null.
+    private PixelLayout? OwnPixelLayout(ShaderProgramInfo program, uint[][] descriptors, int index) =>
+        _host.OrdersOwnPixelImageAccesses && program.Stage == ShaderStageKind.Pixel && program.Images[index].OwnPixel &&
+        index < descriptors.Length && descriptors[index].Length >= 8
+            ? PixelLayout.Of(descriptors[index])
+            : null;
     private static int _imageReadReleaseReports;
 
     // SHARPEMU_TRACE_STORE_IMAGE_READS=1: names every pass end of this rule (reader and writer hashes, the read
@@ -99,7 +131,7 @@ internal sealed partial class RenderRecorder
             switch (ResolveImageBytes(program, shape, descriptors, index, out var start, out var end))
             {
                 case ImageBytes.Resolved:
-                    NoteFragmentImageWrite(start, end, atomicOnly);
+                    NoteFragmentImageWrite(start, end, atomicOnly, atomicOnly ? null : OwnPixelLayout(program, descriptors, index));
                     break;
                 case ImageBytes.Unknown:
                     NoteUnresolvedFragmentImageWrite(atomicOnly);
@@ -109,22 +141,24 @@ internal sealed partial class RenderRecorder
         }
     }
 
-    // Adds one written span, unless a recorded span of the same or a stronger kind (a plain store) already holds
-    // it. A span of the same kind it meets or touches grows to the union, so a draw after draw storing to one
-    // image keeps one span instead of reaching the cap.
-    private void NoteFragmentImageWrite(ulong start, ulong end, bool atomicOnly)
+    // Adds one written span, unless a recorded span of the same or a stronger kind already holds it: a plain store
+    // that is not own-pixel holds anything, an own-pixel one holds own-pixel stores of its layout and atomics. A span
+    // of the same kind it meets or touches grows to the union, so a draw after draw storing to one image keeps one
+    // span instead of reaching the cap. Spans of different kinds may overlap; a read meets each.
+    private void NoteFragmentImageWrite(ulong start, ulong end, bool atomicOnly, PixelLayout? ownPixel = null)
     {
         for (var i = 0; i < _fragmentImageWriteRanges.Count; i++)
         {
             var range = _fragmentImageWriteRanges[i];
-            if ((!range.AtomicOnly || atomicOnly) && range.Start <= start && end <= range.End)
+            var holds = range.AtomicOnly ? atomicOnly : range.OwnPixel is null || atomicOnly || range.OwnPixel == ownPixel;
+            if (holds && range.Start <= start && end <= range.End)
             {
                 return;
             }
 
-            if (range.AtomicOnly == atomicOnly && start <= range.End && range.Start <= end)
+            if (range.AtomicOnly == atomicOnly && range.OwnPixel == ownPixel && start <= range.End && range.Start <= end)
             {
-                _fragmentImageWriteRanges[i] = (Math.Min(start, range.Start), Math.Max(end, range.End), atomicOnly);
+                _fragmentImageWriteRanges[i] = (Math.Min(start, range.Start), Math.Max(end, range.End), atomicOnly, ownPixel);
                 return;
             }
         }
@@ -135,7 +169,7 @@ internal sealed partial class RenderRecorder
             return;
         }
 
-        _fragmentImageWriteRanges.Add((start, end, atomicOnly));
+        _fragmentImageWriteRanges.Add((start, end, atomicOnly, ownPixel));
     }
 
     private void NoteUnresolvedFragmentImageWrite(bool atomicOnly)
@@ -237,7 +271,7 @@ internal sealed partial class RenderRecorder
 
     private void TraceImageReadRelease(ulong vertexHash, ulong pixelHash)
     {
-        var ranges = string.Join(",", _fragmentImageWriteRanges.Select(r => $"{r.Start:X}+{r.End - r.Start:X}{(r.AtomicOnly ? "a" : "")}"));
+        var ranges = string.Join(",", _fragmentImageWriteRanges.Select(r => $"{r.Start:X}+{r.End - r.Start:X}{(r.AtomicOnly ? "a" : "")}{(r.OwnPixel is null ? "" : "p")}"));
         var key = $"vs=0x{vertexHash:X16} ps=0x{pixelHash:X16} writer=0x{_fragmentImageWriter:X16} hit=[{_imageReadHit}] " +
             $"stored=[{ranges}] buffers={_fragmentWriteRanges.Count} unresolved={_fragmentImageStoresUnresolved}/{_fragmentImageAtomicsUnresolved}";
         lock (_imageReadReleaseTrace)
@@ -311,8 +345,16 @@ internal sealed partial class RenderRecorder
                 return true;
             }
 
-            foreach (var (start, stop, writtenAtomically) in _fragmentImageWriteRanges)
+            var readLayout = atomicOnly ? null : OwnPixelLayout(program, descriptors, index);
+            foreach (var (start, stop, writtenAtomically, ownPixel) in _fragmentImageWriteRanges)
             {
+                if (start < readEnd && readStart < stop && ownPixel is not null && ownPixel == readLayout)
+                {
+                    // Ordered per pixel by the host: only this fragment's pixel stored these bytes.
+                    _ownPixelReads.Increment();
+                    continue;
+                }
+
                 if (start < readEnd && readStart < stop && !(writtenAtomically && atomicOnly))
                 {
                     NoteImageReadHit(program, shape, descriptors, index, $"image {start:X}+{stop - start:X}", readStart, readEnd);
