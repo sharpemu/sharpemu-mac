@@ -123,10 +123,12 @@ public sealed unsafe partial class MetalImageAliasTests(ITestOutputHelper output
         public void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color) =>
             ColorClears.Add(texture);
 
+        // The depth-stencil clears the cache asked for, in order; as for colour, nothing reaches the texture.
+        public List<(nint Texture, float Depth, bool ClearDepth, bool ClearStencil)> DepthClears { get; } = [];
+
         public void ClearTextureDepthStencil(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height,
-            float depth, byte stencil, bool clearDepth, bool clearStencil)
-        {
-        }
+            float depth, byte stencil, bool clearDepth, bool clearStencil) =>
+            DepthClears.Add((texture, depth, clearDepth, clearStencil));
     }
 
     private sealed class Rig : IDisposable

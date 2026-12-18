@@ -2807,6 +2807,13 @@ internal sealed partial class MetalImageCache
         DrainOverlappingDeferredRefreshesLocked(image);
         if (!TakeKernelWriteOwnershipLocked(selected, image))
         {
+            // No texture to clear after the promotion. The fill then runs as the dispatch it is, which writes the same
+            // bytes; said out loud because nothing selects an image without a texture today.
+            MetalV2Diagnostics.WarnOnce(
+                $"buffer-clear-no-texture:{description.PixelFormat}:{description.Extent.Width}x{description.Extent.Height}",
+                "A buffer fill over exactly one image was not taken as a clear because the image has no texture after " +
+                $"promotion: {description.PixelFormat} {description.Extent.Width}x{description.Extent.Height} " +
+                $"0x{description.Data.Address:X16}+0x{description.Data.Size:X}; the fill runs as a dispatch.");
             return false;
         }
 
