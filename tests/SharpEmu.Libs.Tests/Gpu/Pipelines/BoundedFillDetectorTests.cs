@@ -387,8 +387,8 @@ public sealed class BoundedFillDetectorTests
     public void TheReciprocalRemainderFormHasItsOwnOffSwitch()
     {
         Assert.Null(BoundedFillDetector.DetectCopy(Decode(ReciprocalRemainderCopy), 0, reciprocalRemainder: false));
-        // Off by default (SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER=1 turns it on).
-        Assert.Null(BoundedFillDetector.DetectCopy(Decode(ReciprocalRemainderCopy)));
+        // On by default (SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER=0 turns it off).
+        Assert.NotNull(BoundedFillDetector.DetectCopy(Decode(ReciprocalRemainderCopy)));
         Assert.NotNull(BoundedFillDetector.DetectCopy(Decode(DemonsSoulsModuloCopy), 0, reciprocalRemainder: false));
         Assert.NotNull(BoundedFillDetector.DetectCopy(Decode(DemonsSoulsMaskedCopy), 0, reciprocalRemainder: false));
     }

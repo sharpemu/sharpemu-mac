@@ -62,15 +62,11 @@ public static class BoundedFillDetector
     internal static BoundedCopy? DetectCopy(Gen5ShaderProgram program, ulong hash, bool reciprocalRemainder) =>
         DetectModuloCopy(program) ?? DetectIndexedCopy(program, hash, reciprocalRemainder) ?? DetectPatternCopy(hash);
 
-    // SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER=1 recognises a copy whose source index is the
-    // global thread index modulo a scalar computed with the reciprocal expansion
-    // (MatchReciprocalRemainder). Off by default: in Demon's Souls v01.005 the host's identical-
-    // rewrite skip (SHARPEMU_METAL_V2_HOST_KERNEL_COPY=identical) of these kernels tints the left
-    // half of every in-world frame magenta, while =verify (kernel runs, reads go through the
-    // copy) renders correctly with 0 mismatches. Until that is found, such a kernel runs as the
-    // dispatch it is.
+    // SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER=0 stops recognising a copy whose source index
+    // is the global thread index modulo a scalar computed with the reciprocal expansion
+    // (MatchReciprocalRemainder); such a kernel then runs as the dispatch it is.
     private static readonly bool ReciprocalRemainderEnabled =
-        Environment.GetEnvironmentVariable("SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER") == "1";
+        Environment.GetEnvironmentVariable("SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER") != "0";
 
     private static BoundedCopy? DetectPatternCopy(ulong hash)
     {
