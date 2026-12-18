@@ -324,7 +324,10 @@ public static class BoundedFillDetector
     /// if (r >= n) r = r - n;  if (r >= n) r = r - n     two corrections
     /// </code>
     /// which is exact for every 32-bit <c>i</c> and every <c>n != 0</c> (the executor refuses a
-    /// modulus of 0). Each step is checked operand by operand: the divisor in the remainder,
+    /// modulus of 0) when the float steps round to nearest, the mode the expansion is generated
+    /// for and the only one the translators emit: the program's float mode is not inspected here,
+    /// and a reciprocal rounded upward (one ulp above) would make the estimate exceed 2^32 / n and
+    /// the remainder wrong, on the emulated GPU and in the read-through alike. Each step is checked operand by operand: the divisor in the remainder,
     /// the corrections and the reciprocal is the one scalar, it is not written in between,
     /// the index is not written, the reciprocal scale is the constant above, the read-back lane
     /// holds a value computed from the divisor alone, and no instruction carries a modifier,

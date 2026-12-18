@@ -446,6 +446,18 @@ public sealed class BoundedFillDetectorTests
     }
 
     [Fact]
+    public void AReciprocalRemainderWhoseDivisorIsOverwrittenMidSequenceIsRejected()
+    {
+        // s_sub_i32 s12, 0, s12 negates the divisor in place and the refinement multiplies by it from s12: each
+        // step still has the shape of the expansion, but every later read of s12 (the quotient product and both
+        // corrections) sees -n, so the result is not i % n. Only the "still needed" guard refuses this.
+        var words = ReciprocalRemainderCopy.ToArray();
+        words[Array.IndexOf(words, 0x81EA0C80u)] = 0x818C0C80u; // s_sub_i32 s12, 0, s12
+        words[Array.IndexOf(words, 0x936A6B6Au)] = 0x936A6B0Cu; // s_mul_i32 s106, s12, s107
+        Assert.Null(BoundedFillDetector.DetectCopy(Decode(words), 0, reciprocalRemainder: true));
+    }
+
+    [Fact]
     public void AReciprocalRemainderCopyWithAnotherStoreIsRejected()
     {
         // A second store of the loaded value at the thread index into s[0:3].
