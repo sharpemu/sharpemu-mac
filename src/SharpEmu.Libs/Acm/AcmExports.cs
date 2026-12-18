@@ -3,6 +3,8 @@
 
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using SharpEmu.HLE;
 
 namespace SharpEmu.Libs.Acm;
@@ -14,6 +16,16 @@ public static class AcmExports
     private static int _nextContextHandle;
     private static int _nextBatchHandle;
     private static int _invalidReverbSpectrumReported;
+
+    // SHARPEMU_ACM_FAST_REVERB=0 runs the convolution reverb as first ported (AcmConvReverbReference): same output,
+    // scalar kernels, for comparing cost or ruling the optimised job out.
+    private static readonly bool FastReverb = !string.Equals(
+        Environment.GetEnvironmentVariable("SHARPEMU_ACM_FAST_REVERB"), "0", StringComparison.Ordinal);
+
+    private static readonly bool TraceEnabled = string.Equals(
+        Environment.GetEnvironmentVariable("SHARPEMU_LOG_ACM"), "1", StringComparison.Ordinal);
+
+    private static readonly ConcurrentDictionary<string, byte> TracedReverbShapes = new();
 
     [SysAbiExport(
         Nid = "ZIXln2K3XMk",
@@ -194,17 +206,26 @@ public static class AcmExports
         ExportName = "sceAcm_ConvReverb_SharedInput",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceAcm")]
-    public static int AcmConvReverbSharedInput(CpuContext ctx)
+    public static int AcmConvReverbSharedInput(CpuContext ctx) => ConvReverbSharedInput(ctx, FastReverb);
+
+    /// <summary>The export with the implementation chosen by the caller: the optimised job, or the reference.</summary>
+    internal static int ConvReverbSharedInput(CpuContext ctx, bool fast)
     {
         // rdi: batch info, rdx: input descriptor shared by every output, ecx: output count,
         // r8: impulse response descriptors, r9: output gains, stack arg 0: output descriptors.
-        var result = RunConvReverbSharedInput(
-            ctx,
-            ctx[CpuRegister.Rdx],
-            unchecked((uint)ctx[CpuRegister.Rcx]),
-            ctx[CpuRegister.R8],
-            ctx[CpuRegister.R9],
-            ReadStackArg64(ctx, 0));
+        var inputAddress = ctx[CpuRegister.Rdx];
+        var outputCount = unchecked((uint)ctx[CpuRegister.Rcx]);
+        var impulseDescriptors = ctx[CpuRegister.R8];
+        var gains = ctx[CpuRegister.R9];
+        var outputDescriptors = ReadStackArg64(ctx, 0);
+        if (TraceEnabled)
+        {
+            TraceReverbShape(ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors);
+        }
+
+        var result = fast
+            ? RunConvReverbSharedInput(ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors)
+            : AcmConvReverbReference.Run(ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors);
         return result != OrbisGen2Result.ORBIS_GEN2_OK
             ? ctx.SetReturn(result)
             : AdvanceBatchInfo(ctx, 1024);
@@ -333,12 +354,10 @@ public static class AcmExports
         Span<byte> output = stackalloc byte[0x18];
         Span<byte> impulseEntry = stackalloc byte[0x10];
         Span<byte> gainBytes = stackalloc byte[sizeof(float)];
-        var inputBinBytes = AcmConvolution.BinBytes(format);
         var accumulator = ConvolutionScratch.Fit(ref scratch.Accumulator, n * 2).AsSpan(0, n * 2);
-        var accReal = ConvolutionScratch.Fit(ref scratch.AccumulatorReal, n).AsSpan(0, n);
-        var accImaginary = ConvolutionScratch.Fit(ref scratch.AccumulatorImaginary, n).AsSpan(0, n);
         var samples = ConvolutionScratch.Fit(ref scratch.Samples, n * 2).AsSpan(0, n * 2);
         var tail = ConvolutionScratch.Fit(ref scratch.Tail, n).AsSpan(0, n);
+        var widened = 0UL;
         for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
         {
             if (!ctx.TryReadUInt64(impulseDescriptors + (index * sizeof(ulong)), out var impulseAddress) ||
@@ -449,6 +468,26 @@ public static class AcmExports
 
                 accumulator.Clear();
                 var history = histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
+                var historyFormat = format;
+                if (format == AcmConvolution.FormatHalf && (outputChannels > channels || outputCount > 1))
+                {
+                    // Several filters read this input channel's history: widen it to floats once (exactly) instead
+                    // of converting every half again in each multiply-accumulate.
+                    var wide = ConvolutionScratch.Fit(ref scratch.WideHistories, (int)channels * channelHistoryBytes / 2);
+                    var wideHistory = MemoryMarshal.AsBytes(
+                        wide.AsSpan((int)inputChannel * channelHistoryBytes / 2, channelHistoryBytes / 2));
+                    if ((widened & (1UL << (int)inputChannel)) == 0)
+                    {
+                        AcmConvolution.HalfToSingle(history, MemoryMarshal.Cast<byte, float>(wideHistory));
+                        widened |= 1UL << (int)inputChannel;
+                    }
+
+                    history = wideHistory;
+                    historyFormat = AcmConvolution.FormatFloat;
+                }
+
+                var historyBinBytes = AcmConvolution.BinBytes(historyFormat);
+                var historySpectrumBytes = n * historyBinBytes;
                 var filterOffset = 0;
                 for (var partition = 0; partition < partitionsToMix; partition++)
                 {
@@ -460,7 +499,7 @@ public static class AcmExports
                     {
                         // Keep the valid prefix of the filter. Data beyond a malformed partition cannot be
                         // trusted, and a NaN in the accumulator would also persist in the next block's tail.
-                        if (Interlocked.Exchange(ref _invalidReverbSpectrumReported, 1) == 0)
+                        if (ClaimInvalidSpectrumReport())
                         {
                             Console.Error.WriteLine(
                                 $"[LOADER][WARN] ACM reverb filter 0x{impulseAddress:X16}, channel {impulseChannel}, " +
@@ -479,26 +518,16 @@ public static class AcmExports
                     var bins = filter.Length / impulseBinBytes;
                     var slot = (int)((newestBlock + (uint)partition) % partitions);
                     AcmConvolution.MultiplyAccumulate(
-                        history.Slice(slot * spectrumBytes, bins * inputBinBytes),
-                        format,
+                        history.Slice(slot * historySpectrumBytes, bins * historyBinBytes),
+                        historyFormat,
                         filter,
                         impulseFormat,
                         partitionGain,
                         accumulator[..(bins * 2)]);
                 }
 
-                for (var bin = 0; bin < n; bin++)
-                {
-                    accReal[bin] = accumulator[bin * 2];
-                    accImaginary[bin] = accumulator[(bin * 2) + 1];
-                }
-
-                AcmConvolution.InverseBlock(accReal, accImaginary, samples);
-                for (var i = 0; i < n; i++)
-                {
-                    block[i] = (gain * samples[i]) + tail[i];
-                    tail[i] = gain * samples[n + i];
-                }
+                AcmConvolution.InverseBlock(accumulator, samples);
+                ScaleAndOverlap(gain, samples, block, tail);
 
                 if (!ctx.Memory.TryWrite(outputBlock, System.Runtime.InteropServices.MemoryMarshal.AsBytes(block)) ||
                     !ctx.Memory.TryWrite(tailAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes(tail)))
@@ -515,6 +544,86 @@ public static class AcmExports
             : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
     }
 
+    // block = gain * samples[..n] + tail; tail = gain * samples[n..], element by element.
+    private static void ScaleAndOverlap(float gain, ReadOnlySpan<float> samples, Span<float> block, Span<float> tail)
+    {
+        var n = block.Length;
+        var i = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var gains = Vector128.Create(gain);
+            for (; i <= n - Vector128<float>.Count; i += Vector128<float>.Count)
+            {
+                var current = Vector128.Create(samples.Slice(i, Vector128<float>.Count));
+                var next = Vector128.Create(samples.Slice(n + i, Vector128<float>.Count));
+                ((gains * current) + Vector128.Create(tail.Slice(i, Vector128<float>.Count)))
+                    .CopyTo(block.Slice(i, Vector128<float>.Count));
+                (gains * next).CopyTo(tail.Slice(i, Vector128<float>.Count));
+            }
+        }
+
+        for (; i < n; i++)
+        {
+            block[i] = (gain * samples[i]) + tail[i];
+            tail[i] = gain * samples[n + i];
+        }
+    }
+
+    // SHARPEMU_LOG_ACM=1: each distinct job shape once, with the thread that first ran it. Best effort: a field that
+    // cannot be read shows as '?', and the job itself still validates everything.
+    private static void TraceReverbShape(
+        CpuContext ctx, ulong inputAddress, uint outputCount, ulong impulseDescriptors, ulong gains, ulong outputDescriptors)
+    {
+        Span<byte> input = stackalloc byte[0x10];
+        Span<byte> impulse = stackalloc byte[0x20];
+        Span<byte> impulseEntry = stackalloc byte[0x10];
+        var shape = new System.Text.StringBuilder();
+        if (inputAddress == 0 || !ctx.Memory.TryRead(inputAddress, input))
+        {
+            shape.Append("input=?");
+        }
+        else
+        {
+            shape.Append($"block={BinaryPrimitives.ReadUInt32LittleEndian(input)} " +
+                $"partitions={BinaryPrimitives.ReadUInt32LittleEndian(input[4..])} " +
+                $"channels={BinaryPrimitives.ReadUInt32LittleEndian(input[8..])} " +
+                $"format={BinaryPrimitives.ReadUInt32LittleEndian(input[12..])}");
+        }
+
+        shape.Append($" outputs={outputCount} output_gains={(gains != 0 ? "table" : "none")}");
+        for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
+        {
+            if (impulseDescriptors == 0 ||
+                !ctx.TryReadUInt64(impulseDescriptors + (index * sizeof(ulong)), out var impulseAddress) ||
+                impulseAddress == 0 || !ctx.Memory.TryRead(impulseAddress, impulse))
+            {
+                shape.Append($" [{index}: ?]");
+                continue;
+            }
+
+            var entries = BinaryPrimitives.ReadUInt64LittleEndian(impulse[0x18..]);
+            var sizes = entries != 0 && ctx.TryReadUInt64(entries, out var entryAddress) && entryAddress != 0 &&
+                ctx.Memory.TryRead(entryAddress, impulseEntry)
+                    ? BinaryPrimitives.ReadUInt64LittleEndian(impulseEntry[8..]) != 0 ? "packed" : "full"
+                    : "?";
+            shape.Append($" [{index}: partitions={BinaryPrimitives.ReadUInt32LittleEndian(impulse[4..])} " +
+                $"channels={BinaryPrimitives.ReadUInt32LittleEndian(impulse[8..])} " +
+                $"format={BinaryPrimitives.ReadUInt32LittleEndian(impulse[12..])} " +
+                $"partition_gains={(BinaryPrimitives.ReadUInt64LittleEndian(impulse[0x10..]) != 0 ? "table" : "none")} " +
+                $"sizes={sizes}]");
+        }
+
+        var key = shape.ToString();
+        if (TracedReverbShapes.Count < 256 && TracedReverbShapes.TryAdd(key, 0))
+        {
+            Trace($"conv_reverb_shape thread={Environment.CurrentManagedThreadId}:{Thread.CurrentThread.Name ?? "?"} " +
+                $"fast={(FastReverb ? 1 : 0)} {key}");
+        }
+    }
+
+    internal static bool ClaimInvalidSpectrumReport() =>
+        Interlocked.Exchange(ref _invalidReverbSpectrumReported, 1) == 0;
+
     [ThreadStatic]
     private static ConvolutionScratch? t_convScratch;
 
@@ -526,13 +635,12 @@ public static class AcmExports
         public float[] Real = [];
         public float[] Imaginary = [];
         public float[] Accumulator = [];
-        public float[] AccumulatorReal = [];
-        public float[] AccumulatorImaginary = [];
         public float[] PartitionGains = [];
         public int[] PartitionBytes = [];
         public byte[] PartitionSizeRecords = [];
         public float[] Samples = [];
         public float[] Tail = [];
+        public float[] WideHistories = [];
 
         public static T[] Fit<T>(ref T[] buffer, int length)
         {
@@ -621,10 +729,7 @@ public static class AcmExports
 
     private static void Trace(string message)
     {
-        if (string.Equals(
-                Environment.GetEnvironmentVariable("SHARPEMU_LOG_ACM"),
-                "1",
-                StringComparison.Ordinal))
+        if (TraceEnabled)
         {
             Console.Error.WriteLine($"[LOADER][TRACE] acm.{message}");
         }

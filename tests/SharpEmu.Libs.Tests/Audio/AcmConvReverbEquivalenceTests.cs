@@ -1,0 +1,503 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using SharpEmu.Libs.Acm;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace SharpEmu.Libs.Tests.Audio;
+
+/// <summary>
+/// The optimised convolution reverb against the reference it replaced (<see cref="AcmConvReverbReference"/>): every
+/// kernel performs the reference's floating-point operations in the same order, so the outputs, tails and histories
+/// must be the same bits. The one allowed difference is the bit pattern of a NaN (a - b and a + (-b) can return
+/// differently signed NaNs); a NaN must still meet a NaN.
+/// </summary>
+[Collection(AcmStateCollection.Name)]
+public sealed class AcmConvReverbEquivalenceTests
+{
+    private readonly ITestOutputHelper _output;
+
+    public AcmConvReverbEquivalenceTests(ITestOutputHelper output) => _output = output;
+
+    [Fact]
+    public void HalfToSingle_MatchesTheScalarConversionForEveryHalf()
+    {
+        for (var bits = 0; bits <= ushort.MaxValue; bits += 8)
+        {
+            var lanes = new uint[8];
+            for (var lane = 0; lane < 8; lane++)
+            {
+                lanes[lane] = (uint)(bits + lane);
+            }
+
+            var narrow = AcmConvolution.HalfToSingle(Vector128.Create(lanes.AsSpan(0, 4)));
+            var wide = AcmConvolution.HalfToSingle(Vector256.Create(lanes));
+            for (var lane = 0; lane < 8; lane++)
+            {
+                var expected = (float)BitConverter.UInt16BitsToHalf((ushort)lanes[lane]);
+                if (lane < 4)
+                {
+                    AssertSameValue(expected, narrow[lane], $"half 0x{lanes[lane]:X4} (128)");
+                }
+
+                AssertSameValue(expected, wide[lane], $"half 0x{lanes[lane]:X4} (256)");
+            }
+        }
+    }
+
+    [Fact]
+    public void HalfToSingleSpan_WidensEveryHalfExactly()
+    {
+        // An odd count leaves a scalar tail after the vector loop.
+        var halves = new byte[(ushort.MaxValue + 1) * 2 - 2];
+        for (var bits = 0; bits < halves.Length / 2; bits++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(halves.AsSpan(bits * 2), (ushort)bits);
+        }
+
+        var singles = new float[halves.Length / 2];
+        AcmConvolution.HalfToSingle(halves, singles);
+        for (var bits = 0; bits < singles.Length; bits++)
+        {
+            AssertSameValue((float)BitConverter.UInt16BitsToHalf((ushort)bits), singles[bits], $"half 0x{bits:X4}");
+        }
+    }
+
+    /// <summary>
+    /// The conversion under the control an export runs with (see <see cref="GuestFloatingPointControl"/>): a subnormal
+    /// half must not be read as zero, and rounding down must not turn a positive zero negative.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HalfToSingle_IsExactUnderTheGuestFloatingPointControl(bool roundDown)
+    {
+        if (!GuestFloatingPointControl.IsSupported)
+        {
+            return;
+        }
+
+        const int Count = ushort.MaxValue + 1;
+        var expected = new float[Count];
+        var halves = new byte[Count * 2];
+        for (var bits = 0; bits < Count; bits++)
+        {
+            expected[bits] = (float)BitConverter.UInt16BitsToHalf((ushort)bits);
+            BinaryPrimitives.WriteUInt16LittleEndian(halves.AsSpan(bits * 2), (ushort)bits);
+        }
+
+        var narrow = new float[Count];
+        var wide = new float[Count];
+        var span = new float[Count];
+        var lanes = new uint[8];
+        bool flushed;
+        using (GuestFloatingPointControl.Enter(roundDown))
+        {
+            flushed = GuestFloatingPointControl.SubnormalsReadAsZero();
+            for (var bits = 0; bits < Count; bits += 8)
+            {
+                for (var lane = 0; lane < 8; lane++)
+                {
+                    lanes[lane] = (uint)(bits + lane);
+                }
+
+                AcmConvolution.HalfToSingle(Vector128.Create(lanes.AsSpan(0, 4))).CopyTo(narrow.AsSpan(bits));
+                AcmConvolution.HalfToSingle(Vector128.Create(lanes.AsSpan(4, 4))).CopyTo(narrow.AsSpan(bits + 4));
+                AcmConvolution.HalfToSingle(Vector256.Create(lanes)).CopyTo(wide.AsSpan(bits));
+            }
+
+            AcmConvolution.HalfToSingle(halves, span);
+        }
+
+        Assert.True(flushed, "The thread did not take the guest's control, so the check proved nothing.");
+        for (var bits = 0; bits < Count; bits++)
+        {
+            AssertSameValue(expected[bits], narrow[bits], $"half 0x{bits:X4} (128)");
+            AssertSameValue(expected[bits], wide[bits], $"half 0x{bits:X4} (256)");
+            AssertSameValue(expected[bits], span[bits], $"half 0x{bits:X4} (span)");
+        }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(8)]
+    [InlineData(32)]
+    [InlineData(2048)]
+    [InlineData(8192)]
+    public void Transform_IsTheTextbookLoopBitForBit(int size)
+    {
+        var random = new System.Random(size);
+        foreach (var inverse in new[] { false, true })
+        {
+            var re = new float[size];
+            var im = new float[size];
+            for (var i = 0; i < size; i++)
+            {
+                re[i] = (float)((random.NextDouble() * 2) - 1);
+                im[i] = (float)((random.NextDouble() * 2) - 1);
+            }
+
+            var expectedRe = re.ToArray();
+            var expectedIm = im.ToArray();
+            AcmConvReverbReference.Transform(expectedRe, expectedIm, inverse);
+            AcmConvolution.Transform(re, im, inverse);
+            Assert.Equal(Bits(expectedRe), Bits(re));
+            Assert.Equal(Bits(expectedIm), Bits(im));
+        }
+    }
+
+    [Theory]
+    [InlineData(16)]
+    [InlineData(1024)]
+    [InlineData(4096)]
+    public void ForwardAndInverseBlocks_AreTheReferenceBitForBit(int n)
+    {
+        var random = new System.Random(n);
+        var block = Enumerable.Range(0, n).Select(_ => (float)((random.NextDouble() * 2) - 1)).ToArray();
+        var expectedReal = new float[n];
+        var expectedImaginary = new float[n];
+        var real = new float[n];
+        var imaginary = new float[n];
+        AcmConvReverbReference.ForwardBlock(block, expectedReal, expectedImaginary);
+        AcmConvolution.ForwardBlock(block, real, imaginary);
+        Assert.Equal(Bits(expectedReal), Bits(real));
+        Assert.Equal(Bits(expectedImaginary), Bits(imaginary));
+
+        var interleaved = new float[n * 2];
+        for (var k = 0; k < n; k++)
+        {
+            interleaved[2 * k] = real[k];
+            interleaved[(2 * k) + 1] = imaginary[k] * 0.5f;
+            expectedImaginary[k] = imaginary[k] * 0.5f;
+        }
+
+        var expectedSamples = new float[n * 2];
+        var samples = new float[n * 2];
+        AcmConvReverbReference.InverseBlock(expectedReal, expectedImaginary, expectedSamples);
+        AcmConvolution.InverseBlock(interleaved, samples);
+        Assert.Equal(Bits(expectedSamples), Bits(samples));
+    }
+
+    [Fact]
+    public void MultiplyAccumulate_IsTheScalarReferenceBitForBit()
+    {
+        var random = new System.Random(11);
+        foreach (var inputFormat in new[] { AcmConvolution.FormatFloat, AcmConvolution.FormatHalf })
+        {
+            foreach (var filterFormat in new[] { AcmConvolution.FormatFloat, AcmConvolution.FormatHalf })
+            {
+                foreach (var bins in new[] { 1, 2, 3, 4, 5, 7, 8, 9, 31, 64, 255, 1024 })
+                {
+                    foreach (var gain in new[] { 1f, 0.37f, -2.5f, 0f })
+                    {
+                        var input = RandomSpectrum(random, bins, inputFormat);
+                        var filter = RandomSpectrum(random, bins, filterFormat);
+                        var expected = Enumerable.Range(0, bins * 2).Select(_ => (float)random.NextDouble()).ToArray();
+                        var actual = expected.ToArray();
+                        AcmConvReverbReference.MultiplyAccumulate(input, inputFormat, filter, filterFormat, gain, expected);
+                        AcmConvolution.MultiplyAccumulate(input, inputFormat, filter, filterFormat, gain, actual);
+                        Assert.Equal(Bits(expected), Bits(actual));
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void IsFiniteSpectrum_FindsEveryNonFiniteValueTheReferenceFinds()
+    {
+        var random = new System.Random(5);
+        foreach (var format in new[] { AcmConvolution.FormatFloat, AcmConvolution.FormatHalf })
+        {
+            foreach (var bins in new[] { 1, 3, 4, 8, 15, 16, 17, 33, 100, 1024 })
+            {
+                for (var position = -1; position < bins * 2; position += position < 0 ? 1 : Math.Max(1, bins / 5))
+                {
+                    var spectrum = RandomSpectrum(random, bins, format);
+                    if (position >= 0)
+                    {
+                        WriteValue(spectrum, format, position, position % 3 == 0 ? float.NaN :
+                            position % 3 == 1 ? float.PositiveInfinity : float.NegativeInfinity);
+                    }
+
+                    Assert.Equal(
+                        AcmConvReverbReference.IsFiniteSpectrum(spectrum, format),
+                        AcmConvolution.IsFiniteSpectrum(spectrum, format));
+                    Assert.Equal(position < 0, AcmConvolution.IsFiniteSpectrum(spectrum, format));
+                }
+            }
+        }
+    }
+
+    public static IEnumerable<object[]> RandomJobs()
+    {
+        for (var seed = 1; seed <= 48; seed++)
+        {
+            yield return [seed];
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(RandomJobs))]
+    public void SharedInput_MatchesTheReferenceOnRandomJobs(int seed)
+    {
+        var random = new System.Random(seed * 7919);
+        var blockSize = new[] { 16, 32, 64, 256, 1024 }[random.Next(5)];
+        var partitions = random.Next(1, 9);
+        var channels = new[] { 1, 1, 2, 2, 4, 6 }[random.Next(6)];
+        var format = (uint)random.Next(2);
+        var outputs = new List<AcmReverbOutputSpec>();
+        for (var index = random.Next(1, 4); index > 0; index--)
+        {
+            var impulseChannels = channels == 1 ? new[] { 1, 2, 4 }[random.Next(3)] : random.Next(2) == 0 ? 1 : channels;
+            outputs.Add(new AcmReverbOutputSpec(
+                impulseChannels,
+                random.Next(1, partitions + 3),
+                (uint)random.Next(2),
+                Gain: new[] { 1f, 0.5f, 0f, -1.25f }[random.Next(4)],
+                GainTable: random.Next(2) == 0,
+                PartitionSizes: random.Next(2) == 0,
+                NonFinitePartition: random.Next(4) == 0 ? random.Next(partitions + 2) : -1));
+        }
+
+        var outputGains = random.Next(3) != 0;
+        var nonFiniteInput = random.Next(6) == 0;
+        var reference = new AcmReverbJob(seed, blockSize, partitions, channels, format, outputs, outputGains);
+        var optimised = new AcmReverbJob(seed, blockSize, partitions, channels, format, outputs, outputGains);
+        Assert.Equal(reference.Memory.Storage, optimised.Memory.Storage);
+        for (var block = 0; block < partitions + 3; block++)
+        {
+            reference.NextInput(nonFiniteInput);
+            optimised.NextInput(nonFiniteInput);
+            var expected = reference.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false));
+            var actual = optimised.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true));
+            Assert.Equal(0, expected);
+            Assert.Equal(expected, actual);
+            AssertSameMemory(reference.Memory, optimised.Memory, $"seed {seed}, block {block}");
+        }
+    }
+
+    /// <summary>
+    /// Whole jobs in the half format under the control an export runs with: both sides see flush-to-zero and
+    /// denormals-are-zero, as they do in a game, and must still write the same bits.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void SharedInput_MatchesTheReferenceUnderTheGuestFloatingPointControl(int seed)
+    {
+        if (!GuestFloatingPointControl.IsSupported)
+        {
+            return;
+        }
+
+        var outputs = new[]
+        {
+            new AcmReverbOutputSpec(2, 4, AcmConvolution.FormatHalf, 0.75f, GainTable: true),
+            new AcmReverbOutputSpec(1, 4, AcmConvolution.FormatHalf, PartitionSizes: true),
+        };
+        var reference = new AcmReverbJob(seed, 64, 4, 2, AcmConvolution.FormatHalf, outputs);
+        var optimised = new AcmReverbJob(seed, 64, 4, 2, AcmConvolution.FormatHalf, outputs);
+        for (var block = 0; block < 7; block++)
+        {
+            reference.NextInput();
+            optimised.NextInput();
+            int expected;
+            int actual;
+            bool flushed;
+            using (GuestFloatingPointControl.Enter())
+            {
+                flushed = GuestFloatingPointControl.SubnormalsReadAsZero();
+                expected = reference.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false));
+                actual = optimised.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true));
+            }
+
+            Assert.True(flushed, "The thread did not take the guest's control, so the check proved nothing.");
+            Assert.Equal(0, expected);
+            Assert.Equal(expected, actual);
+            AssertSameMemory(reference.Memory, optimised.Memory, $"seed {seed}, block {block}");
+        }
+    }
+
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    public void SharedInput_MatchesTheReferenceWithSpecialPartitionGains(float special)
+    {
+        foreach (var format in new[] { AcmConvolution.FormatFloat, AcmConvolution.FormatHalf })
+        {
+            var outputs = new[]
+            {
+                new AcmReverbOutputSpec(2, 6, format, 0.75f, FixedPartitionGains: [1f, special, 0.5f]),
+                new AcmReverbOutputSpec(1, 6, format ^ 1, FixedPartitionGains: [0.25f, 1f, special, 2f]),
+            };
+            var reference = new AcmReverbJob(3, 64, 6, 2, format, outputs);
+            var optimised = new AcmReverbJob(3, 64, 6, 2, format, outputs);
+            for (var block = 0; block < 8; block++)
+            {
+                reference.NextInput();
+                optimised.NextInput();
+                Assert.Equal(
+                    reference.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false)),
+                    optimised.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true)));
+                AssertSameMemory(reference.Memory, optimised.Memory, $"gain {special}, block {block}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Milliseconds per call of the reference and the optimised job at the job shapes Demon's Souls runs. Skipped
+    /// (passes) unless SHARPEMU_ACM_BENCH=1; run it in the x64 process to measure what the game pays under Rosetta 2.
+    /// </summary>
+    [Fact]
+    public void Benchmark_ReportsMillisecondsPerCall()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_ACM_BENCH") != "1")
+        {
+            return;
+        }
+
+        _output.WriteLine(
+            $"arch={RuntimeInformation.ProcessArchitecture} vector128={Vector128.IsHardwareAccelerated} " +
+            $"vector256={Vector256.IsHardwareAccelerated}");
+        foreach (var shape in AcmReverbBenchShapes.All)
+        {
+            var reference = Measure(shape, fast: false);
+            var optimised = Measure(shape, fast: true);
+            _output.WriteLine(
+                $"{shape.Name}: reference {reference:F3} ms/call, optimised {optimised:F3} ms/call, " +
+                $"{reference / optimised:F1}x");
+        }
+    }
+
+    private static double Measure(AcmReverbBenchShape shape, bool fast)
+    {
+        var job = new AcmReverbJob(1, shape.BlockSize, shape.Partitions, shape.Channels, shape.Format, shape.Outputs);
+        var elapsed = 0.0;
+        var calls = 0;
+        var total = Stopwatch.StartNew();
+        // Warm up past tiered compilation, then time calls only (not the input writes).
+        while (total.Elapsed.TotalSeconds < 0.75)
+        {
+            job.NextInput();
+            Assert.Equal(0, job.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast)));
+        }
+
+        total.Restart();
+        while (total.Elapsed.TotalSeconds < 1.5)
+        {
+            job.NextInput();
+            var start = Stopwatch.GetTimestamp();
+            job.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast));
+            elapsed += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            calls++;
+        }
+
+        return elapsed / calls;
+    }
+
+    private static byte[] RandomSpectrum(System.Random random, int bins, uint format)
+    {
+        var bytes = new byte[bins * AcmConvolution.BinBytes(format)];
+        for (var i = 0; i < bins * 2; i++)
+        {
+            WriteValue(bytes, format, i, (float)((random.NextDouble() * 2) - 1) * 4);
+        }
+
+        return bytes;
+    }
+
+    private static void WriteValue(byte[] spectrum, uint format, int index, float value)
+    {
+        if (format == AcmConvolution.FormatFloat)
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(spectrum.AsSpan(index * 4), value);
+        }
+        else
+        {
+            BinaryPrimitives.WriteHalfLittleEndian(spectrum.AsSpan(index * 2), (Half)value);
+        }
+    }
+
+    private static uint[] Bits(float[] values) => values.Select(BitConverter.SingleToUInt32Bits).ToArray();
+
+    private static void AssertSameValue(float expected, float actual, string what)
+    {
+        if (float.IsNaN(expected))
+        {
+            Assert.True(float.IsNaN(actual), $"{what}: expected NaN, got {actual}");
+            return;
+        }
+
+        Assert.True(
+            BitConverter.SingleToUInt32Bits(expected) == BitConverter.SingleToUInt32Bits(actual),
+            $"{what}: expected {expected} (0x{BitConverter.SingleToUInt32Bits(expected):X8}), " +
+            $"got {actual} (0x{BitConverter.SingleToUInt32Bits(actual):X8})");
+    }
+
+    // Byte for byte, except that a NaN may meet a NaN of another pattern: as a half inside a half-format history,
+    // as a float everywhere else the job writes (float histories, output blocks, tails).
+    private static void AssertSameMemory(AcmArrayMemory expectedMemory, AcmArrayMemory actualMemory, string what)
+    {
+        var expected = expectedMemory.Storage;
+        var actual = actualMemory.Storage;
+        Assert.Equal(expected.Length, actual.Length);
+        for (var offset = 0; offset < expected.Length; offset += 4)
+        {
+            var left = BinaryPrimitives.ReadUInt32LittleEndian(expected.AsSpan(offset));
+            var right = BinaryPrimitives.ReadUInt32LittleEndian(actual.AsSpan(offset));
+            if (left == right)
+            {
+                continue;
+            }
+
+            var same = expectedMemory.HoldsHalves(offset)
+                ? SameHalf((ushort)left, (ushort)right) && SameHalf((ushort)(left >> 16), (ushort)(right >> 16))
+                : float.IsNaN(BitConverter.UInt32BitsToSingle(left)) && float.IsNaN(BitConverter.UInt32BitsToSingle(right));
+            Assert.True(same, $"{what}: memory differs at +0x{offset:X}: expected 0x{left:X8}, got 0x{right:X8}");
+        }
+
+        static bool SameHalf(ushort left, ushort right) =>
+            left == right ||
+            (Half.IsNaN(BitConverter.UInt16BitsToHalf(left)) && Half.IsNaN(BitConverter.UInt16BitsToHalf(right)));
+    }
+}
+
+internal sealed record AcmReverbBenchShape(
+    string Name, int BlockSize, int Partitions, int Channels, uint Format, AcmReverbOutputSpec[] Outputs);
+
+internal static class AcmReverbBenchShapes
+{
+    // The shapes Demon's Souls (v01.005) runs, from SHARPEMU_LOG_ACM=1 (acm.conv_reverb_shape): one mono half-format
+    // input of 248 partitions of 1024 bins feeding one output, with partition gain tables and packed partition sizes
+    // (taken here as all full, the most work).
+    public static readonly AcmReverbBenchShape[] All =
+    [
+        new("DS: block 1024, 248 partitions, mono half input, stereo filter of 248 partitions", 1024, 248, 1,
+            AcmConvolution.FormatHalf,
+            [new AcmReverbOutputSpec(2, 248, AcmConvolution.FormatHalf, 0.5f, GainTable: true, PartitionSizes: true,
+                FixedPartitionGains: [1f], FullPartitionSizes: true)]),
+        new("DS: block 1024, 248 partitions, mono half input, 4-channel filter of 135 partitions", 1024, 248, 1,
+            AcmConvolution.FormatHalf,
+            [new AcmReverbOutputSpec(4, 135, AcmConvolution.FormatHalf, 0.5f, GainTable: true, PartitionSizes: true,
+                FixedPartitionGains: [1f], FullPartitionSizes: true)]),
+        new("DS: block 1024, 248 partitions, mono half input, mono filter of 1 partition", 1024, 248, 1,
+            AcmConvolution.FormatHalf,
+            [new AcmReverbOutputSpec(1, 1, AcmConvolution.FormatHalf, 0.5f, GainTable: true, PartitionSizes: true,
+                FixedPartitionGains: [1f], FullPartitionSizes: true)]),
+        new("float spectra: block 1024, 248 partitions, mono input, stereo filter", 1024, 248, 1,
+            AcmConvolution.FormatFloat,
+            [new AcmReverbOutputSpec(2, 248, AcmConvolution.FormatFloat, 0.5f, GainTable: true)]),
+    ];
+}
