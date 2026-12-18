@@ -289,6 +289,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// </summary>
     public ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat = false)
     {
+        if (request.PlacedLevel != 0 || request.PlacedLayer != 0)
+        {
+            UnplaceView(ref request);
+        }
+
         // A texture described from its first resident level is looked up as its whole chain
         // (MetalImageCache.ResidentLevels.cs); the request comes back that way, its view on guest levels.
         TakeWholeChain(ref request);
@@ -339,8 +344,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
-        var viewMip = -1;
-        var viewLayer = -1;
+        // Where the requested description starts inside the result: the level and layer its
+        // view counts from. The request's own view is relative to that start (a colour target's
+        // description is the array prefix through SLICE_MAX, its view starts at SLICE_START).
+        var viewMip = 0u;
+        var viewLayer = 0u;
         if (!result.IsValid)
         {
             foreach (var candidate in candidates)
@@ -355,26 +363,41 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 if (result.IsValid && _slots.TryGet(result) is null)
                 {
                     result = ResourceSlotIdentifier.Invalid;
+                    viewMip = 0;
+                    viewLayer = 0;
                 }
 
-                viewMip = -1;
-                viewLayer = -1;
                 var merged = result.IsValid ? _slots[result].Description : request.Description;
                 var overlap = ResolveOverlap(in merged, in request, candidate, result, exactFormat);
-                if (overlap.Image.IsValid)
+                if (!overlap.Image.IsValid)
                 {
-                    result = overlap.Image;
-                    viewMip = overlap.Mip;
-                    viewLayer = overlap.Layer;
+                    continue;
                 }
+
+                if (overlap.Layer >= 0)
+                {
+                    // The candidate holds `merged` at (Mip, Layer); the request sits where it sat in
+                    // `merged`, which is the request itself until an image was chosen.
+                    viewMip = (uint)overlap.Mip + (result.IsValid ? viewMip : 0);
+                    viewLayer = (uint)overlap.Layer + (result.IsValid ? viewLayer : 0);
+                }
+                else if (overlap.Image != result)
+                {
+                    // The candidate is the requested surface itself.
+                    viewMip = 0;
+                    viewLayer = 0;
+                }
+
+                // An unrelated overlap keeps the image chosen so far, and where the request sits in it.
+                result = overlap.Image;
             }
         }
 
         if (result.IsValid && _slots.TryGet(result) is null)
         {
             result = ResourceSlotIdentifier.Invalid;
-            viewMip = -1;
-            viewLayer = -1;
+            viewMip = 0;
+            viewLayer = 0;
         }
 
         if (result.IsValid)
@@ -397,8 +420,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 ReportRelease(cause, resolved.Description, request.Description, request.View);
                 ReleaseImage(result, cause);
                 result = ResourceSlotIdentifier.Invalid;
-                viewMip = -1;
-                viewLayer = -1;
+                viewMip = 0;
+                viewLayer = 0;
             }
         }
 
@@ -412,18 +435,80 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         var image = _slots[result];
-        if (viewMip >= 0)
+        if (viewMip != 0 || viewLayer != 0)
         {
-            request.View = request.View with { BaseLevel = (uint)viewMip };
-        }
-
-        if (viewLayer >= 0)
-        {
-            request.View = request.View with { BaseLayer = (uint)viewLayer };
+            PlaceViewInContainer(ref request, image.Description, viewMip, viewLayer);
         }
 
         TouchImage(image);
         return result;
+    }
+
+    // Views placed past the levels or layers of the image that holds their description (warned once).
+    private long _viewsPastContainer;
+
+    public long TakeViewsPastContainer() => Interlocked.Exchange(ref _viewsPastContainer, 0);
+
+    // Requests looked up again whose view a caller had narrowed below its placement (warned once).
+    private long _viewsBelowPlacement;
+
+    public long TakeViewsBelowPlacement() => Interlocked.Exchange(ref _viewsBelowPlacement, 0);
+
+    // A request found inside a larger cached image keeps its own view, counted from where its
+    // description starts in that image. A colour target's description is the array prefix through
+    // CB_COLOR_VIEW.SLICE_MAX and its view starts at SLICE_START: Demon's Souls binds its four-layer
+    // G-buffer as four targets of one, two, three and four layers viewing layers 0 to 3, and the
+    // two- and three-layer prefixes, found at layer 0 of the cached array, drew into layer 0 while
+    // layers 1 and 2 were never written (the lighting pass read stale bytes: a black model under
+    // lit tiles). Its shadow cascades, DB_DEPTH_VIEW slices of one array, all went to slice 0 the same way.
+    private void PlaceViewInContainer(ref ImageRequest request, in ImageDescription container, uint mip, uint layer)
+    {
+        var view = request.View;
+        var baseLevel = (ulong)view.BaseLevel + mip;
+        var baseLayer = (ulong)view.BaseLayer + layer;
+        if (baseLevel >= container.Resources.Levels || baseLayer >= container.Resources.Layers)
+        {
+            // The description fits the image (ImageDescription.FindMatchingArraySlice), so a view past its end
+            // already lay outside the request's own description. Counted and warned; the texture view clamps it.
+            Interlocked.Increment(ref _viewsPastContainer);
+            MetalV2Diagnostics.WarnOnce(
+                $"view-past-container:{container.PixelFormat}:{container.Extent.Width}x{container.Extent.Height}",
+                $"A view inside a larger cached image starts past its end: {container.PixelFormat} " +
+                $"{container.Extent.Width}x{container.Extent.Height} levels={container.Resources.Levels} " +
+                $"layers={container.Resources.Layers} 0x{container.Data.Address:X16}; the request starts at " +
+                $"level {mip} layer {layer} and views level {view.BaseLevel} layer {view.BaseLayer} of it.");
+        }
+
+        request.View = view with { BaseLevel = (uint)baseLevel, BaseLayer = (uint)baseLayer };
+        request.PlacedLevel = mip;
+        request.PlacedLayer = layer;
+    }
+
+    // A request found before (a recorded attachment looked up again once its image is gone) carries a view placed in
+    // that image, past its own description: the placement comes out first, so the request validates and a new lookup
+    // places the guest's own view, never adding the placement twice. Before, such a lookup failed validation (fatal).
+    private void UnplaceView(ref ImageRequest request)
+    {
+        var view = request.View;
+        if (view.BaseLevel < request.PlacedLevel || view.BaseLayer < request.PlacedLayer)
+        {
+            // Only a caller that narrowed the placed view below its placement gets here (counted, warned once); its
+            // view then starts where its description does.
+            Interlocked.Increment(ref _viewsBelowPlacement);
+            MetalV2Diagnostics.WarnOnce(
+                $"view-below-placement:{request.Description.PixelFormat}:{request.Description.Extent.Width}x{request.Description.Extent.Height}",
+                $"A request looked up again views below where its last lookup placed it: {request.Description.PixelFormat} " +
+                $"{request.Description.Extent.Width}x{request.Description.Extent.Height} 0x{request.Description.Data.Address:X16}; " +
+                $"placed at level {request.PlacedLevel} layer {request.PlacedLayer}, views level {view.BaseLevel} layer {view.BaseLayer}.");
+        }
+
+        request.View = view with
+        {
+            BaseLevel = view.BaseLevel - Math.Min(view.BaseLevel, request.PlacedLevel),
+            BaseLayer = view.BaseLayer - Math.Min(view.BaseLayer, request.PlacedLayer),
+        };
+        request.PlacedLevel = 0;
+        request.PlacedLayer = 0;
     }
 
     public MetalCachedImage GetImage(ResourceSlotIdentifier imageIdentifier) => _slots[imageIdentifier];

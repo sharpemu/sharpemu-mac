@@ -25,6 +25,12 @@ public struct ImageRequest
     public bool TraceMetadataCompress;
     public bool TraceWriteCompress;
 
+    // Where the description starts in the image a cache lookup bound it to, which the view's BaseLevel and BaseLayer
+    // include: zero until the request is found inside a larger image (a layer or mip of an array or chain). A later
+    // lookup of the same request, after that image is gone, takes them out of the view before it places it again.
+    public uint PlacedLevel;
+    public uint PlacedLayer;
+
     // A shader can access a color texel through an integer storage view. DCC describes the original texel. Public for the
     // Metal image cache, which decodes and applies DCC clears in it too.
     public readonly GpuFormat ColorMetadataFormat =>

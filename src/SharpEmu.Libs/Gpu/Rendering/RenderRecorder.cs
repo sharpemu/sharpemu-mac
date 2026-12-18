@@ -411,6 +411,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         left.Role == right.Role && ReferenceEquals(left.TraceTextureDescriptor, right.TraceTextureDescriptor) &&
         left.TraceTextureMetadataAddress == right.TraceTextureMetadataAddress &&
         left.TraceMetadataCompress == right.TraceMetadataCompress && left.TraceWriteCompress == right.TraceWriteCompress &&
+        left.PlacedLevel == right.PlacedLevel && left.PlacedLayer == right.PlacedLayer &&
         IdenticalBytes(left.View, right.View) && IdenticalDescription(in left.Description, in right.Description);
 
     // The fork keeps an ImageDescription's mip table out of line (MipLevelLayouts holds an array), so the description is not
