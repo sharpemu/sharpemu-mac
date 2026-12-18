@@ -354,7 +354,6 @@ public static class AcmExports
         Span<byte> output = stackalloc byte[0x18];
         Span<byte> impulseEntry = stackalloc byte[0x10];
         Span<byte> gainBytes = stackalloc byte[sizeof(float)];
-        var inputBinBytes = AcmConvolution.BinBytes(format);
         var accumulator = ConvolutionScratch.Fit(ref scratch.Accumulator, n * 2).AsSpan(0, n * 2);
         var samples = ConvolutionScratch.Fit(ref scratch.Samples, n * 2).AsSpan(0, n * 2);
         var tail = ConvolutionScratch.Fit(ref scratch.Tail, n).AsSpan(0, n);
