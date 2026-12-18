@@ -84,6 +84,20 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         0xBF810000,                // s_endpgm
     ];
 
+    // MRT0 = the four words the table at s[4:5] holds (a scalar load materialized into the draw's flattened resource
+    // table), as floats.
+    private static readonly uint[] TableColour =
+    [
+        0xF4080202, 0xFA000000,    // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0x7E040208,                // v_mov_b32_e32 v2, s8
+        0x7E060209,                // v_mov_b32_e32 v3, s9
+        0x7E08020A,                // v_mov_b32_e32 v4, s10
+        0x7E0A020B,                // v_mov_b32_e32 v5, s11
+        0xF800180F, 0x05040302,    // exp mrt0 v2, v3, v4, v5 done vm
+        0xBF810000,                // s_endpgm
+    ];
+
     private static readonly SceneVertex[] Quad =
     [
         SceneVertex.At(-1, -1, 0.5f, 0, 1, 0, 1), SceneVertex.At(1, -1, 0.5f, 1, 1, 0, 1),
@@ -456,5 +470,96 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         Assert.Equal(0, none);
         Assert.Equal(0, refusedReplays);
         Assert.True(refusedFields >= 1, "with the table replay off, the table program was not refused at capture");
+    }
+
+    // Per stripe: which table it reads (index into TableStripeColours' tables) and that table's colour.
+    private static readonly (int Table, float R, float G, float B)[] TableStripes =
+    [
+        (0, 1, 0, 0), (0, 1, 0, 0), (1, 1, 0, 0), (2, 0, 1, 0), (2, 0, 1, 0), (3, 0, 0, 1), (3, 0, 0, 1), (0, 1, 0, 0),
+    ];
+
+    private byte[] DrawTableStripes(bool replay, bool tableReplay, bool flushAfterAReplay, out long replays, out long serialMisses)
+    {
+        using var rig = CreateReplayRig()!;
+        rig.Host.DrawReplayEnabled = replay;
+        rig.Host.DispatchReplayEnabled = replay;
+        rig.Host.DrawTableReplay = tableReplay;
+        var probed = !flushAfterAReplay;
+        if (flushAfterAReplay)
+        {
+            rig.Host.ReplayProbe = dispatch =>
+            {
+                if (!dispatch && !probed && rig.Host.ReplayCounts.Draws >= 1 && rig.Host.ReplaySealed(false))
+                {
+                    probed = true;
+                    rig.Host.FlushAndWaitForGpu();
+                }
+            };
+        }
+
+        var stripes = new Stripes(rig);
+        // Tables 0 and 1 hold the same words at two addresses; 2 and 3 hold others.
+        var tables = new ulong[4];
+        var colours = new (float R, float G, float B)[] { (1, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1) };
+        for (var index = 0; index < tables.Length; index++)
+        {
+            tables[index] = rig.Memory.Allocate(256, 256);
+            var (r, g, b) = colours[index];
+            rig.Memory.Write<uint>(tables[index], Colour(r, g, b));
+        }
+
+        var pm4 = new ScenePm4();
+        for (var stripe = 0; stripe < TableStripes.Length; stripe++)
+        {
+            var table = tables[TableStripes[stripe].Table];
+            stripes.Draw(pm4, stripe * 2, stripe * 2 + 2, TableColour, [0, 0, 0, 0, (uint)table, (uint)(table >> 32)]);
+        }
+
+        rig.Submit(pm4);
+        for (var stripe = 0; stripe < TableStripes.Length; stripe++)
+        {
+            var (_, r, g, b) = TableStripes[stripe];
+            AssertColour($"replay={replay}/{tableReplay} flush={flushAfterAReplay} stripe {stripe}", stripes.Pixel(stripe * 2 + 1), r, g, b);
+        }
+
+        Report(rig, $"table draws replay={replay}/{tableReplay} flush={flushAfterAReplay}");
+        replays = rig.Host.ReplayCounts.Draws;
+        serialMisses = rig.Host.ReplayCount(false, "serial");
+        Assert.True(probed, "no sealed table draw followed a replayed one");
+        Assert.Empty(rig.Fatals);
+        return stripes.Image();
+    }
+
+    // A draw whose pixel program reads a flattened table replays the draw before it when its table words are the same,
+    // wherever the table lies (stripes 1 and 2: the captured pointer names the sealed draw's upload of the same words),
+    // and takes the full path when a word differs (stripes 3, 5 and 7 render their own colour). The target is byte for
+    // byte what the full path renders, and with SHARPEMU_DRAW_TABLE_REPLAY=0 nothing of it replays.
+    [Fact]
+    public void DrawsOfAFlattenedTableProgramReplayOnlyWithTheSameTableWords()
+    {
+        if (CreateReplayRig() is not { } probe) return;
+        probe.Dispose();
+        var with = DrawTableStripes(replay: true, tableReplay: true, flushAfterAReplay: false, out var replays, out _);
+        var without = DrawTableStripes(replay: false, tableReplay: true, flushAfterAReplay: false, out var none, out _);
+        var off = DrawTableStripes(replay: true, tableReplay: false, flushAfterAReplay: false, out var offReplays, out _);
+        // At most stripes 1, 2, 4 and 6; the first draw's capture can be refused (epoch_moved: its target's first
+        // acquire moves the image cache's binding epoch), which costs stripe 1 its replay.
+        Assert.InRange(replays, 3, 4);
+        Assert.Equal(0, none);
+        Assert.Equal(0, offReplays);
+        Assert.Equal(without, with);
+        Assert.Equal(without, off);
+    }
+
+    // The command buffer goes out between two table draws: the sealed draw's table upload belongs to the old one, so the
+    // replay is refused (serial), the draw uploads its table again and renders its own colour.
+    [Fact]
+    public void ACommandBufferCommittedBetweenTableDrawsRefusesTheReplay()
+    {
+        if (CreateReplayRig() is not { } probe) return;
+        probe.Dispose();
+        _ = DrawTableStripes(replay: true, tableReplay: true, flushAfterAReplay: true, out var replays, out var serialMisses);
+        Assert.True(serialMisses >= 1, "no table draw replay was refused across a committed command buffer");
+        Assert.True(replays >= 1, "no table draw was replayed before the flush");
     }
 }

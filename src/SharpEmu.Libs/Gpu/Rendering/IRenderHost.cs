@@ -350,6 +350,11 @@ public interface IRenderHost
 
     bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData) => false;
 
+    // Whether a draw whose vertex or pixel program reads a flattened resource table may seal a replay basis: the host
+    // replays such a draw by binding the sealed draw's upload of the table, which is only sound while that upload stands
+    // (the engine replays only with the same table words). A host that does not keep that rule answers false.
+    bool ReplaysTableDraws => false;
+
     void SealDispatchReplay()
     {
     }

@@ -29,9 +29,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// bytes are what WriteArgumentBuffer would write while every resolved binding they name is unchanged (below) and
 /// the argument plan names nothing else that moves: a stage whose plan has a pointer field (GDS, device-address
 /// page table, fault buffer, flattened table, shader data, mip statistics), a word field other than the constant
-/// fault-buffer word, or a bindless image table is never captured. The one exception is a dispatch's flattened table
-/// (FlattenedTableReplay): the captured pointer names this submission's upload of the sealed table, and a dispatch with
-/// another table writes the argument buffer again (TryReplayDispatch's replaceTable).</item>
+/// fault-buffer word, or a bindless image table is never captured. The one exception is the flattened table of a dispatch
+/// (FlattenedTableReplay) or a draw (DrawTableReplay): the captured pointer names this submission's upload of the sealed
+/// table, which the serial check keeps to this submission; a dispatch with another table writes the argument buffer again
+/// (TryReplayDispatch's replaceTable), a draw with another table is not replayed (the engine compares the words).</item>
 /// <item>The textures: every image binding of the stage was a texture-memo hit or was memoised by its acquire, so
 /// each had a stamp (MetalImageCache.TryStampTextureLocked: no DCC read, no stencil plane, bounded aliases), and
 /// the image cache's binding epoch and image set did not move from the start of the stage's BindResources to the
@@ -75,6 +76,20 @@ internal sealed partial class MetalRenderHost
     /// SHARPEMU_METAL_V2_TABLE_REPLAY=0 refuses such programs at capture again (argument_field).
     /// </summary>
     internal bool FlattenedTableReplay { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_TABLE_REPLAY") != "0";
+
+    /// <summary>
+    /// A draw whose vertex or pixel program reads a flattened resource table is captured too: its table pointer names
+    /// this submission's upload of the sealed draw's table words, and the engine replays only a draw with the same words
+    /// (RenderRecorder.StageInputMismatch, vertex_table/pixel_table), so the pointer is what the full path would write
+    /// while the submission serial is the same (TryReplayDraw's serial check; a new submission misses). There is no
+    /// table replacement for draws: a draw with other table words takes the full path.
+    /// SHARPEMU_DRAW_TABLE_REPLAY=0 turns this widening off (the engine refuses such draws at seal again and this host
+    /// refuses their capture, argument_field); SHARPEMU_DRAW_REPLAY keeps its meaning for all draws.
+    /// </summary>
+    internal bool DrawTableReplay { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_DRAW_TABLE_REPLAY") != "0";
+
+    /// <inheritdoc cref="DrawTableReplay"/>
+    public bool ReplaysTableDraws => DrawReplayEnabled && DrawTableReplay;
 
     /// <summary>
     /// Tests: runs when a replay is asked for (true for a dispatch), before any check, as work a completion or another
@@ -127,7 +142,7 @@ internal sealed partial class MetalRenderHost
         public bool ArgumentValid;
         public bool UsesDeviceAddresses;
 
-        // The argument plan has a flattened-table field (dispatches only; FlattenedTableReplay).
+        // The argument plan has a flattened-table field (FlattenedTableReplay for dispatches, DrawTableReplay for draws).
         public bool HasTable;
         public BindingLayout Layout = null!;
         public uint UserDataBase;
@@ -203,7 +218,7 @@ internal sealed partial class MetalRenderHost
     private enum ReplayRefusal
     {
         Commit, Stages, Movie, StorageImage, Unstamped, WideImages, Bindless, DeviceAddresses, Written, ArgumentField,
-        Traces, MemoOff, EpochMoved, VertexMap, Labels, ThreadLimits, NotInPlace, Bindings, Count,
+        Traces, MemoOff, EpochMoved, VertexMap, Labels, ThreadLimits, NotInPlace, Bindings, SerialMoved, Count,
     }
 
     private enum ReplayMiss
@@ -215,6 +230,7 @@ internal sealed partial class MetalRenderHost
     [
         "commit", "stages", "movie", "storage_image", "unstamped", "wide_images", "bindless", "device_addresses", "written",
         "argument_field", "traces", "memo_off", "epoch_moved", "vertex_map", "labels", "thread_limits", "not_in_place", "bindings",
+        "serial_moved",
     ];
 
     private static readonly string[] ReplayMissNames = ["off", "unsealed", "serial", "scope", "stages", "images", "buffers", "vertex", "patch", "table"];
@@ -498,10 +514,12 @@ internal sealed partial class MetalRenderHost
         // A dispatch's flattened table (its pointer and word count) is the one per-item field a replay writes again: the
         // captured pointer names this submission's upload of the sealed table, which stands for a dispatch with the same
         // table, and a dispatch whose table differs (replaceTable) rewrites the argument buffer with its own upload.
+        // A draw's table (DrawTableReplay) is captured the same way; a draw replays only with the same table words and
+        // in the same submission, and has no replaceTable.
         captured.HasTable = false;
         foreach (var field in ArgumentPlanOf(layout).Fields)
         {
-            var table = compute && FlattenedTableReplay && field.Kind == DescriptorBindingKind.FlattenedResourceTable &&
+            var table = (compute ? FlattenedTableReplay : DrawTableReplay) && field.Kind == DescriptorBindingKind.FlattenedResourceTable &&
                 field.FieldKind is MslArgumentFieldKind.Pointer or MslArgumentFieldKind.Word;
             captured.HasTable |= table;
             var stands = table || field.FieldKind switch
@@ -685,6 +703,13 @@ internal sealed partial class MetalRenderHost
 
             _drawCaptures++;
         }
+        else if (capture.Serial != _submissionSerial)
+        {
+            // A capture kept across a submission names ring ranges (argument buffers, a table upload) of a command
+            // buffer that may complete and be reused: it is never sealed again.
+            RefuseCapture(capture, ReplayRefusal.SerialMoved);
+            return;
+        }
 
         capture.Serial = _submissionSerial;
         capture.PassSerial = _renderPassSerial;
@@ -708,6 +733,11 @@ internal sealed partial class MetalRenderHost
             }
 
             _dispatchCaptures++;
+        }
+        else if (capture.Serial != _submissionSerial)
+        {
+            RefuseCapture(capture, ReplayRefusal.SerialMoved);
+            return;
         }
 
         capture.Serial = _submissionSerial;

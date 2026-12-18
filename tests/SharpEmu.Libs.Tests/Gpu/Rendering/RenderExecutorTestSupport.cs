@@ -551,6 +551,19 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool AcceptDispatchReplay { get; set; } = true;
 
+    // Draw replay: off unless a test asks for it, so the draws of other tests take the full path as before.
+    public bool AcceptDrawReplay { get; set; }
+
+    public bool ReplaysTableDraws { get; set; }
+
+    void IRenderHost.SealDrawReplay() => Calls.Add("seal_draw");
+
+    bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
+    {
+        Calls.Add("replay_draw");
+        return AcceptDrawReplay;
+    }
+
     void IRenderHost.SealDispatchReplay() => Calls.Add("seal_dispatch");
 
     bool IRenderHost.TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable)

@@ -52,7 +52,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         TakeInPlaceMissReport() + RenderExecutor.TakeTargetValueReport() +
         FormattableString.Invariant($"pipe_kept={_pipelineKept.Take()} ") +
         FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
-        FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
+        FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
         " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") +
         (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "");
@@ -106,6 +106,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     private static readonly ThreadCounter _drawReplays = new();
     private static readonly ThreadCounter _drawReplayMisses = new();
+    private static readonly ThreadCounter _drawTableReplays = new();
     private static readonly bool DrawReplayEnabled = Environment.GetEnvironmentVariable("SHARPEMU_DRAW_REPLAY") != "0";
     private readonly Dictionary<ShaderProgramInfo, bool> _replayablePrograms = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ShaderProgramInfo, bool> _tableReplayablePrograms = new(ReferenceEqualityComparer.Instance);
@@ -1358,13 +1359,21 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     // A compute program whose one replay refusal is its flattened table seals a replay basis too: a dispatch whose table
     // alone differs replays with the table uploaded again and only that descriptor pushed.
-    private bool IsDispatchReplayable(ShaderProgramInfo? program)
-    {
-        if (IsReplayable(program))
-        {
-            return true;
-        }
+    private bool IsDispatchReplayable(ShaderProgramInfo? program) => IsReplayable(program) || IsTableReplayable(program);
 
+    // A graphics program whose one replay refusal is its flattened table seals a replay basis when the host keeps the
+    // table rule (IRenderHost.ReplaysTableDraws; the Metal host's SHARPEMU_DRAW_TABLE_REPLAY=0 turns it off): a draw
+    // replays it only when everything StageInputMismatch compares is equal, the table's snapshot words included (a
+    // table word that differs stays a vertex_table/pixel_table miss), so the sealed draw's upload is what the full path
+    // would upload. Off, such draws are refused at seal as before (replay_seal_refused vertex/pixel).
+    private bool IsDrawReplayable(ShaderProgramInfo? program) =>
+        IsReplayable(program) || (_host.ReplaysTableDraws && IsTableReplayable(program));
+
+    private static bool ReadsFlattenedTable(ShaderProgramInfo? program) =>
+        program?.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null;
+
+    private bool IsTableReplayable(ShaderProgramInfo? program)
+    {
         if (program is null)
         {
             return false;
@@ -1375,8 +1384,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return known;
         }
 
-        var replayable = program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null &&
-            UnreplayableReason(program, ignoreFlattenedTable: true) is null;
+        var replayable = ReadsFlattenedTable(program) && UnreplayableReason(program, ignoreFlattenedTable: true) is null;
         _tableReplayablePrograms[program] = replayable;
         return replayable;
     }
@@ -1525,8 +1533,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : record.IndexedTrace is not null ? 2
             : vertexInput.Tessellation is not null ? 3
             : !_inPlace.Valid ? 4
-            : !IsReplayable(vertexInput.Stage.Program) ? 5
-            : state.PixelActive && !IsReplayable(pixelInput.Stage.Program) ? 6
+            : !IsDrawReplayable(vertexInput.Stage.Program) ? 5
+            : state.PixelActive && !IsDrawReplayable(pixelInput.Stage.Program) ? 6
             : -1;
 
         if (refusal >= 0)
@@ -1673,6 +1681,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replaySequence = sequence;
         _host.SealDrawReplay();
         _drawReplays.Increment();
+        if (ReadsFlattenedTable(vertexInput.Stage.Program) || (state.PixelActive && ReadsFlattenedTable(pixelInput.Stage.Program)))
+        {
+            _drawTableReplays.Increment();
+        }
+
         return true;
     }
 
