@@ -117,12 +117,18 @@ public sealed unsafe partial class MetalImageAliasTests(ITestOutputHelper output
         public void FillGuestRange(ulong address, ulong size, uint value) { }
         public void NoteGuestWrite(ulong address, ulong size) { }
         public bool WaitForGpu() => true;
-        public void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color) { }
+        // The textures the cache asked to clear, in order; a test that needs the texels encodes the clear itself.
+        public List<nint> ColorClears { get; } = [];
+
+        public void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color) =>
+            ColorClears.Add(texture);
+
+        // The depth-stencil clears the cache asked for, in order; as for colour, nothing reaches the texture.
+        public List<(nint Texture, float Depth, bool ClearDepth, bool ClearStencil)> DepthClears { get; } = [];
 
         public void ClearTextureDepthStencil(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height,
-            float depth, byte stencil, bool clearDepth, bool clearStencil)
-        {
-        }
+            float depth, byte stencil, bool clearDepth, bool clearStencil) =>
+            DepthClears.Add((texture, depth, clearDepth, clearStencil));
     }
 
     private sealed class Rig : IDisposable
@@ -142,10 +148,12 @@ public sealed unsafe partial class MetalImageAliasTests(ITestOutputHelper output
             Harness.Begin();
             _pages = new PageGuard(_space);
             _memory = new MetalGuestMemory(device, _backing, new NoMemory());
-            Cache = new MetalImageCache(new Owner(Harness), Harness.Transfer, _memory, _pages, _backing);
+            Owner = new Owner(Harness);
+            Cache = new MetalImageCache(Owner, Harness.Transfer, _memory, _pages, _backing);
         }
 
         public MetalTransferHarness Harness { get; }
+        public Owner Owner { get; }
         public MetalImageCache Cache { get; }
 
         public void SplitGuestAt(ulong address) => _backing.Split = address;
