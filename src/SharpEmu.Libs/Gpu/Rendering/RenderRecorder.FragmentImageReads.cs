@@ -54,6 +54,15 @@ internal sealed partial class RenderRecorder
     private static readonly ThreadCounter _imageReadReleases = new();
     private static int _imageReadReleaseReports;
 
+    // SHARPEMU_TRACE_STORE_IMAGE_READS=1: names every pass end of this rule (reader and writer hashes, the read
+    // binding and its bytes, what it met), grouped and printed every 2048 ends, at most 16 times.
+    internal static bool TraceImageReadReleases { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_TRACE_STORE_IMAGE_READS") == "1";
+    private static readonly Dictionary<string, long> _imageReadReleaseTrace = new();
+    private static long _imageReadReleaseTraced;
+    private static int _imageReadReleaseTraceDumps;
+    private string? _imageReadHit;
+
     /// <summary>Passes ended because a draw read an image a deferred fragment store wrote, since the last call.</summary>
     internal static long TakeImageReadReleases() => _imageReadReleases.Take();
 
@@ -196,6 +205,7 @@ internal sealed partial class RenderRecorder
         }
 
         ulong reader;
+        _imageReadHit = null;
         if (ReadsFragmentWrites(in vertex))
         {
             reader = vertex.Program!.Hash;
@@ -217,7 +227,53 @@ internal sealed partial class RenderRecorder
                 $"reader=0x{reader:X16} writer=0x{_fragmentImageWriter:X16} unresolved={_fragmentImageStoresUnresolved || _fragmentImageAtomicsUnresolved}.");
         }
 
+        if (TraceImageReadReleases)
+        {
+            TraceImageReadRelease(vertex.Program?.Hash ?? 0, pixel?.Program?.Hash ?? 0);
+        }
+
         ReleaseFragmentWrites();
+    }
+
+    private void TraceImageReadRelease(ulong vertexHash, ulong pixelHash)
+    {
+        var ranges = string.Join(",", _fragmentImageWriteRanges.Select(r => $"{r.Start:X}+{r.End - r.Start:X}{(r.AtomicOnly ? "a" : "")}"));
+        var key = $"vs=0x{vertexHash:X16} ps=0x{pixelHash:X16} writer=0x{_fragmentImageWriter:X16} hit=[{_imageReadHit}] " +
+            $"stored=[{ranges}] buffers={_fragmentWriteRanges.Count} unresolved={_fragmentImageStoresUnresolved}/{_fragmentImageAtomicsUnresolved}";
+        lock (_imageReadReleaseTrace)
+        {
+            _imageReadReleaseTrace[key] = _imageReadReleaseTrace.GetValueOrDefault(key) + 1;
+            if (++_imageReadReleaseTraced % 2048 != 0 || _imageReadReleaseTraceDumps >= 16)
+            {
+                return;
+            }
+
+            _imageReadReleaseTraceDumps++;
+            foreach (var (text, count) in _imageReadReleaseTrace.OrderByDescending(e => e.Value).Take(16))
+            {
+                Console.Error.WriteLine($"[GPU][TRACE] store_read_release x{count}: {text}");
+            }
+
+            Console.Error.WriteLine($"[GPU][TRACE] store_read_release total={_imageReadReleaseTraced} keys={_imageReadReleaseTrace.Count}");
+            _imageReadReleaseTrace.Clear();
+        }
+    }
+
+    private void NoteImageReadHit(ShaderProgramInfo program, ImageResource? shape, uint[][] descriptors, int index, string met, ulong start, ulong end)
+    {
+        if (!TraceImageReadReleases)
+        {
+            return;
+        }
+
+        var image = program.Images[index];
+        var hasWords = index < descriptors.Length && descriptors[index].Length >= 8;
+        var words = hasWords ? new TextureDescriptorWords(descriptors[index]) : default;
+        var shapeText = shape is null ? "noshape" :
+            $"{(shape.Read ? "r" : "")}{(shape.Written ? "w" : "")}{(shape.Atomic ? "a" : "")}{(shape.Gather ? "g" : "")}{(shape.RawLoad ? "raw" : "")} dim={shape.Dimension} mips={shape.MipCount}";
+        var descText = !hasWords ? "nodesc" :
+            $"{words.Format} {words.Width + 1}x{words.Height + 1} type={words.Type} mip={words.BaseLevel}-{words.LastLevel} arr={words.BaseArray} tile={words.TileMode}";
+        _imageReadHit = $"#{index} {image.Class} {shapeText} {descText} read={start:X}+{end - start:X} met={met} selfwrites={(image.Written ? 1 : 0)}";
     }
 
     // Whether the stage samples, loads or atomically updates an image the deferred stores may have written.
@@ -251,6 +307,7 @@ internal sealed partial class RenderRecorder
             var atomicOnly = image.Class == ImageResourceClass.Storage && shape is { AtomicOnly: true };
             if (bytes == ImageBytes.Unknown || _fragmentImageStoresUnresolved || (_fragmentImageAtomicsUnresolved && !atomicOnly))
             {
+                NoteImageReadHit(program, shape, descriptors, index, bytes == ImageBytes.Unknown ? "read-unknown" : "store-unresolved", readStart, readEnd);
                 return true;
             }
 
@@ -258,6 +315,7 @@ internal sealed partial class RenderRecorder
             {
                 if (start < readEnd && readStart < stop && !(writtenAtomically && atomicOnly))
                 {
+                    NoteImageReadHit(program, shape, descriptors, index, $"image {start:X}+{stop - start:X}", readStart, readEnd);
                     return true;
                 }
             }
@@ -266,6 +324,7 @@ internal sealed partial class RenderRecorder
             {
                 if (start < readEnd && readStart < stop)
                 {
+                    NoteImageReadHit(program, shape, descriptors, index, $"buffer {start:X}+{stop - start:X}", readStart, readEnd);
                     return true;
                 }
             }
