@@ -360,7 +360,7 @@ public sealed class BoundedFillDetectorTests
     public void TheReciprocalRemainderCopyIsRecognizedAsTheModuloCopy()
     {
         var program = Decode(ReciprocalRemainderCopy);
-        var copy = BoundedFillDetector.DetectCopy(program);
+        var copy = BoundedFillDetector.DetectCopy(program, 0, reciprocalRemainder: true);
         var reference = BoundedFillDetector.DetectCopy(Decode(DemonsSoulsModuloCopy));
 
         Assert.NotNull(copy);
@@ -387,6 +387,8 @@ public sealed class BoundedFillDetectorTests
     public void TheReciprocalRemainderFormHasItsOwnOffSwitch()
     {
         Assert.Null(BoundedFillDetector.DetectCopy(Decode(ReciprocalRemainderCopy), 0, reciprocalRemainder: false));
+        // Off by default (SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER=1 turns it on).
+        Assert.Null(BoundedFillDetector.DetectCopy(Decode(ReciprocalRemainderCopy)));
         Assert.NotNull(BoundedFillDetector.DetectCopy(Decode(DemonsSoulsModuloCopy), 0, reciprocalRemainder: false));
         Assert.NotNull(BoundedFillDetector.DetectCopy(Decode(DemonsSoulsMaskedCopy), 0, reciprocalRemainder: false));
     }
@@ -408,7 +410,7 @@ public sealed class BoundedFillDetectorTests
     {
         var words = ReciprocalRemainderCopy.ToArray();
         words[Array.IndexOf(words, original)] = replacement;
-        Assert.Null(BoundedFillDetector.DetectCopy(Decode(words)));
+        Assert.Null(BoundedFillDetector.DetectCopy(Decode(words), 0, reciprocalRemainder: true));
     }
 
     [Theory]
@@ -429,7 +431,7 @@ public sealed class BoundedFillDetectorTests
             }
 
             words[at] = replacement;
-            Assert.Null(BoundedFillDetector.DetectCopy(Decode(words)));
+            Assert.Null(BoundedFillDetector.DetectCopy(Decode(words), 0, reciprocalRemainder: true));
         }
     }
 
@@ -440,7 +442,7 @@ public sealed class BoundedFillDetectorTests
         var words = ReciprocalRemainderCopy.ToList();
         words.RemoveRange(words.IndexOf(0x7D86020Cu), 3);
         words[words.IndexOf(0xBF88001Du)] = 0xBF88001Au;
-        Assert.Null(BoundedFillDetector.DetectCopy(Decode([.. words])));
+        Assert.Null(BoundedFillDetector.DetectCopy(Decode([.. words]), 0, reciprocalRemainder: true));
     }
 
     [Fact]
@@ -450,7 +452,7 @@ public sealed class BoundedFillDetectorTests
         var words = ReciprocalRemainderCopy.ToList();
         words.InsertRange(words.Count - 1, [0xE0102000u, 0x80000100u]);
         words[words.IndexOf(0xBF88001Du)] = 0xBF88001Fu;
-        Assert.Null(BoundedFillDetector.DetectCopy(Decode([.. words])));
+        Assert.Null(BoundedFillDetector.DetectCopy(Decode([.. words]), 0, reciprocalRemainder: true));
     }
 
     [Fact]
@@ -458,7 +460,7 @@ public sealed class BoundedFillDetectorTests
     {
         var words = ReciprocalRemainderCopy.ToArray();
         words[Array.IndexOf(words, 0x80010100u)] = 0x80010101u;
-        Assert.Null(BoundedFillDetector.DetectCopy(Decode(words)));
+        Assert.Null(BoundedFillDetector.DetectCopy(Decode(words), 0, reciprocalRemainder: true));
     }
 
     [Fact]
@@ -468,11 +470,11 @@ public sealed class BoundedFillDetectorTests
         // user-data word, so the bound is not a word the executor can read.
         var words = ReciprocalRemainderCopy.ToArray();
         words[Array.IndexOf(words, 0x7DA8006Au)] = 0x7DA8000Cu;
-        Assert.Null(BoundedFillDetector.DetectCopy(Decode(words)));
+        Assert.Null(BoundedFillDetector.DetectCopy(Decode(words), 0, reciprocalRemainder: true));
 
         var masked = DemonsSoulsMaskedCopy.ToArray();
         masked[Array.IndexOf(masked, 0x7DA8006Au)] = 0x7DA8000Cu;
-        Assert.Null(BoundedFillDetector.DetectCopy(Decode(masked)));
+        Assert.Null(BoundedFillDetector.DetectCopy(Decode(masked), 0, reciprocalRemainder: true));
     }
 
     // The expansion MatchReciprocalRemainder accepts, evaluated with a correctly rounded
