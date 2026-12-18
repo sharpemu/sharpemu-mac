@@ -120,6 +120,37 @@ public sealed class DemonsSoulsConvarsTests
         Assert.Equal(original + Line + "\n", Merged(original));
 
     [Theory]
+    [InlineData("// +doIndexBufferCulling=true\n")]
+    [InlineData("+a=1\r\n   //+doIndexBufferCulling=true\r\n")]
+    [InlineData("+a=1 // +doIndexBufferCulling=true\n")]
+    [InlineData("+a=1\r// +doIndexBufferCulling=true\r")]
+    public void ACommentedOutCommandDoesNotCount(string original)
+    {
+        var merged = Merged(original);
+
+        Assert.StartsWith(original, merged, StringComparison.Ordinal);
+        Assert.Contains(Line, merged[original.Length..], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("// a comment\n+doIndexBufferCulling=true\n")]
+    [InlineData("// a comment\r+doIndexBufferCulling=true")]
+    [InlineData("+doIndexBufferCulling=true // +doIndexBufferCulling=false\n")]
+    public void ACommandAfterACommentLineStillCounts(string original) =>
+        Assert.Null(DemonsSoulsConvars.Merge(Encoding.UTF8.GetBytes(original)));
+
+    [Fact]
+    public void InPlaceACommentedOutCommandDoesNotCount()
+    {
+        const string original = "+a=1\n// +doIndexBufferCulling=true, long enough to hold the command\n";
+
+        var merged = Encoding.Latin1.GetString(DemonsSoulsConvars.MergeInPlace(Encoding.Latin1.GetBytes(original))!);
+
+        Assert.Equal(original.Length, merged.Length);
+        Assert.StartsWith("+a=1\n" + Line + "\n//", merged, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData("1", true)]
     [InlineData(" 1 ", true)]
     [InlineData(null, false)]

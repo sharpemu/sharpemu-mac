@@ -68,6 +68,33 @@ public sealed class DemonsSoulsV01005PatchesTests
     }
 
     [Fact]
+    public void AHeldBackV01005ExecutableIsNamedAndAnUnknownOneIsNot()
+    {
+        using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
+        image.WriteOriginal(Build);
+        var applied = TitleDisplayPatches.BuildsFor(TitleId)!;
+        if (applied.Contains(Build))
+        {
+            // Once the build is applied nothing is held back for it.
+            Assert.Null(TitleDisplayPatches.HeldBackMatch(
+                image.Memory, image.Base, TitleId, applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
+            return;
+        }
+
+        Assert.Same(Build, TitleDisplayPatches.HeldBackMatch(
+            image.Memory, image.Base, TitleId, applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
+        Assert.Null(TitleDisplayPatches.HeldBackMatch(
+            image.Memory, image.Base, "PPSA00000", applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
+
+        var site = Build.Sites[0];
+        var bytes = image.Read(site.Offset, Width(site.Slot));
+        bytes[0] ^= 0xFF;
+        image.Write(site.Offset, bytes);
+        Assert.Null(TitleDisplayPatches.HeldBackMatch(
+            image.Memory, image.Base, TitleId, applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
+    }
+
+    [Fact]
     public void AllSitesAt1080pPicksV01005AndRewritesEverySite()
     {
         using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());

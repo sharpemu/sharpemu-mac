@@ -458,6 +458,18 @@ internal static class TitleDisplayPatches
     // build here once that regression is fixed.
     private static readonly Build[] DemonsSoulsBuilds = [DemonsSoulsV01004];
 
+    // Builds whose tables exist and are deliberately not applied (see above): an executable that
+    // is one of these is reported as such, not as an unknown build.
+    private static readonly Build[] DemonsSoulsHeldBackBuilds = [DemonsSoulsV01005];
+
+    /// <summary>The builds of a title that are known and not applied; null for other titles.</summary>
+    internal static IReadOnlyList<Build>? HeldBackBuildsFor(string? titleId) =>
+        titleId switch
+        {
+            "PPSA01342" => DemonsSoulsHeldBackBuilds,
+            _ => null,
+        };
+
     /// <summary>The known builds of a title, in the order they are tried; null for other titles.</summary>
     internal static IReadOnlyList<Build>? BuildsFor(string? titleId) =>
         titleId switch
@@ -541,7 +553,13 @@ internal static class TitleDisplayPatches
 
         if (build is null || patches is null)
         {
-            if (mismatches.Count > 0)
+            if (HeldBackMatch(memory, imageBase, titleId, builds, strategy, width, height, sceneLimit) is { } heldBack)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] {titleId}: display size patch skipped, the executable is build {heldBack.Name}, " +
+                    "whose display sizes are known and held back (not applied yet); the title keeps its own sizes.");
+            }
+            else if (mismatches.Count > 0)
             {
                 Console.Error.WriteLine(
                     $"[LOADER][WARN] {titleId}: display size patch skipped, the executable is none of the known builds " +
@@ -597,6 +615,41 @@ internal static class TitleDisplayPatches
         }
 
         return patches;
+    }
+
+    /// <summary>The held-back build of the title (<see cref="HeldBackBuildsFor"/>) that the executable
+    /// matches whole and that <paramref name="builds"/> does not apply; null when there is none.
+    /// Only names the build for the skip message: nothing is written for it.</summary>
+    internal static Build? HeldBackMatch(
+        IVirtualMemory memory,
+        ulong imageBase,
+        string? titleId,
+        IReadOnlyList<Build> builds,
+        Strategy strategy,
+        uint width,
+        uint height,
+        (uint Width, uint Height)? sceneLimit)
+    {
+        if (HeldBackBuildsFor(titleId) is not { } heldBack)
+        {
+            return null;
+        }
+
+        foreach (var candidate in heldBack)
+        {
+            if (builds.Contains(candidate))
+            {
+                continue;
+            }
+
+            var patches = BuildPatchesFor(candidate, strategy, width, height, sceneLimit);
+            if (patches is { Count: > 0 } && FirstMismatch(memory, imageBase, patches) is null)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
     }
 
     private static ulong? FirstMismatch(IVirtualMemory memory, ulong imageBase, List<GuestBytePatcher.Patch> patches)

@@ -17,9 +17,11 @@ namespace SharpEmu.Core.Loader;
 /// <c>CmdLine:</c> log line lists them; they run when the main loop starts, after the renderer
 /// has registered the convar, whose byte is read every frame). The served copy of that file gets one more line,
 /// <see cref="ConvarCommand"/>, appended in the file's own line ending; nothing is written to disk.
-/// A file that already carries a <c>+doIndexBufferCulling</c> command is left as it is, so a value
-/// put there by hand wins. The only other command-line source, <c>#/savedCmdArgs.txt</c>, is the
-/// debug menu's save file on /hostapp and not read by a retail start-up.</para>
+/// A file that already carries a <c>+doIndexBufferCulling</c> command outside a <c>//</c> comment
+/// is left as it is, so a value put there by hand wins. Only this file is looked at: the other
+/// command-line sources are on /hostapp (<c>#/</c>), which a retail install does not have, namely
+/// <c>#/CommandLineArgs.txt</c>, which the shipped file loads before the appended line, and the
+/// debug menu's save file <c>#/savedCmdArgs.txt</c>.</para>
 /// <para>The served file grows, which <see cref="SharpEmu.HLE.FileSystem.App0FileOverlay"/> allows
 /// for a file served from an archive-mounted /app0 (a .zar) but not for one on disk, which is
 /// served at its own length: there the command takes the place of the file's last comment line
@@ -58,9 +60,11 @@ internal static class DemonsSoulsConvars
         InjectedInPlace,
     }
 
-    // "+doIndexBufferCulling" as a command: '+' and the name, then '=', blank or the end.
+    // "+doIndexBufferCulling" as a command: '+' and the name, then '=', blank or the end, on a
+    // line (the engine splits on CR and LF) with no "//" before it. A commented-out command sets
+    // nothing, so it does not count.
     private static readonly Regex ExistingCommand = new(
-        @"\+" + ConvarName + @"(?=[\s=]|$)",
+        @"(?:^|(?<=[\r\n]))(?:(?!//)[^\r\n])*\+" + ConvarName + @"(?=[\s=]|$)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static bool KeepsCulling(string? switchValue) =>
