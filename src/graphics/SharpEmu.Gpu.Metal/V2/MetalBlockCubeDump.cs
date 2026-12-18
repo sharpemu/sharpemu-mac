@@ -15,6 +15,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 // re-reads each tracked guest range every few seconds and logs when the guest bytes no
 // longer match what was last uploaded, which is what a texture the cache failed to
 // refresh looks like. Debug only.
+// SHARPEMU_METAL_V2_DUMP_IMAGE_MATCH=<GuestFormat>:<W>x<H>[,...] (with the dump directory above) also captures
+// whole uploads of 2D images of those shapes, and the texture of every write-back of one, level by level.
 internal static class MetalBlockCubeDump
 {
     private const int MaxDistinctPerAddress = 6;
@@ -27,6 +29,9 @@ internal static class MetalBlockCubeDump
         "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
     private static readonly nint SelNewBuffer = MetalNative.Selector("newBufferWithLength:options:");
     private static readonly Dictionary<ulong, Tracked> Seen = [];
+    private static readonly Dictionary<ulong, int> Writebacks = [];
+    private static readonly (GuestPixelFormat Format, uint Width, uint Height)[] MatchList = ParseMatches(
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_IMAGE_MATCH"));
     private static bool _watcher;
 
     public delegate bool PeekGuest(ulong address, Span<byte> destination);
@@ -48,8 +53,9 @@ internal static class MetalBlockCubeDump
         IMetalSubmissionContext context, MetalTiler tiler, in ImageDescription description,
         MetalGuestRange source, nint texture, ulong guestBase, ulong pieceSize)
     {
-        if (Directory is null || texture == 0 || description.Resources.Layers < 6 ||
-            description.GuestFormat is not (GuestPixelFormat.Bc6UFloat or GuestPixelFormat.Bc6SFloat) ||
+        var cube = description.Resources.Layers >= 6 &&
+            description.GuestFormat is (GuestPixelFormat.Bc6UFloat or GuestPixelFormat.Bc6SFloat);
+        if (Directory is null || texture == 0 || !(cube || Matches(in description)) ||
             guestBase != 0 || pieceSize != description.Data.Size || !source.IsValid)
         {
             return;
@@ -101,20 +107,21 @@ internal static class MetalBlockCubeDump
         File.WriteAllBytes(Path.Combine(Directory, $"guest-{address:X}-{sequence}.bin"), guest);
         File.WriteAllText(Path.Combine(Directory, $"meta-{address:X}-{sequence}.txt"), shape + "\n");
 
+        var block = description.IsBlock ? 4u : 1u;
         var offsets = new ulong[levels];
         ulong total = 0;
         for (uint level = 0; level < levels; level++)
         {
             offsets[level] = total;
-            total += BlocksWide(width, level) * BlocksHigh(height, level) * 16UL * layers;
+            total += Units(width, level, block) * Units(height, level, block) * description.BytesPerBlock * layers;
         }
 
         var buffer = MetalNative.SendNewBuffer(context.Device, SelNewBuffer, (nuint)total, 0);
         var blit = tiler.BeginBlit(context);
         for (uint level = 0; level < levels; level++)
         {
-            var rowBytes = BlocksWide(width, level) * 16;
-            var imageBytes = rowBytes * BlocksHigh(height, level);
+            var rowBytes = Units(width, level, block) * description.BytesPerBlock;
+            var imageBytes = rowBytes * Units(height, level, block);
             for (uint layer = 0; layer < layers; layer++)
             {
                 MetalNative.SendCopyTextureToBufferOptions(
@@ -140,6 +147,111 @@ internal static class MetalBlockCubeDump
             Console.Error.WriteLine($"[METAL-V2][BC-DUMP] wrote mtl-{address:X}-{sequence}.bin");
         });
     }
+
+    // The texture a write-back of a matched image reads, every level of layer 0, as the texels or blocks Metal holds.
+    public static void CaptureWriteback(IMetalSubmissionContext context, MetalTiler tiler, in ImageDescription description, nint texture)
+    {
+        if (Directory is null || texture == 0 || !Matches(in description))
+        {
+            return;
+        }
+
+        var address = description.Data.Address;
+        int sequence;
+        lock (Writebacks)
+        {
+            Writebacks.TryGetValue(address, out sequence);
+            if (sequence >= 3 || (sequence == 0 && Writebacks.Count >= 48))
+            {
+                return;
+            }
+
+            Writebacks[address] = sequence + 1;
+        }
+
+        // The texture may hold fewer levels than the guest image (a view or a trimmed chain): copy only those it has.
+        var levels = Math.Min(description.Resources.Levels, (uint)MetalV2Native.SendValue(texture, MetalNative.Selector("mipmapLevelCount")));
+        var width = description.Extent.Width;
+        var height = description.Extent.Height;
+        var block = description.IsBlock ? 4u : 1u;
+        var offsets = new ulong[levels];
+        ulong total = 0;
+        for (uint level = 0; level < levels; level++)
+        {
+            offsets[level] = total;
+            total += Units(width, level, block) * Units(height, level, block) * description.BytesPerBlock;
+        }
+
+        System.IO.Directory.CreateDirectory(Directory);
+        var name = $"wb-{address:X}-{sequence}";
+        File.WriteAllText(Path.Combine(Directory, name + ".txt"), string.Create(CultureInfo.InvariantCulture,
+            $"address=0x{address:X} format={description.GuestFormat} tile={description.TileMode} extent={width}x{height} " +
+            $"levels={levels} bytesPerBlock={description.BytesPerBlock} serial={context.SubmissionSerial}\n"));
+        var buffer = MetalNative.SendNewBuffer(context.Device, SelNewBuffer, (nuint)total, 0);
+        var blit = tiler.BeginBlit(context);
+        for (uint level = 0; level < levels; level++)
+        {
+            var rowBytes = Units(width, level, block) * description.BytesPerBlock;
+            MetalNative.SendCopyTextureToBufferOptions(
+                blit, SelCopy, texture, 0, level, default,
+                new MtlSize { Width = Math.Max(width >> (int)level, 1), Height = Math.Max(height >> (int)level, 1), Depth = 1 },
+                buffer, (nuint)offsets[level], (nuint)rowBytes, (nuint)(rowBytes * Units(height, level, block)), 0);
+        }
+
+        MetalTiler.EndEncoding(context, blit);
+        var serial = context.SubmissionSerial;
+        var directory = Directory;
+        Console.Error.WriteLine($"[METAL-V2][BC-DUMP] write-back {name} format={description.GuestFormat} {width}x{height} serial={serial}");
+        _ = Task.Run(() =>
+        {
+            while (context.CompletedSerial < serial)
+            {
+                Thread.Sleep(20);
+            }
+
+            var bytes = new byte[total];
+            Marshal.Copy(MetalNative.Send(buffer, SelContents), bytes, 0, bytes.Length);
+            File.WriteAllBytes(Path.Combine(directory, name + ".bin"), bytes);
+        });
+    }
+
+    private static bool Matches(in ImageDescription description)
+    {
+        foreach (var (format, width, height) in MatchList)
+        {
+            if (description.GuestFormat == format && description.Extent.Width == width &&
+                description.Extent.Height == height && !description.IsVolume)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static (GuestPixelFormat, uint, uint)[] ParseMatches(string? text)
+    {
+        List<(GuestPixelFormat, uint, uint)> result = [];
+        foreach (var item in (text ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var parts = item.Split(':');
+            var size = parts.Length == 2 ? parts[1].Split('x') : [];
+            if (size.Length == 2 && Enum.TryParse<GuestPixelFormat>(parts[0], true, out var format) &&
+                uint.TryParse(size[0], CultureInfo.InvariantCulture, out var width) &&
+                uint.TryParse(size[1], CultureInfo.InvariantCulture, out var height))
+            {
+                result.Add((format, width, height));
+            }
+            else
+            {
+                Console.Error.WriteLine($"[METAL-V2][BC-DUMP] SHARPEMU_METAL_V2_DUMP_IMAGE_MATCH entry '{item}' is not <GuestFormat>:<W>x<H>; ignored.");
+            }
+        }
+
+        return [.. result];
+    }
+
+    private static ulong Units(uint extent, uint level, uint block) => (Math.Max(extent >> (int)level, 1) + block - 1) / block;
 
     private static void StartWatcher()
     {
@@ -197,7 +309,4 @@ internal static class MetalBlockCubeDump
         return hash;
     }
 
-    private static ulong BlocksWide(uint width, uint level) => (Math.Max(width >> (int)level, 1) + 3) / 4;
-
-    private static ulong BlocksHigh(uint height, uint level) => (Math.Max(height >> (int)level, 1) + 3) / 4;
 }

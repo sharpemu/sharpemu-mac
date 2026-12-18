@@ -234,6 +234,7 @@ line. See [Metal backend](metal-backend.md#pssr-super-resolution).
 | `SHARPEMU_PROFILE_RENDER=1` | Per-phase timing of the draw translation path on the GPU worker, reported at each flip. |
 | `SHARPEMU_METAL_V2_DUMP_TARGETS=<dir>` | Writes each render pass's color target and each presented frame as PNG. Waits for the GPU after each dump. `1` writes to `metal-targets` under the logs folder. |
 | `SHARPEMU_METAL_V2_DUMP_MAX=<n>` | Maximum dumps. Default 240. |
+| `SHARPEMU_METAL_V2_DUMP_BC_UPLOAD=<dir>`, `SHARPEMU_METAL_V2_DUMP_IMAGE_MATCH=<GuestFormat>:<W>x<H>[,...]` | Diagnostic. Writes the guest bytes and the Metal texture of whole uploads of BC6H cube images, and with the match list also of 2D images of those shapes, plus the texture each write-back of a matched image reads (`wb-<address>-<n>.bin`, every level of layer 0). `1` writes to `metal-bc-uploads` under the logs folder. |
 | `SHARPEMU_METAL_V2_DUMP_EVERY=<n>` | Dump one frame's targets every `n` flips. |
 | `SHARPEMU_METAL_V2_DUMP_AFTER_SECONDS=<n>`, `SHARPEMU_METAL_V2_DUMP_AFTER_FLIPS=<n>` | Hold dumps back until the game has run that long, or flipped that many times. |
 | `SHARPEMU_MSL_HALF_BRANCH_REPORT=1` | Prints, for each forward `S_CBRANCH_EXECZ` of a wave64 compute program, whether each half may take it alone and the first reason it may not (`[MSL][HALF-BRANCH]`). Works with the shader corpus replay. |
