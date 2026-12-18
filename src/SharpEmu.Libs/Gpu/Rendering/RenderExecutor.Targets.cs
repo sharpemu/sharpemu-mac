@@ -352,7 +352,8 @@ public sealed partial class RenderExecutor
         return first.Description.Equals(second.Description) && first.View == second.View && first.Role == second.Role &&
             first.TraceTextureMetadataAddress == second.TraceTextureMetadataAddress &&
             string.Equals(first.TraceTextureDescriptor, second.TraceTextureDescriptor, StringComparison.Ordinal) &&
-            first.TraceMetadataCompress == second.TraceMetadataCompress && first.TraceWriteCompress == second.TraceWriteCompress;
+            first.TraceMetadataCompress == second.TraceMetadataCompress && first.TraceWriteCompress == second.TraceWriteCompress &&
+            first.PlacedLevel == second.PlacedLevel && first.PlacedLayer == second.PlacedLayer;
     }
 
     private bool VertexStageWritesMemory(RegisterBanks banks, ref DrawState state)

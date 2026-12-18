@@ -993,6 +993,114 @@ public sealed unsafe partial class MetalImageAliasTests(ITestOutputHelper output
         Assert.Equal(0, rig.Cache.AliasCounters.Kept);
     }
 
+    // A colour target's description is the array prefix through CB_COLOR_VIEW.SLICE_MAX and its
+    // view starts at SLICE_START, so a G-buffer of one four-layer array binds as targets of one,
+    // two, three and four layers viewing layers 0 to 3 (Demon's Souls). Found at layer 0 of the
+    // cached array, the two- and three-layer prefixes keep their own layer: bound at layer 0 they
+    // drew over the first target and left layers 1 and 2 unwritten.
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    public void APrefixTargetOfACachedArrayKeepsItsViewLayer(uint layer)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var array = rig.Acquire(Rig.ArrayRequest(ImageAddress, LargeSide, 4, ImageRole.ColorTarget));
+
+        var request = PrefixTarget(ImageAddress, layer + 1, layer);
+        var identifier = rig.Cache.FindImage(ref request);
+        rig.Cache.AcquireColorTargetView(identifier, request);
+
+        Assert.Equal(array, identifier);
+        Assert.Equal(layer, request.View.BaseLayer);
+        Assert.Equal(1u, request.View.LayerCount);
+        Assert.Equal(1, rig.Cache.ImageCount);
+        Assert.Equal(0, rig.Cache.TakeViewsPastContainer());
+    }
+
+    // A prefix that starts inside the cached array counts its view from where it starts there.
+    [Fact]
+    public void APrefixStartingInsideACachedArrayAddsItsViewLayer()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var array = rig.Acquire(Rig.ArrayRequest(ImageAddress, LargeSide, 4, ImageRole.ColorTarget));
+
+        var request = PrefixTarget(ImageAddress + LargeSize, 2, 1);
+        var identifier = rig.Cache.FindImage(ref request);
+
+        Assert.Equal(array, identifier);
+        Assert.Equal(2u, request.View.BaseLayer);
+        Assert.Equal(1, rig.Cache.ImageCount);
+    }
+
+    // Which other image shares the target's first page, and in which order the two were made, must
+    // not decide the layer. Before the fix the overlap search lost the layer when a later candidate
+    // only kept the chosen image, and set it to the prefix's start otherwise: one order drew into
+    // the right layer by accident and the other into layer 0.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APrefixTargetKeepsItsLayerWhateverElseSharesItsPages(bool aliasFirst)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var aliasRequest = Rig.Request(ImageAddress, SmallSide, ImageRole.ColorTarget);
+        var arrayRequest = Rig.ArrayRequest(ImageAddress, LargeSide, 4, ImageRole.ColorTarget);
+        ResourceSlotIdentifier array;
+        if (aliasFirst)
+        {
+            _ = rig.Acquire(aliasRequest);
+            array = rig.Acquire(arrayRequest);
+        }
+        else
+        {
+            array = rig.Acquire(arrayRequest);
+            _ = rig.Acquire(aliasRequest);
+        }
+
+        Assert.Equal(2, rig.Cache.ImageCount);
+        var request = PrefixTarget(ImageAddress, 3, 2);
+        var identifier = rig.Cache.FindImage(ref request);
+
+        Assert.Equal(array, identifier);
+        Assert.Equal(2u, request.View.BaseLayer);
+    }
+
+    // A recorded attachment is looked up again when its image is gone before the pass begins
+    // (MetalRenderHost.AcquireColorAttachment) with the request its first lookup placed: the
+    // placement comes out first, so the layer is the same and never counted twice.
+    [Fact]
+    public void ARequestLookedUpAgainKeepsItsPlacedLayer()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var array = rig.Acquire(Rig.ArrayRequest(ImageAddress, LargeSide, 4, ImageRole.Texture));
+
+        var request = Rig.Request(ImageAddress + 2 * LargeSize, LargeSide, ImageRole.ColorTarget);
+        Assert.Equal(array, rig.Cache.FindImage(ref request));
+        Assert.Equal(2u, request.View.BaseLayer);
+        Assert.Equal(2u, request.PlacedLayer);
+
+        Assert.Equal(array, rig.Cache.FindImage(ref request));
+        Assert.Equal(2u, request.View.BaseLayer);
+        Assert.Equal(2u, request.PlacedLayer);
+
+        var prefix = PrefixTarget(ImageAddress + LargeSize, 2, 1);
+        Assert.Equal(array, rig.Cache.FindImage(ref prefix));
+        Assert.Equal(array, rig.Cache.FindImage(ref prefix));
+        Assert.Equal(2u, prefix.View.BaseLayer);
+        Assert.Equal(0, rig.Cache.TakeViewsBelowPlacement());
+    }
+
+    // A linear RGBA8 colour target over the first `layers` layers at `address`, viewing `viewLayer`.
+    private static ImageRequest PrefixTarget(ulong address, uint layers, uint viewLayer)
+    {
+        var request = Rig.ArrayRequest(address, LargeSide, layers, ImageRole.ColorTarget);
+        request.View = request.View with { Type = GpuImageViewType.Type2D, BaseLayer = viewLayer, LayerCount = 1 };
+        return request;
+    }
+
     // The array requested over a GPU-written 2D surface of its first layer replaces it: the
     // surface goes back to guest memory and the array, uploaded from there, serves it as a
     // view from then on, instead of the pair being kept as aliases of each other.

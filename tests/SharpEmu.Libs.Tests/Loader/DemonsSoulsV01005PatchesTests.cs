@@ -27,10 +27,15 @@ public sealed class DemonsSoulsV01005PatchesTests
     [Fact]
     public void TheBuildsAreTriedInOrderAndNoV01005SitesOverlap()
     {
-        // v01.005 is not applied yet (it leaves the character model unlit); see DemonsSoulsBuilds.
+        // v01.005 is applied for the all-sites rewrite; its mode profile is held back (the scene
+        // comes out black), so the applied build carries none. See DemonsSoulsBuilds.
         var builds = TitleDisplayPatches.BuildsFor(TitleId)!;
-        Assert.Equal(new[] { "v01.004.000" }, builds.Select(build => build.Name));
+        Assert.Equal(new[] { "v01.004.000", "v01.005.000" }, builds.Select(build => build.Name));
         Assert.Same(TitleDisplayPatches.DemonsSoulsV01004, builds[0]);
+        Assert.Same(Build.Sites, builds[1].Sites);
+        Assert.Same(Build.ImageScaleSites, builds[1].ImageScaleSites);
+        Assert.Null(builds[1].Modes);
+        Assert.NotNull(Build.Modes);
         Assert.Equal("v01.005.000", Build.Name);
         Assert.Null(TitleDisplayPatches.BuildsFor("PPSA00000"));
 
@@ -55,43 +60,48 @@ public sealed class DemonsSoulsV01005PatchesTests
     }
 
     [Fact]
-    public void TheDefaultApplyLeavesAV01005ExecutableUntouched()
+    public void TheDefaultApplyRewritesAV01005ExecutableAndLeavesItUntouchedInDisplayMode()
     {
         using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
         image.WriteOriginal(Build);
-        var before = Build.Sites.Select(site => image.Read(site.Offset, Width(site.Slot))).ToArray();
+        var before = image.Read(0, (int)Build.Sites.Select(site => site.Offset).Max() + 8);
 
-        WithStrategy(null, () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
+        // The mode profile is held back: nothing of it is written, anywhere in the image.
         WithStrategy("mode", () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
+        Assert.Equal(before, image.Read(0, before.Length));
 
-        Assert.Equal(before, Build.Sites.Select(site => image.Read(site.Offset, Width(site.Slot))).ToArray());
+        WithStrategy(null, () => Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080)));
+        foreach (var site in Build.Sites)
+        {
+            Assert.Equal(Encode(site, 1920, 1080), image.Read(site.Offset, Width(site.Slot)));
+        }
     }
 
     [Fact]
-    public void AHeldBackV01005ExecutableIsNamedAndAnUnknownOneIsNot()
+    public void AHeldBackV01005ModeProfileIsNamedAndAnAppliedOrUnknownBuildIsNot()
     {
         using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
         image.WriteOriginal(Build);
         var applied = TitleDisplayPatches.BuildsFor(TitleId)!;
-        if (applied.Contains(Build))
-        {
-            // Once the build is applied nothing is held back for it.
-            Assert.Null(TitleDisplayPatches.HeldBackMatch(
-                image.Memory, image.Base, TitleId, applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
-            return;
-        }
+        const TitleDisplayPatches.Strategy Mode = TitleDisplayPatches.Strategy.DisplayMode;
 
+        Assert.Same(Build, TitleDisplayPatches.HeldBackMatch(image.Memory, image.Base, TitleId, applied, Mode, 1920, 1080, null));
+
+        // The all-sites rewrite is applied, so nothing is held back for it; with only v01.004
+        // applied the same executable is a held-back build under either strategy.
+        Assert.Null(TitleDisplayPatches.HeldBackMatch(
+            image.Memory, image.Base, TitleId, applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
+        TitleDisplayPatches.Build[] onlyV01004 = [TitleDisplayPatches.DemonsSoulsV01004];
         Assert.Same(Build, TitleDisplayPatches.HeldBackMatch(
-            image.Memory, image.Base, TitleId, applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
-        Assert.Null(TitleDisplayPatches.HeldBackMatch(
-            image.Memory, image.Base, "PPSA00000", applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
+            image.Memory, image.Base, TitleId, onlyV01004, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
+        Assert.Null(TitleDisplayPatches.HeldBackMatch(image.Memory, image.Base, TitleId, Builds, Mode, 1920, 1080, null));
+        Assert.Null(TitleDisplayPatches.HeldBackMatch(image.Memory, image.Base, "PPSA00000", applied, Mode, 1920, 1080, null));
 
-        var site = Build.Sites[0];
-        var bytes = image.Read(site.Offset, Width(site.Slot));
+        var offset = Build.Modes!.DefaultModeSites[0];
+        var bytes = image.Read(offset, 1);
         bytes[0] ^= 0xFF;
-        image.Write(site.Offset, bytes);
-        Assert.Null(TitleDisplayPatches.HeldBackMatch(
-            image.Memory, image.Base, TitleId, applied, TitleDisplayPatches.Strategy.AllSites, 1920, 1080, null));
+        image.Write(offset, bytes);
+        Assert.Null(TitleDisplayPatches.HeldBackMatch(image.Memory, image.Base, TitleId, applied, Mode, 1920, 1080, null));
     }
 
     [Fact]
