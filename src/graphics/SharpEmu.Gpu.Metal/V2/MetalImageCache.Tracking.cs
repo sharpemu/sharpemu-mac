@@ -2868,9 +2868,13 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
+        // The clear state is kept per slice of the target's own surface, whose metadata this is (the guest's fills and
+        // RegisterDccMetadata number it so, as FindImage's metadataBaseLayer does): a target that starts partway into
+        // a cached array views a layer of that array, its placement on top of its own layer.
         var view = request.View;
+        var first = request.SurfaceBaseLayer;
         var metadataAddress = request.Description.Metadata.Range.Address;
-        if (!IsMetadataCleared(metadataAddress, view.BaseLayer, out var metadataValue) ||
+        if (!IsMetadataCleared(metadataAddress, first, out var metadataValue) ||
             !TryDecodeDccClear(
                 (byte)metadataValue,
                 resolution.MetadataClearSupported,
@@ -2883,7 +2887,7 @@ internal sealed partial class MetalImageCache
 
         for (var layer = 1u; layer < view.LayerCount; layer++)
         {
-            if (!IsMetadataCleared(metadataAddress, view.BaseLayer + layer))
+            if (!IsMetadataCleared(metadataAddress, first + layer))
             {
                 return false;
             }
@@ -2892,7 +2896,7 @@ internal sealed partial class MetalImageCache
         // Consume only after every layer of the view can be materialized together.
         for (var layer = 0u; layer < view.LayerCount; layer++)
         {
-            _ = SetMetadataSlice(metadataAddress, view.BaseLayer + layer, false);
+            _ = SetMetadataSlice(metadataAddress, first + layer, false);
         }
 
         return true;

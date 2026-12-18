@@ -85,6 +85,9 @@ public sealed class SurfaceMetadata
 
     // HTile: what generating the words of the stale slices needs, as of the last bind that rendered to them.
     public ResourceSlotIdentifier StaleImage;
+    // The StaleImage layer that holds slice 0 of these words: non-zero when the surface starts partway into a larger
+    // cached array, whose layers the words' slices then follow from there.
+    public uint StaleImageLayer;
     public ulong StaleSliceSize;
     public ulong StaleRangeSize;
     public float StaleDepthClear;
