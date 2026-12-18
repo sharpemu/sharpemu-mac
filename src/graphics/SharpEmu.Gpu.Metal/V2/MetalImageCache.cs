@@ -468,8 +468,9 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var baseLayer = (ulong)view.BaseLayer + layer;
         if (baseLevel >= container.Resources.Levels || baseLayer >= container.Resources.Layers)
         {
-            // The description fits the image (ImageDescription.FindMatchingArraySlice), so a view past its end
-            // already lay outside the request's own description. Counted and warned; the texture view clamps it.
+            // The description fits the image (ImageDescription.FindMatchingArraySlice) and the view was validated
+            // against the description, so this is not expected to happen. Counted (views_past_container in the
+            // CHURN line) and warned; nothing clamps the view, so the bind that uses it fails loudly.
             Interlocked.Increment(ref _viewsPastContainer);
             MetalV2Diagnostics.WarnOnce(
                 $"view-past-container:{container.PixelFormat}:{container.Extent.Width}x{container.Extent.Height}",
