@@ -1,0 +1,362 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Acm;
+
+namespace SharpEmu.Libs.Tests.Audio;
+
+/// <summary>One contiguous guest range backed by a byte array, with a bump allocator for job structures.</summary>
+internal sealed class AcmArrayMemory : ICpuMemory
+{
+    private readonly ulong _base;
+    private ulong _next;
+
+    public AcmArrayMemory(ulong baseAddress, int size)
+    {
+        _base = baseAddress;
+        _next = baseAddress;
+        Storage = new byte[size];
+    }
+
+    public byte[] Storage { get; }
+
+    public ulong Allocate(int size)
+    {
+        var address = _next;
+        _next += (ulong)((size + 0xFF) & ~0xFF);
+        if (_next - _base > (ulong)Storage.Length)
+        {
+            throw new InvalidOperationException("The job does not fit its memory.");
+        }
+
+        return address;
+    }
+
+    public bool TryRead(ulong virtualAddress, Span<byte> destination)
+    {
+        if (!TryResolve(virtualAddress, destination.Length, out var offset))
+        {
+            return false;
+        }
+
+        Storage.AsSpan(offset, destination.Length).CopyTo(destination);
+        return true;
+    }
+
+    public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
+    {
+        if (!TryResolve(virtualAddress, source.Length, out var offset))
+        {
+            return false;
+        }
+
+        source.CopyTo(Storage.AsSpan(offset, source.Length));
+        return true;
+    }
+
+    public bool CanRead(ulong address, ulong size) =>
+        size != 0 && size <= int.MaxValue && TryResolve(address, (int)size, out _);
+
+    private bool TryResolve(ulong virtualAddress, int length, out int offset)
+    {
+        offset = 0;
+        if (virtualAddress < _base || length < 0 || virtualAddress - _base > (ulong)(Storage.Length - length))
+        {
+            return false;
+        }
+
+        offset = (int)(virtualAddress - _base);
+        return true;
+    }
+}
+
+/// <summary>The shape of one output of a shared-input convolution reverb job.</summary>
+internal sealed record AcmReverbOutputSpec(
+    int ImpulseChannels,
+    int Partitions,
+    uint Format,
+    float Gain = 1f,
+    bool GainTable = false,
+    bool PartitionSizes = false,
+    float[]? FixedPartitionGains = null,
+    int NonFinitePartition = -1);
+
+/// <summary>
+/// Builds a sceAcm_ConvReverb_SharedInput job in guest memory, deterministic for a seed, and runs it block by
+/// block: the same seed builds byte-identical memory, so two implementations can be compared on twin memories.
+/// </summary>
+internal sealed class AcmReverbJob
+{
+    private const ulong Base = 0x2_0000_0000;
+    private readonly System.Random _random;
+    private readonly ulong[] _inputBlocks;
+    private readonly ulong _inputDescriptor;
+    private readonly ulong _impulseDescriptors;
+    private readonly ulong _outputDescriptors;
+    private readonly ulong _gains;
+    private readonly ulong _stack;
+    private readonly int _outputCount;
+
+    public AcmReverbJob(
+        int seed,
+        int blockSize,
+        int partitions,
+        int channels,
+        uint format,
+        IReadOnlyList<AcmReverbOutputSpec> outputs,
+        bool outputGains = true)
+    {
+        _random = new System.Random(seed);
+        BlockSize = blockSize;
+        _outputCount = outputs.Count;
+        var binBytes = AcmConvolution.BinBytes(format);
+        var bytes = 0L;
+        bytes += (long)channels * ((partitions * blockSize * binBytes) + (blockSize * 4) + 0x400);
+        foreach (var output in outputs)
+        {
+            var outputChannels = Math.Max(channels, output.ImpulseChannels);
+            bytes += (long)output.ImpulseChannels *
+                ((output.Partitions * blockSize * AcmConvolution.BinBytes(output.Format)) + (output.Partitions * 4) + 0x400);
+            bytes += (long)outputChannels * ((blockSize * 8) + 0x400) + 0x1000;
+        }
+
+        Memory = new AcmArrayMemory(Base, (int)Math.Min(int.MaxValue - 64, bytes + 0x10000));
+
+        // Input: history spectra start as stale memory, as a title's ring does.
+        var historyChannels = Memory.Allocate(channels * 8);
+        var inputBlocks = Memory.Allocate(channels * 8);
+        _inputBlocks = new ulong[channels];
+        for (var channel = 0; channel < channels; channel++)
+        {
+            var history = Memory.Allocate(partitions * blockSize * binBytes);
+            FillSpectrum(history, partitions * blockSize, format, -1);
+            var entry = Memory.Allocate(16);
+            WriteUInt64(entry, history);
+            WriteUInt64(historyChannels + (ulong)(channel * 8), entry);
+            _inputBlocks[channel] = Memory.Allocate(blockSize * 4);
+            WriteUInt64(inputBlocks + (ulong)(channel * 8), _inputBlocks[channel]);
+        }
+
+        _inputDescriptor = Memory.Allocate(0x28);
+        WriteUInt32(_inputDescriptor, (uint)blockSize);
+        WriteUInt32(_inputDescriptor + 4, (uint)partitions);
+        WriteUInt32(_inputDescriptor + 8, (uint)channels);
+        WriteUInt32(_inputDescriptor + 12, format);
+        WriteUInt64(_inputDescriptor + 0x18, historyChannels);
+        WriteUInt64(_inputDescriptor + 0x20, inputBlocks);
+
+        _impulseDescriptors = Memory.Allocate(outputs.Count * 8);
+        _outputDescriptors = Memory.Allocate(outputs.Count * 8);
+        _gains = outputGains ? Memory.Allocate(outputs.Count * 4) : 0;
+        for (var index = 0; index < outputs.Count; index++)
+        {
+            var spec = outputs[index];
+            var impulseBinBytes = AcmConvolution.BinBytes(spec.Format);
+            var impulseEntries = Memory.Allocate(spec.ImpulseChannels * 8);
+            for (var channel = 0; channel < spec.ImpulseChannels; channel++)
+            {
+                var sizes = new int[spec.Partitions];
+                for (var partition = 0; partition < spec.Partitions; partition++)
+                {
+                    sizes[partition] = !spec.PartitionSizes
+                        ? blockSize
+                        : _random.Next(4) switch
+                        {
+                            0 => 0,
+                            1 => blockSize,
+                            _ => _random.Next(1, blockSize + 1),
+                        };
+                }
+
+                var total = sizes.Sum();
+                var spectra = Memory.Allocate(Math.Max(1, total * impulseBinBytes));
+                FillSpectrum(spectra, total, spec.Format, 0);
+                if (spec.NonFinitePartition >= 0 && spec.NonFinitePartition < spec.Partitions &&
+                    sizes[spec.NonFinitePartition] > 0)
+                {
+                    var bin = sizes.Take(spec.NonFinitePartition).Sum() + _random.Next(sizes[spec.NonFinitePartition]);
+                    var value = (_random.Next(3)) switch
+                    {
+                        0 => float.NaN,
+                        1 => float.PositiveInfinity,
+                        _ => float.NegativeInfinity,
+                    };
+                    var address = spectra + (ulong)(bin * impulseBinBytes) + (ulong)(_random.Next(2) * impulseBinBytes / 2);
+                    if (spec.Format == AcmConvolution.FormatFloat)
+                    {
+                        WriteUInt32(address, BitConverter.SingleToUInt32Bits(value));
+                    }
+                    else
+                    {
+                        var half = new byte[2];
+                        BinaryPrimitives.WriteHalfLittleEndian(half, (Half)value);
+                        Write(address, half);
+                    }
+                }
+
+                var entry = Memory.Allocate(16);
+                WriteUInt64(entry, spectra);
+                if (spec.PartitionSizes)
+                {
+                    var records = Memory.Allocate(spec.Partitions * 4);
+                    for (var partition = 0; partition < spec.Partitions; partition++)
+                    {
+                        var partitionBytes = (ushort)(sizes[partition] * impulseBinBytes);
+                        WriteUInt16(records + (ulong)(partition * 4), partitionBytes);
+                        WriteUInt16(records + (ulong)(partition * 4) + 2, partitionBytes);
+                    }
+
+                    WriteUInt64(entry + 8, records);
+                }
+
+                WriteUInt64(impulseEntries + (ulong)(channel * 8), entry);
+            }
+
+            var impulseDescriptor = Memory.Allocate(0x20);
+            WriteUInt32(impulseDescriptor, (uint)blockSize);
+            WriteUInt32(impulseDescriptor + 4, (uint)spec.Partitions);
+            WriteUInt32(impulseDescriptor + 8, (uint)spec.ImpulseChannels);
+            WriteUInt32(impulseDescriptor + 12, spec.Format);
+            if (spec.GainTable || spec.FixedPartitionGains is not null)
+            {
+                var table = Memory.Allocate(spec.Partitions * 4);
+                for (var partition = 0; partition < spec.Partitions; partition++)
+                {
+                    var gain = spec.FixedPartitionGains is { } fixedGains
+                        ? fixedGains[partition % fixedGains.Length]
+                        : _random.Next(6) switch
+                        {
+                            0 => 0f,
+                            1 => 1f,
+                            _ => (float)_random.NextDouble() * 2,
+                        };
+                    WriteUInt32(table + (ulong)(partition * 4), BitConverter.SingleToUInt32Bits(gain));
+                }
+
+                WriteUInt64(impulseDescriptor + 0x10, table);
+            }
+
+            WriteUInt64(impulseDescriptor + 0x18, impulseEntries);
+            WriteUInt64(_impulseDescriptors + (ulong)(index * 8), impulseDescriptor);
+
+            var outputChannels = Math.Max(channels, spec.ImpulseChannels);
+            var tails = Memory.Allocate(outputChannels * 8);
+            var outputBlocks = Memory.Allocate(outputChannels * 8);
+            for (var channel = 0; channel < outputChannels; channel++)
+            {
+                var tail = Memory.Allocate(blockSize * 4);
+                for (var i = 0; i < blockSize; i++)
+                {
+                    WriteUInt32(tail + (ulong)(i * 4), BitConverter.SingleToUInt32Bits(NextSample()));
+                }
+
+                WriteUInt64(tails + (ulong)(channel * 8), tail);
+                WriteUInt64(outputBlocks + (ulong)(channel * 8), Memory.Allocate(blockSize * 4));
+            }
+
+            var outputDescriptor = Memory.Allocate(0x18);
+            WriteUInt32(outputDescriptor, (uint)blockSize);
+            WriteUInt32(outputDescriptor + 4, (uint)outputChannels);
+            WriteUInt64(outputDescriptor + 8, tails);
+            WriteUInt64(outputDescriptor + 0x10, outputBlocks);
+            WriteUInt64(_outputDescriptors + (ulong)(index * 8), outputDescriptor);
+            if (_gains != 0)
+            {
+                WriteUInt32(_gains + (ulong)(index * 4), BitConverter.SingleToUInt32Bits(spec.Gain));
+            }
+        }
+
+        _stack = Memory.Allocate(0x40);
+        WriteUInt64(_stack + 8, _outputDescriptors);
+        Context = new CpuContext(Memory, Generation.Gen5);
+    }
+
+    public AcmArrayMemory Memory { get; }
+
+    public CpuContext Context { get; }
+
+    public int BlockSize { get; }
+
+    /// <summary>Writes the next block of each input channel; a NaN or infinity now and then when asked.</summary>
+    public void NextInput(bool nonFinite = false)
+    {
+        foreach (var block in _inputBlocks)
+        {
+            for (var i = 0; i < BlockSize; i++)
+            {
+                var sample = nonFinite && _random.Next(BlockSize * 2) == 0 ? float.NaN : NextSample();
+                WriteUInt32(block + (ulong)(i * 4), BitConverter.SingleToUInt32Bits(sample));
+            }
+        }
+    }
+
+    /// <summary>Runs one block through the export, or through the given implementation.</summary>
+    public int Run(Func<CpuContext, int>? export = null)
+    {
+        Context[CpuRegister.Rdi] = 0;
+        Context[CpuRegister.Rsi] = 1;
+        Context[CpuRegister.Rdx] = _inputDescriptor;
+        Context[CpuRegister.Rcx] = (ulong)_outputCount;
+        Context[CpuRegister.R8] = _impulseDescriptors;
+        Context[CpuRegister.R9] = _gains;
+        Context[CpuRegister.Rsp] = _stack;
+        return (export ?? AcmExports.AcmConvReverbSharedInput)(Context);
+    }
+
+    private float NextSample() => (float)((_random.NextDouble() * 2) - 1);
+
+    private void FillSpectrum(ulong address, int bins, uint format, int seedShift)
+    {
+        var values = new float[bins * 2];
+        for (var i = 0; i < values.Length; i++)
+        {
+            values[i] = (float)((_random.NextDouble() * 2) - 1) * (seedShift < 0 ? 8 : 0.05f);
+        }
+
+        if (format == AcmConvolution.FormatFloat)
+        {
+            Write(address, MemoryMarshal.AsBytes(values.AsSpan()).ToArray());
+            return;
+        }
+
+        var halves = new Half[values.Length];
+        for (var i = 0; i < values.Length; i++)
+        {
+            halves[i] = (Half)values[i];
+        }
+
+        Write(address, MemoryMarshal.AsBytes(halves.AsSpan()).ToArray());
+    }
+
+    private void Write(ulong address, byte[] bytes)
+    {
+        if (!Memory.TryWrite(address, bytes))
+        {
+            throw new InvalidOperationException("Job write outside its memory.");
+        }
+    }
+
+    private void WriteUInt16(ulong address, ushort value)
+    {
+        var bytes = new byte[2];
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes, value);
+        Write(address, bytes);
+    }
+
+    private void WriteUInt32(ulong address, uint value)
+    {
+        var bytes = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes, value);
+        Write(address, bytes);
+    }
+
+    private void WriteUInt64(ulong address, ulong value)
+    {
+        var bytes = new byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes, value);
+        Write(address, bytes);
+    }
+}
