@@ -97,6 +97,12 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     internal Action<bool>? ReplayProbe { get; set; }
 
+    /// <summary>
+    /// Tests: runs as a preparation opens (BeginPreparation), before anything of it, as work done between the engine's
+    /// replay comparisons (RenderRecorder.IsReplayCandidate, before the preparation) and the host's own check would.
+    /// </summary>
+    internal Action? PreparationProbe { get; set; }
+
     // Moves when a command-thread item ends (MetalRenderHost.CommandThread.cs); see CurrentItemSequence.
     private long _replayItemSequence;
 
@@ -891,6 +897,7 @@ internal sealed partial class MetalRenderHost
 
     public bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
     {
+        using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawReplayHost);
         var capture = _drawReplay;
         if (!DrawReplayEnabled)
         {

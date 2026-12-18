@@ -207,11 +207,13 @@ internal sealed partial class MetalRenderHost
 
     public IResourcePreparation BeginPreparation()
     {
+        using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawPreparationBegin);
         if (_preparation is not null)
         {
             throw Fatal("A Metal resource preparation is already open.");
         }
 
+        PreparationProbe?.Invoke();
         // Acquire the decoded frame before any stage selects its movie planes.
         PumpHostMovieFrame();
 
@@ -260,6 +262,7 @@ internal sealed partial class MetalRenderHost
 
     private void EndPreparation()
     {
+        using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawPreparationEnd);
         // A draw that acquired its attachments and then never began its pass leaves no
         // upload waiting past its own preparation.
         _imageCache.DrainDeferredRefreshes();

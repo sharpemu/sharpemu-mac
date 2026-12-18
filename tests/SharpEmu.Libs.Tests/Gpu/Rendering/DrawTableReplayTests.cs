@@ -48,12 +48,16 @@ public sealed class DrawTableReplayTests : IDisposable
     private static readonly ShaderProgramInfo Pixel = TableProgram(ShaderStageKind.Pixel, 0x7AB1_E002, table: false);
 
     // Each draw gets programs resolved anew (the shader-program stamp moves) with a table array of its own.
-    private void Draw(uint[] table, ShaderProgramInfo? vertex = null, long step = 1, uint[][]? writtenBuffers = null)
+    private void Draw(uint[] table, ShaderProgramInfo? vertex = null, long step = 1, uint[][]? writtenBuffers = null,
+        uint[][]? images = null, ShaderProgram? vertexHandle = null)
     {
-        _pipelines.Graphics = Programs(
+        var programs = Programs(
             vertexStage: new ShaderStageResources(vertex ?? Vertex,
-                new ResourceSnapshot { FlattenedResourceTable = [.. table], Buffers = writtenBuffers ?? [] }),
+                new ResourceSnapshot { FlattenedResourceTable = [.. table], Buffers = writtenBuffers ?? [], Images = images ?? [] }),
             pixelStage: new ShaderStageResources(Pixel, new ResourceSnapshot()));
+        _pipelines.Graphics = vertexHandle is { } handle
+            ? new GraphicsPrograms(programs.VertexInput, programs.PixelInput) { Vertex = handle, Pixel = programs.Pixel }
+            : programs;
         _banks.MarkWritten(1u << (int)RegisterStamp.ShaderPrograms);
         _sequence += step;
         _host.ItemSequence = _sequence;
@@ -63,6 +67,8 @@ public sealed class DrawTableReplayTests : IDisposable
     private int Count(string prefix) => _host.Calls.Count(call => call.StartsWith(prefix, StringComparison.Ordinal));
 
     private void AssertBothDrawn() => Assert.Equal(2, Count("draw 3 1 0 0"));
+
+    private int LastIndexOf(string call) => _host.Calls.FindLastIndex(entry => entry.StartsWith(call, StringComparison.Ordinal));
 
     [Fact]
     public void ADrawRepeatedWithTheSameTableWordsReplays()
@@ -154,5 +160,111 @@ public sealed class DrawTableReplayTests : IDisposable
         AssertBothDrawn();
         Assert.Equal(1, Count("replay_draw"));
         Assert.Equal(1, Count("commit Graphics"));
+    }
+
+    // Slice 1b: the replay's comparisons run before the preparation (RenderRecorder.IsReplayCandidate). A replayed draw
+    // skips the leave-out decision and the early program wait (its programs are the sealed draw's, whose compiles are
+    // done), and still opens the preparation the host replays into, asked only once it is open.
+    [Fact]
+    public void AReplayedDrawSkipsTheProgramWaitButOpensThePreparation()
+    {
+        Draw([1, 2, 3]);
+        Draw([1, 2, 3]);
+
+        AssertBothDrawn();
+        Assert.Equal(1, Count("replay_draw"));
+        Assert.Equal(1, Count("await_programs"));
+        Assert.Equal(2, Count("preparation_begin"));
+        Assert.True(LastIndexOf("replay_draw") > LastIndexOf("preparation_begin"), "the host was asked before the preparation opened");
+    }
+
+    // A candidate the host refuses takes the full path without the wait it skipped: nothing of its programs compiles
+    // (the sealed draw resolved a pipeline from the same handles), and its pipeline is resolved there as before.
+    [Fact]
+    public void ACandidateTheHostRefusesDrawsInFullWithoutTheWait()
+    {
+        _host.AcceptDrawReplay = false;
+        Draw([1, 2, 3]);
+        Draw([1, 2, 3]);
+
+        AssertBothDrawn();
+        Assert.Equal(1, Count("replay_draw"));
+        Assert.Equal(1, Count("await_programs"));
+        Assert.Equal(2, Count("commit Graphics"));
+    }
+
+    // Owed stores land before every preparation, a replayed draw's too: the replay reads what they write.
+    [Fact]
+    public void OwedStoresLandBeforeAReplayedDraw()
+    {
+        _host.OwesStores = true;
+        Draw([1, 2, 3]);
+        Draw([1, 2, 3]);
+
+        AssertBothDrawn();
+        Assert.Equal(1, Count("replay_draw"));
+        Assert.Equal(2, Count("land_owed_stores"));
+        Assert.True(LastIndexOf("land_owed_stores") < LastIndexOf("preparation_begin"));
+        Assert.True(LastIndexOf("preparation_begin") < LastIndexOf("replay_draw"));
+    }
+
+    // Landing the stores runs work between the comparisons and the preparation (the item sequence moves): the sequence
+    // is asked again inside the preparation, and the draw takes the full path.
+    [Fact]
+    public void WorkRunWhileStoresLandRefusesTheReplay()
+    {
+        _host.OwesStores = true;
+        Draw([1, 2, 3]);
+        _host.OnLandOwedStores = () => _host.ItemSequence++;
+        Draw([1, 2, 3]);
+
+        AssertBothDrawn();
+        Assert.Equal(0, Count("replay_draw"));
+        Assert.Equal(2, Count("commit Graphics"));
+    }
+
+    // The same program descriptions under other handles (a module built again, another permutation): no candidate, so
+    // the draw waits for its programs before the preparation and takes the full path.
+    [Fact]
+    public void AProgramHandleThatChangedWaitsForItsProgramsAndDrawsInFull()
+    {
+        Draw([1, 2, 3]);
+        Draw([1, 2, 3], vertexHandle: new ShaderProgram(0x11, 2));
+
+        AssertBothDrawn();
+        Assert.Equal(0, Count("replay_draw"));
+        Assert.Equal(2, Count("await_programs"));
+        Assert.Equal(2, Count("commit Graphics"));
+    }
+
+    // A texture bound in place of another between two otherwise equal draws: an image word differs, a miss before the
+    // preparation, and the draw binds in full.
+    [Fact]
+    public void AnImageReboundBetweenTheDrawsDrawsInFull()
+    {
+        Draw([1, 2, 3], images: [[0x1000, 0, 0, 0, 0, 0, 0, 0]]);
+        Draw([1, 2, 3], images: [[0x2000, 0, 0, 0, 0, 0, 0, 0]]);
+
+        AssertBothDrawn();
+        Assert.Equal(0, Count("replay_draw"));
+        Assert.Equal(2, Count("await_programs"));
+        Assert.Equal(2, Count("commit Graphics"));
+    }
+
+    // A draw left out while its pipeline compiles seals nothing, so the next equal draw is no candidate and draws in full
+    // once the pipeline is built; only the draw after that replays.
+    [Fact]
+    public void ADrawLeftOutWhileCompilingIsNeverABasis()
+    {
+        _host.LeavesOutDrawsWhileCompiling = true;
+        _pipelines.PendingGraphicsCompiles = 1;
+        Draw([1, 2, 3]);
+        Draw([1, 2, 3]);
+        Draw([1, 2, 3]);
+
+        Assert.Equal(2, Count("draw 3 1 0 0"));
+        Assert.Equal(1, Count("replay_draw"));
+        Assert.Equal(2, _pipelines.Calls.Count(call => call == "try_create_graphics_pipeline"));
+        Assert.Equal(2, Count("seal_draw"));
     }
 }

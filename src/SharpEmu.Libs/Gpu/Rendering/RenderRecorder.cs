@@ -118,12 +118,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private VertexInputBuffer[] _replayVertexBuffers = [];
     private VertexAttributeResource[] _replayVertexAttributes = [];
     private bool _replayPixelActive;
+    // The sealed draw's program handles: a draw with the same ones resolved a pipeline from them, so their compiles are
+    // done (see IsReplayCandidate).
+    private ShaderProgram _replayVertexProgram;
+    private ShaderProgram _replayPixelProgram;
 
     private static readonly string[] ReplayMissNames =
         ["sequence", "pixel_active", "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras",
          "vertex_ranges", "vertex_heaps", "vertex_mips",
          "pixel_program", "pixel_images", "pixel_samplers", "pixel_buffers", "pixel_table", "pixel_extras", "pixel_ranges", "pixel_heaps", "pixel_mips",
-         "vertex_input", "targets", "host"];
+         "vertex_input", "targets", "host", "program_handles"];
     private static readonly ThreadCounter[] _replayMisses = Array.ConvertAll(ReplayMissNames, _ => new ThreadCounter());
 
     private static bool ReplayMiss(int reason)
@@ -861,7 +865,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return;
         }
 
-        if (!MayLeaveOutBeforeAcquiring(record, ref state, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null,
+        // A draw that repeats the sealed one in everything the replay compares (IsReplayCandidate) needs neither the
+        // leave-out decision nor the early program wait below: its programs are the sealed draw's, whose compiles are
+        // done, so the wait would find nothing compiling, and whether it may be left out is asked again by
+        // ResolvePipeline on either path. Everything else before the preparation stays: owed stores land into what
+        // the replay reads too, and the host's replay restores into the open preparation.
+        var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput);
+        var preludeScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplayPrelude);
+        if (!replayCandidate &&
+            !MayLeaveOutBeforeAcquiring(record, ref state, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null,
                 meshInput is not null && emission.IndirectArgumentsAddress != 0))
         {
             // The draw will wait for its pipeline: its programs' compiles are waited for here,
@@ -884,6 +896,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             LandOwedStoresBeforeDraw(record, ref state, vertexInput, pixelInput.Stage, in indexSource, in emission);
         }
 
+        preludeScope.Dispose();
         using var preparation = _host.BeginPreparation();
         using var indirectMesh = meshInput is not null && emission.IndirectArgumentsAddress != 0
             ? _host.PrepareIndirectMeshDraw(emission.Indexed
@@ -925,7 +938,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : null,
             static program => UnreplayableReason(program, ignoreFlattenedTable: true));
 
-        if (meshInput is null && indirectMesh is null && TryReplayDraw(record, ref state, inPlace, vertexInput, pixelInput, in indexSource, in emission, in draw))
+        if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw))
         {
             return;
         }
@@ -1548,14 +1561,19 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replayVertexBuffers = vertexInput.Buffers;
         _replayVertexAttributes = vertexInput.Attributes;
         _replayPixelActive = state.PixelActive;
+        _replayVertexProgram = state.Programs.Vertex;
+        _replayPixelProgram = state.PixelActive ? state.Programs.Pixel : default;
         _replaySequence = sequence;
         _replayValid = true;
         _host.SealDrawReplay();
     }
 
-    private bool TryReplayDraw(ResolvedDraw record, ref DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
-        in IndexSource indexSource, in DrawEmission emission, in DrawCall draw)
+    // The replay's comparisons of the draw with the sealed one: what the record and the resolved programs say, nothing
+    // the preparation produces, so they run before it (RecordDrawCommands). The item sequence is asked again once the
+    // preparation is open (TryReplayDraw): landing owed stores may run work between the two.
+    private bool IsReplayCandidate(ResolvedDraw record, in DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
     {
+        using var phaseScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplay);
         if (record.IndirectOffsets is not null || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
             record.WriteStages != GpuPipelineStage.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
         {
@@ -1573,6 +1591,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return ReplayMiss(1);
         }
 
+        // The same program descriptions with other handles (a module built again, another permutation): their compiles
+        // are not known to be done, so the draw takes the full path and its early program wait.
+        if (state.Programs.Vertex != _replayVertexProgram || (state.PixelActive && state.Programs.Pixel != _replayPixelProgram))
+        {
+            return ReplayMiss(23);
+        }
+
         if (StageInputMismatch(vertexInput.Stage, _replayVertex) is var vertexMismatch and >= 0)
         {
             return ReplayMiss(2 + vertexMismatch);
@@ -1586,6 +1611,20 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (!SameVertexInput(vertexInput))
         {
             return ReplayMiss(20);
+        }
+
+        return true;
+    }
+
+    // The rest of the replay, inside the open preparation, for a draw IsReplayCandidate passed.
+    private bool TryReplayDraw(ResolvedDraw record, ref DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
+        in IndexSource indexSource, in DrawEmission emission, in DrawCall draw)
+    {
+        using var phaseScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplay);
+        var sequence = _host.CurrentItemSequence;
+        if (sequence != _replaySequence + 1)
+        {
+            return ReplayMiss(0);
         }
 
         RenderExecutor.DropUnwrittenColorTargets(record.Context, ref state, state.PixelActive ? pixelInput.Stage.Program : null);

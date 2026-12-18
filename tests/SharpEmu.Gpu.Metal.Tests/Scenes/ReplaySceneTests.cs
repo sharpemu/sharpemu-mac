@@ -3,6 +3,10 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -346,6 +350,225 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         Assert.True(probed, "no sealed draw followed a replayed one");
         Assert.True(rig.Host.ReplayCount(false, "serial") >= 1, "no replay was refused across a committed command buffer");
         Assert.True(rig.Host.ReplayCounts.Draws >= 1, "the draw before the refused one was not replayed");
+        Assert.Empty(rig.Fatals);
+    }
+
+    // Slice 1b: the engine compares a draw with the sealed one before the preparation opens; the host's own checks
+    // (binding epoch and image set, deferred refreshes, read-binding memo, submission serial) run once it is open.
+
+    // Runs an action once, as the first preparation opens after a draw was replayed while a basis is sealed, and tells
+    // whether the draw of that preparation was replayed (read as the next preparation opens, or at the end). The draw
+    // was found equal to the sealed one before its preparation opened; what the action moves must refuse it then,
+    // by the engine's checks inside the preparation (targets restored, item sequence) or the host's (StagesStand,
+    // serial, scope).
+    private sealed class PreparationProbeOnce
+    {
+        private readonly SceneRig _rig;
+        private long _drawsAtProbe = -1;
+        private bool? _replayed;
+
+        public PreparationProbeOnce(SceneRig rig, Action action)
+        {
+            _rig = rig;
+            rig.Host.PreparationProbe = () =>
+            {
+                if (_drawsAtProbe >= 0)
+                {
+                    _replayed ??= rig.Host.ReplayCounts.Draws > _drawsAtProbe;
+                    return;
+                }
+
+                if (rig.Host.ReplayCounts.Draws >= 1 && rig.Host.ReplaySealed(false))
+                {
+                    _drawsAtProbe = rig.Host.ReplayCounts.Draws;
+                    action();
+                }
+            };
+        }
+
+        public bool Probed => _drawsAtProbe >= 0;
+
+        public bool ProbedDrawReplayed => _replayed ?? _rig.Host.ReplayCounts.Draws > _drawsAtProbe;
+    }
+
+    // Which of two textures each stripe samples: a texture bound in place of another between two otherwise equal draws.
+    private static readonly int[] TexturePattern = [0, 0, 0, 1, 1, 0, 0, 1];
+
+    private byte[] DrawTexturedStripes(bool replay, out long replays)
+    {
+        using var rig = CreateReplayRig()!;
+        rig.Host.DrawReplayEnabled = replay;
+        rig.Host.DispatchReplayEnabled = replay;
+        const uint red = 0xFF0000FF;
+        const uint green = 0xFF00FF00;
+        ulong[] textures = [SolidTexture(rig, red), SolidTexture(rig, green)];
+        var stripes = new Stripes(rig);
+        var pm4 = new ScenePm4();
+        for (var stripe = 0; stripe < TexturePattern.Length; stripe++)
+        {
+            stripes.Draw(pm4, stripe * 2, stripe * 2 + 2, Sample, TextureUserData(textures[TexturePattern[stripe]]));
+        }
+
+        rig.Submit(pm4);
+        for (var stripe = 0; stripe < TexturePattern.Length; stripe++)
+        {
+            AssertAbgr($"replay={replay} stripe {stripe}", stripes.Pixel(stripe * 2 + 1), TexturePattern[stripe] == 0 ? red : green);
+        }
+
+        Report(rig, $"textures replay={replay}");
+        replays = rig.Host.ReplayCounts.Draws;
+        Assert.Empty(rig.Fatals);
+        return stripes.Image();
+    }
+
+    // A draw whose texture differs from the sealed draw's misses before the preparation (its image words differ) and
+    // samples its own texture; the draws that repeat one replay; the target is what the full path renders.
+    [Fact]
+    public void ATextureReboundBetweenDrawsMissesAndRendersAsWithout()
+    {
+        if (CreateReplayRig() is not { } probe) return;
+        probe.Dispose();
+        var with = DrawTexturedStripes(replay: true, out var replays);
+        var without = DrawTexturedStripes(replay: false, out var none);
+        Assert.True(replays > 0, "no draw was replayed");
+        Assert.Equal(0, none);
+        Assert.Equal(without, with);
+    }
+
+    // The CPU writes the sealed draw's texture as the next draw's preparation opens, after the engine found the draw
+    // equal to the sealed one: the host's epoch check, inside the preparation, still refuses (images) and the draw
+    // samples the new texels.
+    [Fact]
+    public void ATextureWrittenAsThePreparationOpensRefusesTheReplay()
+    {
+        using var rig = CreateReplayRig();
+        if (rig is null) return;
+        const uint red = 0xFF0000FF;
+        const uint green = 0xFF00FF00;
+        var texture = SolidTexture(rig, red);
+        var stripes = new Stripes(rig);
+        var probe = new PreparationProbeOnce(rig, () =>
+        {
+            FillTexture(rig, texture, green);
+            rig.Host.ImageCache.InvalidateMemory(texture, TextureBytes);
+        });
+        var pm4 = new ScenePm4();
+        for (var stripe = 0; stripe < 8; stripe++)
+        {
+            stripes.Draw(pm4, stripe * 2, stripe * 2 + 2, Sample, TextureUserData(texture));
+        }
+
+        rig.Submit(pm4);
+        Report(rig, "texture written at preparation");
+        Assert.True(probe.Probed, "no sealed draw followed a replayed one");
+        Assert.False(probe.ProbedDrawReplayed, "the draw was replayed over a texture written as its preparation opened");
+        AssertAbgr("last stripe", stripes.Pixel(15), green);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // The command buffer goes out as the preparation opens (BeginPreparation's own budget commits do this): the sealed
+    // draw's argument and push ranges belong to the old one, so the host refuses (serial) and the draw binds in full.
+    [Fact]
+    public void ACommandBufferCommittedAsThePreparationOpensRefusesTheReplay()
+    {
+        using var rig = CreateReplayRig();
+        if (rig is null) return;
+        var stripes = new Stripes(rig);
+        var probe = new PreparationProbeOnce(rig, rig.Host.FlushAndWaitForGpu);
+        var pm4 = new ScenePm4();
+        for (var stripe = 0; stripe < 8; stripe++)
+        {
+            stripes.Draw(pm4, stripe * 2, stripe * 2 + 2, ConstantColor, Colour(1, stripe / 8f, 0.25f));
+        }
+
+        rig.Submit(pm4);
+        Report(rig, "flushed at preparation");
+        for (var stripe = 0; stripe < 8; stripe++)
+        {
+            AssertColour($"stripe {stripe}", stripes.Pixel(stripe * 2 + 1), 1, stripe / 8f, 0.25f);
+        }
+
+        Assert.True(probe.Probed, "no sealed draw followed a replayed one");
+        Assert.False(probe.ProbedDrawReplayed, "the draw was replayed across a command buffer committed as its preparation opened");
+        Assert.Empty(rig.Fatals);
+    }
+
+    // A linear 64x2 RGBA8 colour target the CPU wrote: acquiring it as an attachment leaves its upload to the next pass
+    // (a deferred refresh, MetalImageCache.DeferredRefresh).
+    private const uint DirtyWidth = 64;
+    private const uint DirtyHeight = 2;
+    private const ulong DirtyBytes = DirtyWidth * DirtyHeight * 4;
+
+    private static ColorTargetState DirtyTarget(SceneRig rig, ulong address)
+    {
+        var description = ImageDescription.Create();
+        description.Data = new GuestSpan(address, DirtyBytes);
+        description.PixelFormat = GpuFormat.R8G8B8A8Unorm;
+        description.GuestFormat = GuestPixelFormat.Bits8_8_8_8UNorm;
+        description.Type = GuestImageType.Color2D;
+        description.Extent = new GpuExtent3D(DirtyWidth, DirtyHeight, 1);
+        description.Resources = new SubresourceCount(1, 1);
+        description.Pitch = DirtyWidth;
+        description.BytesPerBlock = 4;
+        description.Samples = 1;
+        description.TileMode = GuestTileMode.Linear;
+        description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = DirtyBytes, Pitch = DirtyWidth, Height = DirtyHeight };
+        var view = ImageViewDescription.Default with
+        {
+            Format = GpuFormat.R8G8B8A8Unorm,
+            Type = GpuImageViewType.Type2D,
+            Aspect = GpuImageAspect.ColorBit,
+            LayerCount = 1,
+            Usage = GpuImageUsage.ColorAttachmentBit,
+        };
+        var request = new ImageRequest(description, view, ImageRole.ColorTarget);
+        var image = rig.Host.ImageCache.FindImage(ref request);
+        var resolution = new ColorTargetResolution(
+            request, address, DirtyBytes, new GpuExtent2D(DirtyWidth, DirtyHeight), 0, 0, 1, default, false, false, default);
+        return new ColorTargetState(in resolution, 0, image);
+    }
+
+    // An image's upload is left pending (a deferred refresh) as the preparation opens, after the engine found the draw
+    // equal to the sealed one: the host's check, inside the preparation, refuses (images) while it is pending, and the
+    // draw renders as without replay.
+    [Fact]
+    public void ADeferredRefreshPendingAsThePreparationOpensRefusesTheReplay()
+    {
+        using var rig = CreateReplayRig();
+        if (rig is null) return;
+        if (!MetalV2Diagnostics.SkipOverwrittenRefresh)
+        {
+            Output.WriteLine("SkipOverwrittenRefresh is off: an acquire uploads at once and defers nothing.");
+            return;
+        }
+
+        var dirty = rig.Memory.Allocate(DirtyBytes, 0x10000);
+        rig.Memory.Write(dirty, Enumerable.Repeat((byte)0x5A, (int)DirtyBytes).ToArray());
+        var stripes = new Stripes(rig);
+        var pending = false;
+        var probe = new PreparationProbeOnce(rig, () =>
+        {
+            var target = DirtyTarget(rig, dirty);
+            _ = ((IRenderHost)rig.Host).AcquireColorAttachment(in target);
+            pending = rig.Host.ImageCache.HasDeferredRefreshes;
+        });
+        var pm4 = new ScenePm4();
+        for (var stripe = 0; stripe < 8; stripe++)
+        {
+            stripes.Draw(pm4, stripe * 2, stripe * 2 + 2, ConstantColor, Colour(0.5f, 0.25f, stripe / 8f));
+        }
+
+        rig.Submit(pm4);
+        Report(rig, "deferred refresh at preparation");
+        for (var stripe = 0; stripe < 8; stripe++)
+        {
+            AssertColour($"stripe {stripe}", stripes.Pixel(stripe * 2 + 1), 0.5f, 0.25f, stripe / 8f);
+        }
+
+        Assert.True(probe.Probed, "no sealed draw followed a replayed one");
+        Assert.True(pending, "the acquire left no refresh pending");
+        Assert.False(probe.ProbedDrawReplayed, "the draw was replayed with a refresh pending");
+        Assert.False(rig.Host.ImageCache.HasDeferredRefreshes, "the pending refresh was never resolved");
         Assert.Empty(rig.Fatals);
     }
 

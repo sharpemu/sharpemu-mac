@@ -261,6 +261,20 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     public void AwaitProgramsBeforePreparation(ShaderProgram first, ShaderProgram second) => Calls.Add("await_programs");
+
+    // Stands in for a host that owes stores before a preparation (the Metal host's pending completion stores).
+    public bool OwesStores { get; set; }
+
+    bool IRenderHost.OwesStoresBeforePreparation => OwesStores;
+
+    // Runs as the owed stores land: work the host does there (a relay command moving the item sequence).
+    public Action? OnLandOwedStores { get; set; }
+
+    void IRenderHost.LandOwedStoresBeforePreparation(ReadOnlySpan<ShaderStageResources> stages, ReadOnlySpan<(ulong Address, ulong Size)> ranges)
+    {
+        Calls.Add("land_owed_stores");
+        OnLandOwedStores?.Invoke();
+    }
     public DrawScopeToken Scope { get; set; }
     public bool EndScopeOnBindingCommit { get; set; }
 
