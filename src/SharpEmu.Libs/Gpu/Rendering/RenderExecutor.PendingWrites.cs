@@ -265,6 +265,9 @@ public sealed partial class RenderExecutor
         }
     }
 
+    // The guest bytes a bound image descriptor covers; false when it covers none. A descriptor the texture builder
+    // rejects covers none: the host binds it as null and reports it (MetalRenderHost.ResolveDirectTexture), so
+    // resolving it again here must not stop the GPU.
     internal static bool TryGetImageData(ShaderProgramInfo program, ImageResource image, uint[] words, int imageIndex, out GuestSpan data)
     {
         data = default;
@@ -274,9 +277,21 @@ public sealed partial class RenderExecutor
         }
 
         var shape = ImageRequestBuilders.ShapeOf(image);
-        var resolution = program.Frontend is { } frontend
-            ? frontend.ResolveTexture(words, shape, program.Hash, imageIndex)
-            : ImageRequestBuilders.Texture(words, shape, program.Hash, imageIndex);
+        TextureRequestResolution resolution;
+        try
+        {
+            using (ImageRequestBuilders.RejectInvalidDescriptors())
+            {
+                resolution = program.Frontend is { } frontend
+                    ? frontend.ResolveTexture(words, shape, program.Hash, imageIndex)
+                    : ImageRequestBuilders.Texture(words, shape, program.Hash, imageIndex);
+            }
+        }
+        catch (TextureDescriptorRejectedException)
+        {
+            return false;
+        }
+
         data = resolution.Request.Description.Data;
         return data.Size != 0;
     }

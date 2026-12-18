@@ -93,8 +93,10 @@ internal sealed partial class RenderRecorder
         {
             _fragmentWriteRanges.Clear();
             _fragmentWritesUntracked = false;
+            ClearFragmentImageWrites();
         }
 
+        NoteFragmentImageWrites(in stage);
         var program = stage.Program!;
         if (program.WritesDeviceAddresses || RenderExecutor.WritesStorageImage(program) || _fragmentWriteRanges.Count >= MaxFragmentWriteRanges)
         {
