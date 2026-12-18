@@ -68,6 +68,61 @@ public sealed class AcmConvReverbEquivalenceTests
         }
     }
 
+    /// <summary>
+    /// The conversion under the control an export runs with (see <see cref="GuestFloatingPointControl"/>): a subnormal
+    /// half must not be read as zero, and rounding down must not turn a positive zero negative.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HalfToSingle_IsExactUnderTheGuestFloatingPointControl(bool roundDown)
+    {
+        if (!GuestFloatingPointControl.IsSupported)
+        {
+            return;
+        }
+
+        const int Count = ushort.MaxValue + 1;
+        var expected = new float[Count];
+        var halves = new byte[Count * 2];
+        for (var bits = 0; bits < Count; bits++)
+        {
+            expected[bits] = (float)BitConverter.UInt16BitsToHalf((ushort)bits);
+            BinaryPrimitives.WriteUInt16LittleEndian(halves.AsSpan(bits * 2), (ushort)bits);
+        }
+
+        var narrow = new float[Count];
+        var wide = new float[Count];
+        var span = new float[Count];
+        var lanes = new uint[8];
+        bool flushed;
+        using (GuestFloatingPointControl.Enter(roundDown))
+        {
+            flushed = GuestFloatingPointControl.SubnormalsReadAsZero();
+            for (var bits = 0; bits < Count; bits += 8)
+            {
+                for (var lane = 0; lane < 8; lane++)
+                {
+                    lanes[lane] = (uint)(bits + lane);
+                }
+
+                AcmConvolution.HalfToSingle(Vector128.Create(lanes.AsSpan(0, 4))).CopyTo(narrow.AsSpan(bits));
+                AcmConvolution.HalfToSingle(Vector128.Create(lanes.AsSpan(4, 4))).CopyTo(narrow.AsSpan(bits + 4));
+                AcmConvolution.HalfToSingle(Vector256.Create(lanes)).CopyTo(wide.AsSpan(bits));
+            }
+
+            AcmConvolution.HalfToSingle(halves, span);
+        }
+
+        Assert.True(flushed, "The thread did not take the guest's control, so the check proved nothing.");
+        for (var bits = 0; bits < Count; bits++)
+        {
+            AssertSameValue(expected[bits], narrow[bits], $"half 0x{bits:X4} (128)");
+            AssertSameValue(expected[bits], wide[bits], $"half 0x{bits:X4} (256)");
+            AssertSameValue(expected[bits], span[bits], $"half 0x{bits:X4} (span)");
+        }
+    }
+
     [Theory]
     [InlineData(2)]
     [InlineData(4)]
@@ -224,7 +279,52 @@ public sealed class AcmConvReverbEquivalenceTests
             var actual = optimised.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true));
             Assert.Equal(0, expected);
             Assert.Equal(expected, actual);
-            AssertSameMemory(reference.Memory.Storage, optimised.Memory.Storage, $"seed {seed}, block {block}");
+            AssertSameMemory(reference.Memory, optimised.Memory, $"seed {seed}, block {block}");
+        }
+    }
+
+    /// <summary>
+    /// Whole jobs in the half format under the control an export runs with: both sides see flush-to-zero and
+    /// denormals-are-zero, as they do in a game, and must still write the same bits.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void SharedInput_MatchesTheReferenceUnderTheGuestFloatingPointControl(int seed)
+    {
+        if (!GuestFloatingPointControl.IsSupported)
+        {
+            return;
+        }
+
+        var outputs = new[]
+        {
+            new AcmReverbOutputSpec(2, 4, AcmConvolution.FormatHalf, 0.75f, GainTable: true),
+            new AcmReverbOutputSpec(1, 4, AcmConvolution.FormatHalf, PartitionSizes: true),
+        };
+        var reference = new AcmReverbJob(seed, 64, 4, 2, AcmConvolution.FormatHalf, outputs);
+        var optimised = new AcmReverbJob(seed, 64, 4, 2, AcmConvolution.FormatHalf, outputs);
+        for (var block = 0; block < 7; block++)
+        {
+            reference.NextInput();
+            optimised.NextInput();
+            int expected;
+            int actual;
+            bool flushed;
+            using (GuestFloatingPointControl.Enter())
+            {
+                flushed = GuestFloatingPointControl.SubnormalsReadAsZero();
+                expected = reference.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false));
+                actual = optimised.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true));
+            }
+
+            Assert.True(flushed, "The thread did not take the guest's control, so the check proved nothing.");
+            Assert.Equal(0, expected);
+            Assert.Equal(expected, actual);
+            AssertSameMemory(reference.Memory, optimised.Memory, $"seed {seed}, block {block}");
         }
     }
 
@@ -251,7 +351,7 @@ public sealed class AcmConvReverbEquivalenceTests
                 Assert.Equal(
                     reference.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false)),
                     optimised.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true)));
-                AssertSameMemory(reference.Memory.Storage, optimised.Memory.Storage, $"gain {special}, block {block}");
+                AssertSameMemory(reference.Memory, optimised.Memory, $"gain {special}, block {block}");
             }
         }
     }
@@ -346,9 +446,12 @@ public sealed class AcmConvReverbEquivalenceTests
             $"got {actual} (0x{BitConverter.SingleToUInt32Bits(actual):X8})");
     }
 
-    // Byte for byte, except that a NaN may meet a NaN of another pattern, as a float or as a half.
-    private static void AssertSameMemory(byte[] expected, byte[] actual, string what)
+    // Byte for byte, except that a NaN may meet a NaN of another pattern: as a half inside a half-format history,
+    // as a float everywhere else the job writes (float histories, output blocks, tails).
+    private static void AssertSameMemory(AcmArrayMemory expectedMemory, AcmArrayMemory actualMemory, string what)
     {
+        var expected = expectedMemory.Storage;
+        var actual = actualMemory.Storage;
         Assert.Equal(expected.Length, actual.Length);
         for (var offset = 0; offset < expected.Length; offset += 4)
         {
@@ -359,12 +462,10 @@ public sealed class AcmConvReverbEquivalenceTests
                 continue;
             }
 
-            var bothNaN = float.IsNaN(BitConverter.UInt32BitsToSingle(left)) &&
-                float.IsNaN(BitConverter.UInt32BitsToSingle(right));
-            var halvesMatch = SameHalf((ushort)left, (ushort)right) && SameHalf((ushort)(left >> 16), (ushort)(right >> 16));
-            Assert.True(
-                bothNaN || halvesMatch,
-                $"{what}: memory differs at +0x{offset:X}: expected 0x{left:X8}, got 0x{right:X8}");
+            var same = expectedMemory.HoldsHalves(offset)
+                ? SameHalf((ushort)left, (ushort)right) && SameHalf((ushort)(left >> 16), (ushort)(right >> 16))
+                : float.IsNaN(BitConverter.UInt32BitsToSingle(left)) && float.IsNaN(BitConverter.UInt32BitsToSingle(right));
+            Assert.True(same, $"{what}: memory differs at +0x{offset:X}: expected 0x{left:X8}, got 0x{right:X8}");
         }
 
         static bool SameHalf(ushort left, ushort right) =>

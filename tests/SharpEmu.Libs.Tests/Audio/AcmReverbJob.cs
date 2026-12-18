@@ -23,6 +23,15 @@ internal sealed class AcmArrayMemory : ICpuMemory
 
     public byte[] Storage { get; }
 
+    private readonly List<(long Start, long End)> _halfRegions = [];
+
+    /// <summary>Records that a range holds half-precision values (a spectrum in the half format).</summary>
+    public void MarkHalves(ulong address, int size) =>
+        _halfRegions.Add(((long)(address - _base), (long)(address - _base) + size));
+
+    /// <summary>Whether the storage offset lies in a range of half-precision values.</summary>
+    public bool HoldsHalves(int offset) => _halfRegions.Any(region => offset >= region.Start && offset < region.End);
+
     public ulong Allocate(int size)
     {
         var address = _next;
@@ -134,6 +143,11 @@ internal sealed class AcmReverbJob
         {
             var history = Memory.Allocate(partitions * blockSize * binBytes);
             FillSpectrum(history, partitions * blockSize, format, -1);
+            if (format == AcmConvolution.FormatHalf)
+            {
+                Memory.MarkHalves(history, partitions * blockSize * binBytes);
+            }
+
             var entry = Memory.Allocate(16);
             WriteUInt64(entry, history);
             WriteUInt64(historyChannels + (ulong)(channel * 8), entry);

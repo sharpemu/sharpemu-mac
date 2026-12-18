@@ -313,32 +313,56 @@ internal static class AcmConvolution
         }
     }
 
-    // Moving a half's magnitude bits into a single and scaling by 2^112 re-biases the exponent (15 -> 127) and
-    // normalises a subnormal half, exactly: the product is a power-of-two scaling of a representable value.
-    private const uint HalfExponentScaleBits = 0x7780_0000u;
+    // A normal half becomes a single by moving its magnitude bits into place and re-biasing the exponent
+    // (15 -> 127), an integer add.
+    private const uint HalfExponentRebias = 0x3800_0000u;
+
+    // 2^-14, the weight of a subnormal half's hidden zero bit. A subnormal half m * 2^-24 is
+    // (2^-14 * (1 + m / 1024)) - 2^-14: both operands and every non-zero result are normal singles, so the
+    // subtraction is exact whatever the thread's floating-point control says. That matters because an HLE export
+    // runs under the guest's MXCSR, which flushes subnormals to zero (FTZ and DAZ); a conversion that builds a
+    // subnormal single and scales it up reads that single as zero there.
+    private const uint HalfSubnormalBiasBits = 0x3880_0000u;
+
+    // A half magnitude shifted into place is below this when its exponent is zero (zero or subnormal).
+    private const int HalfNormalMagnitudeStart = 0x0080_0000;
 
     // A half magnitude shifted into place is above this when its exponent is all ones (infinity or NaN).
     private const int HalfFiniteMagnitudeLimit = 0x0F7F_FFFF;
 
-    /// <summary>Exact half to single conversion, four lanes; the same result as <c>(float)Half</c>.</summary>
+    /// <summary>
+    /// Exact half to single conversion, four lanes; the same result as <c>(float)Half</c> under any rounding mode and
+    /// with flush-to-zero or denormals-are-zero set.
+    /// </summary>
     internal static Vector128<float> HalfToSingle(Vector128<uint> half)
     {
         var magnitude = (half & Vector128.Create(0x7FFFu)) << 13;
-        var value = magnitude.AsSingle() * Vector128.Create(BitConverter.UInt32BitsToSingle(HalfExponentScaleBits));
+        var normal = magnitude + Vector128.Create(HalfExponentRebias);
+        // x - x is -0 when rounding down, so the sign bit of the difference is dropped.
+        var subnormal = ((magnitude + Vector128.Create(HalfSubnormalBiasBits)).AsSingle() -
+            Vector128.Create(BitConverter.UInt32BitsToSingle(HalfSubnormalBiasBits))).AsUInt32() &
+            Vector128.Create(0x7FFF_FFFFu);
+        var isSubnormal = Vector128.LessThan(magnitude.AsInt32(), Vector128.Create(HalfNormalMagnitudeStart)).AsUInt32();
+        var value = Vector128.ConditionalSelect(isSubnormal, subnormal, normal);
         // Infinity and NaN keep an all-ones exponent and their payload.
         var special = Vector128.GreaterThan(magnitude.AsInt32(), Vector128.Create(HalfFiniteMagnitudeLimit)).AsUInt32() &
             Vector128.Create(0x7F80_0000u);
-        return (value.AsUInt32() | special | ((half & Vector128.Create(0x8000u)) << 16)).AsSingle();
+        return (value | special | ((half & Vector128.Create(0x8000u)) << 16)).AsSingle();
     }
 
-    /// <summary>Exact half to single conversion, eight lanes; the same result as <c>(float)Half</c>.</summary>
+    /// <summary>Exact half to single conversion, eight lanes; see the four-lane overload.</summary>
     internal static Vector256<float> HalfToSingle(Vector256<uint> half)
     {
         var magnitude = (half & Vector256.Create(0x7FFFu)) << 13;
-        var value = magnitude.AsSingle() * Vector256.Create(BitConverter.UInt32BitsToSingle(HalfExponentScaleBits));
+        var normal = magnitude + Vector256.Create(HalfExponentRebias);
+        var subnormal = ((magnitude + Vector256.Create(HalfSubnormalBiasBits)).AsSingle() -
+            Vector256.Create(BitConverter.UInt32BitsToSingle(HalfSubnormalBiasBits))).AsUInt32() &
+            Vector256.Create(0x7FFF_FFFFu);
+        var isSubnormal = Vector256.LessThan(magnitude.AsInt32(), Vector256.Create(HalfNormalMagnitudeStart)).AsUInt32();
+        var value = Vector256.ConditionalSelect(isSubnormal, subnormal, normal);
         var special = Vector256.GreaterThan(magnitude.AsInt32(), Vector256.Create(HalfFiniteMagnitudeLimit)).AsUInt32() &
             Vector256.Create(0x7F80_0000u);
-        return (value.AsUInt32() | special | ((half & Vector256.Create(0x8000u)) << 16)).AsSingle();
+        return (value | special | ((half & Vector256.Create(0x8000u)) << 16)).AsSingle();
     }
 
     /// <summary>Widens half values to singles, exactly (the same values as <c>(float)Half</c>).</summary>
