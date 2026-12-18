@@ -57,7 +57,16 @@ public static class BoundedFillDetector
     // The structural matchers run first; upstream's hash-keyed Demon's Souls pattern copy only
     // answers for a program neither of them recognizes.
     public static BoundedCopy? DetectCopy(Gen5ShaderProgram program, ulong hash = 0) =>
-        DetectModuloCopy(program) ?? DetectMaskedCopy(program) ?? DetectPatternCopy(hash);
+        DetectCopy(program, hash, ReciprocalRemainderEnabled);
+
+    internal static BoundedCopy? DetectCopy(Gen5ShaderProgram program, ulong hash, bool reciprocalRemainder) =>
+        DetectModuloCopy(program) ?? DetectIndexedCopy(program, hash, reciprocalRemainder) ?? DetectPatternCopy(hash);
+
+    // SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER=0 stops recognising a copy whose source index
+    // is the global thread index modulo a scalar computed with the reciprocal expansion
+    // (MatchReciprocalRemainder); such a kernel then runs as the dispatch it is.
+    private static readonly bool ReciprocalRemainderEnabled =
+        Environment.GetEnvironmentVariable("SHARPEMU_BOUNDED_COPY_RECIPROCAL_REMAINDER") != "0";
 
     private static BoundedCopy? DetectPatternCopy(ulong hash)
     {
@@ -152,12 +161,15 @@ public static class BoundedFillDetector
             [.. Enumerable.Range(0, 4).Select(word => User(storeControl.ScalarResource + (uint)word))]);
     }
 
-    // A copy whose source index is the global thread index ANDed with a scalar: Demon's Souls
-    // copies and fills render-target memory with it (0xDC18751CB6791EF9). The match follows
-    // the data rather than an opcode list, and proves the kernel's only memory side effect
-    // is one store, at the global thread index, of the one value loaded at the masked
-    // index, under an exec mask of index < count that branches straight to the end.
-    private static BoundedCopy? DetectMaskedCopy(Gen5ShaderProgram program)
+    // A copy whose source index is the global thread index ANDed with a scalar (Demon's Souls
+    // copies and fills render-target memory with it, 0xDC18751CB6791EF9), or taken modulo a
+    // scalar through the reciprocal expansion of an unsigned remainder (MatchReciprocalRemainder;
+    // Demon's Souls v01.005 0x81BB2B1B9C751ECA rewrites a table of buffer descriptors with it).
+    // The match follows the data rather than an opcode list, and proves the kernel's only
+    // memory side effect is one store, at the global thread index, of the one value loaded at
+    // the masked or reduced index, under an exec mask of index < count that branches straight
+    // to the end.
+    private static BoundedCopy? DetectIndexedCopy(Gen5ShaderProgram program, ulong hash, bool reciprocalRemainder)
     {
         var instructions = program.Instructions;
         if (instructions.Count == 0 || instructions[^1].Opcode != "SEndpgm")
@@ -170,6 +182,8 @@ public static class BoundedFillDetector
         uint? group = null;
         FillWord? count = null;
         FillWord? mask = null;
+        FillWord? sourceIndex = null;
+        var maskIndex = false;
         FillWord[]? source = null;
         string? loadOpcode = null;
         BoundedCopy? copy = null;
@@ -194,6 +208,9 @@ public static class BoundedFillDetector
                     }
 
                     group = groupRegister.Value;
+                    // The workgroup id is not a user-data word: a bound, mask or divisor read
+                    // from it before a load replaces it is not one the executor can resolve.
+                    scalars[groupRegister.Value] = null;
                     vectors[shifted.Value] = new VectorValue(VectorKind.GlobalIndex);
                     break;
                 case "SBufferLoadDword" or "SLoadDword" or "SLoadDwordx2" or "SLoadDwordx4":
@@ -237,22 +254,37 @@ public static class BoundedFillDetector
                     mask = maskWord;
                     vectors[masked.Value] = new VectorValue(VectorKind.MaskedIndex, Word: maskWord);
                     break;
+                case "VCvtF32U32" when reciprocalRemainder && count is not null && source is null:
+                {
+                    var refusal = MatchReciprocalRemainder(instructions, index, scalars, vectors, out var next);
+                    if (refusal is not null)
+                    {
+                        Diagnostics.DccWriterTrace.Refuse(hash, $"copy remainder at pc=0x{instruction.Pc:X}: {refusal}");
+                        return null;
+                    }
+
+                    index = next - 1;
+                    break;
+                }
                 case "BufferLoadFormatX" or "BufferLoadDword":
                     if (source is not null || count is null ||
                         instruction.Control is not Gen5BufferMemoryControl { DwordCount: 1, OffsetBytes: 0, IndexEnabled: true, OffsetEnabled: false, Typed: false } load ||
                         instruction.Sources is not [_, _, { Kind: Gen5OperandKind.EncodedConstant, Value: ZeroConstant }] ||
-                        !vectors.TryGetValue(load.VectorAddress, out var loadAddress) || loadAddress.Kind != VectorKind.MaskedIndex ||
+                        !vectors.TryGetValue(load.VectorAddress, out var loadAddress) ||
+                        loadAddress.Kind is not (VectorKind.MaskedIndex or VectorKind.RemainderIndex) ||
                         !TryReadDescriptor(scalars, load.ScalarResource, out var loadResource))
                     {
                         return null;
                     }
 
                     source = loadResource;
+                    sourceIndex = loadAddress.Word;
+                    maskIndex = loadAddress.Kind == VectorKind.MaskedIndex;
                     loadOpcode = instruction.Opcode;
                     vectors[load.VectorData] = new VectorValue(VectorKind.Loaded);
                     break;
                 case "BufferStoreFormatX" or "BufferStoreDword":
-                    if (copy is not null || source is null || count is not { } limitCount || group is not { } groupValue || mask is not { } maskValue ||
+                    if (copy is not null || source is null || count is not { } limitCount || group is not { } groupValue || sourceIndex is not { } indexWord ||
                         instruction.Opcode != (loadOpcode == "BufferLoadFormatX" ? "BufferStoreFormatX" : "BufferStoreDword") ||
                         instruction.Control is not Gen5BufferMemoryControl { DwordCount: 1, OffsetBytes: 0, IndexEnabled: true, OffsetEnabled: false, Typed: false } store ||
                         instruction.Sources is not [_, _, { Kind: Gen5OperandKind.EncodedConstant, Value: ZeroConstant }] ||
@@ -263,7 +295,7 @@ public static class BoundedFillDetector
                         return null;
                     }
 
-                    copy = new BoundedCopy(groupValue, limitCount, maskValue, source, destination, MaskIndex: true);
+                    copy = new BoundedCopy(groupValue, limitCount, indexWord, source, destination, maskIndex);
                     break;
                 default:
                     return null;
@@ -273,13 +305,253 @@ public static class BoundedFillDetector
         return copy;
     }
 
+    // 0x4F7FFFFE as a float: 4294966784.0, the largest float below 2^32. Scaling the
+    // reciprocal by it keeps the first estimate of 2^32 / n at or below the true value.
+    private const uint ReciprocalScale = 0x4F7FFFFE;
+    private const uint VccLow = 106;
+    private const uint VccHigh = 107;
+    private const int ReciprocalRemainderLength = 18;
+
+    /// <summary>
+    /// Proves that the instructions from <paramref name="start"/> compute <c>i % n</c> for a
+    /// global thread index <c>i</c> and a known scalar word <c>n</c>, the expansion LLVM's AMDGPU
+    /// backend emits for a 32-bit unsigned remainder by a uniform divisor
+    /// (AMDGPULegalizerInfo::legalizeUnsignedDIV_REM32Impl):
+    /// <code>
+    /// z = cvt_u32(rcp_iflag(cvt_f32(n)) * 0x4F7FFFFE)   first estimate of 2^32 / n, never above it
+    /// z = z + mulhi(z, (0 - n) * z)                     one Newton-Raphson step (z read back with readfirstlane)
+    /// r = i - mulhi(i, z) * n                           remainder estimate, below 3n
+    /// if (r >= n) r = r - n;  if (r >= n) r = r - n     two corrections
+    /// </code>
+    /// which is exact for every 32-bit <c>i</c> and every <c>n != 0</c> (the executor refuses a
+    /// modulus of 0) when the float steps round to nearest, the mode the expansion is generated
+    /// for and the only one the translators emit: the program's float mode is not inspected here,
+    /// and a reciprocal rounded upward (one ulp above) would make the estimate exceed 2^32 / n and
+    /// the remainder wrong, on the emulated GPU and in the read-through alike. Each step is checked operand by operand: the divisor in the remainder,
+    /// the corrections and the reciprocal is the one scalar, it is not written in between,
+    /// the index is not written, the reciprocal scale is the constant above, the read-back lane
+    /// holds a value computed from the divisor alone, and no instruction carries a modifier,
+    /// SDWA or DPP word. On success the remainder register is marked
+    /// <see cref="VectorKind.RemainderIndex"/> and every other register the sequence wrote is
+    /// forgotten. Returns null on success, otherwise the step that was not proven.
+    /// </summary>
+    private static string? MatchReciprocalRemainder(
+        IReadOnlyList<Gen5ShaderInstruction> instructions,
+        int start,
+        Dictionary<uint, FillWord?> scalars,
+        Dictionary<uint, VectorValue> vectors,
+        out int next)
+    {
+        next = start;
+        var steps = new Gen5ShaderInstruction[ReciprocalRemainderLength];
+        var taken = 0;
+        var position = start;
+        for (; position < instructions.Count && taken < steps.Length; position++)
+        {
+            if (instructions[position].Opcode != "SWaitcnt")
+            {
+                steps[taken++] = instructions[position];
+            }
+        }
+
+        if (taken != steps.Length)
+        {
+            return "sequence too short";
+        }
+
+        string? Expect(int step, string opcode, Gen5ShaderEncoding encoding, int words) =>
+            steps[step].Opcode != opcode ? $"step {step} is {steps[step].Opcode}, not {opcode}"
+            : steps[step].Encoding != encoding ? $"step {step} {opcode} has encoding {steps[step].Encoding}"
+            : steps[step].Words.Count != words ? $"step {step} {opcode} has {steps[step].Words.Count} words"
+            : steps[step].Encoding == Gen5ShaderEncoding.Vop3 &&
+              steps[step].Control is not Gen5Vop3Control { AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false, OperandSelect: 0 }
+                ? $"step {step} {opcode} has modifiers"
+            : null;
+
+        static bool Scalar(Gen5Operand operand, uint register) => operand is { Kind: Gen5OperandKind.ScalarRegister } && operand.Value == register;
+        static bool Vector(Gen5Operand operand, uint register) => operand is { Kind: Gen5OperandKind.VectorRegister } && operand.Value == register;
+        static bool Pair(IReadOnlyList<Gen5Operand> sources, Func<Gen5Operand, bool> first, Func<Gen5Operand, bool> second) =>
+            sources.Count >= 2 && ((first(sources[0]) && second(sources[1])) || (first(sources[1]) && second(sources[0])));
+
+        // z = cvt_u32(rcp_iflag(cvt_f32(n)) * scale), all in one register.
+        if (Expect(0, "VCvtF32U32", Gen5ShaderEncoding.Vop1, 1) is { } refusal0)
+        {
+            return refusal0;
+        }
+
+        if (steps[0].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } estimate] ||
+            steps[0].Sources is not [{ Kind: Gen5OperandKind.ScalarRegister } divisorOperand])
+        {
+            return "the reciprocal is not of a scalar";
+        }
+
+        var divisor = divisorOperand.Value;
+        if (divisor is VccLow or VccHigh || ReadScalar(scalars, divisor) is not { } divisorWord)
+        {
+            return $"divisor s{divisor} is not a known word";
+        }
+
+        if (Expect(1, "SSubI32", Gen5ShaderEncoding.Sop2, 1) is { } refusal1)
+        {
+            return refusal1;
+        }
+
+        if (steps[1].Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister } negated] ||
+            steps[1].Sources is not [{ Kind: Gen5OperandKind.EncodedConstant, Value: ZeroConstant }, var negatedSource] ||
+            !Scalar(negatedSource, divisor))
+        {
+            return "the negated divisor is not 0 - n";
+        }
+
+        if ((Expect(2, "VRcpIflagF32", Gen5ShaderEncoding.Vop1, 1) ?? Expect(3, "VMulF32", Gen5ShaderEncoding.Vop2, 2) ??
+            Expect(4, "VCvtU32F32", Gen5ShaderEncoding.Vop1, 1)) is { } refusal2)
+        {
+            return refusal2;
+        }
+
+        if (steps[2].Destinations is not [var rcpDestination] || !Vector(rcpDestination, estimate.Value) ||
+            steps[2].Sources is not [var rcpSource] || !Vector(rcpSource, estimate.Value) ||
+            steps[3].Destinations is not [var scaledDestination] || !Vector(scaledDestination, estimate.Value) ||
+            (steps[3].Words[0] & 0x1FF) != 255 ||
+            steps[3].Sources is not [{ Kind: Gen5OperandKind.LiteralConstant, Value: ReciprocalScale }, var scaledSource] ||
+            !Vector(scaledSource, estimate.Value) ||
+            steps[4].Destinations is not [var convertedDestination] || !Vector(convertedDestination, estimate.Value) ||
+            steps[4].Sources is not [var convertedSource] || !Vector(convertedSource, estimate.Value))
+        {
+            return "the estimate is not cvt_u32(rcp(cvt_f32(n)) * 0x4F7FFFFE) in one register";
+        }
+
+        // The estimate depends on n alone, so every active lane holds it and readfirstlane
+        // reads it; the exec mask is not empty here (the execz branch skipped to the end).
+        if ((Expect(5, "VReadfirstlaneB32", Gen5ShaderEncoding.Vop1, 1) ?? Expect(6, "SMulI32", Gen5ShaderEncoding.Sop2, 1) ??
+            Expect(7, "SMulHiU32", Gen5ShaderEncoding.Sop2, 1) ?? Expect(8, "VAddI32", Gen5ShaderEncoding.Vop2, 1)) is { } refusal3)
+        {
+            return refusal3;
+        }
+
+        if (steps[5].Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister } uniform] ||
+            steps[5].Sources is not [var readSource] || !Vector(readSource, estimate.Value) ||
+            uniform.Value == divisor || uniform.Value == negated.Value)
+        {
+            return "the estimate is not read back into its own scalar";
+        }
+
+        if (steps[6].Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister } product] ||
+            !Pair(steps[6].Sources, operand => Scalar(operand, negated.Value), operand => Scalar(operand, uniform.Value)) ||
+            product.Value == uniform.Value || product.Value == divisor ||
+            steps[7].Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister } correction] ||
+            !Pair(steps[7].Sources, operand => Scalar(operand, product.Value), operand => Scalar(operand, uniform.Value)) ||
+            correction.Value == divisor ||
+            steps[8].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } refined] ||
+            steps[8].Sources is not [var addScalar, var addVector] ||
+            !Scalar(addScalar, correction.Value) || !Vector(addVector, estimate.Value))
+        {
+            return "the Newton-Raphson step is not z + mulhi(z, (0 - n) * z)";
+        }
+
+        // q = mulhi(i, z); r = i - q * n.
+        if ((Expect(9, "VMulHiU32", Gen5ShaderEncoding.Vop3, 2) ?? Expect(10, "VMulLoU32", Gen5ShaderEncoding.Vop3, 2) ??
+            Expect(11, "VSubI32", Gen5ShaderEncoding.Vop2, 1)) is { } refusal4)
+        {
+            return refusal4;
+        }
+
+        if (steps[9].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } quotient] ||
+            steps[9].Sources is not [var quotientLeft, var quotientRight, ..] ||
+            !Pair([quotientLeft, quotientRight], operand => Vector(operand, refined.Value), operand => operand.Kind == Gen5OperandKind.VectorRegister))
+        {
+            return "the quotient is not mulhi(i, z)";
+        }
+
+        var dividend = Vector(quotientLeft, refined.Value) && !Vector(quotientRight, refined.Value) ? quotientRight.Value
+            : Vector(quotientRight, refined.Value) && !Vector(quotientLeft, refined.Value) ? quotientLeft.Value
+            : uint.MaxValue;
+        if (dividend == uint.MaxValue || !vectors.TryGetValue(dividend, out var dividendValue) || dividendValue.Kind != VectorKind.GlobalIndex)
+        {
+            return "the dividend is not the global thread index";
+        }
+
+        if (steps[10].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } multiple] ||
+            steps[10].Sources is not [var multipleLeft, var multipleRight, ..] ||
+            !Pair([multipleLeft, multipleRight], operand => Scalar(operand, divisor), operand => Vector(operand, quotient.Value)) ||
+            steps[11].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } remainder] ||
+            steps[11].Sources is not [var minuend, var subtrahend] ||
+            !Vector(minuend, dividend) || !Vector(subtrahend, multiple.Value))
+        {
+            return "the remainder estimate is not i - q * n";
+        }
+
+        // Two corrections: vcc = n <= r; t = r - n; r = vcc ? t : r.
+        var current = remainder.Value;
+        for (var round = 0; round < 2; round++)
+        {
+            var at = 12 + round * 3;
+            if ((Expect(at, "VCmpLeU32", Gen5ShaderEncoding.Vopc, 1) ?? Expect(at + 1, "VSubrevI32", Gen5ShaderEncoding.Vop2, 1) ??
+                Expect(at + 2, "VCndmaskB32", Gen5ShaderEncoding.Vop2, 1)) is { } refusal5)
+            {
+                return refusal5;
+            }
+
+            if (steps[at].Destinations.Count != 0 ||
+                steps[at].Sources is not [var limit, var tested] || !Scalar(limit, divisor) || !Vector(tested, current) ||
+                steps[at + 1].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } reduced] || reduced.Value == current ||
+                steps[at + 1].Sources is not [var reducedBy, var reducedFrom] || !Scalar(reducedBy, divisor) || !Vector(reducedFrom, current) ||
+                steps[at + 2].Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } selected] ||
+                steps[at + 2].Sources is not [var kept, var taken2] || !Vector(kept, current) || !Vector(taken2, reduced.Value))
+            {
+                return $"correction {round + 1} is not r = n <= r ? r - n : r";
+            }
+
+            current = selected.Value;
+        }
+
+        // Neither the index nor the divisor may change while the sequence still reads them.
+        for (var step = 0; step < steps.Length; step++)
+        {
+            foreach (var destination in steps[step].Destinations)
+            {
+                if ((destination.Kind == Gen5OperandKind.VectorRegister && destination.Value == dividend && step < 11) ||
+                    (destination.Kind == Gen5OperandKind.ScalarRegister && destination.Value == divisor) ||
+                    (destination.Kind == Gen5OperandKind.ScalarRegister && destination.Value is ExecRegister or ExecRegister + 1 or MarkerRegister))
+                {
+                    return $"step {step} writes {destination}, which the remainder still needs";
+                }
+            }
+        }
+
+        for (var step = 0; step < steps.Length; step++)
+        {
+            foreach (var destination in steps[step].Destinations)
+            {
+                if (destination.Kind == Gen5OperandKind.ScalarRegister)
+                {
+                    scalars[destination.Value] = null;
+                }
+                else if (destination.Kind == Gen5OperandKind.VectorRegister)
+                {
+                    vectors.Remove(destination.Value);
+                }
+            }
+
+            if (steps[step].Encoding == Gen5ShaderEncoding.Vopc)
+            {
+                scalars[VccLow] = null;
+                scalars[VccHigh] = null;
+            }
+        }
+
+        vectors[current] = new VectorValue(VectorKind.RemainderIndex, Word: divisorWord);
+        next = position;
+        return null;
+    }
+
     private const uint Shift64 = 134;
     private const uint ZeroConstant = 128;
     private const uint NullScalar = 125;
     private const uint MarkerRegister = 124;
     private const uint ThreadIndexRegister = 0;
 
-    private enum VectorKind { GlobalIndex, OffsetIndex, Constant, Word, MaskedIndex, Loaded }
+    private enum VectorKind { GlobalIndex, OffsetIndex, Constant, Word, MaskedIndex, RemainderIndex, Loaded }
 
     private readonly record struct VectorValue(VectorKind Kind, uint Constant = 0, FillWord Word = default);
 
