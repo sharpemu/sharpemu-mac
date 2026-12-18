@@ -29,6 +29,7 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
     private readonly FakePipelineProvider _pipelines = new();
     private readonly RenderExecutor _executor;
     private readonly FatalScope _fatal = new();
+    private readonly bool _releaseForImageReads = RenderRecorder.ReleaseForImageReads;
 
     public RenderExecutorFragmentImageReadTests()
     {
@@ -37,7 +38,11 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
         _executor = new RenderExecutor(_host, _pipelines);
     }
 
-    public void Dispose() => _fatal.Dispose();
+    public void Dispose()
+    {
+        RenderRecorder.ReleaseForImageReads = _releaseForImageReads;
+        _fatal.Dispose();
+    }
 
     private static uint[] Face(ulong address) =>
         RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 256, 256, tile: GuestTileMode.RenderTarget);
@@ -47,7 +52,8 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
         ImageStage(ShaderStageKind.Pixel, kind, read, written, descriptor, withShape);
 
     private static ShaderStageResources ImageStage(
-        ShaderStageKind stage, ImageResourceClass kind, bool read, bool written, uint[] descriptor, bool withShape = true, bool atomic = false)
+        ShaderStageKind stage, ImageResourceClass kind, bool read, bool written, uint[] descriptor, bool withShape = true, bool atomic = false,
+        bool plain = true, ulong hash = 0xFACE, bool deviceStores = false)
     {
         var shape = new ImageResource
         {
@@ -59,11 +65,14 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
             Read = read,
             Written = written,
             Atomic = atomic,
+            PlainAccess = plain,
         };
         var program = new ShaderProgramInfo
         {
             Stage = stage,
-            Hash = 0xFACE,
+            Hash = hash,
+            WritesDeviceAddresses = deviceStores,
+            UsesDeviceAddresses = deviceStores,
             ParameterExportMask = 1,
             Images = [new ImageResourceInfo(kind, written)],
             Resources = withShape ? new SpecializedResourceInfo { Info = new ShaderResourceInfo { Images = [shape] } } : null,
@@ -94,6 +103,12 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
         Assert.Equal(FragmentBarrier, _host.Calls[end + 1]);
         Assert.True(_host.Calls.IndexOf(Draw) > end + 1, string.Join(" | ", _host.Calls));
     }
+
+    // A draw that only ever updates the face atomically (ImageResource.AtomicOnly), as the shader tracker records it.
+    private void UpdateTheFaceAtomically() =>
+        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Storage, read: true, written: true, Face(FaceAddress), atomic: true, plain: false));
+
+    private int Releases => _host.Calls.Count(call => call == FragmentBarrier);
 
     private void AssertPassKeptOpen()
     {
@@ -185,7 +200,8 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
     public void AnAtomicUpdateOfTheStoredImageEndsThePassFirst()
     {
         StoreIntoTheFace();
-        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Storage, read: false, written: true, Face(FaceAddress), atomic: true));
+        // Even one that only updates it atomically: the store before it was plain.
+        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Storage, read: true, written: true, Face(FaceAddress), atomic: true, plain: false));
 
         AssertReleasedBeforeTheDraw();
     }
@@ -207,6 +223,126 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
         StoreInto(NoTexture(FaceAddress));
         DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(FaceAddress)));
 
+        AssertPassKeptOpen();
+    }
+
+    [Fact]
+    public void AtomicUpdatesAfterAtomicUpdatesKeepThePassOpen()
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            UpdateTheFaceAtomically();
+        }
+
+        Assert.Equal(0, Releases);
+        Assert.DoesNotContain("end_rendering", _host.Calls);
+    }
+
+    [Fact]
+    public void ASampleOfAnAtomicallyUpdatedImageEndsThePassFirst()
+    {
+        UpdateTheFaceAtomically();
+        _host.Calls.Clear();
+        DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void AnAtomicUpdateBesideAPlainLoadIsARead()
+    {
+        UpdateTheFaceAtomically();
+        _host.Calls.Clear();
+        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Storage, read: true, written: true, Face(FaceAddress), atomic: true, plain: true));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    // Draw after draw storing to one image keeps one recorded span, so an unrelated read stays in the pass.
+    [Fact]
+    public void ManyStoresToOneImageDoNotMakeItsBytesUnknown()
+    {
+        for (var i = 0; i < 100; i++)
+        {
+            DrawWith(PixelStage(ImageResourceClass.Storage, read: false, written: true, Face(FaceAddress)));
+        }
+
+        _host.Calls.Clear();
+        DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(OtherAddress)));
+
+        AssertPassKeptOpen();
+    }
+
+    [Fact]
+    public void StoresToMoreImagesThanTheCapOverlapEveryRead()
+    {
+        for (ulong i = 0; i < 65; i++)
+        {
+            DrawWith(PixelStage(ImageResourceClass.Storage, read: false, written: true, Face(FaceAddress + i * 0x100_0000)));
+        }
+
+        _host.Calls.Clear();
+        DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(OtherAddress + 0x1000_0000)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void AReaderWhoseHashIsZeroStillEndsThePass()
+    {
+        StoreIntoTheFace();
+        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Sampled, read: true, written: false, Face(FaceAddress), hash: 0));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void AReadWhoseDescriptorIsMissingOverlapsTheStores()
+    {
+        StoreIntoTheFace();
+        var reader = PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(OtherAddress));
+        DrawWith(new ShaderStageResources(reader.Program, new ResourceSnapshot { Images = [] }));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void ASampleOfBytesADeferredBufferStoreWroteEndsThePassFirst()
+    {
+        DrawWith(Stage(Program(ShaderStageKind.Pixel, buffers: [new BufferResourceInfo(false, true, false, false, false, 4)]),
+            buffers: [BufferDescriptor(FaceAddress, 4, 16)]));
+        Assert.True(_executor.HasUnorderedStoresInOpenPass);
+        _host.Calls.Clear();
+        DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    // Stores through device addresses name no bytes; counting them as overlapping every image read would end the
+    // pass before nearly every later draw, so they are not checked (see the RenderRecorder.FragmentImageReads header).
+    [Fact]
+    public void AStoreThroughADeviceAddressIsNotCheckedAgainstImageReads()
+    {
+        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Sampled, read: true, written: false, Face(OtherAddress), deviceStores: true));
+        Assert.True(_executor.HasUnorderedStoresInOpenPass);
+        _host.Calls.Clear();
+        DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(FaceAddress)));
+
+        AssertPassKeptOpen();
+    }
+
+    [Fact]
+    public void WithTheSwitchOffTheStoresAreNotNoted()
+    {
+        RenderRecorder.ReleaseForImageReads = false;
+        StoreIntoTheFace();
+        DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(FaceAddress)));
+        AssertPassKeptOpen();
+
+        // Nothing was noted while it was off, so turning it on mid-pass finds no stored image.
+        RenderRecorder.ReleaseForImageReads = true;
+        _host.Calls.Clear();
+        DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(FaceAddress)));
         AssertPassKeptOpen();
     }
 

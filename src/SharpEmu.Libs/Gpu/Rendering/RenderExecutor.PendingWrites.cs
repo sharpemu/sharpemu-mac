@@ -267,7 +267,8 @@ public sealed partial class RenderExecutor
 
     // The guest bytes a bound image descriptor covers; false when it covers none. A descriptor the texture builder
     // rejects covers none: the host binds it as null and reports it (MetalRenderHost.ResolveDirectTexture), so
-    // resolving it again here must not stop the GPU.
+    // resolving it again here must not stop the GPU. Games leave such words in slots for many draws, so a rejection
+    // is remembered by its words and shape instead of being thrown again on every draw.
     internal static bool TryGetImageData(ShaderProgramInfo program, ImageResource image, uint[] words, int imageIndex, out GuestSpan data)
     {
         data = default;
@@ -277,6 +278,12 @@ public sealed partial class RenderExecutor
         }
 
         var shape = ImageRequestBuilders.ShapeOf(image);
+        var domain = program.Frontend?.CacheDomain ?? 0;
+        if (Volatile.Read(ref _rejectedTextureCount) != 0 && RejectedTextures.ContainsKey(RejectedTexture.Of(words, shape, domain)))
+        {
+            return false;
+        }
+
         TextureRequestResolution resolution;
         try
         {
@@ -289,11 +296,41 @@ public sealed partial class RenderExecutor
         }
         catch (TextureDescriptorRejectedException)
         {
+            if (Volatile.Read(ref _rejectedTextureCount) >= MaxRejectedTextures)
+            {
+                RejectedTextures.Clear();
+                Volatile.Write(ref _rejectedTextureCount, 0);
+            }
+
+            if (RejectedTextures.TryAdd(RejectedTexture.Of(words, shape, domain), 0))
+            {
+                Interlocked.Increment(ref _rejectedTextureCount);
+            }
+
             return false;
         }
 
         data = resolution.Request.Description.Data;
         return data.Size != 0;
+    }
+
+    private const int MaxRejectedTextures = 4096;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<RejectedTexture, byte> RejectedTextures = new();
+    private static int _rejectedTextureCount;
+
+    // A descriptor the texture builder rejected: up to eight words, their count, the shader's view of the image and
+    // the frontend that resolved it.
+    private readonly record struct RejectedTexture(UInt128 Low, UInt128 High, int Length, ShaderImageShape Shape, ulong Domain)
+    {
+        public static RejectedTexture Of(uint[] words, in ShaderImageShape shape, ulong domain)
+        {
+            Span<uint> padded = stackalloc uint[8];
+            words.AsSpan(0, Math.Min(words.Length, 8)).CopyTo(padded);
+            return new RejectedTexture(
+                System.Runtime.InteropServices.MemoryMarshal.Read<UInt128>(System.Runtime.InteropServices.MemoryMarshal.AsBytes(padded[..4])),
+                System.Runtime.InteropServices.MemoryMarshal.Read<UInt128>(System.Runtime.InteropServices.MemoryMarshal.AsBytes(padded[4..])),
+                words.Length, shape, domain);
+        }
     }
 }
 

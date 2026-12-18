@@ -98,10 +98,11 @@ internal sealed partial class RenderRecorder
 
         NoteFragmentImageWrites(in stage);
         var program = stage.Program!;
-        if (program.WritesDeviceAddresses || RenderExecutor.WritesStorageImage(program) || _fragmentWriteRanges.Count >= MaxFragmentWriteRanges)
+        if (program.WritesDeviceAddresses || RenderExecutor.WritesStorageImage(program))
         {
+            // Untracked for indirect arguments; the buffer ranges still serve image reads
+            // (ReadsFragmentWrites), which check storage images on their own.
             _fragmentWritesUntracked = true;
-            return;
         }
 
         var descriptors = stage.Resources.Buffers;
@@ -119,11 +120,35 @@ internal sealed partial class RenderRecorder
                 return;
             }
 
-            if (descriptor.Address != 0 && footprint != 0)
+            if (descriptor.Address != 0 && footprint != 0 && !NoteFragmentWriteRange(descriptor.Address, descriptor.Address + footprint))
             {
-                _fragmentWriteRanges.Add((descriptor.Address, descriptor.Address + footprint));
+                _fragmentWritesUntracked = true;
+                return;
             }
         }
+    }
+
+    // Adds a stored buffer range, unless a recorded range holds it; one it meets or touches grows to the union, so
+    // draw after draw storing to one buffer keeps one range. False when the range would pass the cap.
+    private bool NoteFragmentWriteRange(ulong start, ulong end)
+    {
+        for (var i = 0; i < _fragmentWriteRanges.Count; i++)
+        {
+            var (recordedStart, recordedEnd) = _fragmentWriteRanges[i];
+            if (start <= recordedEnd && recordedStart <= end)
+            {
+                _fragmentWriteRanges[i] = (Math.Min(start, recordedStart), Math.Max(end, recordedEnd));
+                return true;
+            }
+        }
+
+        if (_fragmentWriteRanges.Count >= MaxFragmentWriteRanges)
+        {
+            return false;
+        }
+
+        _fragmentWriteRanges.Add((start, end));
+        return true;
     }
 
     private const int MaxFragmentWriteRanges = 64;

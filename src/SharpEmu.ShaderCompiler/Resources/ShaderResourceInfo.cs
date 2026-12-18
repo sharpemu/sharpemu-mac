@@ -83,6 +83,10 @@ public sealed class ImageResource
     public bool Read { get; set; }
     public bool Written { get; set; }
     public bool Atomic { get; set; }
+    // A load, sample or store that is not an atomic. An image with Atomic and no plain access is only ever updated
+    // atomically, in device memory, so such updates need no ordering against each other (RenderRecorder).
+    public bool PlainAccess { get; set; }
+    public bool AtomicOnly => Atomic && !PlainAccess;
     // An image atomic on 64-bit texels (DMASK 0x3, or 0xF for a compare-swap pair), such
     // as a visibility buffer packing depth and an ID into one 32_32_UINT texel.
     public bool Atomic64 { get; set; }
