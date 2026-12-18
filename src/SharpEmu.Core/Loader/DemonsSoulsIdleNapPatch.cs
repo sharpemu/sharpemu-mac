@@ -108,6 +108,95 @@ internal static class DemonsSoulsIdleNapPatch
 
     private static readonly byte[] OriginalReportTail = Convert.FromHexString("C60513018902014489");
 
+    /// <summary>The register WaitForJobs holds the worker's last-job TSC in at its TSC read.</summary>
+    internal enum SlotRegister
+    {
+        R12,
+        R15,
+    }
+
+    /// <summary>One build's nap sites: the callees, the worker loop's RunJob and ChooseJobToRun
+    /// calls, WaitForJobs' TSC read, the branch around its deadlock report and the report's dead
+    /// bytes, the scheduler offset of the per-worker last-job TSC slots and the register WaitForJobs
+    /// keeps the slot in. <see cref="ReportTail"/> (v01.004 only) is the report's flag-and-join tail
+    /// that ends RunJob's wrapper; without it the wrapper ends in the block. Wake-on-ready has
+    /// sites for <see cref="HasWakeSites"/> builds only.</summary>
+    internal sealed record NapBuild(
+        string Name,
+        ulong ReadTsc,
+        ulong WorkerIndex,
+        ulong ChooseJobToRun,
+        ulong RunJob,
+        ulong RunJobCall,
+        ulong ChooseJobCall,
+        ulong WaitTscCall,
+        ulong DeadlockBranch,
+        byte[] OriginalDeadlockBranch,
+        ulong ReportBlock,
+        byte[] OriginalReportBlock,
+        ulong AfterReport,
+        ulong? ReportTail,
+        byte[]? OriginalReportTail,
+        int SlotOffset,
+        SlotRegister SlotRegister,
+        bool HasWakeSites);
+
+    internal static readonly NapBuild V01004 = new(
+        "v01.004.000",
+        ReadTsc,
+        WorkerIndex,
+        ChooseJobToRun,
+        RunJob,
+        RunJobCall,
+        ChooseJobCall,
+        WaitTscCall,
+        DeadlockBranch,
+        OriginalDeadlockBranch,
+        ReportBlock,
+        OriginalReportBlock,
+        AfterReport,
+        ReportTail,
+        OriginalReportTail,
+        SlotOffset: 0xF00,
+        SlotRegister.R12,
+        HasWakeSites: true);
+
+    // v01.005.000: the scheduler moved by -0x4DA50 and was rebuilt. WaitForJobs (0x820FE0, named
+    // by its CheckForDeadlock assert) reads the worker's slot [S+0xE10+8w] into r15 before its TSC
+    // read (0x8210D1, ReadTsc 0x816D10 = rdtsc), then, once idle past twice the deadlock timeout,
+    // takes the lock at [S+0xE88] and calls CheckForDeadlock (0x821FD0); "je 0x821202" (0x821170)
+    // skips the report when there is none and 0x821202 releases the lock. The report is
+    // 0x821176..0x8211EE (the live idle path resumes at 0x8211EE; its flag set at 0x8211FB has no
+    // room for the wrapper's tail). The worker loop (0x820EC0) calls RunJob (0x821B90, which
+    // stamps the slot with the TSC at job start) at 0x820F16 and ChooseJobToRun (0x821220) at
+    // 0x820F3B; WorkerIndex is 0x817F40. The scheduler's queue layout moved too, so wake-on-ready
+    // (which reads it) has no sites here.
+    internal static readonly NapBuild V01005 = new(
+        "v01.005.000",
+        ReadTsc: 0x816D10,
+        WorkerIndex: 0x817F40,
+        ChooseJobToRun: 0x821220,
+        RunJob: 0x821B90,
+        RunJobCall: 0x820F16,
+        ChooseJobCall: 0x820F3B,
+        WaitTscCall: 0x8210D1,
+        DeadlockBranch: 0x821170,
+        OriginalDeadlockBranch: Convert.FromHexString("0F848C000000"),
+        ReportBlock: 0x821176,
+        OriginalReportBlock: Convert.FromHexString(
+            "4183FC020F8282000000488B05A92B79028038007476803DA5347902007566488D05C5E6CF01BF05000000BE01000000" +
+            "488D158AE3D5014C8D4DB831C94531C0488945B8488D05F1E6CF01488945C0488D05274CD501C745C8D10200004889" +
+            "042431C0E872680000488B7DA8488B75B084C07411CD41EB14"),
+        AfterReport: 0x821202,
+        ReportTail: null,
+        OriginalReportTail: null,
+        SlotOffset: 0xE10,
+        SlotRegister.R15,
+        HasWakeSites: false);
+
+    /// <summary>The known builds, in the order they are tried.</summary>
+    internal static readonly NapBuild[] Builds = [V01004, V01005];
+
     internal static bool IsEnabled =>
         !string.Equals(Environment.GetEnvironmentVariable(EnvironmentVariable), "0", StringComparison.Ordinal);
 
@@ -146,16 +235,28 @@ internal static class DemonsSoulsIdleNapPatch
         // The guest-visible rate: the stamps come from the title's own ReadTsc, a guest TSC read the rewrite scales.
         var thresholdTicks = ThresholdTicks(idleMicroseconds, KernelRuntimeCompatExports.TscFrequency);
 
-        // Verify before the stub is mapped; the patcher verifies again before writing.
-        foreach (var patch in BuildPatches(thresholdTicks, napMicroseconds, napStub: 0))
+        // Verify a whole build before the stub is mapped; the patcher verifies again before writing.
+        NapBuild? build = null;
+        var mismatches = new List<string>();
+        foreach (var candidate in Builds)
         {
-            if (!Matches(memory, imageBase + patch.Offset, patch.Old!))
+            var mismatch = BuildPatches(candidate, thresholdTicks, napMicroseconds, napStub: 0)
+                .FirstOrDefault(patch => !Matches(memory, imageBase + patch.Offset, patch.Old!));
+            if (mismatch.Old is null)
             {
-                Console.Error.WriteLine(
-                    $"[LOADER][WARN] {titleId}: idle job-worker nap skipped, the executable does not carry the " +
-                    $"expected bytes at 0x{patch.Offset:X} (a different build?).");
-                return false;
+                build = candidate;
+                break;
             }
+
+            mismatches.Add($"{candidate.Name} at 0x{mismatch.Offset:X}");
+        }
+
+        if (build is null)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] {titleId}: idle job-worker nap skipped, the executable is none of the known builds " +
+                $"(expected bytes missing: {string.Join(", ", mismatches)}).");
+            return false;
         }
 
         var napStub = addImportStub(IdleNapExports.Nid);
@@ -165,20 +266,22 @@ internal static class DemonsSoulsIdleNapPatch
             return false;
         }
 
-        var wake = PrepareWake(memory, imageBase, titleId, thresholdTicks, napMicroseconds, addImportStub, allocateCode);
-        GuestBytePatcher.Apply(memory, programHeaders, imageBase, BuildPatches(thresholdTicks, napMicroseconds, napStub, wake));
+        var wake = PrepareWake(build, memory, imageBase, titleId, thresholdTicks, napMicroseconds, addImportStub, allocateCode);
+        GuestBytePatcher.Apply(memory, programHeaders, imageBase, BuildPatches(build, thresholdTicks, napMicroseconds, napStub, wake));
         Console.Error.WriteLine(wake is null
             ? $"[LOADER][INFO] {titleId}: idle job workers nap {napMicroseconds} us once idle for {idleMicroseconds} us " +
-              $"({thresholdTicks} TSC ticks; set {EnvironmentVariable}=0 to keep them spinning)."
+              $"(build {build.Name}; {thresholdTicks} TSC ticks; set {EnvironmentVariable}=0 to keep them spinning)."
             : $"[LOADER][INFO] {titleId}: idle job workers wait for ready jobs (timeout {napMicroseconds} us) once idle " +
-              $"for {idleMicroseconds} us ({thresholdTicks} TSC ticks; trampolines at 0x{wake.CodeAddress:X}; set " +
-              $"{WakeEnvironmentVariable}=0 for the timed nap, {EnvironmentVariable}=0 to keep them spinning).");
+              $"for {idleMicroseconds} us (build {build.Name}; {thresholdTicks} TSC ticks; trampolines at " +
+              $"0x{wake.CodeAddress:X}; set {WakeEnvironmentVariable}=0 for the timed nap, {EnvironmentVariable}=0 to " +
+              "keep them spinning).");
         return true;
     }
 
     // Verifies the wake sites, maps the wait and wake stubs and writes the trampolines; null
     // (nap mode) when switched off or anything is missing.
     private static WakeLayout? PrepareWake(
+        NapBuild build,
         IVirtualMemory memory,
         ulong imageBase,
         string? titleId,
@@ -189,6 +292,14 @@ internal static class DemonsSoulsIdleNapPatch
     {
         if (!IsWakeEnabled || allocateCode is null)
         {
+            return null;
+        }
+
+        if (!build.HasWakeSites)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] {titleId}: job-worker wake-on-ready skipped (no sites for build {build.Name}); " +
+                "idle workers nap instead.");
             return null;
         }
 
@@ -238,7 +349,7 @@ internal static class DemonsSoulsIdleNapPatch
                 try
                 {
                     // Also encodes every call between the block and the image.
-                    _ = BuildPatches(thresholdTicks, timeoutMicroseconds, napStub: 0, layout);
+                    _ = BuildPatches(build, thresholdTicks, timeoutMicroseconds, napStub: 0, layout);
                     code = BuildWakeCode(layout, thresholdTicks, timeoutMicroseconds, out _);
                 }
                 catch (OverflowException)
@@ -304,16 +415,30 @@ internal static class DemonsSoulsIdleNapPatch
         long thresholdTicks,
         uint napMicroseconds,
         ulong napStub,
+        WakeLayout? wake = null) =>
+        BuildPatches(V01004, thresholdTicks, napMicroseconds, napStub, wake);
+
+    internal static List<GuestBytePatcher.Patch> BuildPatches(
+        NapBuild build,
+        long thresholdTicks,
+        uint napMicroseconds,
+        ulong napStub,
         WakeLayout? wake = null)
     {
-        var code = new Assembler(ReportBlock);
+        if (wake is not null && !build.HasWakeSites)
+        {
+            throw new ArgumentException($"build {build.Name} has no wake-on-ready sites", nameof(wake));
+        }
 
-        // T3: replaces WaitForJobs' TSC read; also called by T1 with the slot in r12. Naps when
-        // now - r12 reaches the threshold and returns the pre-nap TSC either way.
+        var r15 = build.SlotRegister == SlotRegister.R15;
+        var code = new Assembler(build.ReportBlock);
+
+        // T3: replaces WaitForJobs' TSC read; also called by T1 with the slot in the slot
+        // register. Naps when now - slot reaches the threshold and returns the pre-nap TSC either way.
         var t3 = code.Here;
-        code.Call(ReadTsc);
+        code.Call(build.ReadTsc);
         code.Emit(0x50);                                    // push rax
-        code.Emit(0x4C, 0x29, 0xE0);                        // sub rax, r12
+        code.Emit(0x4C, 0x29, r15 ? (byte)0xF8 : (byte)0xE0); // sub rax, r12 / r15
         code.Emit(0x48, 0x3D).Int32((int)thresholdTicks);  // cmp rax, threshold
         code.Emit(0x7C, 0x11);                              // jl  (past the nap)
         code.Emit(0xBF).Int32((int)napMicroseconds);       // mov edi, nap
@@ -323,49 +448,56 @@ internal static class DemonsSoulsIdleNapPatch
 
         // T1: wraps ChooseJobToRun(S, ...); on no job, loads the worker's slot and calls T3.
         var t1 = code.Here;
-        code.Emit(0x53, 0x41, 0x54);                        // push rbx; push r12
+        code.Emit(0x53, 0x41, r15 ? (byte)0x57 : (byte)0x54); // push rbx; push r12 / r15
         code.Emit(0x48, 0x89, 0xFB);                        // mov rbx, rdi
         code.Emit(0x50);                                    // push rax (alignment)
-        code.Call(ChooseJobToRun);
+        code.Call(build.ChooseJobToRun);
         code.Emit(0x84, 0xC0);                              // test al, al
         code.Emit(0x75, 0x14);                              // jnz (to the epilogue)
-        code.Call(WorkerIndex);
-        code.Emit(0x4C, 0x8B, 0xA4, 0xC3).Int32(0xF00);    // mov r12, [rbx+rax*8+0xF00]
+        code.Call(build.WorkerIndex);
+        code.Emit(0x4C, 0x8B, r15 ? (byte)0xBC : (byte)0xA4, 0xC3).Int32(build.SlotOffset); // mov r12 / r15, [rbx+rax*8+slots]
         code.Call(t3);
         code.Emit(0x31, 0xC0);                              // xor eax, eax
-        code.Emit(0x59, 0x41, 0x5C, 0x5B, 0xC3);            // pop rcx; pop r12; pop rbx; ret
+        code.Emit(0x59, 0x41, r15 ? (byte)0x5F : (byte)0x5C, 0x5B, 0xC3); // pop rcx; pop r12 / r15; pop rbx; ret
 
-        // T2: wraps RunJob(S, job); stamps the worker's slot with the TSC at job end. Its last
-        // instructions live in the report's tail.
+        // T2: wraps RunJob(S, job); stamps the worker's slot with the TSC at job end. With a
+        // report tail its last instructions live there.
         var t2 = code.Here;
         code.Emit(0x53);                                    // push rbx
         code.Emit(0x48, 0x89, 0xFB);                        // mov rbx, rdi
-        code.Call(RunJob);
-        code.Call(WorkerIndex);
+        code.Call(build.RunJob);
+        code.Call(build.WorkerIndex);
         code.Emit(0x48, 0x8D, 0x1C, 0xC3);                  // lea rbx, [rbx+rax*8]
-        code.Call(ReadTsc);
-        code.Emit(0xEB).Rel8(ReportTail);                   // jmp tail
-        var block = code.ToArray();
-        if (block.Length > OriginalReportBlock.Length)
+        code.Call(build.ReadTsc);
+        var stamp = build.ReportTail is { } tailAt ? new Assembler(tailAt) : code;
+        if (build.ReportTail is { } jumpTo)
         {
-            throw new InvalidOperationException($"idle nap trampolines need {block.Length} bytes, the report has {OriginalReportBlock.Length}");
+            code.Emit(0xEB).Rel8(jumpTo);                   // jmp tail
         }
 
-        var tail = new Assembler(ReportTail);
-        tail.Emit(0x48, 0x89, 0x83).Int32(0xF00);          // mov [rbx+0xF00], rax
-        tail.Emit(0x5B, 0xC3);                              // pop rbx; ret
+        stamp.Emit(0x48, 0x89, 0x83).Int32(build.SlotOffset); // mov [rbx+slots], rax
+        stamp.Emit(0x5B, 0xC3);                             // pop rbx; ret
+        var block = code.ToArray();
+        if (block.Length > build.OriginalReportBlock.Length)
+        {
+            throw new InvalidOperationException($"idle nap trampolines need {block.Length} bytes, the report has {build.OriginalReportBlock.Length}");
+        }
 
         List<GuestBytePatcher.Patch> patches =
         [
-            Site(DeadlockBranch, new Assembler(DeadlockBranch).Jmp(AfterReport).Emit(0x90).ToArray(), OriginalDeadlockBranch),
-            Site(ReportBlock, block, OriginalReportBlock.AsSpan(0, block.Length).ToArray()),
-            Site(ReportTail, tail.ToArray(), OriginalReportTail),
+            Site(build.DeadlockBranch, new Assembler(build.DeadlockBranch).Jmp(build.AfterReport).Emit(0x90).ToArray(), build.OriginalDeadlockBranch),
+            Site(build.ReportBlock, block, build.OriginalReportBlock.AsSpan(0, block.Length).ToArray()),
         ];
+        if (build.ReportTail is { } tail)
+        {
+            patches.Add(Site(tail, stamp.ToArray(), build.OriginalReportTail!));
+        }
+
         if (wake is null)
         {
-            patches.Add(Site(WaitTscCall, Call(WaitTscCall, t3), Call(WaitTscCall, ReadTsc)));
-            patches.Add(Site(ChooseJobCall, Call(ChooseJobCall, t1), Call(ChooseJobCall, ChooseJobToRun)));
-            patches.Add(Site(RunJobCall, Call(RunJobCall, t2), Call(RunJobCall, RunJob)));
+            patches.Add(Site(build.WaitTscCall, Call(build.WaitTscCall, t3), Call(build.WaitTscCall, build.ReadTsc)));
+            patches.Add(Site(build.ChooseJobCall, Call(build.ChooseJobCall, t1), Call(build.ChooseJobCall, build.ChooseJobToRun)));
+            patches.Add(Site(build.RunJobCall, Call(build.RunJobCall, t2), Call(build.RunJobCall, build.RunJob)));
             return patches;
         }
 

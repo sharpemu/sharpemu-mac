@@ -7,6 +7,7 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Loader;
 
+[Collection("TitleDisplayPatchEnvironment")]
 public sealed class TitleDisplayPatchesTests
 {
     private static readonly TitleDisplayPatches.Site[] Sites =
