@@ -313,38 +313,60 @@ internal static class AcmConvolution
         }
     }
 
+    // Moving a half's magnitude bits into a single and scaling by 2^112 re-biases the exponent (15 -> 127) and
+    // normalises a subnormal half, exactly: the product is a power-of-two scaling of a representable value.
+    private const uint HalfExponentScaleBits = 0x7780_0000u;
+
+    // A half magnitude shifted into place is above this when its exponent is all ones (infinity or NaN).
+    private const int HalfFiniteMagnitudeLimit = 0x0F7F_FFFF;
+
     /// <summary>Exact half to single conversion, four lanes; the same result as <c>(float)Half</c>.</summary>
     internal static Vector128<float> HalfToSingle(Vector128<uint> half)
     {
-        var exponentMask = Vector128.Create(0x0F80_0000u);
-        var exponentBias = Vector128.Create(0x3800_0000u);
-        var bits = (half & Vector128.Create(0x7FFFu)) << 13;
-        var exponent = bits & exponentMask;
-        bits += exponentBias;
-        bits += Vector128.Equals(exponent, exponentMask) & exponentBias;
-        var subnormal = (bits + Vector128.Create(0x0080_0000u)).AsSingle() - Vector128.Create(1f / 16384f);
-        var magnitude = Vector128.ConditionalSelect(
-            Vector128.Equals(exponent, Vector128<uint>.Zero).AsSingle(),
-            subnormal,
-            bits.AsSingle());
-        return (magnitude.AsUInt32() | ((half & Vector128.Create(0x8000u)) << 16)).AsSingle();
+        var magnitude = (half & Vector128.Create(0x7FFFu)) << 13;
+        var value = magnitude.AsSingle() * Vector128.Create(BitConverter.UInt32BitsToSingle(HalfExponentScaleBits));
+        // Infinity and NaN keep an all-ones exponent and their payload.
+        var special = Vector128.GreaterThan(magnitude.AsInt32(), Vector128.Create(HalfFiniteMagnitudeLimit)).AsUInt32() &
+            Vector128.Create(0x7F80_0000u);
+        return (value.AsUInt32() | special | ((half & Vector128.Create(0x8000u)) << 16)).AsSingle();
     }
 
     /// <summary>Exact half to single conversion, eight lanes; the same result as <c>(float)Half</c>.</summary>
     internal static Vector256<float> HalfToSingle(Vector256<uint> half)
     {
-        var exponentMask = Vector256.Create(0x0F80_0000u);
-        var exponentBias = Vector256.Create(0x3800_0000u);
-        var bits = (half & Vector256.Create(0x7FFFu)) << 13;
-        var exponent = bits & exponentMask;
-        bits += exponentBias;
-        bits += Vector256.Equals(exponent, exponentMask) & exponentBias;
-        var subnormal = (bits + Vector256.Create(0x0080_0000u)).AsSingle() - Vector256.Create(1f / 16384f);
-        var magnitude = Vector256.ConditionalSelect(
-            Vector256.Equals(exponent, Vector256<uint>.Zero).AsSingle(),
-            subnormal,
-            bits.AsSingle());
-        return (magnitude.AsUInt32() | ((half & Vector256.Create(0x8000u)) << 16)).AsSingle();
+        var magnitude = (half & Vector256.Create(0x7FFFu)) << 13;
+        var value = magnitude.AsSingle() * Vector256.Create(BitConverter.UInt32BitsToSingle(HalfExponentScaleBits));
+        var special = Vector256.GreaterThan(magnitude.AsInt32(), Vector256.Create(HalfFiniteMagnitudeLimit)).AsUInt32() &
+            Vector256.Create(0x7F80_0000u);
+        return (value.AsUInt32() | special | ((half & Vector256.Create(0x8000u)) << 16)).AsSingle();
+    }
+
+    /// <summary>Widens half values to singles, exactly (the same values as <c>(float)Half</c>).</summary>
+    internal static void HalfToSingle(ReadOnlySpan<byte> halves, Span<float> destination)
+    {
+        var count = halves.Length / 2;
+        if (destination.Length < count)
+        {
+            throw new ArgumentException("The destination must hold every value.", nameof(destination));
+        }
+
+        ref var source = ref MemoryMarshal.GetReference(halves);
+        ref var target = ref MemoryMarshal.GetReference(destination);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            for (; index <= count - (2 * Vector128<float>.Count); index += 2 * Vector128<float>.Count)
+            {
+                var packed = Vector128.LoadUnsafe(ref Unsafe.As<byte, ushort>(ref source), (nuint)index);
+                HalfToSingle(Vector128.WidenLower(packed)).StoreUnsafe(ref target, (nuint)index);
+                HalfToSingle(Vector128.WidenUpper(packed)).StoreUnsafe(ref target, (nuint)(index + Vector128<float>.Count));
+            }
+        }
+
+        for (; index < count; index++)
+        {
+            Unsafe.Add(ref target, index) = HalfBins.Read(ref source, index);
+        }
     }
 
     /// <summary>Writes N interleaved (real, imaginary) bins in the given storage format.</summary>

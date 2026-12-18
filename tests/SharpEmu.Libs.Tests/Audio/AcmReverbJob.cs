@@ -82,7 +82,8 @@ internal sealed record AcmReverbOutputSpec(
     bool GainTable = false,
     bool PartitionSizes = false,
     float[]? FixedPartitionGains = null,
-    int NonFinitePartition = -1);
+    int NonFinitePartition = -1,
+    bool FullPartitionSizes = false);
 
 /// <summary>
 /// Builds a sceAcm_ConvReverb_SharedInput job in guest memory, deterministic for a seed, and runs it block by
@@ -161,7 +162,7 @@ internal sealed class AcmReverbJob
                 var sizes = new int[spec.Partitions];
                 for (var partition = 0; partition < spec.Partitions; partition++)
                 {
-                    sizes[partition] = !spec.PartitionSizes
+                    sizes[partition] = !spec.PartitionSizes || spec.FullPartitionSizes
                         ? blockSize
                         : _random.Next(4) switch
                         {

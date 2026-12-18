@@ -50,6 +50,24 @@ public sealed class AcmConvReverbEquivalenceTests
         }
     }
 
+    [Fact]
+    public void HalfToSingleSpan_WidensEveryHalfExactly()
+    {
+        // An odd count leaves a scalar tail after the vector loop.
+        var halves = new byte[(ushort.MaxValue + 1) * 2 - 2];
+        for (var bits = 0; bits < halves.Length / 2; bits++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(halves.AsSpan(bits * 2), (ushort)bits);
+        }
+
+        var singles = new float[halves.Length / 2];
+        AcmConvolution.HalfToSingle(halves, singles);
+        for (var bits = 0; bits < singles.Length; bits++)
+        {
+            AssertSameValue((float)BitConverter.UInt16BitsToHalf((ushort)bits), singles[bits], $"half 0x{bits:X4}");
+        }
+    }
+
     [Theory]
     [InlineData(2)]
     [InlineData(4)]
@@ -360,13 +378,25 @@ internal sealed record AcmReverbBenchShape(
 
 internal static class AcmReverbBenchShapes
 {
+    // The shapes Demon's Souls (v01.005) runs, from SHARPEMU_LOG_ACM=1 (acm.conv_reverb_shape): one mono half-format
+    // input of 248 partitions of 1024 bins feeding one output, with partition gain tables and packed partition sizes
+    // (taken here as all full, the most work).
     public static readonly AcmReverbBenchShape[] All =
     [
-        new("block 1024, 64 partitions, 2 channels, half, 1 output", 1024, 64, 2, AcmConvolution.FormatHalf,
-            [new AcmReverbOutputSpec(2, 64, AcmConvolution.FormatHalf, 0.5f)]),
-        new("block 1024, 64 partitions, 2 channels, float, 1 output", 1024, 64, 2, AcmConvolution.FormatFloat,
-            [new AcmReverbOutputSpec(2, 64, AcmConvolution.FormatFloat, 0.5f)]),
-        new("block 512, 96 partitions, 2 channels, half, 1 output", 512, 96, 2, AcmConvolution.FormatHalf,
-            [new AcmReverbOutputSpec(2, 96, AcmConvolution.FormatHalf, 0.5f)]),
+        new("DS: block 1024, 248 partitions, mono half input, stereo filter of 248 partitions", 1024, 248, 1,
+            AcmConvolution.FormatHalf,
+            [new AcmReverbOutputSpec(2, 248, AcmConvolution.FormatHalf, 0.5f, GainTable: true, PartitionSizes: true,
+                FixedPartitionGains: [1f], FullPartitionSizes: true)]),
+        new("DS: block 1024, 248 partitions, mono half input, 4-channel filter of 135 partitions", 1024, 248, 1,
+            AcmConvolution.FormatHalf,
+            [new AcmReverbOutputSpec(4, 135, AcmConvolution.FormatHalf, 0.5f, GainTable: true, PartitionSizes: true,
+                FixedPartitionGains: [1f], FullPartitionSizes: true)]),
+        new("DS: block 1024, 248 partitions, mono half input, mono filter of 1 partition", 1024, 248, 1,
+            AcmConvolution.FormatHalf,
+            [new AcmReverbOutputSpec(1, 1, AcmConvolution.FormatHalf, 0.5f, GainTable: true, PartitionSizes: true,
+                FixedPartitionGains: [1f], FullPartitionSizes: true)]),
+        new("float spectra: block 1024, 248 partitions, mono input, stereo filter", 1024, 248, 1,
+            AcmConvolution.FormatFloat,
+            [new AcmReverbOutputSpec(2, 248, AcmConvolution.FormatFloat, 0.5f, GainTable: true)]),
     ];
 }

@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using SharpEmu.HLE;
 
@@ -357,6 +358,7 @@ public static class AcmExports
         var accumulator = ConvolutionScratch.Fit(ref scratch.Accumulator, n * 2).AsSpan(0, n * 2);
         var samples = ConvolutionScratch.Fit(ref scratch.Samples, n * 2).AsSpan(0, n * 2);
         var tail = ConvolutionScratch.Fit(ref scratch.Tail, n).AsSpan(0, n);
+        var widened = 0UL;
         for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
         {
             if (!ctx.TryReadUInt64(impulseDescriptors + (index * sizeof(ulong)), out var impulseAddress) ||
@@ -467,6 +469,26 @@ public static class AcmExports
 
                 accumulator.Clear();
                 var history = histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
+                var historyFormat = format;
+                if (format == AcmConvolution.FormatHalf && (outputChannels > channels || outputCount > 1))
+                {
+                    // Several filters read this input channel's history: widen it to floats once (exactly) instead
+                    // of converting every half again in each multiply-accumulate.
+                    var wide = ConvolutionScratch.Fit(ref scratch.WideHistories, (int)channels * channelHistoryBytes / 2);
+                    var wideHistory = MemoryMarshal.AsBytes(
+                        wide.AsSpan((int)inputChannel * channelHistoryBytes / 2, channelHistoryBytes / 2));
+                    if ((widened & (1UL << (int)inputChannel)) == 0)
+                    {
+                        AcmConvolution.HalfToSingle(history, MemoryMarshal.Cast<byte, float>(wideHistory));
+                        widened |= 1UL << (int)inputChannel;
+                    }
+
+                    history = wideHistory;
+                    historyFormat = AcmConvolution.FormatFloat;
+                }
+
+                var historyBinBytes = AcmConvolution.BinBytes(historyFormat);
+                var historySpectrumBytes = n * historyBinBytes;
                 var filterOffset = 0;
                 for (var partition = 0; partition < partitionsToMix; partition++)
                 {
@@ -497,8 +519,8 @@ public static class AcmExports
                     var bins = filter.Length / impulseBinBytes;
                     var slot = (int)((newestBlock + (uint)partition) % partitions);
                     AcmConvolution.MultiplyAccumulate(
-                        history.Slice(slot * spectrumBytes, bins * inputBinBytes),
-                        format,
+                        history.Slice(slot * historySpectrumBytes, bins * historyBinBytes),
+                        historyFormat,
                         filter,
                         impulseFormat,
                         partitionGain,
@@ -619,6 +641,7 @@ public static class AcmExports
         public byte[] PartitionSizeRecords = [];
         public float[] Samples = [];
         public float[] Tail = [];
+        public float[] WideHistories = [];
 
         public static T[] Fit<T>(ref T[] buffer, int length)
         {
