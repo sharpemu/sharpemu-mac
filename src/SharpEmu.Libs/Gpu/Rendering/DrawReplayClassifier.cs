@@ -25,30 +25,33 @@ internal sealed class DrawReplayClassifier
     internal enum Diff : uint
     {
         None = 0,
-        Programs = 1u << 0,          // vertex or pixel program, shader base or pixel-active differ
-        Images = 1u << 1,            // image descriptor words of either stage
-        Samplers = 1u << 2,          // sampler words of either stage
-        VertexBufferAddress = 1u << 3, // vertex-stage V# words differ only in the base address
-        VertexBufferOther = 1u << 4, // vertex-stage V# words differ in stride, size or format (or the count)
-        PixelBufferAddress = 1u << 5,
-        PixelBufferOther = 1u << 6,
-        Table = 1u << 7,             // flattened resource table words of either stage
-        Ranges = 1u << 8,            // device-address ranges of either stage
-        Extras = 1u << 9,            // thread limits, mesh, tessellation, call arguments, heaps, mip statistics
-        UserData = 1u << 10,         // user data of either stage (TryReplayDraw re-patches it already)
-        VertexInput = 1u << 11,      // fetch streams or attributes (SameVertexInput)
-        Index = 1u << 12,            // index buffer address, size or type (re-acquired by a replay already)
-        Targets = 1u << 13,          // target version: the target registers' values
-        Pass = 1u << 14,             // another render pass (the host's capture is per pass)
-        Gap = 1u << 15,              // other command-thread items ran since the baseline (a replay needs none)
-        Ineligible = 1u << 16,       // the draw could not seal a basis even with a table rewrite (see the reasons)
+        Programs = 1u << 0,           // vertex or pixel program, shader base or pixel-active differ
+        Images = 1u << 1,             // image descriptor words of either stage
+        Samplers = 1u << 2,           // sampler words of either stage
+        VertexBufferAddress = 1u << 3, // a vertex-stage V# has another base address (word 0, word 1 bits 0-15)
+        VertexBufferSize = 1u << 4,   // a vertex-stage V# has another record count (word 2)
+        VertexBufferLayout = 1u << 5, // a vertex-stage V# has another stride or format, or the stage another V# count
+        PixelBufferAddress = 1u << 6,
+        PixelBufferSize = 1u << 7,
+        PixelBufferLayout = 1u << 8,
+        Table = 1u << 9,              // flattened resource table words of either stage
+        Ranges = 1u << 10,            // device-address ranges of either stage
+        Extras = 1u << 11,            // thread limits, mesh, tessellation, call arguments, heaps, mip statistics
+        UserData = 1u << 12,          // user data of either stage (TryReplayDraw re-patches it already)
+        VertexInput = 1u << 13,       // fetch streams or attributes (SameVertexInput)
+        Index = 1u << 14,             // index buffer address, size or type (re-acquired by a replay already)
+        Targets = 1u << 15,           // target version: the target registers' values
+        Pass = 1u << 16,              // another render pass (the host's capture is per pass)
+        Gap = 1u << 17,               // other command-thread items ran since the baseline (a replay needs none)
+        Ineligible = 1u << 18,        // the draw could not seal a basis even with a table rewrite (see the reasons)
     }
 
-    internal const int DiffBits = 17;
+    internal const int DiffBits = 19;
 
     private static readonly string[] DiffNames =
     [
-        "programs", "images", "samplers", "vbuf_addr", "vbuf_other", "pbuf_addr", "pbuf_other", "table", "ranges", "extras",
+        "programs", "images", "samplers", "vbuf_addr", "vbuf_size", "vbuf_layout", "pbuf_addr", "pbuf_size", "pbuf_layout", "table",
+        "ranges", "extras",
         "user_data", "vertex_input", "index", "targets", "pass", "gap", "ineligible",
     ];
 
@@ -168,10 +171,10 @@ internal sealed class DrawReplayClassifier
             diff |= Diff.Programs;
         }
 
-        diff |= CompareStage(in current.Vertex, in kept.Vertex, Diff.VertexBufferAddress, Diff.VertexBufferOther);
+        diff |= CompareStage(in current.Vertex, in kept.Vertex, Diff.VertexBufferAddress);
         if (current.PixelActive && kept.PixelActive)
         {
-            diff |= CompareStage(in current.Pixel, in kept.Pixel, Diff.PixelBufferAddress, Diff.PixelBufferOther);
+            diff |= CompareStage(in current.Pixel, in kept.Pixel, Diff.PixelBufferAddress);
         }
 
         if (!SameSpan(current.VertexBuffers, kept.VertexBuffers) || !SameSpan(current.VertexAttributes, kept.VertexAttributes))
@@ -202,7 +205,7 @@ internal sealed class DrawReplayClassifier
         return diff;
     }
 
-    private static Diff CompareStage(in ShaderStageResources current, in ShaderStageResources kept, Diff bufferAddress, Diff bufferOther)
+    private static Diff CompareStage(in ShaderStageResources current, in ShaderStageResources kept, Diff bufferAddress)
     {
         var diff = Diff.None;
         if (current.ThreadLimits != kept.ThreadLimits || current.MeshDraw != kept.MeshDraw ||
@@ -234,7 +237,7 @@ internal sealed class DrawReplayClassifier
             diff |= Diff.Samplers;
         }
 
-        diff |= CompareBuffers(resources.Buffers, keptResources.Buffers, bufferAddress, bufferOther);
+        diff |= CompareBuffers(resources.Buffers, keptResources.Buffers, bufferAddress);
         if (!resources.FlattenedResourceTable.AsSpan().SequenceEqual(keptResources.FlattenedResourceTable))
         {
             diff |= Diff.Table;
@@ -259,10 +262,13 @@ internal sealed class DrawReplayClassifier
         return diff;
     }
 
-    // A V# whose words differ only in the 48-bit base address (word 0, word 1 bits 0-15) can be served by fetching that
-    // one buffer again; anything else (stride, record count, format, the number of buffers) changes what is bound.
-    internal static Diff CompareBuffers(uint[][] current, uint[][] kept, Diff address, Diff other)
+    // What the stage's V#s differ in: the base address (word 0, word 1 bits 0-15), the record count (word 2), or the
+    // layout (stride in word 1 bits 16-29 and swizzle, format word 3, or the number of V#s). The three bits are
+    // address, address << 1 and address << 2.
+    internal static Diff CompareBuffers(uint[][] current, uint[][] kept, Diff address)
     {
+        var size = (Diff)((uint)address << 1);
+        var layout = (Diff)((uint)address << 2);
         if (ReferenceEquals(current, kept))
         {
             return Diff.None;
@@ -270,7 +276,7 @@ internal sealed class DrawReplayClassifier
 
         if (current.Length != kept.Length)
         {
-            return other;
+            return layout;
         }
 
         var diff = Diff.None;
@@ -283,13 +289,22 @@ internal sealed class DrawReplayClassifier
                 continue;
             }
 
-            if (words.Length != keptWords.Length || words.Length < 4 ||
-                (words[1] >> 16) != (keptWords[1] >> 16) || !words.AsSpan(2).SequenceEqual(keptWords.AsSpan(2)))
+            if (words.Length != keptWords.Length || words.Length < 4 || !words.AsSpan(3).SequenceEqual(keptWords.AsSpan(3)) ||
+                (words[1] >> 16) != (keptWords[1] >> 16))
             {
-                return other;
+                diff |= layout;
+                continue;
             }
 
-            diff = address;
+            if (words[0] != keptWords[0] || (words[1] & 0xFFFF) != (keptWords[1] & 0xFFFF))
+            {
+                diff |= address;
+            }
+
+            if (words[2] != keptWords[2])
+            {
+                diff |= size;
+            }
         }
 
         return diff;

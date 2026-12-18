@@ -61,23 +61,23 @@ public sealed class DrawReplayClassifierTests
     }
 
     [Fact]
-    public void ABufferWithAnotherStrideSizeOrFormatIsNotAnAddressChange()
+    public void BufferAddressSizeAndLayoutAreSeparateBits()
     {
-        Assert.Equal(Diff.VertexBufferOther, DrawReplayClassifier.CompareBuffers(
-            [Buffer(0x2000, stride: 32)], [Buffer(0x1000)], Diff.VertexBufferAddress, Diff.VertexBufferOther));
-        Assert.Equal(Diff.VertexBufferOther, DrawReplayClassifier.CompareBuffers(
-            [Buffer(0x1000, records: 65)], [Buffer(0x1000)], Diff.VertexBufferAddress, Diff.VertexBufferOther));
-        Assert.Equal(Diff.VertexBufferOther, DrawReplayClassifier.CompareBuffers(
-            [Buffer(0x1000, format: 1)], [Buffer(0x1000)], Diff.VertexBufferAddress, Diff.VertexBufferOther));
-        Assert.Equal(Diff.VertexBufferOther, DrawReplayClassifier.CompareBuffers(
-            [Buffer(0x1000), Buffer(0x1000)], [Buffer(0x1000)], Diff.VertexBufferAddress, Diff.VertexBufferOther));
+        const Diff address = Diff.VertexBufferAddress;
+        Assert.Equal(Diff.VertexBufferSize, DrawReplayClassifier.CompareBuffers([Buffer(0x1000, records: 65)], [Buffer(0x1000)], address));
+        Assert.Equal(Diff.VertexBufferAddress | Diff.VertexBufferSize,
+            DrawReplayClassifier.CompareBuffers([Buffer(0x2000, records: 65)], [Buffer(0x1000)], address));
+        Assert.Equal(Diff.VertexBufferLayout, DrawReplayClassifier.CompareBuffers([Buffer(0x2000, stride: 32)], [Buffer(0x1000)], address));
+        Assert.Equal(Diff.VertexBufferLayout, DrawReplayClassifier.CompareBuffers([Buffer(0x1000, format: 1)], [Buffer(0x1000)], address));
+        Assert.Equal(Diff.VertexBufferLayout,
+            DrawReplayClassifier.CompareBuffers([Buffer(0x1000), Buffer(0x1000)], [Buffer(0x1000)], address));
     }
 
     [Fact]
-    public void OneOtherBufferAmongAddressChangesMakesTheStageOther()
+    public void EachBufferAddsItsOwnBits()
     {
-        Assert.Equal(Diff.PixelBufferOther, DrawReplayClassifier.CompareBuffers(
-            [Buffer(0x2000), Buffer(0x3000, stride: 8)], [Buffer(0x1000), Buffer(0x3000)], Diff.PixelBufferAddress, Diff.PixelBufferOther));
+        Assert.Equal(Diff.PixelBufferAddress | Diff.PixelBufferLayout, DrawReplayClassifier.CompareBuffers(
+            [Buffer(0x2000), Buffer(0x3000, stride: 8)], [Buffer(0x1000), Buffer(0x3000)], Diff.PixelBufferAddress));
     }
 
     [Fact]
@@ -111,6 +111,6 @@ public sealed class DrawReplayClassifierTests
     public void DescribeNamesEveryBit()
     {
         Assert.Equal("same", DrawReplayClassifier.Describe(Diff.None));
-        Assert.Equal("table+vertex_input+ineligible", DrawReplayClassifier.Describe(Diff.Table | Diff.VertexInput | Diff.Ineligible));
+        Assert.Equal("vbuf_size+table+vertex_input+ineligible", DrawReplayClassifier.Describe(Diff.VertexBufferSize | Diff.Table | Diff.VertexInput | Diff.Ineligible));
     }
 }
