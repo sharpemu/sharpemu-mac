@@ -69,6 +69,14 @@ public sealed unsafe class MetalGuestViewTests(ITestOutputHelper output)
             Assert.Contains(view.Buffer, memory.ResidentBuffers.ToArray());
         }
 
+        // Under the split the queue set holds the host's own buffers only: a view in it would be wired for every
+        // command buffer, which is what the split exists to avoid.
+        if (memory.Residency == MetalGuestMemory.ResidencyMode.Split)
+        {
+            Assert.False(MetalNative.SendBool(memory.ResidencySet, MetalNative.Selector("containsAllocation:"), view.Buffer),
+                "the view joined the queue set under the split");
+        }
+
         var copy = harness.Buffer(ViewBytes);
         var blit = MetalNative.Send(harness.CommandBuffer, SelBlit);
         MetalNative.SendCopyBuffer(blit, SelCopy, view.Buffer, (nuint)view.Offset, copy, 0, (nuint)ViewBytes);

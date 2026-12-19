@@ -654,6 +654,9 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     {
         _completedSerial = Math.Max(_completedSerial, completedSerial);
         TrimIdleRings();
+        // A set retains the windows and views it names: empty the completed submissions' sets
+        // first, or what is released below stays alive until the next submission begins.
+        _submissionResidency?.RecycleCompleted(_completedSerial);
         lock (_windowLock)
         {
             ReleaseRetired();

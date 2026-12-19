@@ -74,8 +74,8 @@ internal sealed class MetalSubmissionResidency : IDisposable
 
     /// <summary>
     /// Starts the set of command buffer <paramref name="serial"/>. Sets whose command buffers have
-    /// completed (serial at or below <paramref name="completedSerial"/>) are emptied first, so
-    /// call this before any buffer a completed submission named is released.
+    /// completed (serial at or below <paramref name="completedSerial"/>) are emptied first
+    /// (<see cref="RecycleCompleted"/>).
     /// </summary>
     public void Begin(ulong serial, ulong completedSerial)
     {
@@ -85,9 +85,26 @@ internal sealed class MetalSubmissionResidency : IDisposable
             // set until its serial completes, as if it had been, rather than reuse it early.
             _inFlight.Add((_current, _currentSerial));
             _current = 0;
-            _abandoned++;
+            Interlocked.Increment(ref _abandoned);
         }
 
+        RecycleCompleted(completedSerial);
+        _current = _free.Count != 0 ? _free.Pop() : CreateSet();
+        _currentSerial = serial;
+        _currentDirty = false;
+        _currentAdds = 0;
+    }
+
+    /// <summary>
+    /// Empties the sets whose command buffers have completed (serial at or below
+    /// <paramref name="completedSerial"/>) and frees them for reuse. A set retains what it
+    /// names, so a window a completed submission named is only really released once its set
+    /// was emptied: call this before releasing such windows (a new submission, and every
+    /// completion the memory is told of, so a host that stops submitting or is short of
+    /// device memory does not keep the last sets' windows alive).
+    /// </summary>
+    public void RecycleCompleted(ulong completedSerial)
+    {
         for (var index = _inFlight.Count - 1; index >= 0; index--)
         {
             var (set, setSerial) = _inFlight[index];
@@ -98,16 +115,11 @@ internal sealed class MetalSubmissionResidency : IDisposable
 
             MetalNative.SendVoid(set, SelRemoveAll);
             MetalNative.SendVoid(set, SelCommit);
-            _commits++;
-            _recycled++;
+            Interlocked.Increment(ref _commits);
+            Interlocked.Increment(ref _recycled);
             _free.Push(set);
             _inFlight.RemoveAt(index);
         }
-
-        _current = _free.Count != 0 ? _free.Pop() : CreateSet();
-        _currentSerial = serial;
-        _currentDirty = false;
-        _currentAdds = 0;
     }
 
     /// <summary>Names buffers for every encoder of the command buffer being recorded.</summary>
@@ -130,8 +142,8 @@ internal sealed class MetalSubmissionResidency : IDisposable
 
         _currentDirty = true;
         _currentAdds += buffers.Length;
-        _adds += buffers.Length;
-        _addCalls++;
+        Interlocked.Add(ref _adds, buffers.Length);
+        Interlocked.Increment(ref _addCalls);
     }
 
     /// <summary>
@@ -149,13 +161,13 @@ internal sealed class MetalSubmissionResidency : IDisposable
         if (_currentDirty)
         {
             MetalNative.SendVoid(_current, SelCommit);
-            _commits++;
+            Interlocked.Increment(ref _commits);
         }
 
         if (commandBuffer != 0 && _currentAdds != 0)
         {
             MetalNative.SendVoid(commandBuffer, SelUseResidencySet, _current);
-            _attached++;
+            Interlocked.Increment(ref _attached);
         }
 
         _inFlight.Add((_current, _currentSerial));

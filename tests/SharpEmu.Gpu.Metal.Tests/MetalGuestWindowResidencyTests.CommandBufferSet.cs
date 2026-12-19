@@ -140,6 +140,117 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         Assert.Equal((2L, 1, 0), sets.SetCounts);
     }
 
+    // A set retains what it names, so a completion the memory is told of empties the completed submissions'
+    // sets before it releases their windows: a host that stops submitting does not keep them alive.
+    [Fact]
+    public void ACompletionEmptiesTheCompletedSubmissionsSetWithoutANewSubmission()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new MappedBacking();
+        using var memory = new MetalGuestMemory(Device.Value, backing, new NoCpu(), MetalGuestMemory.DefaultGranuleBytes, 1024 * Mib,
+            residencyMode: MetalGuestMemory.ResidencyMode.Split, windowSetsPerCommandBuffer: true);
+        var sets = memory.SubmissionResidency!;
+
+        memory.BeginSubmission(1, 0);
+        var first = sets.Current;
+        Assert.True(memory.TryResolveInPlace(GuestBase + 0x1000, 4, out _));
+        var named = memory.ResidentBuffers.ToArray();
+        memory.NameForCommandBuffer(named);
+        memory.AttachSubmissionResidency(0);
+        memory.BeginSubmission(2, 0);
+        Assert.Equal((2L, 1, 0), sets.SetCounts);
+
+        // Not yet completed: the set keeps what it named.
+        memory.NoteCompleted(0);
+        Assert.True(MetalNative.SendBool(first, MetalNative.Selector("containsAllocation:"), named[0]));
+        Assert.Equal((2L, 1, 0), sets.SetCounts);
+
+        memory.NoteCompleted(1);
+        Assert.False(MetalNative.SendBool(first, MetalNative.Selector("containsAllocation:"), named[0]));
+        Assert.Equal((2L, 0, 1), sets.SetCounts);
+    }
+
+    // Naming a window when no command buffer's set is open (after the attach, before the next submission
+    // begins) is fatal: the window would be resident for nothing, and a silent return would hide it.
+    [Fact]
+    public void NamingAWindowWithNoCommandBufferSetOpenIsFatal()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new MappedBacking();
+        using var memory = new MetalGuestMemory(Device.Value, backing, new NoCpu(), MetalGuestMemory.DefaultGranuleBytes, 1024 * Mib,
+            residencyMode: MetalGuestMemory.ResidencyMode.Split, windowSetsPerCommandBuffer: true);
+
+        memory.BeginSubmission(1, 0);
+        Assert.True(memory.TryResolveInPlace(GuestBase + 0x1000, 4, out _));
+        var named = memory.ResidentBuffers.ToArray();
+        Assert.NotEmpty(named);
+        memory.NameForCommandBuffer(named);
+        memory.AttachSubmissionResidency(0);
+        Assert.Equal(0, memory.SubmissionResidency!.Current);
+
+        // Speculatively: a fatal there throws instead of ending the test process.
+        Assert.Throws<GpuFatal.AbandonedWorkException>(() => GpuFatal.Speculatively(() =>
+        {
+            memory.NameForCommandBuffer(named);
+            return 0;
+        }));
+        // Nothing to name is not a naming.
+        memory.NameForCommandBuffer([]);
+    }
+
+    // The host's teardown commits the command buffer it still has open: that commit attaches the set too, or
+    // the last command buffer's windows are not resident when the GPU runs it.
+    [Fact]
+    public void DisposingAHostWithAnOpenCommandBufferAttachesItsSet()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        var rig = new MetalPassRig(Device.Value, 256 * Mib);
+        MetalGuestMemory memory;
+        MetalSubmissionResidency? sets;
+        try
+        {
+            var host = rig.Host;
+            memory = host.GuestMemory;
+            sets = memory.SubmissionResidency;
+            if (sets is null)
+            {
+                output.WriteLine("Residency is switched away from per-command-buffer sets in this environment.");
+                return;
+            }
+
+            var target = rig.MakeTarget(MetalPassRig.GuestBase + (32 * Mib), GpuFormat.B8G8R8A8Unorm, 64, 64);
+            var pipeline = rig.Pipeline([GpuFormat.B8G8R8A8Unorm], ["float4(1.0, 0.0, 0.0, 1.0)"]);
+            using (host.BeginPreparation())
+            {
+                rig.Draw(pipeline, [target]);
+            }
+
+            Assert.NotEqual(0, sets.Current);
+            Assert.NotEmpty(memory.ResidentBuffers.ToArray());
+            _ = memory.TakeResidencyCounters();
+        }
+        finally
+        {
+            rig.Dispose();
+        }
+
+        var counters = memory.TakeResidencyCounters();
+        output.WriteLine(counters);
+        Assert.Contains("cb_sets_attached=1 ", counters);
+    }
+
     // Through the backend: a draw whose program reaches guest memory through device addresses names its
     // submission's windows and its device-address windows in the command buffer's set, not on the encoder,
     // and the flush attaches that set to the command buffer it commits.
