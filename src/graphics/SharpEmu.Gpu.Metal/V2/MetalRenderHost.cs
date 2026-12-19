@@ -3468,6 +3468,12 @@ internal sealed partial class MetalRenderHost :
         var (foldedClears, encodedClears) = TakeClearFolding();
         var (depthJoins, depthJoinsSampled, depthJoinsCopies) = TakeDepthOnlyJoins();
         var (subsetJoins, subsetJoinsSampled) = TakeSubsetJoins();
+        var aliasClasses = _imageCache.TakeAliasClassText();
+        if (aliasClasses.Length != 0)
+        {
+            Console.Error.Write(aliasClasses);
+        }
+
         Console.Error.WriteLine(
             $"[METAL-V2][TBDR] passes={passes} empty={emptyPasses} returned={returnedPasses} " +
             _imageCache.TakeAliasTransitionText() + " " +

@@ -826,6 +826,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 // the other, every time the pair was used.
                 ReportAliasPair(image, other);
                 _aliasTraceMark = _writebackBytes;
+                _aliasDeviceRefusal = "-";
                 var sharedStart = Math.Max(image.Description.Data.Address, other.Description.Data.Address);
                 var sharedEnd = Math.Min(
                     image.Description.Data.Address + image.Description.Data.Size,
@@ -934,6 +935,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     other.MarkCpuDirty(MetalImageDirtyCause.AliasWrite, otherStart, otherEnd);
                     _aliasWritesDiscarded++;
                     _aliasLayoutSkips++;
+                    ClassifyAlias("layout-skip-run", image, other, sharedSize);
                     continue;
                 }
 
@@ -948,6 +950,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     // runs for it.
                     _aliasWritesDiscarded++;
                     _aliasLayoutSkips++;
+                    ClassifyAlias("layout-skip-whole", image, other, sharedSize);
                 }
                 else if (takesGpuOwnership)
                 {
@@ -2714,6 +2717,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.Description.Data.Address != other.Description.Data.Address ||
             image.Description.Data.Size != other.Description.Data.Size)
         {
+            if (AliasClassifyEnabled) _aliasDeviceRefusal = DeviceAliasRefusal(image, other);
             RefuseAliasTransition("range-or-owner");
             return false;
         }

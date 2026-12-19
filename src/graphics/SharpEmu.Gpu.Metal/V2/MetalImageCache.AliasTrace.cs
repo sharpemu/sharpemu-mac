@@ -99,6 +99,7 @@ internal sealed partial class MetalImageCache
         string kind, MetalCachedImage image, MetalCachedImage other, bool otherGpuModified,
         ulong runStart, ulong runEnd)
     {
+        ClassifyAlias(kind, image, other, runEnd > runStart ? runEnd - runStart : 0);
         if (!AliasTraceEnabled || AliasTraceSkips(image, other) ||
             Interlocked.Increment(ref _aliasTracePublications) > AliasTraceLinesPerWindow)
         {
