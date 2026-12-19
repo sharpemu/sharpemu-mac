@@ -166,7 +166,13 @@ internal sealed partial class MetalImageCache
 
             if (OwesStencilPlane(depth))
             {
-                if (WriteBackToGuest(depth, cause) == MetalWritebackOutcome.Failed)
+                if (TryPublishStencilPlaneAloneLocked(depth, written, cause))
+                {
+                    // The depth plane stays owed by the texture; the stencil is guest memory's from here (stale below).
+                    published = true;
+                    Interlocked.Increment(ref _stencilPlaneWritePublishes);
+                }
+                else if (WriteBackToGuest(depth, cause) == MetalWritebackOutcome.Failed)
                 {
                     // Nothing was recorded (warned and counted inside): the stencil the pass wrote is only in the texture. A
                     // read leaves it there; a write is about to replace guest memory under it, and upstream drops a record

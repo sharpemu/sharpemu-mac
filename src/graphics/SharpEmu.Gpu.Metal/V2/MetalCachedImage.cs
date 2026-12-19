@@ -217,6 +217,9 @@ internal sealed class MetalCachedImage : IDisposable
     // Only the stencil plane is about to change; what the depth plane holds stays as it is.
     private void NoteStencilChanged() => ContentVersion = Interlocked.Increment(ref _contentCounter);
 
+    /// <summary>The stencil plane alone was reloaded from guest memory: a stencil change, the depth plane as it was.</summary>
+    public void NoteStencilReloaded() => NoteStencilChanged();
+
     // What the last device publication into this image copied: the source texture and
     // the version of its depth plane, and this image's own version once the copy landed.
     // While all three still hold, this texture already holds what a new copy would put

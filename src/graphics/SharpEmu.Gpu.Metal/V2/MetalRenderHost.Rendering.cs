@@ -1729,6 +1729,11 @@ internal sealed partial class MetalRenderHost
         // costs twenty-odd message sends otherwise, and consecutive draws in one pass
         // share almost all of their state.
         var depthStencilState = GetDepthStencilState(entry, in _dynamicState);
+        if (_ppOpen is not null)
+        {
+            PassProfileNoteDepthUse(DepthStencilUseOf(entry, in _dynamicState));
+        }
+
         if (_boundDepthStencilState != depthStencilState)
         {
             MetalNative.SendVoid(_renderEncoder, SelSetDepthStencilState, depthStencilState);

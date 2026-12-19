@@ -3436,7 +3436,7 @@ internal sealed partial class MetalRenderHost :
             $"usage_promotions={_imageCache.TakeUsagePromotions()} " +
             $"views_past_container={_imageCache.TakeViewsPastContainer()} views_below_placement={_imageCache.TakeViewsBelowPlacement()} " +
             $"alias_on_device={_imageCache.TakeDeviceAliasPublishes()} " +
-            $"stencil_planes={_imageCache.TakeStencilPlanePublishes()} stencil_device={_imageCache.TakeStencilDeviceHandOvers()} stencil_to_color={_imageCache.TakeStencilColorCopies()} " +
+            $"stencil_planes={_imageCache.TakeStencilPlanePublishes()} stencil_device={_imageCache.TakeStencilDeviceHandOvers()} stencil_to_color={_imageCache.TakeStencilColorCopies()}{_imageCache.TakeStencilAloneCounters()} " +
             $"alias_reused={_imageCache.TakeDeviceAliasReuses()} alias_syncs_skipped={_imageCache.TakeAliasSyncsSkipped()} untested_depth_writes={TakeUntestedDepthWrites()} " +
             $"part_up={subRange.Uploads} part_up_mb={subRange.UploadBytes / (1024 * 1024)} " +
             $"part_wb={subRange.Writebacks} part_wb_mb={subRange.WritebackBytes / (1024 * 1024)} " +
@@ -3468,6 +3468,12 @@ internal sealed partial class MetalRenderHost :
         var (foldedClears, encodedClears) = TakeClearFolding();
         var (depthJoins, depthJoinsSampled, depthJoinsCopies) = TakeDepthOnlyJoins();
         var (subsetJoins, subsetJoinsSampled) = TakeSubsetJoins();
+        var aliasClasses = _imageCache.TakeAliasClassText();
+        if (aliasClasses.Length != 0)
+        {
+            Console.Error.Write(aliasClasses);
+        }
+
         Console.Error.WriteLine(
             $"[METAL-V2][TBDR] passes={passes} empty={emptyPasses} returned={returnedPasses} " +
             _imageCache.TakeAliasTransitionText() + " " +

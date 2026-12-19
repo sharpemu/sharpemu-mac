@@ -2096,6 +2096,110 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         return _stencilTiles;
     }
 
+    /// <summary>
+    /// The stencil plane alone, from guest memory into a combined depth-stencil texture, every layer: the depth plane the
+    /// texture holds is left as it is (a buffer-to-texture copy with MTLBlitOptionStencilFromDepthStencil writes only the
+    /// stencil). False when the image has no stencil plane this path carries or the plane is not all mapped; nothing is
+    /// encoded then.
+    /// </summary>
+    public bool EncodeStencilPlaneToTexture(
+        IMetalSubmissionContext context, in ImageDescription description, MetalGuestRange stencilSource, nint texture)
+    {
+        if (_disposed || context.CommandBuffer == 0 || texture == 0 || !stencilSource.IsValid ||
+            description.Samples != 1 || description.Resources.Levels != 1 || !description.HasStencil ||
+            ImageDescription.IsEmptyRange(description.Data) || ImageDescription.IsEmptyRange(description.Stencil))
+        {
+            return false;
+        }
+
+        var plan = PlanFor(description);
+        if (!plan.DepthStencil || !plan.StencilPlane || plan.Layers == 0)
+        {
+            return false;
+        }
+
+        var layerCount = plan.Layers;
+        var stencilPiece = plan.StencilSliceSize * layerCount;
+        if (stencilPiece == 0 || stencilSource.Size < stencilPiece)
+        {
+            return false;
+        }
+
+        var stencilPlane = new MetalBufferSpan(stencilSource.Buffer, stencilSource.Offset, stencilPiece);
+        if (plan.Tiled)
+        {
+            var compute = _tiler.BeginCompute(context, concurrent: true);
+            var detiled = _tiler.Acquire(context, stencilPiece);
+            _tiler.EncodeDetile(compute, stencilPlane, detiled, SelectStencilTiles(plan, 0, layerCount));
+            MetalTiler.EndEncoding(context, compute);
+            stencilPlane = detiled;
+        }
+
+        var blit = _tiler.BeginBlit(context);
+        for (uint layer = 0; layer < layerCount; layer++)
+        {
+            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+                stencilPlane.Buffer, (nuint)(stencilPlane.Offset + plan.StencilSliceSize * layer),
+                plan.StencilPitch, (nuint)plan.StencilSliceSize,
+                new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
+                texture, layer, 0, default, (nuint)MtlBlitOption.StencilFromDepthStencil);
+        }
+
+        MetalTiler.EndEncoding(context, blit);
+        return true;
+    }
+
+    /// <summary>
+    /// The way out for the stencil plane alone: a combined depth-stencil texture's stencil, every layer, into the guest
+    /// plane (tiled as the guest lays it out); the depth plane in guest memory is not touched. False when the image has no
+    /// stencil plane this path carries or the destination does not cover the plane; nothing is encoded then.
+    /// </summary>
+    public bool EncodeStencilPlaneToGuest(
+        IMetalSubmissionContext context, in ImageDescription description, nint texture, MetalGuestRange stencilDestination)
+    {
+        if (_disposed || context.CommandBuffer == 0 || texture == 0 || !stencilDestination.IsValid ||
+            description.Samples != 1 || description.Resources.Levels != 1 || !description.HasStencil ||
+            ImageDescription.IsEmptyRange(description.Data) || ImageDescription.IsEmptyRange(description.Stencil))
+        {
+            return false;
+        }
+
+        var plan = PlanFor(description);
+        if (!plan.DepthStencil || !plan.StencilPlane || plan.Layers == 0)
+        {
+            return false;
+        }
+
+        var layerCount = plan.Layers;
+        var stencilPiece = plan.StencilSliceSize * layerCount;
+        if (stencilPiece == 0 || stencilDestination.Size < stencilPiece)
+        {
+            return false;
+        }
+
+        var destination = new MetalBufferSpan(stencilDestination.Buffer, stencilDestination.Offset, stencilPiece);
+        var staging = plan.Tiled ? _tiler.Acquire(context, stencilPiece) : destination;
+        var blit = _tiler.BeginBlit(context);
+        for (uint layer = 0; layer < layerCount; layer++)
+        {
+            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+                texture, layer, 0, default,
+                new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
+                staging.Buffer, (nuint)(staging.Offset + plan.StencilSliceSize * layer),
+                plan.StencilPitch, (nuint)plan.StencilSliceSize, (nuint)MtlBlitOption.StencilFromDepthStencil);
+        }
+
+        MetalTiler.EndEncoding(context, blit);
+        if (plan.Tiled)
+        {
+            var compute = _tiler.BeginCompute(context, concurrent: true);
+            _tiler.EncodeTile(compute, staging, destination, SelectStencilTiles(plan, 0, layerCount));
+            MetalTiler.EndEncoding(context, compute);
+        }
+
+        return true;
+    }
+
     private void EncodeDepthUpload(IMetalSubmissionContext context, in ImageDescription description, TransferPlan plan,
         SubresourceRange range, MetalGuestRange source, MetalGuestRange stencilSource, nint texture, ulong guestBase,
         ulong pieceSize)
