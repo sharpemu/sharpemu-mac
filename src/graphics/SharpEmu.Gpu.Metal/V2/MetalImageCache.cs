@@ -1295,7 +1295,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
-        if (image.StencilPlaneStale)
+        if (image.StencilPlaneStale && TryReloadStencilPlaneAloneLocked(image))
+        {
+            // Only the stencil came back from guest memory; the depth plane the texture holds stays as it is.
+            image.StencilPlaneStale = false;
+        }
+        else if (image.StencilPlaneStale)
         {
             // The image that took the stencil over is gone (its bytes were published when it
             // was released): only guest memory has them now. A depth plane still owed goes

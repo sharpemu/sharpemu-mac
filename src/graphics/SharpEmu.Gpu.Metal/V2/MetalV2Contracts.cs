@@ -236,6 +236,15 @@ internal interface IMetalImageTransfer
         in ImageDescription depthDescription, nint depthTexture,
         in ImageDescription colorDescription, nint colorTexture) => false;
 
+    // A depth-stencil image's stencil plane alone, out of the texture into the guest plane; the depth plane in guest
+    // memory is not touched. False encodes nothing.
+    bool EncodeStencilPlaneToGuest(IMetalSubmissionContext context, in ImageDescription description, nint texture,
+        MetalGuestRange stencilDestination) => false;
+
+    // And in: the guest stencil plane alone into the texture; the depth plane the texture holds is not touched.
+    bool EncodeStencilPlaneToTexture(IMetalSubmissionContext context, in ImageDescription description,
+        MetalGuestRange stencilSource, nint texture) => false;
+
     // Copies every slice and level of one texture into another of the same shape, on the
     // device. The two may differ in usage only.
     void EncodeWholeTextureCopy(IMetalSubmissionContext context, nint sourceTexture, nint targetTexture);
