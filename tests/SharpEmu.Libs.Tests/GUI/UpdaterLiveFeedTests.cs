@@ -100,9 +100,17 @@ public sealed class UpdaterLiveFeedTests
     [Fact]
     public void ALocalBuildIsNotSupportedSoNoUpdateIsEverChecked()
     {
-        // The test host is a local build: Unofficial channel, no release workflow metadata.
-        Assert.Equal(BuildChannel.Unofficial, BuildInfo.Channel);
-        Assert.False(Updater.IsSupported);
+        // A local build carries no workflow metadata (no event, no ref), whatever its configuration and repository.
+        Assert.Equal(
+            BuildChannel.Unofficial,
+            BuildInfo.ResolveChannel("Release", Fork, Fork, eventName: null, gitRef: null, Sha5af2e46[..7]));
+
+        // The test host is such a build everywhere except this repository's own pushes to main and to a version
+        // tag, where the workflow stamps the host itself as a nightly or a release.
+        if (BuildInfo.Channel == BuildChannel.Unofficial)
+        {
+            Assert.False(Updater.IsSupported);
+        }
     }
 
     private static IReadOnlyList<Updater.UpdateEntry> Feed(string stream, string extension) =>
