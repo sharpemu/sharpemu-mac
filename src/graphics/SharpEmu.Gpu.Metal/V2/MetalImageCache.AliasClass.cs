@@ -19,7 +19,7 @@ internal sealed partial class MetalImageCache
     private static readonly bool AliasClassifyEnabled =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ALIAS_CLASSIFY") == "1";
 
-    private const int AliasClassLinesPerWindow = 24;
+    private const int AliasClassLinesPerWindow = 96;
 
     private sealed class AliasClassCounts
     {
@@ -77,7 +77,10 @@ internal sealed partial class MetalImageCache
             relation = "partial-overlap";
         }
 
-        var key = $"kind={kind} refused={_aliasDeviceRefusal} role={_aliasSyncRole} rel={relation} " +
+        // The signed distance from the other image's base to the requester's, which says whether one is the other
+        // shifted by whole tile rows or layers.
+        var delta = reqStart >= othStart ? $"+0x{reqStart - othStart:X}" : $"-0x{othStart - reqStart:X}";
+        var key = $"kind={kind} refused={_aliasDeviceRefusal} role={_aliasSyncRole} rel={relation} delta={delta} " +
             $"layout={(SameTexelLayout(in req, in oth) ? "same" : "differs")} " +
             $"req=<{ShapeText(in req)}> other=<{ShapeText(in oth)}>";
         if (!_aliasClasses.TryGetValue(key, out var counts))
