@@ -24,8 +24,8 @@ namespace SharpEmu.ShaderCompiler.Ir;
 // as the lanes in which it holds each known value; an access qualifies when its EXEC lies inside the lanes where its
 // address registers hold the pixel. An atom stands for one execution of its instruction, so one inside a loop (which
 // runs it again over other lanes) is refused, as is a write of half of EXEC in wave64. Anything the analysis cannot
-// follow (a relative move, an unknown branch target, too many compares, a compare or an unknown EXEC inside a loop,
-// an access whose image is not one of the program's images) leaves no image own-pixel: that only
+// follow (a relative vector or scalar move, an unknown branch target, too many compares, a compare or an unknown
+// EXEC inside a loop, an access whose image is not one of the program's images) leaves no image own-pixel: that only
 // costs the pass end the host would otherwise make, never an unordered read. SHARPEMU_RASTER_ORDERED_IMAGES=0 marks
 // none.
 public static class Gen5OwnPixelImageAnalysis
@@ -620,7 +620,9 @@ public static class Gen5OwnPixelImageAnalysis
         // The state after the instruction, or null for one whose vector writes cannot be named.
         private State? Transfer(Gen5ShaderInstruction instruction, State input)
         {
-            if (instruction.Opcode is "VSwapB32" ||
+            // A relative scalar move writes SGPR[destination + M0]: any saved mask, compare result or EXEC itself may
+            // be the register it overwrites, and the destination it names is not the one written.
+            if (instruction.Opcode is "VSwapB32" or "SMovreldB32" or "SMovreldB64" or "SMovrelsd2B32" ||
                 !Gen5VectorObservationAnalysis.TryDescribe(instruction, out var effect))
             {
                 return null;

@@ -285,6 +285,36 @@ public sealed class Gen5OwnPixelImageAnalysisTests
         Assert.Equal([true], Analyze());
     }
 
+    // A relative scalar move writes SGPR[destination + M0], not the register it names: it may overwrite the saved
+    // else mask (M0 = 2 from s22) or EXEC itself (M0 = 6 from s120), so the then lanes holding x = 7 may store.
+    [Theory]
+    [InlineData("SMovreldB64", "saved_mask")]
+    [InlineData("SMovreldB32", "saved_mask")]
+    [InlineData("SMovrelsd2B32", "saved_mask")]
+    [InlineData("SMovreldB64", "exec")]
+    public void ARelativeScalarMoveMakesNoStoreOwnPixel(string opcode, string form)
+    {
+        PixelOf();
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(MoveVector(0, 2, 7));
+        if (form == "saved_mask")
+        {
+            Add(Sop2(0, "SAndn2B64", 24, Gen5Operand.Scalar(20), Gen5Operand.Scalar(Exec)));
+            Add(Sop1(0, opcode, 22, Gen5Operand.Scalar(0)));
+            Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(24)));
+        }
+        else
+        {
+            Add(Sop2(0, "SAndn2B64", Exec, Gen5Operand.Scalar(20), Gen5Operand.Scalar(Exec)));
+            Add(Sop1(0, opcode, 120, Gen5Operand.Scalar(0)));
+        }
+
+        Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+
+        Assert.Equal([false], Analyze());
+    }
+
     // What the translator orders and the program info marks OwnPixel is one predicate: own-pixel images whose binding
     // class holds no atomic image.
     [Fact]
