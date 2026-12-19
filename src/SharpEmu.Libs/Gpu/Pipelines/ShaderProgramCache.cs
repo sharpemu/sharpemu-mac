@@ -3990,7 +3990,8 @@ internal sealed partial class ShaderProgramCache
         }
 
         var images = new ImageResourceInfo[info.Images.Count];
-        var ownPixel = source.Stage == ShaderStage.Pixel ? ShaderCompiler.Ir.Gen5OwnPixelImageAnalysis.Analyze(request) : null;
+        // The images the translator puts in a raster order group (Gen5MslTranslator.RasterOrdered): the same predicate.
+        var ownPixel = source.Stage == ShaderStage.Pixel ? ShaderCompiler.Ir.Gen5OwnPixelImageAnalysis.RasterOrderedImages(request) : null;
         for (var index = 0; index < images.Length; index++)
         {
             var image = info.Images[index];

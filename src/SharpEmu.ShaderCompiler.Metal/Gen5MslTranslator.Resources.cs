@@ -471,7 +471,8 @@ public static partial class Gen5MslTranslator
         // (Gen5OwnPixelImageAnalysis) is in raster order group 0: an access through it waits for the accesses of
         // earlier overlapping fragments of the same pixel in the pass (MSL 5.2.1.2), which a store of an earlier
         // draw in the open pass is (RenderRecorder.FragmentImageReads keeps the pass open for it). The other
-        // images of the class are ordered too, which costs only waiting. A class with an atomic image is left out.
+        // images of the class are ordered too, which costs only waiting. A class with an atomic image holds no
+        // ordered image (Gen5OwnPixelImageAnalysis.RasterOrderedImages, which ShaderProgramCache marks OwnPixel from).
         private bool RasterOrdered(MslImageClass imageClass)
         {
             if (_stage != Gen5MslStage.Pixel)
@@ -479,10 +480,8 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            _ownPixelImages ??= Ir.Gen5OwnPixelImageAnalysis.Analyze(_request);
-            var images = _request.Resources.Info.Images;
-            return imageClass.Resources.Any(resource => resource < _ownPixelImages.Length && _ownPixelImages[resource]) &&
-                imageClass.Resources.All(resource => !images[(int)resource].Atomic);
+            _ownPixelImages ??= Ir.Gen5OwnPixelImageAnalysis.RasterOrderedImages(_request);
+            return imageClass.Resources.Any(resource => resource < _ownPixelImages.Length && _ownPixelImages[resource]);
         }
 
         internal static void EmitResourcePreludeForTests(StringBuilder source) => EmitResourcePrelude(source);

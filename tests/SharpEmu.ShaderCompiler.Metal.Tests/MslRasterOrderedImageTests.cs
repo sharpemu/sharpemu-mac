@@ -22,11 +22,11 @@ public sealed class MslRasterOrderedImageTests
         new(0, Gen5ShaderEncoding.Vop1, "VCvtU32F32", [0u], [Gen5Operand.Vector(1)], [Gen5Operand.Vector(1)], null),
     ];
 
-    private static string Compile(ShaderStage stage, Gen5ShaderInstruction[]? prologue, string followingOpcode = "ImageStore")
+    private static string Compile(ShaderStage stage, Gen5ShaderInstruction[]? prologue, string followingOpcode = "ImageStore", uint pixelInputs = Position)
     {
         Assert.True(
             Gen5ImageFixtures.TryCompile("ImageLoad", Gen5ImageFixtures.ImageType2D, out var shader, out var error,
-                stage: stage, followingOpcode: followingOpcode, pixelInputs: Position, prologue: prologue),
+                stage: stage, followingOpcode: followingOpcode, pixelInputs: pixelInputs, prologue: prologue),
             error);
         return shader!.Source;
     }
@@ -61,5 +61,19 @@ public sealed class MslRasterOrderedImageTests
         Assert.DoesNotContain(RasterOrder, Assert.Single(declarations, static line => line.Contains("atomic_", StringComparison.Ordinal) &&
             line.Contains("texture", StringComparison.Ordinal)));
         Assert.Contains(RasterOrder, Assert.Single(declarations, static line => line.Contains("sampled_", StringComparison.Ordinal)));
+    }
+
+    // Under per-sample shading (PERSP_SAMPLE: sample_perspective) the groups order per sample, and two samples of one
+    // pixel would read-modify-write its texel unordered: the position, in v2 and v3, truncated to the pixel is no proof.
+    [Fact]
+    public void APerSampleProgramIsNotRasterOrdered()
+    {
+        Gen5ShaderInstruction[] samplePixel =
+        [
+            new(0, Gen5ShaderEncoding.Vop1, "VCvtU32F32", [0u], [Gen5Operand.Vector(2)], [Gen5Operand.Vector(0)], null),
+            new(0, Gen5ShaderEncoding.Vop1, "VCvtU32F32", [0u], [Gen5Operand.Vector(3)], [Gen5Operand.Vector(1)], null),
+        ];
+
+        Assert.DoesNotContain(RasterOrder, Compile(ShaderStage.Pixel, samplePixel, pixelInputs: Position | 1u));
     }
 }

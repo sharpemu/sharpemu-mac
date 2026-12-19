@@ -14,15 +14,18 @@ namespace SharpEmu.ShaderCompiler.Ir;
 //
 // The address must be V_CVT_{U32,I32,FLR_I32}_F32, V_FLOOR_F32 or V_TRUNC_F32 of POS_{X,Y}_FLOAT, the same of that
 // position minus 0.5 (V_ADD_F32 -0.5, V_SUB_F32 0.5) when the position is the pixel centre, or a V_MOV_B32 copy of
-// either. The position is the pixel centre unless the program shades per sample (a PERSP_SAMPLE or LINEAR_SAMPLE
-// input) or PixelSampleZero moves it; any position inside the pixel still truncates to the pixel.
+// either. The position is the pixel centre unless PixelSampleZero moves it; any position inside the pixel still
+// truncates to the pixel. A program that shades per sample (a PERSP_SAMPLE or LINEAR_SAMPLE input) has no own-pixel
+// image: raster order groups order its fragments per sample, and two samples of a pixel share the pixel's texel.
 //
 // The analysis is per lane. A wave runs both sides of an if under complementary EXEC masks, so a register the then
 // side overwrites still holds the pixel in the lanes the else side stores from. EXEC and the masks in SGPRs are kept
 // as truth tables over the compare results that built them (an atom per compare, at most MaxAtoms), and a register
 // as the lanes in which it holds each known value; an access qualifies when its EXEC lies inside the lanes where its
-// address registers hold the pixel. Anything the analysis cannot follow (a relative move, an unknown branch target,
-// too many compares, an access whose image is not one of the program's images) leaves no image own-pixel: that only
+// address registers hold the pixel. An atom stands for one execution of its instruction, so one inside a loop (which
+// runs it again over other lanes) is refused, as is a write of half of EXEC in wave64. Anything the analysis cannot
+// follow (a relative move, an unknown branch target, too many compares, a compare or an unknown EXEC inside a loop,
+// an access whose image is not one of the program's images) leaves no image own-pixel: that only
 // costs the pass end the host would otherwise make, never an unordered read. SHARPEMU_RASTER_ORDERED_IMAGES=0 marks
 // none.
 public static class Gen5OwnPixelImageAnalysis
@@ -34,8 +37,10 @@ public static class Gen5OwnPixelImageAnalysis
     private const int MaxAtoms = 12;
     private const int PositionXInput = 8;
     private const int PositionYInput = 9;
+    private const uint PerSampleInputs = (1u << 0) | (1u << 4);
     private const uint Vcc = 106;
     private const uint ExecLow = 126;
+    private const uint ExecHigh = 127;
 
     // What a vector register holds in a lane.
     internal enum Value : byte
@@ -226,6 +231,46 @@ public static class Gen5OwnPixelImageAnalysis
         return result;
     }
 
+    /// <summary>
+    /// Per image of the request's resources, whether a host orders its accesses per pixel: it is own-pixel (Analyze) and
+    /// sits in an image binding class with no atomic image. The MSL translator puts exactly the classes that hold such an
+    /// image in a raster order group, and the program info marks exactly these images ImageResourceInfo.OwnPixel, so the
+    /// recorder keeps a pass open only for accesses the shader orders. An image no image class binds is not ordered.
+    /// </summary>
+    public static bool[] RasterOrderedImages(ShaderCompileRequest request)
+    {
+        var ownPixel = Analyze(request);
+        var images = request.Resources.Info.Images;
+        var bound = new bool[ownPixel.Length];
+        var refused = new bool[ownPixel.Length];
+        foreach (var binding in request.Bindings.Descriptors)
+        {
+            var (resourceClass, _, _, atomicClass) = ImageDescriptorBinding.Describe(binding.Kind);
+            if (resourceClass == ImageResourceClass.None)
+            {
+                continue;
+            }
+
+            var atomic = atomicClass || binding.Resources.Any(resource => resource >= images.Count || images[(int)resource].Atomic);
+            foreach (var resource in binding.Resources)
+            {
+                if (resource < bound.Length)
+                {
+                    bound[resource] = true;
+                    refused[resource] |= atomic;
+                }
+            }
+        }
+
+        var ordered = new bool[ownPixel.Length];
+        for (var index = 0; index < ordered.Length; index++)
+        {
+            ordered[index] = ownPixel[index] && bound[index] && !refused[index];
+        }
+
+        return ordered;
+    }
+
     private static bool IsLoadOrStore(MemoryAccessInfo access) =>
         access.Access is MemoryAccess.Read or MemoryAccess.Write &&
         (access.Opcode.StartsWith("ImageLoad", StringComparison.Ordinal) ||
@@ -270,8 +315,17 @@ public static class Gen5OwnPixelImageAnalysis
         var address = request.PixelInputAddress;
         var enabled = address & request.PixelInputEnable;
         ReadOnlySpan<uint> widths = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1];
-        // Per-sample shading puts the position at the sample; PixelSampleZero moves it to sample 0's location.
-        var centred = (enabled & ((1u << 0) | (1u << 4))) == 0 && !PixelSampleZero.MovesPosition(request.PixelSampleZeroState);
+        // A PERSP_SAMPLE or LINEAR_SAMPLE input makes the host shade per sample (the translator declares it
+        // sample_perspective or sample_no_perspective), and raster order groups then order fragments per sample, not
+        // per pixel (MSL 5.2.1.2): two samples of one pixel would read-modify-write its texel unordered. No image of
+        // such a program is own-pixel, whatever its address.
+        if (((address | request.PixelInputEnable) & PerSampleInputs) != 0)
+        {
+            return seeds;
+        }
+
+        // PixelSampleZero moves the position to sample 0's location, still inside the pixel.
+        var centred = !PixelSampleZero.MovesPosition(request.PixelSampleZeroState);
         uint register = 0;
         for (var bit = 0; bit <= PositionYInput; bit++)
         {
@@ -298,7 +352,11 @@ public static class Gen5OwnPixelImageAnalysis
         private readonly IReadOnlyList<Gen5ShaderInstruction> _instructions = program.Instructions;
         // The atom of each pc and kind that makes an unknown mask (a compare, an EXEC the analysis cannot follow).
         private readonly Dictionary<(uint Pc, int Kind), int> _atoms = [];
-        private bool _outOfAtoms;
+        // Set when an atom cannot be made: too many, or one for an instruction on a cycle of the control flow graph.
+        // An atom names the lanes of one execution of its instruction; an instruction in a loop runs once per
+        // iteration over other lanes, which one atom would wrongly name alike.
+        private bool _refused;
+        private HashSet<uint> _cyclic = [];
 
         public State?[]? Solve(Dictionary<uint, Value> seeds)
         {
@@ -306,6 +364,8 @@ public static class Gen5OwnPixelImageAnalysis
             {
                 return null;
             }
+
+            _cyclic = CyclicPcs(successors);
 
             var states = new State?[_instructions.Count];
             var entry = new State { Exec = Mask.All };
@@ -329,7 +389,7 @@ public static class Gen5OwnPixelImageAnalysis
 
                 queued[index] = false;
                 var output = Transfer(_instructions[index], states[index]!);
-                if (output is null || _outOfAtoms)
+                if (output is null || _refused)
                 {
                     return null;
                 }
@@ -337,7 +397,7 @@ public static class Gen5OwnPixelImageAnalysis
                 foreach (var successor in successors[index])
                 {
                     var joined = Join(states[successor], output, _instructions[successor].Pc);
-                    if (_outOfAtoms)
+                    if (_refused)
                     {
                         return null;
                     }
@@ -361,11 +421,17 @@ public static class Gen5OwnPixelImageAnalysis
 
         private Mask Atom(uint pc, int kind)
         {
+            if (_cyclic.Contains(pc))
+            {
+                _refused = true;
+                return Mask.All;
+            }
+
             if (!_atoms.TryGetValue((pc, kind), out var atom))
             {
                 if (_atoms.Count >= MaxAtoms)
                 {
-                    _outOfAtoms = true;
+                    _refused = true;
                     return Mask.All;
                 }
 
@@ -374,6 +440,100 @@ public static class Gen5OwnPixelImageAnalysis
             }
 
             return Mask.Atom(atom);
+        }
+
+        // The pcs of the instructions on a cycle of the control flow graph: those in a strongly connected component of
+        // more than one instruction, or that branch to themselves (Kosaraju, iterative).
+        private HashSet<uint> CyclicPcs(int[][] successors)
+        {
+            var count = successors.Length;
+            var predecessors = new List<int>[count];
+            for (var index = 0; index < count; index++)
+            {
+                predecessors[index] = [];
+            }
+
+            for (var index = 0; index < count; index++)
+            {
+                foreach (var successor in successors[index])
+                {
+                    predecessors[successor].Add(index);
+                }
+            }
+
+            // Post order of the forward graph.
+            var order = new List<int>(count);
+            var visited = new bool[count];
+            var stack = new Stack<(int Node, int Next)>();
+            for (var root = 0; root < count; root++)
+            {
+                if (visited[root])
+                {
+                    continue;
+                }
+
+                visited[root] = true;
+                stack.Push((root, 0));
+                while (stack.TryPop(out var frame))
+                {
+                    if (frame.Next < successors[frame.Node].Length)
+                    {
+                        stack.Push((frame.Node, frame.Next + 1));
+                        var successor = successors[frame.Node][frame.Next];
+                        if (!visited[successor])
+                        {
+                            visited[successor] = true;
+                            stack.Push((successor, 0));
+                        }
+                    }
+                    else
+                    {
+                        order.Add(frame.Node);
+                    }
+                }
+            }
+
+            // Components of the reverse graph, in reverse post order.
+            var component = new int[count];
+            Array.Fill(component, -1);
+            var sizes = new List<int>();
+            var pending = new Stack<int>();
+            for (var position = order.Count - 1; position >= 0; position--)
+            {
+                var root = order[position];
+                if (component[root] >= 0)
+                {
+                    continue;
+                }
+
+                var id = sizes.Count;
+                sizes.Add(0);
+                component[root] = id;
+                pending.Push(root);
+                while (pending.TryPop(out var node))
+                {
+                    sizes[id]++;
+                    foreach (var predecessor in predecessors[node])
+                    {
+                        if (component[predecessor] < 0)
+                        {
+                            component[predecessor] = id;
+                            pending.Push(predecessor);
+                        }
+                    }
+                }
+            }
+
+            var cyclic = new HashSet<uint>();
+            for (var index = 0; index < count; index++)
+            {
+                if (sizes[component[index]] > 1 || successors[index].Contains(index))
+                {
+                    cyclic.Add(_instructions[index].Pc);
+                }
+            }
+
+            return cyclic;
         }
 
         // The joined state, or null when the target already describes the incoming one.
@@ -504,7 +664,8 @@ public static class Gen5OwnPixelImageAnalysis
                 }
 
                 var kept = new List<Holding>();
-                if (input.Vectors.TryGetValue(register, out var old))
+                // V_WRITELANE_B32 writes its lane whatever EXEC holds, so no lane is known to keep its old value.
+                if (instruction.Opcode != "VWritelaneB32" && input.Vectors.TryGetValue(register, out var old))
                 {
                     foreach (var holding in old)
                     {
@@ -644,10 +805,31 @@ public static class Gen5OwnPixelImageAnalysis
 
             void Write(uint register, uint count, Mask? mask)
             {
-                if (register == ExecLow)
+                // In wave64 a mask spans two SGPRs: a write of one holds half of a mask, which is none the analysis
+                // follows (a copy of EXEC_LO is not EXEC).
+                if (!wave32 && count < 2)
                 {
-                    output.Exec = mask ?? Atom(instruction.Pc, 1);
-                    return;
+                    mask = null;
+                }
+
+                var end = register + count;
+                var execLow = register <= ExecLow && ExecLow < end;
+                var execHigh = !wave32 && register <= ExecHigh && ExecHigh < end;
+                if (execLow || execHigh)
+                {
+                    // All of EXEC (EXEC_LO in wave32, EXEC_LO and EXEC_HI in wave64) takes the mask; a write of a part
+                    // of it (EXEC_LO or EXEC_HI alone in wave64, or a pair that starts below EXEC_LO) leaves an unknown
+                    // set of lanes, whatever the mask: the other half keeps lanes the mask does not name.
+                    output.Exec = register == ExecLow && (wave32 || count >= 2) && mask is { } whole
+                        ? whole
+                        : Atom(instruction.Pc, 1);
+                    if (register >= ExecLow)
+                    {
+                        return;
+                    }
+
+                    count = ExecLow - register;
+                    mask = null;
                 }
 
                 foreach (var key in output.Scalars.Keys.Where(key => key + 1 >= register && key < register + count).ToArray())
@@ -699,7 +881,7 @@ public static class Gen5OwnPixelImageAnalysis
 
                 var target = explicitTarget ?? Vcc;
                 Write(target, width, null);
-                if (target != ExecLow)
+                if (target + width <= ExecLow || target > ExecHigh)
                 {
                     output.Compares[target] = (instruction.Pc, input.Exec);
                 }
@@ -755,7 +937,8 @@ public static class Gen5OwnPixelImageAnalysis
                         _ => null,
                     };
                     Write(destination, width, exec);
-                    output.Exec = next ?? Atom(instruction.Pc, 1);
+                    // A 32-bit form in wave64 writes EXEC_LO alone.
+                    output.Exec = next is { } whole && (wave32 || width >= 2) ? whole : Atom(instruction.Pc, 1);
                     return;
                 }
             }

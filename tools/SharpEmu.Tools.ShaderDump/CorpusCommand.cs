@@ -102,7 +102,7 @@ internal static partial class CorpusCommand
             {
                 Directory.CreateDirectory(planDirectory);
                 var info = request.Resources.Info;
-                var ownPixel = SharpEmu.ShaderCompiler.Ir.Gen5OwnPixelImageAnalysis.Analyze(request);
+                var ownPixel = SharpEmu.ShaderCompiler.Ir.Gen5OwnPixelImageAnalysis.RasterOrderedImages(request);
                 File.WriteAllLines(Path.Combine(planDirectory, Path.GetFileNameWithoutExtension(file) + ".txt"),
                     info.Images.Select((image, index) =>
                         $"image {index} pc=0x{image.FirstUsePc:X} class={image.ResourceClass} numeric={image.NumericClass} own_pixel={ownPixel[index]} " +

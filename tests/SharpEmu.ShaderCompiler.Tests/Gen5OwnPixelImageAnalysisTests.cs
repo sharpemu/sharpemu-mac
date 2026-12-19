@@ -21,6 +21,8 @@ public sealed class Gen5OwnPixelImageAnalysisTests
     private const uint PositionOnly = (1u << 8) | (1u << 9);
     // PERSP_SAMPLE as well: the position is the sample's, in v2 and v3.
     private const uint PerSample = (1u << 0) | PositionOnly;
+    // LINEAR_SAMPLE as well: the same registers.
+    private const uint LinearPerSample = (1u << 4) | PositionOnly;
 
     private static readonly Gen5Operand MinusHalf = Gen5Operand.Source(241);
     private static readonly Gen5Operand Half = Gen5Operand.Source(240);
@@ -34,17 +36,18 @@ public sealed class Gen5OwnPixelImageAnalysisTests
         _pc += 8;
     }
 
-    private bool[] Analyze(uint inputs = PositionOnly)
+    private bool[] Analyze(uint inputs = PositionOnly) => Gen5OwnPixelImageAnalysis.Analyze(Request(inputs));
+
+    private ShaderCompileRequest Request(uint inputs = PositionOnly)
     {
         Add(EndProgram(0));
         var program = Program([.. _instructions]);
         var (plan, resources, layout) = Prepare(program, ShaderStage.Pixel, userDataCount: 24);
-        var request = new ShaderCompileRequest(plan, resources, layout)
+        return new ShaderCompileRequest(plan, resources, layout)
         {
             PixelInputAddress = inputs,
             PixelInputEnable = inputs,
         };
-        return Gen5OwnPixelImageAnalysis.Analyze(request);
     }
 
     // The pixel of the position in v0, v1 into v2, v3.
@@ -95,13 +98,28 @@ public sealed class Gen5OwnPixelImageAnalysisTests
         Assert.Equal([false, false], Analyze(PerSample));
     }
 
-    [Fact]
-    public void ASamplePositionTruncatesToThePixel()
+    // Under per-sample shading (PERSP_SAMPLE or LINEAR_SAMPLE, which the translator declares sample_perspective and
+    // sample_no_perspective) raster order groups order fragments per sample, not per pixel (MSL 5.2.1.2): two samples
+    // of one pixel would read-modify-write the same texel unordered, though the position truncates to the pixel.
+    [Theory]
+    [InlineData(PerSample)]
+    [InlineData(LinearPerSample)]
+    public void APerSampleProgramIsNeverOwnPixel(uint inputs)
     {
         PixelOf(x: 2, y: 3);
         ReadModifyWrite(FirstImage);
 
-        Assert.Equal([true, true], Analyze(PerSample));
+        Assert.Equal([false, false], Analyze(inputs));
+    }
+
+    [Fact]
+    public void AnAddressWhoseXIsThePixelButYIsNotIsNotOwnPixel()
+    {
+        Add(Vop1(0, "VCvtU32F32", 2, Gen5Operand.Vector(0)));
+        Add(Vop1(0, "VCvtU32F32", 3, Gen5Operand.Vector(0)));
+        ReadModifyWrite(FirstImage);
+
+        Assert.Equal([false, false], Analyze());
     }
 
     [Fact]
@@ -166,4 +184,122 @@ public sealed class Gen5OwnPixelImageAnalysisTests
 
         Assert.Equal([false, false], Analyze());
     }
+
+    // A compare in a loop runs once per iteration, each time over other lanes; one atom for all of them would say the
+    // lanes the last iteration's compare held are the lanes every iteration's held. Here a lane whose compare held in
+    // an earlier iteration but not in the last has x = 7, yet stores after the loop.
+    [Fact]
+    public void ACompareInsideALoopMakesNoImageOwnPixel()
+    {
+        PixelOf();
+        var loop = _pc;
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(MoveVector(0, 2, 7));
+        Add(Sop2(0, "SOrB64", Exec, Gen5Operand.Scalar(Exec), Gen5Operand.Scalar(20)));
+        BranchTo("SCbranchScc1", loop);
+        Add(Sop2(0, "SAndn2B64", Exec, Gen5Operand.Scalar(Exec), Gen5Operand.Scalar(Vcc)));
+        Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+
+        Assert.Equal([false], Analyze());
+    }
+
+    // A loop whose EXEC never changes keeps what the registers hold.
+    [Fact]
+    public void AUniformLoopKeepsTheStoreOwnPixel()
+    {
+        PixelOf();
+        var loop = _pc;
+        Add(MoveVector(0, 5, 7));
+        Add(Sopc(0, "SCmpLgU32", Gen5Operand.Scalar(4), Operand(0)));
+        BranchTo("SCbranchScc1", loop);
+        Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+
+        Assert.Equal([true], Analyze());
+    }
+
+    // V_WRITELANE_B32 writes its lane whatever EXEC holds: the else side's lanes may have lost the pixel.
+    [Fact]
+    public void AWritelaneOnTheThenSideMakesTheElseSideStoreNotOwnPixel()
+    {
+        PixelOf();
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(WriteLane(0, 2, 5, 0));
+        Add(Sop2(0, "SAndn2B64", Exec, Gen5Operand.Scalar(20), Gen5Operand.Scalar(Exec)));
+        Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+        Add(Sop2(0, "SOrB64", Exec, Gen5Operand.Scalar(Exec), Gen5Operand.Scalar(20)));
+
+        Assert.Equal([false], Analyze());
+    }
+
+    // In wave64 a 32-bit write to EXEC_LO or EXEC_HI changes half of EXEC, and a 32-bit copy of a mask holds half of
+    // it: the then side's lanes (x = 7) in the other half may still run the store.
+    [Theory]
+    [InlineData("exec_lo")]
+    [InlineData("exec_hi")]
+    [InlineData("half_copy")]
+    public void AHalfWriteOfExecInWave64MakesNoStoreOwnPixel(string form)
+    {
+        PixelOf();
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(MoveVector(0, 2, 7));
+        switch (form)
+        {
+            case "exec_lo":
+                // s24 = the else lanes; exec_lo = their low half, exec_hi keeps the then lanes.
+                Add(Sop2(0, "SAndn2B64", 24, Gen5Operand.Scalar(20), Gen5Operand.Scalar(Exec)));
+                Add(Sop1(0, "SMovB32", Exec, Gen5Operand.Scalar(24)));
+                break;
+            case "exec_hi":
+                // EXEC = the else lanes, then every high lane, then lanes among them ran the then side.
+                Add(Sop2(0, "SAndn2B64", Exec, Gen5Operand.Scalar(20), Gen5Operand.Scalar(Exec)));
+                Add(Sop1(0, "SMovB32", Exec + 1, Gen5Operand.Source(193)));
+                break;
+            default:
+                // s24 = the low half of the else lanes, s25 whatever it held; EXEC = s[24:25].
+                Add(Sop2(0, "SAndn2B64", Exec, Gen5Operand.Scalar(20), Gen5Operand.Scalar(Exec)));
+                Add(Sop1(0, "SMovB32", 24, Gen5Operand.Scalar(Exec)));
+                Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(24)));
+                break;
+        }
+
+        Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+
+        Assert.Equal([false], Analyze());
+    }
+
+    // The same else side through a 64-bit EXEC write is own-pixel: the refusals above are about half writes only.
+    [Fact]
+    public void AFullWriteOfExecInWave64KeepsTheElseSideStoreOwnPixel()
+    {
+        PixelOf();
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(MoveVector(0, 2, 7));
+        Add(Sop2(0, "SAndn2B64", 24, Gen5Operand.Scalar(20), Gen5Operand.Scalar(Exec)));
+        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(24)));
+        Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+
+        Assert.Equal([true], Analyze());
+    }
+
+    // What the translator orders and the program info marks OwnPixel is one predicate: own-pixel images whose binding
+    // class holds no atomic image.
+    [Fact]
+    public void TheRasterOrderedImagesAreTheOwnPixelImagesOfClassesWithoutAtomics()
+    {
+        PixelOf();
+        ReadModifyWrite(FirstImage);
+        Add(Image(0, "ImageSample", SecondImage, samplerRegister: 20, vectorAddress: 2));
+        var request = Request();
+
+        Assert.Equal([true, true, false], Gen5OwnPixelImageAnalysis.Analyze(request));
+        Assert.Equal([true, true, false], Gen5OwnPixelImageAnalysis.RasterOrderedImages(request));
+    }
+
+    // A branch from the next instruction's pc to the target pc.
+    private void BranchTo(string opcode, uint target) =>
+        Add(Branch(0, opcode, checked((short)(((long)target - (_pc + 4)) / 4))));
 }
