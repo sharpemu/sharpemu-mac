@@ -135,25 +135,51 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     // barriers end the encoder, and the host orders each encoder after the one before it
     // (MetalRenderHost.EncoderOrdering) - Metal does not, for untracked resources.
     // SHARPEMU_METAL_V2_TRACKED=1 restores automatic tracking for comparison.
-    // An MTLResidencySet keeps the windows mapped for the queue without any per-encoder
-    // call: every window joins it as it is created. A set holding the whole 16 GiB backing
-    // once measured about seventy milliseconds of scheduling latency on every submission
-    // (Dreaming Sarah at five frames a second instead of a hundred and twenty); the windows
-    // alone do not: naming them on every encoder cost Grand Theft Auto V's GPU worker about
-    // 5% of its time per draw, and Black Myth: Wukong 2% of its frame rate, with system wired
-    // memory unchanged. SHARPEMU_METAL_V2_RESIDENCY_SET=0 names them per encoder instead, =1 uses the set
-    // for every title. Demon's Souls is the exception by default: with the set its command buffers sat
-    // 80-110 ms idle between encoders (GPU time 104 -> 551 ms a frame, 5.6 -> 1.5 fps on an M-series
-    // MacBook); naming its windows per encoder runs it at 6.4 fps.
-    internal static bool UseResidencySetFor(string? titleId) =>
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RESIDENCY_SET") switch
-        {
-            "0" => false,
-            "1" => true,
-            _ => !string.Equals(titleId, DemonsSoulsTitleId, StringComparison.Ordinal),
-        };
+    // Residency. Metal has to be told about every buffer a shader reaches through an address
+    // (an argument buffer, a device-address table) rather than a binding: either on each
+    // encoder (useResource/useResources: "for the remaining duration of the pass") or through
+    // an MTLResidencySet attached to a command buffer (useResidencySet: "available to all of
+    // that command buffer's encoders") or to the queue (addResidencySet:, applied to every
+    // command buffer it commits). What a set costs follows what it holds, not how often it
+    // changes: a set is made resident for every command buffer it is attached to, and a
+    // no-copy window is made resident by wiring every page of it. A queue set holding every
+    // window alive keeps all of them wired for good - Demon's Souls keeps 9-12 GiB of windows
+    // alive (windows are cut back only after IdleWindowSerials idle submissions) on a 24 GB
+    // machine, and with them in the queue set its load stalled for minutes and its command
+    // buffers sat 80-110 ms idle between encoders (GPU time 104 -> 551 ms a frame); a set
+    // holding the whole 16 GiB backing once cost Dreaming Sarah ~70 ms per submission.
+    // Naming everything per encoder instead re-sent every resident buffer (windows, rings,
+    // meshlet lists, ...) to every encoder: ~750 names an encoder, ~90k a frame, in Demon's Souls.
+    //
+    // The rule (ResidencyMode.Split, the default) puts each allocation where its cost is
+    // bounded by what is used:
+    // - every buffer the host owns and sizes itself (rings, meshlet lists, staged ranges, GDS,
+    //   the null buffer, pair locks, report buffers) joins the queue set once: few, small, and
+    //   kept for the session, which is what Apple's guide says a queue set is for;
+    // - guest windows and guest views, whose bytes are the guest's address space, are named
+    //   per command buffer: exactly the ones the submission's encoders would have named per
+    //   encoder go into a set attached to that command buffer alone (MetalSubmissionResidency),
+    //   so the bytes made resident per command buffer are the same as with per-encoder naming
+    //   and the naming is paid once per command buffer instead of once per encoder.
+    // SHARPEMU_METAL_V2_RESIDENCY_SET=0 names everything per encoder (no set; what Demon's
+    // Souls ran with before), =1 puts the windows in the queue set too (what every other
+    // title ran with before). SHARPEMU_METAL_V2_WINDOW_RESIDENCY_SET=0 keeps the split but
+    // names windows per encoder instead of per command buffer.
+    internal enum ResidencyMode
+    {
+        PerEncoder,
+        Split,
+        WholeSet,
+    }
 
-    private const string DemonsSoulsTitleId = "PPSA01342";
+    internal static ResidencyMode ResolveResidencyMode(string? configured) => configured switch
+    {
+        "0" => ResidencyMode.PerEncoder,
+        "1" => ResidencyMode.WholeSet,
+        _ => ResidencyMode.Split,
+    };
+
+    internal static bool ResolveWindowSetsPerCommandBuffer(string? configured) => configured != "0";
 
     // Settable for tests (a written binding's held/in-place choice under it); otherwise only the environment sets it.
     internal static bool StageEverything { get; set; } = string.Equals(
@@ -224,6 +250,11 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     private long _oversizedStaged;
     private readonly List<RingBuffer> _rings = new();
     private readonly nint _residencySet;
+    private readonly ResidencyMode _residencyMode;
+    // Windows and guest views join the queue set (ResidencyMode.WholeSet) instead of being named per submission.
+    private readonly bool _windowsInSet;
+    // The per-command-buffer sets the submission's windows and views are named in (Split), or null: per encoder.
+    private readonly MetalSubmissionResidency? _submissionResidency;
     private readonly nint _gdsBuffer;
     private readonly nint _nullBuffer;
     private readonly nint _nullContents;
@@ -247,7 +278,9 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         ulong granuleBytes,
         ulong maxWindowBytes,
         ulong maxUploadBytes = MaxUploadBytes,
-        bool? singleCopy = null)
+        bool? singleCopy = null,
+        ResidencyMode? residencyMode = null,
+        bool? windowSetsPerCommandBuffer = null)
     {
         _device = device;
         _maxUploadBytes = maxUploadBytes;
@@ -293,9 +326,21 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         _pinnedWindows = new MetalWindowSet(_partition.IdLimit + 64);
 
         InitializeSingleCopyWindows(backing, singleCopy);
-        var titleId = SharpEmu.Libs.VideoOut.VideoOutBackendServices.GetApplicationTitleId();
-        _residencySet = UseResidencySetFor(titleId) ? CreateResidencySet(device) : 0;
-        Console.Error.WriteLine($"[METAL-V2][INFO] residency set: {(_residencySet != 0 ? "on" : "off")} (title {titleId}).");
+        var mode = residencyMode ?? ResolveResidencyMode(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RESIDENCY_SET"));
+        _residencySet = mode == ResidencyMode.PerEncoder ? 0 : CreateResidencySet(device);
+        // Without a queue set (=0, or no MTLResidencySet) everything is named per encoder.
+        _residencyMode = _residencySet == 0 ? ResidencyMode.PerEncoder : mode;
+        _windowsInSet = _residencyMode == ResidencyMode.WholeSet;
+        if (_residencyMode == ResidencyMode.Split &&
+            (windowSetsPerCommandBuffer ?? ResolveWindowSetsPerCommandBuffer(
+                Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_WINDOW_RESIDENCY_SET"))))
+        {
+            _submissionResidency = MetalSubmissionResidency.TryCreate(device);
+        }
+
+        Console.Error.WriteLine(
+            $"[METAL-V2][INFO] residency: mode={_residencyMode} queue_set={(_residencySet != 0 ? "on" : "off")} " +
+            $"windows={(_windowsInSet ? "queue_set" : _submissionResidency is not null ? "command_buffer_set" : "per_encoder")}.");
         _gdsBuffer = CreateSharedBuffer(GdsBytes, "guest.gds", out _, out _);
         _nullBuffer = CreateSharedBuffer(256, "guest.null", out _nullContents, out _);
         // Both are reached through an address in an argument buffer, so the encoder
@@ -455,6 +500,8 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         _submissionClock = RingClock();
         _completedSerial = Math.Max(_completedSerial, completedSerial);
         RecordingBytes = 0;
+        // Before anything a completed submission named is released below: its set is emptied first.
+        _submissionResidency?.Begin(submissionSerial, _completedSerial);
         TrimIdleRings();
         // Residency is per submission: a window is named by the submissions that resolve a
         // range through it, never by every submission after.
@@ -729,7 +776,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     private void ReleaseBuffer(MetalWindowPartition.Window window)
     {
         _windowBuffers.TryRemove(window.Buffer, out _);
-        if (_residencySet != 0)
+        if (_windowsInSet)
         {
             RemoveResident(window.Buffer);
         }
@@ -1057,7 +1104,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         window.Buffer = buffer;
         _windowsCreated++;
         _windowBytesMapped += (long)window.Size;
-        if (_residencySet != 0)
+        if (_windowsInSet)
         {
             AddResident(buffer);
             CommitResidency();
@@ -1279,7 +1326,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     {
         if (_touchedWindows.Add(window.Id))
         {
-            if (ResidentAppendEnabled && !_residentDirty && _residencySet == 0 && window.Buffer != 0)
+            if (ResidentAppendEnabled && !_residentDirty && !_windowsInSet && window.Buffer != 0)
             {
                 // A first touch adds one buffer to a list that is otherwise current: put it on the end
                 // (ResidentVersion holds, ResidentBuffers grows) instead of rebuilding every window's
@@ -2041,7 +2088,40 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         // around every command buffer. The pages stay lazily backed either way.
         MetalNative.SendVoid(_residencySet, SelCommit);
         MetalNative.SendVoid(_residencySet, MetalNative.Selector("requestResidency"));
+        Interlocked.Increment(ref _queueSetCommits);
     }
+
+    /// <summary>Where windows are made resident (MetalGuestMemory's residency comment).</summary>
+    internal ResidencyMode Residency => _residencyMode;
+
+    /// <summary>
+    /// True when the submission's windows and views (<see cref="ResidentBuffers"/>, and the windows a
+    /// device-address encoder names) go into the command buffer's residency set
+    /// (<see cref="NameForCommandBuffer"/>) instead of onto each encoder.
+    /// </summary>
+    public bool NamesWindowsPerCommandBuffer => _submissionResidency is not null;
+
+    /// <summary>The per-command-buffer sets, or null (tests).</summary>
+    internal MetalSubmissionResidency? SubmissionResidency => _submissionResidency;
+
+    /// <summary>Names buffers for every encoder of the command buffer being recorded (its residency set).</summary>
+    public void NameForCommandBuffer(ReadOnlySpan<nint> buffers) =>
+        (_submissionResidency ?? throw GpuFatal.Fatal("Windows were named per command buffer with no per-command-buffer residency."))
+            .Add(buffers);
+
+    /// <summary>
+    /// Commits the recorded command buffer's residency set and attaches it to
+    /// <paramref name="commandBuffer"/>, about to be committed (zero: one never committed).
+    /// Every path that commits a command buffer this memory began calls it first.
+    /// </summary>
+    public void AttachSubmissionResidency(nint commandBuffer) => _submissionResidency?.Attach(commandBuffer);
+
+    private long _queueSetCommits;
+
+    /// <summary>The residency counters of the 2 s line, reset.</summary>
+    internal string TakeResidencyCounters() =>
+        $"queue_set_commits={Interlocked.Exchange(ref _queueSetCommits, 0)}" +
+        (_submissionResidency is { } sets ? " " + sets.TakeCounters() : string.Empty);
 
     /// <summary>Attaches the residency set to a queue, once per queue.</summary>
     public void AttachToQueue(nint queue)
@@ -2059,16 +2139,18 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     }
 
     /// <summary>
-    /// The window and ring buffers an encoder has to be told about when there is no
-    /// residency set: an argument buffer holds their addresses, not references, so
-    /// Metal cannot see the dependency on its own. The windows are the ones this
-    /// submission resolved a range through, and only those: naming a window wires it.
+    /// The buffers this submission has to name itself: an argument buffer holds their addresses,
+    /// not references, so Metal cannot see the dependency on its own. The windows and guest
+    /// views this submission resolved a range through, and only those (naming a window wires
+    /// it); with no queue set (SHARPEMU_METAL_V2_RESIDENCY_SET=0) also the host's own resident
+    /// buffers. Empty when every window joins the queue set (=1). Named on each encoder, or once
+    /// in the command buffer's set (<see cref="NamesWindowsPerCommandBuffer"/>).
     /// </summary>
     public ReadOnlySpan<nint> ResidentBuffers
     {
         get
         {
-            if (_residencySet != 0)
+            if (_windowsInSet)
             {
                 return default;
             }
@@ -2218,6 +2300,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             MetalNative.SendVoid(_pairLockTable, SelRelease);
         }
 
+        _submissionResidency?.Dispose();
         if (_residencySet != 0)
         {
             MetalNative.SendVoid(_residencySet, SelRelease);

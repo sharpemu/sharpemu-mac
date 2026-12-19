@@ -2698,7 +2698,21 @@ internal sealed partial class MetalRenderHost
     public long TakeSkippedResidencyCalls() => Interlocked.Exchange(ref _residencyCallsSkipped, 0);
 
     private string TakeResidencyNameCounters() =>
-        $" residency_named={Interlocked.Exchange(ref _residencyCallsNamed, 0)} compute_encoders={Interlocked.Exchange(ref _computeEncodersOpened, 0)}";
+        $" residency_named={Interlocked.Exchange(ref _residencyCallsNamed, 0)} compute_encoders={Interlocked.Exchange(ref _computeEncodersOpened, 0)}" +
+        $" residency=[mode={_guestMemory.Residency} named_submission={Interlocked.Exchange(ref _namedSubmissionResidents, 0)}" +
+        $" named_device_address={Interlocked.Exchange(ref _namedDeviceAddressWindows, 0)} {_guestMemory.TakeResidencyCounters()}]";
+
+    // Buffers of the submission's resident list and of the device-address windows handed to Metal, per encoder
+    // (useResources) or per command buffer (its residency set): the two lists the residency rule is about.
+    private long _namedSubmissionResidents;
+    private long _namedDeviceAddressWindows;
+
+    /// <summary>Buffers of the submission list and of the device-address windows named so far (tests; not reset).</summary>
+    internal (long Submission, long DeviceAddress) ResidencyNamedTotals =>
+        (Volatile.Read(ref _namedSubmissionTotal), Volatile.Read(ref _namedDeviceAddressTotal));
+
+    private long _namedSubmissionTotal;
+    private long _namedDeviceAddressTotal;
 
     // A device-address program can dereference any mapped guest page, so the encoder that
     // runs one names the windows the address table spans, whether or not anything resolved
@@ -2725,15 +2739,42 @@ internal sealed partial class MetalRenderHost
         else
             ResolveDeviceAddressBuffers();
 
+        NameDeviceAddressBuffers(
+            encoder, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_deviceAddressBuffers), _deviceAddressBuffersVersion, stages);
+    }
+
+    // The device-address windows (a list that is one set while its version holds) named for an encoder that runs a
+    // device-address program: in the command buffer's set once per command buffer and version, or on the encoder.
+    private void NameDeviceAddressBuffers(nint encoder, ReadOnlySpan<nint> buffers, long version, nuint stages)
+    {
+        if (_guestMemory.NamesWindowsPerCommandBuffer)
+        {
+            // Once per command buffer and list version, for every encoder and stage of it.
+            ref var submissionMark = ref _residentMarks[ResidentMarkDeviceAddressSubmission];
+            if (ResidentWatermark && submissionMark.Matches((long)_submissionSerial, version, 0))
+            {
+                _residentWalksSkipped++;
+                return;
+            }
+
+            _guestMemory.NameForCommandBuffer(buffers);
+            _namedDeviceAddressWindows += buffers.Length;
+            _namedDeviceAddressTotal += buffers.Length;
+            submissionMark = new ResidentMark((long)_submissionSerial, version, 0);
+            return;
+        }
+
         ref var mark = ref _residentMarks[ResidentMarkDeviceAddress];
-        if (ResidentWatermark && mark.Matches(_encoderEpoch, _deviceAddressBuffersVersion, stages))
+        if (ResidentWatermark && mark.Matches(_encoderEpoch, version, stages))
         {
             _residentWalksSkipped++;
             return;
         }
 
-        NameResidentBuffers(encoder, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_deviceAddressBuffers), stages);
-        mark = new ResidentMark(_encoderEpoch, _deviceAddressBuffersVersion, stages);
+        var namedWindows = NameResidentBuffers(encoder, buffers, stages);
+        _namedDeviceAddressWindows += namedWindows;
+        _namedDeviceAddressTotal += namedWindows;
+        mark = new ResidentMark(_encoderEpoch, version, stages);
     }
 
     // BeginDeviceAddressReach pins the table's window cuts for this submission.
@@ -2761,6 +2802,13 @@ internal sealed partial class MetalRenderHost
 
     private long _deviceAddressBuffersVersion;
 
+    /// <summary>
+    /// Names a device-address window list on the open render encoder, as a draw of a device-address program names the
+    /// table's windows (tests: building the table needs the process-wide guest GPU memory registry).
+    /// </summary>
+    internal void NameDeviceAddressBuffersOnRenderEncoder(nint[] buffers, long version) =>
+        NameDeviceAddressBuffers(_renderEncoder, buffers, version, Mtl.RenderStageVertex | Mtl.RenderStageFragment);
+
     // What an encoder was last told about a list of buffers: the list is the same set while its
     // version holds, and a name sticks to the encoder for its life, so a draw that finds the
     // encoder, the version and the stages unchanged has nothing to name and need not walk the
@@ -2772,6 +2820,9 @@ internal sealed partial class MetalRenderHost
     private const int ResidentMarkGraphics = 0;
     private const int ResidentMarkCompute = 1;
     private const int ResidentMarkDeviceAddress = 2;
+    // The same two lists named in the command buffer's residency set: marks keyed by the submission serial.
+    private const int ResidentMarkSubmission = 3;
+    private const int ResidentMarkDeviceAddressSubmission = 4;
 
     // Count: how many of the list's buffers the encoder has been told, for a list that only grows while its version holds.
     private readonly record struct ResidentMark(long Epoch, long Version, nuint Stages, int Count = 0)
@@ -2780,7 +2831,10 @@ internal sealed partial class MetalRenderHost
             Epoch == epoch && Version == version && Stages == stages;
     }
 
-    private readonly ResidentMark[] _residentMarks = new ResidentMark[3] { new(-1, -1, 0), new(-1, -1, 0), new(-1, -1, 0) };
+    private readonly ResidentMark[] _residentMarks = new ResidentMark[5]
+    {
+        new(-1, -1, 0), new(-1, -1, 0), new(-1, -1, 0), new(-1, -1, 0), new(-1, -1, 0),
+    };
     private long _residentWalksSkipped;
 
     /// <summary>Per-draw walks of a resident list that the encoder watermark skipped.</summary>
@@ -2791,6 +2845,12 @@ internal sealed partial class MetalRenderHost
     {
         var buffers = _guestMemory.ResidentBuffers;
         var version = _guestMemory.ResidentVersion;
+        if (_guestMemory.NamesWindowsPerCommandBuffer)
+        {
+            NameSubmissionResidentsForCommandBuffer(buffers, version);
+            return;
+        }
+
         ref var mark = ref _residentMarks[markIndex];
         var named = 0;
         if (ResidentWatermark && mark.Matches(_encoderEpoch, version, stages) && mark.Count <= buffers.Length)
@@ -2805,8 +2865,33 @@ internal sealed partial class MetalRenderHost
             named = mark.Count;
         }
 
-        NameResidentBuffers(encoder, buffers[named..], stages);
+        var namedResidents = NameResidentBuffers(encoder, buffers[named..], stages);
+        _namedSubmissionResidents += namedResidents;
+        _namedSubmissionTotal += namedResidents;
         mark = new ResidentMark(_encoderEpoch, version, stages, buffers.Length);
+    }
+
+    // The list goes into the command buffer's residency set once: what any encoder of it would have named, for all of
+    // them. While the list's version holds it only grows at its end, so only the new tail is added.
+    private void NameSubmissionResidentsForCommandBuffer(ReadOnlySpan<nint> buffers, long version)
+    {
+        ref var mark = ref _residentMarks[ResidentMarkSubmission];
+        var named = 0;
+        if (ResidentWatermark && mark.Matches((long)_submissionSerial, version, 0) && mark.Count <= buffers.Length)
+        {
+            if (mark.Count == buffers.Length)
+            {
+                _residentWalksSkipped++;
+                return;
+            }
+
+            named = mark.Count;
+        }
+
+        _guestMemory.NameForCommandBuffer(buffers[named..]);
+        _namedSubmissionResidents += buffers.Length - named;
+        _namedSubmissionTotal += buffers.Length - named;
+        mark = new ResidentMark((long)_submissionSerial, version, 0, buffers.Length);
     }
 
     private nint[] _useResourcesScratch = new nint[64];
@@ -2814,7 +2899,7 @@ internal sealed partial class MetalRenderHost
     // Names guest windows and resident shared buffers read-write on an encoder, those it has
     // not named yet in one -useResources: message: with granule-sized windows an encoder can name
     // a few hundred buffers, and one message per buffer was most of what that cost.
-    private unsafe void NameResidentBuffers(nint encoder, ReadOnlySpan<nint> buffers, nuint stages)
+    private unsafe int NameResidentBuffers(nint encoder, ReadOnlySpan<nint> buffers, nuint stages)
     {
         const nuint usage = Mtl.ResourceUsageRead | Mtl.ResourceUsageWrite;
         var count = 0;
@@ -2835,7 +2920,7 @@ internal sealed partial class MetalRenderHost
 
         if (count == 0)
         {
-            return;
+            return 0;
         }
 
         fixed (nint* resources = _useResourcesScratch)
@@ -2849,6 +2934,8 @@ internal sealed partial class MetalRenderHost
                 MetalNative.SendUseResourcesStages(encoder, SelUseResourcesStages, resources, (nuint)count, usage, stages);
             }
         }
+
+        return count;
     }
 
     private bool TryNoteResident(nint resource, nuint usage, nuint stages)

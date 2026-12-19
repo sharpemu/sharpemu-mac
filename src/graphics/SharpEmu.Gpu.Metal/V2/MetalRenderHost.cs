@@ -844,6 +844,7 @@ internal sealed partial class MetalRenderHost :
         NoteCommandBufferForTelemetry();
         MetalMemoryTelemetry.Commits.Add();
         Volatile.Write(ref _submittedSerial, serial);
+        _guestMemory.AttachSubmissionResidency(discarded == 0 ? _commandBuffer : 0);
         if (discarded == 0)
         {
             MetalNative.SendVoid(_commandBuffer, SelCommit);
@@ -3642,6 +3643,7 @@ internal sealed partial class MetalRenderHost :
             MaterializePendingClears();
             if (_commandBuffer != 0)
             {
+                _guestMemory.AttachSubmissionResidency(_commandBuffer);
                 MetalNative.SendVoid(_commandBuffer, SelCommit);
                 MetalNative.SendVoid(_commandBuffer, SelWaitUntilCompleted);
                 MetalNative.SendVoid(_commandBuffer, SelRelease);
