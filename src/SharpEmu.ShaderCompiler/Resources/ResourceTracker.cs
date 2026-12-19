@@ -1210,6 +1210,7 @@ public sealed partial class ResourceTracker
         image.Read |= !write || atomic;
         image.Written |= write;
         image.Atomic |= atomic;
+        image.PlainAccess |= !atomic;
         image.Packed |= memory.ImagePacked;
         image.RawLoad |= memory.ImageRawLoad;
         image.Gather |= memory.Opcode.StartsWith("ImageGather", StringComparison.Ordinal);

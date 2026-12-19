@@ -3990,6 +3990,8 @@ internal sealed partial class ShaderProgramCache
         }
 
         var images = new ImageResourceInfo[info.Images.Count];
+        // The images the translator puts in a raster order group (Gen5MslTranslator.RasterOrdered): the same predicate.
+        var ownPixel = source.Stage == ShaderStage.Pixel ? ShaderCompiler.Ir.Gen5OwnPixelImageAnalysis.RasterOrderedImages(request) : null;
         for (var index = 0; index < images.Length; index++)
         {
             var image = info.Images[index];
@@ -3999,7 +4001,7 @@ internal sealed partial class ShaderProgramCache
                 ShaderCompiler.Resources.ImageResourceClass.Storage => ImageResourceClass.Storage,
                 _ => ImageResourceClass.None,
             };
-            images[index] = new ImageResourceInfo(resourceClass, image.Written);
+            images[index] = new ImageResourceInfo(resourceClass, image.Written, ownPixel is not null && index < ownPixel.Length && ownPixel[index]);
         }
 
         var fetchComponents = new byte[VertexInputInfo.MaxBuffers];

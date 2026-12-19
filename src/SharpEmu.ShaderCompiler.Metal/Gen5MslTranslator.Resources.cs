@@ -465,6 +465,25 @@ public static partial class Gen5MslTranslator
                 binding.Resources);
         }
 
+        private bool[]? _ownPixelImages;
+
+        // A pixel program's texture class that holds an image it only loads and stores at its own pixel
+        // (Gen5OwnPixelImageAnalysis) is in raster order group 0: an access through it waits for the accesses of
+        // earlier overlapping fragments of the same pixel in the pass (MSL 5.2.1.2), which a store of an earlier
+        // draw in the open pass is (RenderRecorder.FragmentImageReads keeps the pass open for it). The other
+        // images of the class are ordered too, which costs only waiting. A class with an atomic image holds no
+        // ordered image (Gen5OwnPixelImageAnalysis.RasterOrderedImages, which ShaderProgramCache marks OwnPixel from).
+        private bool RasterOrdered(MslImageClass imageClass)
+        {
+            if (_stage != Gen5MslStage.Pixel)
+            {
+                return false;
+            }
+
+            _ownPixelImages ??= Ir.Gen5OwnPixelImageAnalysis.RasterOrderedImages(_request);
+            return imageClass.Resources.Any(resource => resource < _ownPixelImages.Length && _ownPixelImages[resource]);
+        }
+
         internal static void EmitResourcePreludeForTests(StringBuilder source) => EmitResourcePrelude(source);
 
         // The Metal form of #1138's compact device-address lowering. A single-dword device-address
@@ -549,7 +568,10 @@ public static partial class Gen5MslTranslator
                     MslArgumentFieldKind.BindlessHeapFeedback or MslArgumentFieldKind.CallFaults => $"device atomic_uint* {field.Name}",
                     _ => $"uint {field.Name}",
                 };
-                source.AppendLine($"    {declaration} [[id({field.FirstId})]];");
+                var rasterOrder = field.FieldKind == MslArgumentFieldKind.Textures && RasterOrdered(_imageClasses[field.Kind])
+                    ? ", raster_order_group(0)"
+                    : string.Empty;
+                source.AppendLine($"    {declaration} [[id({field.FirstId}){rasterOrder}]];");
             }
 
             source.AppendLine("};");

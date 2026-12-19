@@ -2803,7 +2803,14 @@ internal sealed partial class MetalRenderHost
 
     public bool DefersFragmentWritePassEnd => MetalV2Diagnostics.DeferFragmentWritePassEnd;
 
+    // The MSL translator puts the texture classes of own-pixel images in raster order group 0
+    // (Gen5MslTranslator.RasterOrdered); every Apple GPU family from Apple4 supports the groups.
+    public bool OrdersOwnPixelImageAccesses => SharpEmu.ShaderCompiler.Ir.Gen5OwnPixelImageAnalysis.Enabled;
+
     public long RenderPassSerial => _renderPassSerial;
+
+    // The pass's own state when it opened (a union pass's, with its extra attachments): its renderTargetArrayLength.
+    public uint RenderPassLayers => _renderingActive ? Math.Max(_renderingState.Layers, 1u) : 0;
 
     public void ShaderWriteHazardBarrier()
     {

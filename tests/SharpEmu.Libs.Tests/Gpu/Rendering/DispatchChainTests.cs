@@ -379,7 +379,31 @@ public sealed class DispatchChainTests : IDisposable
         }
     }
 
-    private void DispatchImage(ulong submitId, ulong address, bool store, bool load = false)
+    // A leftover T# the texture builder rejects (its base layer lies outside the image) binds as null on the host:
+    // the chain neither stops the GPU on it nor guesses its bytes, so the next dispatch is ordered after it (false),
+    // where one after a valid descriptor for other bytes runs beside it (true).
+    [Theory]
+    [InlineData(0u, true)]
+    [InlineData(4u, false)]
+    public void AMarkedDispatchAfterAnImageWhoseDescriptorIsRejectedIsOrdered(uint baseArray, bool overlaps)
+    {
+        var saved = DispatchChain.OverlapImageSpans;
+        DispatchChain.OverlapImageSpans = true;
+        try
+        {
+            const ulong written = 0x1_7400_0000;
+            DispatchImage(1, written, store: true, baseArray: baseArray);
+            DispatchImage(2, written + 0x100_0000, store: false);
+
+            Assert.Equal([true, overlaps], _host.DispatchOverlaps);
+        }
+        finally
+        {
+            DispatchChain.OverlapImageSpans = saved;
+        }
+    }
+
+    private void DispatchImage(ulong submitId, ulong address, bool store, bool load = false, uint baseArray = 0)
     {
         var image = new ImageResource
         {
@@ -395,7 +419,7 @@ public sealed class DispatchChainTests : IDisposable
             Images = [new ImageResourceInfo(store ? SharpEmu.Libs.Gpu.Rendering.ImageResourceClass.Storage : SharpEmu.Libs.Gpu.Rendering.ImageResourceClass.Sampled, store)],
             Resources = new SpecializedResourceInfo { Info = new ShaderResourceInfo { Images = [image] } },
         };
-        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits11_11_10Float, 256, 256, tile: GuestTileMode.RenderTarget);
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits11_11_10Float, 256, 256, tile: GuestTileMode.RenderTarget, baseArray: baseArray);
         _pipelines.Compute = ComputeProgram(new ShaderStageResources(program, new ResourceSnapshot { Images = [words] }));
         _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit);
     }
