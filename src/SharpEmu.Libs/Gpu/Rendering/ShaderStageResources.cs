@@ -41,8 +41,9 @@ public readonly record struct BufferResourceInfo(
     // Every access the program makes through the buffer is an atomic (BufferResource.PlainAccess unset).
     bool AtomicOnly = false);
 
-// How a compiled program uses one image resource.
-public readonly record struct ImageResourceInfo(ImageResourceClass Class, bool Written);
+// How a compiled program uses one image resource. OwnPixel: a pixel program only loads and stores it at the fragment's
+// own pixel (Gen5OwnPixelImageAnalysis).
+public readonly record struct ImageResourceInfo(ImageResourceClass Class, bool Written, bool OwnPixel = false);
 
 // The immutable part of a compiled program the executor and the hosts read.
 public class ShaderProgramInfo

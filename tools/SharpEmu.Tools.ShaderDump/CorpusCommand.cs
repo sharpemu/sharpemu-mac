@@ -79,6 +79,24 @@ internal static partial class CorpusCommand
                 return false;
             }
 
+            // SHARPEMU_CORPUS_OBSERVATION=1: whether the unobserved-write analysis covers the program, and
+            // the first instruction it cannot describe when it does not.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_OBSERVATION") == "1")
+            {
+                var wave32 = request.Program.Instructions.Count > 0 && Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_WAVE32") == "1";
+                var plan = SharpEmu.ShaderCompiler.Ir.Gen5VectorObservationAnalysis.Analyze(request.Program, wave32, trackLaneSpills: true);
+                var describe = typeof(SharpEmu.ShaderCompiler.Ir.Gen5VectorObservationAnalysis).GetMethods(
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                    .First(static method => method.Name == "TryDescribe" && method.GetParameters().Length == 2);
+                var undescribed = request.Program.Instructions.Where(instruction =>
+                    !(bool)describe.Invoke(null, [instruction, null])!).Select(instruction => instruction.Opcode).Distinct().ToArray();
+                // The lane-exact plan the Metal translator uses (with SHARPEMU_MSL_UNOBSERVED_NESTED as the translator reads it).
+                var lanePlan = SharpEmu.ShaderCompiler.Ir.Gen5LaneObservationAnalysis.Analyze(request.Program, wave32, trackLaneSpills: true,
+                    trackWholeWave: true, nestedMasks: Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0");
+                Console.WriteLine($"lane observation {Path.GetFileNameWithoutExtension(file)[8..24]}: plan={(lanePlan is null ? "null" : lanePlan.WriteCount.ToString())}");
+                Console.WriteLine($"observation {Path.GetFileNameWithoutExtension(file)[8..24]}: plan={(plan is null ? "null" : plan.WriteCount.ToString())} undescribed=[{string.Join(",", undescribed)}]");
+            }
+
             // SHARPEMU_CORPUS_MSL_OUT=<dir>: each record's translated MSL, for reading a program's code.
             if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_MSL_OUT") is { Length: > 0 } mslDirectory)
             {
@@ -102,9 +120,10 @@ internal static partial class CorpusCommand
             {
                 Directory.CreateDirectory(planDirectory);
                 var info = request.Resources.Info;
+                var ownPixel = SharpEmu.ShaderCompiler.Ir.Gen5OwnPixelImageAnalysis.RasterOrderedImages(request);
                 File.WriteAllLines(Path.Combine(planDirectory, Path.GetFileNameWithoutExtension(file) + ".txt"),
                     info.Images.Select((image, index) =>
-                        $"image {index} pc=0x{image.FirstUsePc:X} class={image.ResourceClass} numeric={image.NumericClass} " +
+                        $"image {index} pc=0x{image.FirstUsePc:X} class={image.ResourceClass} numeric={image.NumericClass} own_pixel={ownPixel[index]} " +
                         $"dim={image.Dimension} bindless={image.BindlessSlot} root={image.IndirectRoot} source={image.Source} " +
                         $"indirect=[{string.Join(",", image.IndirectResources)}] search={image.IndirectSearchIterations}")
                     .Concat(info.Buffers.Select((buffer, index) =>

@@ -871,6 +871,11 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             return false;
         }
 
+        if (textureFirstLevel == 0)
+        {
+            MetalBlockCubeDump.CaptureWriteback(context, _tiler, description, texture);
+        }
+
         if (SharpEmu.HLE.GpuWriteRing.Enabled)
         {
             // The guest bytes this piece stands for, whether the retile lands there or in a

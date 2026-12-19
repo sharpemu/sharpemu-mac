@@ -91,11 +91,15 @@ public static class Gen5MslTranslationSwitches
         "SHARPEMU_MSL_TRACE_GDS",
         "SHARPEMU_MSL_UNOBSERVED_ALU",
         "SHARPEMU_MSL_UNOBSERVED_LANES",
+        "SHARPEMU_MSL_UNOBSERVED_NESTED",
         "SHARPEMU_MSL_VECLOAD",
         "SHARPEMU_SCCANY",
         "SHARPEMU_SHADER_MAX_STEPS",
         "SHARPEMU_SHADER_MAX_STEPS_GRAPHICS",
         "SHARPEMU_SHADER_MAX_STEPS_PER_LOOP",
+        // Dumping labels each structured block in the MSL ({ // block N), so a dumped translation is different
+        // text: a translation stored without it would not match its re-translation once its source is released.
+        "SHARPEMU_SHADER_MSL_DUMP_DIR",
         "SHARPEMU_VREAD",
         "SHARPEMU_VWRITE",
     ];
@@ -107,7 +111,6 @@ public static class Gen5MslTranslationSwitches
         "SHARPEMU_MSL_MULTIWAVE64_TRACE",
         "SHARPEMU_MSL_STATIC_SCRATCH_REPORT",
         "SHARPEMU_MSL_STRUCTURE_REPORT",
-        "SHARPEMU_SHADER_MSL_DUMP_DIR",
         "SHARPEMU_SHADER_MSL_DUMP_HASH",
     ];
 
