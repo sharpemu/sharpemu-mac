@@ -109,13 +109,14 @@ internal sealed partial class MetalRenderHost
             imageIdentifier = _imageCache.FindImage(ref request, exactFormat: false);
         }
 
-        // A level past the texture's chain (a colour target rendered past its 1x1 level) renders into the texture's
-        // last level, which is 1x1 too, as upstream's ClampToHostLevels does: the view, the pass and what it marks
-        // written name that level.
+        // A level past the target's own chain (a colour target rendered past its 1x1 level) renders into its last
+        // level, which is 1x1 too, as upstream's ClampToHostLevels does: the view, the pass and what it marks written
+        // name that level. The levels are the target's own: a target found at a mip of a cached chain views that mip
+        // (its placement), and clamped against its own one-level description it drew into the chain's level 0.
         var hostLevels = MetalImageTransfer.HostLevels(in request.Description);
-        if (request.View.BaseLevel >= hostLevels && hostLevels != 0)
+        if (request.SurfaceBaseLevel >= hostLevels && hostLevels != 0)
         {
-            request = request with { View = request.View with { BaseLevel = hostLevels - 1, LevelCount = 1 } };
+            request = request with { View = request.View with { BaseLevel = request.PlacedLevel + hostLevels - 1, LevelCount = 1 } };
         }
 
         var metadataClear = _imageCache.TryConsumeDccAttachmentClear(
@@ -211,8 +212,11 @@ internal sealed partial class MetalRenderHost
             imageIdentifier = _imageCache.FindImage(ref request, exactFormat: false);
         }
 
-        var writes = DepthAttachmentWrites(in depth, request.View.BaseLayer);
-        var writesDepth = writes && DepthPlaneWrites(in depth, request.View.BaseLayer);
+        // The HTILE clear state is the surface's own, by its own slices: a target that starts partway into a cached
+        // array views a layer of that array (its placement), not the slice its HTILE numbers.
+        var metadataLayer = request.SurfaceBaseLayer;
+        var writes = DepthAttachmentWrites(in depth, metadataLayer);
+        var writesDepth = writes && DepthPlaneWrites(in depth, metadataLayer);
         // The stencil plane is claimed only by a bind that tests or writes stencil (upstream DepthTargetUse).
         var state = depth.Target.State;
         var usesStencil = state.StencilTestEnabled || state.StencilClearEnabled ||
@@ -220,13 +224,12 @@ internal sealed partial class MetalRenderHost
         var texture = _imageCache.AcquireDepthTargetView(
             imageIdentifier, request with { Role = ImageRole.DepthTarget }, writes, writesDepth, deferRefresh: true,
             usesStencil: usesStencil);
-        var layer = request.View.BaseLayer;
         if (resolution.HasHtile && resolution.DepthClearEnabled)
         {
             _ = _imageCache.ClearMetadata(resolution.HtileAddress);
         }
 
-        var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
+        var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, metadataLayer);
         if (metadataClear && !writes)
         {
             // The clear was found by this acquisition (a masked HTILE clear applied when it registered the HTile): the
@@ -236,7 +239,7 @@ internal sealed partial class MetalRenderHost
 
         if (metadataClear)
         {
-            _ = _imageCache.SetMetadataSlice(resolution.HtileAddress, layer, false);
+            _ = _imageCache.SetMetadataSlice(resolution.HtileAddress, metadataLayer, false);
             if (_loggedMetadataClearLoads.Add(resolution.HtileAddress) || SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile)
             {
                 Console.Error.WriteLine(
@@ -253,7 +256,7 @@ internal sealed partial class MetalRenderHost
             _imageCache.NoteDepthClearValue(resolution.HtileAddress, depth.Target.State.DepthClearValue);
         }
 
-        MarkHtileStaleForBind(in depth, imageIdentifier);
+        MarkHtileStaleForBind(in depth, in request, imageIdentifier);
         var image = _imageCache.GetImage(imageIdentifier);
         if (_dumpSnapshots)
         {

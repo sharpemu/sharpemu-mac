@@ -31,6 +31,13 @@ public struct ImageRequest
     public uint PlacedLevel;
     public uint PlacedLayer;
 
+    // The view's first level and layer counted in the request's own description, as the guest named them: what the
+    // surface's own mip chain and its per-slice metadata (DCC, HTILE clear state and words) are numbered by, while the
+    // view counts in the image that holds it. An attachment view clamped to the last level of a shorter texture chain
+    // (ClampAttachmentToHostLevels) can sit below its placed level; its own level is then its first, level 0.
+    public readonly uint SurfaceBaseLevel => View.BaseLevel - Math.Min(View.BaseLevel, PlacedLevel);
+    public readonly uint SurfaceBaseLayer => View.BaseLayer - Math.Min(View.BaseLayer, PlacedLayer);
+
     // A shader can access a color texel through an integer storage view. DCC describes the original texel. Public for the
     // Metal image cache, which decodes and applies DCC clears in it too.
     public readonly GpuFormat ColorMetadataFormat =>

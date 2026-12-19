@@ -19,8 +19,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 // depth, which the next bind loads and a sample before it reads (MetalImageCache.SampledDepthClear.cs).
 internal sealed partial class MetalImageCache
 {
-    private readonly record struct StaleHtile(ulong Address, ResourceSlotIdentifier Image, uint Slices, ulong SliceSize,
-        ulong RangeSize, float DepthClear, byte StencilClear);
+    // ImageLayer: the Image layer slice 0 of the words belongs to (a surface that starts partway into a cached array).
+    private readonly record struct StaleHtile(ulong Address, ResourceSlotIdentifier Image, uint ImageLayer, uint Slices,
+        ulong SliceSize, ulong RangeSize, float DepthClear, byte StencilClear);
 
     private readonly record struct StaleHtileSpan(ulong Begin, ulong End);
 
@@ -46,9 +47,12 @@ internal sealed partial class MetalImageCache
     // targets and the HTile of other mips lie out differently and stay unmaintained, as upstream.
     internal static bool HtileIsMaintained(uint samples, uint baseLevel) => samples == 1 && baseLevel == 0;
 
-    /// <summary>A bind that writes depth leaves the HTile of the layers it renders to behind the image.</summary>
-    internal void MarkHtileStale(ulong htileAddress, uint firstLayer, uint layerCount, ResourceSlotIdentifier image, ulong sliceSize,
-        ulong rangeSize, float depthClear, byte stencilClear)
+    /// <summary>
+    /// A bind that writes depth leaves the HTile of the layers it renders to behind the image. <paramref name="firstLayer"/>
+    /// counts the surface's own slices, the HTile's; <paramref name="imageLayer"/> is the image layer its slice 0 is.
+    /// </summary>
+    internal void MarkHtileStale(ulong htileAddress, uint firstLayer, uint layerCount, ResourceSlotIdentifier image, uint imageLayer,
+        ulong sliceSize, ulong rangeSize, float depthClear, byte stencilClear)
     {
         using var held = _lock.Hold();
         if (!_surfaceMetadata.TryGetValue(htileAddress, out var found) || found.Kind != SurfaceMetadataKind.HTile || found.Invalidated)
@@ -70,6 +74,7 @@ internal sealed partial class MetalImageCache
         var spanChanged = !_staleHtiles.TryGetValue(htileAddress, out var listed) || !ReferenceEquals(listed, found) ||
             found.StaleRangeSize != rangeSize;
         found.StaleImage = image;
+        found.StaleImageLayer = imageLayer;
         found.StaleSliceSize = sliceSize;
         found.StaleRangeSize = rangeSize;
         found.StaleDepthClear = depthClear;
@@ -193,7 +198,7 @@ internal sealed partial class MetalImageCache
 
                 // The bits clear before the words are written, so nothing the generation reads generates them again.
                 metadata.ClearStale(slices);
-                (work ??= []).Add(new StaleHtile(htileAddress, metadata.StaleImage, slices, metadata.StaleSliceSize,
+                (work ??= []).Add(new StaleHtile(htileAddress, metadata.StaleImage, metadata.StaleImageLayer, slices, metadata.StaleSliceSize,
                     metadata.StaleRangeSize, metadata.StaleDepthClear, metadata.StaleStencilClear));
                 if (metadata.StaleMask == 0)
                 {
@@ -275,6 +280,10 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        // The words' slice is the surface's own; the texture layer it was rendered to follows from where the surface
+        // starts in the image.
+        var imageLayer = (ulong)entry.ImageLayer + slice;
+
         nint texture;
         MetalHtileGeneration generation;
         using (var held = _lock.Hold())
@@ -282,7 +291,7 @@ internal sealed partial class MetalImageCache
             // A depth image that is gone, or no longer the one rendered to, leaves nothing to generate from: the words stay
             // as the guest left them (upstream does the same).
             if (_slots.TryGet(entry.Image) is not { } image || image.Texture == 0 || !image.Description.IsDepth ||
-                image.Shape.SampleCount != 1 || image.FirstLevel != 0 || slice >= image.Description.TransferLayers ||
+                image.Shape.SampleCount != 1 || image.FirstLevel != 0 || imageLayer >= image.Description.TransferLayers ||
                 !TryHtileDepthEncoding(image.Shape.PixelFormat, image.Description.PixelFormat, out var encoding, out var depthBytes))
             {
                 Interlocked.Increment(ref _htileSlicesRefused);
@@ -304,7 +313,7 @@ internal sealed partial class MetalImageCache
             var stencil = image.Description.Metadata.StencilCompressed && MetalGuestFormats.HasStencilPlane((MtlPixelFormat)image.Shape.PixelFormat);
             var clear = Math.Clamp(entry.DepthClear, 0f, 1f);
             texture = image.Texture;
-            generation = new MetalHtileGeneration(encoding, depthBytes, stencil, image.Shape.PixelFormat, width, height, slice,
+            generation = new MetalHtileGeneration(encoding, depthBytes, stencil, image.Shape.PixelFormat, width, height, (uint)imageLayer,
                 StoredClearDepth(encoding, entry.DepthClear), entry.StencilClear, (uint)Math.Round(clear * 16383.0));
         }
 

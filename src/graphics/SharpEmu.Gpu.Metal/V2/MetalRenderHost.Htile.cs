@@ -11,25 +11,28 @@ internal sealed partial class MetalRenderHost
 {
     // The host keeps depth uncompressed and writes no HTile; the words of a depth target it renders to are generated from the
     // texture when the guest reads them. Multisampled targets and mips above 0 are not maintained and keep whatever the guest
-    // left in them (upstream VulkanVideoPresenter.HtileIsMaintained).
-    private static bool HtileIsMaintained(in DepthTargetResolution resolution) =>
-        MetalImageCache.HtileIsMaintained(resolution.Samples, resolution.Request.View.BaseLevel) && resolution.HtileSize != 0;
+    // left in them (upstream VulkanVideoPresenter.HtileIsMaintained). The level is the texture's: the words are generated
+    // from its level 0.
+    private static bool HtileIsMaintained(in DepthTargetResolution resolution, in ImageRequest request) =>
+        MetalImageCache.HtileIsMaintained(resolution.Samples, request.View.BaseLevel) && resolution.HtileSize != 0;
 
     // A bind whose registers write depth or stencil leaves the HTile slices it renders to stale (upstream HtileMarkOf: the
-    // register write aspects, not a load-as-clear).
-    private void MarkHtileStaleForBind(in DepthAttachmentState depth, Libs.Gpu.Buffers.ResourceSlotIdentifier image)
+    // register write aspects, not a load-as-clear). The slices are the surface's own: one that starts partway into a cached
+    // array (its placement) renders to the array's layer placement + slice, which the generation reads.
+    private void MarkHtileStaleForBind(
+        in DepthAttachmentState depth, in ImageRequest request, Libs.Gpu.Buffers.ResourceSlotIdentifier image)
     {
         var resolution = depth.Target.Target;
         if (!resolution.HasHtile || depth.Target.State.AttachmentWriteAspects(resolution.Format) == 0 ||
-            !HtileIsMaintained(in resolution))
+            !HtileIsMaintained(in resolution, in request))
         {
             return;
         }
 
-        var view = resolution.Request.View;
-        var sliceSize = resolution.HtileSize / Math.Max(1u, resolution.Request.Description.Resources.Layers);
-        _imageCache.MarkHtileStale(resolution.HtileAddress, view.BaseLayer, view.LayerCount, image, sliceSize,
-            resolution.HtileSize, depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue);
+        var sliceSize = resolution.HtileSize / Math.Max(1u, request.Description.Resources.Layers);
+        _imageCache.MarkHtileStale(resolution.HtileAddress, request.SurfaceBaseLayer, request.View.LayerCount, image,
+            request.PlacedLayer, sliceSize, resolution.HtileSize, depth.Target.State.DepthClearValue,
+            depth.Target.State.StencilClearValue);
     }
 
     // Before a masked HTILE depth clear dispatch: the shader reads the old HTile words before it replaces their depth
