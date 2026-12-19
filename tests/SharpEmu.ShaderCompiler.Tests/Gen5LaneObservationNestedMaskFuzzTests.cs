@@ -1,0 +1,483 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Differential fuzz of Gen5LaneObservationAnalysis(nestedMasks); pins that the nested-mask rules never drop a
+// guard an inactive lane depends on (written during the review of SHARPEMU_MSL_UNOBSERVED_NESTED).
+// Random wave64 and wave32 programs (saves, narrowings, restores, ELSE forms, mask edits between save and restore,
+// half-pair writes, non-subset selects, loops, execz skips, lane-local and implicit-LOD image reads) run on a
+// lane-level simulator twice: every write guarded, and every write the plan calls unobserved done in all lanes
+// (what the translator emits). Any difference in a value a lane reads (an active lane, or a quad neighbour an
+// implicit-LOD sample takes derivatives from) is a counterexample.
+
+using System.Text;
+using SharpEmu.ShaderCompiler.Ir;
+using Xunit;
+using Xunit.Abstractions;
+using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
+
+namespace SharpEmu.ShaderCompiler.Tests;
+
+public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper output)
+{
+    private const uint Exec = 126;
+    private const uint Vcc = 106;
+    private const uint ImageData = 10;
+    private static readonly uint[] Pairs = [20, 22, 24, Vcc];
+
+    private enum K
+    {
+        VAdd, CmpxLe, CmpLeVcc, SaveMov, SaveAnd, SaveAndn2, SaveCsel, SccSet, MaskOr, MaskMov, MaskAndExec,
+        Restore, Else, XorElse, Endif, AndSaveexec, Andn2SaveexecElse, XorSaveexecElse, NarrowVcc, Execnz, Execz,
+        // Added: attacks on the subset/ELSE rules and the image rule.
+        SaveMovLo, SetHi, CselOther, MaskNot, MaskLshl, MaskXor, OrSaveexec, Orn2Saveexec, AndExecNarrow, RestoreLo,
+        ImgLocal, ImgImplicit, MaskAndn2Exec,
+    }
+
+    private sealed record Op(K Kind, uint A = 0, uint B = 0, uint C = 0) { public int Target = -1; }
+
+    private sealed class Gen(Random random)
+    {
+        public readonly List<Op> Ops = [];
+        private int _counters;
+
+        private uint V() => (uint)random.Next(1, 7);
+        private uint P() => Pairs[random.Next(Pairs.Length)];
+
+        public void Block(int depth, int length)
+        {
+            for (var i = 0; i < length; i++)
+            {
+                var roll = random.Next(depth > 0 ? 38 : 34);
+                switch (roll)
+                {
+                    case <= 5: Ops.Add(new Op(K.VAdd, V(), V())); break;
+                    case 6: Ops.Add(new Op(K.VAdd, 9, V())); break; // a read
+                    case 7: Ops.Add(new Op(K.CmpxLe, (uint)random.Next(0, 8), V())); break;
+                    case 8: Ops.Add(new Op(K.CmpLeVcc, (uint)random.Next(0, 8), V())); break;
+                    case 9: Ops.Add(new Op(K.SaveMov, P())); break;
+                    case 10: Ops.Add(new Op(K.SaveAnd, P(), P())); break;
+                    case 11: Ops.Add(new Op(K.SaveAndn2, P(), P())); break;
+                    case 12: Ops.Add(new Op(K.SccSet)); Ops.Add(new Op(K.SaveCsel, P())); break;
+                    case 13: Ops.Add(new Op(random.Next(2) == 0 ? K.MaskOr : K.MaskMov, P(), P())); break;
+                    case 14: Ops.Add(new Op(K.Restore, P())); break;
+                    case 15: Ops.Add(new Op(random.Next(2) == 0 ? K.Else : K.XorElse, P())); break;
+                    case 16: Ops.Add(new Op(K.Endif, P())); break;
+                    case 17: Ops.Add(new Op(K.AndSaveexec, P())); break;
+                    case 18: Ops.Add(new Op(random.Next(2) == 0 ? K.Andn2SaveexecElse : K.XorSaveexecElse, P(), P())); break;
+                    case 19: Ops.Add(new Op(K.NarrowVcc)); break;
+                    case 20: Ops.Add(new Op(K.MaskAndExec, P(), P())); break;
+                    case 21: Ops.Add(new Op(K.VAdd, 9, V())); break;
+                    case 22: Ops.Add(new Op(K.SaveMovLo, P())); break;
+                    case 23: Ops.Add(new Op(K.SetHi, P())); break;
+                    case 24: Ops.Add(new Op(K.SccSet)); Ops.Add(new Op(K.CselOther, P(), P())); break;
+                    case 25: Ops.Add(new Op(random.Next(3) switch { 0 => K.MaskNot, 1 => K.MaskLshl, _ => K.MaskXor }, P(), P())); break;
+                    case 26: Ops.Add(new Op(random.Next(2) == 0 ? K.OrSaveexec : K.Orn2Saveexec, P(), P())); break;
+                    case 27: Ops.Add(new Op(K.AndExecNarrow, P())); break;
+                    case 28: Ops.Add(new Op(K.RestoreLo, P())); break;
+                    case 29: Ops.Add(new Op(K.ImgLocal, V())); break;
+                    case 30: Ops.Add(new Op(K.ImgImplicit, V())); break;
+                    case 31: Ops.Add(new Op(K.VAdd, V(), ImageData)); break;
+                    case 32: Ops.Add(new Op(K.MaskAndn2Exec, P(), P())); break;
+                    case 33: If(depth); break; // also at depth 0: a flat if
+                    case 34: If(depth); break;
+                    case 35: IfElse(depth); break;
+                    case 36: Loop(depth); break;
+                    default: Skip(depth); break;
+                }
+            }
+        }
+
+        private void If(int depth)
+        {
+            var p = P();
+            switch (random.Next(4))
+            {
+                case 0:
+                    Ops.Add(new Op(K.SaveMov, p));
+                    Ops.Add(new Op(K.CmpxLe, (uint)random.Next(0, 8), V()));
+                    break;
+                case 1:
+                    // The DS form: S_CSELECT s, EXEC, 0 then V_CMPX.
+                    Ops.Add(new Op(K.SccSet));
+                    Ops.Add(new Op(K.SaveCsel, p));
+                    Ops.Add(new Op(K.CmpxLe, (uint)random.Next(0, 8), V()));
+                    break;
+                default:
+                    Ops.Add(new Op(K.CmpLeVcc, (uint)random.Next(0, 8), V()));
+                    p = p == Vcc ? 20 : p;
+                    Ops.Add(new Op(K.AndSaveexec, p));
+                    break;
+            }
+
+            Block(Math.Max(depth - 1, 0), random.Next(1, 5));
+            Ops.Add(new Op(random.Next(2) == 0 ? K.Restore : K.Endif, p));
+        }
+
+        private void IfElse(int depth)
+        {
+            var p = Pairs[random.Next(3)];
+            Ops.Add(new Op(K.CmpLeVcc, (uint)random.Next(0, 8), V()));
+            Ops.Add(new Op(K.AndSaveexec, p));
+            Block(depth - 1, random.Next(1, 4));
+            Ops.Add(new Op(random.Next(3) switch { 0 => K.Else, 1 => K.XorElse, _ => K.Andn2SaveexecElse }, p, p));
+            if (Ops[^1].Kind == K.Andn2SaveexecElse)
+            {
+                // s[q] = exec; exec = s[p] & ~exec: the join then restores s[p].
+                Ops[^1] = new Op(K.Andn2SaveexecElse, Pairs[(Array.IndexOf(Pairs, p) + 1) % 3], p);
+            }
+
+            Block(depth - 1, random.Next(1, 4));
+            Ops.Add(new Op(random.Next(2) == 0 ? K.Endif : K.Restore, p));
+        }
+
+        private void Loop(int depth)
+        {
+            if (_counters >= 2)
+            {
+                return;
+            }
+
+            var counter = 12u + (uint)_counters++;
+            var p = Pairs[random.Next(3)];
+            Ops.Add(new Op(K.SaveMov, p));
+            var head = Ops.Count;
+            Block(depth - 1, random.Next(1, 4));
+            Ops.Add(new Op(K.VAdd, counter, counter));
+            Ops.Add(new Op(K.CmpLeVcc, (uint)random.Next(2, 7), counter));
+            Ops.Add(new Op(K.NarrowVcc));
+            Ops.Add(new Op(K.Execnz) { Target = head });
+            if (random.Next(3) != 0)
+            {
+                Ops.Add(new Op(K.Restore, p));
+            }
+        }
+
+        private void Skip(int depth)
+        {
+            var branch = new Op(K.Execz);
+            Ops.Add(branch);
+            Block(depth - 1, random.Next(1, 4));
+            branch.Target = Ops.Count;
+        }
+    }
+
+    private static Gen5ShaderInstruction ImageOp(uint pc, string opcode, uint address) =>
+        new(pc, Gen5ShaderEncoding.Mimg, opcode, [0u, 0u],
+            [Gen5Operand.Vector(address), Gen5Operand.Scalar(40), Gen5Operand.Scalar(48)], [Gen5Operand.Vector(ImageData)],
+            new Gen5ImageControl(1, address, [address, address + 1], ImageData, 40, 48, 1, false, Glc: false, Slc: false, A16: false, D16: false));
+
+    private static (Gen5ShaderInstruction[] Code, uint[] Pcs) Build(List<Op> ops, bool wave32)
+    {
+        var pcs = new uint[ops.Count + 1];
+        for (var i = 0; i <= ops.Count; i++)
+        {
+            pcs[i] = (uint)i * 8;
+        }
+
+        var w = wave32 ? "B32" : "B64";
+        var exec = Gen5Operand.Scalar(Exec);
+        Gen5Operand S(uint r) => Gen5Operand.Scalar(r);
+        var code = new Gen5ShaderInstruction[ops.Count + 1];
+        for (var i = 0; i < ops.Count; i++)
+        {
+            var o = ops[i];
+            var pc = pcs[i];
+            code[i] = o.Kind switch
+            {
+                K.VAdd => Vop2(pc, "VAddU32", o.A, Operand(1), Gen5Operand.Vector(o.B)),
+                K.CmpxLe => Vopc(pc, "VCmpxLeU32", Operand(o.A), o.B),
+                K.CmpLeVcc => Vopc(pc, "VCmpLeU32", Operand(o.A), o.B),
+                K.SaveMov => Sop1(pc, "SMov" + w, o.A, exec),
+                K.SaveAnd => Sop2(pc, "SAnd" + w, o.A, exec, S(o.B)),
+                K.SaveAndn2 => Sop2(pc, "SAndn2" + w, o.A, exec, S(o.B)),
+                K.SaveCsel => Sop2(pc, "SCselect" + w, o.A, exec, new Gen5Operand(Gen5OperandKind.EncodedConstant, 128)),
+                K.SccSet => Sopc(pc, "SCmpLgU32", S(30), Operand(0)),
+                K.MaskOr => Sop2(pc, "SOr" + w, o.A, S(o.A), S(o.B)),
+                K.MaskMov => Sop1(pc, "SMov" + w, o.A, S(o.B)),
+                K.MaskAndExec => Sop2(pc, "SAnd" + w, o.A, S(o.B), exec),
+                K.Restore => Sop1(pc, "SMov" + w, Exec, S(o.A)),
+                K.Else => Sop2(pc, "SAndn2" + w, Exec, S(o.A), exec),
+                K.XorElse => Sop2(pc, "SXor" + w, Exec, S(o.A), exec),
+                K.Endif => Sop2(pc, "SOr" + w, Exec, exec, S(o.A)),
+                K.AndSaveexec => Sop1(pc, "SAndSaveexec" + w, o.A, S(Vcc)),
+                K.Andn2SaveexecElse => Sop1(pc, "SAndn2Saveexec" + w, o.A, S(o.B)),
+                K.XorSaveexecElse => Sop1(pc, "SXorSaveexec" + w, o.A, S(o.B)),
+                K.NarrowVcc => Sop2(pc, "SAndn2" + w, Exec, exec, S(Vcc)),
+                K.Execnz => Branch(pc, "SCbranchExecnz", checked((short)(((long)pcs[o.Target] - (pc + 4)) / 4))),
+                K.Execz => Branch(pc, "SCbranchExecz", checked((short)(((long)pcs[o.Target] - (pc + 4)) / 4))),
+                K.SaveMovLo => Sop1(pc, "SMovB32", o.A, exec),
+                K.SetHi => Sop1(pc, "SMovB32", o.A + 1, Gen5Operand.Source(193)),
+                K.CselOther => Sop2(pc, "SCselect" + w, o.A, exec, S(o.B)),
+                K.MaskNot => Sop1(pc, "SNot" + w, o.A, S(o.A)),
+                K.MaskLshl => Sop2(pc, "SLshl" + w, o.A, S(o.A), Operand(1)),
+                K.MaskXor => Sop2(pc, "SXor" + w, o.A, S(o.A), S(o.B)),
+                K.OrSaveexec => Sop1(pc, "SOrSaveexec" + w, o.A, S(o.B)),
+                K.Orn2Saveexec => Sop1(pc, "SOrn2Saveexec" + w, o.A, S(o.B)),
+                K.AndExecNarrow => Sop2(pc, "SAnd" + w, Exec, exec, S(o.A)),
+                K.RestoreLo => Sop1(pc, "SMovB32", Exec, S(o.A)),
+                K.ImgLocal => ImageOp(pc, "ImageSampleLz", o.A),
+                K.ImgImplicit => ImageOp(pc, "ImageSample", o.A),
+                K.MaskAndn2Exec => Sop2(pc, "SAndn2" + w, o.A, S(o.B), exec),
+                _ => throw new InvalidOperationException(),
+            };
+        }
+
+        code[^1] = EndProgram(pcs[^1]);
+        return (code, pcs);
+    }
+
+    private sealed class Machine(ulong full)
+    {
+        public ulong ExecMask = full;
+        public readonly Dictionary<uint, ulong> S = [];
+        public readonly uint[,] V = new uint[32, 64];
+        public bool Scc;
+    }
+
+    // Returns the trace of every vector value a lane reads, or null when the step budget runs out.
+    private static List<(int, int, uint)>? Run(List<Op> ops, Gen5VectorObservationPlan? plan, uint[] pcs, int seed, bool wave32)
+    {
+        var lanes = wave32 ? 32 : 64;
+        var full = wave32 ? 0xFFFF_FFFFul : ulong.MaxValue;
+        var random = new Random(seed);
+        var m = new Machine(full);
+        for (var r = 0; r < 32; r++)
+        {
+            for (var lane = 0; lane < 64; lane++)
+            {
+                m.V[r, lane] = (uint)random.Next(0, 8);
+            }
+        }
+
+        for (var r = 12; r <= 13; r++)
+        {
+            for (var lane = 0; lane < 64; lane++)
+            {
+                m.V[r, lane] = (uint)random.Next(0, 4);
+            }
+        }
+
+        foreach (var p in Pairs)
+        {
+            m.S[p] = (((ulong)(uint)random.Next() << 32) | (uint)random.Next()) & full;
+        }
+
+        var s30 = (uint)random.Next(0, 2);
+        var trace = new List<(int, int, uint)>();
+        var steps = 0;
+        void Set(uint p, ulong value) => m.S[p] = value & full;
+        for (var i = 0; i < ops.Count;)
+        {
+            if (++steps > 4000)
+            {
+                return null;
+            }
+
+            var o = ops[i];
+            var e = m.ExecMask;
+            var next = i + 1;
+            switch (o.Kind)
+            {
+                case K.VAdd:
+                {
+                    var all = plan is not null && plan.UnobservedWrites(pcs[i]).Contains(o.A);
+                    var values = new uint[64];
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        values[lane] = m.V[o.B, lane] + 1;
+                        if (((e >> lane) & 1) != 0)
+                        {
+                            trace.Add((i, lane, m.V[o.B, lane]));
+                        }
+                    }
+
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (all || ((e >> lane) & 1) != 0)
+                        {
+                            m.V[o.A, lane] = values[lane];
+                        }
+                    }
+
+                    break;
+                }
+                case K.ImgLocal:
+                case K.ImgImplicit:
+                {
+                    // Guarded result (image writes are never planned). An implicit-LOD sample reads the
+                    // addresses of the whole quad, inactive lanes included.
+                    var values = new uint[64];
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (((e >> lane) & 1) == 0)
+                        {
+                            continue;
+                        }
+
+                        var first = o.Kind == K.ImgImplicit ? lane & ~3 : lane;
+                        var last = o.Kind == K.ImgImplicit ? first + 3 : lane;
+                        uint sum = 0;
+                        for (var source = first; source <= last; source++)
+                        {
+                            for (var component = 0u; component < 2; component++)
+                            {
+                                var value = m.V[o.A + component, source];
+                                trace.Add((i, lane * 1000 + source * 10 + (int)component, value));
+                                sum = sum * 7 + value;
+                            }
+                        }
+
+                        values[lane] = sum;
+                    }
+
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (((e >> lane) & 1) != 0)
+                        {
+                            m.V[ImageData, lane] = values[lane];
+                        }
+                    }
+
+                    break;
+                }
+                case K.CmpxLe:
+                case K.CmpLeVcc:
+                {
+                    ulong result = 0;
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (((e >> lane) & 1) != 0)
+                        {
+                            trace.Add((i, lane, m.V[o.B, lane]));
+                            if (o.A <= m.V[o.B, lane])
+                            {
+                                result |= 1ul << lane;
+                            }
+                        }
+                    }
+
+                    if (o.Kind == K.CmpxLe) m.ExecMask = result; else Set(Vcc, result);
+                    break;
+                }
+                case K.SaveMov: Set(o.A, e); break;
+                case K.SaveAnd: Set(o.A, e & m.S[o.B]); break;
+                case K.SaveAndn2: Set(o.A, e & ~m.S[o.B]); break;
+                case K.SaveCsel: Set(o.A, m.Scc ? e : 0); break;
+                case K.SccSet: m.Scc = s30 != 0; break;
+                case K.MaskOr: Set(o.A, m.S[o.A] | m.S[o.B]); break;
+                case K.MaskMov: Set(o.A, m.S[o.B]); break;
+                case K.MaskAndExec: Set(o.A, m.S[o.B] & e); break;
+                case K.Restore: m.ExecMask = m.S[o.A]; break;
+                case K.Else: m.ExecMask = m.S[o.A] & ~e & full; break;
+                case K.XorElse: m.ExecMask = (m.S[o.A] ^ e) & full; break;
+                case K.Endif: m.ExecMask = e | m.S[o.A]; break;
+                case K.AndSaveexec: { var vcc = m.S[Vcc]; Set(o.A, e); m.ExecMask = vcc & e; break; }
+                case K.Andn2SaveexecElse: { var src = m.S[o.B]; Set(o.A, e); m.ExecMask = src & ~e & full; break; }
+                case K.XorSaveexecElse: { var src = m.S[o.B]; Set(o.A, e); m.ExecMask = (src ^ e) & full; break; }
+                case K.NarrowVcc: m.ExecMask = e & ~m.S[Vcc]; break;
+                case K.Execnz: if (e != 0) next = o.Target; break;
+                case K.Execz: if (e == 0) next = o.Target; break;
+                case K.SaveMovLo:
+                    // S_MOV_B32 s[p], EXEC_LO: in wave32 the whole mask; in wave64 the low half only.
+                    Set(o.A, (m.S[o.A] & ~0xFFFF_FFFFul) | (e & 0xFFFF_FFFFul));
+                    break;
+                case K.SetHi:
+                    // S_MOV_B32 s[p+1], -1: the high half of a wave64 mask; not part of a wave32 mask.
+                    Set(o.A, m.S[o.A] | 0xFFFF_FFFF_0000_0000ul);
+                    break;
+                case K.CselOther: Set(o.A, m.Scc ? e : m.S[o.B]); break;
+                case K.MaskNot: Set(o.A, ~m.S[o.A]); break;
+                case K.MaskLshl: Set(o.A, m.S[o.A] << 1); break;
+                case K.MaskXor: Set(o.A, m.S[o.A] ^ m.S[o.B]); break;
+                case K.OrSaveexec: { var src = m.S[o.B]; Set(o.A, e); m.ExecMask = (src | e) & full; break; }
+                case K.Orn2Saveexec: { var src = m.S[o.B]; Set(o.A, e); m.ExecMask = (src | ~e) & full; break; }
+                case K.MaskAndn2Exec: Set(o.A, m.S[o.B] & ~e); break;
+                case K.AndExecNarrow: m.ExecMask = e & m.S[o.A]; break;
+                case K.RestoreLo:
+                    // S_MOV_B32 EXEC_LO, s[p]: wave64 keeps EXEC_HI.
+                    m.ExecMask = ((e & ~0xFFFF_FFFFul) | (m.S[o.A] & 0xFFFF_FFFFul)) & full;
+                    break;
+            }
+
+            i = next;
+        }
+
+        return trace;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RandomProgramsNeverReadAClobberedValue(bool wave32)
+    {
+        var checkedPrograms = 0;
+        var planned = 0L;
+        var baselinePlanned = 0L;
+        for (var seed = 1; seed <= 40000; seed++)
+        {
+            var random = new Random(seed);
+            var gen = new Gen(random);
+            if (random.Next(3) != 0)
+            {
+                gen.Ops.Add(new Op(K.CmpxLe, (uint)random.Next(0, 4), 1));
+            }
+
+            gen.Block(3, random.Next(3, 14));
+            var (code, pcs) = Build(gen.Ops, wave32);
+            var plan = Gen5LaneObservationAnalysis.Analyze(Program(code), wave32, trackLaneSpills: true,
+                trackWholeWave: true, nestedMasks: true);
+            if (plan is null)
+            {
+                continue;
+            }
+
+            var baseline = Gen5LaneObservationAnalysis.Analyze(Program(code), wave32, trackLaneSpills: true,
+                trackWholeWave: true, nestedMasks: false);
+            baselinePlanned += baseline?.WriteCount ?? 0;
+            for (var input = 0; input < 6; input++)
+            {
+                var reference = Run(gen.Ops, null, pcs, seed * 31 + input, wave32);
+                if (reference is null)
+                {
+                    break;
+                }
+
+                var test = Run(gen.Ops, plan, pcs, seed * 31 + input, wave32)!;
+                if (!reference.SequenceEqual(test))
+                {
+                    var text = new StringBuilder();
+                    for (var i = 0; i < gen.Ops.Count; i++)
+                    {
+                        text.AppendLine($"{pcs[i],4}: {gen.Ops[i].Kind} {gen.Ops[i].A} {gen.Ops[i].B} target={gen.Ops[i].Target} unobserved={plan.UnobservedWrites(pcs[i]).Count}");
+                    }
+
+                    var first = reference.Zip(test).Select((pair, index) => (pair, index)).FirstOrDefault(x => x.pair.First != x.pair.Second);
+                    Assert.Fail($"wave32={wave32} seed {seed} input {input}: first difference at trace {first.index}: {first.pair.First} vs {first.pair.Second}\n{text}");
+                }
+
+                checkedPrograms++;
+            }
+
+            planned += plan.WriteCount;
+        }
+
+        output.WriteLine($"wave32={wave32}: checked {checkedPrograms} program/input pairs, {planned} planned unobserved writes (nested off: {baselinePlanned})");
+        Assert.True(checkedPrograms > 10000);
+        Assert.True(planned > baselinePlanned, "the fuzz must reach writes only the nested rules elide");
+    }
+
+    // Rule 3's opcode parse agrees with the decoder's flag table for every MIMG opcode: only a sample or gather
+    // without an explicit LOD (L, LZ) or explicit derivatives (D, CD), and GET_LOD, read their neighbours.
+    [Fact]
+    public void ImageNeighbourClassificationMatchesTheOpcodeFlags()
+    {
+        foreach (var (_, name, flags) in Gen5ImageOpcodes.All)
+        {
+            var sampling = (flags & (Gen5ImageOp.Sample | Gen5ImageOp.Gather)) != 0;
+            var explicitLevel = (flags & (Gen5ImageOp.Lod | Gen5ImageOp.LodZero | Gen5ImageOp.Derivatives)) != 0;
+            var laneLocalKind = (flags & (Gen5ImageOp.Load | Gen5ImageOp.Store | Gen5ImageOp.Atomic | Gen5ImageOp.GetResinfo)) != 0;
+            var expected = (flags & Gen5ImageOp.GetLod) != 0 || (sampling && !explicitLevel) || (!sampling && !laneLocalKind);
+            Assert.True(expected == Gen5VectorObservationAnalysis.ReadsNeighbourAddresses(name), $"{name} ({flags})");
+        }
+    }
+}

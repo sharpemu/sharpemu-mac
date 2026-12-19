@@ -163,6 +163,7 @@ undoes an optimization to isolate a miscompile:
 | `SHARPEMU_MSL_LDSSIZE` | on | Declares all 32 KB of threadgroup memory. |
 | `SHARPEMU_MSL_MASKBALLOT` | on | Materializes every wave ballot. |
 | `SHARPEMU_MSL_HALF_BRANCHES` | on | Tests the whole wave64 (an exchange between its two simdgroups) at every forward `S_CBRANCH_EXECZ` of a one-wave compute group, instead of letting each half skip a body that only touches its own lanes. |
+| `SHARPEMU_MSL_UNOBSERVED_NESTED` | on | `0` keeps the previous unobserved-write analysis. By default a vector ALU write under a narrowed EXEC drops its guard when no lane EXEC has off can read the register's old value: a copy of EXEC into an SGPR pair (`S_MOV`, `S_AND`, `S_ANDN2`, `S_CSELECT` of EXEC) ends what a restore from that pair wakes, an ELSE ends what its source's restore wakes, and an image instruction without implicit derivatives reads its address in its own lane only. Writes in the heavy Demon's Souls tiled-lighting kernels lose 11-29% of their guards. Part of the shader cache key through the translation switches. |
 | `SHARPEMU_MSL_SPILLCOPY` | on | Reads spilled scalar registers through the lane exchange. |
 | `SHARPEMU_MSL_PERSISTENT_FENCES` | on | Leaves `S_WAITCNT` a no-op in persistent-thread kernels. |
 | `SHARPEMU_MSL_PERSISTENT_RECORDS` | on | Accesses multi-dword records of persistent-thread kernels dword by dword. |

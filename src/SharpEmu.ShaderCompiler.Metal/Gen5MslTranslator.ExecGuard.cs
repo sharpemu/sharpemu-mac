@@ -165,7 +165,7 @@ public static partial class Gen5MslTranslator
             {
                 _laneObservationPlan = Ir.Gen5LaneObservationAnalysis.Analyze(
                     _request.Program, wave32: _waveLaneCount == 32, trackLaneSpills: _options.ExecLaneSpills,
-                    trackWholeWave: _options.ExecWholeWave);
+                    trackWholeWave: _options.ExecWholeWave, nestedMasks: _options.NestedMaskUnobservedWrites);
                 _laneObservationPlanBuilt = true;
             }
 

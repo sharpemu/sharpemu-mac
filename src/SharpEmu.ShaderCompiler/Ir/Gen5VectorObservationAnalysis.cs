@@ -173,7 +173,13 @@ public static class Gen5VectorObservationAnalysis
         effect.Exec == ExecEffect.None && !effect.Reads.Contains(register) && !effect.CrossReads.Contains(register) &&
         !effect.Writes.Contains(register);
 
-    internal static bool TryDescribe(Gen5ShaderInstruction instruction, out Effect effect)
+    internal static bool TryDescribe(Gen5ShaderInstruction instruction, out Effect effect) =>
+        TryDescribe(instruction, laneLocalImageAddresses: false, out effect);
+
+    // laneLocalImageAddresses: an image instruction that takes no implicit derivative reads its
+    // address registers in its own lane only (see ReadsNeighbourAddresses); otherwise every image
+    // address counts as read across the wave.
+    internal static bool TryDescribe(Gen5ShaderInstruction instruction, bool laneLocalImageAddresses, out Effect effect)
     {
         effect = default;
         var opcode = instruction.Opcode;
@@ -230,8 +236,13 @@ public static class Gen5VectorObservationAnalysis
 
                 break;
             case Gen5ShaderEncoding.Mimg:
-                cross = cross.Union(reads);
-                DescribeImage(instruction, ref reads, ref cross, ref writes);
+                var neighbours = !laneLocalImageAddresses || ReadsNeighbourAddresses(opcode);
+                if (neighbours)
+                {
+                    cross = cross.Union(reads);
+                }
+
+                DescribeImage(instruction, neighbours, ref reads, ref cross, ref writes);
                 break;
             case Gen5ShaderEncoding.Ds:
                 if (opcode is "DsSwizzleB32" or "DsBpermuteB32" or "DsPermuteB32")
@@ -334,7 +345,60 @@ public static class Gen5VectorObservationAnalysis
         }
     }
 
-    private static void DescribeImage(Gen5ShaderInstruction instruction, ref VectorRegisterSet reads,
+    // Whether an image instruction reads the address registers of other lanes: an implicit LOD
+    // (a sample or gather without L, LZ, D or CD, and GET_LOD) takes derivatives across the quad.
+    // Loads, stores, atomics, resource queries and explicit-LOD or explicit-gradient samples read
+    // their own lane only. Unknown sample forms count as reading neighbours.
+    // This rests on how the translator lowers images, not on guest semantics alone: only the pixel stage's
+    // implicit forms read neighbour addresses (calculate_*_lod), other stages sample at level 0, and stores run
+    // under the lane's EXEC condition. A lowering that reads a neighbour's address registers for any other form
+    // must be added here first.
+    internal static bool ReadsNeighbourAddresses(string opcode)
+    {
+        if (opcode == "ImageGetLod")
+        {
+            return true;
+        }
+
+        string modifiers;
+        if (opcode.StartsWith("ImageSample", StringComparison.Ordinal))
+        {
+            modifiers = opcode["ImageSample".Length..];
+        }
+        else if (opcode.StartsWith("ImageGather4", StringComparison.Ordinal))
+        {
+            modifiers = opcode["ImageGather4".Length..];
+        }
+        else
+        {
+            return !(opcode.StartsWith("ImageLoad", StringComparison.Ordinal) ||
+                opcode.StartsWith("ImageStore", StringComparison.Ordinal) ||
+                opcode.StartsWith("ImageAtomic", StringComparison.Ordinal) ||
+                opcode == "ImageGetResinfo");
+        }
+
+        // Modifier tokens: an upper-case letter and the lower-case letters and digits after it
+        // (C, D, Cd, Cl, B, L, Lz, O, A, G16, H). CL is compare + LOD, Cl a LOD clamp.
+        for (var index = 0; index < modifiers.Length;)
+        {
+            var end = index + 1;
+            while (end < modifiers.Length && !char.IsUpper(modifiers[end]))
+            {
+                end++;
+            }
+
+            if (modifiers[index..end] is "L" or "Lz" or "D" or "Cd")
+            {
+                return false;
+            }
+
+            index = end;
+        }
+
+        return true;
+    }
+
+    private static void DescribeImage(Gen5ShaderInstruction instruction, bool neighbours, ref VectorRegisterSet reads,
         ref VectorRegisterSet cross, ref VectorRegisterSet writes)
     {
         if (instruction.Control is Gen5ImageControl address)
@@ -344,7 +408,10 @@ public static class Gen5VectorObservationAnalysis
             {
                 var register = address.GetAddressRegister(component);
                 reads = reads.With(register);
-                cross = cross.With(register);
+                if (neighbours)
+                {
+                    cross = cross.With(register);
+                }
             }
         }
 

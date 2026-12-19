@@ -91,6 +91,7 @@ public static class Gen5MslTranslationSwitches
         "SHARPEMU_MSL_TRACE_GDS",
         "SHARPEMU_MSL_UNOBSERVED_ALU",
         "SHARPEMU_MSL_UNOBSERVED_LANES",
+        "SHARPEMU_MSL_UNOBSERVED_NESTED",
         "SHARPEMU_MSL_VECLOAD",
         "SHARPEMU_SCCANY",
         "SHARPEMU_SHADER_MAX_STEPS",
