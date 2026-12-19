@@ -85,10 +85,15 @@ internal static partial class CorpusCommand
             {
                 var wave32 = request.Program.Instructions.Count > 0 && Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_WAVE32") == "1";
                 var plan = SharpEmu.ShaderCompiler.Ir.Gen5VectorObservationAnalysis.Analyze(request.Program, wave32, trackLaneSpills: true);
-                var describe = typeof(SharpEmu.ShaderCompiler.Ir.Gen5VectorObservationAnalysis).GetMethod("TryDescribe",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+                var describe = typeof(SharpEmu.ShaderCompiler.Ir.Gen5VectorObservationAnalysis).GetMethods(
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                    .First(static method => method.Name == "TryDescribe" && method.GetParameters().Length == 2);
                 var undescribed = request.Program.Instructions.Where(instruction =>
                     !(bool)describe.Invoke(null, [instruction, null])!).Select(instruction => instruction.Opcode).Distinct().ToArray();
+                // The lane-exact plan the Metal translator uses (with SHARPEMU_MSL_UNOBSERVED_NESTED as the translator reads it).
+                var lanePlan = SharpEmu.ShaderCompiler.Ir.Gen5LaneObservationAnalysis.Analyze(request.Program, wave32, trackLaneSpills: true,
+                    trackWholeWave: true, nestedMasks: Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0");
+                Console.WriteLine($"lane observation {Path.GetFileNameWithoutExtension(file)[8..24]}: plan={(lanePlan is null ? "null" : lanePlan.WriteCount.ToString())}");
                 Console.WriteLine($"observation {Path.GetFileNameWithoutExtension(file)[8..24]}: plan={(plan is null ? "null" : plan.WriteCount.ToString())} undescribed=[{string.Join(",", undescribed)}]");
             }
 

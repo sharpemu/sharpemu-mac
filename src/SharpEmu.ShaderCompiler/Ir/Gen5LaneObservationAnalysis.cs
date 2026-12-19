@@ -82,7 +82,12 @@ public static class Gen5LaneObservationAnalysis
     // trackWholeWave: a whole-wave-mode section wakes the masked-off lanes only for what it
     // reads itself and what they read after it hands EXEC back, not for every register live
     // after its entry (see State).
-    public static Gen5VectorObservationPlan? Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave)
+    public static Gen5VectorObservationPlan? Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave) =>
+        Analyze(program, wave32, trackLaneSpills, trackWholeWave, nestedMasks: false);
+
+    // nestedMasks: the rules for EXEC nested below a narrowed EXEC (see NestedMasks).
+    public static Gen5VectorObservationPlan? Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave,
+        bool nestedMasks)
     {
         var instructions = program.Instructions;
         if (instructions.Count == 0)
@@ -93,7 +98,7 @@ public static class Gen5LaneObservationAnalysis
         var effects = new Gen5VectorObservationAnalysis.Effect[instructions.Count];
         for (var index = 0; index < instructions.Count; index++)
         {
-            if (!Gen5VectorObservationAnalysis.TryDescribe(instructions[index], out effects[index]))
+            if (!Gen5VectorObservationAnalysis.TryDescribe(instructions[index], laneLocalImageAddresses: nestedMasks, out effects[index]))
             {
                 return null;
             }
@@ -140,7 +145,7 @@ public static class Gen5LaneObservationAnalysis
 
             queued[index] = false;
             var output = Out(index, successors, states);
-            var input = Transfer(instructions[index], effects[index], execFull.Contains(instructions[index].Pc), wave32, trackWholeWave, output);
+            var input = Transfer(instructions[index], effects[index], execFull.Contains(instructions[index].Pc), wave32, trackWholeWave, nestedMasks, output);
             if (input.SameAs(states[index]))
             {
                 continue;
@@ -190,7 +195,7 @@ public static class Gen5LaneObservationAnalysis
     }
 
     private static State Transfer(Gen5ShaderInstruction instruction, in Gen5VectorObservationAnalysis.Effect effect,
-        bool execFull, bool wave32, bool trackWholeWave, State output)
+        bool execFull, bool wave32, bool trackWholeWave, bool nestedMasks, State output)
     {
         var live = output.Live;
         var any = output.Any;
@@ -218,6 +223,21 @@ public static class Gen5LaneObservationAnalysis
         if (saved is { } savedRegister)
         {
             TryRemoveTag(ref tags, savedRegister, out _);
+        }
+
+        // The same for any other write of a subset of EXEC into a pair (S_MOV of EXEC, S_AND or
+        // S_ANDN2 with EXEC, S_CSELECT of EXEC and 0): see NestedMasks.
+        if (nestedMasks && SubsetOfExecDestination(instruction, wave32) is { } subsetRegister)
+        {
+            TryRemoveTag(ref tags, subsetRegister, out _);
+        }
+
+        // An ELSE (EXEC = S & ~EXEC, or S ^ EXEC): a lane of S that is off after it was on before it
+        // (S & ~(S & ~EXEC) = S & EXEC, and the same for S ^ EXEC), so what a tag on S says after it is
+        // about lanes active here and already in Live; the lanes it turns on are tagged with S below.
+        if (nestedMasks && kind == ExecKind.Reactivate && source is { } elseSource && IsElse(instruction))
+        {
+            TryRemoveTag(ref tags, elseSource, out _);
         }
 
         // A tag names the value its SGPRs hold after this instruction; one this overwrites
@@ -375,6 +395,75 @@ public static class Gen5LaneObservationAnalysis
             [{ Kind: Gen5OperandKind.ScalarRegister, Value: < ExecLow } other, { Kind: Gen5OperandKind.ScalarRegister, Value: ExecLow }] => other.Value,
             _ => null,
         };
+
+    // NestedMasks. A guard on a write under a narrowed EXEC keeps the register's old value for
+    // the lanes EXEC has off; it may go only when none of those lanes reads that old value on
+    // any path before writing the register again. Observed is that set of registers, and a tag
+    // bounds the lanes it is about by a saved mask. Guest compilers nest a save/narrow/restore
+    // per condition inside the outer bounds check:
+    //     S_MOV_B64 s[8:9], EXEC      ; save
+    //     V_CMPX ...                  ; narrow (the inner region)
+    //     ...                         ; writes here
+    //     S_MOV_B64 EXEC, s[8:9]      ; restore: the lanes turned on are bounded by s[8:9]
+    // Backwards, the restore tags what is Live after it with s[8:9]; the narrowing puts every
+    // Observed register into Live (the lanes it turns off are active before it); and at the save
+    // the lanes the tag bounds are exactly the lanes active there, so nothing they read is
+    // observed by a lane inactive there: their reads are in Live, which a later write that
+    // covers them kills (a write under EXEC covers every lane active there, the lanes bounded by
+    // the tag among them). Without this rule the save is just a write of s[8:9], which turns the
+    // tag into Any (lanes unknown), and Any is never killed: every register live after any inner
+    // region stays observed up to the top of the program, and every write in the outer region
+    // keeps its guard. S_AND_SAVEEXEC already ended its tag this way; the rule extends it to the
+    // other writes whose value is a subset of EXEC at that point. Proof: a tag on a pair after an
+    // instruction bounds the lanes inactive after it that may read its registers by the pair's
+    // value; the instruction leaves EXEC alone and puts a subset of EXEC in the pair, so those
+    // lanes are inactive and active at once: there are none. A lane bounded by the pair that reads
+    // the registers later is active here, and its read is in Live (a narrowing on the way moved
+    // Observed into Live; a write that kills them in Live covers it, since it is active there).
+    // An ELSE ends its source's tag the same way (IsElse): the lanes of the source that it turns
+    // off were on before it. The lanes the ELSE turns on are tagged with what is Live after it, so
+    // a value the THEN side writes stays guarded when the ELSE side reads it before writing it.
+    //
+    // What still keeps a guard: a register Live where EXEC may turn lanes on (a restore, an
+    // ELSE's S_ANDN2/S_XOR, a loop's back edge into a wider EXEC, a whole-wave entry) becomes
+    // Observed above it, tagged or Any; a cross-lane read (DPP, V_READLANE, permlanes, LDS
+    // swizzles and permutes, an image instruction with implicit derivatives) reads every lane;
+    // a loop-carried register reaches the back edge's Observed through the loop head's union;
+    // memory and export instructions and mask writes are never elided (only pure ALU writes are
+    // planned); and an SGPR pair overwritten by anything else still turns its tag into Any.
+    private static uint? SubsetOfExecDestination(Gen5ShaderInstruction instruction, bool wave32)
+    {
+        var opcode = instruction.Opcode;
+        if (!(wave32 ? opcode.EndsWith("B32", StringComparison.Ordinal) : opcode.EndsWith("B64", StringComparison.Ordinal)) ||
+            instruction.Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister, Value: < ExecLow } destination])
+        {
+            return null;
+        }
+
+        var sources = instruction.Sources;
+        var subset = opcode switch
+        {
+            "SMovB64" or "SMovB32" => sources is [var moved] && IsExec(moved),
+            "SAndB64" or "SAndB32" => sources.Count == 2 && (IsExec(sources[0]) || IsExec(sources[1])),
+            "SAndn2B64" or "SAndn2B32" => sources.Count == 2 && IsExec(sources[0]),
+            "SCselectB64" or "SCselectB32" => sources.Count == 2 &&
+                ((IsExec(sources[0]) && IsZero(sources[1])) || (IsZero(sources[0]) && IsExec(sources[1])) ||
+                 (IsExec(sources[0]) && IsExec(sources[1]))),
+            _ => false,
+        };
+        return subset ? destination.Value : null;
+    }
+
+    // The EXEC writes ClassifyExec takes a source from that set EXEC to the source with the lanes of
+    // EXEC cleared or flipped (S_ANDN2 S, EXEC; S_XOR; S_ANDN2_SAVEEXEC; S_XOR_SAVEEXEC).
+    private static bool IsElse(Gen5ShaderInstruction instruction) =>
+        instruction.Opcode is "SAndn2B64" or "SAndn2B32" or "SXorB64" or "SXorB32" or
+            "SAndn2SaveexecB64" or "SAndn2SaveexecB32" or "SXorSaveexecB64" or "SXorSaveexecB32";
+
+    private static bool IsExec(Gen5Operand operand) => operand is { Kind: Gen5OperandKind.ScalarRegister, Value: ExecLow };
+
+    // Inline constant 128 is 0.
+    private static bool IsZero(Gen5Operand operand) => operand is { Kind: Gen5OperandKind.EncodedConstant, Value: 128 };
 
     // S_MOV of a whole mask into another SGPR pair (not EXEC).
     private static (uint Destination, uint Source)? MaskMove(Gen5ShaderInstruction instruction, bool wave32) =>
