@@ -91,7 +91,8 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_MANAGED_WRITE_LEASE_GATE` | on | An emulator write into guest GPU memory takes the managed-write lease (`GuestWriteReservations`) only after a backend that makes GPU claims has registered. The Vulkan buffer cache registers when it is built; the Metal backend makes no claims, so on macOS a managed write marks its pages before and after the copy, as before the lease existed. `0` makes every managed write take the lease, as upstream does. |
 | `SHARPEMU_METAL_V2_STAGED_CACHE_MB` | `256` | Budget of the staged-range cache. |
 | `SHARPEMU_METAL_V2_TRANSIENT_COMMIT_MB` | `256` | Transient staging a command buffer may hold before it is committed early. |
-| `SHARPEMU_METAL_V2_RESIDENCY_SET` | off | `1` puts every guest window in an `MTLResidencySet`. |
+| `SHARPEMU_METAL_V2_RESIDENCY_SET` | split | How buffers reached through addresses are made resident, the same for every title. By default the buffers the host owns (rings, meshlet lists, staged ranges, GDS) join one queue `MTLResidencySet`, and the guest windows and views a submission uses are named once per command buffer (see the next row). `0` names everything on every encoder (no set); `1` also puts every live guest window in the queue set, which keeps all of them wired (Demon's Souls: 9-12 GiB) and stalls titles with a large guest working set. |
+| `SHARPEMU_METAL_V2_WINDOW_RESIDENCY_SET` | on | With the default split, `0` names the submission's guest windows and views on each encoder (`useResources`) instead of in a residency set attached to its command buffer. |
 | `SHARPEMU_METAL_V2_GUARD_WRITES` | off | `1` checks that GPU writes to guest memory stay inside the range their producer declared. Costs two 4 KiB reads per write. |
 | `SHARPEMU_LOG_MEMORY` | off | `1` logs periodic `[MEM]` lines. `SHARPEMU_LOG_MEMORY_SECONDS` sets the interval (default 10). |
 
