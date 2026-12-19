@@ -2755,6 +2755,14 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // EncodeEventBarrier's ordering without its visibility: one device-only event per command buffer.
     private void EncodeDeviceEventBarrier(nint commandBuffer)
     {
+        var value = NextDeviceBarrierValue(commandBuffer);
+        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, _deviceBarrierEvent, value);
+        MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, _deviceBarrierEvent, value);
+    }
+
+    // The command buffer's device-only event (made on first use in it) and the next value to signal on it.
+    private ulong NextDeviceBarrierValue(nint commandBuffer)
+    {
         if (_deviceBarrierEvent == 0 || commandBuffer != _deviceBarrierCommandBuffer)
         {
             ReleaseCompletedLabelBarrierEvents();
@@ -2774,9 +2782,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             _deviceBarrierValue = 0;
         }
 
-        var value = ++_deviceBarrierValue;
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, _deviceBarrierEvent, value);
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, _deviceBarrierEvent, value);
+        return ++_deviceBarrierValue;
     }
 
     // Work encoded after this point starts only when everything encoded before it in the
@@ -2808,13 +2814,74 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         var value = ++_labelBarrierValue;
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, _labelBarrierEvent, value);
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, _labelBarrierEvent, value);
+        if (LabelBarrierShared && CpuBarrierWaitsOnDevice)
+        {
+            EncodeCpuVisibleBarrier(commandBuffer, _labelBarrierEvent, value, EnsureDeviceBarrierEvent(commandBuffer, out var deviceValue), deviceValue, waitOnDevice: true);
+            Interlocked.Increment(ref _cpuBarrierWaits[1]);
+        }
+        else
+        {
+            EncodeCpuVisibleBarrier(commandBuffer, _labelBarrierEvent, value, 0, 0, waitOnDevice: false);
+            if (LabelBarrierShared) Interlocked.Increment(ref _cpuBarrierWaits[0]);
+        }
+
         // Every store encoded before this point is now published for the CPU (a shared event; =event is device-only).
         if (LabelBarrierShared)
         {
             _storesAwaitCpuBarrier = false;
         }
+    }
+
+    // SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT (on; =0 off): a CPU-visible barrier signals its shared event and then
+    // waits on a device-only event signalled right after it, instead of waiting on the shared event itself. The shared
+    // signal is what publishes the earlier stores; the wait only has to start the next pass after that signal has run.
+    // Metal updates an event "after the GPU finishes the buffer's prior commands" (encodeSignalEvent:value:), and the
+    // shared signal is one of the device signal's prior commands. Measured with raw Metal (MetalEndOfPipeOrderTests.
+    // LabelRace): a label copied behind this pair never reached the CPU before an earlier fragment or compute store
+    // (0 stale in 500 fragment + 500 compute tries; a device-only event, or the shared signal with no wait: 500 of 500 stale), and the pair costs 60-100 us less GPU time than a
+    // wait on the shared event, which goes through the CPU side of the shared event. Demon's Souls pays ~47 of them a
+    // frame. =0 waits on the shared event as before.
+    internal static readonly bool DefaultCpuBarrierWaitsOnDevice =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT") != "0";
+
+    internal bool CpuBarrierWaitsOnDevice { get; set; } = DefaultCpuBarrierWaitsOnDevice;
+
+    // shared: waited on the shared event; device: shared signal, device-event wait (CpuBarrierWaitsOnDevice).
+    private static readonly string[] CpuBarrierWaitNames = ["shared", "device"];
+    private readonly long[] _cpuBarrierWaits = new long[CpuBarrierWaitNames.Length];
+
+    /// <summary>CPU-visible barriers since the last take by how they waited: on the shared event, on a device event.</summary>
+    internal long[] TakeCpuBarrierWaits()
+    {
+        var counts = new long[_cpuBarrierWaits.Length];
+        for (var index = 0; index < counts.Length; index++) counts[index] = Interlocked.Exchange(ref _cpuBarrierWaits[index], 0);
+        return counts;
+    }
+
+    private nint EnsureDeviceBarrierEvent(nint commandBuffer, out ulong value)
+    {
+        value = NextDeviceBarrierValue(commandBuffer);
+        return _deviceBarrierEvent;
+    }
+
+    /// <summary>
+    /// A barrier after which every store encoded before it in the command buffer is visible to the CPU and the next pass
+    /// starts only then: signal <paramref name="sharedEvent"/> (an MTLSharedEvent) with <paramref name="sharedValue"/>,
+    /// then wait on it, or (<paramref name="waitOnDevice"/>) signal and wait on the device-only
+    /// <paramref name="deviceEvent"/> with <paramref name="deviceValue"/> instead. Shared with the device race test.
+    /// </summary>
+    internal static void EncodeCpuVisibleBarrier(
+        nint commandBuffer, nint sharedEvent, ulong sharedValue, nint deviceEvent, ulong deviceValue, bool waitOnDevice)
+    {
+        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, sharedEvent, sharedValue);
+        if (!waitOnDevice)
+        {
+            MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, sharedEvent, sharedValue);
+            return;
+        }
+
+        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, deviceEvent, deviceValue);
+        MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, deviceEvent, deviceValue);
     }
 
     private void ReleaseCompletedLabelBarrierEvents()

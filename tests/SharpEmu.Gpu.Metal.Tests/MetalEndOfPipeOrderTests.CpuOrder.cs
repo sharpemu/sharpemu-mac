@@ -201,4 +201,31 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         AssertSlot(rig, 2);
         Assert.Equal(2UL, rig.Backing.Read64(LaterLabel));
     }
+
+    // A CPU-visible label barrier signals its shared event and waits on a device-only event signalled after it
+    // (SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT); =0 waits on the shared event. Both land the same bytes and count the
+    // same label_barrier kinds; label_barrier_wait says which wait each one took.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ACpuVisibleBarrierWaitsOnTheDeviceEventUnlessSwitchedOff(bool waitOnDevice)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        Assert.True(MetalRenderHost.DefaultCpuBarrierWaitsOnDevice);
+        host.CpuBarrierWaitsOnDevice = waitOnDevice;
+        _ = host.TakeLabelBarrierKinds();
+        _ = host.TakeCpuBarrierWaits();
+
+        host.RecordCommandProcessorWrite(Slot, SlotWords(11), "WRITE_DATA", causal: true);
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, WindowedLabel, 0xAB));
+        host.FlushCommandBuffer();
+        Assert.Equal(new long[] { 2, 0, 0, 0 }, host.TakeLabelBarrierKinds());
+        Assert.Equal(waitOnDevice ? new long[] { 0, 2 } : new long[] { 2, 0 }, host.TakeCpuBarrierWaits());
+        WaitForGpu(host, host.LastWorkSerial);
+        WaitForCompletions(host);
+        AssertSlot(rig, 11);
+        Assert.Equal(0xABUL, rig.Backing.Read64(WindowedLabel));
+    }
 }
