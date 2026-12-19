@@ -671,11 +671,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // same pass still open, the image cache's binding epoch and image set unchanged, the same target registers), the
     // acquisition would find the same attachments and change nothing, as for a draw: the skipped record then acquires
     // nothing and keeps them. Not for a record that resets the bindings (the host forgets its attachments; a skipped
-    // tessellation hull resets them too), nor for any other kind. A skipped record whose targets never resolved has
-    // no target version, so it never repeats and drops them as before.
+    // tessellation hull resets them too), nor for any other kind, nor for a skipped record whose targets never
+    // resolved: it has nothing to repeat with (most carry no target version, and the one path that does, a draw with
+    // no framebuffer, resets the bindings), so it drops them as before.
     private bool SkippedDrawRepeatsTargets(ResolvedDraw record, in DrawState state)
     {
-        if (!SkippedDrawKeepsTargets || record.Kind != ResolvedDrawKind.Skipped || record.ResetBindings ||
+        if (!SkippedDrawKeepsTargets || record.Kind != ResolvedDrawKind.Skipped || record.ResetBindings || !record.TargetsResolved ||
             !RepeatsKeptTargets(record, in state, _host.DrawScope, out _, countMiss: false))
         {
             return false;

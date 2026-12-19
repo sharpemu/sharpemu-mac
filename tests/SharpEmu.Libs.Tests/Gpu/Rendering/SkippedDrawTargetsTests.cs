@@ -113,6 +113,29 @@ public sealed class SkippedDrawTargetsTests : IDisposable
         Assert.Equal(0, next);
     }
 
+    // A skipped record whose targets did not resolve has nothing to repeat with, whatever its fields say: the kept
+    // targets are dropped and the draw itself acquires them.
+    [Fact]
+    public void ASkippedRecordWithUnresolvedTargetsDropsTheKeptTargets()
+    {
+        _sink.OnSkippedWithTargets = record => record.TargetsResolved = false;
+        var (mesh, _) = DrawPlainMeshPlain(Banks());
+
+        Assert.Equal(1, mesh);
+    }
+
+    // A host that reuses targets only for the same programs (no wide reuse) decides the repeat by the resolved targets
+    // and the programs: the same rule holds, neither record of the mesh draw acquires and the next draw keeps them.
+    [Fact]
+    public void WithoutWideReuseAMeshDrawOnTheSameProgramsStillKeepsTheTargets()
+    {
+        _host.WideTargetReuse = false;
+        var (mesh, next) = DrawPlainMeshPlain(Banks());
+
+        Assert.Equal(0, mesh);
+        Assert.Equal(0, next);
+    }
+
     // A skipped record that resets the bindings makes the host forget its attachments: it acquires its targets and drops the kept ones,
     // so the draw itself acquires them again.
     [Fact]
