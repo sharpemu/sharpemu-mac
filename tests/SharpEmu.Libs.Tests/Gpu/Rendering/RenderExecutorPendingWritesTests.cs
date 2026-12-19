@@ -56,6 +56,26 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
             throw new NotSupportedException();
     }
 
+    // Resolves through the texture builder, counting the calls.
+    private sealed class BuilderFrontend : IShaderFrontend
+    {
+        public ulong CacheDomain => 2;
+
+        public int Resolutions { get; private set; }
+
+        public TextureRequestResolution ResolveTexture(ReadOnlySpan<uint> words, in ShaderImageShape shape, ulong shaderHash, int imageIndex)
+        {
+            Resolutions++;
+            return ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex);
+        }
+
+        public RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default) =>
+            throw new NotSupportedException();
+
+        public bool TryDecode(CpuContext context, RegisteredShader shader, out Gen5ShaderProgram program, out string error) =>
+            throw new NotSupportedException();
+    }
+
     private const ulong WrittenBuffer = RecordingRenderHost.MemoryBase + 0x70_0000;
     private readonly RecordingRenderHost _host = new();
     private readonly FakePipelineProvider _pipelines = new();
@@ -360,6 +380,36 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
         Assert.False(_pending.TryGetPending(address - 1, 1, out _));
         Assert.False(_pending.TryGetPending(address + request.Description.Data.Size, 1, out _));
         Assert.Equal(original, words);
+    }
+
+    // A leftover T# the texture builder rejects (its base layer lies outside the image) binds as null on the host, so a
+    // draw storing to it marks nothing pending and does not stop the GPU; the rejection is resolved once, not per draw.
+    [Fact]
+    public void AStoreToARejectedDescriptorMarksNothingAndIsResolvedOnce()
+    {
+        const ulong address = 0x1_7600_0000;
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits11_11_10Float, 256, 256, tile: GuestTileMode.RenderTarget, baseArray: 4);
+        var frontend = new BuilderFrontend();
+        var image = new ImageResource
+        {
+            ResourceClass = SharpEmu.ShaderCompiler.Resources.ImageResourceClass.Storage,
+            NumericClass = ImageNumericClass.Float,
+            Dimension = ImageDimension.Dim2D,
+            Written = true,
+        };
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Pixel,
+            Frontend = frontend,
+            Images = [new ImageResourceInfo(SharpEmu.Libs.Gpu.Rendering.ImageResourceClass.Storage, true)],
+            Resources = new SpecializedResourceInfo { Info = new ShaderResourceInfo { Images = [image] } },
+        };
+        _pipelines.Graphics = Programs(pixelStage: new ShaderStageResources(program, new ResourceSnapshot { Images = [words] }));
+        _executor.DrawAuto(1, Banks(), Auto(3));
+        _executor.DrawAuto(1, Banks(), Auto(3));
+
+        Assert.False(_pending.TryGetPending(address, 0x1_0000, out _));
+        Assert.Equal(1, frontend.Resolutions);
     }
 
     [Fact]

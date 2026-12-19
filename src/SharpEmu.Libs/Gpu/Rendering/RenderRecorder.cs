@@ -54,7 +54,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
-        " " + TakeDispatchReplayReport();
+        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()}");
 
     // Why a draw did not get the previous draw's targets (RepeatsPreviousTargets): the previous draw left none
     // kept (dropped_by, what dropped them), no pass open or refreshes owed now (inactive), another pass (scope),
@@ -844,6 +844,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             // otherwise end one pass per draw.
             ReleaseFragmentWrites();
         }
+
+        // The draw samples or loads an image a deferred fragment store of the open pass wrote.
+        ReleaseFragmentWritesForImageReads(vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null);
 
         TraceTargetWriters(ref state, pixelInput.Stage.Program?.Hash ?? 0, vertexInput.Stage);
         TraceBlendState(ref state, context, pixelInput.Stage.Program?.Hash ?? 0);
