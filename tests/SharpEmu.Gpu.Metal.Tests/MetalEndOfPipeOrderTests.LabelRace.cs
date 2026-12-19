@@ -90,7 +90,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
 
         private static uint* Words(nint buffer) => (uint*)MetalNative.Send(buffer, MetalNative.Selector("contents"));
 
-        // One try: work storing a fresh token, [separator], optional blit store behind a shared event and the store
+        // One try: work storing a fresh token, [separator], optional blit store behind that separator and the store
         // separator, then the label blit; the CPU spins on the label and checks the work's words and the store's.
         public void Try(bool fragment, RaceSeparator separator, bool withStore, RaceSeparator storeSeparator, RaceResult result)
         {
@@ -141,7 +141,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
 
                 if (withStore)
                 {
-                    Separate(commandBuffer, RaceSeparator.SharedEvent, events);
+                    // The separator under test stands ahead of the store too, as the first barrier of a landing does.
+                    Separate(commandBuffer, separator, events);
                     Blit(commandBuffer, Staging, 64, Slot, 0, RaceStoreWords * 4);
                     Separate(commandBuffer, storeSeparator, events);
                 }

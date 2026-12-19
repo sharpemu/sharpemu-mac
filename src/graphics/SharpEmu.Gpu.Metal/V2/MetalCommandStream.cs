@@ -2835,12 +2835,19 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT (on; =0 off): a CPU-visible barrier signals its shared event and then
     // waits on a device-only event signalled right after it, instead of waiting on the shared event itself. The shared
     // signal is what publishes the earlier stores; the wait only has to start the next pass after that signal has run.
-    // Metal updates an event "after the GPU finishes the buffer's prior commands" (encodeSignalEvent:value:), and the
-    // shared signal is one of the device signal's prior commands. Measured with raw Metal (MetalEndOfPipeOrderTests.
-    // LabelRace): a label copied behind this pair never reached the CPU before an earlier fragment or compute store
-    // (0 stale in 500 fragment + 500 compute tries; a device-only event, or the shared signal with no wait: 500 of 500 stale), and the pair costs 60-100 us less GPU time than a
-    // wait on the shared event, which goes through the CPU side of the shared event. Demon's Souls pays ~47 of them a
-    // frame. =0 waits on the shared event as before.
+    // Apple documents that Metal updates an event "after the GPU finishes the buffer's prior commands"
+    // (encodeSignalEvent:value:), but not that a signal waits for an earlier signal's publication, and not that either
+    // form makes stores visible to a CPU polling memory mid-buffer: like the shared wait before it, this rests on driver
+    // behaviour, measured on an M-series GPU (macOS 27.2) with raw Metal (MetalEndOfPipeOrderTests.LabelRace and
+    // probes beyond it). A label copied behind this pair never reached the CPU before an earlier fragment or compute
+    // store in 60,000 tries (idle, ten busy CPU threads, a second queue submitting 64 MB stores), and the shared
+    // event's value was set every time the CPU saw the label. It is ordering, not delay: the device pair costs nothing
+    // on its own and 65-115 us right after a shared signal, so the driver holds it until that signal has finished; a
+    // device-only pair with up to 5 ms of added GPU work stays stale in ~all tries, and the shared signal followed by
+    // the same GPU time as a delay still lets tries through. Do not reorder (device pair first: 500 of 500 stale) and
+    // do not drop the wait (shared signal alone: stale in most tries). The pair costs 60-100 us less GPU time than a
+    // wait on the shared event, which goes through the event's CPU side. Demon's Souls pays ~43 of them a frame.
+    // =0 waits on the shared event as before.
     internal static readonly bool DefaultCpuBarrierWaitsOnDevice =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT") != "0";
 
