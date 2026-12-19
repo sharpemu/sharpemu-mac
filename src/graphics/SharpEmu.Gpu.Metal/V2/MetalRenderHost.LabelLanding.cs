@@ -14,6 +14,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// label_batch    copies per landing.
 /// label_barrier  what ordered the landing: a shared event, a device-only event, the encoder fence alone, or a
 ///                dispatch inside the open compute encoder.
+/// label_barrier_wait how each CPU-visible barrier (label ones and every other EncodeEventBarrier) waited: on its shared
+///                event, or on a device-only event signalled after it (SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT).
 /// label_mix      the landed copies: command-processor writes, causal ones, CPU-visible and device-only end-of-pipe
 ///                labels, and the rest (GDS stores, occlusion dumps).
 /// label_force_by the first held copy a forcing range overlapped, and label_force_range that range's size.
@@ -200,6 +202,7 @@ internal sealed partial class MetalRenderHost
         Append(text, "label_land", LabelLandNames, _labelLand);
         Append(text, "label_batch", LabelBatchNames, _labelBatch);
         Append(text, "label_barrier", LabelBarrierNames, _labelBarrierKinds);
+        Append(text, "label_barrier_wait", CpuBarrierWaitNames, _cpuBarrierWaits);
         Append(text, "label_mix", LabelMixNames, _labelMix);
         Append(text, "label_force_by", LabelForceByNames, _labelForceBy);
         Append(text, "label_force_range", LabelForceRangeNames, _labelForceRange);
