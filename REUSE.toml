@@ -40,7 +40,8 @@ path = [
     "src/SharpEmu.Application/Languages/**",
     "tests/SharpEmu.ShaderCompiler.Metal.Tests/Conformance/**",
     "tests/Fixtures/**",
-    "tools/re/**"
+    "tools/re/**",
+    "tools/kernel-bench/**"
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "SharpEmu Emulator Project"

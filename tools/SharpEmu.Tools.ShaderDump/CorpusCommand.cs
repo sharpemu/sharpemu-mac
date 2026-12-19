@@ -79,6 +79,19 @@ internal static partial class CorpusCommand
                 return false;
             }
 
+            // SHARPEMU_CORPUS_OBSERVATION=1: whether the unobserved-write analysis covers the program, and
+            // the first instruction it cannot describe when it does not.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_OBSERVATION") == "1")
+            {
+                var wave32 = request.Program.Instructions.Count > 0 && Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_WAVE32") == "1";
+                var plan = SharpEmu.ShaderCompiler.Ir.Gen5VectorObservationAnalysis.Analyze(request.Program, wave32, trackLaneSpills: true);
+                var describe = typeof(SharpEmu.ShaderCompiler.Ir.Gen5VectorObservationAnalysis).GetMethod("TryDescribe",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+                var undescribed = request.Program.Instructions.Where(instruction =>
+                    !(bool)describe.Invoke(null, [instruction, null])!).Select(instruction => instruction.Opcode).Distinct().ToArray();
+                Console.WriteLine($"observation {Path.GetFileNameWithoutExtension(file)[8..24]}: plan={(plan is null ? "null" : plan.WriteCount.ToString())} undescribed=[{string.Join(",", undescribed)}]");
+            }
+
             // SHARPEMU_CORPUS_MSL_OUT=<dir>: each record's translated MSL, for reading a program's code.
             if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_MSL_OUT") is { Length: > 0 } mslDirectory)
             {
