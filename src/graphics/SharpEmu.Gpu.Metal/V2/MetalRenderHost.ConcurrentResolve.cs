@@ -180,11 +180,15 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     {
         var culture = System.Globalization.CultureInfo.InvariantCulture;
         var (synchronous, synchronousMs) = RenderExecutor.TakeSynchronousResolveCounters();
-        var own = $"own={synchronous} own_ms={synchronousMs.ToString("F1", culture)}";
+        var (carried, carryRefused) = RenderExecutor.TakeProgramCarryCounters();
+        var own = $"own={synchronous} own_ms={synchronousMs.ToString("F1", culture)} carried={carried} carry_refused={carryRefused}";
         if (_translation?.Prefetch is not { } prefetch)
         {
             return own;
         }
+
+        var (missNoJob, missBanks, missCompute) = prefetch.TakeGraphicsMissCounters();
+        own += $" take_miss=(no_job={missNoJob},other_banks={missBanks},compute={missCompute})";
 
         var (resolved, abandoned, taken, refused, waitMs) = prefetch.TakeCounters();
         var (callerResolves, callerMs) = prefetch.TakeCallerResolveCounters();

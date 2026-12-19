@@ -17,12 +17,16 @@ namespace SharpEmu.Core.Loader;
 /// <c>CmdLine:</c> log line lists them; they run when the main loop starts, after the renderer
 /// has registered the convar, whose byte is read every frame). The served copy of that file gets one more line,
 /// <see cref="ConvarCommand"/>, appended in the file's own line ending; nothing is written to disk.
-/// A file that already carries a <c>+doIndexBufferCulling</c> command is left as it is, so a value
-/// put there by hand wins. The only other command-line source, <c>#/savedCmdArgs.txt</c>, is the
-/// debug menu's save file on /hostapp and not read by a retail start-up.</para>
+/// A file that already carries a <c>+doIndexBufferCulling</c> command outside a <c>//</c> comment
+/// is left as it is, so a value put there by hand wins. Only this file is looked at: the other
+/// command-line sources are on /hostapp (<c>#/</c>), which a retail install does not have, namely
+/// <c>#/CommandLineArgs.txt</c>, which the shipped file loads before the appended line, and the
+/// debug menu's save file <c>#/savedCmdArgs.txt</c>.</para>
 /// <para>The served file grows, which <see cref="SharpEmu.HLE.FileSystem.App0FileOverlay"/> allows
-/// for a file served from an archive-mounted /app0 (a .zar) but not for one on disk: a loose
-/// /app0 install logs a warning and keeps the culling.</para>
+/// for a file served from an archive-mounted /app0 (a .zar) but not for one on disk, which is
+/// served at its own length: there the command takes the place of the file's last comment line
+/// long enough to hold it and a newline (<see cref="MergeInPlace"/>; the rest of that line stays
+/// a <c>//</c> comment). A file on disk without such a line logs a warning and keeps the culling.</para>
 /// <see cref="EnvironmentVariable"/>=1 keeps the game's culling.
 /// </summary>
 internal static class DemonsSoulsConvars
@@ -51,11 +55,16 @@ internal static class DemonsSoulsConvars
         CannotGrow,
 
         Injected,
+
+        /// <summary>The file is on disk: the command replaced a comment line at the file's length.</summary>
+        InjectedInPlace,
     }
 
-    // "+doIndexBufferCulling" as a command: '+' and the name, then '=', blank or the end.
+    // "+doIndexBufferCulling" as a command: '+' and the name, then '=', blank or the end, on a
+    // line (the engine splits on CR and LF) with no "//" before it. A commented-out command sets
+    // nothing, so it does not count.
     private static readonly Regex ExistingCommand = new(
-        @"\+" + ConvarName + @"(?=[\s=]|$)",
+        @"(?:^|(?<=[\r\n]))(?:(?!//)[^\r\n])*\+" + ConvarName + @"(?=[\s=]|$)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static bool KeepsCulling(string? switchValue) =>
@@ -111,7 +120,50 @@ internal static class DemonsSoulsConvars
             return Outcome.AlreadySet;
         }
 
-        return replace(path, merged) ? Outcome.Injected : Outcome.CannotGrow;
+        if (replace(path, merged))
+        {
+            return Outcome.Injected;
+        }
+
+        return MergeInPlace(original) is { } inPlace && replace(path, inPlace) ? Outcome.InjectedInPlace : Outcome.CannotGrow;
+    }
+
+    /// <summary>The file at its own length with <see cref="ConvarCommand"/> in place of its last
+    /// <c>//</c> comment line that holds the command, the file's line ending and <c>//</c>: the line
+    /// becomes the command, a line ending and <c>//</c> padded with spaces to the old line's length.
+    /// Null when the file already has a <c>+doIndexBufferCulling</c> command or no such line.</summary>
+    internal static byte[]? MergeInPlace(byte[] original)
+    {
+        ArgumentNullException.ThrowIfNull(original);
+        var text = Encoding.Latin1.GetString(original);
+        if (ExistingCommand.IsMatch(text))
+        {
+            return null;
+        }
+
+        var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var needed = ConvarCommand.Length + newline.Length + 2;
+        var end = text.Length;
+        while (end > 0)
+        {
+            var start = text.LastIndexOfAny(['\r', '\n'], end - 1) + 1;
+            var line = text[start..end];
+            if (line.Length >= needed && line.TrimStart().StartsWith("//", StringComparison.Ordinal))
+            {
+                var replacement = (ConvarCommand + newline + "//").PadRight(line.Length);
+                var merged = (byte[])original.Clone();
+                Encoding.ASCII.GetBytes(replacement).CopyTo(merged, start);
+                return merged;
+            }
+
+            end = start - 1;
+            while (end > 0 && text[end - 1] is '\r' or '\n')
+            {
+                end--;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>The file with <see cref="ConvarCommand"/> appended as a line of its own, in the
@@ -146,6 +198,11 @@ internal static class DemonsSoulsConvars
                     $"[LOADER][INFO] [DS] {ConvarName}=false injected via {ArgsGuestPath} " +
                     $"(no XPR index-buffer culling pass; {EnvironmentVariable}=1 keeps it)");
                 break;
+            case Outcome.InjectedInPlace:
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] [DS] {ConvarName}=false injected via {ArgsGuestPath} in place of a comment line " +
+                    $"(the file is on disk; no XPR index-buffer culling pass; {EnvironmentVariable}=1 keeps it)");
+                break;
             case Outcome.KeptBySwitch:
                 Console.Error.WriteLine($"[LOADER][INFO] [DS] {ConvarName} left to the game ({EnvironmentVariable}=1)");
                 break;
@@ -160,7 +217,8 @@ internal static class DemonsSoulsConvars
             case Outcome.CannotGrow:
                 Console.Error.WriteLine(
                     $"[LOADER][WARN] [DS] {ConvarName} not injected: {ArgsGuestPath} is on disk, where a served " +
-                    "copy must keep its length (run the game from a .zar to turn the culling pass off)");
+                    "copy must keep its length, and has no comment line long enough to hold the command (run the " +
+                    "game from a .zar to turn the culling pass off)");
                 break;
         }
     }

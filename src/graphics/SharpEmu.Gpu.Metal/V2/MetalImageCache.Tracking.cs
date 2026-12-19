@@ -2786,18 +2786,46 @@ internal sealed partial class MetalImageCache
         }
 
         var image = _slots[selected];
-        PromoteLinearView(image);
-        EnsureSparseBacked(image);
         ref readonly var description = ref image.Description;
+        var depth = 0f;
+        var color = default(GpuClearColor);
+        if (description.IsDepth
+                ? !PackedClearValue.TryDecodeDepth(description.PixelFormat, packedClear, out depth)
+                : !PackedClearValue.TryDecodeBufferColor(description.PixelFormat, packedClear, out color))
+        {
+            return false;
+        }
+
+        // The fill is a write of every byte in the range, the newest one to them: every other image over those bytes
+        // gives them up now, as it does to a pass binding this image as a target (ClearImageRange, TakeKernelWrite-
+        // OwnershipLocked). Cleared in the texture alone, an alias the GPU wrote earlier in the frame still owned its
+        // run, and the next image bound over the range took that alias's bytes instead of the clear: Demon's Souls
+        // zeroes its froxel array this way every frame before additively injecting into it, and once its first layer
+        // was bound as an image of its own, that layer loaded the R32Uint transient beneath it (red and blue half-float
+        // NaN, a magenta fog region for the rest of the session).
+        // An attachment still waiting for its upload over these bytes is resolved first, so the alias sync sees it.
+        DrainOverlappingDeferredRefreshesLocked(image);
+        if (!TakeKernelWriteOwnershipLocked(selected, image))
+        {
+            // No texture to clear after the promotion. The fill then runs as the dispatch it is, which writes the same
+            // bytes; said out loud because nothing selects an image without a texture today.
+            MetalV2Diagnostics.WarnOnce(
+                $"buffer-clear-no-texture:{description.PixelFormat}:{description.Extent.Width}x{description.Extent.Height}",
+                "A buffer fill over exactly one image was not taken as a clear because the image has no texture after " +
+                $"promotion: {description.PixelFormat} {description.Extent.Width}x{description.Extent.Height} " +
+                $"0x{description.Data.Address:X16}+0x{description.Data.Size:X}; the fill runs as a dispatch.");
+            return false;
+        }
+
+        if (description.IsDepth && description.HasStencil)
+        {
+            // The clear leaves the stencil plane alone, and taking ownership dropped what the image still owed it.
+            RefreshFromGuest(image);
+        }
+
         var range = new SubresourceRange(0, image.Shape.MipLevels, 0, image.Shape.ArrayLength);
         if (description.IsDepth)
         {
-            if (!PackedClearValue.TryDecodeDepth(description.PixelFormat, packedClear, out var depth))
-            {
-                return false;
-            }
-
-            WatchImage(selected);
             _owner.ClearTextureDepthStencil(
                 image.Texture,
                 image.Shape.PixelFormat,
@@ -2811,12 +2839,6 @@ internal sealed partial class MetalImageCache
         }
         else
         {
-            if (!PackedClearValue.TryDecodeBufferColor(description.PixelFormat, packedClear, out var color))
-            {
-                return false;
-            }
-
-            WatchImage(selected);
             _owner.ClearTextureColor(
                 image.Texture,
                 image.Shape.PixelFormat,
@@ -2827,11 +2849,7 @@ internal sealed partial class MetalImageCache
         }
 
         // Every level and layer (the range above).
-        NoteRefusedRewrite(image, whole: true);
-        image.RefreshComplete();
-        image.MarkGpuModified();
-        NoteLinearGpuWrite(image);
-        image.GpuWriteSerial = _owner.CurrentSerial;
+        CompleteKernelWriteLocked(image);
         return true;
     }
 

@@ -62,10 +62,19 @@ public sealed unsafe class MetalGuestViewTests(ITestOutputHelper output)
         Assert.True(memory.MayUseGuestView(ViewBytes));
         Assert.True(memory.TryResolveGuestView(backing.Base, ViewBytes, out var view), $"Guest-view counters: {memory.GuestViewCounts}");
         Assert.Equal(ViewBytes, view.Size);
-        // With the residency set (the default) the view joins the set instead of the per-encoder list.
-        if (memory.ResidencySet == 0)
+        // A view is named per submission (the list the encoders or the command buffer's set name) unless every
+        // window and view joins the queue set (SHARPEMU_METAL_V2_RESIDENCY_SET=1).
+        if (memory.Residency != MetalGuestMemory.ResidencyMode.WholeSet)
         {
             Assert.Contains(view.Buffer, memory.ResidentBuffers.ToArray());
+        }
+
+        // Under the split the queue set holds the host's own buffers only: a view in it would be wired for every
+        // command buffer, which is what the split exists to avoid.
+        if (memory.Residency == MetalGuestMemory.ResidencyMode.Split)
+        {
+            Assert.False(MetalNative.SendBool(memory.ResidencySet, MetalNative.Selector("containsAllocation:"), view.Buffer),
+                "the view joined the queue set under the split");
         }
 
         var copy = harness.Buffer(ViewBytes);

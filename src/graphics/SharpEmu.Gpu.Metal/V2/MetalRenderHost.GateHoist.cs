@@ -65,6 +65,9 @@ internal sealed partial class MetalRenderHost
             throw GpuFatal.Fatal("SHARPEMU_GATE_HOIST_PROBE: a second Metal command queue or shared event could not be created.");
         }
 
+        // The probe's command buffers reach the host's own buffers (rings, meshlet lists, staged ranges) through
+        // addresses too, and under the default residency rule only the queue set names those.
+        _guestMemory.AttachToQueue(_hoistQueue);
         _hoistCompletions = new MetalCompletionQueue(_hoistEvent, bindHandler: false);
         _completions.Route = serial => _hoistedSerials.ContainsKey(serial) ? _hoistCompletions : null;
         Console.Error.WriteLine(

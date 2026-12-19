@@ -20,8 +20,9 @@ namespace SharpEmu.Core.Loader;
 /// <item><c>0</c>: the title's own sizes, as a PS5 runs it: Demon's Souls outputs 4K
 /// whatever the television is and the system scales it.</item>
 /// </list>
-/// Every site is verified against the bytes the known build carries before anything is
-/// written; a different build is left untouched.
+/// A title can have several known builds (<see cref="BuildsFor"/>); every site of a build is
+/// verified against the bytes that build carries before anything is written, the first build
+/// that verifies whole is applied, and an executable that is none of them is left untouched.
 /// <para><see cref="SceneEnvironmentVariable"/> (opt-in, unset by default) caps the internal
 /// scene size below the display, trading image quality for GPU time: the title renders its
 /// scene at that size and upscales it to the output itself, as the PS5 does from 1600x900 in
@@ -86,7 +87,9 @@ internal static class TitleDisplayPatches
     /// scene at that size, so the output, display buffers and UI canvas must agree on it.
     /// <see cref="HdBufferSites"/>, compiled 4K sizes the HD mode still allocates or reports,
     /// become that size. Below it only <see cref="HdInternalSites"/>, the internal scene size,
-    /// shrink to the display.</summary>
+    /// shrink to the display; an <see cref="Role.Output"/> entry among them takes the scene size
+    /// whatever it held (a constant <see cref="HdSceneCodeSites"/> point the HD mode at, written
+    /// in every run of this strategy).</summary>
     internal sealed record DisplayModeProfile(
         IReadOnlyList<ulong> DefaultModeSites,
         uint OldDefaultMode,
@@ -95,7 +98,8 @@ internal static class TitleDisplayPatches
         uint HdWidth,
         uint HdHeight,
         IReadOnlyList<Site> HdBufferSites,
-        IReadOnlyList<Site> HdInternalSites)
+        IReadOnlyList<Site> HdInternalSites,
+        IReadOnlyList<CodeSite>? HdSceneCodeSites = null)
     {
         /// <summary>The mode for the display; null keeps the title's own 4K mode.</summary>
         public uint? ModeFor(uint width, uint height) =>
@@ -235,6 +239,7 @@ internal static class TitleDisplayPatches
     // mode set, 0x945002 in its getter, 0x945577 at set-up); its only known reader, 0x953500,
     // sizes a render target from it (0x953F37) only under a flag the configs leave clear.
     private static readonly byte[] Nop3 = [0x0F, 0x1F, 0x00];
+    private static readonly byte[] Nop4 = [0x0F, 0x1F, 0x40, 0x00];
 
     // Demon's Souls sizes a UI image from its texture: the texture's width and height divided by
     // the canvas height over the height the UI is authored at (0xEA5FD0: [ui+8] / [ui]), so one
@@ -246,22 +251,25 @@ internal static class TitleDisplayPatches
     // placed in the int3 padding after it instead, which divides 2160, the canvas the
     // textures are made for, by the authored height and joins it at 0xEA5FD5. Its other caller,
     // pixel snapping (0xEC855A / 0xEC857A), keeps the canvas.
-    private const ulong ImageScaleRatio = 0xEA5FD0;
-    private const ulong ImageScaleStandIn = 0xEA5FE1;
-
     private static readonly CodeSite[] DemonsSoulsImageScaleSites =
-    [
-        // mov eax, 0x45070000 (2160.0f); vmovd xmm0, eax; jmp 0xEA5FD5 (mov eax, [rdi]; ...)
-        new(ImageScaleStandIn,
-            [0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC],
-            [0xB8, 0x00, 0x00, 0x07, 0x45, 0xC5, 0xF9, 0x6E, 0xC0, 0xEB, 0xE9]),
-        RedirectedCall(0xF380B9),
-        RedirectedCall(0xF33BE0),
-        RedirectedCall(0x1675F50),
-    ];
+        ImageScaleSites(ratio: 0xEA5FD0, standIn: 0xEA5FE1, [0xF380B9, 0xF33BE0, 0x1675F50]);
 
-    private static CodeSite RedirectedCall(ulong offset) =>
-        new(offset, CallRel32(offset, ImageScaleRatio), CallRel32(offset, ImageScaleStandIn));
+    /// <summary>The stand-in for the ratio function at <paramref name="ratio"/> (5 bytes:
+    /// <c>vmovss xmm0, [rdi+8]</c>, then the divide by [rdi] it joins), placed in 11 bytes of
+    /// int3 padding at <paramref name="standIn"/> within rel8 reach, and the callers redirected to it.</summary>
+    private static CodeSite[] ImageScaleSites(ulong ratio, ulong standIn, ulong[] callers)
+    {
+        var join = checked((sbyte)((long)ratio + 5 - (long)(standIn + 11)));
+        CodeSite[] sites =
+        [
+            // mov eax, 0x45070000 (2160.0f); vmovd xmm0, eax; jmp ratio+5 (mov eax, [rdi]; ...)
+            new(standIn,
+                [0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC],
+                [0xB8, 0x00, 0x00, 0x07, 0x45, 0xC5, 0xF9, 0x6E, 0xC0, 0xEB, unchecked((byte)join)]),
+            .. callers.Select(offset => new CodeSite(offset, CallRel32(offset, ratio), CallRel32(offset, standIn))),
+        ];
+        return sites;
+    }
 
     private static byte[] CallRel32(ulong offset, ulong target)
     {
@@ -272,13 +280,8 @@ internal static class TitleDisplayPatches
     }
 
     /// <summary>The code patches that keep a title's texture-sized UI images in proportion to the
-    /// canvas the all-sites rewrite shrinks; null for a title without them.</summary>
-    internal static IReadOnlyList<CodeSite>? ImageScaleSitesFor(string? titleId) =>
-        titleId switch
-        {
-            "PPSA01342" => DemonsSoulsImageScaleSites,
-            _ => null,
-        };
+    /// canvas the all-sites rewrite shrinks, for its first known build; null for a title without them.</summary>
+    internal static IReadOnlyList<CodeSite>? ImageScaleSitesFor(string? titleId) => BuildsFor(titleId)?[0].ImageScaleSites;
 
     private static readonly DisplayModeProfile DemonsSoulsModes = new(
         [0xA63E41, 0xBC8056, 0xEB436C],
@@ -308,19 +311,180 @@ internal static class TitleDisplayPatches
             new(0x1FFD754, Slot.Height, 1920, 1080, Role.Internal),
         ]);
 
-    internal static DisplayModeProfile? DisplayModeFor(string? titleId) =>
+    // Demon's Souls v01.005.000 (BuildVersion 2024-10-13.856931). The same sites as v01.004, found
+    // by what they do: the code moved by region and a fifth display mode was added (internal
+    // 2688x1512, output 3840x2160; config 0x24187C0), so the mode tables have five entries
+    // (0x25A2688 internal width, 0x25A269C internal height, 0x25A26B0 / 0x25A26C4 output width /
+    // height, index mode - 1, read by the getter at 0x8EEFA0) and every 4K check is "mode - 3 < 3".
+    // The mode set (0x8EEA00) and the set-up (0x8EF190) no longer read those tables: a jump table
+    // per mode loads each size as one 64-bit constant (1600x900 0x258D178, 1920x1080 0x258D120,
+    // 2560x1440 0x258D2C8, 3840x2160 0x258CF18, 2688x1512 0x258D268; nothing else reads them).
+    // The 4K one serves every 4K output and mode 4's internal size, so it is an output site and a
+    // scene cap does not reach mode 4 (the title defaults to mode 3). The display buffers
+    // (0x8EF37D / 0x8EF472), the ceilings (0x8EEAAF mode set, 0x8EF050 getter, 0x8EF620 set-up),
+    // the display-size getters (0x968670 / 0x9686A0) and the configs 0x2413220 / 0x2415420 /
+    // 0x24187C0 are those of v01.004. The 3840.0 / 2160.0 literals are one constant pool vector
+    // (0x258ABD0: the 4K-pixel normaliser at 0x9C8FFD, the UI canvas blend at 0xDC824D and the
+    // static set at 0x1022213) and the UI canvas tables 0x258D368 / 0x258D2F0 (read at 0xDDFA7F);
+    // the image holds no other 3840.0f or 2160.0f.
+    private static readonly Site[] DemonsSoulsV01005Sites =
+    [
+        new(0x8EF37E, Slot.Width, 3840, 2160, Role.Output),
+        new(0x8EF383, Slot.Height, 3840, 2160, Role.Output),
+        new(0x8EF473, Slot.Width, 3840, 2160, Role.Output),
+        new(0x8EF478, Slot.Height, 3840, 2160, Role.Output),
+        new(0x8EEAB1, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x8EF052, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x8EF622, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x968678, Slot.Width, 3840, 2160, Role.Output),
+        new(0x9686A8, Slot.Height, 3840, 2160, Role.Output),
+        new(0x2413224, Slot.Width, 2560, 1440, Role.Internal),
+        new(0x2413228, Slot.Height, 2560, 1440, Role.Internal),
+        new(0x241322C, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x2413234, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x2415424, Slot.WidthHeight, 3840, 2160, Role.Internal),
+        new(0x241542C, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x2415434, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x24187C4, Slot.Width, 2688, 1512, Role.Internal),
+        new(0x24187C8, Slot.Height, 2688, 1512, Role.Internal),
+        new(0x24187CC, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x24187D4, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x25A26B8, Slot.Width, 3840, 2160, Role.Output),
+        new(0x25A26BC, Slot.Width, 3840, 2160, Role.Output),
+        new(0x25A26C0, Slot.Width, 3840, 2160, Role.Output),
+        new(0x25A26CC, Slot.Height, 3840, 2160, Role.Output),
+        new(0x25A26D0, Slot.Height, 3840, 2160, Role.Output),
+        new(0x25A26D4, Slot.Height, 3840, 2160, Role.Output),
+        new(0x25A2690, Slot.Width, 2560, 1440, Role.Internal),
+        new(0x25A2694, Slot.Width, 3840, 2160, Role.Internal),
+        new(0x25A2698, Slot.Width, 2688, 1512, Role.Internal),
+        new(0x25A26A4, Slot.Height, 2560, 1440, Role.Internal),
+        new(0x25A26A8, Slot.Height, 3840, 2160, Role.Internal),
+        new(0x25A26AC, Slot.Height, 2688, 1512, Role.Internal),
+        new(0x258CF18, Slot.WidthHeight, 3840, 2160, Role.Output),
+        new(0x258D2C8, Slot.WidthHeight, 2560, 1440, Role.Internal),
+        new(0x258D268, Slot.WidthHeight, 2688, 1512, Role.Internal),
+        new(0x258ABD0, Slot.WidthF32, 3840, 2160, Role.Output),
+        new(0x258ABD4, Slot.HeightF32, 3840, 2160, Role.Output),
+        new(0x258D36C, Slot.WidthF32, 3840, 2160, Role.Output),
+        new(0x258D2F4, Slot.HeightF32, 3840, 2160, Role.Output),
+    ];
+
+    // The image-size ratio is 0xDBA200 (int3 padding from 0xDBA211); the callers that divide a
+    // texture size by it are 0xE3F7F0, 0xE4355E and 0x1539208, pixel snapping (0xDDC50A /
+    // 0xDDC52B) keeps the canvas.
+    private static readonly CodeSite[] DemonsSoulsV01005ImageScaleSites =
+        ImageScaleSites(ratio: 0xDBA200, standIn: 0xDBA211, [0xE3F7F0, 0xE4355E, 0x1539208]);
+
+    // v01.005 works the mode out as v01.004 does (r_Wants4K, else r_Wants4K_Game, else 3) in the
+    // video-out mode set call (0x9E0744), the renderer (0xB06265, copy at cfg+0xD28) and the UI
+    // (0xDC8566, whose second cmovne is 4 bytes). The video-out object starts in mode 2
+    // (0x8EF1D3), so the set-up builds its config and the mode set then has nothing to change.
+    // Mode 2's internal size and its output are one constant (0x258D120), so the HD scene cannot
+    // shrink there alone: its jump-table case in the mode set (0x8EEA6D) and the set-up (0x8EF5D7)
+    // loads the output and joins mode 1's case for the internal size (0x258D178, read nowhere
+    // else; mode 1 never runs while the mode is held), and that constant takes the scene size.
+    // The getter's table entries for mode 2 (index 1) shrink with it.
+    private static readonly DisplayModeProfile DemonsSoulsV01005Modes = new(
+        [0x9E0745, 0xB06266, 0xDC8567],
+        OldDefaultMode: 3,
+        HdMode: 2,
+        [
+            new(0x9E074B, [0x0F, 0x45, 0xF1], Nop3),
+            new(0x9E0750, [0x0F, 0x45, 0xF0], Nop3),
+            new(0xB06280, [0x0F, 0x45, 0xF1], Nop3),
+            new(0xB06285, [0x0F, 0x45, 0xF0], Nop3),
+            new(0xDC856D, [0x0F, 0x45, 0xC1], Nop3),
+            new(0xDC8576, [0x41, 0x0F, 0x45, 0xC7], Nop4),
+        ],
+        HdWidth: 1920,
+        HdHeight: 1080,
+        [
+            new(0x8EF37E, Slot.Width, 3840, 2160, Role.Output),
+            new(0x8EF383, Slot.Height, 3840, 2160, Role.Output),
+            new(0x8EF473, Slot.Width, 3840, 2160, Role.Output),
+            new(0x8EF478, Slot.Height, 3840, 2160, Role.Output),
+            new(0x8EEAB1, Slot.WidthHeight, 3840, 2160, Role.Output),
+            new(0x8EF052, Slot.WidthHeight, 3840, 2160, Role.Output),
+            new(0x8EF622, Slot.WidthHeight, 3840, 2160, Role.Output),
+        ],
+        [
+            new(0x25A268C, Slot.Width, 1920, 1080, Role.Internal),
+            new(0x25A26A0, Slot.Height, 1920, 1080, Role.Internal),
+            new(0x258D178, Slot.WidthHeight, 1600, 900, Role.Output),
+        ],
+        [
+            HdSceneRedirect(0x8EEA6D, oneLoadsOutput: 0x258D120, joinMode1: 0x8EEA63, Convert.FromHexString("C5FB1205ABE6C901C5F828C8EB34")),
+            HdSceneRedirect(0x8EF5D7, oneLoadsOutput: 0x258D120, joinMode1: 0x8EF5CD, Convert.FromHexString("C5FB120541DBC901C5F828C8EB34")),
+        ]);
+
+    // Mode 2's 14-byte jump-table case, "vmovddup xmm0, [1920x1080]; vmovaps xmm1, xmm0; jmp",
+    // becomes "vmovddup xmm1, [1920x1080]; jmp <mode 1: vmovddup xmm0, [internal]; jmp>; nop4".
+    private static CodeSite HdSceneRedirect(ulong offset, ulong oneLoadsOutput, ulong joinMode1, byte[] old)
+    {
+        var bytes = new byte[14];
+        bytes[0] = 0xC5;
+        bytes[1] = 0xFB;
+        bytes[2] = 0x12;
+        bytes[3] = 0x0D;
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(4), checked((int)((long)oneLoadsOutput - (long)(offset + 8))));
+        bytes[8] = 0xEB;
+        bytes[9] = unchecked((byte)checked((sbyte)((long)joinMode1 - (long)(offset + 10))));
+        Nop4.CopyTo(bytes, 10);
+        return new CodeSite(offset, old, bytes);
+    }
+
+    /// <summary>One build of a title: its site tables, verified as a whole before any is written.</summary>
+    internal sealed record Build(
+        string Name,
+        IReadOnlyList<Site> Sites,
+        IReadOnlyList<CodeSite>? ImageScaleSites,
+        DisplayModeProfile? Modes);
+
+    internal static readonly Build DemonsSoulsV01004 =
+        new("v01.004.000", DemonsSouls, DemonsSoulsImageScaleSites, DemonsSoulsModes);
+
+    internal static readonly Build DemonsSoulsV01005 =
+        new("v01.005.000", DemonsSoulsV01005Sites, DemonsSoulsV01005ImageScaleSites, DemonsSoulsV01005Modes);
+
+    // v01.005's all-sites rewrite is applied. It was held back for a while: with its 1080p scene the
+    // character-creation model drew black apart from scattered lit tiles. That was the Metal image
+    // cache, not a missing site: the G-buffer's second and third targets (two- and three-layer
+    // prefixes of its four-layer array, viewing layers 1 and 2) were bound at layer 0
+    // (MetalImageCache.PlaceViewInContainer).
+    // Its display-mode profile stays held back: the sites verify on the real executable, but the
+    // scene comes out black (G-buffer, shadows and lighting are right; a later full-screen pass,
+    // vs 2B91BB / ps E0F125, writes zeros over the 1920x1080 scene colour). The applied build
+    // therefore carries no mode profile; give it one once that is fixed.
+    internal static readonly Build DemonsSoulsV01005AllSites = DemonsSoulsV01005 with { Modes = null };
+
+    private static readonly Build[] DemonsSoulsBuilds = [DemonsSoulsV01004, DemonsSoulsV01005AllSites];
+
+    // Builds with tables that are deliberately not applied, whole or for one strategy (see
+    // above): an executable that is one of these is reported as such, not as an unknown build.
+    private static readonly Build[] DemonsSoulsHeldBackBuilds = [DemonsSoulsV01005];
+
+    /// <summary>The builds of a title that are known and not applied; null for other titles.</summary>
+    internal static IReadOnlyList<Build>? HeldBackBuildsFor(string? titleId) =>
         titleId switch
         {
-            "PPSA01342" => DemonsSoulsModes,
+            "PPSA01342" => DemonsSoulsHeldBackBuilds,
             _ => null,
         };
 
-    internal static IReadOnlyList<Site>? SitesFor(string? titleId) =>
+    /// <summary>The known builds of a title, in the order they are tried; null for other titles.</summary>
+    internal static IReadOnlyList<Build>? BuildsFor(string? titleId) =>
         titleId switch
         {
-            "PPSA01342" => DemonsSouls,
+            "PPSA01342" => DemonsSoulsBuilds,
             _ => null,
         };
+
+    /// <summary>The display-mode profile of a title's first known build.</summary>
+    internal static DisplayModeProfile? DisplayModeFor(string? titleId) => BuildsFor(titleId)?[0].Modes;
+
+    /// <summary>The display-size sites of a title's first known build.</summary>
+    internal static IReadOnlyList<Site>? SitesFor(string? titleId) => BuildsFor(titleId)?[0].Sites;
 
     /// <summary>Rewrites the title's compiled display sizes to <paramref name="width"/> x
     /// <paramref name="height"/>. Returns true when the sites were rewritten.</summary>
@@ -330,7 +494,19 @@ internal static class TitleDisplayPatches
         ulong imageBase,
         string? titleId,
         uint width,
-        uint height)
+        uint height) =>
+        Apply(memory, programHeaders, imageBase, titleId, width, height, BuildsFor(titleId));
+
+    /// <summary><see cref="Apply(IVirtualMemory, IReadOnlyList{ProgramHeader}, ulong, string?, uint, uint)"/>
+    /// over the given builds (tests pass builds that are not applied yet).</summary>
+    internal static bool Apply(
+        IVirtualMemory memory,
+        IReadOnlyList<ProgramHeader> programHeaders,
+        ulong imageBase,
+        string? titleId,
+        uint width,
+        uint height,
+        IReadOnlyList<Build>? builds)
     {
         ArgumentNullException.ThrowIfNull(memory);
         ArgumentNullException.ThrowIfNull(programHeaders);
@@ -348,42 +524,52 @@ internal static class TitleDisplayPatches
                 $"between {MinSceneWidth}x{MinSceneHeight} and 3840x2160.");
         }
 
-        List<GuestBytePatcher.Patch>? patches;
-        if (strategy == Strategy.DisplayMode)
-        {
-            var profile = DisplayModeFor(titleId);
-            patches = profile is null ? null : BuildDisplayModePatches(profile, width, height, sceneLimit);
-        }
-        else
-        {
-            var sites = SitesFor(titleId);
-            patches = sites is null ? null : BuildPatches(sites, width, height, sceneLimit);
-            // The redirect follows the canvas, not a scene cap: only when the output sizes shrink.
-            if (sites is not null && BuildPatches(sites, width, height).Count > 0 &&
-                ImageScaleSitesFor(titleId) is { } imageSites)
-            {
-                patches.AddRange(imageSites.Select(site => CreatePatch(site.Offset, site.Old, site.New)));
-            }
-        }
-
-        if (patches is null || patches.Count == 0)
+        if (builds is null)
         {
             return false;
         }
 
-        // A build other than the one the sites were taken from keeps every byte: verify all
-        // of them before the patcher (which verifies again) writes any.
-        var current = new byte[patches.Max(patch => patch.New.Length)];
-        foreach (var patch in patches)
+        // Each build's sites are verified as a whole before the patcher (which verifies again)
+        // writes any: an executable that is none of the known builds keeps every byte.
+        Build? build = null;
+        List<GuestBytePatcher.Patch>? patches = null;
+        var mismatches = new List<string>();
+        foreach (var candidate in builds)
         {
-            var span = current.AsSpan(0, patch.New.Length);
-            if (!memory.TryRead(imageBase + patch.Offset, span) || !span.SequenceEqual(patch.Old))
+            var candidatePatches = BuildPatchesFor(candidate, strategy, width, height, sceneLimit);
+            if (candidatePatches is null || candidatePatches.Count == 0)
+            {
+                continue;
+            }
+
+            if (FirstMismatch(memory, imageBase, candidatePatches) is { } offset)
+            {
+                mismatches.Add($"{candidate.Name} at 0x{offset:X}");
+                continue;
+            }
+
+            build = candidate;
+            patches = candidatePatches;
+            break;
+        }
+
+        if (build is null || patches is null)
+        {
+            if (HeldBackMatch(memory, imageBase, titleId, builds, strategy, width, height, sceneLimit) is { } heldBack)
+            {
+                var held = strategy == Strategy.DisplayMode ? $"display-mode profile ({EnvironmentVariable}=mode) is" : "display sizes are";
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] {titleId}: display size patch skipped, the executable is build {heldBack.Name}, " +
+                    $"whose {held} known and held back (not applied yet); the title keeps its own sizes.");
+            }
+            else if (mismatches.Count > 0)
             {
                 Console.Error.WriteLine(
-                    $"[LOADER][WARN] {titleId}: display size patch skipped, the executable does not carry the " +
-                    $"expected bytes at 0x{patch.Offset:X} (a different build?).");
-                return false;
+                    $"[LOADER][WARN] {titleId}: display size patch skipped, the executable is none of the known builds " +
+                    $"(expected bytes missing: {string.Join(", ", mismatches)}).");
             }
+
+            return false;
         }
 
         GuestBytePatcher.Apply(memory, programHeaders, imageBase, patches);
@@ -392,7 +578,7 @@ internal static class TitleDisplayPatches
             : string.Empty;
         if (strategy == Strategy.DisplayMode)
         {
-            var profile = DisplayModeFor(titleId)!;
+            var profile = build.Modes!;
             var (sceneWidth, sceneHeight) = SceneSize(width, height, profile.HdWidth, profile.HdHeight, sceneLimit);
             EngineResolution.Report(
                 "Bluepoint",
@@ -407,11 +593,84 @@ internal static class TitleDisplayPatches
         }
 
         Console.Error.WriteLine(strategy == Strategy.DisplayMode
-            ? $"[LOADER][INFO] {titleId}: starts in its display mode {DisplayModeFor(titleId)!.ModeFor(width, height)} " +
-              $"for a {width}x{height} display ({patches.Count} sites, {EnvironmentVariable}=mode)."
+            ? $"[LOADER][INFO] {titleId}: starts in its display mode {build.Modes!.ModeFor(width, height)} " +
+              $"for a {width}x{height} display ({patches.Count} sites of build {build.Name}, {EnvironmentVariable}=mode)."
             : $"[LOADER][INFO] {titleId}: compiled display sizes rewritten to {width}x{height} at {patches.Count} sites " +
-              $"({EnvironmentVariable}=mode runs its HD mode, =0 keeps its own sizes).");
+              $"of build {build.Name} ({EnvironmentVariable}=mode runs its HD mode, =0 keeps its own sizes).");
         return true;
+    }
+
+    /// <summary>The patches <paramref name="strategy"/> makes on <paramref name="build"/>; null
+    /// when the build has nothing for it.</summary>
+    internal static List<GuestBytePatcher.Patch>? BuildPatchesFor(
+        Build build, Strategy strategy, uint width, uint height, (uint Width, uint Height)? sceneLimit)
+    {
+        if (strategy == Strategy.DisplayMode)
+        {
+            return build.Modes is { } profile ? BuildDisplayModePatches(profile, width, height, sceneLimit) : null;
+        }
+
+        var patches = BuildPatches(build.Sites, width, height, sceneLimit);
+        // The redirect follows the canvas, not a scene cap: only when the output sizes shrink.
+        if (build.ImageScaleSites is { } imageSites && BuildPatches(build.Sites, width, height).Count > 0)
+        {
+            patches.AddRange(imageSites.Select(site => CreatePatch(site.Offset, site.Old, site.New)));
+        }
+
+        return patches;
+    }
+
+    /// <summary>The held-back build of the title (<see cref="HeldBackBuildsFor"/>) that the executable
+    /// matches whole and that <paramref name="builds"/> does not apply under
+    /// <paramref name="strategy"/>; null when there is none.
+    /// Only names the build for the skip message: nothing is written for it.</summary>
+    internal static Build? HeldBackMatch(
+        IVirtualMemory memory,
+        ulong imageBase,
+        string? titleId,
+        IReadOnlyList<Build> builds,
+        Strategy strategy,
+        uint width,
+        uint height,
+        (uint Width, uint Height)? sceneLimit)
+    {
+        if (HeldBackBuildsFor(titleId) is not { } heldBack)
+        {
+            return null;
+        }
+
+        foreach (var candidate in heldBack)
+        {
+            // Applied for this strategy by a build of the same name: nothing is held back.
+            if (builds.Any(build => build.Name == candidate.Name &&
+                    BuildPatchesFor(build, strategy, width, height, sceneLimit) is { Count: > 0 }))
+            {
+                continue;
+            }
+
+            var patches = BuildPatchesFor(candidate, strategy, width, height, sceneLimit);
+            if (patches is { Count: > 0 } && FirstMismatch(memory, imageBase, patches) is null)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static ulong? FirstMismatch(IVirtualMemory memory, ulong imageBase, List<GuestBytePatcher.Patch> patches)
+    {
+        var current = new byte[patches.Max(patch => patch.Old!.Length)];
+        foreach (var patch in patches)
+        {
+            var span = current.AsSpan(0, patch.Old!.Length);
+            if (!memory.TryRead(imageBase + patch.Offset, span) || !span.SequenceEqual(patch.Old))
+            {
+                return patch.Offset;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>The rewrites that hold the title in its HD mode and, below the HD size, shrink
@@ -435,7 +694,7 @@ internal static class TitleDisplayPatches
             patches.Add(CreatePatch(offset, old, replacement));
         }
 
-        foreach (var site in profile.OverrideSites)
+        foreach (var site in profile.OverrideSites.Concat(profile.HdSceneCodeSites ?? []))
         {
             patches.Add(CreatePatch(site.Offset, site.Old, site.New));
         }

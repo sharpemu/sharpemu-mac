@@ -844,6 +844,7 @@ internal sealed partial class MetalRenderHost :
         NoteCommandBufferForTelemetry();
         MetalMemoryTelemetry.Commits.Add();
         Volatile.Write(ref _submittedSerial, serial);
+        _guestMemory.AttachSubmissionResidency(discarded == 0 ? _commandBuffer : 0);
         if (discarded == 0)
         {
             MetalNative.SendVoid(_commandBuffer, SelCommit);
@@ -3433,6 +3434,7 @@ internal sealed partial class MetalRenderHost :
             $"alias_fallback={_imageCache.TakeAliasFallbacks()} " +
             $"linear_views={_imageCache.LinearViewCount} linear_view_promotions={_imageCache.TakeLinearViewPromotions()} " +
             $"usage_promotions={_imageCache.TakeUsagePromotions()} " +
+            $"views_past_container={_imageCache.TakeViewsPastContainer()} views_below_placement={_imageCache.TakeViewsBelowPlacement()} " +
             $"alias_on_device={_imageCache.TakeDeviceAliasPublishes()} " +
             $"stencil_planes={_imageCache.TakeStencilPlanePublishes()} stencil_device={_imageCache.TakeStencilDeviceHandOvers()} stencil_to_color={_imageCache.TakeStencilColorCopies()} " +
             $"alias_reused={_imageCache.TakeDeviceAliasReuses()} alias_syncs_skipped={_imageCache.TakeAliasSyncsSkipped()} untested_depth_writes={TakeUntestedDepthWrites()} " +
@@ -3641,6 +3643,7 @@ internal sealed partial class MetalRenderHost :
             MaterializePendingClears();
             if (_commandBuffer != 0)
             {
+                _guestMemory.AttachSubmissionResidency(_commandBuffer);
                 MetalNative.SendVoid(_commandBuffer, SelCommit);
                 MetalNative.SendVoid(_commandBuffer, SelWaitUntilCompleted);
                 MetalNative.SendVoid(_commandBuffer, SelRelease);

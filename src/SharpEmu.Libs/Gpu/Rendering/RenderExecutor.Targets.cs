@@ -39,6 +39,12 @@ public sealed partial class RenderExecutor
 
         var layout = ResolveTargetLayout(banks);
         state.Targets = layout.Targets;
+        // What the recorder keys a repeat of the previous draw's targets on (RenderRecorder.RepeatsPreviousTargets), set
+        // here for a record that is recorded skipped once its targets resolved (RenderRecorder.SkippedDrawRepeatsTargets);
+        // a draw that records sets the same values again as it completes its record.
+        record.TargetVersion = layout.TargetVersion;
+        record.ContextStamp = banks.ContextStamp;
+        record.DynamicStamp = banks.Stamp(RegisterStamp.ContextDynamic);
         for (var index = 0; index < layout.ColorCount; index++)
         {
             ref readonly var resolution = ref layout.Colors[index];
@@ -352,7 +358,8 @@ public sealed partial class RenderExecutor
         return first.Description.Equals(second.Description) && first.View == second.View && first.Role == second.Role &&
             first.TraceTextureMetadataAddress == second.TraceTextureMetadataAddress &&
             string.Equals(first.TraceTextureDescriptor, second.TraceTextureDescriptor, StringComparison.Ordinal) &&
-            first.TraceMetadataCompress == second.TraceMetadataCompress && first.TraceWriteCompress == second.TraceWriteCompress;
+            first.TraceMetadataCompress == second.TraceMetadataCompress && first.TraceWriteCompress == second.TraceWriteCompress &&
+            first.PlacedLevel == second.PlacedLevel && first.PlacedLayer == second.PlacedLayer;
     }
 
     private bool VertexStageWritesMemory(RegisterBanks banks, ref DrawState state)

@@ -295,7 +295,7 @@ internal sealed partial class MetalGuestMemory
         Volatile.Write(ref _viewCount, _views.Count);
         _viewBytes += length;
         _viewsCreated++;
-        if (_residencySet != 0)
+        if (_windowsInSet)
         {
             AddResident(buffer);
             CommitResidency();
@@ -400,7 +400,7 @@ internal sealed partial class MetalGuestMemory
 
             Interlocked.Add(ref _retiredBytes, -(long)size);
 
-            if (_residencySet != 0)
+            if (_windowsInSet)
             {
                 RemoveResident(buffer);
             }

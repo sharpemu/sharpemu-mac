@@ -13,11 +13,13 @@ import struct
 import sys
 
 SELF_MAGIC = 0x1D3D154F
+# PS5 fake-signed SELFs start 54 14 F5 EE; the header and segment table have the PS4 layout.
+PS5_SELF_MAGIC = 0xEEF51454
 
 
 def flatten(data: bytes, log=print) -> bytes:
     magic, = struct.unpack_from('<I', data, 0)
-    if magic != SELF_MAGIC:
+    if magic not in (SELF_MAGIC, PS5_SELF_MAGIC):
         raise SystemExit('already an ELF, nothing to flatten' if data[:4] == b'\x7fELF'
                          else f'not a SELF (magic 0x{magic:08x})')
     num_entries, = struct.unpack_from('<H', data, 0x18)

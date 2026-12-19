@@ -8,18 +8,17 @@ namespace SharpEmu.Gpu.Metal.Tests;
 
 public sealed class MetalResidencySetPolicyTests
 {
-    // Runs only when no override is set, which is how the suite runs.
+    // One rule for every title: no title id takes part in the choice.
     [Fact]
-    public void DemonsSoulsNamesItsWindowsPerEncoderAndEveryOtherTitleUsesTheSet()
+    public void TheResidencyModeIsTheSplitUnlessSwitchedAndNeverDependsOnTheTitle()
     {
-        if (Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RESIDENCY_SET") is not null)
-        {
-            return;
-        }
-
-        Assert.False(MetalGuestMemory.UseResidencySetFor("PPSA01342"));
-        Assert.True(MetalGuestMemory.UseResidencySetFor("PPSA01411"));
-        Assert.True(MetalGuestMemory.UseResidencySetFor(null));
-        Assert.True(MetalGuestMemory.UseResidencySetFor(string.Empty));
+        Assert.Equal(MetalGuestMemory.ResidencyMode.Split, MetalGuestMemory.ResolveResidencyMode(null));
+        Assert.Equal(MetalGuestMemory.ResidencyMode.Split, MetalGuestMemory.ResolveResidencyMode(string.Empty));
+        Assert.Equal(MetalGuestMemory.ResidencyMode.Split, MetalGuestMemory.ResolveResidencyMode("PPSA01342"));
+        Assert.Equal(MetalGuestMemory.ResidencyMode.PerEncoder, MetalGuestMemory.ResolveResidencyMode("0"));
+        Assert.Equal(MetalGuestMemory.ResidencyMode.WholeSet, MetalGuestMemory.ResolveResidencyMode("1"));
+        Assert.True(MetalGuestMemory.ResolveWindowSetsPerCommandBuffer(null));
+        Assert.True(MetalGuestMemory.ResolveWindowSetsPerCommandBuffer("1"));
+        Assert.False(MetalGuestMemory.ResolveWindowSetsPerCommandBuffer("0"));
     }
 }

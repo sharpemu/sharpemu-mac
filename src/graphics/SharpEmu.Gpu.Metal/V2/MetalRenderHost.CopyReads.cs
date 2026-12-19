@@ -128,6 +128,7 @@ internal sealed partial class MetalRenderHost
     private void RetirePendingCopies(ulong completed)
     {
         CheckKernelCopies(completed);
+        CheckCopyReadAudit(completed);
         // In place and in order; the lambda over `completed` allocated its closure on every call.
         var kept = 0;
         while (kept < _pendingCopies.Count && _pendingCopies[kept].Serial > completed)
@@ -350,6 +351,7 @@ internal sealed partial class MetalRenderHost
 
         var skip = (int)((address - copy.Destination) % sizeof(uint));
         words.Slice(skip, destination.Length).CopyTo(destination);
+        AuditCopyRead("concurrent", copy, address, destination);
         Interlocked.Increment(ref _concurrentCopyReads);
         // Its owned answer is dropped by the caller: a write over it logged after the resolution began (a dispatch it was
         // resolved ahead of) would be the destination's latest instead of the copy (IsConcurrentResolveStillCurrentAcrossDispatches).
@@ -404,6 +406,7 @@ internal sealed partial class MetalRenderHost
                 assumptions.IsCleanPage(ConcurrentQuery.Word, (source + runBytes - 1) & ~(ConcurrentPageBytes - 1)) &&
                 _backing.TryReadBacking(source, assumptions.CopyLineBytes.AsSpan((int)(at - line), (int)runBytes)))
             {
+                AuditCopyRead("line", copy, at, assumptions.CopyLineBytes.AsSpan((int)(at - line), (int)runBytes));
                 var first = (int)((at - line) / sizeof(uint));
                 words |= (runWords >= 64 ? ulong.MaxValue : (1UL << (int)runWords) - 1) << first;
             }
@@ -575,6 +578,7 @@ internal sealed partial class MetalRenderHost
 
         var skip = (int)((address - copy.Destination) % sizeof(uint));
         words.Slice(skip, destination.Length).CopyTo(destination);
+        AuditCopyRead("worker", copy, address, destination);
         return true;
     }
 
@@ -618,7 +622,8 @@ internal sealed partial class MetalRenderHost
         $" copy_read_none={Interlocked.Exchange(ref _copyReadNone, 0)}" +
         $" concurrent_copy_reads={Interlocked.Exchange(ref _concurrentCopyReads, 0)}" +
         $" concurrent_overlay_reads={Interlocked.Exchange(ref _concurrentOverlayReads, 0)}" +
-        $" clean_overlay_reads={Interlocked.Exchange(ref _cleanOverlayReads, 0)}";
+        $" clean_overlay_reads={Interlocked.Exchange(ref _cleanOverlayReads, 0)}" +
+        TakeCopyReadAuditCounters();
 
     /// <summary>
     /// SHARPEMU_METAL_V2_CONCURRENT_OVERLAY_READS=0 abandons a resolution off the worker that reads a word a pending
