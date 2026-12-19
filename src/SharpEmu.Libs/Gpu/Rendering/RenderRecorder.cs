@@ -43,9 +43,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private static readonly ThreadCounter _pipelineKept = new();
     private static readonly ThreadCounter _pipelineMissed = new();
     private static readonly ThreadCounter _pipelineSame = new();
+    private static readonly ThreadCounter _skippedKept = new();
+    private static readonly ThreadCounter _skippedFound = new();
 
     public static string TakeInPlaceReport() =>
         FormattableString.Invariant($"in_place={_inPlaceDraws.Take()} in_place_refused={_inPlaceRefused.Take()} ") +
+        FormattableString.Invariant($"skipped_targets=(kept={_skippedKept.Take()},found={_skippedFound.Take()}) ") +
         TakeInPlaceMissReport() + RenderExecutor.TakeTargetValueReport() +
         FormattableString.Invariant($"pipe_kept={_pipelineKept.Take()} ") +
         FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
@@ -202,14 +205,18 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // targets and their acquisition read (RenderExecutor.ResolveTargetLayout); with the wide reuse the
     // rest of the context and the programs may differ, since what the pixel program drops is checked
     // again after it is dropped (TryRestoreAttachments).
-    private bool RepeatsPreviousTargets(ResolvedDraw record, in DrawState state, DrawScopeToken token, out uint restoreMask)
+    private bool RepeatsPreviousTargets(ResolvedDraw record, in DrawState state, DrawScopeToken token, out uint restoreMask) =>
+        RepeatsKeptTargets(record, in state, token, out restoreMask, countMiss: true);
+
+    // countMiss: false asks without counting a miss (a skipped record, SkippedDrawRepeatsTargets).
+    private bool RepeatsKeptTargets(ResolvedDraw record, in DrawState state, DrawScopeToken token, out uint restoreMask, bool countMiss)
     {
         restoreMask = uint.MaxValue;
         var kept = _inPlace;
         if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled ||
             state.PixelActive != kept.PixelActive || state.ColorCount != kept.FoundCount || state.DepthResolved != kept.DepthResolved)
         {
-            return NoteInPlaceMiss(
+            return countMiss && NoteInPlaceMiss(
                 !kept.Valid ? InPlaceMiss.Dropped :
                 !token.IsActive ? InPlaceMiss.Inactive :
                 token.Scope != kept.Token.Scope ? InPlaceMiss.Scope :
@@ -229,14 +236,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return (record.TargetVersion == kept.TargetVersion &&
                     (wideReuse ||
                      (record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp &&
-                      state.Programs.Vertex.Id == kept.VertexProgram && state.Programs.Pixel.Id == kept.PixelProgram))) ||
-                NoteInPlaceMiss(record.TargetVersion != kept.TargetVersion ? InPlaceMiss.TargetVersion : InPlaceMiss.Programs);
+                      state.Programs?.Vertex.Id == kept.VertexProgram && state.Programs?.Pixel.Id == kept.PixelProgram))) ||
+                (countMiss && NoteInPlaceMiss(record.TargetVersion != kept.TargetVersion ? InPlaceMiss.TargetVersion : InPlaceMiss.Programs));
         }
 
         // Otherwise the draw repeats the previous targets when they resolve to the same attachments, whatever the
         // other registers and programs.
         return SameResolvedTargets(in state, kept, ref restoreMask) ||
-            NoteInPlaceMiss(record.TargetVersion != kept.TargetVersion ? InPlaceMiss.TargetVersion : InPlaceMiss.Programs);
+            (countMiss && NoteInPlaceMiss(record.TargetVersion != kept.TargetVersion ? InPlaceMiss.TargetVersion : InPlaceMiss.Programs));
     }
 
     // An unchanged target layout restores only the targets the found resolution adjusted (restoreMask).
@@ -591,7 +598,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // By reference: DrawState holds arrays of references, and a copy per draw was ~2.5% of GTA V's GPU
         // worker. Nothing reads the record's state after it is recorded; the pool's next use begins it again.
         ref var state = ref record.State;
-        if (record.Kind != ResolvedDrawKind.Draw)
+        var skippedInPlace = SkippedDrawRepeatsTargets(record, in state);
+        if (record.Kind != ResolvedDrawKind.Draw && !skippedInPlace)
         {
             DropInPlace(InPlaceDrop.Kind);
         }
@@ -599,8 +607,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         switch (record.Kind)
         {
             case ResolvedDrawKind.Skipped:
-                if (record.TargetsResolved)
+                if (record.TargetsResolved && !skippedInPlace)
                 {
+                    _skippedFound.Increment();
                     FindTargets(ref state);
                 }
 
@@ -647,6 +656,33 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             _host.ResetBindings();
         }
+    }
+
+    // SHARPEMU_SKIPPED_DRAW_KEEPS_TARGETS=0 acquires a skipped draw's resolved targets every time and drops the kept ones.
+    internal static bool SkippedDrawKeepsTargets { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_SKIPPED_DRAW_KEEPS_TARGETS") != "0";
+
+    // A draw recorded as skipped after its targets were resolved acquires them for what the acquisition does (a pending
+    // fast clear applied, the image made), and dropped the targets the previous draw kept. An indirect draw whose counts
+    // the host reads on the CPU (a mesh pipeline, a rectangle list as patches, a retained targetless draw) is recorded
+    // this way and then once more, as the draw itself, for the same packet: so each such draw acquired its targets
+    // twice, and found nothing kept the second time (in Demon's Souls ~1,300 draws a frame, every mesh-pipeline draw).
+    // When the targets repeat what the previous draw acquired under the same draw scope (RepeatsPreviousTargets: the
+    // same pass still open, the image cache's binding epoch and image set unchanged, the same target registers), the
+    // acquisition would find the same attachments and change nothing, as for a draw: the skipped record then acquires
+    // nothing and keeps them. Not for a record that resets the bindings (the host forgets its attachments; a skipped
+    // tessellation hull resets them too), nor for any other kind. A skipped record whose targets never resolved has
+    // no target version, so it never repeats and drops them as before.
+    private bool SkippedDrawRepeatsTargets(ResolvedDraw record, in DrawState state)
+    {
+        if (!SkippedDrawKeepsTargets || record.Kind != ResolvedDrawKind.Skipped || record.ResetBindings ||
+            !RepeatsKeptTargets(record, in state, _host.DrawScope, out _, countMiss: false))
+        {
+            return false;
+        }
+
+        _skippedKept.Increment();
+        return true;
     }
 
     private void SetDebugInformation(in DebugInformation debug) =>
