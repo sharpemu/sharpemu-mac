@@ -554,8 +554,14 @@ public sealed partial class RenderExecutor
             MayRetainTargetlessDraw(ref state))
         {
             // A retained draw is replayed later; it needs its counts.
+            // Read before Record: recording returns the record, and its state with it, to the pool.
+            var resolvedPrograms = state.Programs;
             Record(record);
-            DrawIndexedWithCpuArguments(submitId, banks, in arguments);
+            using (CarryProgramsIntoCpuArgumentsDraw(banks, resolvedPrograms))
+            {
+                DrawIndexedWithCpuArguments(submitId, banks, in arguments);
+            }
+
             return;
         }
 
@@ -572,8 +578,14 @@ public sealed partial class RenderExecutor
             // The backend runs this program as a mesh pipeline, or this rectangle list as
             // patches, whose launch is sized from the very counts the GPU would have read;
             // they are read here instead, before any pass is open, so the draw still happens.
+            // Read before Record: recording returns the record, and its state with it, to the pool.
+            var resolvedPrograms = state.Programs;
             Record(record);
-            DrawIndexedWithCpuArguments(submitId, banks, in arguments);
+            using (CarryProgramsIntoCpuArgumentsDraw(banks, resolvedPrograms))
+            {
+                DrawIndexedWithCpuArguments(submitId, banks, in arguments);
+            }
+
             return;
         }
 
@@ -1705,15 +1717,25 @@ public sealed partial class RenderExecutor
         // How the pixel program reads its sample inputs (upstream's DrawSampleShading); part of the inputs a prefetched
         // resolution must match, and passed to IShaderPipelineProvider.GetGraphicsPrograms by ResolveGraphicsPrograms.
         inputs.SampleShading = SampleShadingOf(banks, ref state);
+        if (TryTakeCarriedPrograms(banks, in inputs, ref state))
+        {
+            return;
+        }
+
+        // Read before the take and before a resolution: a program state that moves after this read (the take checks the job's
+        // against the state at the take) leaves the carry a stale stamp, so it refuses.
+        var programState = ProgramState;
         if (Prefetch is { } prefetch && prefetch.TryTakeGraphics(banks, in inputs, out var prefetched))
         {
             state.Programs = prefetched;
+            NoteResolvedPrograms(banks, in inputs, programState, prefetched);
             return;
         }
 
         using var resolveScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramSynchronousResolution);
         var resolveStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         state.Programs = ResolveGraphicsPrograms(banks, in inputs);
+        NoteResolvedPrograms(banks, in inputs, programState, state.Programs);
         Interlocked.Add(ref _synchronousResolveTicks, System.Diagnostics.Stopwatch.GetTimestamp() - resolveStarted);
         Interlocked.Increment(ref _synchronousResolves);
     }

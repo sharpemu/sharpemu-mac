@@ -749,12 +749,20 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
     }
 
+    private long _takeMissNoJob, _takeMissBanks, _takeMissCompute;
+
+    /// <summary>Graphics takes that found no job for the draw: none current, another draw's banks, a dispatch's job.</summary>
+    public (long NoJob, long OtherBanks, long Compute) TakeGraphicsMissCounters() =>
+        (Interlocked.Exchange(ref _takeMissNoJob, 0), Interlocked.Exchange(ref _takeMissBanks, 0), Interlocked.Exchange(ref _takeMissCompute, 0));
+
     public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs)
     {
         programs = null!;
         var job = Current;
         if (job is null || !ReferenceEquals(job.Banks, banks) || job.Compute is not null)
         {
+            // Counted by kind: a draw with no job of its own resolves on the drawing thread (RenderExecutor own=).
+            Interlocked.Increment(ref job is null ? ref _takeMissNoJob : ref job.Compute is not null ? ref _takeMissCompute : ref _takeMissBanks);
             return false;
         }
 
