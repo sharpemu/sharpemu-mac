@@ -56,6 +56,9 @@ public sealed partial class Gen5MslTranslationSwitchesTests
         Assert.NotEqual(unset, fastRcp);
         Assert.NotEqual(unset, empty);
         Assert.NotEqual(fastRcp, empty);
-        Assert.Equal(unset, Gen5MslTranslationSwitches.Stamp(name => name == "SHARPEMU_SHADER_MSL_DUMP_DIR" ? "/tmp/x" : null));
+        Assert.Equal(unset, Gen5MslTranslationSwitches.Stamp(name => name == "SHARPEMU_SHADER_MSL_DUMP_HASH" ? "0x1" : null));
+        // The dump labels the structured blocks in the MSL it dumps, so a dump run must not take translations stored
+        // without it (their released sources would re-translate to different text and kill the GPU worker).
+        Assert.NotEqual(unset, Gen5MslTranslationSwitches.Stamp(name => name == "SHARPEMU_SHADER_MSL_DUMP_DIR" ? "/tmp/x" : null));
     }
 }
