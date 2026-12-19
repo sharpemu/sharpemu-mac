@@ -476,6 +476,70 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Contains(_host.Calls, c => c.StartsWith("draw_indexed 6 2 ", StringComparison.Ordinal));
     }
 
+    // Program inputs that differ at the re-entry (here the depth target goes while the counts are read) refuse the carry.
+    // Nothing between the two passes changes registers today; the check is what keeps that from mattering.
+    [Fact]
+    public void IndirectIndexedDrawOnAMeshProgram_ResolvesAgainWhenTheProgramInputsChanged()
+    {
+        _host.IndirectDrawArgumentsTaken = false;
+        WriteIndirectArguments(6, 2, 4, 3, 1);
+        _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+        var banks = Banks(withDepth: true);
+        _host.BeforeGuestRead = address =>
+        {
+            if (address != IndirectArguments)
+            {
+                return;
+            }
+
+            _host.BeforeGuestRead = null;
+            banks.Context.DepthTarget = default;
+            banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
+        };
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+        _executor.DrawIndexed(7, banks, arguments);
+
+        Assert.Equal(2, GraphicsResolutions());
+    }
+
+    // A re-entry that returns before it resolves anything (its counts say there is nothing to draw) leaves no carry
+    // behind: the next draw on the same banks resolves its own programs.
+    [Fact]
+    public void AReentryThatDrawsNothingLeavesNoCarryForTheNextDraw()
+    {
+        _host.IndirectDrawArgumentsTaken = false;
+        WriteIndirectArguments(0, 2, 4, 3, 1);
+        _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+        var banks = Banks();
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+        _executor.DrawIndexed(7, banks, arguments);
+        _executor.DrawIndexed(8, banks, Indexed(40));
+
+        Assert.Equal(2, GraphicsResolutions());
+    }
+
+    // SHARPEMU_CARRY_DRAW_PROGRAMS=0: the re-entered draw resolves its programs again, as before the carry.
+    [Fact]
+    public void WithTheCarrySwitchedOffTheReenteredDrawResolvesAgain()
+    {
+        var saved = RenderExecutor.CarryDrawPrograms;
+        RenderExecutor.CarryDrawPrograms = false;
+        try
+        {
+            _host.IndirectDrawArgumentsTaken = false;
+            WriteIndirectArguments(6, 2, 4, 3, 1);
+            _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+            var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+            _executor.DrawIndexed(7, Banks(), arguments);
+
+            Assert.Equal(2, GraphicsResolutions());
+        }
+        finally
+        {
+            RenderExecutor.CarryDrawPrograms = saved;
+        }
+    }
+
     // The carry lives only across the one re-entry: the next draw, even on the same banks, resolves its own programs.
     [Fact]
     public void ACarriedResolutionDoesNotReachTheNextDraw()

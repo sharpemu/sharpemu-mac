@@ -66,10 +66,17 @@ public sealed partial class RenderExecutor
     // Arms the carry for the draw's re-entry when these programs are the last ones resolved, for these banks.
     private ProgramCarryScope CarryProgramsIntoCpuArgumentsDraw(RegisterBanks banks, GraphicsPrograms? programs)
     {
-        if (!CarryDrawPrograms || programs is null || !ReferenceEquals(programs, _lastResolvedPrograms) ||
-            !ReferenceEquals(banks, _lastResolvedBanks))
+        if (!CarryDrawPrograms)
         {
             _carryArmed = false;
+            return default;
+        }
+
+        if (programs is null || !ReferenceEquals(programs, _lastResolvedPrograms) || !ReferenceEquals(banks, _lastResolvedBanks))
+        {
+            // Not the resolution this draw just made: the re-entry resolves again, and is counted as refused.
+            _carryArmed = false;
+            Interlocked.Increment(ref _carryRefusals);
             return default;
         }
 
