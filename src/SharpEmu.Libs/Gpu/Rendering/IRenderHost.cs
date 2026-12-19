@@ -575,6 +575,11 @@ public interface IRenderHost
     // write pass ends reports it, so the executor knows whether the pass that stored is still open.
     long RenderPassSerial => 0;
 
+    // The render-target array length of the open render pass (its layer count), or 0 when no pass is open or the host
+    // does not say. Raster order groups order only fragments of the same render-target array index, so own-pixel
+    // accesses are ordered per pixel only in a pass of one layer (RenderRecorder.FragmentImageReads).
+    uint RenderPassLayers => 0;
+
     void ShaderWriteHazardBarrier();
 
     void ShaderAccessBarrier();

@@ -114,15 +114,19 @@ internal sealed partial class RenderRecorder
             }
 
             var descriptor = BufferDescriptorWords.From(descriptors[i]);
+            // Bytes no range names may be an image's as well: every image read of the pass overlaps them
+            // (RenderRecorder.FragmentImageReads), as it does an unresolved image store.
             if (descriptor.Footprint() is not { } footprint || descriptor.Address > ulong.MaxValue - footprint)
             {
                 _fragmentWritesUntracked = true;
+                _fragmentImageStoresUnresolved = true;
                 return;
             }
 
             if (descriptor.Address != 0 && footprint != 0 && !NoteFragmentWriteRange(descriptor.Address, descriptor.Address + footprint))
             {
                 _fragmentWritesUntracked = true;
+                _fragmentImageStoresUnresolved = true;
                 return;
             }
         }

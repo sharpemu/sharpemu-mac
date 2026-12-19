@@ -36,13 +36,18 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // the deferred decals read-modify-write the packed G-buffer this way, about 200 draws a frame, each of which ended
 // the pass before. Loads and stores that are not provably own-pixel still end it.
 // Equal layout means the same base address, format, extent, tiling and base level (BaseArray may differ: a layer of
-// the same pixel is still that pixel's). A sample, gather or any address not proven to be the fragment's pixel ends
-// the pass as before.
+// the same pixel is still that pixel's, and the analysis does not follow the slice coordinate anyway). A sample,
+// gather or any address not proven to be the fragment's pixel ends the pass as before. Raster order groups order only
+// fragments of the same render-target array index, so this holds only in a pass of one layer
+// (IRenderHost.RenderPassLayers): in a layered pass two draws on different layers may read-modify-write one texel,
+// and own-pixel accesses there count as plain ones.
+//
+// A buffer store whose bytes are unknown (a footprint that cannot be computed, or a draw's store past the 64th
+// recorded range) may have written an image's bytes: every image read then overlaps, as for an unresolved image store.
 //
 // Not covered (each would end the pass before ordinary draws, or needs bytes no binding names):
-// stores through device addresses, through the bindless heap, or to a buffer whose footprint is
-// unknown (NoteFragmentWrites marks those untracked, which only indirect arguments consult); the
-// buffer stores of a draw past the 64th recorded range; reads of the stored bytes through buffers,
+// stores through device addresses or through the bindless heap (NoteFragmentWrites marks those
+// untracked, which only indirect arguments consult); reads of the stored bytes through buffers,
 // device addresses or the bindless heap; and the colour and depth attachments of the open pass.
 // SHARPEMU_DEFERRED_STORE_IMAGE_READS=0 leaves the pass open as before.
 internal sealed partial class RenderRecorder
@@ -78,9 +83,11 @@ internal sealed partial class RenderRecorder
         }
     }
 
-    // The layout of an own-pixel image access the host orders per pixel, or null.
+    // The layout of an own-pixel image access the host orders per pixel, or null. Only in an open pass of one layer:
+    // the writer's draw has drawn in it, and a reader reads in it while its serial is the writer's.
     private PixelLayout? OwnPixelLayout(ShaderProgramInfo program, uint[][] descriptors, int index) =>
-        _host.OrdersOwnPixelImageAccesses && program.Stage == ShaderStageKind.Pixel && program.Images[index].OwnPixel &&
+        _host.OrdersOwnPixelImageAccesses && _host.RenderPassLayers == 1 &&
+        program.Stage == ShaderStageKind.Pixel && program.Images[index].OwnPixel &&
         index < descriptors.Length && descriptors[index].Length >= 8
             ? PixelLayout.Of(descriptors[index])
             : null;

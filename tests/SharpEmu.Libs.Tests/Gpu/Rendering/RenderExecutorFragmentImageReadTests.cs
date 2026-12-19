@@ -363,9 +363,9 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
     // Own-pixel accesses (ImageResourceInfo.OwnPixel): a host that orders them per pixel inside the pass (raster order
     // groups) needs no pass end between an own-pixel store and a later own-pixel load of the same image layout. The
     // Demon's Souls world runs ~200 such G-buffer decal draws a frame, each of which ended the pass before.
-    private static uint[] GBuffer(ulong address, uint width = 1920, uint baseArray = 0) =>
+    private static uint[] GBuffer(ulong address, uint width = 1920, uint baseArray = 0, uint baseLevel = 0, uint levels = 1) =>
         RegisterWords.Texture(address, GuestPixelFormat.Bits32UInt, width, 1080, type: GuestImageType.Color2DArray,
-            tile: GuestTileMode.RenderTarget, layers: 4, baseArray: baseArray);
+            tile: GuestTileMode.RenderTarget, baseLevel: baseLevel, lastLevel: levels - 1, maxMip: levels - 1, layers: 4, baseArray: baseArray);
 
     private static ShaderStageResources Decal(uint[] descriptor, bool ownPixel = true) =>
         ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Storage, read: true, written: true, descriptor, ownPixel: ownPixel);
@@ -478,6 +478,62 @@ public sealed class RenderExecutorFragmentImageReadTests : IDisposable
         _host.OrdersOwnPixelImageAccesses = true;
         StoreOwnPixel(GBuffer(FaceAddress));
         DrawWith(OwnPixelLoad(GBuffer(FaceAddress, width: 960)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    // A store that is not own-pixel and does not read keeps the pass open itself; it must still not hide inside the
+    // own-pixel span of the same bytes, or the next own-pixel load would pass over it.
+    [Fact]
+    public void AWriteOnlyStoreThatIsNotOwnPixelAfterOwnPixelOnesStillEndsThePassForAnOwnPixelLoad()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        StoreOwnPixel(GBuffer(FaceAddress));
+        DrawWith(ImageStage(ShaderStageKind.Pixel, ImageResourceClass.Storage, read: false, written: true, GBuffer(FaceAddress)));
+        AssertPassKeptOpen();
+        _host.Calls.Clear();
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    [Fact]
+    public void AnOwnPixelLoadOfAnotherMipLevelEndsThePass()
+    {
+        // Level 1 of the same bytes: the loading fragment's texel was stored by the fragment at twice its position.
+        _host.OrdersOwnPixelImageAccesses = true;
+        StoreOwnPixel(GBuffer(FaceAddress, levels: 2));
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress, baseLevel: 1, levels: 2)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    // Raster order groups order only fragments that target the same render-target array index: in a layered pass two
+    // draws on different layers may both read-modify-write one texel, unordered.
+    [Fact]
+    public void AnOwnPixelLoadInALayeredPassEndsThePass()
+    {
+        _host.OrdersOwnPixelImageAccesses = true;
+        _host.RenderPassLayers = 6;
+        StoreOwnPixel(GBuffer(FaceAddress));
+        DrawWith(OwnPixelLoad(GBuffer(FaceAddress)));
+
+        AssertReleasedBeforeTheDraw();
+    }
+
+    // Buffer stores past the range cap name no bytes, which may be an image's: every image read then overlaps.
+    [Fact]
+    public void AnImageReadAfterBufferStoresPastTheRangeCapEndsThePass()
+    {
+        for (var draw = 0; draw <= 64; draw++)
+        {
+            DrawWith(Stage(Program(ShaderStageKind.Pixel, buffers: [new BufferResourceInfo(false, true, false, false, false, 4)]),
+                buffers: [BufferDescriptor(OtherAddress + (ulong)draw * 0x10000, 4, 16)]));
+        }
+
+        Assert.DoesNotContain(_host.Calls, call => call == "end_rendering" || call == FragmentBarrier);
+        _host.Calls.Clear();
+        DrawWith(PixelStage(ImageResourceClass.Sampled, read: true, written: false, Face(OtherAddress + 64 * 0x10000)));
 
         AssertReleasedBeforeTheDraw();
     }

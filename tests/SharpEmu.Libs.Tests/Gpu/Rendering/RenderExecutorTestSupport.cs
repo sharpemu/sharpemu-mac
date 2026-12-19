@@ -440,6 +440,8 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public long RenderPassSerial { get; set; }
 
+    public uint RenderPassLayers { get; set; } = 1;
+
     public void BindPipeline(GpuBindPoint bindPoint, in PipelineHandle pipeline) => Calls.Add($"bind_pipeline {bindPoint} {pipeline.Pipeline:X}");
 
     public void Draw(uint vertexCount, uint instanceCount, uint firstVertex, uint firstInstance) =>
