@@ -39,6 +39,12 @@ public sealed partial class RenderExecutor
 
         var layout = ResolveTargetLayout(banks);
         state.Targets = layout.Targets;
+        // What the recorder keys a repeat of the previous draw's targets on (RenderRecorder.RepeatsPreviousTargets), set
+        // here for a record that is recorded skipped once its targets resolved (RenderRecorder.SkippedDrawRepeatsTargets);
+        // a draw that records sets the same values again as it completes its record.
+        record.TargetVersion = layout.TargetVersion;
+        record.ContextStamp = banks.ContextStamp;
+        record.DynamicStamp = banks.Stamp(RegisterStamp.ContextDynamic);
         for (var index = 0; index < layout.ColorCount; index++)
         {
             ref readonly var resolution = ref layout.Colors[index];
