@@ -1339,6 +1339,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
             if (other.IsGpuModified && !image.StencilPlaneStale)
             {
+                if (TracedImageAddress != 0 && image.Description.Data.Address == TracedImageAddress)
+                {
+                    Console.Error.WriteLine(
+                        $"[METAL-V2][IMAGE-TRACE] stencil left stale: other={other.Description.PixelFormat} " +
+                        $"0x{other.Description.Data.Address:X}+0x{other.Description.Data.Size:X} tile={other.Description.TileMode} " +
+                        $"depthGpu={image.IsGpuModified} serial={_owner.CurrentSerial} stack={TraceStack()}");
+                }
+
                 image.StencilPlaneStale = true;
                 _stencilPlanesLeft++;
             }
@@ -1484,6 +1492,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             context.ProfileEncoded(ProfileLabel("stencil-to-color", in image.Description));
         }
+        if (TracedImageAddress != 0 && depth.Description.Data.Address == TracedImageAddress && _tracedUploads++ < 200)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][IMAGE-TRACE] stencil-to-color into 0x{image.Description.Data.Address:X} " +
+                $"serial={_owner.CurrentSerial} stack={TraceStack()}");
+        }
+
         // The whole image is the plane's bytes, and its texture now holds them.
         image.RefreshComplete();
         image.NoteStencilCopyOf(depth);
@@ -3534,6 +3549,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         NoteUploadForTrace(image, image.DirtyCause, residentEnd - residentStart, run: false);
+        if (TracedImageAddress != 0 && description.Data.Address == TracedImageAddress && _tracedUploads++ < 200)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][IMAGE-TRACE] upload cause={image.DirtyCause} bytes=0x{residentEnd - residentStart:X} " +
+                $"hoisted={hoisted} serial={_owner.CurrentSerial} stack={TraceStack()}");
+        }
+
         if (context is { WantsEncodedLabels: true })
         {
             context.ProfileEncoded(ProfileLabel("upload", in description));
@@ -3998,6 +4020,16 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // Writebacks over that size so far, for a caller that wants to know whether its flush made one.
     internal long BigWritebacks;
 
+    // The callers of a traced image's transfer, innermost first (SHARPEMU_METAL_V2_TRACE_IMAGE_ADDR).
+    private static string TraceStack() =>
+        string.Join(" < ", new System.Diagnostics.StackTrace(2, false).GetFrames()
+            .Select(static frame => frame.GetMethod())
+            .Where(static method => method?.DeclaringType is not null)
+            .Take(10)
+            .Select(static method => $"{method!.DeclaringType!.Name}.{method.Name}"));
+
+    private int _tracedUploads;
+
     private void TraceBigWriteback(in ImageDescription description, MetalWritebackCause cause)
     {
         if (_tracedBigWritebacks.Count >= 64 || !_tracedBigWritebacks.Add((description.Data.Address, cause)))
@@ -4105,7 +4137,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             Console.Error.WriteLine(
                 $"[METAL-V2][IMAGE-TRACE] writeback cause={cause} written=0x{written:X}/0x{description.Data.Size:X} " +
-                $"tex=0x{image.Texture:X} levels={description.Resources.Levels} serial={context.SubmissionSerial}");
+                $"tex=0x{image.Texture:X} levels={description.Resources.Levels} serial={context.SubmissionSerial} " +
+                $"stencilStale={image.StencilPlaneStale} unclaimed={image.StencilPlaneUnclaimed} stack={TraceStack()}");
         }
 
         if (written < description.Data.Size)

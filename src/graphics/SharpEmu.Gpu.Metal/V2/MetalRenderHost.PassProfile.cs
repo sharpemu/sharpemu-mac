@@ -64,6 +64,8 @@ internal sealed partial class MetalRenderHost
         public int FirstSample;
         public int SampleCount;
         public List<int>? IndirectSlots;
+        // Depth/stencil use of the pass's draws, ORed (MetalDepthStencilUse); 0x80 once any draw was noted.
+        public byte DepthUse;
     }
 
     private sealed class PassSubmission
@@ -458,6 +460,22 @@ internal sealed partial class MetalRenderHost
         return encoder;
     }
 
+    private static string PassProfileDepthUse(PassRecord record) =>
+        record.DepthUse == 0
+            ? string.Empty
+            : " ds=" + ((MetalDepthStencilUse)(record.DepthUse & 0x7F) is var use && use == 0 ? "none" :
+                ((use & MetalDepthStencilUse.DepthTest) != 0 ? "T" : "") + ((use & MetalDepthStencilUse.DepthWrite) != 0 ? "W" : "") +
+                ((use & MetalDepthStencilUse.StencilTest) != 0 ? "s" : "") + ((use & MetalDepthStencilUse.StencilWrite) != 0 ? "w" : ""));
+
+    /// <summary>Notes what a draw's depth/stencil state does to the pass's depth attachment.</summary>
+    private void PassProfileNoteDepthUse(MetalDepthStencilUse use)
+    {
+        if (_ppOpen is { } record)
+        {
+            record.DepthUse |= (byte)(0x80 | (byte)use);
+        }
+    }
+
     /// <summary>One draw or dispatch encoded into the open encoder.</summary>
     private void PassProfileNoteWork(string? label, string kind)
     {
@@ -755,7 +773,7 @@ internal sealed partial class MetalRenderHost
                 $"us={microseconds:F0} gap_us={gap:F0} {stages}draws={record.Draws} tg={record.Groups} " +
                 $"ld_mb={record.LoadBytes / 1048576.0:F1} st_mb={record.StoreBytes / 1048576.0:F1} " +
                 $"end={(record.End.Length == 0 ? "?" : record.End)} a=[{record.Shape}] sh=[{shaders}] " +
-                $"after=[{after}] n_after={record.After?.Count ?? 0} joins={record.Joins}{PassProfileIndirectGroups(record)}")).Append('\n');
+                $"after=[{after}] n_after={record.After?.Count ?? 0} joins={record.Joins}{PassProfileDepthUse(record)}{PassProfileIndirectGroups(record)}")).Append('\n');
         }
 
         var span = lastEnd > firstStart && firstStart != ulong.MaxValue

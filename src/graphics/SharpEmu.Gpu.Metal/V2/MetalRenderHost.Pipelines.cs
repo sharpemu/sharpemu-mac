@@ -2177,6 +2177,52 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // What the depth/stencil state GetDepthStencilState builds for this draw does to the attachment: the same
+    // decisions, read back as flags (a compare of Always reads nothing; a write needs a non-zero mask and an op
+    // other than Keep).
+    private static MetalDepthStencilUse DepthStencilUseOf(MetalPipelineEntry entry, in DynamicDrawState state)
+    {
+        var use = MetalDepthStencilUse.None;
+        var loosenEqual = MetalV2Diagnostics.LoosenDepthEqual || MetalV2Diagnostics.LoosensEqualFor(entry.VertexHash);
+        if (entry.HasDepth && state.DepthTestEnabled && !MetalV2Diagnostics.IgnoreDepthTest &&
+            !MetalV2Diagnostics.PassesDepthFor(entry.VertexHash) && state.DepthCompare != GpuCompareOp.Always)
+        {
+            use |= MetalDepthStencilUse.DepthTest;
+        }
+
+        if (entry.HasDepth && (state.DepthWriteEnabled ||
+                (loosenEqual && state.DepthCompare == GpuCompareOp.Equal && MetalV2Diagnostics.LoosenEqualWrites)))
+        {
+            use |= MetalDepthStencilUse.DepthWrite;
+        }
+
+        var stencilEnabled = state.StencilTestEnabled && entry.HasStencil && entry.StaticParameters is not null &&
+            !MetalV2Diagnostics.IgnoreStencilTest;
+        if (stencilEnabled)
+        {
+            var (front, back) = StencilOperationsOf(entry.StaticParameters, in state);
+            if (Reads(front.Compare, state.FrontStencil.CompareMask) || Reads(back.Compare, state.BackStencil.CompareMask))
+            {
+                use |= MetalDepthStencilUse.StencilTest;
+            }
+
+            if (Writes(front, state.FrontStencil.WriteMask) || Writes(back, state.BackStencil.WriteMask))
+            {
+                use |= MetalDepthStencilUse.StencilWrite;
+            }
+        }
+
+        return use;
+
+        static bool Reads(GpuCompareOp compare, uint compareMask) =>
+            compare is not (GpuCompareOp.Always or GpuCompareOp.Never) && (compareMask & 0xFF) != 0;
+
+        static bool Writes(in StencilOperations operations, uint writeMask) =>
+            (writeMask & 0xFF) != 0 &&
+            (operations.FailOperation != GpuStencilOp.Keep || operations.PassOperation != GpuStencilOp.Keep ||
+                operations.DepthFailOperation != GpuStencilOp.Keep);
+    }
+
     private void ConfigureStencil(
         nint descriptor,
         nint selector,
@@ -2723,3 +2769,14 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 }
+
+[Flags]
+internal enum MetalDepthStencilUse : byte
+{
+    None = 0,
+    DepthTest = 1,
+    DepthWrite = 2,
+    StencilTest = 4,
+    StencilWrite = 8,
+}
+
