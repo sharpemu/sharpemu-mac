@@ -64,6 +64,20 @@ internal sealed class DispatchChain
     private readonly List<GuestSpan> _groupRead = new();
     private readonly List<GuestSpan> _groupPlainWritten = new();
     private readonly List<GuestSpan> _groupAtomic = new();
+    // The same group spans as sorted, merged sets (GuestSpanSet), so a check against a group of many dispatches is a
+    // binary search per span of this dispatch rather than a walk of every span the group holds. They answer exactly what
+    // the lists answer while no span on either side is empty (an empty span is not a byte range: the lists' test calls it
+    // overlapping a span that strictly contains its address), so a group or dispatch with one asks the lists.
+    // SHARPEMU_DISPATCH_CHAIN_SPAN_SETS=0 always asks the lists.
+    private readonly GuestSpanSet _groupWrittenSet = new();
+    private readonly GuestSpanSet _groupReadSet = new();
+    private readonly GuestSpanSet _groupPlainWrittenSet = new();
+    private readonly GuestSpanSet _groupAtomicSet = new();
+    private readonly GuestSpanSet _groupImageReadSet = new();
+    private readonly GuestSpanSet _groupImageWrittenSet = new();
+    private bool _recordHasEmptySpan;
+    // Whether the sets above hold the group (SpanSets when the group began).
+    private bool _groupSetsValid = SpanSets;
     // This dispatch's spans for the group's checks, apart from the chain's (_recordRead, _recordWritten, _recordAtomic),
     // which class an atomic binding by any atomic access rather than by atomic-only access.
     private readonly List<GuestSpan> _groupRecordTouched = new();
@@ -75,6 +89,94 @@ internal sealed class DispatchChain
     private readonly List<GuestSpan> _recordImageWritten = new();
     private bool _recordImagesUnresolved;
     private GuestSpan _recordIndirect;
+
+    internal static bool SpanSets { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_CHAIN_SPAN_SETS") != "0";
+
+    // Whether any of the group's spans meets any of this dispatch's: the set's binary search when both sides are exact
+    // byte ranges, the lists' walk otherwise. Same answer either way (GuestSpanSet).
+    private bool GroupOverlaps(List<GuestSpan> record, List<GuestSpan> group, GuestSpanSet set)
+    {
+        if (!_groupSetsValid || _recordHasEmptySpan || set.HasEmpty)
+        {
+            return Overlaps(record, group);
+        }
+
+        foreach (var span in record)
+        {
+            if (set.Overlaps(span))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool GroupOverlaps(GuestSpan span, List<GuestSpan> group, GuestSpanSet set) =>
+        !_groupSetsValid || !GuestSpanSet.IsByteRange(span) || set.HasEmpty ? Overlaps(span, group) : set.Overlaps(span);
+
+    // SHARPEMU_DISPATCH_CHAIN_LAZY_IMAGES (on unless "0"): the data spans of a dispatch's images (OverlapImageSpans) are
+    // resolved only when a marked dispatch's check reaches the images, not for every dispatch: Demon's Souls reaches them
+    // for ~5% of its dispatches. The answer is the same; only when the descriptor is decoded moves.
+    internal static bool LazyImageSpans { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_CHAIN_LAZY_IMAGES") != "0";
+
+    private readonly record struct PendingImage(ShaderProgramInfo Program, ImageResource Shape, uint[] Words, int Index, bool Read, bool Written);
+
+    // This dispatch's images not resolved yet, and the group's.
+    private readonly List<PendingImage> _recordPendingImages = new();
+    private readonly List<PendingImage> _groupPendingImages = new();
+
+    private static void ResolveImage(ShaderProgramInfo program, ImageResource shape, uint[] words, int index, bool read, bool written,
+        List<GuestSpan> readSpans, List<GuestSpan> writtenSpans, GuestSpanSet? readSet, GuestSpanSet? writtenSet, ref bool unresolved)
+    {
+        if (!RenderExecutor.TryGetImageData(program, shape, words, index, out var data))
+        {
+            unresolved = true;
+            return;
+        }
+
+        if (read)
+        {
+            readSpans.Add(data);
+            readSet?.Add(data);
+        }
+
+        if (written)
+        {
+            writtenSpans.Add(data);
+            writtenSet?.Add(data);
+        }
+    }
+
+    // Resolves the images this dispatch and the group left pending, before a check reads their spans.
+    private void ResolvePendingImages()
+    {
+        if (_recordPendingImages.Count != 0)
+        {
+            foreach (var image in _recordPendingImages)
+            {
+                ResolveImage(image.Program, image.Shape, image.Words, image.Index, image.Read, image.Written,
+                    _recordImageRead, _recordImageWritten, null, null, ref _recordImagesUnresolved);
+            }
+
+            _recordPendingImages.Clear();
+            _recordHasEmptySpan |= HasEmpty(_recordImageRead) || HasEmpty(_recordImageWritten);
+        }
+
+        if (_groupPendingImages.Count != 0)
+        {
+            foreach (var image in _groupPendingImages)
+            {
+                ResolveImage(image.Program, image.Shape, image.Words, image.Index, image.Read, image.Written,
+                    _groupImageRead, _groupImageWritten, _groupSetsValid ? _groupImageReadSet : null,
+                    _groupSetsValid ? _groupImageWrittenSet : null, ref _groupImagesUnresolved);
+            }
+
+            _groupPendingImages.Clear();
+        }
+    }
 
     /// <summary>
     /// Called after <see cref="NeedsHazardBarrier"/> for the same dispatch: whether it may still run beside the dispatches
@@ -105,21 +207,21 @@ internal sealed class DispatchChain
         {
             cause = OverlapCause.Unknown;
         }
-        else if (_recordIndirect.Size != 0 && Overlaps(_recordIndirect, _groupWritten))
+        else if (_recordIndirect.Size != 0 && GroupOverlaps(_recordIndirect, _groupWritten, _groupWrittenSet))
         {
             cause = OverlapCause.Indirect;
         }
-        else if (Overlaps(_groupRecordRead, _groupPlainWritten) || Overlaps(_groupRecordRead, _groupAtomic) ||
-                 Overlaps(_groupRecordAtomic, _groupPlainWritten))
+        else if (GroupOverlaps(_groupRecordRead, _groupPlainWritten, _groupPlainWrittenSet) || GroupOverlaps(_groupRecordRead, _groupAtomic, _groupAtomicSet) ||
+                 GroupOverlaps(_groupRecordAtomic, _groupPlainWritten, _groupPlainWrittenSet))
         {
             cause = OverlapCause.BufferReadAfterWrite;
         }
-        else if (Overlaps(_recordPlainWritten, _groupRead) || Overlaps(_recordPlainWritten, _groupAtomic) ||
-                 Overlaps(_groupRecordAtomic, _groupRead))
+        else if (GroupOverlaps(_recordPlainWritten, _groupRead, _groupReadSet) || GroupOverlaps(_recordPlainWritten, _groupAtomic, _groupAtomicSet) ||
+                 GroupOverlaps(_groupRecordAtomic, _groupRead, _groupReadSet))
         {
             cause = OverlapCause.BufferWriteAfterRead;
         }
-        else if (Overlaps(_groupRecordAtomic, _groupAtomic))
+        else if (GroupOverlaps(_groupRecordAtomic, _groupAtomic, _groupAtomicSet))
         {
             // Atomics against atomics: the GPU performs each one whole, in whatever order the two dispatches reach the
             // bytes, as the console does with the two running together (an append counter both bump). Nothing else
@@ -133,7 +235,7 @@ internal sealed class DispatchChain
                 cause = OverlapCause.BufferAtomics;
             }
         }
-        else if (Overlaps(_recordPlainWritten, _groupPlainWritten))
+        else if (GroupOverlaps(_recordPlainWritten, _groupPlainWritten, _groupPlainWrittenSet))
         {
             // Writes of the same bytes with no read of them between leave whichever lands last on the console as well:
             // nothing reads a value the order decides, so they stay beside each other (OverlapWritesApart).
@@ -149,12 +251,13 @@ internal sealed class DispatchChain
 
         if (cause == OverlapCause.None && imagesMeet)
         {
+            ResolvePendingImages();
             // Two images meet only where their data does; one whose data is not resolved meets every other. Images both
             // sides only write meet as two buffer writes do (OverlapWritesApart).
             cause = !OverlapImageSpans || _recordImagesUnresolved || _groupImagesUnresolved ? OverlapCause.ImageUnresolved
-                : Overlaps(_recordImageRead, _groupImageWritten) || Overlaps(_recordImageWritten, _groupImageRead)
+                : GroupOverlaps(_recordImageRead, _groupImageWritten, _groupImageWrittenSet) || GroupOverlaps(_recordImageWritten, _groupImageRead, _groupImageReadSet)
                     ? OverlapCause.Image
-                : Overlaps(_recordImageWritten, _groupImageWritten) && !OverlapWritesApart ? OverlapCause.ImageWriteAfterWrite
+                : GroupOverlaps(_recordImageWritten, _groupImageWritten, _groupImageWrittenSet) && !OverlapWritesApart ? OverlapCause.ImageWriteAfterWrite
                 : OverlapCause.None;
             if (cause == OverlapCause.None)
             {
@@ -210,6 +313,14 @@ internal sealed class DispatchChain
         _groupImageRead.Clear();
         _groupImageWritten.Clear();
         _groupImagesUnresolved = false;
+        _groupPendingImages.Clear();
+        _groupWrittenSet.Clear();
+        _groupReadSet.Clear();
+        _groupPlainWrittenSet.Clear();
+        _groupAtomicSet.Clear();
+        _groupImageReadSet.Clear();
+        _groupImageWrittenSet.Clear();
+        _groupSetsValid = SpanSets;
     }
 
     private void AddToGroup()
@@ -225,6 +336,16 @@ internal sealed class DispatchChain
         _groupImageRead.AddRange(_recordImageRead);
         _groupImageWritten.AddRange(_recordImageWritten);
         _groupImagesUnresolved |= _recordImagesUnresolved;
+        _groupPendingImages.AddRange(_recordPendingImages);
+        if (_groupSetsValid)
+        {
+            _groupWrittenSet.AddRange(_groupRecordWritten);
+            _groupReadSet.AddRange(_groupRecordRead);
+            _groupPlainWrittenSet.AddRange(_recordPlainWritten);
+            _groupAtomicSet.AddRange(_groupRecordAtomic);
+            _groupImageReadSet.AddRange(_recordImageRead);
+            _groupImageWrittenSet.AddRange(_recordImageWritten);
+        }
     }
 
     public bool NeedsHazardBarrier(ResolvedDispatch record, in ShaderStageResources stage, long promotions)
@@ -329,8 +450,10 @@ internal sealed class DispatchChain
         _recordImageRead.Clear();
         _recordImageWritten.Clear();
         _recordImagesUnresolved = false;
+        _recordPendingImages.Clear();
         _recordIndirect = default;
         _recordProgram = 0;
+        _recordHasEmptySpan = false;
         if (stage.Program is not { } program)
         {
             _recordConservative = true;
@@ -444,24 +567,24 @@ internal sealed class DispatchChain
                 continue;
             }
 
-            if (shapes is not null && index < shapes.Count &&
-                RenderExecutor.TryGetImageData(program, shapes[index], words, index, out var data))
-            {
-                // An image the shader only stores to is not read (ImageResource.Read: loads, samples and atomics).
-                if (!written || shapes[index].Read || shapes[index].Atomic)
-                {
-                    _recordImageRead.Add(data);
-                }
-
-                if (written)
-                {
-                    _recordImageWritten.Add(data);
-                }
-            }
-            else
+            if (shapes is null || index >= shapes.Count)
             {
                 _recordImagesUnresolved = true;
+                continue;
             }
+
+            var shape = shapes[index];
+            // An image the shader only stores to is not read (ImageResource.Read: loads, samples and atomics).
+            var read = !written || shape.Read || shape.Atomic;
+            if (LazyImageSpans)
+            {
+                // Resolved only if a check needs it (ResolvePendingImages); the words are the snapshot's, so kept as a copy.
+                _recordPendingImages.Add(new PendingImage(program, shape, words.ToArray(), index, read, written));
+                continue;
+            }
+
+            ResolveImage(program, shape, words, index, read, written, _recordImageRead, _recordImageWritten, null, null,
+                ref _recordImagesUnresolved);
         }
 
         // Device-address ranges always count as reads; written ones as writes too.
@@ -497,6 +620,22 @@ internal sealed class DispatchChain
             _groupRecordTouched.Add(_recordIndirect);
             _groupRecordRead.Add(_recordIndirect);
         }
+
+        _recordHasEmptySpan = HasEmpty(_groupRecordRead) || HasEmpty(_groupRecordWritten) || HasEmpty(_recordPlainWritten) ||
+            HasEmpty(_groupRecordAtomic) || HasEmpty(_recordImageRead) || HasEmpty(_recordImageWritten);
+    }
+
+    private static bool HasEmpty(List<GuestSpan> spans)
+    {
+        foreach (var span in spans)
+        {
+            if (!GuestSpanSet.IsByteRange(span))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // Adds the spans, widening an overlapping or adjacent one instead of growing the list, so a long run of dispatches
@@ -552,6 +691,123 @@ internal sealed class DispatchChain
         }
 
         return false;
+    }
+}
+
+/// <summary>
+/// Byte ranges kept sorted and merged (overlapping or touching spans become one), for overlap queries by binary search.
+/// For spans of at least one byte, <see cref="Overlaps"/> answers exactly what a walk of every span added would answer
+/// with the strict test <c>a.Address &lt; b.End &amp;&amp; b.Address &lt; a.End</c>: both are whether the query shares a byte
+/// with the union of the spans, and merging keeps the union. An empty span has no bytes but meets that test against a
+/// span that strictly contains its address, which a merged set cannot answer, so the set only notes that one was added
+/// (<see cref="HasEmpty"/>) and the caller asks the walk instead; an empty query is the caller's to refuse too. A span
+/// whose end wraps past the top of the address space is treated as empty (<see cref="IsByteRange"/>).
+/// </summary>
+internal sealed class GuestSpanSet
+{
+    // Sorted by address; disjoint and not touching, so the ends are sorted too.
+    private readonly List<GuestSpan> _spans = new();
+
+    public bool HasEmpty { get; private set; }
+
+    public int Count => _spans.Count;
+
+    public void Clear()
+    {
+        _spans.Clear();
+        HasEmpty = false;
+    }
+
+    public void AddRange(List<GuestSpan> spans)
+    {
+        foreach (var span in spans)
+        {
+            Add(span);
+        }
+    }
+
+    /// <summary>A span of at least one byte whose end does not wrap: the only kind the set holds or answers for.</summary>
+    public static bool IsByteRange(GuestSpan span) => span.Size != 0 && span.End > span.Address;
+
+    public void Add(GuestSpan span)
+    {
+        if (!IsByteRange(span))
+        {
+            HasEmpty = true;
+            return;
+        }
+
+        // The first span that ends at or after this one's start: it and those after it that start at or before this
+        // one's end merge with it.
+        var first = FirstEndingAtOrAfter(span.Address);
+        var address = span.Address;
+        var end = span.End;
+        var last = first;
+        while (last < _spans.Count && _spans[last].Address <= end)
+        {
+            address = Math.Min(address, _spans[last].Address);
+            end = Math.Max(end, _spans[last].End);
+            last++;
+        }
+
+        var merged = new GuestSpan(address, end - address);
+        if (last == first)
+        {
+            _spans.Insert(first, merged);
+            return;
+        }
+
+        _spans[first] = merged;
+        if (last - first > 1)
+        {
+            _spans.RemoveRange(first + 1, last - first - 1);
+        }
+    }
+
+    /// <summary>Whether a span of at least one byte shares a byte with the set.</summary>
+    public bool Overlaps(GuestSpan span)
+    {
+        // The first span that ends after this one's start is the only one that can meet it first.
+        var index = FirstEndingAfter(span.Address);
+        return index < _spans.Count && _spans[index].Address < span.End;
+    }
+
+    private int FirstEndingAtOrAfter(ulong address)
+    {
+        int low = 0, high = _spans.Count;
+        while (low < high)
+        {
+            var middle = (low + high) >>> 1;
+            if (_spans[middle].End < address)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low;
+    }
+
+    private int FirstEndingAfter(ulong address)
+    {
+        int low = 0, high = _spans.Count;
+        while (low < high)
+        {
+            var middle = (low + high) >>> 1;
+            if (_spans[middle].End <= address)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low;
     }
 }
 
