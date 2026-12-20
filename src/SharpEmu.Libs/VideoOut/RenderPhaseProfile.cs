@@ -234,6 +234,8 @@ public static class RenderPhaseProfile
         DispatchPipeline,
         CommandPacketHandler,
         CommandSpaceWait,
+        // A draw encoded again from the previous draw's template (DrawRepeat), checks included.
+        DrawRepeat,
         Count,
     }
 

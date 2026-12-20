@@ -392,6 +392,32 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     // The job of the draw the render thread runs now; set around each deferred draw.
     public Job? Current { get; set; }
 
+    // A draw that took no resolution (DrawRepeat: it repeated the draw before it) gives its job up where it runs, in
+    // stream order: a resolved job's assumptions go back to the pool; one still queued resolves and is never read.
+    public void Drop(Job? job)
+    {
+        if (job is null)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(Current, job))
+        {
+            Current = null;
+        }
+
+        Interlocked.Increment(ref _droppedCount);
+        if (job.State == 1)
+        {
+            ReleaseAssumptions(job);
+        }
+    }
+
+    private long _droppedCount;
+
+    // Jobs given up by draws that took no resolution (Drop), since the last call.
+    public long TakeDroppedCount() => Interlocked.Exchange(ref _droppedCount, 0);
+
     public long Submitted { get; private set; }
 
     // What became of the jobs since the last TakeCounters: resolved, abandoned (the resolution threw),

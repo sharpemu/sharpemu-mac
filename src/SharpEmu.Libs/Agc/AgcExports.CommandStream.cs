@@ -452,6 +452,7 @@ public static partial class AgcExports
                 }
                 else
                 {
+                    owner._sinkRecords++;
                     owner._recorder!.Record(record);
                 }
             }
@@ -460,6 +461,7 @@ public static partial class AgcExports
             {
                 if (!owner.Producing)
                 {
+                    owner._sinkRecords++;
                     owner._recorder!.Record(record);
                     return;
                 }
@@ -521,6 +523,15 @@ public static partial class AgcExports
                     return;
                 case PendingDraw draw:
                 {
+                    RepeatVerification? repeatVerification = null;
+                    if (DrawRepeat.Mode != DrawRepeat.RepeatMode.Off && _recorder is not null &&
+                        TryRepeatPendingDraw(draw, out repeatVerification))
+                    {
+                        return;
+                    }
+
+                    var recordsBefore = _sinkRecords;
+                    var armsBefore = _recorder?.RepeatArms ?? 0;
                     using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DeferredDrawTranslation);
                     var executing = _executing;
                     _executing = draw.State;
@@ -544,6 +555,11 @@ public static partial class AgcExports
                         {
                             _parallel.Current = null;
                         }
+                    }
+
+                    if (DrawRepeat.Mode != DrawRepeat.RepeatMode.Off && _recorder is not null)
+                    {
+                        NoteRepeatedDrawRan(draw, recordsBefore, armsBefore, repeatVerification);
                     }
 
                     return;
