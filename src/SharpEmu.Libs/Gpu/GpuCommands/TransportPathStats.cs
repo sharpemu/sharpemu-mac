@@ -202,11 +202,11 @@ public static class TransportPathStats
         var phases = new StringBuilder();
         for (var phase = 0; phase < PhaseCounts.Length; phase++)
         {
-            var count = Take(ref PhaseCounts[phase], ref PhaseCountsReported[phase]);
-            var ticks = Take(ref PhaseTicks[phase], ref PhaseTicksReported[phase]);
-            if (count != 0)
+            var phaseCount = Take(ref PhaseCounts[phase], ref PhaseCountsReported[phase]);
+            var phaseTicks = Take(ref PhaseTicks[phase], ref PhaseTicksReported[phase]);
+            if (phaseCount != 0)
             {
-                phases.Append(c, $"{(MappingPhase)phase}:{count}/{ticks * 1e3 / Stopwatch.Frequency:F1}ms,");
+                phases.Append(c, $"{(MappingPhase)phase}:{phaseCount}/{phaseTicks * 1e3 / Stopwatch.Frequency:F1}ms,");
             }
         }
 
