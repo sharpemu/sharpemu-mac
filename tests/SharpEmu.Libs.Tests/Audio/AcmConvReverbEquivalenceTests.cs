@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using SharpEmu.HLE;
 using SharpEmu.Libs.Acm;
 using Xunit;
 using Xunit.Abstractions;
@@ -270,16 +271,33 @@ public sealed class AcmConvReverbEquivalenceTests
         var nonFiniteInput = random.Next(6) == 0;
         var reference = new AcmReverbJob(seed, blockSize, partitions, channels, format, outputs, outputGains);
         var optimised = new AcmReverbJob(seed, blockSize, partitions, channels, format, outputs, outputGains);
+        var cached = new AcmReverbJob(seed, blockSize, partitions, channels, format, outputs, outputGains);
+        var cache = new AcmSpectrumCache();
         Assert.Equal(reference.Memory.Storage, optimised.Memory.Storage);
-        for (var block = 0; block < partitions + 3; block++)
+        for (var block = 0; block < (2 * partitions) + 3; block++)
         {
-            reference.NextInput(nonFiniteInput);
-            optimised.NextInput(nonFiniteInput);
+            // Silence now and then, so whole rings of zero partitions build up and the cached job skips them.
+            var silent = random.Next(3) == 0;
+            reference.NextInput(nonFiniteInput, silent);
+            optimised.NextInput(nonFiniteInput, silent);
+            cached.NextInput(nonFiniteInput, silent);
+            if (random.Next(4) == 0)
+            {
+                // The title rewrites a filter or a ring between blocks: the cache must see it.
+                var (spectrum, value, sample) = (random.Next(64), random.Next(1 << 20), (float)random.NextDouble() - 0.5f);
+                reference.Poke(spectrum, value, sample);
+                optimised.Poke(spectrum, value, sample);
+                cached.Poke(spectrum, value, sample);
+            }
+
             var expected = reference.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false));
-            var actual = optimised.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true));
+            var actual = optimised.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache: null));
+            var actualCached = cached.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache));
             Assert.Equal(0, expected);
             Assert.Equal(expected, actual);
+            Assert.Equal(expected, actualCached);
             AssertSameMemory(reference.Memory, optimised.Memory, $"seed {seed}, block {block}");
+            AssertSameMemory(reference.Memory, cached.Memory, $"seed {seed}, block {block}, cached");
         }
     }
 
@@ -357,6 +375,85 @@ public sealed class AcmConvReverbEquivalenceTests
     }
 
     /// <summary>
+    /// A long ring fed silence fills with zero partitions, which the cached job skips; a filter and a ring rewritten
+    /// by the title are read again. Every block must still be the reference bit for bit, with in-place compares, with
+    /// memory that cannot compare (every call reads), and with a cache too small to keep anything.
+    /// </summary>
+    [Theory]
+    [InlineData(AcmConvolution.FormatHalf, true, AcmSpectrumCache.DefaultBudgetBytes)]
+    [InlineData(AcmConvolution.FormatFloat, true, AcmSpectrumCache.DefaultBudgetBytes)]
+    [InlineData(AcmConvolution.FormatHalf, false, AcmSpectrumCache.DefaultBudgetBytes)]
+    [InlineData(AcmConvolution.FormatHalf, true, 1L)]
+    public void SharedInput_CachedJobMatchesTheReferenceThroughSilenceAndRewrites(uint format, bool compare, long budget)
+    {
+        var outputs = new[]
+        {
+            new AcmReverbOutputSpec(2, 24, format, 0.5f, GainTable: true, PartitionSizes: true),
+            new AcmReverbOutputSpec(1, 32, format ^ 1, 1f),
+        };
+        var reference = new AcmReverbJob(11, 64, 32, 1, format, outputs);
+        var cached = new AcmReverbJob(11, 64, 32, 1, format, outputs);
+        cached.Memory.SupportsCompare = compare;
+        var cache = new AcmSpectrumCache(budget);
+        var random = new System.Random(5);
+        for (var block = 0; block < 120; block++)
+        {
+            // Loud, then a long silence (the ring empties), then loud again.
+            var silent = block is >= 20 and < 90;
+            reference.NextInput(silent: silent);
+            cached.NextInput(silent: silent);
+            if (block % 17 == 16)
+            {
+                var (spectrum, value, sample) = (random.Next(64), random.Next(1 << 20), (float)random.NextDouble());
+                reference.Poke(spectrum, value, sample);
+                cached.Poke(spectrum, value, sample);
+            }
+
+            Assert.Equal(0, reference.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false)));
+            Assert.Equal(0, cached.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache)));
+            AssertSameMemory(reference.Memory, cached.Memory, $"block {block}");
+        }
+
+        Assert.Equal(compare, cached.Memory.Compares > 0);
+        Assert.True(cache.ZeroPartitionsSkipped > 0, "no zero partition was skipped");
+        Assert.True(cache.Bytes <= Math.Max(budget, 8L * 1024 * 1024), $"cache holds {cache.Bytes} bytes");
+    }
+
+    [Fact]
+    public void CanSkipZeroHistory_RefusesANegativeZeroAccumulatorAndAnOverflowingScale()
+    {
+        var accumulator = new float[16];
+        bool? known = false;
+        Assert.True(AcmExports.CanSkipZeroHistory(1f, 4f, accumulator, ref known));
+
+        // -0 + (+0) is +0, so a skip would keep a sign the mix clears.
+        accumulator[5] = -0f;
+        known = null;
+        Assert.False(AcmExports.CanSkipZeroHistory(1f, 4f, accumulator, ref known));
+        Assert.True(known);
+
+        // gain * h may overflow to infinity, and 0 * infinity is NaN.
+        accumulator[5] = 0f;
+        known = null;
+        Assert.False(AcmExports.CanSkipZeroHistory(float.MaxValue, 4f, accumulator, ref known));
+        Assert.False(AcmExports.CanSkipZeroHistory(2f, float.MaxValue, accumulator, ref known));
+        Assert.True(AcmExports.CanSkipZeroHistory(1e19f, 1e18f, accumulator, ref known));
+    }
+
+    [Fact]
+    public void SpectrumFacts_AreExact()
+    {
+        Assert.True(AcmConvolution.IsZero([0f, -0f, 0f, 0f, -0f, 0f, 0f, 0f, -0f]));
+        Assert.False(AcmConvolution.IsZero([0f, -0f, 0f, 0f, -0f, 0f, 0f, 0f, float.Epsilon]));
+        Assert.False(AcmConvolution.IsZero([0f, 1e-30f, 0f]));
+        Assert.True(AcmConvolution.ContainsNegativeZero([0f, 1f, 2f, 3f, 4f, 5f, 6f, 7f, -0f]));
+        Assert.False(AcmConvolution.ContainsNegativeZero([0f, 1f, -2f, 3f, 4f, 5f, 6f, 7f, 0f]));
+        Assert.Equal(9f, AcmConvolution.MaxMagnitude([1f, -2f, 3f, -9f, 4f, 0f, -0f, 8f, 2f]));
+        Assert.Equal(11f, AcmConvolution.MaxMagnitude([1f, -2f, 3f, -9f, 4f, 0f, -0f, 8f, -11f]));
+        Assert.Equal(0f, AcmConvolution.MaxMagnitude([-0f, 0f]));
+    }
+
+    /// <summary>
     /// Milliseconds per call of the reference and the optimised job at the job shapes Demon's Souls runs. Skipped
     /// (passes) unless SHARPEMU_ACM_BENCH=1; run it in the x64 process to measure what the game pays under Rosetta 2.
     /// </summary>
@@ -373,15 +470,17 @@ public sealed class AcmConvReverbEquivalenceTests
             $"vector256={Vector256.IsHardwareAccelerated}");
         foreach (var shape in AcmReverbBenchShapes.All)
         {
-            var reference = Measure(shape, fast: false);
-            var optimised = Measure(shape, fast: true);
+            var reference = Measure(shape, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false));
+            var optimised = Measure(shape, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache: null));
+            var cache = new AcmSpectrumCache();
+            var cached = Measure(shape, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache));
             _output.WriteLine(
                 $"{shape.Name}: reference {reference:F3} ms/call, optimised {optimised:F3} ms/call, " +
-                $"{reference / optimised:F1}x");
+                $"cached {cached:F3} ms/call; {reference / optimised:F1}x, cache {optimised / cached:F2}x");
         }
     }
 
-    private static double Measure(AcmReverbBenchShape shape, bool fast)
+    private static double Measure(AcmReverbBenchShape shape, Func<CpuContext, int> export)
     {
         var job = new AcmReverbJob(1, shape.BlockSize, shape.Partitions, shape.Channels, shape.Format, shape.Outputs);
         var elapsed = 0.0;
@@ -391,7 +490,7 @@ public sealed class AcmConvReverbEquivalenceTests
         while (total.Elapsed.TotalSeconds < 0.75)
         {
             job.NextInput();
-            Assert.Equal(0, job.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast)));
+            Assert.Equal(0, job.Run(export));
         }
 
         total.Restart();
@@ -399,7 +498,7 @@ public sealed class AcmConvReverbEquivalenceTests
         {
             job.NextInput();
             var start = Stopwatch.GetTimestamp();
-            job.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast));
+            job.Run(export);
             elapsed += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             calls++;
         }

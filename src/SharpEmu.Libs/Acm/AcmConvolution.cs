@@ -92,6 +92,100 @@ internal static class AcmConvolution
         return false;
     }
 
+    /// <summary>Whether every value is a zero of either sign.</summary>
+    internal static bool IsZero(ReadOnlySpan<float> values) =>
+        !AnyNonZeroBits(MemoryMarshal.Cast<float, uint>(values), 0x7FFF_FFFFu);
+
+    /// <summary>Whether any value is -0 (only the sign bit set).</summary>
+    internal static bool ContainsNegativeZero(ReadOnlySpan<float> values)
+    {
+        var bits = MemoryMarshal.Cast<float, uint>(values);
+        ref var start = ref MemoryMarshal.GetReference(bits);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var negativeZero = Vector128.Create(0x8000_0000u);
+            for (; index <= bits.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                if (Vector128.EqualsAny(Vector128.LoadUnsafe(ref start, (nuint)index), negativeZero))
+                {
+                    return true;
+                }
+            }
+        }
+
+        for (; index < bits.Length; index++)
+        {
+            if (Unsafe.Add(ref start, index) == 0x8000_0000u)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The largest magnitude among finite values (NaN lanes are ignored by the caller's finite check).</summary>
+    internal static float MaxMagnitude(ReadOnlySpan<float> values)
+    {
+        var bits = MemoryMarshal.Cast<float, uint>(values);
+        ref var start = ref MemoryMarshal.GetReference(bits);
+        var index = 0;
+        // A finite magnitude orders like its bit pattern, so the largest one is an integer maximum.
+        var largest = 0u;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var mask = Vector128.Create(0x7FFF_FFFFu);
+            var lanes = Vector128<uint>.Zero;
+            for (; index <= bits.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                lanes = Vector128.Max(lanes, Vector128.LoadUnsafe(ref start, (nuint)index) & mask);
+            }
+
+            for (var lane = 0; lane < Vector128<uint>.Count; lane++)
+            {
+                largest = Math.Max(largest, lanes.GetElement(lane));
+            }
+        }
+
+        for (; index < bits.Length; index++)
+        {
+            largest = Math.Max(largest, Unsafe.Add(ref start, index) & 0x7FFF_FFFFu);
+        }
+
+        return BitConverter.UInt32BitsToSingle(largest);
+    }
+
+    private static bool AnyNonZeroBits(ReadOnlySpan<uint> values, uint mask)
+    {
+        ref var start = ref MemoryMarshal.GetReference(values);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var masks = Vector128.Create(mask);
+            var any = Vector128<uint>.Zero;
+            for (; index <= values.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                any |= Vector128.LoadUnsafe(ref start, (nuint)index) & masks;
+            }
+
+            if (any != Vector128<uint>.Zero)
+            {
+                return true;
+            }
+        }
+
+        for (; index < values.Length; index++)
+        {
+            if ((Unsafe.Add(ref start, index) & mask) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Transforms a block of N samples into its N stored bins.</summary>
     internal static void ForwardBlock(ReadOnlySpan<float> block, Span<float> real, Span<float> imaginary)
     {
