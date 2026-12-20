@@ -115,4 +115,31 @@ public sealed class GuestDisplayResolutionTests
             VideoOutExports.DisplayBufferVerdict(3840, 2160, hd, queried: true));
         Assert.Contains("exceeds", VideoOutExports.DisplayBufferVerdict(1920, 1200, hd, queried: true));
     }
+
+    [Theory]
+    [InlineData("auto", GuestDisplayResolution.Auto)]
+    [InlineData(" 720p ", GuestDisplayResolution.Hd720)]
+    [InlineData("1080P", GuestDisplayResolution.Hd)]
+    [InlineData("1440p", GuestDisplayResolution.Qhd)]
+    [InlineData("4k", GuestDisplayResolution.Uhd)]
+    public void TheNamedModesParse(string value, GuestDisplayResolution expected)
+    {
+        Assert.True(GuestDisplayResolutionNames.TryParse(value, out var resolution));
+        Assert.Equal(expected, resolution);
+    }
+
+    /// <summary>540p is no video-out mode: it was dropped without a word and the run got 1080p. It is refused, and
+    /// the refusal names the variable and the modes there are.</summary>
+    [Theory]
+    [InlineData("540p")]
+    [InlineData("960x540")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void AnythingElseIsRefusedLoudly(string? value)
+    {
+        Assert.False(GuestDisplayResolutionNames.TryParse(value, out _));
+        var refusal = GuestDisplayResolutionNames.Refusal(value ?? "");
+        Assert.StartsWith("[LOADER][WARN] SHARPEMU_DISPLAY_RESOLUTION=", refusal);
+        Assert.Contains("720p, 1080p, 1440p or 2160p", refusal);
+    }
 }
