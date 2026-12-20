@@ -55,6 +55,30 @@ public enum GuestDisplayResolution
     Auto,
 }
 
+/// <summary>The names <c>SHARPEMU_DISPLAY_RESOLUTION</c> and the launcher settings take for a <see cref="GuestDisplayResolution"/>.</summary>
+public static class GuestDisplayResolutionNames
+{
+    public static bool TryParse(string? value, out GuestDisplayResolution resolution)
+    {
+        resolution = (value ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "auto" => GuestDisplayResolution.Auto,
+            "720p" or "720" or "hd720" or "1280x720" => GuestDisplayResolution.Hd720,
+            "1080p" or "1080" or "fhd" or "hd" or "1920x1080" => GuestDisplayResolution.Hd,
+            "1440p" or "1440" or "qhd" or "2560x1440" => GuestDisplayResolution.Qhd,
+            "2160p" or "2160" or "4k" or "uhd" or "3840x2160" => GuestDisplayResolution.Uhd,
+            _ => (GuestDisplayResolution)(-1),
+        };
+        return Enum.IsDefined(resolution);
+    }
+
+    /// <summary>The warning for a <c>SHARPEMU_DISPLAY_RESOLUTION</c> value that names no video-out mode (it used to be
+    /// dropped without a word, so a run asked for a size it never got).</summary>
+    public static string Refusal(string value) =>
+        $"[LOADER][WARN] SHARPEMU_DISPLAY_RESOLUTION={value} ignored: expected auto, 720p, 1080p, 1440p or 2160p " +
+        "(video out has no other mode); the launcher's display resolution is used.";
+}
+
 public enum PerformanceOverlayCorner
 {
     TopLeft,
