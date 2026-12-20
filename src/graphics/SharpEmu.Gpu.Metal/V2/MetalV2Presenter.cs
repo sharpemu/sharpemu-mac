@@ -57,6 +57,7 @@ internal static partial class MetalV2Presenter
     private static nint _presentPipeline;
     private static nint _presentLinearPipeline;
     private static nint _presentSampler;
+    private static MetalPresentUpscaler? _upscaler;
     private static double _drawableWidth;
     private static double _drawableHeight;
     private static bool _closed;
@@ -649,7 +650,11 @@ internal static partial class MetalV2Presenter
                     return;
                 }
 
-                _presentSampler =CreateLinearSampler(_device);
+                _presentSampler = CreateLinearSampler(_device);
+                _upscaler = new MetalPresentUpscaler(_device, MetalPresentUpscaler.EnabledByEnvironment);
+                Console.Error.WriteLine(
+                    $"[METAL-PRESENT][INFO] Output scaling: {(_upscaler.Enabled ? "MetalFX spatial" : "bilinear")} " +
+                    $"for frames smaller than their place in the window ({MetalPresentUpscaler.EnvironmentVariable}).");
                 InitializeHdrOutput(window);
                 SyncDrawableSize();
                 // The system menu and screenshots read frames back and pause on a still frame through this presenter.
@@ -678,6 +683,8 @@ internal static partial class MetalV2Presenter
             ReleaseSystemUiResources();
             ReleasePerfOverlayResources();
             ReleaseOverlayLayerResources();
+            _upscaler?.Dispose();
+            _upscaler = null;
             Volatile.Write(ref _hostWindow, null);
             _metalLayer = 0;
             lock (_gate)
@@ -865,6 +872,12 @@ internal static partial class MetalV2Presenter
                     return;
                 }
 
+                // A guest frame smaller than its place in the window is scaled by MetalFX first (outside any encoder)
+                // and drawn 1:1; the capture below draws the same scaled frame.
+                var guestFrame = presented != 0 && !movie && texture == presented;
+                var drawn = guestFrame && width != 0 && height != 0
+                    ? ScaleForPresent(commandBuffer, texture, width, height, presentedSequence)
+                    : new ScaledFrame(texture, width, height, 0);
                 var pass = CreateClearPass(drawableTexture);
                 var encoder = MetalNative.Send(
                     commandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
@@ -876,7 +889,8 @@ internal static partial class MetalV2Presenter
 
                 if (texture != 0 && width != 0 && height != 0)
                 {
-                    EncodePresent(encoder, texture, width, height, !movie && presented != 0 && presentedHdr);
+                    EncodePresent(encoder, drawn.Texture, drawn.Width, drawn.Height, !movie && presented != 0 && presentedHdr,
+                        sourceFormat: drawn.SourceFormat);
                 }
 
                 EncodeOverlayLayers(encoder);
@@ -885,8 +899,8 @@ internal static partial class MetalV2Presenter
                 if (captureWanted || probeWanted)
                 {
                     // The same frame without the overlays, after the drawable's pass and before the commit below.
-                    StartFrameReadback(commandBuffer, texture, width, height, !movie && presented != 0 && presentedHdr,
-                        fill: false, probeWanted ? probeSequence : 0, forRequests: captureWanted);
+                    StartFrameReadback(commandBuffer, drawn.Texture, drawn.Width, drawn.Height, !movie && presented != 0 && presentedHdr,
+                        fill: false, probeWanted ? probeSequence : 0, forRequests: captureWanted, sourceFormat: drawn.SourceFormat);
                 }
 
                 MetalNative.SendVoid(commandBuffer, MetalNative.Selector("presentDrawable:"), drawable);
@@ -1250,8 +1264,11 @@ internal static partial class MetalV2Presenter
 
     // sdrTarget: the target is a BGRA8 capture texture, whatever the layer is (the HDR pipeline writes extended-range
     // floats). fill: stretch over the whole target, as a paused frame (already composed at a drawable's size) is.
+    // sourceFormat: the guest frame's own format when texture is its MetalFX-scaled copy (0: the texture's format), so
+    // the pass that would have drawn the frame draws the copy.
     private static void EncodePresent(
-        nint encoder, nint texture, uint frameWidth, uint frameHeight, bool isHdr, bool sdrTarget = false, bool fill = false)
+        nint encoder, nint texture, uint frameWidth, uint frameHeight, bool isHdr, bool sdrTarget = false, bool fill = false,
+        ulong sourceFormat = 0)
     {
         if (_layerHdrActive && !sdrTarget)
         {
@@ -1261,7 +1278,7 @@ internal static partial class MetalV2Presenter
         {
             // Linear float flips hold scRGB light, which a BGRA8 drawable shows as an
             // sRGB-encoded frame only after the encode, as the Vulkan presenter does.
-            var format = (ulong)MetalNative.Send(texture, MetalNative.Selector("pixelFormat"));
+            var format = sourceFormat != 0 ? sourceFormat : (ulong)MetalNative.Send(texture, MetalNative.Selector("pixelFormat"));
             var pipeline = NeedsLinearEncode(format, _layerHdrActive) ? _presentLinearPipeline : _presentPipeline;
             MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), pipeline);
         }
@@ -1394,6 +1411,28 @@ internal static partial class MetalV2Presenter
         }
     }
 
+    /// <summary>The texture a guest frame is drawn from: the frame itself (<see cref="SourceFormat"/> 0) or its
+    /// MetalFX-scaled copy at the viewport's size, with the frame's own format.</summary>
+    private readonly record struct ScaledFrame(nint Texture, uint Width, uint Height, ulong SourceFormat);
+
+    // Window thread: the guest frame scaled to its place in the drawable when MetalFX output scaling applies.
+    private static ScaledFrame ScaleForPresent(nint commandBuffer, nint texture, uint width, uint height, long sequence)
+    {
+        var upscaler = _upscaler;
+        if (upscaler is null)
+        {
+            return new ScaledFrame(texture, width, height, 0);
+        }
+
+        var target = MetalPresentUpscaler.TargetSize(
+            PresentViewportFor(width, height, fill: false), width, height, _videoOptions.ScalingMode);
+        var format = (ulong)MetalNative.Send(texture, MetalNative.Selector("pixelFormat"));
+        var scaled = upscaler.Scale(commandBuffer, texture, width, height, format, sequence, target);
+        return scaled != 0 && target is { } size
+            ? new ScaledFrame(scaled, size.Width, size.Height, format)
+            : new ScaledFrame(texture, width, height, 0);
+    }
+
     private static nint CreateLinearSampler(nint device)
     {
         var descriptor = MetalNative.Send(
@@ -1447,6 +1486,7 @@ internal static partial class MetalV2Presenter
             $"flip_attempts={flips.Attempts} flip_no_buffer={flips.WithoutBuffer} " +
             $"flip_discarded={flips.Discarded} flip_published={flips.Published} " +
             $"flip_refreshed={flips.Refreshed} {DescribeGpuMemory()} {SharpEmu.Libs.VideoOut.GuestFramePacer.TakeReport()}" +
+            (_upscaler is { } upscaler ? " " + upscaler.Report() : "") +
             (MetalV2Diagnostics.FlipCopies ? " " + MetalFlipCopyPool.TakeReport() : ""));
     }
 
