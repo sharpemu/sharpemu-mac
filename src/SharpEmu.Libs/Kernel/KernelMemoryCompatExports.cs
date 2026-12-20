@@ -4279,8 +4279,9 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelMunmap(CpuContext ctx)
     {
-        var address = ctx[CpuRegister.Rdi];
         var length = ctx[CpuRegister.Rsi];
+        // The range the unmap applies to: a request inside the host's blocked hole is moved as UnmapMemoryCore moves it.
+        var address = GuestVaHole.TranslateRange(ctx[CpuRegister.Rdi], length);
         // A range that no GPU-registered span or lazy aperture reaches holds nothing the GPU worker must drop first.
         return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
             ? direct
@@ -7033,7 +7034,18 @@ public static partial class KernelMemoryCompatExports
                 $"us={ticks * 1e6 / System.Diagnostics.Stopwatch.Frequency:F0}{detail}");
     }
 
-    // Only map operations, each placing memory where the GPU has never looked.
+    /// <summary>
+    /// SHARPEMU_BATCH_MAP_DIRECT=0 restores the narrow rule: a batch runs on the guest thread only when every entry
+    /// maps memory where the GPU has never looked; any protect or unmap entry sent the whole batch through the GPU
+    /// worker (a worker park and two calls in the split), though the same calls made one by one never do.
+    /// </summary>
+    internal static readonly bool BatchMapDirectLikeStandalone =
+        Environment.GetEnvironmentVariable("SHARPEMU_BATCH_MAP_DIRECT") != "0";
+
+    // Every entry is one its standalone call would run on the guest thread: a map where the GPU has never looked
+    // (sceKernelMapDirectMemory / sceKernelMapFlexibleMemory), a protection change (sceKernelMprotect and
+    // sceKernelMtypeprotect never go through the GPU worker: the GPU side keeps its own view read-write and the page
+    // guard folds the new protection in), or an unmap no GPU-registered span or lazy range reaches (sceKernelMunmap).
     private static bool BatchOnlyAddsOutsideGpuMemory(CpuContext ctx, int flags)
     {
         var entriesAddress = ctx[CpuRegister.Rdi];
@@ -7043,9 +7055,18 @@ public static partial class KernelMemoryCompatExports
         for (var index = 0; index < entryCount; index++)
         {
             var entryAddress = entriesAddress + (ulong)(index * OrbisKernelBatchMapEntrySize);
-            if (!TryReadBatchMapEntry(ctx, entryAddress, out var entry) ||
-                entry.Operation is not (OrbisKernelMapOpMapDirect or OrbisKernelMapOpMapFlexible) ||
-                !IsNewMappingOutsideGpuMemory(ctx, entryAddress + OrbisKernelBatchMapEntryStartOffset, entry.Length, unchecked((uint)flags)))
+            if (!TryReadBatchMapEntry(ctx, entryAddress, out var entry))
+                return false;
+            var standaloneDirect = entry.Operation switch
+            {
+                OrbisKernelMapOpMapDirect or OrbisKernelMapOpMapFlexible =>
+                    IsNewMappingOutsideGpuMemory(ctx, entryAddress + OrbisKernelBatchMapEntryStartOffset, entry.Length, unchecked((uint)flags)),
+                OrbisKernelMapOpProtect or OrbisKernelMapOpTypeProtect => BatchMapDirectLikeStandalone,
+                OrbisKernelMapOpUnmap => BatchMapDirectLikeStandalone &&
+                    IsUnmapOutsideGpuMemory(GuestVaHole.TranslateRange(entry.Start, entry.Length), entry.Length),
+                _ => false,
+            };
+            if (!standaloneDirect)
                 return false;
         }
 
@@ -7074,6 +7095,7 @@ public static partial class KernelMemoryCompatExports
                 break;
             }
 
+            var entryStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             result = entry.Operation switch
             {
                 OrbisKernelMapOpMapDirect => InvokeKernelMemoryOperation(
@@ -7112,6 +7134,12 @@ public static partial class KernelMemoryCompatExports
                     entry.Protection),
                 _ => (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT,
             };
+            if (entryStarted != 0 && entry.Operation is OrbisKernelMapOpMapDirect or OrbisKernelMapOpUnmap)
+                SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
+                    entry.Operation == OrbisKernelMapOpUnmap
+                        ? SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapEntry
+                        : SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.MapDirectEntry,
+                    System.Diagnostics.Stopwatch.GetTimestamp() - entryStarted);
 
             if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
             {

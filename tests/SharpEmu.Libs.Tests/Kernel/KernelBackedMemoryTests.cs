@@ -1335,6 +1335,79 @@ public sealed class KernelBackedMemoryTests
         }
     }
 
+    private sealed class CountingRelay : IGpuQueueRelay
+    {
+        public int Runs;
+
+        public bool IsGpuQueueThread => false;
+
+        public void Post(Action work) => work();
+
+        public void RunOnGpuQueue(Action work) => _ = TryRunOnGpuQueue(work);
+
+        public bool TryRunOnGpuQueue(Action work)
+        {
+            Interlocked.Increment(ref Runs);
+            work();
+            return true;
+        }
+    }
+
+    private static void WriteBatchEntry(BackedKernelMemory test, ulong entry, ulong start, ulong offset, ulong length, int operation)
+    {
+        Assert.True(test.Context.TryWriteUInt64(entry, start));
+        Assert.True(test.Context.TryWriteUInt64(entry + 8, offset));
+        Assert.True(test.Context.TryWriteUInt64(entry + 16, length));
+        Assert.True(test.Context.TryWriteUInt64(entry + 24, 0x33UL | ((ulong)(uint)operation << 32)));
+    }
+
+    // A batch of protection changes over GPU memory runs on the guest thread, as sceKernelMprotect does: before, any
+    // protect entry sent the whole batch through the GPU worker (in the split a worker park and two calls per batch,
+    // which Demon's Souls pays every frame). An unmap of GPU memory still goes through the worker.
+    [NativePageProtectionFact]
+    public void BatchOfProtectionChangesOverGpuMemoryRunsWithoutTheGpuWorker()
+    {
+        using var test = new BackedKernelMemory();
+        using var gpu = new GuestGpuMemory(test.Memory);
+        var relay = new CountingRelay();
+        GuestGpuMemoryHook.Attach(gpu);
+        gpu.AttachGpuQueue(relay, null);
+        try
+        {
+            test.Allocate(0, 0x20000);
+            var address = test.Reserve(0x20000);
+            var entries = test.Output + 0x200;
+            WriteBatchEntry(test, entries, address, 0, 0x20000, operation: 0);
+            test.Context[CpuRegister.Rdi] = entries;
+            test.Context[CpuRegister.Rsi] = 1;
+            test.Context[CpuRegister.Rdx] = test.Output + 0x300;
+            Assert.Equal(0, KernelMemoryCompatExports.KernelBatchMap(test.Context));
+            Assert.True(gpu.Covers(address, 0x20000));
+            var runsAfterMap = Volatile.Read(ref relay.Runs);
+
+            // Two protect entries and a type-protect entry over the GPU-registered range.
+            WriteBatchEntry(test, entries, address, 0, 0x10000, operation: 2);
+            WriteBatchEntry(test, entries + 32, address + 0x10000, 0, 0x10000, operation: 2);
+            WriteBatchEntry(test, entries + 64, address, 0, 0x10000, operation: 4);
+            test.Context[CpuRegister.Rsi] = 3;
+            Assert.Equal(0, KernelMemoryCompatExports.KernelBatchMap(test.Context));
+            Assert.True(test.Context.TryReadUInt32(test.Output + 0x300, out var processed));
+            Assert.Equal(3u, processed);
+            Assert.Equal(runsAfterMap, Volatile.Read(ref relay.Runs));
+
+            // An unmap of GPU memory in a batch still parks the worker first.
+            WriteBatchEntry(test, entries, address, 0, 0x20000, operation: 1);
+            test.Context[CpuRegister.Rsi] = 1;
+            Assert.Equal(0, KernelMemoryCompatExports.KernelBatchMap(test.Context));
+            Assert.True(Volatile.Read(ref relay.Runs) > runsAfterMap);
+        }
+        finally
+        {
+            gpu.AttachGpuQueue(null, null);
+            GuestGpuMemoryHook.Attach(null);
+        }
+    }
+
     // The same state where no GPU can be attached (hosts with 16 KiB pages): the direct path
     // marks the thread as inside a transaction and holds the mapping lock while the batch runs.
     [Fact]

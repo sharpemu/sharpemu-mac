@@ -161,7 +161,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         _channel = channel;
         _writer = new SplitWriter(channel, channel.Outbound, outboundLock);
         TransportStats.Role = "B";
-        TransportStats.Extra = TransportPathStats.TakeSummary;
+        TransportStats.Extra = static () => (TransportPathStats.TakeSummary() + " " + WorkerBracket.TakeParkSummary()).Trim();
         TransportStats.Start();
         _options = options;
         GuestOverlayLayers = new RemoteOverlayLayers(Report);

@@ -70,6 +70,39 @@ public static class TransportPathStats
         }
     }
 
+    /// <summary>Timed pieces of a mapping change, for the breakdown of a slow one.</summary>
+    public enum MappingPhase
+    {
+        /// <summary>The change itself, inside the GPU worker's park (the bracket's begin and end calls excluded).</summary>
+        ChangeBody,
+
+        /// <summary>An unmap telling the GPU side (GuestGpuMemoryHook.NoteUnmapped).</summary>
+        UnmapGpuNotify,
+
+        /// <summary>An unmap's host view removal (IGuestBackedSpace.TryUnmapBacked).</summary>
+        UnmapBacking,
+
+        /// <summary>One batch entry that maps direct memory.</summary>
+        MapDirectEntry,
+
+        /// <summary>One batch entry that unmaps.</summary>
+        UnmapEntry,
+    }
+
+    private static readonly long[] PhaseCounts = new long[5];
+    private static readonly long[] PhaseTicks = new long[5];
+    private static readonly long[] PhaseCountsReported = new long[5];
+    private static readonly long[] PhaseTicksReported = new long[5];
+
+    public static void NotePhase(MappingPhase phase, long ticks)
+    {
+        if (Enabled)
+        {
+            Interlocked.Increment(ref PhaseCounts[(int)phase]);
+            Interlocked.Add(ref PhaseTicks[(int)phase], ticks);
+        }
+    }
+
     /// <summary>One batch-map call with its entries' operations, whether it ran on the guest thread, and its time.</summary>
     public static void NoteBatchMap(ReadOnlySpan<int> operations, bool direct, long ticks)
     {
@@ -164,6 +197,22 @@ public static class TransportPathStats
         {
             var ticks = Take(ref _mappingChangeTicks, ref _mappingChangeTicksReported);
             text.Append(c, $" worker_mapping_changes=[n={changes} ms={ticks * 1e3 / Stopwatch.Frequency:F1}]");
+        }
+
+        var phases = new StringBuilder();
+        for (var phase = 0; phase < PhaseCounts.Length; phase++)
+        {
+            var count = Take(ref PhaseCounts[phase], ref PhaseCountsReported[phase]);
+            var ticks = Take(ref PhaseTicks[phase], ref PhaseTicksReported[phase]);
+            if (count != 0)
+            {
+                phases.Append(c, $"{(MappingPhase)phase}:{count}/{ticks * 1e3 / Stopwatch.Frequency:F1}ms,");
+            }
+        }
+
+        if (phases.Length != 0)
+        {
+            text.Append(" mapping_phases=[").Append(phases).Append(']');
         }
 
         return text.ToString().Trim();

@@ -408,6 +408,7 @@ public static partial class KernelMemoryCompatExports
                     return false;
             }
         }
+        var notifyStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapGpuNotification))
         {
             foreach (var region in regions)
@@ -416,13 +417,22 @@ public static partial class KernelMemoryCompatExports
                 else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             }
         }
+        if (notifyStarted != 0)
+            SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
+                SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapGpuNotify,
+                System.Diagnostics.Stopwatch.GetTimestamp() - notifyStarted);
         foreach (var region in regions)
         {
             if (region.IsReserved)
                 continue;
             bool unmapped;
+            var backingStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapBackingCall))
                 unmapped = space.TryUnmapBacked(region.Address, region.Length);
+            if (backingStarted != 0)
+                SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
+                    SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapBacking,
+                    System.Diagnostics.Stopwatch.GetTimestamp() - backingStarted);
             if (!unmapped)
             {
                 using var rollbackProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapRollback);
@@ -796,6 +806,7 @@ public static partial class KernelMemoryCompatExports
         memory.RunMappingChange(() =>
         {
             _insideMappingTransaction = true;
+            var bodyStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 result = transaction();
@@ -803,6 +814,10 @@ public static partial class KernelMemoryCompatExports
             finally
             {
                 _insideMappingTransaction = false;
+                if (bodyStarted != 0)
+                    SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
+                        SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.ChangeBody,
+                        System.Diagnostics.Stopwatch.GetTimestamp() - bodyStarted);
             }
         }, onlyUncachedUnmaps);
         if (SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled)
