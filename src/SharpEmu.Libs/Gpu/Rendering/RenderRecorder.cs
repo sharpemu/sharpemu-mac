@@ -652,6 +652,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
         }
 
+        if (DrawIdentityCensus.Enabled)
+        {
+            NoteRecordedForIdentity(record, ref state);
+        }
+
         if (record.ResetBindings)
         {
             _host.ResetBindings();
@@ -1646,6 +1651,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replaySequence = sequence;
         _host.SealDrawReplay();
         _drawReplays.Increment();
+        _identityReplayed = true;
         return true;
     }
 

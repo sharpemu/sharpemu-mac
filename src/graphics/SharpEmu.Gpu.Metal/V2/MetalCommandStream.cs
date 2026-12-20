@@ -3943,6 +3943,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     {
         Interlocked.Increment(ref _flipAttempts);
         Interlocked.Increment(ref FlipsCaptured);
+        if (SharpEmu.Libs.Gpu.Rendering.DrawIdentityFlips.Enabled)
+        {
+            SharpEmu.Libs.Gpu.Rendering.DrawIdentityFlips.Note();
+        }
+
         // The stream reached a guest flip (a no-buffer one too): the frame pacer's next budget starts now.
         _framePacer?.OnGuestFlip();
         NoteFlipForCompilingDraws();
