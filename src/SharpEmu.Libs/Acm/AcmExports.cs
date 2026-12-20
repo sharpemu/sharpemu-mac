@@ -225,7 +225,7 @@ public static class AcmExports
     internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache)
     {
         var startTicks = AcmReverbStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        var startCpu = AcmReverbStats.ThreadCpuNanoseconds();
+        var startCpu = AcmReverbStats.Enabled ? AcmReverbStats.ThreadCpuNanoseconds() : 0;
         // rdi: batch info, rdx: input descriptor shared by every output, ecx: output count,
         // r8: impulse response descriptors, r9: output gains, stack arg 0: output descriptors.
         var inputAddress = ctx[CpuRegister.Rdx];
@@ -305,7 +305,7 @@ public static class AcmExports
             // Cache entries stay locked for the whole job: its spectra are read until the last output is written.
             foreach (var entry in scratch.Held)
             {
-                AcmSpectrumCache.Release(entry);
+                cache!.Release(entry);
             }
 
             scratch.Held.Clear();
@@ -404,7 +404,7 @@ public static class AcmExports
             {
                 // Two channels name the same ring: each must see the ring as it was before its own write, as the
                 // private copies do.
-                AcmSpectrumCache.Release(entry);
+                cache!.Release(entry);
                 entry = null;
             }
 

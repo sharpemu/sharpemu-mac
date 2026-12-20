@@ -9,8 +9,8 @@ namespace SharpEmu.Libs.Acm;
 /// <summary>
 /// SHARPEMU_ACM_STATS=1: one line every 10 s with what the convolution reverb cost in that window. Wall time is entry
 /// to exit of the job (what the overlay's HLE rows count, minus host pacing); CPU time is the calling thread's own
-/// (CLOCK_THREAD_CPUTIME_ID), so wall above CPU is time the worker was runnable but not running. Also the cache hits,
-/// the partitions mixed and skipped, and the floating-point control the job ran under.
+/// (<see cref="ThreadCpuNanoseconds"/>), so wall above CPU is time the worker was runnable but not running. Also the
+/// cache hits, the partitions mixed and skipped, and the floating-point control the job ran under.
 /// </summary>
 internal static class AcmReverbStats
 {
@@ -19,8 +19,9 @@ internal static class AcmReverbStats
 
     private const double WindowSeconds = 10;
 
-    // macOS <time.h>.
-    private const uint ClockThreadCpuTime = 16;
+    // macOS <mach/thread_info.h>: THREAD_BASIC_INFO and its size in natural_t (ints).
+    private const int ThreadBasicInfo = 3;
+    private const int ThreadBasicInfoCount = 10;
 
     private static long _windowStart = Stopwatch.GetTimestamp();
     private static long _fastCalls;
@@ -36,10 +37,40 @@ internal static class AcmReverbStats
     private static long _silentInputs;
     private static long _contended;
     private static long _evicted;
+    private static long _oversize;
     private static readonly ConcurrentThreadSet Threads = new();
 
-    internal static long ThreadCpuNanoseconds() =>
-        Enabled && OperatingSystem.IsMacOS() ? (long)clock_gettime_nsec_np(ClockThreadCpuTime) : 0;
+    /// <summary>
+    /// The calling thread's CPU time (user plus system) in nanoseconds, at microsecond resolution, or 0 off macOS.
+    /// From thread_info(THREAD_BASIC_INFO), not CLOCK_THREAD_CPUTIME_ID: in an x86-64 process under Rosetta 2 that
+    /// clock returns Mach absolute-time ticks (24 MHz on Apple silicon, 41.67 ns each) labelled as nanoseconds, so it
+    /// read 1/41.67 of the real figure (macOS 27.2: 28.7 "ms" for a 1196 ms spin; native arm64 reads it right).
+    /// </summary>
+    internal static long ThreadCpuNanoseconds()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return 0;
+        }
+
+        Span<int> info = stackalloc int[ThreadBasicInfoCount];
+        var count = (uint)ThreadBasicInfoCount;
+        unsafe
+        {
+            fixed (int* pointer = info)
+            {
+                // pthread_mach_thread_np names the thread's port without taking a reference (nothing to deallocate).
+                if (thread_info(pthread_mach_thread_np(pthread_self()), ThreadBasicInfo, pointer, ref count) != 0)
+                {
+                    return 0;
+                }
+            }
+        }
+
+        // time_value_t user_time, system_time: { int seconds; int microseconds; } each.
+        var microseconds = ((long)info[0] + info[2]) * 1_000_000 + info[1] + info[3];
+        return microseconds * 1000;
+    }
 
     internal static void Call(bool fast, long startTicks, long startCpu)
     {
@@ -71,6 +102,8 @@ internal static class AcmReverbStats
     internal static void Contended() => Count(ref _contended);
 
     internal static void Evicted() => Count(ref _evicted);
+
+    internal static void Oversize() => Count(ref _oversize);
 
     private static void Count(ref long counter)
     {
@@ -105,8 +138,9 @@ internal static class AcmReverbStats
             $"partitions_mixed={Interlocked.Exchange(ref _partitionsMixed, 0)} " +
             $"partitions_zero_skipped={Interlocked.Exchange(ref _partitionsSkippedZero, 0)} " +
             $"silent_inputs={Interlocked.Exchange(ref _silentInputs, 0)} contended={Interlocked.Exchange(ref _contended, 0)} " +
-            $"evicted={Interlocked.Exchange(ref _evicted, 0)} cache_entries={AcmSpectrumCache.Shared.Count} " +
-            $"cache_mb={AcmSpectrumCache.Shared.Bytes / 1048576.0:F1} mxcsr={Mxcsr()}");
+            $"evicted={Interlocked.Exchange(ref _evicted, 0)} oversize={Interlocked.Exchange(ref _oversize, 0)} " +
+            $"cache_entries={AcmSpectrumCache.Shared.Count} cache_mb={AcmSpectrumCache.Shared.Bytes / 1048576.0:F1} " +
+            $"cache_peak_mb={AcmSpectrumCache.Shared.PeakBytes / 1048576.0:F1} mxcsr={Mxcsr()}");
     }
 
     // The control register this guest worker runs the job under (x86-64 fenv_t: x87 control and status words, then
@@ -131,7 +165,13 @@ internal static class AcmReverbStats
     }
 
     [DllImport("libc")]
-    private static extern ulong clock_gettime_nsec_np(uint clockId);
+    private static extern IntPtr pthread_self();
+
+    [DllImport("libc")]
+    private static extern uint pthread_mach_thread_np(IntPtr thread);
+
+    [DllImport("libc")]
+    private static extern unsafe int thread_info(uint thread, int flavor, int* info, ref uint count);
 
     [DllImport("libc")]
     private static extern unsafe int fegetenv(byte* environment);

@@ -427,12 +427,14 @@ public sealed class AcmConvReverbEquivalenceTests
     /// <summary>
     /// A long ring fed silence fills with zero partitions, which the cached job skips; a filter and a ring rewritten
     /// by the title are read again. Every block must still be the reference bit for bit, with in-place compares, with
-    /// memory that cannot compare (every call reads), and with a cache too small to keep anything.
+    /// memory that cannot compare (every call reads), with a cache that keeps the ring and evicts filters all the time,
+    /// and with one too small to keep anything.
     /// </summary>
     [Theory]
     [InlineData(AcmConvolution.FormatHalf, true, AcmSpectrumCache.DefaultBudgetBytes)]
     [InlineData(AcmConvolution.FormatFloat, true, AcmSpectrumCache.DefaultBudgetBytes)]
     [InlineData(AcmConvolution.FormatHalf, false, AcmSpectrumCache.DefaultBudgetBytes)]
+    [InlineData(AcmConvolution.FormatHalf, true, 40L * 1024)]
     [InlineData(AcmConvolution.FormatHalf, true, 1L)]
     public void SharedInput_CachedJobMatchesTheReferenceThroughSilenceAndRewrites(uint format, bool compare, long budget)
     {
@@ -464,9 +466,12 @@ public sealed class AcmConvReverbEquivalenceTests
             AssertSameMemory(reference.Memory, cached.Memory, $"block {block}");
         }
 
-        Assert.Equal(compare, cached.Memory.Compares > 0);
-        Assert.True(cache.ZeroPartitionsSkipped > 0, "no zero partition was skipped");
-        Assert.True(cache.Bytes <= Math.Max(budget, 8L * 1024 * 1024), $"cache holds {cache.Bytes} bytes");
+        // The ring (64 bins x 32 partitions, half) is 24 KB cached: below that nothing is kept, compared or skipped.
+        var ringCached = budget >= 24 * 1024;
+        Assert.Equal(compare && ringCached, cached.Memory.Compares > 0);
+        Assert.Equal(ringCached, cache.ZeroPartitionsSkipped > 0);
+        Assert.True(cache.Bytes <= budget, $"cache holds {cache.Bytes} bytes");
+        Assert.Equal(cache.FootprintOfEntries(), cache.Bytes);
     }
 
     [Fact]
@@ -597,7 +602,7 @@ public sealed class AcmConvReverbEquivalenceTests
 
     // Byte for byte, except that a NaN may meet a NaN of another pattern: as a half inside a half-format history,
     // as a float everywhere else the job writes (float histories, output blocks, tails).
-    private static void AssertSameMemory(AcmArrayMemory expectedMemory, AcmArrayMemory actualMemory, string what)
+    internal static void AssertSameMemory(AcmArrayMemory expectedMemory, AcmArrayMemory actualMemory, string what)
     {
         var expected = expectedMemory.Storage;
         var actual = actualMemory.Storage;
