@@ -147,6 +147,7 @@ public sealed unsafe partial class MetalClearFoldingTests
         // With the write log deciding, another write elsewhere tests no answer again.
         if (savedWriteLog)
         {
+            _ = host.TakeOwnerTestCounters();
             host.NoteGuestMemoryWrite(GuestBase + 0x71000, sizeof(uint), MetalGpuWriteOrigin.StorageBuffer);
             Assert.True(concurrent.IsStillCurrent(assumptions));
             Assert.Contains("recheck=0,", host.TakeOwnerTestCounters());
