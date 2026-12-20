@@ -419,11 +419,27 @@ public static class Gen5ManualInterpolation
 
                 var instruction = instructions[index];
                 var output = Transfer(instruction, states[index]!);
+                // Transfer returns a state of its own and no stored state is ever written in place (a transfer clones its
+                // input, a join builds a new one), so the first successor without a state takes the output itself rather
+                // than a second copy of the whole register state.
+                var outputStored = false;
                 foreach (var successor in Successors(instruction, index, indexByPc))
                 {
-                    var merged = states[successor] is { } existing
-                        ? Merge(existing, output, instructions[successor].Pc)
-                        : output.Clone();
+                    State merged;
+                    if (states[successor] is { } existing)
+                    {
+                        merged = Merge(existing, output, instructions[successor].Pc);
+                    }
+                    else if (!outputStored)
+                    {
+                        merged = output;
+                        outputStored = true;
+                    }
+                    else
+                    {
+                        merged = output.Clone();
+                    }
+
                     if (states[successor] is null || !SameState(states[successor]!, merged))
                     {
                         states[successor] = merged;
