@@ -2375,12 +2375,24 @@ internal sealed partial class MetalRenderHost
             }
         }
         var range = _guestMemory.Allocate((ulong)table.ByteSize, 256, out var span);
-        table.Write(span, DeviceAddressReachEnabled ? _deviceAddressNamedWindows : null);
+        WriteDeviceAddressTable(table, span, DeviceAddressReachEnabled ? _deviceAddressNamedWindows : null);
         _deviceAddressTable = range.GpuAddress;
         _deviceAddressEntryCount = (uint)table.Count;
         _deviceAddressTableSerial = _submissionSerial;
         return _deviceAddressTable;
     }
+
+    // SHARPEMU_METAL_V2_DEVICE_ADDRESS_TABLE_MEMO (on unless "0"): the table a submission uploads is the bytes the last
+    // one wrote, copied, while the table's entries (MetalDeviceAddressTable.Generation) and the named windows that flag
+    // them are the same; Write runs again only when one of them moved. Demon's Souls writes it ~25 times a frame,
+    // almost always unchanged.
+    internal bool DeviceAddressTableMemo { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DEVICE_ADDRESS_TABLE_MEMO") != "0";
+
+    private readonly MetalDeviceAddressTableMemo _deviceAddressTableMemo = new();
+
+    private void WriteDeviceAddressTable(MetalDeviceAddressTable table, Span<byte> span, MetalWindowSet? namedWindows) =>
+        _deviceAddressTableMemo.Write(table, span, namedWindows, DeviceAddressTableMemo);
 
     private int _deviceAddressGranulesLogged = -1;
 

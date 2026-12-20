@@ -194,6 +194,8 @@ internal sealed class MetalDeviceAddressTable
     /// </summary>
     public void Recut(IMetalGranuleRuns memory)
     {
+        // Every change of the entries, their trap pages and the index comes through here (Rebuild cuts through it too).
+        Generation++;
         PartitionVersion = memory.PartitionVersion;
         TrapVersion = memory.TrapVersion;
         var chunkBytes = memory.TrapChunkBytes;
@@ -362,6 +364,12 @@ internal sealed class MetalDeviceAddressTable
     /// Writes the table and its granule index. An entry in a window outside
     /// <paramref name="namedWindows"/> is flagged with its granule; null flags none.
     /// </summary>
+    /// <summary>
+    /// Moves whenever <see cref="Write"/> could write other bytes for the same named windows: the entries, their trap
+    /// pages and the granule index change only in <see cref="Recut"/>.
+    /// </summary>
+    public long Generation { get; private set; }
+
     public void Write(Span<byte> span, MetalWindowSet? namedWindows)
     {
         span.Clear();
@@ -417,4 +425,61 @@ internal sealed class MetalDeviceAddressTable
         GpuFatal.Fatal(
             $"The device-address table is full and later guest spans are not addressable: " +
             $"limit={maxEntries} spans_so_far={spanCount} page=0x{firstPage:X}.");
+}
+
+/// <summary>
+/// The bytes a device-address table last wrote, for the next submission's upload: a copy of them while the table's
+/// entries (<see cref="MetalDeviceAddressTable.Generation"/>) and the named windows that flag them are the same, since
+/// <see cref="MetalDeviceAddressTable.Write"/> would write the same bytes; a write (kept for the next one) otherwise.
+/// </summary>
+internal sealed class MetalDeviceAddressTableMemo
+{
+    private byte[] _bytes = [];
+    private int _length = -1;
+    private long _generation = -1;
+    private bool _flagged;
+    private readonly MetalWindowSet _named = new();
+    private long _writes;
+    private long _copies;
+
+    public long Writes => Interlocked.Read(ref _writes);
+
+    public long Copies => Interlocked.Read(ref _copies);
+
+    public long TakeWrites() => Interlocked.Exchange(ref _writes, 0);
+
+    public long TakeCopies() => Interlocked.Exchange(ref _copies, 0);
+
+    public void Write(MetalDeviceAddressTable table, Span<byte> span, MetalWindowSet? namedWindows, bool memo = true)
+    {
+        if (memo && _length == span.Length && _generation == table.Generation && _flagged == (namedWindows is not null) &&
+            (namedWindows is null || namedWindows.SetEquals(_named)))
+        {
+            _bytes.AsSpan(0, span.Length).CopyTo(span);
+            Interlocked.Increment(ref _copies);
+            return;
+        }
+
+        table.Write(span, namedWindows);
+        Interlocked.Increment(ref _writes);
+        if (!memo)
+        {
+            _length = -1;
+            return;
+        }
+
+        if (_bytes.Length < span.Length)
+        {
+            _bytes = new byte[span.Length];
+        }
+
+        span.CopyTo(_bytes);
+        _length = span.Length;
+        _generation = table.Generation;
+        _flagged = namedWindows is not null;
+        if (namedWindows is not null)
+        {
+            _named.CopyFrom(namedWindows);
+        }
+    }
 }
