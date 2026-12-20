@@ -6999,7 +6999,39 @@ public static partial class KernelMemoryCompatExports
     // One transaction for the whole batch: every entry would otherwise hand the GPU worker
     // its own mapping change and wait for the GPU to drain before it could run.
     private static int KernelBatchMapCore(CpuContext ctx, int flags)
-        => RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+    {
+        if (!SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled)
+            return RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var changesBefore = _workerMappingChangesOnThread;
+        var result = RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+        NoteBatchMapStats(ctx, _workerMappingChangesOnThread == changesBefore, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        return result;
+    }
+
+    private static long _batchMapsNoted;
+
+    // SHARPEMU_TRANSPORT_STATS=1: what each batch carried; every 2000th call is printed whole.
+    private static void NoteBatchMapStats(CpuContext ctx, bool direct, long ticks)
+    {
+        var entriesAddress = ctx[CpuRegister.Rdi];
+        var entryCount = Math.Clamp(unchecked((int)ctx[CpuRegister.Rsi]), 0, 64);
+        Span<int> operations = stackalloc int[entryCount];
+        var detail = Interlocked.Increment(ref _batchMapsNoted) % 2000 == 1 ? new System.Text.StringBuilder() : null;
+        for (var index = 0; index < entryCount; index++)
+        {
+            var entryAddress = entriesAddress + (ulong)(index * OrbisKernelBatchMapEntrySize);
+            operations[index] = TryReadBatchMapEntry(ctx, entryAddress, out var entry) ? entry.Operation : -1;
+            detail?.Append(System.Globalization.CultureInfo.InvariantCulture,
+                $" [{entry.Operation} 0x{entry.Start:X}+0x{entry.Length:X} off=0x{entry.Offset:X} prot={entry.Protection} type={entry.Type}]");
+        }
+
+        SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NoteBatchMap(operations, direct, ticks);
+        if (detail is not null)
+            Console.Error.WriteLine(
+                $"[TRANSPORT][BATCHMAP] call {_batchMapsNoted}: entries={unchecked((int)ctx[CpuRegister.Rsi])} direct={direct} " +
+                $"us={ticks * 1e6 / System.Diagnostics.Stopwatch.Frequency:F0}{detail}");
+    }
 
     // Only map operations, each placing memory where the GPU has never looked.
     private static bool BatchOnlyAddsOutsideGpuMemory(CpuContext ctx, int flags)

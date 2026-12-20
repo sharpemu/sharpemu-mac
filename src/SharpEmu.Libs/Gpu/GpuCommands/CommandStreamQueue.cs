@@ -629,7 +629,7 @@ public sealed class CommandStreamQueue
             Console.Error.WriteLine(
                 $"[GPU][QTRACE] admit q={submission.QueueId} sub={submission.SubmissionId} kind={submission.Kind} " +
                 $"addr=0x{submission.Address:X16} dwords={submission.DwordCount} pending={_queues[submission.QueueId].Count}");
-        if (GpuClobberDiagnostics.Enabled || SliceProfileEnabled)
+        if (GpuClobberDiagnostics.Enabled || SliceProfileEnabled || TransportPathStats.Enabled)
         {
             submission.EnqueuedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         }
@@ -830,8 +830,15 @@ public sealed class CommandStreamQueue
                 return HasRunnableWorkLocked();
             }
 
+            var waitStarted = TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             WaitWatchingLocked(timeoutMilliseconds);
-            return HasRunnableWorkLocked();
+            var runnable = HasRunnableWorkLocked();
+            if (TransportPathStats.Enabled)
+            {
+                TransportPathStats.NoteStreamIdle(System.Diagnostics.Stopwatch.GetTimestamp() - waitStarted, runnable);
+            }
+
+            return runnable;
         }
     }
 
@@ -2188,6 +2195,10 @@ public sealed class CommandStreamQueue
             processor.ResetCounters();
             processor.SetFlip(default);
             SubmissionsStarted++;
+            if (TransportPathStats.Enabled && submission.EnqueuedTicks != 0)
+            {
+                TransportPathStats.NoteFirstSlice(System.Diagnostics.Stopwatch.GetTimestamp() - submission.EnqueuedTicks);
+            }
         }
 
         SlicesRun++;

@@ -160,6 +160,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         ArgumentNullException.ThrowIfNull(options);
         _channel = channel;
         _writer = new SplitWriter(channel, channel.Outbound, outboundLock);
+        TransportStats.Role = "B";
+        TransportStats.Extra = TransportPathStats.TakeSummary;
+        TransportStats.Start();
         _options = options;
         GuestOverlayLayers = new RemoteOverlayLayers(Report);
         SystemUiWindowSink = new SplitSystemUiWindow(_writer, Report);
@@ -252,6 +255,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             case GpuRemoteMessage.SubmitCommandStream:
             {
                 var message = GpuSplitWire.Read<SubmitCommandStreamMessage>(payload);
+                TransportStats.NoteSubmissionArrived(message.SentClockLow);
                 Interlocked.Increment(ref _submissions);
                 _ = _guestMemory!.Replica.Sync(message.ViewLogSequence);
                 backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId,

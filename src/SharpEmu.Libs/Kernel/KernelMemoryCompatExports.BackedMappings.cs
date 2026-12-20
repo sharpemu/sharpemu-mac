@@ -791,6 +791,8 @@ public static partial class KernelMemoryCompatExports
         }
 
         var result = MemoryFault;
+        var changeStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        _workerMappingChangesOnThread++;
         memory.RunMappingChange(() =>
         {
             _insideMappingTransaction = true;
@@ -803,8 +805,14 @@ public static partial class KernelMemoryCompatExports
                 _insideMappingTransaction = false;
             }
         }, onlyUncachedUnmaps);
+        if (SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled)
+            SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NoteMappingChange(System.Diagnostics.Stopwatch.GetTimestamp() - changeStarted);
         return result;
     }
+
+    // Mapping changes this thread sent through the GPU worker (TransportPathStats tells a batch's path by it).
+    [ThreadStatic]
+    private static long _workerMappingChangesOnThread;
 
     // A memory pool passes the requested address by value and tags the reservation as pooled.
     private static int ReserveBackingRangeCore(CpuContext ctx, ulong pointer, ulong length, ulong flags, ulong alignment,

@@ -68,10 +68,14 @@ public sealed unsafe class RemoteWaitTests
             }
 
             Thread.Sleep(20);
-            bell.Ring();
+            // A ring with a sleeper registered makes the wake system call (what TransportStats counts).
+            Assert.True(bell.Ring());
             Assert.True(waiter.Join(5_000));
             Assert.Equal(1, woke);
             Assert.Equal(0u, state->Sleepers);
+            // Nobody asleep: one atomic add, no system call.
+            Assert.False(bell.Ring());
+            Assert.False(bell.RingOne());
         }
         finally
         {

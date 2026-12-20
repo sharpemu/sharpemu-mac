@@ -286,7 +286,12 @@ public struct SubmitCommandStreamMessage
     /// this one: the whole buffer, or zero when no copy was sent (B then walks guest memory).
     /// </summary>
     public uint CopiedBytes;
-    public uint Reserved;
+
+    /// <summary>
+    /// The low 32 bits of A's monotonic clock in nanoseconds when it wrote the record, only with
+    /// <c>SHARPEMU_TRANSPORT_STATS=1</c> (zero otherwise): B's ring latency (<see cref="TransportStats"/>).
+    /// </summary>
+    public uint SentClockLow;
 }
 
 /// <summary>One piece of a submission's root buffer, copied at submit; the piece's bytes follow.</summary>

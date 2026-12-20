@@ -211,12 +211,20 @@ public sealed unsafe class SyncCallTable
         Volatile.Write(ref slot->State, SyncSlotState.Posted);
         Interlocked.Or(ref _control->Pending, 1UL << index);
         // One request, one server thread: the others stay asleep instead of waking to spin.
-        new Doorbell(&_control->ServiceBell).RingOne();
+        if (new Doorbell(&_control->ServiceBell).RingOne())
+        {
+            TransportStats.NoteWake(TransportStats.Wake.CallService);
+        }
 
         var outcome = AwaitAnswer(slot, start, timeoutNanoseconds, spinNanoseconds);
         if (outcome != SyncCallStatus.Completed)
         {
             return outcome;
+        }
+
+        if (TransportStats.Enabled)
+        {
+            TransportStats.NoteCall(opcode, RemoteNative.MonotonicNanoseconds() - start);
         }
 
         var length = (int)Math.Min(slot->ResponseLength, (uint)Math.Min(responseCapacity, _payloadCapacity));
@@ -228,7 +236,11 @@ public sealed unsafe class SyncCallTable
         responseLength = length;
         status = slot->Status;
         Volatile.Write(ref slot->State, SyncSlotState.Free);
-        new Doorbell(&_control->FreeBell).Ring();
+        if (new Doorbell(&_control->FreeBell).Ring())
+        {
+            TransportStats.NoteWake(TransportStats.Wake.CallFree);
+        }
+
         return SyncCallStatus.Completed;
     }
 
@@ -260,6 +272,7 @@ public sealed unsafe class SyncCallTable
         // environment, neither of which may happen on a signal's first call.
         RuntimeHelpers.RunClassConstructor(typeof(RemoteNative).TypeHandle);
         RuntimeHelpers.RunClassConstructor(typeof(RemoteWait).TypeHandle);
+        RuntimeHelpers.RunClassConstructor(typeof(TransportStats).TypeHandle);
         const BindingFlags All = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
         foreach (var method in typeof(SyncCallTable).GetMethods(All))
         {
@@ -269,7 +282,8 @@ public sealed unsafe class SyncCallTable
             }
         }
 
-        foreach (var method in typeof(RemoteWait).GetMethods(All).Concat(typeof(Doorbell).GetMethods(All)))
+        foreach (var method in typeof(RemoteWait).GetMethods(All).Concat(typeof(Doorbell).GetMethods(All))
+                     .Concat(typeof(TransportStats).GetMethods(All).Where(static method => method.Name.StartsWith("Note", StringComparison.Ordinal))))
         {
             RuntimeHelpers.PrepareMethod(method.MethodHandle);
         }
@@ -347,6 +361,7 @@ public sealed unsafe class SyncCallTable
         var requestLength = (int)Math.Min(slot->RequestLength, (uint)_payloadCapacity);
         int length;
         int status;
+        var served = TransportStats.Enabled ? RemoteNative.MonotonicNanoseconds() : 0;
         try
         {
             length = handler(slot->Opcode, new ReadOnlySpan<byte>(payload, requestLength), new Span<byte>(payload, _payloadCapacity), out status);
@@ -358,6 +373,11 @@ public sealed unsafe class SyncCallTable
             status = int.MinValue;
         }
 
+        if (TransportStats.Enabled)
+        {
+            TransportStats.NoteServed(slot->Opcode, RemoteNative.MonotonicNanoseconds() - served);
+        }
+
         slot->ResponseLength = (uint)Math.Clamp(length, 0, _payloadCapacity);
         slot->Status = status;
         observed = Interlocked.CompareExchange(ref slot->State, SyncSlotState.Completed, SyncSlotState.Serving);
@@ -366,6 +386,7 @@ public sealed unsafe class SyncCallTable
             if (Volatile.Read(ref slot->Sleepers) != 0)
             {
                 RemoteWait.WakeAll(&slot->State);
+                TransportStats.NoteWake(TransportStats.Wake.CallAnswer);
             }
         }
         else if (observed == SyncSlotState.Abandoned)
@@ -390,6 +411,7 @@ public sealed unsafe class SyncCallTable
     {
         if (Volatile.Read(ref _control->Pending) != 0)
         {
+            TransportStats.NoteWaitImmediate(TransportStats.WaitSite.CallServer);
             return true;
         }
 
@@ -406,6 +428,7 @@ public sealed unsafe class SyncCallTable
             var spin = timeoutNanoseconds >= 0 ? Math.Min(spinNanoseconds, timeoutNanoseconds) : spinNanoseconds;
             if (RemoteWait.SpinWhileEqual(&_control->ServiceBell.Sequence, sequence, spin) && Volatile.Read(ref _control->Pending) != 0)
             {
+                TransportStats.NoteWaitSpun(TransportStats.WaitSite.CallServer);
                 return true;
             }
         }
@@ -442,7 +465,14 @@ public sealed unsafe class SyncCallTable
             }
 
             // As in RingReader.WaitForData: a wake with nothing pending is a stop request.
-            if (serviceBell.CommitWait(ticket, left) && Volatile.Read(ref _control->Pending) == 0)
+            var slept = TransportStats.Enabled ? RemoteNative.MonotonicNanoseconds() : 0;
+            var woken = serviceBell.CommitWait(ticket, left);
+            if (TransportStats.Enabled)
+            {
+                TransportStats.NoteSleep(TransportStats.WaitSite.CallServer, RemoteNative.MonotonicNanoseconds() - slept);
+            }
+
+            if (woken && Volatile.Read(ref _control->Pending) == 0)
             {
                 return false;
             }
@@ -537,12 +567,14 @@ public sealed unsafe class SyncCallTable
                 var state = Volatile.Read(ref slot->State);
                 if (state == SyncSlotState.Completed)
                 {
+                    TransportStats.NoteWaitSpun(TransportStats.WaitSite.CallAnswer);
                     return SyncCallStatus.Completed;
                 }
 
                 if (RemoteWait.SpinWhileEqual(&slot->State, state, deadline - RemoteNative.MonotonicNanoseconds()) &&
                     Volatile.Read(ref slot->State) == SyncSlotState.Completed)
                 {
+                    TransportStats.NoteWaitSpun(TransportStats.WaitSite.CallAnswer);
                     return SyncCallStatus.Completed;
                 }
             }
@@ -574,7 +606,12 @@ public sealed unsafe class SyncCallTable
             state = Volatile.Read(ref slot->State);
             if (state != SyncSlotState.Completed)
             {
+                var slept = TransportStats.Enabled ? RemoteNative.MonotonicNanoseconds() : 0;
                 _ = RemoteWait.Wait(&slot->State, state, left);
+                if (TransportStats.Enabled)
+                {
+                    TransportStats.NoteSleep(TransportStats.WaitSite.CallAnswer, RemoteNative.MonotonicNanoseconds() - slept);
+                }
             }
 
             Volatile.Write(ref slot->Sleepers, 0);
