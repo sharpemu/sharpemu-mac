@@ -159,10 +159,16 @@ public static partial class AgcExports
             if (record.Kind == ResolvedDrawKind.Draw && _learningKey != default)
             {
                 var writes = DeferDeviceAddressReaders ? record.WritesGuestMemory : record.WritesMemory;
-                _drawWrites[_learningKey] = (writes, ShaderHeaderRegistry.Registrations,
+                (bool, long, bool, bool) learned = (writes, ShaderHeaderRegistry.Registrations,
                     !record.WritesMemory && RenderExecutor.SafeForRun(record.State.Programs.VertexInput.Stage.Program) &&
                     (!record.State.PixelActive || RenderExecutor.SafeForRun(record.State.Programs.PixelInput.Stage.Program)),
                     !writes && record.WritesMemory);
+                // Storing a value this wide replaces the entry's node, an allocation per draw: most draws learn what
+                // their pair already holds.
+                if (!_drawWrites.TryGetValue(_learningKey, out var known) || known != learned)
+                {
+                    _drawWrites[_learningKey] = learned;
+                }
             }
         }
 
