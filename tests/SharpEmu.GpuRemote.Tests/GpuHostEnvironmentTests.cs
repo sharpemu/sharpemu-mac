@@ -55,4 +55,29 @@ public sealed class GpuHostEnvironmentTests
             Environment.SetEnvironmentVariable(name, saved);
         }
     }
+
+    // SHARPEMU_GPU_HOST_DOTNET_<name> sets DOTNET_<name> for the GPU host alone: it replaces the value this process
+    // inherited (the bundle sets the GC budgets for the emulator), and an empty one drops it so the host default applies.
+    [Fact]
+    public void AHostOverrideReplacesTheInheritedRuntimeVariable()
+    {
+        const string prefix = GpuProcessLauncher.HostOverridePrefix;
+        var environment = new System.Collections.Hashtable
+        {
+            ["DOTNET_GCgen0size"] = "0x1000000",
+            [prefix + "GCgen0size"] = "0x2000000",
+            [prefix + "GCgen1size"] = "0x3000000",
+        };
+        var block = GpuProcessLauncher.EnvironmentBlock(environment);
+        Assert.Single(block, entry => entry.StartsWith("DOTNET_GCgen0size=", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("DOTNET_GCgen0size=0x2000000", block);
+        Assert.Contains("DOTNET_GCgen1size=0x3000000", block);
+
+        environment[prefix + "GCgen0size"] = "";
+        environment.Remove(prefix + "GCgen1size");
+        block = GpuProcessLauncher.EnvironmentBlock(environment);
+        Assert.Single(block, entry => entry.StartsWith("DOTNET_GCgen0size=", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("DOTNET_GCgen0size=0x4000000", block);
+        Assert.DoesNotContain(block, entry => entry.StartsWith("DOTNET_GCgen1size=", StringComparison.OrdinalIgnoreCase));
+    }
 }

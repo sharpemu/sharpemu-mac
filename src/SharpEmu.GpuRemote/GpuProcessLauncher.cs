@@ -68,18 +68,53 @@ internal static unsafe class GpuProcessLauncher
     private const string HeapCountVariable = "DOTNET_GCHeapCount";
     private const string HostHeapCount = "4";
 
+    // SHARPEMU_GPU_HOST_DOTNET_<name>=<value> starts the GPU host with DOTNET_<name>=<value> in place of whatever this
+    // process has, without changing this (x86-64) process's own runtime: the bundle's Info.plist and run-game.sh set
+    // DOTNET_GCgen0size and DOTNET_GCgen0MaxBudget for the emulator, and plain DOTNET_ variables reach both processes.
+    // An empty value drops the inherited DOTNET_<name>, which leaves the host's own default below.
+    internal const string HostOverridePrefix = "SHARPEMU_GPU_HOST_DOTNET_";
+
     // Internal for tests: process B reads its switches (SHARPEMU_DRAW_REPLAY and the rest) from this block.
-    internal static List<string> EnvironmentBlock()
+    internal static List<string> EnvironmentBlock(IDictionary? environment = null)
     {
         var block = new List<string>();
         var gen0Set = false;
         var gen0MaxSet = false;
         var serverSet = false;
         var heapCountSet = false;
-        foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        var variables = environment ?? Environment.GetEnvironmentVariables();
+        var overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (DictionaryEntry entry in variables)
         {
+            if (entry.Key is string name && name.StartsWith(HostOverridePrefix, StringComparison.OrdinalIgnoreCase) &&
+                name.Length > HostOverridePrefix.Length)
+            {
+                overrides["DOTNET_" + name[HostOverridePrefix.Length..]] = entry.Value as string ?? "";
+            }
+        }
+
+        foreach (DictionaryEntry entry in variables)
+        {
+            if (entry.Key is string overridden && overrides.ContainsKey(overridden))
+            {
+                continue;
+            }
+
             block.Add($"{entry.Key}={entry.Value}");
-            var key = entry.Key as string;
+        }
+
+        // An empty override only removes the inherited variable, so the host's own default below applies.
+        foreach (var (name, value) in overrides)
+        {
+            if (value.Length != 0)
+            {
+                block.Add($"{name}={value}");
+            }
+        }
+
+        foreach (var entry in block)
+        {
+            var key = entry[..entry.IndexOf('=')];
             gen0Set |= string.Equals(key, Gen0SizeVariable, StringComparison.OrdinalIgnoreCase);
             gen0MaxSet |= string.Equals(key, Gen0MaxBudgetVariable, StringComparison.OrdinalIgnoreCase);
             serverSet |= string.Equals(key, ServerGcVariable, StringComparison.OrdinalIgnoreCase);
