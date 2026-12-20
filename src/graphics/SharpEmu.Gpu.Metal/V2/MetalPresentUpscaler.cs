@@ -59,6 +59,7 @@ internal sealed class MetalPresentUpscaler : IDisposable
     private MetalSuperResolutionKernels? _kernels;
     private bool? _supported;
     private ScalerState? _state;
+    private long _builds;
     private nint _lastSource;
     private long _lastSequence;
 
@@ -182,6 +183,13 @@ internal sealed class MetalPresentUpscaler : IDisposable
         return state.Output;
     }
 
+    /// <summary>The scale encoded last never ran (its command buffer was dropped): the next present scales again.</summary>
+    public void ForgetLastScale()
+    {
+        _lastSource = 0;
+        _lastSequence = 0;
+    }
+
     /// <summary>The <c>upscale=[...]</c> field of the presenter's statistics line (counts since the last report).</summary>
     public string Report()
     {
@@ -190,7 +198,7 @@ internal sealed class MetalPresentUpscaler : IDisposable
         var bilinear = Interlocked.Exchange(ref _paths[(int)MetalPresentUpscalePath.Bilinear], 0);
         var refused = Interlocked.Exchange(ref _paths[(int)MetalPresentUpscalePath.Refused], 0);
         var size = _state is { } state ? $" {state.Key.InputWidth}x{state.Key.InputHeight}->{state.Key.OutputWidth}x{state.Key.OutputHeight}" : "";
-        return $"upscale=[metalfx={metalFx} reused={reused} bilinear={bilinear} refused={refused}{size}]";
+        return $"upscale=[metalfx={metalFx} reused={reused} bilinear={bilinear} refused={refused} builds={Interlocked.Read(ref _builds)}{size}]";
     }
 
     public void Dispose()
@@ -249,9 +257,15 @@ internal sealed class MetalPresentUpscaler : IDisposable
                 return null;
             }
 
-            Console.Error.WriteLine(
-                $"[METAL-PRESENT][INFO] MetalFX spatial output scaling {key.InputWidth}x{key.InputHeight} -> " +
-                $"{key.OutputWidth}x{key.OutputHeight} format={key.ColorFormat} mode={key.ProcessingMode}.");
+            // Once per size and format would be one line per step of a live window resize; the statistics line
+            // names the current size.
+            if (Interlocked.Increment(ref _builds) == 1)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-PRESENT][INFO] MetalFX spatial output scaling {key.InputWidth}x{key.InputHeight} -> " +
+                    $"{key.OutputWidth}x{key.OutputHeight} format={key.ColorFormat} mode={key.ProcessingMode}.");
+            }
+
             return state;
         }
         finally

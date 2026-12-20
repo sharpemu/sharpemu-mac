@@ -884,6 +884,8 @@ internal static partial class MetalV2Presenter
                 MetalMemoryTelemetry.RenderEncoders.Add();
                 if (encoder == 0)
                 {
+                    // The command buffer is dropped uncommitted, the scale in it with it.
+                    _upscaler?.ForgetLastScale();
                     return;
                 }
 

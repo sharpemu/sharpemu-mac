@@ -121,7 +121,12 @@ public sealed class MetalPresentUpscalerTests(ITestOutputHelper output)
         // A new frame is.
         Assert.NotEqual(0, Run(rig, upscaler, source, W, H, sequence: 2, (OutW, OutH)));
         Assert.Equal(2, upscaler.PathCount(MetalPresentUpscalePath.MetalFx));
-        Assert.Contains("metalfx=2 reused=1 bilinear=0 refused=0 96x54->192x108", upscaler.Report());
+        Assert.Contains("metalfx=2 reused=1 bilinear=0 refused=0 builds=1 96x54->192x108", upscaler.Report());
+
+        // A scale whose command buffer was dropped is not reused.
+        upscaler.ForgetLastScale();
+        Assert.NotEqual(0, Run(rig, upscaler, source, W, H, sequence: 2, (OutW, OutH)));
+        Assert.Contains("metalfx=1 reused=0", upscaler.Report());
     }
 
     [Fact]
