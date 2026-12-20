@@ -773,7 +773,7 @@ internal sealed partial class MetalRenderHost
                 $"us={microseconds:F0} gap_us={gap:F0} {stages}draws={record.Draws} tg={record.Groups} " +
                 $"ld_mb={record.LoadBytes / 1048576.0:F1} st_mb={record.StoreBytes / 1048576.0:F1} " +
                 $"end={(record.End.Length == 0 ? "?" : record.End)} a=[{record.Shape}] sh=[{shaders}] " +
-                $"after=[{after}] n_after={record.After?.Count ?? 0} joins={record.Joins}{PassProfileDepthUse(record)}{PassProfileIndirectGroups(record)}")).Append('\n');
+                $"after=[{after}] n_after={record.After?.Count ?? 0} joins={record.Joins}{PassProfileDepthUse(record)}{PassProfileIndirectGroups(record)} t0_us={(start == ulong.MaxValue ? 0.0 : start * _ppNsPerTick / 1000.0):F0}")).Append('\n');
         }
 
         var span = lastEnd > firstStart && firstStart != ulong.MaxValue
