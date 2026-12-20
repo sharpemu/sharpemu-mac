@@ -89,6 +89,72 @@ public static class Gen5LaneObservationAnalysis
     public static Gen5VectorObservationPlan? Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave,
         bool nestedMasks)
     {
+        if (Solve(program, wave32, trackLaneSpills, trackWholeWave, nestedMasks) is not { } solution)
+        {
+            return null;
+        }
+
+        var (instructions, effects, successors, execFull, states) = solution;
+        var unobserved = new Dictionary<uint, VectorRegisterSet>();
+        for (var index = 0; index < instructions.Count; index++)
+        {
+            var writes = effects[index].Writes;
+            if (writes.IsEmpty)
+            {
+                continue;
+            }
+
+            var dead = execFull.Contains(instructions[index].Pc)
+                ? writes
+                : writes.Except(Out(index, successors, states).Observed());
+            if (!dead.IsEmpty)
+            {
+                unobserved[instructions[index].Pc] = dead;
+            }
+        }
+
+        return new Gen5VectorObservationPlan(unobserved);
+    }
+
+    /// <summary>The fixpoint both <see cref="Analyze(Gen5ShaderProgram, bool, bool, bool, bool)"/> and
+    /// <see cref="MayReadBefore"/> read: per instruction index the state at its entry.</summary>
+    private readonly record struct Solution(IReadOnlyList<Gen5ShaderInstruction> Instructions,
+        Gen5VectorObservationAnalysis.Effect[] Effects, int[][] Successors, IReadOnlySet<uint> ExecFull, State[] States);
+
+    /// <summary>
+    /// Per instruction index, the registers some lane - active or not - may read before writing
+    /// them, from the point right before the instruction runs (Live and Observed of its entry
+    /// state; a lane's read counts through a cross-lane read of another lane too). A register
+    /// outside the set holds no value any lane will use: whatever it holds there, in any lane,
+    /// the guest program's result is the same. Null where the analysis does not cover the
+    /// program.
+    /// </summary>
+    /// <remarks>Observed is the part of it read by lanes EXEC has off right before the
+    /// instruction (including any lane a cross-lane read of the instruction itself reads): a
+    /// register outside it holds nothing those lanes will use.</remarks>
+    internal static (VectorRegisterSet[] MayRead, VectorRegisterSet[] Observed)? MayReadBefore(Gen5ShaderProgram program,
+        bool wave32, bool trackLaneSpills, bool trackWholeWave, bool nestedMasks)
+    {
+        if (Solve(program, wave32, trackLaneSpills, trackWholeWave, nestedMasks) is not { } solution)
+        {
+            return null;
+        }
+
+        var mayRead = new VectorRegisterSet[solution.States.Length];
+        var observed = new VectorRegisterSet[solution.States.Length];
+        for (var index = 0; index < mayRead.Length; index++)
+        {
+            var state = solution.States[index];
+            observed[index] = state.Observed().Union(state.Wwm);
+            mayRead[index] = state.Live.Union(observed[index]);
+        }
+
+        return (mayRead, observed);
+    }
+
+    private static Solution? Solve(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave,
+        bool nestedMasks)
+    {
         var instructions = program.Instructions;
         if (instructions.Count == 0)
         {
@@ -162,25 +228,7 @@ public static class Gen5LaneObservationAnalysis
             }
         }
 
-        var unobserved = new Dictionary<uint, VectorRegisterSet>();
-        for (var index = 0; index < instructions.Count; index++)
-        {
-            var writes = effects[index].Writes;
-            if (writes.IsEmpty)
-            {
-                continue;
-            }
-
-            var dead = execFull.Contains(instructions[index].Pc)
-                ? writes
-                : writes.Except(Out(index, successors, states).Observed());
-            if (!dead.IsEmpty)
-            {
-                unobserved[instructions[index].Pc] = dead;
-            }
-        }
-
-        return new Gen5VectorObservationPlan(unobserved);
+        return new Solution(instructions, effects, successors, execFull, states);
     }
 
     private static State Out(int index, int[][] successors, State[] states)

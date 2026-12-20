@@ -230,6 +230,14 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_UNOBSERVED_NESTED=0 keeps the previous analysis.</summary>
     public bool NestedMaskUnobservedWrites { get; init; } = true;
 
+    /// <summary>EXEC shadows (<see cref="Ir.Gen5ExecShadowAnalysis"/>): in compute programs a vector
+    /// register gets a second variable holding the masked-off lanes' value, and those of its
+    /// lane-local ALU writes that outnumber the merges they make necessary run unguarded; the two
+    /// are merged ("v = exec ? v : vsh; vsh = v", or a copy) only before an instruction that may
+    /// write EXEC or reads the register in other lanes. SHARPEMU_MSL_EXEC_SHADOWS=0 guards every
+    /// write as before.</summary>
+    public bool ExecShadows { get; init; } = true;
+
     /// <summary>The unobserved-write elision for every stage but multi-wave mesh shaders.
     /// The analysis follows lanes, not simdgroups: a value an inactive lane never reads
     /// back after EXEC widens is dead in that lane whether the guest wave is one Apple
@@ -402,6 +410,7 @@ public sealed record Gen5MslCodegenOptions(
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
+        ExecShadows = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_SHADOWS") != "0",
         GeometryOutputCapacity = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GEOMETRY_CAPACITY") == "1",
         PackedFormatLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACKED_FORMAT_LOADS") != "0",
         FormatLoadComponentBounds = Environment.GetEnvironmentVariable("SHARPEMU_METAL_FORMAT_LOAD_COMPONENT_BOUNDS") != "0",

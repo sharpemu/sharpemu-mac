@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Text;
+
 namespace SharpEmu.ShaderCompiler.Metal;
 
 // EXEC guard elision.
@@ -73,9 +75,9 @@ public static partial class Gen5MslTranslator
         {
             _execKnownFull = _execRunOpen || IsExecKnownFull(instruction.Pc);
             _unobservedAluWrites = default;
-            if (IsUnobservedAluInstruction(instruction))
+            if (UnguardedWrites(instruction) is { IsEmpty: false } unguarded)
             {
-                _unobservedAluWrites = _laneObservationPlan!.UnobservedWrites(instruction.Pc);
+                _unobservedAluWrites = unguarded;
                 return;
             }
 
@@ -150,15 +152,37 @@ public static partial class Gen5MslTranslator
         /// any EXEC run, so its destination's old value need not stay alive for the lanes
         /// EXEC clears. Multi-wave mesh shaders are left out, as for the older analysis.
         /// </summary>
-        private bool IsUnobservedAluInstruction(Gen5ShaderInstruction instruction)
+        private bool IsUnobservedAluInstruction(Gen5ShaderInstruction instruction) =>
+            !UnguardedWrites(instruction).IsEmpty;
+
+        /// <summary>The registers a lane-local ALU instruction may write without its EXEC guard -
+        /// the ones no masked-off lane reads back, and the shadowed ones (see
+        /// <see cref="ShadowPlan"/>) - when they cover everything it writes; empty otherwise.</summary>
+        private Ir.VectorRegisterSet UnguardedWrites(Gen5ShaderInstruction instruction)
         {
-            if (!_options.LaneExactUnobservedWrites || !_options.ExecGuardElision || !_request.EnableExecGuardElision ||
+            if (!_options.ExecGuardElision || !_request.EnableExecGuardElision ||
                 PixelExecExcludesHelpers || LaunchesWithExecMask ||
-                !(_stage is Gen5MslStage.Compute or Gen5MslStage.Pixel or Gen5MslStage.Vertex ||
-                    (_stage == Gen5MslStage.Mesh && _waveLaneCount == 32 && Mesh.ThreadsPerThreadgroup <= 32)) ||
                 IsExecKnownFull(instruction.Pc) || !IsLaneLocalAlu(instruction))
             {
-                return false;
+                return default;
+            }
+
+            var dead = UnobservedLaneWrites(instruction.Pc);
+            if (ShadowPlan is { } shadows && shadows.Unguarded.Contains(instruction.Pc))
+            {
+                dead = dead.Union(shadows.Shadowed);
+            }
+
+            return CoversVectorDestinations(instruction, dead) ? dead : default;
+        }
+
+        private Ir.VectorRegisterSet UnobservedLaneWrites(uint pc)
+        {
+            if (!_options.LaneExactUnobservedWrites ||
+                !(_stage is Gen5MslStage.Compute or Gen5MslStage.Pixel or Gen5MslStage.Vertex ||
+                    (_stage == Gen5MslStage.Mesh && _waveLaneCount == 32 && Mesh.ThreadsPerThreadgroup <= 32)))
+            {
+                return default;
             }
 
             if (!_laneObservationPlanBuilt)
@@ -169,8 +193,12 @@ public static partial class Gen5MslTranslator
                 _laneObservationPlanBuilt = true;
             }
 
-            var dead = _laneObservationPlan?.UnobservedWrites(instruction.Pc) ?? default;
-            if (dead.IsEmpty)
+            return _laneObservationPlan?.UnobservedWrites(pc) ?? default;
+        }
+
+        private static bool CoversVectorDestinations(Gen5ShaderInstruction instruction, Ir.VectorRegisterSet set)
+        {
+            if (set.IsEmpty)
             {
                 return false;
             }
@@ -180,7 +208,7 @@ public static partial class Gen5MslTranslator
             foreach (var destination in instruction.Destinations)
             {
                 if (destination.Kind != Gen5OperandKind.VectorRegister ||
-                    !dead.Contains(destination.Value) || (wide && !dead.Contains(destination.Value + 1)))
+                    !set.Contains(destination.Value) || (wide && !set.Contains(destination.Value + 1)))
                 {
                     return false;
                 }
@@ -189,6 +217,101 @@ public static partial class Gen5MslTranslator
             }
 
             return any;
+        }
+
+        private Ir.Gen5ExecShadowAnalysis.Plan? _shadowPlan;
+        private bool _shadowPlanBuilt;
+
+        /// <summary>
+        /// EXEC shadows (<see cref="Ir.Gen5ExecShadowAnalysis"/>), for compute programs: the
+        /// shadowed registers' lane-local ALU writes run unguarded and their masked-off lanes'
+        /// values live in "vshN" between merges, which <see cref="EmitShadowMerges"/> writes before
+        /// the instructions that may change EXEC or read the register across lanes. Left out where
+        /// EXEC does not start full, for wave32 row reductions (their kept V_CNDMASK value is read
+        /// in other lanes outside the instruction stream) and for linked shader calls.
+        /// </summary>
+        private Ir.Gen5ExecShadowAnalysis.Plan? ShadowPlan
+        {
+            get
+            {
+                if (_shadowPlanBuilt)
+                {
+                    return _shadowPlan;
+                }
+
+                _shadowPlanBuilt = true;
+                if (!_options.ExecShadows || !_options.ExecGuardElision || !_request.EnableExecGuardElision ||
+                    _stage != Gen5MslStage.Compute || LaunchesWithExecMask || WaveReductionsApply ||
+                    _request.Program.Instructions.Any(static instruction => instruction.Control is
+                        ShaderCallEntryControl or ShaderCallFaultControl or ShaderCallMatchControl or ShaderCallGroupControl))
+                {
+                    return null;
+                }
+
+                _shadowPlan = Ir.Gen5ExecShadowAnalysis.Analyze(
+                    _request.Program,
+                    wave32: _waveLaneCount == 32,
+                    trackLaneSpills: _options.ExecLaneSpills,
+                    trackWholeWave: _options.ExecWholeWave,
+                    nestedMasks: _options.NestedMaskUnobservedWrites,
+                    unguardable: IsLaneLocalAlu,
+                    guarded: instruction => !IsExecKnownFull(instruction.Pc) &&
+                        !CoversVectorDestinations(instruction, UnobservedLaneWrites(instruction.Pc)));
+                return _shadowPlan;
+            }
+        }
+
+        private static string ShadowName(uint register) => $"vsh{register}";
+
+        /// <summary>Merges the shadowed registers the plan names before an instruction: lanes EXEC
+        /// has on keep the register, the others take the shadow, and both hold the result. Where
+        /// no lane EXEC has off reads the register later (EXEC provably full, or the plan's
+        /// copies) the register already holds every value a lane uses and the shadow takes a
+        /// copy.</summary>
+        private void EmitShadowMerges(Gen5ShaderInstruction instruction)
+        {
+            if (ShadowPlan is not { } shadows)
+            {
+                return;
+            }
+
+            var selects = shadows.SelectsBefore(instruction.Pc);
+            var copies = shadows.CopiesBefore(instruction.Pc);
+            if (selects.IsEmpty && copies.IsEmpty)
+            {
+                return;
+            }
+
+            CloseExecRun();
+            if (IsExecKnownFull(instruction.Pc))
+            {
+                copies = copies.Union(selects);
+                selects = default;
+            }
+
+            foreach (var register in Ir.Gen5ExecShadowAnalysis.Members(selects))
+            {
+                Line($"v[{register}] = exec ? v[{register}] : {ShadowName(register)};");
+                Line($"{ShadowName(register)} = v[{register}];");
+            }
+
+            foreach (var register in Ir.Gen5ExecShadowAnalysis.Members(copies))
+            {
+                Line($"{ShadowName(register)} = v[{register}];");
+            }
+        }
+
+        /// <summary>The shadow variables' declarations. The initial value is never one a lane uses
+        /// (the first merge after entry runs with every lane on), it only keeps the variable defined.</summary>
+        private void DeclareShadows(StringBuilder source)
+        {
+            if (_shadowPlanBuilt && _shadowPlan is { } shadows)
+            {
+                foreach (var register in Ir.Gen5ExecShadowAnalysis.Members(shadows.Shadowed))
+                {
+                    source.AppendLine($"    uint {ShadowName(register)} = 0u;");
+                }
+            }
         }
 
         /// <summary>

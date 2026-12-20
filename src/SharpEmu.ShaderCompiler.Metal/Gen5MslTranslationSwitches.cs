@@ -43,6 +43,7 @@ public static class Gen5MslTranslationSwitches
         "SHARPEMU_MSL_EXECGUARD",
         "SHARPEMU_MSL_EXEC_LANE_SPILLS",
         "SHARPEMU_MSL_EXEC_RUNS",
+        "SHARPEMU_MSL_EXEC_SHADOWS",
         "SHARPEMU_MSL_EXEC_WWM",
         "SHARPEMU_MSL_EXIT_ARM_JOINS",
         "SHARPEMU_MSL_EXIT_TAILS",

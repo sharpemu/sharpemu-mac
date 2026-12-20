@@ -2269,6 +2269,12 @@ public static partial class Gen5MslTranslator
                     return true;
                 }
 
+                EmitShadowMerges(instruction);
+                if (!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1]))
+                {
+                    EmitShadowMerges(instructions[index + 1]);
+                }
+
                 if (inExecRun)
                 {
                     OpenExecRun();

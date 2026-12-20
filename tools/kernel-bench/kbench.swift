@@ -193,8 +193,8 @@ struct Kernel { let file: String; let pipeline: MTLComputePipelineState; let fie
 func build(_ file: String) -> Kernel {
     let src = try! String(contentsOfFile: file, encoding: .utf8)
     let opts = MTLCompileOptions()
-    opts.mathMode = .safe
-    if let mm = sets["mathmode"], mm == "relaxed" { opts.mathMode = .relaxed }
+    opts.mathMode = .relaxed  // as the emulator compiles (MslMathMode.Default); mathmode=safe for the other
+    if let mm = sets["mathmode"], mm == "safe" { opts.mathMode = .safe }
     if let mm = sets["mathmode"], mm == "fast" { opts.mathMode = .fast }
     if src.hasPrefix("// kbench:mathmode=fast") { opts.mathMode = .fast }
     let lib: MTLLibrary

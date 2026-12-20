@@ -17,7 +17,7 @@ using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.ShaderCompiler.Tests;
 
-public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper output)
+public sealed partial class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper output)
 {
     private const uint Exec = 126;
     private const uint Vcc = 106;
@@ -235,7 +235,11 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
     }
 
     // Returns the trace of every vector value a lane reads, or null when the step budget runs out.
-    private static List<(int, int, uint)>? Run(List<Op> ops, Gen5VectorObservationPlan? plan, uint[] pcs, int seed, bool wave32)
+    // shadows: also run the EXEC shadow plan as the translator emits it - its merges before each instruction
+    // ("v = exec ? v : vsh; vsh = v", or the copy "vsh = v"), and its unguarded writes, which give a masked-off
+    // lane a poison value instead of keeping its own.
+    private static List<(int, int, uint)>? Run(List<Op> ops, Gen5VectorObservationPlan? plan, uint[] pcs, int seed, bool wave32,
+        Gen5ExecShadowAnalysis.Plan? shadows = null)
     {
         var lanes = wave32 ? 32 : 64;
         var full = wave32 ? 0xFFFF_FFFFul : ulong.MaxValue;
@@ -262,6 +266,15 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
             m.S[p] = (((ulong)(uint)random.Next() << 32) | (uint)random.Next()) & full;
         }
 
+        var shadow = new uint[32, 64];
+        for (var r = 0; r < 32; r++)
+        {
+            for (var lane = 0; lane < 64; lane++)
+            {
+                shadow[r, lane] = 0xBAD0000u + (uint)(r * 64 + lane);
+            }
+        }
+
         var s30 = (uint)random.Next(0, 2);
         var trace = new List<(int, int, uint)>();
         var steps = 0;
@@ -276,11 +289,34 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
             var o = ops[i];
             var e = m.ExecMask;
             var next = i + 1;
+            if (shadows is not null)
+            {
+                var selects = shadows.SelectsBefore(pcs[i]);
+                var copies = shadows.CopiesBefore(pcs[i]);
+                for (var r = 0u; r < 32; r++)
+                {
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (selects.Contains(r))
+                        {
+                            m.V[r, lane] = ((e >> lane) & 1) != 0 ? m.V[r, lane] : shadow[r, lane];
+                            shadow[r, lane] = m.V[r, lane];
+                        }
+                        else if (copies.Contains(r))
+                        {
+                            shadow[r, lane] = m.V[r, lane];
+                        }
+                    }
+                }
+            }
+
             switch (o.Kind)
             {
                 case K.VAdd:
                 {
                     var all = plan is not null && plan.UnobservedWrites(pcs[i]).Contains(o.A);
+                    var poison = shadows is not null && shadows.Unguarded.Contains(pcs[i]);
+                    all |= poison;
                     var values = new uint[64];
                     for (var lane = 0; lane < lanes; lane++)
                     {
@@ -293,9 +329,13 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
 
                     for (var lane = 0; lane < lanes; lane++)
                     {
-                        if (all || ((e >> lane) & 1) != 0)
+                        if (((e >> lane) & 1) != 0)
                         {
                             m.V[o.A, lane] = values[lane];
+                        }
+                        else if (all)
+                        {
+                            m.V[o.A, lane] = poison ? 0xDEAD0000u + (uint)(i * 64 + lane) : values[lane];
                         }
                     }
 
