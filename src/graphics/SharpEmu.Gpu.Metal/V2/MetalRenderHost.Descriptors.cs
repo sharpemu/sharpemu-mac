@@ -791,9 +791,10 @@ internal sealed partial class MetalRenderHost
             _imageCache.TraceStencilTwin(in request, storage: true);
         }
 
-        if (!storage && _imageCache.TryFindStencilTwin(in request, out var stencilTwin))
+        if (!storage && _imageCache.TryFindStencilTwin(
+                in request, compute: prepared.Program.Stage == ShaderStageKind.Compute, out var stencilTwin))
         {
-            // A multisampled depth image's stencil read as 8-bit integers: its own stencil view.
+            // A depth image's stencil read as 8-bit integers: its own stencil view (MetalImageCache.StencilTwin.cs).
             prepared.Images[index] = stencilTwin;
             prepared.Requests[index] = request;
             prepared.IsStorage[index] = false;
