@@ -96,14 +96,21 @@ public sealed class OwnMemorySceneTests(ITestOutputHelper output) : SceneTestBas
         rig.Submit(pm4);
     }
 
-    /// <summary>A pointer into a range that was unmapped when the table was built reads zero; mapped mid-run, the next dispatch reads the bytes.</summary>
+    /// <summary>
+    /// A pointer into a range that was unmapped when the table was built reads zero; mapped mid-run, the next dispatch reads
+    /// the bytes and its stores land. The mapping lies in a granule nothing else the scene binds lies in, and the rig's reach
+    /// profile starts empty, so the granule is reached only through the dispatch's own evaluated range
+    /// (MetalRenderHost.NameDeviceAddressRangeReach): a window the command buffer did not name would read zero and drop
+    /// the stores. No lookup may report a miss.
+    /// </summary>
     [Fact]
     public void AGuestPointerIntoAMappingAddedMidRunIsReadByTheNextDispatch()
     {
         using var rig = CreateRig(ownMemory: true);
         if (rig is null) return;
         const uint threads = 128;
-        var region = rig.Memory.Origin + (8 * Mebibyte);
+        // Past the first two 32 MiB granules of the rig's block; the returned words are allocated at its start.
+        var region = rig.Memory.Origin + (64 * Mebibyte);
         var returned = rig.Memory.Allocate(threads * 4, 256);
         var data = region + 0x10000;
         // The words sit in the block before it is unmapped: a table that covered the range would read them.
@@ -128,6 +135,11 @@ public sealed class OwnMemorySceneTests(ITestOutputHelper output) : SceneTestBas
             Assert.Equal((uint)(index * 3 + 7) + 1000, loaded[index]);
             Assert.Equal((uint)(index * 3 + 7) + 1000, stored[index]);
         }
+
+        var perf = rig.Host.DescribeDeviceAddressReachCounters();
+        Output.WriteLine(perf);
+        Assert.Contains(" da_misses=0 ", perf);
+        Assert.DoesNotContain(" da_range_learned=0 ", perf);
     }
 
     /// <summary>A V# and a T# naming addresses inside a mapping added after the rig's first work are bound and read by the next dispatch and draw.</summary>

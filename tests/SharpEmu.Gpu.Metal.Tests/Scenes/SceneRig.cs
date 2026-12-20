@@ -67,9 +67,11 @@ internal sealed unsafe class SceneRig : IDisposable
     // A rig with its own guest memory sits at slots of 256 MiB from here, one per live rig: parallel scenes never share a range.
     private const ulong OwnBase = 0x5_0000_0000;
     private const ulong OwnStride = 0x1000_0000;
-    private const ulong OwnLength = 16 * 1024 * 1024;
+    // More than two 32 MiB granules: a scene can put a range in a granule nothing else it binds lies in.
+    private const ulong OwnLength = 80 * 1024 * 1024;
     private static readonly SortedSet<int> OwnSlots = [];
     private readonly int _ownSlot = -1;
+    private readonly string _reachDirectory;
 
     /// <summary>
     /// A rig with its own guest GPU memory registration when <paramref name="ownMemory"/> is set: the rig's block lives at an
@@ -130,6 +132,10 @@ internal sealed unsafe class SceneRig : IDisposable
             }
         }
         Host = new MetalRenderHost(device, _queue, Memory, Memory, _pages, _relay);
+        // Each rig learns its device-address reach from nothing: a profile left by earlier scenes or runs would
+        // name granules a scene expects to be reached only through what it binds.
+        _reachDirectory = Path.Combine(Path.GetTempPath(), $"sharpemu-scene-reach-{Guid.NewGuid():N}");
+        Host.ReachProfileDirectory = _reachDirectory;
         _relay.BindCurrentThread();
         Host.InitializeCommandStream(flipTarget ?? new FlipTarget());
     }
@@ -381,6 +387,14 @@ internal sealed unsafe class SceneRig : IDisposable
             foreach (var code in _registeredShaders)
             {
                 Headers.TryRemove(code, out _);
+            }
+
+            try
+            {
+                if (Directory.Exists(_reachDirectory)) Directory.Delete(_reachDirectory, recursive: true);
+            }
+            catch (IOException)
+            {
             }
 
             FatalHook.SetValue(null, _savedFatal);

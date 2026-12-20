@@ -361,6 +361,51 @@ internal sealed class MetalDeviceAddressTable
     }
 
     /// <summary>
+    /// Adds to <paramref name="granules"/> the granule of every entry that overlaps the guest
+    /// range [<paramref name="address"/>, <paramref name="address"/> + <paramref name="size"/>):
+    /// the granules a lookup of an address in it may land in. Entries are sorted by first page.
+    /// </summary>
+    public void AddGranulesOverlapping(ulong address, ulong size, MetalWindowSet granules)
+    {
+        if (size == 0 || _entries.Count == 0)
+        {
+            return;
+        }
+
+        var firstPage = address >> DeviceAddressPaging.PageBits;
+        var endPage = ((address + size - 1) >> DeviceAddressPaging.PageBits) + 1;
+        // The last entry starting at or before the first page may still cover it.
+        int low = 0, high = _entries.Count - 1, start = 0;
+        while (low <= high)
+        {
+            var middle = (low + high) >> 1;
+            if (_entries[middle].FirstPage <= firstPage)
+            {
+                start = middle;
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle - 1;
+            }
+        }
+
+        for (var index = start; index < _entries.Count; index++)
+        {
+            var (page, pages, _) = _entries[index];
+            if (page >= endPage)
+            {
+                break;
+            }
+
+            if (page + (pages & PageCountMask) > firstPage)
+            {
+                granules.Add(_entryGranules[index]);
+            }
+        }
+    }
+
+    /// <summary>
     /// Writes the table and its granule index. An entry in a window outside
     /// <paramref name="namedWindows"/> is flagged with its granule; null flags none.
     /// </summary>
