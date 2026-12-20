@@ -32,6 +32,9 @@ internal sealed class DrawIdentityCensus
     internal static readonly int MaxHashedBytes =
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DIAG_DRAW_IDENTITY_MAX_RANGE"), out var max) && max > 0 ? max : 1 << 20;
 
+    // Run lengths reported (before Shared: its constructor sizes an array by this).
+    private static readonly int[] RunBuckets = [8, 64, 256];
+
     internal static DrawIdentityCensus Shared { get; } = new();
 
     /// <summary>Worst first: a draw counts in the first class whose inputs differ from its counterpart's.</summary>
@@ -65,8 +68,13 @@ internal sealed class DrawIdentityCensus
 
     internal struct DrawFact
     {
-        public ulong Target;
-        public ulong Pipeline;
+        public ulong TargetKey;     // the targets' addresses (what passes are matched by)
+        public ulong Target;        // the targets' values, the key included
+        public ulong Pipeline;      // everything below, combined
+        public ulong PipelineHandle; // the host pipeline the recorder bound last
+        public ulong Programs;      // program hashes, shader bases, pixel stage on/off, mesh
+        public ulong Dynamic;       // dynamic state and depth/stencil state
+        public ulong Layout;        // vertex attributes and strides, topology, primitive restart
         public ulong Images;
         public ulong Geometry;
         public ulong Addresses;
@@ -90,6 +98,8 @@ internal sealed class DrawIdentityCensus
     private sealed class Frame
     {
         public readonly List<Pass> Passes = new();
+        public readonly List<DrawFact> All = new();
+        public readonly HashSet<int> PassStarts = new();
         public readonly Dictionary<ulong, Pass> ByKey = new();
         public readonly Dictionary<ulong, int> Occurrences = new();
         public long Serial = long.MinValue;
@@ -98,6 +108,8 @@ internal sealed class DrawIdentityCensus
         public void Clear()
         {
             Passes.Clear();
+            All.Clear();
+            PassStarts.Clear();
             ByKey.Clear();
             Occurrences.Clear();
             Serial = long.MinValue;
@@ -131,6 +143,14 @@ internal sealed class DrawIdentityCensus
     private long _passesOpsSame;
     private readonly long[] _passesRepeat = new long[4];
     private readonly long[] _drawsInRepeat = new long[4];
+    private readonly long[] _positional = new long[(int)DrawClass.Count];
+    private readonly long[] _keyed = new long[(int)DrawClass.Count];
+    private readonly long[] _pipelineBy = new long[4];
+    private readonly long[] _runDraws = new long[RunBuckets.Length];
+    private long _passStarts;
+    private long _passStartsSame;
+    private readonly Dictionary<ulong, int> _keyIndex = new();
+    private readonly Dictionary<ulong, int> _keyCount = new();
     private long _rangesHashed;
     private long _bytesHashed;
     private long _truncatedRanges;
@@ -211,6 +231,7 @@ internal sealed class DrawIdentityCensus
         }
 
         pass.Draws.Add(fact);
+        _current.All.Add(fact);
     }
 
     /// <summary>A recorded item that is not a draw (clear, resolve, copy, tessellation): part of the pass's op signature.</summary>
@@ -254,6 +275,7 @@ internal sealed class DrawIdentityCensus
         var key = Mix(targetKey, (ulong)occurrence);
         occurrence++;
         var pass = new Pass { Key = key, TargetDetail = targetDetail, Ops = _pendingOpsSerial == passSerial ? _pendingOps : 0 };
+        frame.PassStarts.Add(frame.All.Count);
         _pendingOpsSerial = long.MinValue;
         frame.Passes.Add(pass);
         frame.ByKey[key] = pass;
@@ -292,6 +314,7 @@ internal sealed class DrawIdentityCensus
         if (_havePrevious)
         {
             Compare(_current, _previous, _haveBeforePrevious ? _beforePrevious : null);
+            CompareFrameWide(_current, _previous);
             _frames++;
         }
 
@@ -379,6 +402,114 @@ internal sealed class DrawIdentityCensus
         }
     }
 
+    // The frame as one sequence: by index in the frame (positional), and by content key plus occurrence (keyed: the
+    // draw's counterpart wherever it sits in N-1). Also the runs of consecutive positional draws whose class is at most
+    // Relocated, and how many pass starts sit at the same frame index as in N-1.
+    private void CompareFrameWide(Frame frame, Frame previous)
+    {
+        var draws = CollectionsMarshal.AsSpan(frame.All);
+        var before = CollectionsMarshal.AsSpan(previous.All);
+        var run = 0;
+        for (var index = 0; index < draws.Length; index++)
+        {
+            var drawClass = index < before.Length ? Classify(in draws[index], in before[index], out _) : DrawClass.NoCounterpart;
+            _positional[(int)drawClass]++;
+            if (drawClass == DrawClass.Pipeline)
+            {
+                ref readonly var a = ref draws[index];
+                ref readonly var b = ref before[index];
+                if (a.PipelineHandle != b.PipelineHandle) _pipelineBy[0]++;
+                if (a.Programs != b.Programs) _pipelineBy[1]++;
+                if (a.Dynamic != b.Dynamic) _pipelineBy[2]++;
+                if (a.Layout != b.Layout) _pipelineBy[3]++;
+            }
+
+            if (drawClass <= DrawClass.Relocated)
+            {
+                run++;
+            }
+            else
+            {
+                CloseRun(run);
+                run = 0;
+            }
+        }
+
+        CloseRun(run);
+
+        foreach (var start in frame.PassStarts)
+        {
+            _passStarts++;
+            if (previous.PassStarts.Contains(start))
+            {
+                _passStartsSame++;
+            }
+        }
+
+        // Keyed: full key (targets, pipeline, images, geometry), then without geometry, then without images.
+        Span<int> matched = draws.Length <= 16384 ? stackalloc int[draws.Length] : new int[draws.Length];
+        matched.Fill(-1);
+        for (var level = 0; level < 3; level++)
+        {
+            _keyIndex.Clear();
+            _keyCount.Clear();
+            for (var index = 0; index < before.Length; index++)
+            {
+                var key = KeyOf(in before[index], level);
+                ref var count = ref CollectionsMarshal.GetValueRefOrAddDefault(_keyCount, key, out _);
+                _keyIndex[Mix(key, (ulong)count)] = index;
+                count++;
+            }
+
+            _keyCount.Clear();
+            for (var index = 0; index < draws.Length; index++)
+            {
+                var key = KeyOf(in draws[index], level);
+                ref var count = ref CollectionsMarshal.GetValueRefOrAddDefault(_keyCount, key, out _);
+                var occurrence = count++;
+                if (matched[index] >= 0 || !_keyIndex.TryGetValue(Mix(key, (ulong)occurrence), out var found))
+                {
+                    continue;
+                }
+
+                matched[index] = level;
+                var drawClass = level switch
+                {
+                    0 => Classify(in draws[index], in before[found], out _),
+                    1 => DrawClass.Geometry,
+                    _ => DrawClass.Images,
+                };
+                _keyed[(int)drawClass]++;
+            }
+        }
+
+        foreach (var level in matched)
+        {
+            if (level < 0)
+            {
+                _keyed[(int)DrawClass.NoCounterpart]++;
+            }
+        }
+    }
+
+    private static ulong KeyOf(in DrawFact draw, int level) => level switch
+    {
+        0 => Mix(Mix(Mix(draw.Target, draw.Pipeline), draw.Images), draw.Geometry),
+        1 => Mix(Mix(draw.Target, draw.Pipeline), draw.Images),
+        _ => Mix(draw.Target, draw.Pipeline),
+    };
+
+    private void CloseRun(int run)
+    {
+        for (var bucket = 0; bucket < RunBuckets.Length; bucket++)
+        {
+            if (run >= RunBuckets[bucket])
+            {
+                _runDraws[bucket] += run;
+            }
+        }
+    }
+
     private void Count(DrawClass drawClass, in DrawFact draw)
     {
         _classes[(int)drawClass]++;
@@ -461,6 +592,12 @@ internal sealed class DrawIdentityCensus
                 $"{(set == 0 ? "" : ",")}{RepeatNames[set]}:{(double)_passesRepeat[set] / frames:F1}/{(double)_drawsInRepeat[set] / frames:F0}/{100.0 * _drawsInRepeat[set] / draws:F1}"));
         }
 
+        AppendClasses(builder, " frame_pos(%)=", _positional, draws);
+        AppendClasses(builder, " keyed(%)=", _keyed, draws);
+        builder.Append(FormattableString.Invariant(
+            $" pipeline_by/frame=handle:{_pipelineBy[0] / (double)frames:F0},programs:{_pipelineBy[1] / (double)frames:F0},dynamic:{_pipelineBy[2] / (double)frames:F0},layout:{_pipelineBy[3] / (double)frames:F0}"));
+        builder.Append(FormattableString.Invariant(
+            $" runs_le_relocated(%draws)=ge8:{100.0 * _runDraws[0] / draws:F1},ge64:{100.0 * _runDraws[1] / draws:F1},ge256:{100.0 * _runDraws[2] / draws:F1} pass_starts_same={100.0 * _passStartsSame / Math.Max(1, _passStarts):F1}%"));
         builder.Append(FormattableString.Invariant(
             $" hashed/frame={(double)_rangesHashed / frames:F0} ranges {(double)_bytesHashed / frames / (1 << 20):F1} MiB truncated={(double)_truncatedRanges / frames:F1} ranges/{(double)_truncatedDraws / frames:F0} draws read_failed={_readFailures} ops/frame={(double)_ops / frames:F0} outside_pass={_drawsOutsidePass} census_ms/frame={Stopwatch.GetElapsedTime(0, _censusTicks).TotalMilliseconds / frames:F1}"));
 
@@ -468,12 +605,26 @@ internal sealed class DrawIdentityCensus
         _passesSameCount = _passesTargetsSame = _passesOpsSame = 0;
         _rangesHashed = _bytesHashed = _truncatedRanges = _truncatedDraws = _readFailures = _ops = _drawsOutsidePass = _censusTicks = 0;
         Array.Clear(_classes);
+        Array.Clear(_positional);
+        Array.Clear(_keyed);
+        Array.Clear(_pipelineBy);
+        Array.Clear(_runDraws);
+        _passStarts = _passStartsSame = 0;
         Array.Clear(_replayedByClass);
         Array.Clear(_contentKinds);
         Array.Clear(_passesRepeat);
         Array.Clear(_drawsInRepeat);
         _windowStart = Stopwatch.GetTimestamp();
         return builder.ToString();
+    }
+
+    private static void AppendClasses(StringBuilder builder, string label, long[] counts, long draws)
+    {
+        builder.Append(label);
+        for (var index = 0; index < counts.Length; index++)
+        {
+            builder.Append(FormattableString.Invariant($"{(index == 0 ? "" : ",")}{ClassNames[index]}:{100.0 * counts[index] / draws:F1}"));
+        }
     }
 
     internal static ulong Mix(ulong hash, ulong value)

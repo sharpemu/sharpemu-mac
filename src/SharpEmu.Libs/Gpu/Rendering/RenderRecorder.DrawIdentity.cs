@@ -65,10 +65,10 @@ internal sealed partial class RenderRecorder
             targetKey = Mix(Mix(targetKey, depth.DepthAddress), depth.StencilAddress);
             detail = Mix(detail, (ulong)depth.Format);
             detail = Mix(detail, ((ulong)depth.Width << 32) | depth.Height);
-            detail = Mix(detail, (ulong)state.Depth.Target.State.GetHashCode());
             detail = Mix(detail, state.Depth.LoadClear ? 1ul : 2ul);
         }
 
+        fact.TargetKey = targetKey;
         fact.Target = Mix(targetKey, detail);
 
         var vertexInput = state.Programs.VertexInput;
@@ -76,27 +76,34 @@ internal sealed partial class RenderRecorder
         var vertex = vertexInput.Stage;
         var pixel = state.PixelActive ? pixelInput.Stage : default;
 
-        // Pipeline: the host pipeline the recorder last bound, the programs and the vertex layout, the dynamic state.
-        var pipeline = _pipeline.Valid ? _pipeline.Handle.Pipeline : 0;
-        pipeline = Mix(pipeline, vertex.Program?.Hash ?? 0);
-        pipeline = Mix(pipeline, vertex.ShaderBase);
-        pipeline = Mix(pipeline, state.PixelActive ? 1ul : 2ul);
-        pipeline = Mix(pipeline, pixel.Program?.Hash ?? 0);
-        pipeline = Mix(pipeline, pixel.ShaderBase);
-        pipeline = Mix(pipeline, state.Programs.MeshInput is null ? 3ul : 4ul);
-        pipeline = Mix(pipeline, ((ulong)(uint)record.Topology << 8) | (record.PrimitiveRestart ? 1ul : 0ul));
-        pipeline = Mix(pipeline, (ulong)record.Dynamic.GetHashCode());
+        // Pipeline: the host pipeline the recorder last bound, the programs, the vertex layout, the dynamic state.
+        fact.PipelineHandle = _pipeline.Valid ? Mix(_pipeline.Handle.Pipeline, _pipeline.Handle.Layout) : 0;
+        var programs = Mix(vertex.Program?.Hash ?? 0, vertex.ShaderBase);
+        programs = Mix(programs, state.PixelActive ? 1ul : 2ul);
+        programs = Mix(programs, pixel.Program?.Hash ?? 0);
+        programs = Mix(programs, pixel.ShaderBase);
+        programs = Mix(programs, state.Programs.MeshInput is null ? 3ul : 4ul);
+        fact.Programs = programs;
+        var dynamic = Mix((ulong)record.Dynamic.GetHashCode(), state.DepthResolved ? (ulong)state.Depth.Target.State.GetHashCode() : 0);
+        fact.Dynamic = dynamic;
+        var layout = ((ulong)(uint)record.Topology << 8) | (record.PrimitiveRestart ? 1ul : 0ul);
         foreach (var attribute in vertexInput.Attributes)
         {
-            pipeline = Mix(pipeline, (ulong)attribute.GetHashCode());
+            // The descriptor's address is geometry (the vertex buffers below), not layout.
+            var descriptor = attribute.Descriptor;
+            layout = Mix(layout, ((ulong)descriptor.Stride << 32) | descriptor.Word3);
+            layout = Mix(layout, ((ulong)(uint)attribute.RegisterStart << 32) | (uint)attribute.RegisterCount);
+            layout = Mix(layout, ((ulong)(uint)attribute.AttributeId << 32) | attribute.FetchIndex);
+            layout = Mix(layout, ((ulong)(uint)attribute.BufferIndex << 32) | attribute.OffsetBytes);
         }
 
         foreach (var buffer in vertexInput.Buffers)
         {
-            pipeline = Mix(pipeline, ((ulong)buffer.Stride << 1) | (buffer.PerInstance ? 1ul : 0ul));
+            layout = Mix(layout, ((ulong)buffer.Stride << 1) | (buffer.PerInstance ? 1ul : 0ul));
         }
 
-        fact.Pipeline = pipeline;
+        fact.Layout = layout;
+        fact.Pipeline = Mix(Mix(Mix(fact.PipelineHandle, programs), dynamic), layout);
 
         // Per-draw geometry: counts and offsets, the index buffer's and the vertex buffers' places.
         ref readonly var draw = ref record.Draw;

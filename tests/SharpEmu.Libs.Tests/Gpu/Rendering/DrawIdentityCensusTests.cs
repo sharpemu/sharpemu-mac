@@ -117,6 +117,48 @@ public sealed class DrawIdentityCensusTests
     }
 
     [Fact]
+    public void FrameWideViewsMatchByIndexAndByContentKey()
+    {
+        var census = new DrawIdentityCensus();
+        // Frame 1: draws X Y Z in one pass.
+        census.NoteDrawForTest(1, 0xA, Fact(100));
+        census.NoteDrawForTest(1, 0xA, Fact(200));
+        census.NoteDrawForTest(1, 0xA, Fact(300));
+        census.CloseFrameForTest();
+        // Frame 2: the same draws in another order, split over two passes (Z's constants moved).
+        census.NoteDrawForTest(2, 0xA, Fact(300) with { Addresses = 7 });
+        census.NoteDrawForTest(3, 0xB, Fact(100));
+        census.NoteDrawForTest(3, 0xB, Fact(200));
+        var report = census.CloseFrameForTest();
+        // By index: Z vs X, X vs Y, Y vs Z all differ in their target first.
+        Assert.Contains("frame_pos(%)=identical:0.0,contents:0.0,relocated:0.0,geometry:0.0,images:0.0,pipeline:0.0,target:100.0,", report);
+        // By key every draw finds its counterpart.
+        Assert.Contains("keyed(%)=identical:66.7,contents:0.0,relocated:33.3,", report);
+        Assert.Contains("pass_starts_same=50.0%", report);
+    }
+
+    [Fact]
+    public void PipelineDifferencesAreBrokenDownAndRunsAreCounted()
+    {
+        var census = new DrawIdentityCensus();
+        for (var index = 0; index < 10; index++)
+        {
+            census.NoteDrawForTest(1, 0xA, Fact((ulong)index * 100));
+        }
+
+        census.CloseFrameForTest();
+        for (var index = 0; index < 10; index++)
+        {
+            var fact = Fact((ulong)index * 100);
+            census.NoteDrawForTest(2, 0xA, index == 9 ? fact with { Pipeline = 1, Dynamic = 5 } : fact);
+        }
+
+        var report = census.CloseFrameForTest();
+        Assert.Contains("pipeline_by/frame=handle:0,programs:0,dynamic:1,layout:0", report);
+        Assert.Contains("runs_le_relocated(%draws)=ge8:90.0,ge64:0.0", report);
+    }
+
+    [Fact]
     public void RangeBytesAreHashedOncePerFrameAndFollowTheContents()
     {
         var host = new RecordingRenderHost();
