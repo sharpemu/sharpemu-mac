@@ -13,6 +13,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// post-processing buffers are still queued or running on the main queue. A phase ends at the commit of the
 /// first buffer with at least SHARPEMU_GATE_HOIST_PROBE_DRAWS draws (default 64) or after
 /// SHARPEMU_GATE_HOIST_PROBE_MAX buffers (default 8).
+/// SHARPEMU_GATE_HOIST_PROBE_GAP_MS=&lt;ms&gt; (default 0, off) ends a phase instead where the stream paused: the first
+/// buffer opened more than that long after the previous commit goes to the main queue, as does everything after it, so
+/// only the work the guest submitted before it began to wait is hoisted (the post-present buffers), not the next
+/// frame's own buffers. The draw and buffer limits then apply only as a cap (SHARPEMU_GATE_HOIST_PROBE_MAX).
 /// <list type="bullet">
 /// <item>A hoisted buffer signals its own shared event. Its completion work (label writes, end-of-pipe
 /// interrupts) runs on a second completion thread when that buffer completes, so its labels can land
@@ -32,6 +36,9 @@ internal sealed partial class MetalRenderHost
 
     private static readonly int GateHoistDraws = ReadHoistSetting("SHARPEMU_GATE_HOIST_PROBE_DRAWS", 64);
     private static readonly int GateHoistMaxBuffers = ReadHoistSetting("SHARPEMU_GATE_HOIST_PROBE_MAX", 8);
+    private static readonly long GateHoistGapTicks =
+        ReadHoistSetting("SHARPEMU_GATE_HOIST_PROBE_GAP_MS", 0) * System.Diagnostics.Stopwatch.Frequency / 1000;
+    private long _hoistGapEnds;
     private static readonly nint SelNewCommandQueueForHoist = MetalNative.Selector("newCommandQueue");
     private const int MaxHoistReports = 400;
 
@@ -78,6 +85,15 @@ internal sealed partial class MetalRenderHost
     // Before the command buffer for `serial` is created.
     private void BeginGateHoistBuffer(ulong serial)
     {
+        if (_hoistPhase && GateHoistGapTicks > 0 &&
+            System.Diagnostics.Stopwatch.GetTimestamp() - _lastCommitTimestamp > GateHoistGapTicks)
+        {
+            // The stream paused since the last commit: the guest was waiting, and this buffer is its next frame.
+            _hoistPhase = false;
+            _hoistGapEnds++;
+            ReportHoistPhase("gap");
+        }
+
         _openOnHoist = _hoistPhase;
         _drawsInBuffer = 0;
         if (_openOnHoist)
@@ -119,7 +135,9 @@ internal sealed partial class MetalRenderHost
 
             MetalNative.SendVoid(shadow, SelCommit);
             _hoistPhaseLine?.Append(CultureInfo.InvariantCulture, $" {serial}:{_drawsInBuffer}");
-            string? end = present ? "present" : _drawsInBuffer >= GateHoistDraws ? "draws" : _hoistPhaseBuffers >= GateHoistMaxBuffers ? "max" : null;
+            string? end = present ? "present"
+                : GateHoistGapTicks == 0 && _drawsInBuffer >= GateHoistDraws ? "draws"
+                : _hoistPhaseBuffers >= GateHoistMaxBuffers ? "max" : null;
             if (present)
             {
                 _hoistedPresents++;
@@ -155,7 +173,7 @@ internal sealed partial class MetalRenderHost
             _hoistReports++;
             Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"[METAL-V2][GATE-HOIST] present={_hoistPhasePresent} end={end} hoisted_total={_hoistedBuffers} " +
-                $"hoisted_presents={_hoistedPresents} buffers(serial:draws)={line}"));
+                $"hoisted_presents={_hoistedPresents} gap_ends={_hoistGapEnds} buffers(serial:draws)={line}"));
         }
 
         _hoistPhaseLine = null;
