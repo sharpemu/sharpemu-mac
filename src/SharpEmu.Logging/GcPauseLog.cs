@@ -73,7 +73,7 @@ public static class GcPauseLog
 /// One <c>[GC-DETAIL] pid=.. index=..</c> line per collection (only when suspend + GC time reaches the same
 /// 10 ms threshold as [GC-PAUSE]; printed at GCRestartEEBegin because GCHeapStats follows GCEnd), from the runtime's GC events at Informational level (keyword 0x1; no
 /// GCAllocationTick, so no Verbose cost). Payload fields are read by name. Fields (absent when no event gave them):
-/// reason, type (GCStart_V2); suspend_ms, suspend_reason (GCSuspendEEBegin/End); gc_ms (GCStart to GCEnd);
+/// start_unix_us (wall clock at suspension or GCStart); reason, type (GCStart_V2); suspend_ms, suspend_reason (GCSuspendEEBegin/End); gc_ms (GCStart to GCEnd);
 /// mark_ms (first to last GCMarkWithType) and mark_{stack,fq,handles,older,sizedref,overflow,dependent}_kb
 /// (promoted bytes summed over heaps); post_mark_ms (last mark event to GCEnd, i.e. plan/relocate/compact/sweep,
 /// the runtime has no per-phase events); gen0/1/2/loh/poh_mb and promoted0/1/2_kb, pinned, handles (GCHeapStats_V2);
@@ -296,6 +296,14 @@ internal sealed class GcDetailListener : EventListener
         }
 
         sb.Append("[GC-DETAIL] pid=").Append(_pid).Append(" index=").Append(_count.ToString(ic));
+        // Wall-clock start of the pause (suspension, else GCStart), on the clock frame-times.txt names (t0_unix_us).
+        var start = _suspendBegin != default ? _suspendBegin : _gcStart;
+        if (start != default)
+        {
+            var unixMicroseconds = (start.ToUniversalTime() - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
+            sb.Append(" start_unix_us=").Append(unixMicroseconds.ToString(ic));
+        }
+
         Name(sb, "reason", _reason, Reasons);
         Name(sb, "type", _type, Types);
         if (suspendMs >= 0)
