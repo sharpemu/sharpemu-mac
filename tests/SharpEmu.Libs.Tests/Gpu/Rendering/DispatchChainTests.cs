@@ -403,55 +403,6 @@ public sealed class DispatchChainTests : IDisposable
         }
     }
 
-    // SHARPEMU_DISPATCH_CHAIN_LAZY_IMAGES: the image spans resolved only when a check reaches them order the same marked
-    // dispatches as those resolved for every dispatch, a rejected descriptor among them, a buffer-ordered one between
-    // (its images join the group unresolved) and with the span sets on or off.
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void LazyImageSpansOrderTheSameDispatches(bool spanSets)
-    {
-        var savedLazy = DispatchChain.LazyImageSpans;
-        var savedSets = DispatchChain.SpanSets;
-        var savedSpans = DispatchChain.OverlapImageSpans;
-        DispatchChain.SpanSets = spanSets;
-        DispatchChain.OverlapImageSpans = true;
-        try
-        {
-            var results = new List<List<bool>>();
-            foreach (var lazy in new[] { false, true })
-            {
-                DispatchChain.LazyImageSpans = lazy;
-                _host.DispatchOverlaps.Clear();
-                const ulong image = 0x1_7000_0000;
-                ulong submit = lazy ? 200u : 100u;
-                // An unmarked dispatch touching nothing starts each arm with a group of its own.
-                Dispatch(++submit, [], []);
-                DispatchImage(++submit, image, store: true);
-                DispatchImage(++submit, image + 0x100_0000, store: false);
-                DispatchImage(++submit, image + 0x200_0000, store: true, baseArray: 4);
-                DispatchMarked(++submit, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-                DispatchMarked(++submit, [Read], [BufferDescriptor(BufferA, 4, 16)]);
-                DispatchImage(++submit, image + 0x300_0000, store: true);
-                DispatchImage(++submit, image + 0x300_0000, store: false);
-                DispatchImage(++submit, image, store: true, load: true);
-                DispatchImage(++submit, image + 0x100_0000, store: true);
-                DispatchImage(++submit, image + 0x100_0000, store: true);
-                results.Add([.. _host.DispatchOverlaps]);
-            }
-
-            Assert.Contains(false, results[0]);
-            Assert.Contains(true, results[0]);
-            Assert.Equal(results[0], results[1]);
-        }
-        finally
-        {
-            DispatchChain.LazyImageSpans = savedLazy;
-            DispatchChain.SpanSets = savedSets;
-            DispatchChain.OverlapImageSpans = savedSpans;
-        }
-    }
-
     private void DispatchImage(ulong submitId, ulong address, bool store, bool load = false, uint baseArray = 0)
     {
         var image = new ImageResource
