@@ -227,6 +227,22 @@ line. See [Metal backend](metal-backend.md#pssr-super-resolution).
 | `SHARPEMU_PSSR_EXPOSURE` | packet | `texture` always uses a 1x1 exposure texture, `auto` always lets MetalFX compute exposure; by default the texture is used when it is 1x1 and the packet's auto-exposure flag is clear. |
 | `SHARPEMU_PSSR_CAPTURE` | off | `1` (Pro mode only) lets F10 or the guest's `scePsmlMfsrRequestCapture` dump the inputs and output of the next dispatches as `.bin` + `.json` under `<log dir>/pssr-captures/` (F10: the next four dispatches of any context; the export: the frames it asks for, of its context). Under the two-process split the capture is kept and dumped in the GPU process, where the window and the images are: F10 is handled there, the guest's request and its `scePsmlMfsrIsCaptureInProgress` question cross as the `PssrCapture` call (`split-protocol.md`), and the GPU process learns the console model from the start record. The GPU process inherits the variable, so set it once for the emulator. |
 
+## Garbage collection
+
+The emulator (x86-64, workstation GC, non-concurrent under Rosetta) and the GPU host (arm64, server GC with 4 heaps)
+are separate .NET processes. The runtime matches `DOTNET_` names case-sensitively on macOS: the gen0 cap is
+`DOTNET_GCGen0MaxBudget` (the older `DOTNET_GCgen0MaxBudget` spelling is ignored by the runtime; `run-game.sh` and the
+GPU host launcher still pass a value set under it on under the right name).
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `DOTNET_GCgen0size` | `0x4000000` (bundle `Info.plist`, `run-game.sh`, GPU host launcher) | Minimum gen0 budget per heap. |
+| `DOTNET_GCGen0MaxBudget` | `0x4000000` (same places) | Maximum gen0 budget per heap. `0` lets the runtime grow it (to 130-145 MB a heap in the GPU host in Demon's Souls: same total pause, worst host pause 50 instead of 21 ms, ~410 MB more committed). |
+| `DOTNET_gcServer`, `DOTNET_GCHeapCount` | `1`, `4` in the GPU host | Server GC for the GPU host; a value set in the environment is kept. |
+| `SHARPEMU_GPU_HOST_DOTNET_<name>=<value>` | unset | Starts the GPU host with `DOTNET_<name>=<value>` in place of what the emulator has, leaving the emulator's own runtime alone (plain `DOTNET_` variables reach both processes). An empty value drops the inherited variable, so the host default applies. |
+| `SHARPEMU_GC_PAUSES` | unset | `1` logs every collection that paused a process for 10 ms or more (`[GC-PAUSE] pid= unix_us= gen= pause_ms=`); `2` adds one `[GC-DETAIL]` line per such collection (start_unix_us, reason, suspension, mark and promotion figures, budget `desired_kb`). Both processes. |
+| `SHARPEMU_ALLOC_PROFILE=<seconds>` | unset | One `[ALLOC-PROFILE]` line per interval per process: collections, pause, MB allocated, heap and committed size. `SHARPEMU_ALLOC_PROFILE_TYPES=1` adds sampled allocation by type and by thread (named on macOS); it costs allocation itself, so leave it off for frame-time measurements. |
+
 ## Diagnostics
 
 | Variable | Effect |

@@ -55,8 +55,13 @@ internal static unsafe class GpuProcessLauncher
 
     // gen0size is the minimum budget; the runtime grows it from there, and a larger budget makes each collection
     // pause longer. Upstream caps it at the same 64 MB for its game processes (7a25bbea34, GcFootprint), which this
-    // host does not go through. A cap the user set (DOTNET_GCgen0MaxBudget, 0 = none) is kept.
-    private const string Gen0MaxBudgetVariable = "DOTNET_GCgen0MaxBudget";
+    // host does not go through. The runtime reads the cap as GCGen0MaxBudget, case-sensitively on macOS: the
+    // GCgen0MaxBudget spelling used before was ignored, and the host's budget grew to 130-145 MB a heap in Demon's
+    // Souls. Applied, the host collects ~2.4x as often for the same total pause (7.8 vs 7.3 ms/s), its worst pause
+    // falls from 50 to 21 ms (gen1 median 35 -> 15 ms) and its GC commits ~410 MB less (runs gca-ctl, gca-cap).
+    // A cap the user set (either spelling; 0 = none, the runtime's 200 MB) is kept.
+    private const string Gen0MaxBudgetVariable = "DOTNET_GCGen0MaxBudget";
+    internal const string LegacyGen0MaxBudgetVariable = "DOTNET_GCgen0MaxBudget";
     private const string HostGen0MaxBudget = "0x4000000";
 
     // Server GC for the GPU host, 4 heaps: its gen0 collections (some 10 a second in Grand Theft Auto V's street,
@@ -70,7 +75,7 @@ internal static unsafe class GpuProcessLauncher
 
     // SHARPEMU_GPU_HOST_DOTNET_<name>=<value> starts the GPU host with DOTNET_<name>=<value> in place of whatever this
     // process has, without changing this (x86-64) process's own runtime: the bundle's Info.plist and run-game.sh set
-    // DOTNET_GCgen0size and DOTNET_GCgen0MaxBudget for the emulator, and plain DOTNET_ variables reach both processes.
+    // DOTNET_GCgen0size and DOTNET_GCGen0MaxBudget for the emulator, and plain DOTNET_ variables reach both processes.
     // An empty value drops the inherited DOTNET_<name>, which leaves the host's own default below.
     internal const string HostOverridePrefix = "SHARPEMU_GPU_HOST_DOTNET_";
 
@@ -112,11 +117,18 @@ internal static unsafe class GpuProcessLauncher
             }
         }
 
+        // A cap set under the spelling the runtime ignores is passed on under the one it reads.
+        string? legacyGen0Max = null;
         foreach (var entry in block)
         {
             var key = entry[..entry.IndexOf('=')];
+            if (string.Equals(key, LegacyGen0MaxBudgetVariable, StringComparison.Ordinal))
+            {
+                legacyGen0Max = entry[(key.Length + 1)..];
+            }
+
             gen0Set |= string.Equals(key, Gen0SizeVariable, StringComparison.OrdinalIgnoreCase);
-            gen0MaxSet |= string.Equals(key, Gen0MaxBudgetVariable, StringComparison.OrdinalIgnoreCase);
+            gen0MaxSet |= string.Equals(key, Gen0MaxBudgetVariable, StringComparison.Ordinal);
             serverSet |= string.Equals(key, ServerGcVariable, StringComparison.OrdinalIgnoreCase);
             heapCountSet |= string.Equals(key, HeapCountVariable, StringComparison.OrdinalIgnoreCase);
         }
@@ -128,7 +140,7 @@ internal static unsafe class GpuProcessLauncher
 
         if (!gen0MaxSet)
         {
-            block.Add($"{Gen0MaxBudgetVariable}={HostGen0MaxBudget}");
+            block.Add($"{Gen0MaxBudgetVariable}={legacyGen0Max ?? HostGen0MaxBudget}");
         }
 
         if (!serverSet)

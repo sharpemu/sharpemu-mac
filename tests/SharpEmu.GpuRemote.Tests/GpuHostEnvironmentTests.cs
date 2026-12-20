@@ -35,25 +35,24 @@ public sealed class GpuHostEnvironmentTests
     }
 
     // Upstream 7a25bbea34 caps the gen0 budget of its game processes (GcFootprint); the GPU host is started by
-    // GpuProcessLauncher instead, which sets the same cap beside the gen0 size and keeps one the user set.
+    // GpuProcessLauncher instead, which sets the same cap beside the gen0 size and keeps one the user set. The runtime
+    // reads the cap as GCGen0MaxBudget, case-sensitively on macOS; a cap under the old GCgen0MaxBudget spelling, which
+    // it ignores, is passed on under the one it reads.
     [Fact]
     public void TheGpuHostIsStartedWithTheGen0BudgetCapUnlessTheUserSetOne()
     {
-        const string name = "DOTNET_GCgen0MaxBudget";
-        var saved = Environment.GetEnvironmentVariable(name);
-        try
-        {
-            Environment.SetEnvironmentVariable(name, null);
-            Assert.Contains($"{name}=0x4000000", GpuProcessLauncher.EnvironmentBlock());
-            Environment.SetEnvironmentVariable(name, "0");
-            var block = GpuProcessLauncher.EnvironmentBlock();
-            Assert.Contains($"{name}=0", block);
-            Assert.Single(block, entry => entry.StartsWith($"{name}=", StringComparison.Ordinal));
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(name, saved);
-        }
+        const string name = "DOTNET_GCGen0MaxBudget";
+        const string legacy = "DOTNET_GCgen0MaxBudget";
+        var block = GpuProcessLauncher.EnvironmentBlock(new System.Collections.Hashtable());
+        Assert.Contains($"{name}=0x4000000", block);
+
+        block = GpuProcessLauncher.EnvironmentBlock(new System.Collections.Hashtable { [name] = "0" });
+        Assert.Single(block, entry => entry.StartsWith($"{name}=", StringComparison.Ordinal));
+        Assert.Contains($"{name}=0", block);
+
+        block = GpuProcessLauncher.EnvironmentBlock(new System.Collections.Hashtable { [legacy] = "0x8000000" });
+        Assert.Single(block, entry => entry.StartsWith($"{name}=", StringComparison.Ordinal));
+        Assert.Contains($"{name}=0x8000000", block);
     }
 
     // SHARPEMU_GPU_HOST_DOTNET_<name> sets DOTNET_<name> for the GPU host alone: it replaces the value this process
