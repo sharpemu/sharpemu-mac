@@ -1339,6 +1339,9 @@ public sealed class KernelBackedMemoryTests
     {
         public int Runs;
 
+        // Called after each parked piece of work: what the test wants to know about the state it left.
+        public Action? AfterRun;
+
         public bool IsGpuQueueThread => false;
 
         public void Post(Action work) => work();
@@ -1349,6 +1352,7 @@ public sealed class KernelBackedMemoryTests
         {
             Interlocked.Increment(ref Runs);
             work();
+            AfterRun?.Invoke();
             return true;
         }
     }
@@ -1361,9 +1365,10 @@ public sealed class KernelBackedMemoryTests
         Assert.True(test.Context.TryWriteUInt64(entry + 24, 0x33UL | ((ulong)(uint)operation << 32)));
     }
 
-    // A batch of protection changes over GPU memory runs on the guest thread, as sceKernelMprotect does: before, any
-    // protect entry sent the whole batch through the GPU worker (in the split a worker park and two calls per batch,
-    // which Demon's Souls pays every frame). An unmap of GPU memory still goes through the worker.
+    // A batch's entries park the GPU worker as their standalone calls would: protection changes over GPU memory not
+    // at all (as sceKernelMprotect), a lone unmap of GPU memory for itself only, not for the map entries after it;
+    // several entries that need the worker share one park. Before, any such entry put the whole batch in one park
+    // (in the split, a park of 6-8 ms per streaming batch in Demon's Souls, of which the unmap is ~1.3 ms).
     [NativePageProtectionFact]
     public void BatchOfProtectionChangesOverGpuMemoryRunsWithoutTheGpuWorker()
     {
@@ -1395,11 +1400,43 @@ public sealed class KernelBackedMemoryTests
             Assert.Equal(3u, processed);
             Assert.Equal(runsAfterMap, Volatile.Read(ref relay.Runs));
 
-            // An unmap of GPU memory in a batch still parks the worker first.
+            // Unmap GPU memory and map new pieces elsewhere: only the unmap parks the worker; the map entries run
+            // after the park, on the guest thread, so the park did not leave them mapped.
+            var fresh = test.Reserve(0x20000);
+            test.Context[CpuRegister.Rdi] = entries;
+            test.Context[CpuRegister.Rdx] = test.Output + 0x300;
             WriteBatchEntry(test, entries, address, 0, 0x20000, operation: 1);
-            test.Context[CpuRegister.Rsi] = 1;
+            WriteBatchEntry(test, entries + 32, fresh, 0x10000, 0x10000, operation: 0);
+            WriteBatchEntry(test, entries + 64, fresh + 0x10000, 0, 0x10000, operation: 0);
+            test.Context[CpuRegister.Rsi] = 3;
+            var freshMappedWhenParkEnded = new List<bool>();
+            relay.AfterRun = () => freshMappedWhenParkEnded.Add(test.Memory.IsBackedRange(fresh, 0x10000));
             Assert.Equal(0, KernelMemoryCompatExports.KernelBatchMap(test.Context));
+            Assert.True(test.Context.TryReadUInt32(test.Output + 0x300, out processed));
+            Assert.Equal(3u, processed);
+            // The unmap's own work may take the queue more than once; every run ends before the maps.
             Assert.True(Volatile.Read(ref relay.Runs) > runsAfterMap);
+            Assert.NotEmpty(freshMappedWhenParkEnded);
+            Assert.DoesNotContain(true, freshMappedWhenParkEnded);
+            Assert.True(test.Memory.IsBackedRange(fresh, 0x20000));
+            Assert.False(test.Memory.IsBackedRange(address, 0x10000));
+
+            // Map the pieces back into the window the GPU still has registered and unmap the fresh ones: three
+            // entries need the worker, and they share one park rather than taking one each.
+            var stateWhenParkEnded = new List<(bool Window, bool Fresh)>();
+            relay.AfterRun = () => stateWhenParkEnded.Add(
+                (test.Memory.IsBackedRange(address, 0x20000), test.Memory.IsBackedRange(fresh, 0x10000)));
+            WriteBatchEntry(test, entries, address, 0x10000, 0x10000, operation: 0);
+            WriteBatchEntry(test, entries + 32, address + 0x10000, 0, 0x10000, operation: 0);
+            WriteBatchEntry(test, entries + 64, fresh, 0, 0x20000, operation: 1);
+            Assert.Equal(0, KernelMemoryCompatExports.KernelBatchMap(test.Context));
+            Assert.True(test.Context.TryReadUInt32(test.Output + 0x300, out processed));
+            Assert.Equal(3u, processed);
+            Assert.Equal((true, false), stateWhenParkEnded[^1]);
+            // A park of the first map entry alone would end with half the window mapped.
+            Assert.DoesNotContain((false, true), stateWhenParkEnded);
+            relay.AfterRun = null;
+            Assert.True(test.Memory.IsBackedRange(address, 0x20000));
         }
         finally
         {

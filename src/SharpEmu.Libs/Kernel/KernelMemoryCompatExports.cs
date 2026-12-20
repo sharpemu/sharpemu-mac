@@ -7002,12 +7002,40 @@ public static partial class KernelMemoryCompatExports
     private static int KernelBatchMapCore(CpuContext ctx, int flags)
     {
         if (!SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled)
-            return RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+            return RunBatchMap(ctx, flags);
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var changesBefore = _workerMappingChangesOnThread;
-        var result = RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+        var result = RunBatchMap(ctx, flags);
         NoteBatchMapStats(ctx, _workerMappingChangesOnThread == changesBefore, System.Diagnostics.Stopwatch.GetTimestamp() - started);
         return result;
+    }
+
+    // A batch every entry of which runs on the guest thread is one direct transaction. Otherwise, with
+    // BatchMapDirectLikeStandalone, a batch with one entry that needs the GPU worker (an unmap of GPU memory, a map
+    // over it) runs each entry as its own call would, so only that entry parks the worker, for itself. Holding the
+    // whole batch in one park kept the worker parked through every map entry as well: Demon's Souls streams with
+    // batches of one unmap and two to four map_direct entries, 6-8 ms each, of which the unmap is ~1.3 ms. A batch
+    // with more such entries (maps back into the GPU-registered window it unmaps) keeps one park for all of them,
+    // which costs less than a park per entry. The count is judged on the state before the batch; a wrong guess only
+    // costs time, since each entry still decides for itself. Entries ran one after another before too; the batch
+    // was never atomic to the guest (a failing entry leaves the earlier ones).
+    private static int RunBatchMap(CpuContext ctx, int flags)
+    {
+        if (!BatchMapDirectLikeStandalone || _insideMappingTransaction || GuestGpuMemoryHook.Current is null)
+            return RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+        if (Monitor.IsEntered(_memoryGate))
+            throw new InvalidOperationException("Cannot start a mapping transaction while holding the mapping lock.");
+        int needingWorker;
+        lock (_memoryGate)
+        {
+            needingWorker = BatchEntriesNeedingWorker(ctx, flags);
+            if (needingWorker == 0)
+                return RunDirectMappingTransaction(() => KernelBatchMapTransaction(ctx, flags));
+        }
+
+        return needingWorker == 1
+            ? KernelBatchMapTransaction(ctx, flags)
+            : RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
     }
 
     private static long _batchMapsNoted;
@@ -7035,9 +7063,10 @@ public static partial class KernelMemoryCompatExports
     }
 
     /// <summary>
-    /// SHARPEMU_BATCH_MAP_DIRECT=0 restores the narrow rule: a batch runs on the guest thread only when every entry
-    /// maps memory where the GPU has never looked; any protect or unmap entry sent the whole batch through the GPU
-    /// worker (a worker park and two calls in the split), though the same calls made one by one never do.
+    /// SHARPEMU_BATCH_MAP_DIRECT=0 restores the old batch: it runs on the guest thread only when every entry maps
+    /// memory where the GPU has never looked, and otherwise the whole batch runs inside one GPU worker park (in the
+    /// split a park and two calls), protect and map entries included, though the same calls made one by one park the
+    /// worker only for an unmap or map of GPU memory (<see cref="RunBatchMap"/>).
     /// </summary>
     internal static readonly bool BatchMapDirectLikeStandalone =
         Environment.GetEnvironmentVariable("SHARPEMU_BATCH_MAP_DIRECT") != "0";
@@ -7046,17 +7075,22 @@ public static partial class KernelMemoryCompatExports
     // (sceKernelMapDirectMemory / sceKernelMapFlexibleMemory), a protection change (sceKernelMprotect and
     // sceKernelMtypeprotect never go through the GPU worker: the GPU side keeps its own view read-write and the page
     // guard folds the new protection in), or an unmap no GPU-registered span or lazy range reaches (sceKernelMunmap).
-    private static bool BatchOnlyAddsOutsideGpuMemory(CpuContext ctx, int flags)
+    private static bool BatchOnlyAddsOutsideGpuMemory(CpuContext ctx, int flags) => BatchEntriesNeedingWorker(ctx, flags) == 0;
+
+    // How many entries their standalone call would run through the GPU worker; int.MaxValue for a batch that cannot
+    // be read (its transaction reports the error).
+    private static int BatchEntriesNeedingWorker(CpuContext ctx, int flags)
     {
         var entriesAddress = ctx[CpuRegister.Rdi];
         var entryCount = unchecked((int)ctx[CpuRegister.Rsi]);
         if (entryCount <= 0 || entryCount > 4096)
-            return false;
+            return int.MaxValue;
+        var needingWorker = 0;
         for (var index = 0; index < entryCount; index++)
         {
             var entryAddress = entriesAddress + (ulong)(index * OrbisKernelBatchMapEntrySize);
             if (!TryReadBatchMapEntry(ctx, entryAddress, out var entry))
-                return false;
+                return int.MaxValue;
             var standaloneDirect = entry.Operation switch
             {
                 OrbisKernelMapOpMapDirect or OrbisKernelMapOpMapFlexible =>
@@ -7067,10 +7101,10 @@ public static partial class KernelMemoryCompatExports
                 _ => false,
             };
             if (!standaloneDirect)
-                return false;
+                needingWorker++;
         }
 
-        return true;
+        return needingWorker;
     }
 
     private static int KernelBatchMapTransaction(CpuContext ctx, int flags)
