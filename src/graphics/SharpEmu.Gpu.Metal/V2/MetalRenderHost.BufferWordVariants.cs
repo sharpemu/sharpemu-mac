@@ -34,9 +34,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// from the archive (RetainSpecializableLibrary). A pipeline
 /// keeps at most <see cref="MaxBufferWordVariantsPerPipeline"/> variants and a module at most
 /// <see cref="MaxBufferWordSpecializationsPerModule"/> specialized functions; past either the
-/// draw stays on the generic pipeline and is counted. Mesh, rectangle-list and tessellation
-/// pipelines stay generic, and so does the pixel stage of a pipeline with remapped colour
-/// outputs. SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS=0 turns the constants off in translation.
+/// draw stays on the generic pipeline and is counted. A mesh pipeline's variant specializes
+/// its mesh function in place of the vertex function (SHARPEMU_METAL_V2_BUFFER_WORD_MESH=0
+/// keeps mesh pipelines generic). Rectangle-list and tessellation pipelines stay generic, and
+/// so does the pixel stage of a pipeline with remapped colour outputs. SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS=0 turns the constants off in translation.
 ///
 /// A compute pipeline does the same for its one program (Demon's Souls: 579 of 636 compute
 /// programs declare buffer words): CommitBindings(Compute) notes the stage and the entry it
@@ -507,16 +508,29 @@ internal sealed partial class MetalRenderHost
     private static BufferWordVariants? ComputeBufferWordVariantsFor(MetalShaderModule module) =>
         module.Shader.BufferWordConstants.Count == 0 ? null : new BufferWordVariants([.. module.Shader.BufferWordConstants], []);
 
+    /// <summary>
+    /// Mesh pipelines (primitive-shader programs) take variants as vertex pipelines do: the
+    /// mesh function is specialized for the draw's words in place of the vertex function.
+    /// SHARPEMU_METAL_V2_BUFFER_WORD_MESH=0 keeps them generic (counted as generic_kind).
+    /// Demon's Souls draws its G-buffer, about 1,250 draws a frame, through mesh pipelines.
+    /// </summary>
+    internal static bool BufferWordMeshVariants { get; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_BUFFER_WORD_MESH") != "0";
+
+    /// <summary>Whether this host's mesh pipelines take variants; tests turn it off.</summary>
+    internal bool MeshBufferWordVariants { get; set; } = BufferWordMeshVariants;
+
     // The variants of a new pipeline entry: null when neither program declares buffer words,
-    // or when its kind stays generic (mesh, rectangle list, tessellation).
+    // or when its kind stays generic (rectangle list, tessellation, and mesh when turned off).
     private static BufferWordVariants? BufferWordVariantsFor(
         GraphicsPipelineDescription description,
         MetalShaderModule vertexModule,
         MetalShaderModule? pixelModule,
         Gen5MslMeshInfo? mesh,
-        bool rectangleList)
+        bool rectangleList,
+        bool meshVariants)
     {
-        if (mesh is not null || rectangleList || vertexModule.Shader.Tessellation is not null)
+        if ((mesh is not null && !meshVariants) || rectangleList || vertexModule.Shader.Tessellation is not null)
         {
             return null;
         }
@@ -833,8 +847,9 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
+            // A mesh entry's variant is a mesh pipeline whose mesh function is the specialized one.
             state = CreateRenderPipelineState(
-                description, vertexModule, pixelModule, null, false, Mtl.ControlPointIndexTypeNone, out _,
+                description, vertexModule, pixelModule, entry.Mesh, false, Mtl.ControlPointIndexTypeNone, out _,
                 new BufferWordPipeline(
                     vertexFunction, pixelFunction, variant.Values, vertexCount, variant.ArchiveKey,
                     vertexCount != 0 ? vertexFile : default, pixelFunction != 0 ? pixelFile : default, build));

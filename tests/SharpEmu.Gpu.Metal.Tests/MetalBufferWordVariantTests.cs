@@ -118,6 +118,76 @@ public sealed unsafe class MetalBufferWordVariantTests(ITestOutputHelper output)
         }
         """;
 
+    // The vertex program's fetch as a mesh function, as a primitive-shader program is
+    // translated: the same words and records, read from the buffer bound at the mesh index
+    // slot (MeshIndexSlot), one threadgroup writing the six vertices of the two triangles.
+    private const uint MeshIndexSlot = 1;
+
+    private static readonly string MeshSource =
+        $$"""
+        #include <metal_stdlib>
+        using namespace metal;
+        constant uint {{Stride}} [[function_constant({{Declared[0].Index}})]];
+        constant bool {{Stride}}_set = is_function_constant_defined({{Stride}});
+        constant uint {{Word3}} [[function_constant({{Declared[1].Index}})]];
+        constant bool {{Word3}}_set = is_function_constant_defined({{Word3}});
+
+        struct Gen5MsOut
+        {
+            float4 sharpemu_position [[position]];
+            float4 color;
+        };
+
+        using Gen5Mesh = metal::mesh<Gen5MsOut, void, 6, 2, metal::topology::triangle>;
+
+        static inline uint load_u16(device const uchar* bytes, uint at)
+        {
+            return uint(bytes[at]) | (uint(bytes[at + 1u]) << 8);
+        }
+
+        static inline uint load_u32(device const uchar* bytes, uint at)
+        {
+            return load_u16(bytes, at) | (load_u16(bytes, at + 2u) << 16);
+        }
+
+        [[mesh]] void gen5_ms(
+            Gen5Mesh sharpemu_mesh,
+            uint sharpemu_lane [[thread_index_in_threadgroup]],
+            device const uint* data [[buffer({{MeshIndexSlot}})]])
+        {
+            if (sharpemu_lane != 0)
+            {
+                return;
+            }
+
+            uint stride = ({{Stride}}_set ? {{Stride}} : data[0]) & 0x3FFFu;
+            uint word3 = {{Word3}}_set ? {{Word3}} : data[1];
+            device const uchar* bytes = (device const uchar*)data + {{RecordOffset}}u;
+            for (uint index = 0; index < 6u; index++)
+            {
+                uint at = index * stride;
+                float2 position;
+                if ((word3 >> 12) == {{Snorm16x2}}u)
+                {
+                    float2 packed = float2(float(short(load_u16(bytes, at))), float(short(load_u16(bytes, at + 2u))));
+                    position = max(packed / 32767.0f, float2(-1.0f));
+                }
+                else
+                {
+                    position = float2(as_type<float>(load_u32(bytes, at)), as_type<float>(load_u32(bytes, at + 4u)));
+                }
+
+                Gen5MsOut result = {};
+                result.sharpemu_position = float4(position, 0.5f, 1.0f);
+                result.color = float4(float(word3 & 0xFu), float((word3 >> 4) & 0xFu), float((word3 >> 8) & 0xFu), 15.0f) / 15.0f;
+                sharpemu_mesh.set_vertex(index, result);
+                sharpemu_mesh.set_index(index, index);
+            }
+
+            sharpemu_mesh.set_primitive_count(2);
+        }
+        """;
+
     private static readonly Lazy<nint> Device = new(MetalNative.MTLCreateSystemDefaultDevice);
 
     // The switch reads a static of another part of MetalRenderHost: computed on use, it cannot
@@ -392,6 +462,77 @@ public sealed unsafe class MetalBufferWordVariantTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// A mesh pipeline (a primitive-shader program, as Demon's Souls draws its G-buffer) takes
+    /// variants as a vertex pipeline does: the first draw of a layout draws generic, later ones
+    /// draw through a mesh pipeline whose mesh function has the words folded in, with the same
+    /// pixels for every layout.
+    /// </summary>
+    [Fact]
+    public void AMeshPipelineDrawsItsVariantWithTheSamePixelsAsTheGenericOne()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        Assert.True(rig.Host.MeshBufferWordVariants);
+        var pipeline = Pipeline(rig, 0x7500_0000, mesh: true);
+        var target = FirstTarget;
+        foreach (var layout in new[] { Layout(Snorm16x2, 12, 0x0A1), Layout(Float32x2, 8, 0x3F2) })
+        {
+            var buffer = NewBuffer(layout);
+            var stage = Stage(layout, unread: 0);
+            try
+            {
+                var before = rig.Host.BufferWordCounters;
+                var generic = DrawInto(rig, pipeline, target, buffer, stage, mesh: true);
+                var during = rig.Host.BufferWordCounters;
+                Assert.Equal(before.DrawsGeneric + 1, during.DrawsGeneric);
+                Assert.True(rig.Host.WaitForBufferWordVariants(BuildTimeout));
+                var specialized = DrawInto(rig, pipeline, target + 0x1000, buffer, stage, mesh: true);
+                var after = rig.Host.BufferWordCounters;
+                output.WriteLine($"mesh stride={layout.Stride} word3=0x{layout.Word3:X} built={after.Built} variant_draws={after.DrawsVariant}");
+                Assert.Equal(before.Built + 1, after.Built);
+                Assert.Equal(0L, after.Failed);
+                Assert.Equal(before.DrawsVariant + 1, after.DrawsVariant);
+                AssertDrawn(generic, layout);
+                Assert.Equal(generic, specialized);
+                target += 0x2000;
+            }
+            finally
+            {
+                MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+            }
+        }
+    }
+
+    /// <summary>
+    /// With mesh variants off (SHARPEMU_METAL_V2_BUFFER_WORD_MESH=0) a mesh pipeline's draws
+    /// stay generic: no variant is queued or built, and they still draw the layout right.
+    /// </summary>
+    [Fact]
+    public void WithMeshVariantsOffAMeshPipelineStaysGeneric()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        rig.Host.MeshBufferWordVariants = false;
+        var pipeline = Pipeline(rig, 0x7600_0000, mesh: true);
+        var layout = Layout(Snorm16x2, 12, 0x0A1);
+        var buffer = NewBuffer(layout);
+        try
+        {
+            var first = DrawInto(rig, pipeline, FirstTarget, buffer, Stage(layout, unread: 0), mesh: true);
+            Assert.True(rig.Host.WaitForBufferWordVariants(BuildTimeout));
+            DrawInto(rig, pipeline, FirstTarget + 0x1000, buffer, Stage(layout, unread: 0), mesh: true);
+            var counters = rig.Host.BufferWordCounters;
+            Assert.Equal((0L, 0L, 2L, 0L), (counters.Built, counters.DrawsVariant, counters.DrawsGeneric, counters.DrawsPending));
+            Assert.Equal(0, rig.Host.BufferWordVariantsPending);
+            AssertDrawn(first, layout);
+        }
+        finally
+        {
+            MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+        }
+    }
+
     [Fact]
     public void LayoutsPastThePipelinesCapDrawGenericAndAreCounted()
     {
@@ -642,7 +783,8 @@ public sealed unsafe class MetalBufferWordVariantTests(ITestOutputHelper output)
     }
 
     private static byte[] DrawInto(
-        MetalPassRig rig, PipelineHandle pipeline, ulong address, nint buffer, MetalRenderHost.MetalStageBindings stage)
+        MetalPassRig rig, PipelineHandle pipeline, ulong address, nint buffer, MetalRenderHost.MetalStageBindings stage,
+        bool mesh = false)
     {
         // The buffer's head holds the words the stage holds: rewrite them for this draw.
         var words = new Span<uint>((void*)MetalNative.Send(buffer, MetalNative.Selector("contents")), 2);
@@ -651,9 +793,18 @@ public sealed unsafe class MetalBufferWordVariantTests(ITestOutputHelper output)
         var target = rig.MakeTarget(address, GpuFormat.R8G8B8A8Unorm, Width, Height);
         rig.Draw(pipeline, [target], bind: host =>
         {
-            host.BindVertexBuffers([new BufferBinding((ulong)buffer, 0)], new VertexInputInfo());
+            if (mesh)
+            {
+                // The mesh function reads the buffer at the mesh index slot.
+                host.BindIndexBuffer(new BufferBinding((ulong)buffer, 0), GpuIndexType.Uint32);
+            }
+            else
+            {
+                host.BindVertexBuffers([new BufferBinding((ulong)buffer, 0)], new VertexInputInfo());
+            }
+
             host.NoteBufferWordStages(stage, null);
-        });
+        }, indexed: mesh);
         rig.Host.FlushCommandBuffer();
         return rig.Read(address, TargetBytes);
     }
@@ -676,14 +827,21 @@ public sealed unsafe class MetalBufferWordVariantTests(ITestOutputHelper output)
         Assert.True(drawn > 0 && drawn < pixels.Length / 4, $"drawn={drawn} of {pixels.Length / 4}");
     }
 
-    private static PipelineHandle Pipeline(MetalPassRig rig, ulong id)
+    private static PipelineHandle Pipeline(MetalPassRig rig, ulong id, bool mesh = false)
     {
         var host = rig.Host;
         var vertex = new ShaderProgram(id, host.CreateShaderModule(
-            new MetalCompiledGuestShader(new Gen5MslShader(VertexSource, "gen5_vs", Gen5MslStage.Vertex, 1)
-            {
-                BufferWordConstants = Declared,
-            }),
+            new MetalCompiledGuestShader(mesh
+                ? new Gen5MslShader(
+                    MeshSource, "gen5_ms", Gen5MslStage.Mesh, 1,
+                    MeshInfo: new Gen5MslMeshInfo(32, 1, 6, 2, 3, Gen5MslMeshTopology.Triangle, 0, 0, MeshIndexSlot, false))
+                {
+                    BufferWordConstants = Declared,
+                }
+                : new Gen5MslShader(VertexSource, "gen5_vs", Gen5MslStage.Vertex, 1)
+                {
+                    BufferWordConstants = Declared,
+                }),
             ShaderStage.Vertex, id, id));
         var pixel = new ShaderProgram(id + 1, host.CreateShaderModule(
             new MetalCompiledGuestShader(new Gen5MslShader(PixelSource, "gen5_ps", Gen5MslStage.Pixel, 1)),
