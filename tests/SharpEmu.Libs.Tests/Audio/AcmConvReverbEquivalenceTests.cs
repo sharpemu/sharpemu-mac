@@ -186,6 +186,56 @@ public sealed class AcmConvReverbEquivalenceTests
     }
 
     [Fact]
+    public void MultiplyAccumulatePlanar_IsTheInterleavedKernelBitForBit()
+    {
+        var random = new System.Random(13);
+        foreach (var inputFormat in new[] { AcmConvolution.FormatFloat, AcmConvolution.FormatHalf })
+        {
+            foreach (var filterFormat in new[] { AcmConvolution.FormatFloat, AcmConvolution.FormatHalf })
+            {
+                foreach (var bins in new[] { 1, 3, 4, 5, 8, 9, 255, 1024 })
+                {
+                    foreach (var gain in new[] { 1f, 0.37f, -2.5f, 0f, 3e38f })
+                    {
+                        var input = RandomSpectrum(random, bins, inputFormat);
+                        var filter = RandomSpectrum(random, bins, filterFormat);
+                        var expected = Enumerable.Range(0, bins * 2).Select(_ => (float)random.NextDouble()).ToArray();
+                        var real = new float[bins];
+                        var imaginary = new float[bins];
+                        for (var bin = 0; bin < bins; bin++)
+                        {
+                            real[bin] = expected[2 * bin];
+                            imaginary[bin] = expected[(2 * bin) + 1];
+                        }
+
+                        var x = new float[bins * 2];
+                        var h = new float[bins * 2];
+                        AcmConvolution.Deinterleave(input, inputFormat, x);
+                        AcmConvolution.Deinterleave(filter, filterFormat, h);
+                        AcmConvolution.MultiplyAccumulate(input, inputFormat, filter, filterFormat, gain, expected);
+                        AcmConvolution.MultiplyAccumulatePlanar(
+                            x.AsSpan(0, bins), x.AsSpan(bins), h.AsSpan(0, bins), h.AsSpan(bins), gain, real, imaginary);
+                        for (var bin = 0; bin < bins; bin++)
+                        {
+                            AssertSameValue(expected[2 * bin], real[bin], $"bin {bin} real, {bins} bins, gain {gain}");
+                            AssertSameValue(expected[(2 * bin) + 1], imaginary[bin], $"bin {bin} imaginary");
+                        }
+
+                        var samples = new float[bins * 4];
+                        var planarSamples = new float[bins * 4];
+                        if (bins >= 2 && (bins & (bins - 1)) == 0)
+                        {
+                            AcmConvolution.InverseBlock(expected, samples);
+                            AcmConvolution.InverseBlockPlanar(real, imaginary, planarSamples);
+                            Assert.Equal(Bits(samples), Bits(planarSamples));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void MultiplyAccumulate_IsTheScalarReferenceBitForBit()
     {
         var random = new System.Random(11);

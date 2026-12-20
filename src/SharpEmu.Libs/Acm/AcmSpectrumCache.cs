@@ -233,8 +233,14 @@ internal sealed class AcmSpectrumCache
         /// <summary>The guest bytes the entry was built from.</summary>
         internal byte[] Raw = [];
 
-        /// <summary>Every value of <see cref="Raw"/> widened to a single (exact), for the half format.</summary>
+        /// <summary>
+        /// Every value of <see cref="Raw"/> as a single (exact), split per partition: the partition's real parts, then
+        /// its imaginary parts, at the partition's value offset.
+        /// </summary>
         internal float[] Wide = [];
+
+        /// <summary>Where each partition starts in <see cref="Wide"/> (two values per bin).</summary>
+        internal int[] ValueOffsets = [];
 
         /// <summary>Bytes of each partition in <see cref="Raw"/>, in order.</summary>
         internal int[] PartitionBytes = [];
@@ -265,8 +271,7 @@ internal sealed class AcmSpectrumCache
             if (Raw.Length != Key.Length)
             {
                 Raw = new byte[Key.Length];
-                // Singles are used where they are; only halves need a widened copy.
-                Wide = Key.Format == AcmConvolution.FormatFloat ? [] : new float[Key.Length / ValueBytes];
+                Wide = new float[Key.Length / ValueBytes];
             }
 
             if (!partitionBytes.SequenceEqual(PartitionBytes))
@@ -275,15 +280,24 @@ internal sealed class AcmSpectrumCache
                 Finite = new bool[partitionBytes.Length];
                 Zero = new bool[partitionBytes.Length];
                 MaxMagnitude = new float[partitionBytes.Length];
+                ValueOffsets = new int[partitionBytes.Length];
+                for (int partition = 0, offset = 0; partition < partitionBytes.Length; partition++)
+                {
+                    ValueOffsets[partition] = offset;
+                    offset += partitionBytes[partition] / ValueBytes;
+                }
             }
 
             Valid &= keepValues;
             return Footprint - before;
         }
 
-        /// <summary>Every value of <see cref="Raw"/> as a single, interleaved (real, imaginary) as stored.</summary>
-        internal Span<float> Values =>
-            Key.Format == AcmConvolution.FormatFloat ? MemoryMarshal.Cast<byte, float>(Raw.AsSpan()) : Wide;
+        /// <summary>The first <paramref name="bins"/> real parts of a partition.</summary>
+        internal ReadOnlySpan<float> Real(int partition, int bins) => Wide.AsSpan(ValueOffsets[partition], bins);
+
+        /// <summary>The first <paramref name="bins"/> imaginary parts of a partition.</summary>
+        internal ReadOnlySpan<float> Imaginary(int partition, int bins) =>
+            Wide.AsSpan(ValueOffsets[partition] + (PartitionBytes[partition] / ValueBytes / 2), bins);
 
         internal void Drop()
         {
@@ -308,11 +322,8 @@ internal sealed class AcmSpectrumCache
         internal void UpdatePartition(int partition, int byteOffset)
         {
             var raw = Raw.AsSpan(byteOffset, PartitionBytes[partition]);
-            var wide = Values.Slice(byteOffset / ValueBytes, raw.Length / ValueBytes);
-            if (Key.Format != AcmConvolution.FormatFloat)
-            {
-                AcmConvolution.HalfToSingle(raw, wide);
-            }
+            var wide = Wide.AsSpan(byteOffset / ValueBytes, raw.Length / ValueBytes);
+            AcmConvolution.Deinterleave(raw, Key.Format, wide);
 
             Finite[partition] = AcmConvolution.IsFiniteSpectrum(raw, Key.Format);
             Zero[partition] = AcmConvolution.IsZero(wide);

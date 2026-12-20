@@ -577,8 +577,8 @@ public static class AcmExports
                     }
 
                     AcmReverbStats.FilterLookup(filterHit);
-                    filterBytes = MemoryMarshal.AsBytes(filterEntry.Values);
-                    filterFormat = AcmConvolution.FormatFloat;
+                    // The guest bytes, for a mix without a cached history; the planar mix reads the widened values.
+                    filterBytes = filterEntry.Raw;
                 }
                 else
                 {
@@ -596,11 +596,16 @@ public static class AcmExports
                 // Known to hold no -0 (it starts as +0 everywhere); null when a mix may have changed that.
                 bool? accumulatorHasNegativeZero = false;
                 var historyEntry = scratch.HistoryEntries[inputChannel];
+                // Both spectra cached: mix the widened, split values. Otherwise the guest bytes (a cached ring's raw
+                // bytes hold every partition this job mixes, checked or written this call).
+                var planar = historyEntry is not null && filterEntry is not null;
+                var accumulatorReal = accumulator[..n];
+                var accumulatorImaginary = accumulator[n..];
                 var history = historyEntry is not null
-                    ? MemoryMarshal.AsBytes(historyEntry.Values)
+                    ? historyEntry.Raw.AsSpan()
                     : histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
-                var historyFormat = historyEntry is not null ? AcmConvolution.FormatFloat : format;
-                if (historyEntry is null && format == AcmConvolution.FormatHalf &&
+                var historyFormat = format;
+                if (!planar && format == AcmConvolution.FormatHalf &&
                     (outputChannels > channels || outputCount > 1))
                 {
                     // Several filters read this input channel's history: widen it to floats once (exactly) instead
@@ -608,7 +613,12 @@ public static class AcmExports
                     var wide = ConvolutionScratch.Fit(ref scratch.WideHistories, (int)channels * channelHistoryBytes / 2);
                     var wideHistory = MemoryMarshal.AsBytes(
                         wide.AsSpan((int)inputChannel * channelHistoryBytes / 2, channelHistoryBytes / 2));
-                    if ((widened & (1UL << (int)inputChannel)) == 0)
+                    if (historyEntry is not null)
+                    {
+                        // Contended filter beside a cached ring: widen from the ring's bytes, every time.
+                        AcmConvolution.HalfToSingle(history, MemoryMarshal.Cast<byte, float>(wideHistory));
+                    }
+                    else if ((widened & (1UL << (int)inputChannel)) == 0)
                     {
                         AcmConvolution.HalfToSingle(history, MemoryMarshal.Cast<byte, float>(wideHistory));
                         widened |= 1UL << (int)inputChannel;
@@ -653,11 +663,26 @@ public static class AcmExports
                     }
 
                     var slot = (int)((newestBlock + (uint)partition) % partitions);
-                    if (historyEntry is not null && filterEntry is not null && historyEntry.Zero[slot] &&
-                        CanSkipZeroHistory(partitionGain, filterEntry.MaxMagnitude[partition], accumulator,
-                            ref accumulatorHasNegativeZero))
+                    if (planar)
                     {
-                        cache!.CountZeroPartitionSkipped();
+                        if (historyEntry!.Zero[slot] &&
+                            CanSkipZeroHistory(partitionGain, filterEntry!.MaxMagnitude[partition], accumulator,
+                                ref accumulatorHasNegativeZero))
+                        {
+                            cache!.CountZeroPartitionSkipped();
+                            continue;
+                        }
+
+                        AcmConvolution.MultiplyAccumulatePlanar(
+                            historyEntry.Real(slot, bins),
+                            historyEntry.Imaginary(slot, bins),
+                            filterEntry!.Real(partition, bins),
+                            filterEntry.Imaginary(partition, bins),
+                            partitionGain,
+                            accumulatorReal[..bins],
+                            accumulatorImaginary[..bins]);
+                        accumulatorHasNegativeZero = null;
+                        AcmReverbStats.Mixed();
                         continue;
                     }
 
@@ -672,7 +697,15 @@ public static class AcmExports
                     AcmReverbStats.Mixed();
                 }
 
-                AcmConvolution.InverseBlock(accumulator, samples);
+                if (planar)
+                {
+                    AcmConvolution.InverseBlockPlanar(accumulatorReal, accumulatorImaginary, samples);
+                }
+                else
+                {
+                    AcmConvolution.InverseBlock(accumulator, samples);
+                }
+
                 ScaleAndOverlap(gain, samples, block, tail);
 
                 if (!ctx.Memory.TryWrite(outputBlock, System.Runtime.InteropServices.MemoryMarshal.AsBytes(block)) ||
