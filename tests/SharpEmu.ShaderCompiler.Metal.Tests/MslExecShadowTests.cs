@@ -39,9 +39,9 @@ public sealed class MslExecShadowTests
         var fixture = new Gen5ComputeFixture("exec-shadow-inner-if", InnerIfProgram, 8, 64 * 4);
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shadowed, out var error,
-            new Gen5MslCodegenOptions()), error);
+            new Gen5MslCodegenOptions { ExecShadows = true }), error);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out error,
-            new Gen5MslCodegenOptions { ExecShadows = false }), error);
+            new Gen5MslCodegenOptions()), error);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error,
             new Gen5MslCodegenOptions(ExecGuardElision: false)), error);
 
