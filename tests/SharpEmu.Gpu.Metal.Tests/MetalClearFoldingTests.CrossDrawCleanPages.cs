@@ -122,15 +122,34 @@ public sealed unsafe partial class MetalClearFoldingTests
         Assert.Contains(ownedLines ? "page=1,line=2,word=0," : "page=5,line=0,word=5,", counters);
         Assert.True(concurrent.IsStillCurrent(assumptions));
 
-        // A write elsewhere moves a version: the worker checks every answer again, with one serial.
-        host.NoteGuestMemoryWrite(GuestBase + 0x70000, sizeof(uint), MetalGpuWriteOrigin.StorageBuffer);
-        Assert.True(concurrent.IsStillCurrent(assumptions));
+        // A write elsewhere moves a version: the worker checks every answer again, with one serial. (With the write log
+        // deciding a take when only the GPU write records moved, nothing is tested again: TakeWriteLogRecheck, off here.)
+        var savedWriteLog = MetalRenderHost.TakeWriteLogRecheck;
+        MetalRenderHost.TakeWriteLogRecheck = false;
+        try
+        {
+            host.NoteGuestMemoryWrite(GuestBase + 0x70000, sizeof(uint), MetalGpuWriteOrigin.StorageBuffer);
+            Assert.True(concurrent.IsStillCurrent(assumptions));
+        }
+        finally
+        {
+            MetalRenderHost.TakeWriteLogRecheck = savedWriteLog;
+        }
+
         if (ownedLines)
         {
             // Two line answers, and the serial asked for once at most for both of them.
             var recheck = host.TakeOwnerTestCounters();
             Assert.Contains("recheck=2,", recheck);
             Assert.True(OwnerTestCount(recheck, "serial_reads") <= (host.ConcurrentScopedSerial ? 1 : 2), recheck);
+        }
+
+        // With the write log deciding, another write elsewhere tests no answer again.
+        if (savedWriteLog)
+        {
+            host.NoteGuestMemoryWrite(GuestBase + 0x71000, sizeof(uint), MetalGpuWriteOrigin.StorageBuffer);
+            Assert.True(concurrent.IsStillCurrent(assumptions));
+            Assert.Contains("recheck=0,", host.TakeOwnerTestCounters());
         }
 
         concurrent.ReleaseAssumptions(assumptions);

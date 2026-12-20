@@ -381,8 +381,19 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         state.Rendering = kept.Rendering;
+        _renderingIsKept = KeptRenderingInPlace;
         return true;
     }
+
+    // SHARPEMU_KEPT_RENDERING_IN_PLACE=0 copies a draw's rendering state back into the kept one after every kept draw.
+    internal static bool KeptRenderingInPlace { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_KEPT_RENDERING_IN_PLACE") != "0";
+
+    // The draw's rendering state is the kept one, copied by TryRestoreAttachments and not changed since: KeepTargets then
+    // has nothing to copy back (a RenderingState is ~0.7 KB with references, a write-barrier copy per kept draw). Set only
+    // by TryRestoreAttachments; cleared at every draw's start and by anything that writes the draw's rendering state after
+    // the restore (BeginDrawRendering's strip).
+    private bool _renderingIsKept;
 
     private void NoteFoundTargets(in DrawState requested, ref DrawState state)
     {
@@ -465,7 +476,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // A clear this draw's attachments carried was this pass's load action: the next draw on the same targets
         // finds it consumed. Handing that draw the clear again restarted the pass with it (Metal: GTA V's render
         // passes doubled), so the kept attachments carry only the depth clear the draw registers ask for.
-        kept.Rendering = state.Rendering;
+        // A draw whose rendering state is still the kept one (_renderingIsKept) strips the kept one in place: the
+        // same result as copying it back first.
+        if (!_renderingIsKept)
+        {
+            kept.Rendering = state.Rendering;
+        }
+
+        _renderingIsKept = false;
         if (CarriesClear(in kept.Rendering))
         {
             StripConsumedClears(ref kept.Rendering, state.Depth.Target.State.DepthClearEnabled);
@@ -509,6 +527,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (reusedAttachments && _host.DrawScope.Scope != _inPlace.Token.Scope)
         {
             StripConsumedClears(ref state.Rendering, state.Depth.Target.State.DepthClearEnabled);
+            _renderingIsKept = false;
         }
 
         _host.BeginRendering(in state.Rendering);
@@ -581,6 +600,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void RecordDraw(ResolvedDraw record, out bool issuedRun)
     {
         issuedRun = false;
+        _renderingIsKept = false;
         if (record.Announce)
         {
             if (!_host.IsRecording)
@@ -1087,6 +1107,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 _inPlaceRefused.Increment();
             }
 
+            _renderingIsKept = false;
             state.Rendering = AcquireAttachments(context, ref state);
         }
 
