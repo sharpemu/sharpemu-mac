@@ -236,4 +236,59 @@ public sealed class PostedWordCopySceneTests(ITestOutputHelper output) : SceneTe
             MetalRenderHost.PostedWordCopyHostStore = savedStore;
         }
     }
+
+    // The store class tests its busy state first (SHARPEMU_METAL_V2_POSTED_WORD_COPY_EARLY_BUSY): with recorded work open,
+    // a copy into an image's bytes is refused as busy before the image test, and as before for the image with the early
+    // test off. Either way nothing is stored, the dispatch it is left to runs, and the image keeps its bytes.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithWorkOpenTheStoreClassRefusesBusyBeforeTheOtherTests(bool early)
+    {
+        var savedStore = MetalRenderHost.PostedWordCopyHostStore;
+        var savedEarly = MetalRenderHost.PostedWordCopyEarlyBusy;
+        MetalRenderHost.PostedWordCopyHostStore = true;
+        MetalRenderHost.PostedWordCopyEarlyBusy = early;
+        try
+        {
+            using var rig = CreateRig();
+            if (rig is null) return;
+            var host = rig.Host;
+            const uint Side = 60;
+            var target = rig.Memory.Allocate(0x20000, 0x10000);
+            rig.Memory.Write(target, new byte[0x20000]);
+            var state = new SceneState(Side, Side).ColorTarget(0, target, Side, Side);
+            SceneVertex[] quad =
+            [
+                SceneVertex.At(-1, -1, 0.5f, 0, 1, 0, 1), SceneVertex.At(1, -1, 0.5f, 0, 1, 0, 1),
+                SceneVertex.At(-1, 1, 0.5f, 0, 1, 0, 1), SceneVertex.At(-1, 1, 0.5f, 0, 1, 0, 1),
+                SceneVertex.At(1, -1, 0.5f, 0, 1, 0, 1), SceneVertex.At(1, 1, 0.5f, 0, 1, 0, 1),
+            ];
+            var draw = new ScenePm4();
+            rig.DrawMesh(draw, state, quad);
+            rig.Submit(draw);
+            Assert.True(host.ImageCache.HasImageBytes(target, 64));
+
+            var source = rig.Memory.Allocate(SourceWords * 4);
+            rig.Memory.Write<uint>(source, [0xC0FFEE01, 0xC0FFEE02, 0xC0FFEE03, 0xC0FFEE04]);
+            // Recorded work that is still open.
+            host.RecordCommandProcessorWrite(rig.Memory.Allocate(sizeof(uint)), BitConverter.GetBytes(0xDEADBEEFu), "test");
+
+            Assert.False(((IRenderHost)host).TryPostWordCopy(target, source, SourceWords, 16));
+            Assert.Equal(early ? 1 : 0, host.PostedWordCopies(MetalRenderHost.PostedWordCopyRefusal.Busy));
+            Assert.Equal(early ? 0 : 1, host.PostedWordCopies(MetalRenderHost.PostedWordCopyRefusal.Image));
+            Assert.Equal(0, host.PostedWordCopyHostStores);
+
+            rig.Drain();
+            // The drawn target, not the copy's words.
+            Assert.Equal(0xFF, rig.Read(target, sizeof(uint))[3]);
+            Assert.NotEqual(0xC0FFEE01u, BitConverter.ToUInt32(rig.Read(target, sizeof(uint))));
+            Assert.Empty(rig.Fatals);
+        }
+        finally
+        {
+            MetalRenderHost.PostedWordCopyHostStore = savedStore;
+            MetalRenderHost.PostedWordCopyEarlyBusy = savedEarly;
+        }
+    }
 }

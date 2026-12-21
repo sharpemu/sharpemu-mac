@@ -150,6 +150,11 @@ internal sealed partial class MetalRenderHost
 
         // The argument plan has a flattened-table field (FlattenedTableReplay for dispatches, DrawTableReplay for draws).
         public bool HasTable;
+
+        // A rebinding replay (TryReplayDispatchRebinding) moved a buffer since the capture and wrote the argument buffer
+        // again, which this capture now names: its read-buffer records no longer describe what is bound, so every
+        // later replay of it binds the buffers again too, instead of the memo test of the captured ranges.
+        public bool BuffersRebound;
         public BindingLayout Layout = null!;
         public uint UserDataBase;
 
@@ -229,7 +234,7 @@ internal sealed partial class MetalRenderHost
 
     private enum ReplayMiss
     {
-        Off, Unsealed, Serial, Scope, Stages, Images, Buffers, Vertex, Patch, Table, Count,
+        Off, Unsealed, Serial, Scope, Stages, Images, Buffers, Vertex, Patch, Table, RebindLabels, Count,
     }
 
     private static readonly string[] ReplayRefusalNames =
@@ -239,7 +244,8 @@ internal sealed partial class MetalRenderHost
         "serial_moved",
     ];
 
-    private static readonly string[] ReplayMissNames = ["off", "unsealed", "serial", "scope", "stages", "images", "buffers", "vertex", "patch", "table"];
+    private static readonly string[] ReplayMissNames =
+        ["off", "unsealed", "serial", "scope", "stages", "images", "buffers", "vertex", "patch", "table", "rebind_labels"];
 
     private readonly long[] _drawCaptureRefusals = new long[(int)ReplayRefusal.Count];
     private readonly long[] _dispatchCaptureRefusals = new long[(int)ReplayRefusal.Count];
@@ -251,10 +257,14 @@ internal sealed partial class MetalRenderHost
     private long _dispatchCaptures;
     private long _dispatchReplaysRebound;
     private long _dispatchReplaysTable;
+    private long _dispatchReplaysRebinding;
 
     /// <summary>Draws and dispatches the host replayed, for tests.</summary>
     internal (long Draws, long Dispatches, long DispatchesRebound) ReplayCounts =>
         (_drawReplaysServed, _dispatchReplaysServed, _dispatchReplaysRebound);
+
+    /// <summary>Dispatches the host replayed binding their buffers again (TryReplayDispatchRebinding), for tests.</summary>
+    internal long RebindingReplays => _dispatchReplaysRebinding;
 
     /// <summary>Dispatches the host replayed with a new flattened table, for tests.</summary>
     internal long TableReplays => _dispatchReplaysTable;
@@ -297,8 +307,9 @@ internal sealed partial class MetalRenderHost
     {
         var text = string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"replay_host=(draws={_drawReplaysServed},captured={_drawCaptures},capture_refused=[{FormatReplayCounts(_drawCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_drawReplayMisses, ReplayMissNames)}]) dispatch_replay_host=(dispatches={_dispatchReplaysServed},rebound={_dispatchReplaysRebound},table={_dispatchReplaysTable},captured={_dispatchCaptures},capture_refused=[{FormatReplayCounts(_dispatchCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_dispatchReplayMisses, ReplayMissNames)}])");
+            $"replay_host=(draws={_drawReplaysServed},captured={_drawCaptures},capture_refused=[{FormatReplayCounts(_drawCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_drawReplayMisses, ReplayMissNames)}]) dispatch_replay_host=(dispatches={_dispatchReplaysServed},rebound={_dispatchReplaysRebound},rebinding={_dispatchReplaysRebinding},table={_dispatchReplaysTable},captured={_dispatchCaptures},capture_refused=[{FormatReplayCounts(_dispatchCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_dispatchReplayMisses, ReplayMissNames)}])");
         _drawReplaysServed = _drawCaptures = _dispatchReplaysServed = _dispatchCaptures = _dispatchReplaysRebound = _dispatchReplaysTable = 0;
+        _dispatchReplaysRebinding = 0;
         return text;
     }
 
@@ -596,6 +607,7 @@ internal sealed partial class MetalRenderHost
             captured.AddRead(index, descriptor.Address, requested, in range);
         }
 
+        captured.BuffersRebound = false;
         captured.Bindings = stage;
         captured.StageIndex = stageIndex;
         captured.Prepares = _stagePrepares[stageIndex];
@@ -999,8 +1011,28 @@ internal sealed partial class MetalRenderHost
     // buffer names the sealed table's upload, so the replay writes the stage's argument buffer again, which uploads this
     // dispatch's table as the full path does (PointerFieldValue); everything else it names is what the capture bound.
     // A capture without a table field cannot take a new table and misses (table).
-    public bool TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable)
+    public bool TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable) =>
+        TryReplayDispatchCore(in pipeline, in stage, replaceTable, rebindBuffers: false);
+
+    /// <summary>
+    /// A dispatch whose buffer descriptors may differ from the sealed one's (RenderRecorder.TryReplayDispatch: images,
+    /// samplers, program, table rule and the rest compared equal). Nothing about the captured buffers is reused: after
+    /// every refusal check has passed, every buffer of the stage is bound again by BindStageStorageBuffer, in order, as
+    /// BindResources binds them after the stage's images (which the capture stands for while the binding epoch and image
+    /// set stand), and a range or length other than the captured one rewrites the argument buffer, as for a written buffer.
+    /// Refused (rebind_labels) while a staged label read is pending, which the full path checks against every binding.
+    /// SHARPEMU_DISPATCH_REPLAY_BUFFERS=0 misses such dispatches as before (the engine's buffers miss).
+    /// </summary>
+    public bool TryReplayDispatchRebinding(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable) =>
+        TryReplayDispatchCore(in pipeline, in stage, replaceTable, rebindBuffers: true);
+
+    internal bool DispatchReplayBufferChanges { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_REPLAY_BUFFERS") != "0";
+
+    public bool ReplaysDispatchBufferChanges => DispatchReplayEnabled && DispatchReplayBufferChanges;
+
+    private bool TryReplayDispatchCore(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable, bool rebindBuffers)
     {
+        _dispatchReplayVerifyStage = null;
         var capture = _dispatchReplay;
         if (!DispatchReplayEnabled)
         {
@@ -1044,7 +1076,20 @@ internal sealed partial class MetalRenderHost
             return MissDispatch(ReplayMiss.Patch);
         }
 
-        if (!ReadBuffersStand(capture, compute: true))
+        rebindBuffers |= captured.BuffersRebound;
+        if (rebindBuffers)
+        {
+            if (!ReplaysDispatchBufferChanges)
+            {
+                return MissDispatch(ReplayMiss.Buffers);
+            }
+
+            if (_labelStagedPending.Count != 0)
+            {
+                return MissDispatch(ReplayMiss.RebindLabels);
+            }
+        }
+        else if (!ReadBuffersStand(capture, compute: true))
         {
             return MissDispatch(ReplayMiss.Buffers);
         }
@@ -1070,7 +1115,7 @@ internal sealed partial class MetalRenderHost
         // looked up after it, as the full path looks it up. A range or length other than the captured one rewrites
         // the argument buffer, and the next seal captures the stage again.
         RestoreUsedResources(capture);
-        if (captured.WrittenCount != 0)
+        if (captured.WrittenCount != 0 || rebindBuffers)
         {
             var count = bindings.BufferCount;
             var before = ArrayPool<MetalGuestRange>.Shared.Rent(count);
@@ -1094,9 +1139,28 @@ internal sealed partial class MetalRenderHost
                 if (rebound)
                 {
                     WriteArgumentBuffer(bindings, StageCompute);
-                    capture.Commit = -1;
                     _dispatchReplaysRebound++;
                     replaceTable = false;
+                    if (rebindBuffers)
+                    {
+                        // The capture stands for this dispatch now: the same stage object, images and used resources,
+                        // and the argument buffer just written (a ring range of this submission, which the serial
+                        // check keeps the capture to). Its buffers are bound again by every replay of it.
+                        captured.ArgumentBuffer = _stageArgumentBuffers[StageCompute];
+                        captured.ArgumentOffset = _stageArgumentOffsets[StageCompute];
+                        captured.ArgumentValid = _stageArgumentValid[StageCompute];
+                        captured.UsesDeviceAddresses = _stageUsesDeviceAddresses[StageCompute];
+                        captured.BuffersRebound = true;
+                    }
+                    else
+                    {
+                        capture.Commit = -1;
+                    }
+                }
+
+                if (rebindBuffers)
+                {
+                    _dispatchReplaysRebinding++;
                 }
             }
             finally
@@ -1117,6 +1181,7 @@ internal sealed partial class MetalRenderHost
         NoteBufferWordComputeStage(entry, [bindings]);
         PublishReplayPushData(capture);
         _dispatchReplaysServed++;
+        _dispatchReplayVerifyStage = bindings;
         return true;
     }
 }

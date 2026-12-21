@@ -84,15 +84,27 @@ internal sealed partial class MetalRenderHost
 
     // PendingSerial as it would answer for the real completed serial: the hint can only say
     // zero when the real serial does too, so only a non-zero answer is confirmed with it.
-    private ulong PendingSerialHinted(ulong address, ulong size)
+    private ulong PendingSerialHinted(ulong address, ulong size) => PendingSerialHinted(address, size, out _);
+
+    // completed: the real completed serial the non-zero answer was confirmed with, for the caller's later tests (one
+    // message send per read instead of two); zero when the answer is zero and it was not read.
+    private ulong PendingSerialHinted(ulong address, ulong size, out ulong completed)
     {
         if (!SerialHintEnabled)
         {
-            return _gpuWrites.PendingSerial(address, size, CompletedSerial);
+            completed = CompletedSerial;
+            return _gpuWrites.PendingSerial(address, size, completed);
         }
 
+        completed = 0;
         var pending = _gpuWrites.PendingSerial(address, size, CompletedSerialHint);
-        return pending == 0 ? 0 : _gpuWrites.PendingSerial(address, size, CompletedSerial);
+        if (pending == 0)
+        {
+            return 0;
+        }
+
+        completed = CompletedSerial;
+        return _gpuWrites.PendingSerial(address, size, completed);
     }
 
     // The same for the overlay's coverage: entries the hint has not retired can only add coverage.

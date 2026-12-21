@@ -1186,8 +1186,12 @@ public static partial class AgcExports
                 state.FrameDispatchCount++;
                 var banks = RequireTypedRegisters(state);
                 var compute = banks.Shader.Compute;
-                Diagnostics.DispatchRunTally.NoteDispatch(state, compute.Address, compute.ThreadsX, compute.ThreadsY, compute.ThreadsZ, compute.LocalDataShareSize,
-                    compute.UserScalars.ValueSpan((int)Math.Min(compute.UserScalarCount, (uint)UserScalarRegisters.Capacity)), endX, endY, endZ, indirectArgumentsAddress != 0);
+                if (Diagnostics.DispatchRunTally.Enabled)
+                {
+                    Diagnostics.DispatchRunTally.NoteDispatch(state, compute.Address, compute.ThreadsX, compute.ThreadsY, compute.ThreadsZ, compute.LocalDataShareSize,
+                        compute.UserScalars.ValueSpan((int)Math.Min(compute.UserScalarCount, (uint)UserScalarRegisters.Capacity)), endX, endY, endZ,
+                        indirectArgumentsAddress != 0);
+                }
                 if (_defersWholeWork && Producing)
                 {
                     var snapshot = banks.Snapshot();
