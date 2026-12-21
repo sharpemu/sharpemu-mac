@@ -260,11 +260,64 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     public bool HasWork => Volatile.Read(ref _outstanding) != 0 || _failure is not null;
 
-    // Read by the render loop before it waits, so a queued item wakes it.
+    // Read by the render loop before it waits, so a queued item wakes it. ParkConsumer sets it with the fence a park
+    // needs; a consumer that sets it by hand must order its own check after the store.
     public bool ConsumerIdle
     {
         set => _consumerIdle = value;
     }
+
+    // ---- the consumer's park ----
+    //
+    // The consumer announces it is about to sleep (_consumerIdle), then checks for work; the producer counts its item,
+    // then reads the flag and wakes it (Enqueue). That is a store-then-load on each side, which only a full fence
+    // orders: without one the consumer's check can be satisfied before its flag is visible, the producer reads the flag
+    // as clear and skips the wake, and the consumer sleeps through a queued item until its timeout (100 ms for the GPU
+    // worker). The producer's fence is the Interlocked increment of _outstanding; this is the consumer's.
+
+    private long _parks;
+    private long _parkTimeoutsWithWork;
+
+    /// <summary>
+    /// Parks the consumer until an item is queued, <paramref name="wake"/> is set by someone else, or the timeout.
+    /// Returns whether work was there (or the wake came) before the timeout.
+    /// </summary>
+    public bool ParkConsumer(WaitHandle wake, int milliseconds)
+    {
+        Interlocked.Increment(ref _parks);
+        _consumerIdle = true;
+        // The store above must be visible before the load in HasWork (see above).
+        Interlocked.MemoryBarrier();
+        try
+        {
+            if (HasWork)
+            {
+                return true;
+            }
+
+            if (wake.WaitOne(milliseconds))
+            {
+                return true;
+            }
+
+            // A timeout with an item queued is a wake that was lost (or one that came at the deadline): counted, so a
+            // run shows whether it happens.
+            if (HasWork)
+            {
+                Interlocked.Increment(ref _parkTimeoutsWithWork);
+            }
+
+            return false;
+        }
+        finally
+        {
+            _consumerIdle = false;
+        }
+    }
+
+    /// <summary>Parks, and timeouts that found an item queued, since the last take.</summary>
+    public (long Parks, long TimeoutsWithWork) TakeParkCounters() =>
+        (Interlocked.Exchange(ref _parks, 0), Interlocked.Exchange(ref _parkTimeoutsWithWork, 0));
 
     public bool IsAlive => _helperThread is { } helper ? !helper.Join(TimeSpan.Zero) : _thread.IsAlive;
 
