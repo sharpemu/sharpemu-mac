@@ -114,14 +114,15 @@ Keys deliberately absent:
 	     allocation microbenchmark. GCgen0size has no runtimeconfig.json form, only the
 	     environment, so it is set here (LaunchServices launches) and in
 	     scripts/macos/run-game.sh (direct launches).
-	     GCgen0MaxBudget caps the budget at the same 64 MB: gen0size is only the minimum, and
+	     GCGen0MaxBudget caps the budget at the same 64 MB: gen0size is only the minimum, and
 	     the runtime otherwise grows the budget, so each collection pauses longer (upstream
-	     7a25bbea34 sets the same cap for its game processes). -->
+	     7a25bbea34 sets the same cap for its game processes). The runtime matches the name
+	     case-sensitively here: the GCgen0MaxBudget spelling used before was ignored. -->
 	<key>LSEnvironment</key>
 	<dict>
 		<key>DOTNET_GCgen0size</key>
 		<string>0x4000000</string>
-		<key>DOTNET_GCgen0MaxBudget</key>
+		<key>DOTNET_GCGen0MaxBudget</key>
 		<string>0x4000000</string>
 	</dict>
 
