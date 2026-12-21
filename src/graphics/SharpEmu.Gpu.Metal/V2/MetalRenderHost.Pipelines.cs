@@ -1146,7 +1146,7 @@ internal sealed partial class MetalRenderHost
             GraphicsDescription = description,
             LastUsedTicks = System.Diagnostics.Stopwatch.GetTimestamp(),
             DeclaresBufferWords = DeclaresBufferWords(vertexModule, pixelModule),
-            BufferWordVariants = BufferWordVariantsFor(description, vertexModule, pixelModule, mesh, rectangleList),
+            BufferWordVariants = BufferWordVariantsFor(description, vertexModule, pixelModule, mesh, rectangleList, MeshBufferWordVariants),
         };
         _pipelineEntries[entry.Id] = entry;
         Interlocked.Increment(ref _residentPipelines);
@@ -1243,7 +1243,10 @@ internal sealed partial class MetalRenderHost
             {
                 // A mesh function has no stage_in and no vertex descriptor: the
                 // primitive shader fetches its own attributes through the resource path.
-                MetalNative.SendVoid(descriptor, MetalNative.Selector("setMeshFunction:"), vertexModule.Function);
+                MetalNative.SendVoid(
+                    descriptor,
+                    MetalNative.Selector("setMeshFunction:"),
+                    bufferWords is { VertexFunction: not 0 } ? bufferWords.VertexFunction : vertexModule.Function);
                 MetalV2Native.SendVoidValue(
                     descriptor,
                     MetalNative.Selector("setMaxTotalThreadsPerMeshThreadgroup:"),
