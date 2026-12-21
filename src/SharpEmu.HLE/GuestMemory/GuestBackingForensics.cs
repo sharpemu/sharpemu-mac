@@ -17,6 +17,9 @@ public static unsafe class GuestBackingForensics
 {
     private static SharedBackingViews? _views;
 
+    /// <summary>The newest backing views constructed in this process (the guest's, in a running game).</summary>
+    internal static SharedBackingViews? Views => Volatile.Read(ref _views);
+
     // The newest backing views constructed in this process: the guest's, in a running game.
     internal static void Register(SharedBackingViews views)
     {

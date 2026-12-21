@@ -174,6 +174,7 @@ public static partial class KernelMemoryCompatExports
             _flexibleBacking = new(GuestMemoryLayout.BackingBytes - flexible, flexible);
             Console.Error.WriteLine($"[LOADER] Memory budget: direct=0x{direct:X} flexible=0x{flexible:X} (title)");
         }
+        NoteBackingOwnerForCensus();
     }
 
     internal static FlexibleBackingPool SetFlexibleBackingForTests(FlexibleBackingPool pool)
@@ -245,7 +246,11 @@ public static partial class KernelMemoryCompatExports
                 Console.Error.WriteLine("[LOADER][WARN] A memory call used a new guest address space while the previous one is still active.");
             return null;
         }
-        _backingOwner = space;
+        if (_backingOwner is null)
+        {
+            _backingOwner = space;
+            NoteBackingOwnerForCensus();
+        }
         return space;
     }
 
