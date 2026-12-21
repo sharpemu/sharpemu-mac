@@ -405,6 +405,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 PendingWritebacks = PendingWritebackPages.Enabled ? new PendingWritebackPages(_state) : null,
             };
             _memory = new GuestGpuMemory(_space);
+            if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
+            {
+                // The hold census arms watches the guest process applies: its window opens only once they are in place.
+                SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.ProtectionBarrier = () => _ = WaitApplied(LastRequested);
+            }
             _bridge = new RemoteVideoOutBridge(this, titleId, start.HdrRequested != 0, _state.AgcBuffers);
             if (_options.InstallGlobals)
             {

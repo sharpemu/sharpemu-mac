@@ -855,6 +855,11 @@ internal sealed partial class MetalRenderHost :
             AfterGateHoistCommit(serial, cause == PassEndCause.Present);
         }
 
+        if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
+        {
+            SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.OnHostCommit(serial, cause == PassEndCause.Present);
+        }
+
         if (DsTrace.Gpu && DsTrace.Armed)
         {
             DsTrace.Emit(DsEv.MCOMMIT, serial, (ulong)cause, _pendingLabelWrites,

@@ -117,6 +117,30 @@ public static class FrameOverlapDiagnostic
     public static readonly bool ArmInFlight =
         Environment.GetEnvironmentVariable("SHARPEMU_DIAG_FRAME_OVERLAP_ARM") == "inflight";
 
+    /// <summary>
+    /// SHARPEMU_DIAG_FRAME_OVERLAP_ARM=hold: the commit-hold dependency census (<see cref="HoldWindowCensus"/>), with no
+    /// change to scheduling. SHARPEMU_DIAG_HOLD_WINDOW_MS (default 45), SHARPEMU_DIAG_HOLD_AFTER_S (default 0: sample
+    /// from the start), SHARPEMU_DIAG_HOLD_GAP_MS (default 4: a commit this long after the previous one ends the
+    /// post-present buffers); SHARPEMU_DIAG_FRAME_OVERLAP_EVERY samples every Nth frame.
+    /// </summary>
+    public static readonly bool ArmHold =
+        Environment.GetEnvironmentVariable("SHARPEMU_DIAG_FRAME_OVERLAP_ARM") == "hold";
+
+    private static HoldWindowCensus? _hold;
+
+    public static HoldWindowCensus? Hold => Volatile.Read(ref _hold);
+
+    /// <summary>The two-process split's GPU host: waits until the guest applied every protection requested so far.</summary>
+    public static Action? ProtectionBarrier { get; set; }
+
+    /// <summary>The worker committed a command buffer (any cause; <paramref name="present"/>: it holds a flip).</summary>
+    public static void OnHostCommit(ulong serial, bool present) => Hold?.OnCommit(serial, present);
+
+    private static double ReadDouble(string name, double fallback) =>
+        double.TryParse(Environment.GetEnvironmentVariable(name), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && value >= 0
+            ? value
+            : fallback;
+
     private static FrameOverlapTracker? _tracker;
     private static InFlightOverlapTracker? _inflight;
 
@@ -166,12 +190,20 @@ public static class FrameOverlapDiagnostic
     /// <summary>The guest queue whose submission the calling (worker) thread is walking.</summary>
     public static void SetQueue(int queue) => t_queue = queue;
 
-    public static void NoteOpProgram(ulong hash) => InFlight?.NoteOpProgram(hash);
+    public static void NoteOpProgram(ulong hash)
+    {
+        InFlight?.NoteOpProgram(hash);
+        Hold?.NoteOpProgram(hash);
+    }
 
-    public static void NoteImage(ulong address, ulong size, bool written) => InFlight?.NoteImage(address, size, written);
+    public static void NoteImage(ulong address, ulong size, bool written)
+    {
+        InFlight?.NoteImage(address, size, written);
+        Hold?.NoteImage(address, size, written);
+    }
 
     /// <summary>While alive, a draw or dispatch is being recorded; its end closes the in-flight census op.</summary>
-    public static OpScope Op(bool dispatch) => new(Enabled && InFlight is not null, dispatch);
+    public static OpScope Op(bool dispatch) => new(Enabled && (InFlight is not null || Hold is not null), dispatch);
 
     public readonly struct OpScope(bool active, bool dispatch) : IDisposable
     {
@@ -180,6 +212,7 @@ public static class FrameOverlapDiagnostic
             if (active)
             {
                 InFlight?.EndOp(dispatch, t_queue);
+                Hold?.EndOp();
             }
         }
     }
@@ -206,6 +239,26 @@ public static class FrameOverlapDiagnostic
     {
         if (!Enabled)
         {
+            return;
+        }
+
+        if (ArmHold)
+        {
+            var holdReads = ArmReads && !readWatchesShared;
+            var holdCap = Environment.GetEnvironmentVariable("SHARPEMU_DIAG_FRAME_OVERLAP_MAX_PAGES") is null ? 262144 : MaxArmedPages;
+            var window = ReadDouble("SHARPEMU_DIAG_HOLD_WINDOW_MS", 45);
+            var after = ReadDouble("SHARPEMU_DIAG_HOLD_AFTER_S", 0);
+            var gap = ReadDouble("SHARPEMU_DIAG_HOLD_GAP_MS", 4);
+            Volatile.Write(ref _hold, guard is null
+                ? null
+                : new HoldWindowCensus(new PageGuardOverlapWatches(guard), Stopwatch.GetTimestamp, SampleEvery, window, after, gap, holdCap, holdReads));
+            if (guard is not null)
+            {
+                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"[HOLD-CENSUS] on: every={SampleEvery} window_ms={window} after_s={after} gap_ms={gap} max_pages={holdCap} read_watches={(holdReads ? 1 : 0)}") +
+                    (ArmReads && readWatchesShared ? " (off: single-copy holds the read-watch bit)" : string.Empty));
+            }
+
             return;
         }
 
@@ -242,6 +295,17 @@ public static class FrameOverlapDiagnostic
 
     public static void MarkGpuRead(ulong address, ulong size, OverlapRead kind, ulong program = 0)
     {
+        if (Hold is { } hold)
+        {
+            hold.MarkRead(address, size, kind switch
+            {
+                OverlapRead.Upload => OverlapTag.Texture,
+                OverlapRead.DeviceAddress => OverlapTag.DeviceAddress,
+                _ => t_tag,
+            }, staged: kind == OverlapRead.Staged);
+            return;
+        }
+
         if (InFlight is { } inflight)
         {
             // Staged bytes were copied at record time: the guest may rewrite them at once.
@@ -264,6 +328,12 @@ public static class FrameOverlapDiagnostic
     public static void NoteGpuWrite(ulong address, ulong size, OverlapWrite origin)
     {
         var writer = origin is OverlapWrite.Storage or OverlapWrite.Binding or OverlapWrite.DeviceAddress ? TakeWriter() : 0;
+        if (Hold is { } hold)
+        {
+            hold.NoteWrite(address, size, origin, t_tag, writer);
+            return;
+        }
+
         if (InFlight is { } inflight)
         {
             inflight.NoteWrite(address, size, origin, t_tag, writer);
@@ -308,12 +378,14 @@ public static class FrameOverlapDiagnostic
     public static void OnCompleted(ulong serial)
     {
         InFlight?.OnCompleted(serial);
+        Hold?.OnCompleted(serial);
         Tracker?.OnCompleted(serial);
     }
 
     public static void NoteManagedWrite(ulong address, ulong size)
     {
         InFlight?.NoteManagedWrite(address, size);
+        Hold?.NoteManagedWrite(address, size);
         Tracker?.NoteManagedWrite(address, size);
     }
 
@@ -327,6 +399,11 @@ public static class FrameOverlapDiagnostic
         if (InFlight is { } inflight)
         {
             return inflight.TryHandleFault(kind, address, out stillBlocked);
+        }
+
+        if (Hold is { } hold)
+        {
+            return hold.TryHandleFault(kind, address, out stillBlocked);
         }
 
         return Tracker is { } tracker && tracker.TryHandleFault(kind, address, out stillBlocked);
