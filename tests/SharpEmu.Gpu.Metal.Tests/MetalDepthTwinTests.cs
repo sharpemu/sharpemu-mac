@@ -58,6 +58,21 @@ public sealed unsafe class MetalDepthTwinTests(ITestOutputHelper output)
         }
         """;
 
+    private const string SingleStencilKernel = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void read_stencil(texture2d<uint, access::read> t [[texture(0)]],
+                                 device uint* o [[buffer(0)]],
+                                 uint2 p [[thread_position_in_grid]])
+        {
+            if (p.x < t.get_width() && p.y < t.get_height())
+            {
+                uint4 v = t.read(p);
+                o[p.y * t.get_width() + p.x] = v.r | (v.g << 8) | (v.b << 16);
+            }
+        }
+        """;
+
     public static IEnumerable<object[]> Pairs()
     {
         var identity = new GpuComponentMapping(GpuComponentSwizzle.R, GpuComponentSwizzle.G, GpuComponentSwizzle.B, GpuComponentSwizzle.A);
@@ -191,7 +206,7 @@ public sealed unsafe class MetalDepthTwinTests(ITestOutputHelper output)
             Usage = GpuImageUsage.SampledBit,
         };
         var read = new ImageRequest(description, view, ImageRole.Texture);
-        Assert.True(rig.Cache.TryFindStencilTwin(in read, out var twin));
+        Assert.True(rig.Cache.TryFindStencilTwin(in read, compute: false, out var twin));
         Assert.Equal(depth, twin);
         var stencilView = rig.Cache.AcquireTextureView(twin, in read);
         Assert.NotEqual(0, stencilView);
@@ -200,9 +215,75 @@ public sealed unsafe class MetalDepthTwinTests(ITestOutputHelper output)
         var values = rig.ReadStencilSamples(stencilView);
         Assert.All(values, value => Assert.Equal(0x4C4Cu, value));
 
-        // An ordinary sampled read of a one-sample stencil plane keeps its own image.
+        // A one-sample stencil plane whose depth image is not cached here has no twin.
         var single = read with { Description = read.Description with { Samples = 1 } };
-        Assert.False(rig.Cache.TryFindStencilTwin(in single, out _));
+        Assert.False(rig.Cache.TryFindStencilTwin(in single, compute: true, out _));
+        rig.Harness.Submit();
+    }
+
+    // SHARPEMU_METAL_V2_STENCIL_TWIN_SINGLE: a dispatch that samples a one-sample D32S8 target's stencil plane as
+    // 8-bit integers binds the depth texture's stencil view, instead of a blit of the plane into an 8-bit texture;
+    // a draw keeps the copy, since it may sample the plane its own pass is writing.
+    [Fact]
+    public void ASingleSampleStencilPlaneReadByADispatchBindsTheDepthTexturesStencilView()
+    {
+        if (!RequireDevice() || !MetalImageCache.SingleSampleStencilTwins) return;
+        using var rig = new Rig(Device.Value);
+        var identity = new GpuComponentMapping(GpuComponentSwizzle.R, GpuComponentSwizzle.G, GpuComponentSwizzle.B, GpuComponentSwizzle.A);
+        var depthRequest = Request(GpuFormat.D32SfloatS8Uint, ImageRole.DepthTarget, identity);
+        var depth = rig.Cache.FindImage(ref depthRequest);
+        var target = rig.Cache.AcquireDepthTargetView(depth, in depthRequest);
+        Assert.NotEqual(0, target);
+        Assert.True(rig.Cache.TryGetImage(depth, out var depthImage));
+        Assert.NotEqual(0UL, depthImage.Shape.Usage & Mtl.TextureUsagePixelFormatView);
+
+        var pass = MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("renderPassDescriptor"));
+        var stencil = MetalNative.Send(pass, MetalNative.Selector("stencilAttachment"));
+        MetalNative.SendVoid(stencil, MetalNative.Selector("setTexture:"), target);
+        MetalV2Native.SendVoidValue(stencil, MetalNative.Selector("setLoadAction:"), Mtl.LoadActionClear);
+        MetalV2Native.SendVoidValue(stencil, MetalNative.Selector("setStoreAction:"), Mtl.StoreActionStore);
+        MetalV2Native.SendVoidUInt(stencil, MetalNative.Selector("setClearStencil:"), 0x5A);
+        var encoder = MetalNative.Send(rig.Harness.CommandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
+        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+
+        var description = ImageDescription.Create();
+        description.Data = depthRequest.Description.Stencil;
+        description.PixelFormat = GpuFormat.R8Uint;
+        description.GuestFormat = GuestPixelFormat.Bits8UInt;
+        description.Type = GuestImageType.Color2D;
+        description.Extent = new GpuExtent3D(Width, Height, 1);
+        description.Resources = new SubresourceCount(1, 1);
+        description.Pitch = TileGeometry.DepthPitch(Width, 1);
+        description.BytesPerBlock = 1;
+        description.Samples = 1;
+        description.TileMode = depthRequest.Description.TileMode;
+        description.PipeBankXor = depthRequest.Description.PipeBankXor;
+        var view = ImageViewDescription.Default with
+        {
+            Format = GpuFormat.R8Uint,
+            Type = GpuImageViewType.Type2D,
+            Aspect = GpuImageAspect.ColorBit,
+            LayerCount = 1,
+            Mapping = identity,
+            Usage = GpuImageUsage.SampledBit,
+        };
+        var read = new ImageRequest(description, view, ImageRole.Texture);
+
+        // A draw keeps the copy path.
+        Assert.False(rig.Cache.TryFindStencilTwin(in read, compute: false, out _));
+        // A differently tiled 8-bit image over the plane is not the plane texel for texel.
+        var linear = read with { Description = read.Description with { TileMode = GuestTileMode.Linear } };
+        Assert.False(rig.Cache.TryFindStencilTwin(in linear, compute: true, out _));
+
+        Assert.True(rig.Cache.TryFindStencilTwin(in read, compute: true, out var twin));
+        Assert.Equal(depth, twin);
+        var stencilView = rig.Cache.AcquireTextureView(twin, in read);
+        Assert.NotEqual(0, stencilView);
+        Assert.Equal("[binds:1,single:1,single_refused:1]", rig.Cache.TakeStencilTwinText());
+        Assert.Equal(0L, rig.Cache.TakeStencilColorCopies());
+
+        var values = rig.ReadStencilSamples(stencilView, single: true);
+        Assert.All(values, value => Assert.Equal(0x5Au, value));
         rig.Harness.Submit();
     }
 
@@ -349,11 +430,12 @@ public sealed unsafe class MetalDepthTwinTests(ITestOutputHelper output)
         }
 
         // Both samples of each texel of a two-sample stencil view, one word each (sample 1 in bits 8..15).
-        public uint[] ReadStencilSamples(nint view)
+        // single: the texel of a one-sample view as r | g << 8 | b << 16.
+        public uint[] ReadStencilSamples(nint view, bool single = false)
         {
             var count = (int)(Width * Height);
             var buffer = Harness.Buffer((ulong)count * sizeof(uint));
-            var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(StencilKernel, "read_stencil");
+            var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(single ? SingleStencilKernel : StencilKernel, "read_stencil");
             try
             {
                 var encoder = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("computeCommandEncoder"));
