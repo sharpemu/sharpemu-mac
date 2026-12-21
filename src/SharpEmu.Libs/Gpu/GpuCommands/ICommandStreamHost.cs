@@ -318,6 +318,11 @@ public interface ICommandStreamHost
 
     void FlushSlice() => Flush();
 
+    // The slice BeginSubmission started has ended (after its FlushSlice, its completion and its garbage collection).
+    void EndSlice()
+    {
+    }
+
     // A frame boundary: submits what the frame recorded. The submitter resumes once it returns, so a
     // host that runs the stream ahead of its recording returns only after the frame is recorded.
     void FlushFrame() => Flush();
@@ -335,6 +340,22 @@ public interface ICommandStreamHost
     void RunGarbageCollector();
 
     void EmitGlobalBarrier();
+
+    // An acquire, release or cache event orders earlier shader stores before later work: with barrier, the global
+    // barrier; with release, ReleaseShaderWrites after it. One call, so a host that queues host work for another thread
+    // queues one item for both (and may leave out a repeat with nothing queued since).
+    void OrderShaderWrites(bool barrier, bool release)
+    {
+        if (barrier)
+        {
+            EmitGlobalBarrier();
+        }
+
+        if (release)
+        {
+            ReleaseShaderWrites();
+        }
+    }
 
     // The guest waited for or invalidated earlier shader stores (a pixel-shader partial flush,
     // a cache flush, an acquire), so a consumer of them can follow. A host whose executor keeps
