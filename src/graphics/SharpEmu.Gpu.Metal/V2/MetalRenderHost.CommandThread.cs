@@ -69,6 +69,7 @@ internal sealed partial class MetalRenderHost
                     useHostQos: CommandThreadQosEnabled)
                 {
                     ProducerIdle = RequestIdleCommit,
+                    SlicePrologue = BeginSliceOnWorker,
                 };
                 _betweenCommandItems = RunRelayBetweenCommandItems;
                 _translation.Sink = _commandThread;
@@ -107,9 +108,13 @@ internal sealed partial class MetalRenderHost
 
         var culture = System.Globalization.CultureInfo.InvariantCulture;
         var (runs, runWaitMs, spaceWaitMs, items) = thread.TakeCounters();
+        var (slices, prologues, prologuesSkipped) = thread.TakeSliceCounters();
         var (parks, lostWakes) = thread.TakeParkCounters();
+        var (ordering, orderingElided) = TakeOrderingCounts();
         return $"runs={runs} run_wait_ms={runWaitMs.ToString("F1", culture)} space_wait_ms={spaceWaitMs.ToString("F1", culture)} items={items} " +
-            $"parks=[{parks},timeouts_with_work:{lostWakes}] sites=({TakeSyncSites()}) fill_reads={Interlocked.Exchange(ref _queuedFillReads, 0)} fill_image_refusals={Interlocked.Exchange(ref _queuedFillImageRefusals, 0)} indirect_settle_waits={TakeIndirectSettleWaits()}{thread.TakeItemSites()}";
+            $"slices=[begun:{slices},prologues:{prologues},empty:{prologuesSkipped}] ordering=[posted:{ordering},elided:{orderingElided}] " +
+            $"parks=[{parks},timeouts_with_work:{lostWakes}] " +
+            $"sites=({TakeSyncSites()}) fill_reads={Interlocked.Exchange(ref _queuedFillReads, 0)} fill_image_refusals={Interlocked.Exchange(ref _queuedFillImageRefusals, 0)} indirect_settle_waits={TakeIndirectSettleWaits()}{thread.TakeItemSites()}";
     }
 
     private int _idleCommitQueued;

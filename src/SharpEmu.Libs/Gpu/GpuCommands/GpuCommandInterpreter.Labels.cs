@@ -471,8 +471,7 @@ public sealed partial class GpuCommandInterpreter
             if (eopEventType != 0x28 || gcrControl != 0)
             {
                 Diagnostics.DispatchRunTally.NoteSync();
-                EmitOrderingBarrier();
-                _host.ReleaseShaderWrites();
+                EmitOrderingBarrier(release: true);
             }
 
             TriggerReleaseInterrupt(interruptSelector, interruptContextId);
@@ -482,8 +481,7 @@ public sealed partial class GpuCommandInterpreter
         if (ReleaseMemGcrNeedsBarrier(eopEventType, gcrControl))
         {
             Diagnostics.DispatchRunTally.NoteSync();
-            EmitOrderingBarrier();
-            _host.ReleaseShaderWrites();
+            EmitOrderingBarrier(release: true);
         }
 
         // A GL2 write-back makes the label a write-back write, as the EOP cache action does.
@@ -537,11 +535,7 @@ public sealed partial class GpuCommandInterpreter
             case 0x10:
                 IndirectArguments?.Clear();
                 Diagnostics.DispatchRunTally.NoteSync();
-                EmitOrderingBarrier();
-                if (eventType == PsPartialFlushEvent)
-                {
-                    _host.ReleaseShaderWrites();
-                }
+                EmitOrderingBarrier(release: eventType == PsPartialFlushEvent);
 
                 break;
             case 0x16:
@@ -557,11 +551,7 @@ public sealed partial class GpuCommandInterpreter
                 // The global barrier orders every earlier write before later work, the indirect operands included.
                 IndirectArguments?.Clear();
                 Diagnostics.DispatchRunTally.NoteSync();
-                EmitOrderingBarrier();
-                if (eventType == CacheFlushAndInvalidateEvent)
-                {
-                    _host.ReleaseShaderWrites();
-                }
+                EmitOrderingBarrier(release: eventType == CacheFlushAndInvalidateEvent);
 
                 break;
             case 0x0D:

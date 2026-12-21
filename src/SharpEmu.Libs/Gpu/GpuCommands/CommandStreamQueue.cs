@@ -1711,11 +1711,65 @@ public sealed class CommandStreamQueue
 
             if (!runnableOnly)
             {
-                RetryBlocked();
+                if (YieldWakesOlderOnly)
+                {
+                    RetryOlderBlockedLocked(queueId, admissionOrdinal);
+                }
+                else
+                {
+                    RetryBlocked();
+                }
             }
 
             return true;
         }
+    }
+
+    // SHARPEMU_CP_YIELD_WAKES_OLDER=0 retries every blocked head at a release's first yield, as before. Otherwise only
+    // the heads the release yields to: the older compute heads. The rest re-read their waits on the wakes that concern
+    // them (completions, labels, publications, the watch poll and the retry interval), as they would had no release
+    // yielded; waking them here only ran a slice each that found its wait unmet and parked again.
+    internal static readonly bool DefaultYieldWakesOlderOnly =
+        Environment.GetEnvironmentVariable("SHARPEMU_CP_YIELD_WAKES_OLDER") != "0";
+
+    internal bool YieldWakesOlderOnly { get; set; } = DefaultYieldWakesOlderOnly;
+
+    /// <summary>Blocked heads a yielding release retried, and those it left blocked (younger, or the graphics queue).</summary>
+    public ulong YieldRetries { get; private set; }
+
+    public ulong YieldRetriesSkipped { get; private set; }
+
+    // Caller holds the gate. RetryBlocked for the older compute heads only (YieldToOlderWork).
+    private void RetryOlderBlockedLocked(int queueId, ulong admissionOrdinal)
+    {
+        // A wake like any other: a slice running now has not parked yet and stays runnable (WakesRacedWithSlice).
+        _wakeGeneration++;
+        var retried = false;
+        for (var other = 0; other < QueueCount; other++)
+        {
+            if (other == queueId || _queues[other].First is not { Value.Blocked: true } head)
+            {
+                continue;
+            }
+
+            if (other != 0 && head.Value.AdmissionOrdinal < admissionOrdinal)
+            {
+                head.Value.Blocked = false;
+                YieldRetries++;
+                retried = true;
+            }
+            else
+            {
+                YieldRetriesSkipped++;
+            }
+        }
+
+        if (retried)
+        {
+            BlockedRetries++;
+        }
+
+        PulseWaitersLocked();
     }
 
     // A younger release waits for this submission (YieldToOlderWork).
@@ -2302,6 +2356,7 @@ public sealed class CommandStreamQueue
             submission.ReleaseCommandBytes();
         }
 
+        _host.EndSlice();
         return complete;
     }
 
