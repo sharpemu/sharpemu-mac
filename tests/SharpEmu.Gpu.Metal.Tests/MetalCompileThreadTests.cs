@@ -13,6 +13,7 @@ public sealed class MetalCompileThreadTests
 {
     private const uint QosClassUserInitiated = 0x19;
     private const uint QosClassUtility = 0x11;
+    private const uint QosClassBackground = 0x09;
 
     [Fact]
     public void AThreadRunsItsBodyAtTheRequestedClassAndCanLowerItself()
@@ -48,5 +49,21 @@ public sealed class MetalCompileThreadTests
         thread.Start();
         Assert.True(ran.Wait(TimeSpan.FromSeconds(30)));
         Assert.True(thread.Join(TimeSpan.FromSeconds(30)));
+    }
+
+    [Fact]
+    public void ABackgroundThreadRunsAtTheBackgroundClass()
+    {
+        uint started = 0;
+        var thread = MetalCompileThread.Start("SharpEmu test compile thread", HostThreadQos.Background,
+            () => started = HostThreadQualityOfService.GetCurrentThreadClassForDiagnostics());
+
+        Assert.True(thread.Join(TimeSpan.FromSeconds(30)));
+        if (!OperatingSystem.IsMacOS() || !MetalCompileThread.QosEnabled)
+        {
+            return;
+        }
+
+        Assert.Equal(QosClassBackground, started);
     }
 }
