@@ -2344,17 +2344,22 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private ulong UploadDeviceAddressTable()
     {
-        if (_deviceAddressTable != 0 && _deviceAddressTableSerial == _submissionSerial)
-        {
-            return _deviceAddressTable;
-        }
-
         // The table is the registry's mapped spans. Without a registry it would be empty,
         // and every load through a raw guest pointer would read zero and every store and
         // atomic would be dropped without a word.
         var gpuMemory = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current ??
             throw Fatal("A device-address program needs the guest GPU memory registry to build its page table.");
         var spanVersion = gpuMemory.SpanVersion;
+        // One table per command buffer, unless the mapped spans moved since it was built: a mapping added while the
+        // buffer is open (a new mapping does not drain the GPU) must reach the dispatches recorded after it, or their
+        // lookups find no entry, loads read zero and stores are dropped. The new table is a new allocation, so the
+        // dispatches already recorded keep reading the one they were given.
+        if (_deviceAddressTable != 0 && _deviceAddressTableSerial == _submissionSerial &&
+            spanVersion == _deviceAddressSpanVersion)
+        {
+            return _deviceAddressTable;
+        }
+
         if (spanVersion != _deviceAddressSpanVersion)
         {
             RebuildDeviceAddressEntries(gpuMemory);
