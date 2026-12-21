@@ -371,8 +371,13 @@ public interface IRenderHost
         in ShaderStageResources pixel, bool pixelActive, bool verifyOnly) => DrawRetain.Refusal.HostOff;
 
     // SHARPEMU_DRAW_RETAIN=verify, after the full path of a draw TryRetainDraw(verifyOnly) accepted: null when the full
-    // path bound what the retained capture would have, else the first differing field, named.
-    string? VerifyRetainedDraw() => null;
+    // path bound what the retained capture would have, else the first differing field, named. compared: false when
+    // there was nothing to compare (the full path bound nothing, or the expectation no longer applies).
+    string? VerifyRetainedDraw(out bool compared)
+    {
+        compared = false;
+        return null;
+    }
 
     // Draw repeat (DrawRepeat, RenderRecorder.Repeat.cs). The stream items the worker has finished plus the commands other
     // threads ran on it, so two items are adjacent only when it moved by one between them; 0 when the host does not count
