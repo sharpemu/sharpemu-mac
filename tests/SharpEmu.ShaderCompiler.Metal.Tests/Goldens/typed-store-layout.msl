@@ -297,7 +297,8 @@ static inline device uint* sharpemu_resolve_device_address(device const Gen5Addr
         // The low 32 bits of page_count are the page count. Bit 63 marks a range in a guest
         // memory window this submission did not name resident, bits 32..61 its granule.
         // The access still goes through - the window's pages are mapped for the life of
-        // the buffer - and the granule is reported in the feedback words (word 0 counts such
+        // the buffer (a granule SHARPEMU_METAL_V2_DA_SKIP_UNTOUCHED left unnamed reads zero
+        // instead, which was its content when the host looked) - and the granule is reported in the feedback words (word 0 counts such
         // lookups, then from word 8 one bit per granule) so the host names it from then on.
         ulong page_count = range.page_count & 0xFFFFFFFFul;
         if (page - range.first_page < page_count)
@@ -339,6 +340,13 @@ static inline device uint* sharpemu_resolve_device_address(device const Gen5Addr
             ulong byte_offset = ((page - range.first_page) << 14u) + (masked & 0x3FFFul);
             return (device uint*)((device uchar*)range.base + byte_offset);
         }
+    }
+    // No entry maps the page: the load reads zero and the store is dropped. Counted in the reach feedback's word 5
+    // (MetalDeviceAddressReach.NoEntryCountWord) so the host reports it; word 2 is never zero there, and the null
+    // buffer bound in place of the feedback reads zero and is never written.
+    if (faults[2] != 0u)
+    {
+        atomic_fetch_add_explicit((device atomic_uint*)(faults + 5u), 1u, memory_order_relaxed);
     }
     uint page_index = (uint)page;
     uint word = page_index >> 5u;

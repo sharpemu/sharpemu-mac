@@ -302,7 +302,8 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
 
     // The point form is a separate library: the translation every non-point pipeline compiles (and the shader caches
     // hold) is byte-identical to the one before point pipelines existed. Golden digest of a fixture program's MSL,
-    // taken from the translator at the base of the port (13a3d9369).
+    // first taken from the translator at the base of the port (13a3d9369) and taken again when the resource prelude
+    // gained the no-entry lookup count, the only difference in the source.
     [Fact]
     public void TheTranslatedVertexProgramIsByteIdenticalForNonPointPipelines()
     {
@@ -312,7 +313,7 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         Assert.Equal(PinnedVertexDigest, digest);
     }
 
-    private const string PinnedVertexDigest = "975BF335FFC3766D3C7D8B768493BCE28C000F35B1BA293102542C4A2F961232";
+    private const string PinnedVertexDigest = "A30B194B3CEB3718DF6501466365C250CF0107F7A7D660CBDABDCD8C49E67B46";
 
     // ---- device ----
 
