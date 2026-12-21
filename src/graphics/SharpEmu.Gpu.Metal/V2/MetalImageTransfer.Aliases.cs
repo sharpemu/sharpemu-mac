@@ -116,7 +116,7 @@ internal sealed partial class MetalImageTransfer
             {
                 var compute = _tiler.BeginCompute(context);
                 _tiler.EncodeAlias(compute, sourceView, targetView, from, to);
-                MetalTiler.EndEncoding(compute);
+                MetalTiler.EndEncoding(context, compute);
                 refusal = "none";
                 return true;
             }
