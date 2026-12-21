@@ -897,6 +897,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 kept,
                 bindings,
                 inPlace,
+                drawEncode = rig.Host.FormatDrawEncodeCounters(),
                 passesLastRound = passes,
                 phaseMicroseconds = phaseTotals.Where(pair => pair.Value / rounds >= 0.005)
                     .OrderByDescending(pair => pair.Value).ToDictionary(pair => pair.Key, pair => Math.Round(pair.Value / rounds, 3)),

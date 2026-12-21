@@ -58,7 +58,7 @@ internal sealed partial class MetalRenderHost
 
     // The draw_encode counters are cumulative; mesh_early (indirect mesh draws whose counts were read before resolving,
     // learned programs that were not mesh pipelines, draws still read half-way) is per window.
-    private string FormatDrawEncodeCounters()
+    internal string FormatDrawEncodeCounters()
     {
         var (early, mispredicted, late) = SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TakeEarlyMeshIndirectCounters();
         return $"draw_encode=[cumulative=1 offset_rebinds={_stageBufferOffsetRebinds}/{_vertexBufferOffsetRebinds} " +
