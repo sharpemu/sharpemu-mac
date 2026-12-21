@@ -35,6 +35,9 @@ public static class GpuHostMain
         // guest's and moved every flip of the log by the GPU host's start time.
         Environment.SetEnvironmentVariable("SHARPEMU_FRAME_TIMES", null);
         SharpEmu.CLI.AllocationProfiler.StartIfRequested();
+        // DSTRACE (SHARPEMU_DSTRACE=1): the command worker, the Metal commits and the GPU times are
+        // recorded here; write them to dstrace-gpu.log beside the guest's dstrace.log.
+        SharpEmu.HLE.DsTrace.DsTrace.StartAsSecondaryProcess("gpu");
         if (!OperatingSystem.IsMacOS())
         {
             Console.Error.WriteLine("[GPUHOST][ERROR] The GPU host runs only on macOS.");
