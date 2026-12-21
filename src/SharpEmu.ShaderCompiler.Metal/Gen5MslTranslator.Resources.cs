@@ -495,15 +495,65 @@ public static partial class Gen5MslTranslator
         // sharpemu_resolve_device_address, which a multi-dword record resolves once, stays inline,
         // and only the programs CompactMemoryAccessPolicy selects take this form. Below its threshold
         // both stay static inline and the module text is unchanged.
-        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false) =>
+        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false,
+            bool deviceFallbackCalls = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
                 ("device_address_linkage", outOfLineDeviceAddresses ? "__attribute__((noinline)) static" : "static inline"),
+                ("device_fallbacks", deviceFallbackCalls ? DeviceFallbackHelpers : string.Empty),
                 ("missing_device_word", MissingDeviceWord(walksBvh)),
                 ("address_mask", FormatULong(DeviceAddressPaging.AddressMask)),
                 ("page_bits", DeviceAddressPaging.PageBits.ToString(CultureInfo.InvariantCulture)),
                 ("page_offset_mask", FormatULong(DeviceAddressPaging.PageOffsetMask)),
                 ("search_steps", AddressRangeSearchSteps.ToString(CultureInfo.InvariantCulture))));
+
+        // The per-dword path of a multi-dword device-address access whose span did not resolve whole
+        // (Gen5MslCodegenOptions.DeviceFallbackCalls): out of line, so each dword of the rare path is a call
+        // instead of another inlined copy of the page-table walk. The same functions, so the same words,
+        // faults and range cache.
+        private const string DeviceAddressParameters =
+            "device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache";
+
+        private const string DeviceAddressArgumentNames = "ranges, range_count, faults, fault_words, cache";
+
+        internal const string DeviceFallbackHelpers =
+            "// The per-dword path of a multi-dword access whose span did not resolve whole (it crosses a page or is\n" +
+            "// unmapped): out of line, one call where each dword inlined the page-table walk.\n" +
+            "__attribute__((noinline)) static uint sharpemu_load_device_dword_fallback(" + DeviceAddressParameters + ", ulong address)\n" +
+            "{\n" +
+            "    return sharpemu_load_device_dword(" + DeviceAddressArgumentNames + ", address);\n" +
+            "}\n\n" +
+            "__attribute__((noinline)) static void sharpemu_store_device_dword_fallback(" + DeviceAddressParameters + ", ulong address, uint value)\n" +
+            "{\n" +
+            "    sharpemu_store_device_dword(" + DeviceAddressArgumentNames + ", address, value);\n" +
+            "}\n\n";
+
+        internal const string CoherentDeviceFallbackHelpers =
+            "__attribute__((noinline)) static uint sharpemu_load_device_dword_coherent_fallback(" + DeviceAddressParameters + ", ulong address)\n" +
+            "{\n" +
+            "    return sharpemu_load_device_dword_coherent(" + DeviceAddressArgumentNames + ", address);\n" +
+            "}\n\n";
+
+        // The dword load or store a span's fallback calls. Records which out-of-line copies the program needs, so
+        // the preludes hold only those (a program with no multi-dword device access is unchanged).
+        private string DeviceFallback(string function)
+        {
+            if (!_options.DeviceFallbackCalls || _outOfLineDeviceAddresses)
+            {
+                return function;
+            }
+
+            if (function.EndsWith("_coherent", StringComparison.Ordinal))
+            {
+                _usesCoherentDeviceFallbackCalls = true;
+            }
+            else
+            {
+                _usesDeviceFallbackCalls = true;
+            }
+
+            return function + "_fallback";
+        }
 
         // What a dword of a page the dispatch has not mapped reads (resource_prelude.msl and
         // coherent_load_prelude.msl): all ones in a program with a BVH intersection (upstream
@@ -1764,7 +1814,8 @@ public static partial class Gen5MslTranslator
                         var spanWord = control.Glc
                             ? $"atomic_load_explicit((device atomic_uint*)({deviceSpan} + {component}), memory_order_relaxed)"
                             : $"{deviceSpan}[{component}]";
-                        value = Temp("uint", $"{deviceSpanValid} ? {spanWord} : {componentLoad}");
+                        var fallbackLoad = $"{DeviceFallback($"sharpemu_load_device_dword{(control.Glc ? "_coherent" : string.Empty)}")}({DeviceArguments}, {componentAddress})";
+                        value = Temp("uint", $"{deviceSpanValid} ? {spanWord} : {fallbackLoad}");
                     }
                     else
                     {
@@ -1926,7 +1977,7 @@ public static partial class Gen5MslTranslator
                     _indent++;
                     for (uint index = 0; index < control.DwordCount; index++)
                     {
-                        Line($"sharpemu_store_device_dword({DeviceArguments}, {address} + {index * sizeof(uint)}ul, v[{control.SourceVectorRegister + index}]);");
+                        Line($"{DeviceFallback("sharpemu_store_device_dword")}({DeviceArguments}, {address} + {index * sizeof(uint)}ul, v[{control.SourceVectorRegister + index}]);");
                     }
 
                     _indent--;
@@ -1998,7 +2049,7 @@ public static partial class Gen5MslTranslator
                         : $"{span}[{index}]";
                     StoreVector(
                         control.DestinationVectorRegister + index,
-                        $"{spanValid} ? {spanWord} : sharpemu_load_device_dword{coherent}({DeviceArguments}, {componentAddress})",
+                        $"{spanValid} ? {spanWord} : {DeviceFallback($"sharpemu_load_device_dword{coherent}")}({DeviceArguments}, {componentAddress})",
                         guardWithExec: false);
                 }
 

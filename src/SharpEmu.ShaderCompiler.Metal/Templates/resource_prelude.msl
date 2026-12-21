@@ -152,7 +152,7 @@ static inline uint sharpemu_load_device_unaligned(device const Gen5AddressRange*
     }
 }
 
-static inline void sharpemu_store_device_masked_word(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint mask)
+{{device_fallbacks}}static inline void sharpemu_store_device_masked_word(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint mask)
 {
     if (mask == 0u)
     {
