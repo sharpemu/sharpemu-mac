@@ -232,15 +232,17 @@ public sealed partial class GpuCommandInterpreter
         }
 
         _acquireMemoryPackets.Increment();
-        if ((coherControl & CoherCacheActionMask) != 0 || (gcrControl & AcquireGcrCacheActionMask) != 0)
+        var barrier = (coherControl & CoherCacheActionMask) != 0 || (gcrControl & AcquireGcrCacheActionMask) != 0;
+        if (barrier)
         {
             Interlocked.Increment(ref _acquireBarriers);
             _acquireMemoryBarriers.Increment();
             Diagnostics.DispatchRunTally.NoteSync();
-            EmitOrderingBarrier();
+            _cpWriteCausal = true;
         }
 
-        _host.ReleaseShaderWrites();
+        // The barrier (when the acquire has a cache action), then the release, as one host call.
+        _host.OrderShaderWrites(barrier, release: true);
     }
 
     // SURFACE_SYNC is the gfx9 acquire: COHER_CNTL, size, base and poll interval.

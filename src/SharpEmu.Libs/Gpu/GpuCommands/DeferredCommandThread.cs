@@ -41,6 +41,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         Deferred,
         Call,
         Write,
+        // A slice's prologue (BeginSlice), posted in front of the slice's first item.
+        SlicePrologue,
     }
 
     private sealed class Item
@@ -77,6 +79,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         // What kind of item this is, for the draws its gate holds (ParallelProgramPrefetch.NoteGateItem).
         public ParallelProgramPrefetch.GateItemKind GateKind;
         public bool Sync;
+        // A SlicePrologue's queue (its submission id is in Address).
+        public int SliceQueue;
         // The item's place in the queue among the indexed ones (DeferredCommandThread.PageIndex).
         public long PostOrder;
         public volatile bool Done;
@@ -260,7 +264,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     public bool HasWork => Volatile.Read(ref _outstanding) != 0 || _failure is not null;
 
-    // Read by the render loop before it waits, so a queued item wakes it.
+    // Read by the render loop before it waits, so a queued item wakes it. ParkConsumer
+    // (DeferredCommandThread.Slices.cs) is the consumer's whole park, with the fence it needs.
     public bool ConsumerIdle
     {
         set => _consumerIdle = value;
@@ -849,6 +854,12 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     private void Enqueue(Item item)
     {
         ThrowIfFailed();
+        if (_slicePrologueOwed && IsProducerThread)
+        {
+            EnqueueSlicePrologue();
+        }
+
+        _postSequence++;
         if (!item.IsDraw && !item.Ungated)
         {
             item.JobsBefore = (_prefetch?.Submitted ?? 0) - (item.OwnsLastJob ? 1 : 0);
@@ -1071,6 +1082,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
                     break;
                 case Kind.Write:
                     ApplyWrite(item);
+                    break;
+                case Kind.SlicePrologue:
+                    _slicePrologue!(item.SliceQueue, item.Address);
                     break;
             }
         }

@@ -123,10 +123,11 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
 
     private static int _cpWriteOrderSuspectLogged;
 
-    private void EmitOrderingBarrier()
+    // The global barrier (a CP write after it is causal), then (with release) ReleaseShaderWrites, as one host call.
+    private void EmitOrderingBarrier(bool release)
     {
         _cpWriteCausal = true;
-        _host.EmitGlobalBarrier();
+        _host.OrderShaderWrites(barrier: true, release);
     }
 
     private bool TakeCommandProcessorWriteCausal()

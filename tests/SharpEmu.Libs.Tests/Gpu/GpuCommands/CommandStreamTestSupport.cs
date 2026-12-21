@@ -261,6 +261,37 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost, ICommandS
 
     public void ReleaseShaderWrites() => ShaderWriteReleases++;
 
+    // Every OrderShaderWrites call (barrier, release); it then does what the interface's default does.
+    public List<(bool Barrier, bool Release)> OrderingCalls { get; } = [];
+
+    public void OrderShaderWrites(bool barrier, bool release)
+    {
+        OrderingCalls.Add((barrier, release));
+        if (barrier)
+        {
+            EmitGlobalBarrier();
+        }
+
+        if (release)
+        {
+            ReleaseShaderWrites();
+        }
+    }
+
+    // EndSlice calls, in Calls as "end_slice" when RecordSliceEnds is set (off: the existing call lists stay as they were).
+    public bool RecordSliceEnds { get; set; }
+
+    public int SliceEnds { get; private set; }
+
+    public void EndSlice()
+    {
+        SliceEnds++;
+        if (RecordSliceEnds)
+        {
+            Calls.Add("end_slice");
+        }
+    }
+
     public void FillBuffer(ulong address, ulong size, uint value, bool isGds)
     {
         Calls.Add($"fill {address:X} {size:X} {value:X8} gds={isGds}");
