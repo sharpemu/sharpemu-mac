@@ -50,8 +50,9 @@ public static partial class Gen5MslTranslator
         source.AppendLine();
         source.AppendLine("using namespace metal;");
         source.AppendLine();
-        CompilationContext.AppendLeadingPreludes(source, preludes);
-        CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers);
+        CompilationContext.AppendLeadingPreludes(source, preludes, deviceFallbackCalls: options.DeviceFallbackCalls);
+        CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
+            options.DeviceFallbackCalls);
         return source.ToString();
     }
 
@@ -414,6 +415,8 @@ public static partial class Gen5MslTranslator
         private bool _usesBufferOffset;
         // A GLC load or store: the program carries coherent_load_prelude.
         private bool _usesCoherentLoads;
+        private bool _usesDeviceFallbackCalls;
+        private bool _usesCoherentDeviceFallbackCalls;
         private bool _usesPairLocks;
         // An F64 atomic (FCMPSWAP_X2, FMIN/FMAX_X2, the DS F64 forms) compares on the
         // software binary64 helpers, so the program carries float64_prelude.
@@ -978,13 +981,14 @@ public static partial class Gen5MslTranslator
             // no OpArrayLength equivalent, so buffer extents travel with the
             // dispatch instead of being queried in-shader.
             var preludes = ModulePreludes();
-            AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses);
+            AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls);
 
             // A request binds one argument buffer per stage; its lengths replace the uniforms.
             EmitResourceStruct(source);
             EmitShaderCallPrelude(source);
 
-            AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers);
+            AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers,
+                _usesCoherentDeviceFallbackCalls);
             if (UsesMipStatisticsConstant)
             {
                 source.AppendLine(
@@ -1589,7 +1593,8 @@ public static partial class Gen5MslTranslator
 
         // The helpers ahead of the resource struct: the unified-format decoder and the
         // device-address page table.
-        internal static void AppendLeadingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool outOfLineDeviceAddresses = false)
+        internal static void AppendLeadingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool outOfLineDeviceAddresses = false,
+            bool deviceFallbackCalls = false)
         {
             // The decoder (format_load_prelude.msl) reads the format tables.
             if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch)) != 0)
@@ -1601,7 +1606,7 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(MslTemplates.Render("norm_prelude"));
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0, deviceFallbackCalls);
         }
 
         // The helpers after the resource struct. A pair lock reads through the coherent
@@ -1610,7 +1615,7 @@ public static partial class Gen5MslTranslator
             AppendTrailingPreludes(source, preludes, branchlessDwordLoads, exponentDenormalFlush: false);
 
         internal static void AppendTrailingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool branchlessDwordLoads,
-            bool exponentDenormalFlush)
+            bool exponentDenormalFlush, bool deviceFallbackCalls = false)
         {
             var dwordLoads = branchlessDwordLoads ? "dword_loads_branchless" : "dword_loads_checked";
             source.Append(MslTemplates.Render(
@@ -1653,7 +1658,8 @@ public static partial class Gen5MslTranslator
             {
                 source.Append(MslTemplates.Render(
                     "coherent_load_prelude",
-                    ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0))));
+                    ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0)),
+                    ("device_fallbacks", deviceFallbackCalls ? CoherentDeviceFallbackHelpers : string.Empty)));
             }
 
             if ((preludes & Gen5MslPreludes.PairLocks) != 0)
