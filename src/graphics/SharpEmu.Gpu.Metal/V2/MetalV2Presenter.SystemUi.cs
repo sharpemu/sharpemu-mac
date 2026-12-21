@@ -150,7 +150,7 @@ internal static partial class MetalV2Presenter
     // draws it into the drawable and before the commit (so it is always committed), and blits it into a shared buffer the window thread collects later.
     // forRequests: the waiting capture requests get it; probeSequence (not 0): the present probe gets it as that guest frame.
     private static void StartFrameReadback(nint commandBuffer, nint texture, uint width, uint height, bool pqSource, bool fill,
-        long probeSequence = 0, bool forRequests = true)
+        long probeSequence = 0, bool forRequests = true, ulong sourceFormat = 0)
     {
         long epoch;
         lock (_captureGate)
@@ -178,7 +178,7 @@ internal static partial class MetalV2Presenter
         var isHdr = pqSource && _layerHdrActive;
         var readback = MetalFrameReadback.Encode(_device, commandBuffer, targetWidth, targetHeight, isHdr,
             MetalV2HdrOutput.PqReferenceWhiteNits / 80f,
-            encoder => EncodePresent(encoder, texture, width, height, pqSource, sdrTarget: true, fill: fill),
+            encoder => EncodePresent(encoder, texture, width, height, pqSource, sdrTarget: true, fill: fill, sourceFormat: sourceFormat),
             out var error);
         if (readback is null)
         {
