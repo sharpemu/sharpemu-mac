@@ -1279,9 +1279,10 @@ public static partial class Gen5MslTranslator
             }
 
             var values = new string[4];
+            var enabled = export.Target == 12 ? export.EnableMask : ReadExportChannels(export.Target - 32, export.EnableMask);
             for (var component = 0; component < 4; component++)
             {
-                if ((export.EnableMask & (1u << component)) == 0)
+                if ((enabled & (1u << component)) == 0)
                 {
                     values[component] = component == 3 ? "1.0f" : "0.0f";
                     continue;

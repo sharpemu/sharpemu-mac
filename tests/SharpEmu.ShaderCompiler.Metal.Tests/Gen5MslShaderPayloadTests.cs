@@ -23,7 +23,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
         (typeof(Gen5MslShader),
         [
             "AttributeCount", "ArgumentLayout", "BufferWordConstants", "CannotDiscard", "ColorOutputMask", "ConstantPositions",
-            "EntryPoint", "FlattenedTableMinimumWords", "MeshInfo", "PersistentThreads", "Source", "Stage", "Tessellation",
+            "EntryPoint", "FlattenedTableMinimumWords", "MeshInfo", "ParameterReadComponents", "PersistentThreads", "Source", "Stage", "Tessellation",
             "ThreadgroupSizeX", "ThreadgroupSizeY", "ThreadgroupSizeZ", "UsesMipStatisticsConstant", "UsesPerVertexInputs",
             "WritesLayer", "WritesViewportIndex",
         ]),
@@ -104,6 +104,8 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
             Tessellation = new Gen5TessellationLaunch(Gen5TessellationRole.Domain, 16, 4, 0x8000, 24,
                 Gen5TessellationPartition.FractionalOdd, OutputClockwise: true, MaxFactor: 15, Quad: true),
             FlattenedTableMinimumWords = 17,
+            // A bit in every dword of the mask.
+            ParameterReadComponents = Gen5ParameterReads.Join(0x601, 0x10, 0xF000, 0x80000001),
         };
         AssertNoDefaults(shader, nameof(Gen5MslShader));
 
@@ -220,7 +222,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
         var type = expected.GetType();
         Assert.True(type == actual.GetType() || (expected is IEnumerable && actual is IEnumerable && type != typeof(string)),
             $"{path}: {type} != {actual.GetType()}");
-        if (type.IsPrimitive || type.IsEnum || type == typeof(string))
+        if (type.IsPrimitive || type.IsEnum || type == typeof(string) || type == typeof(UInt128))
         {
             if (expected is float single)
             {

@@ -1176,9 +1176,12 @@ public static partial class Gen5MslTranslator
             }
 
             var values = new string[4];
+            var enabled = export.Target == Gen5NggExports.FirstPositionTarget
+                ? export.EnableMask
+                : ReadExportChannels(export.Target - Gen5NggExports.FirstParameterTarget, export.EnableMask);
             for (var component = 0; component < 4; component++)
             {
-                if ((export.EnableMask & (1u << component)) == 0)
+                if ((enabled & (1u << component)) == 0)
                 {
                     values[component] = $"{field}[{component}]";
                     continue;

@@ -21,8 +21,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 public static class Gen5MslShaderPayload
 {
     /// <summary>The layout version; part of the translation cache's stamp.</summary>
-    /// <remarks>Version 2: argument layouts may hold the linked-call field kinds (call records, call marks, call faults).</remarks>
-    public const int FormatVersion = 2;
+    /// <remarks>Version 2: argument layouts may hold the linked-call field kinds (call records, call marks, call faults).
+    /// Version 3: a pixel program's param read mask.</remarks>
+    public const int FormatVersion = 3;
 
     // "MSLC", little-endian.
     private const uint Magic = 0x434C534D;
@@ -76,6 +77,15 @@ public static class Gen5MslShaderPayload
             writer.Write(shader.PersistentThreads);
             WriteTessellation(writer, shader.Tessellation);
             writer.Write(shader.FlattenedTableMinimumWords);
+            writer.Write(shader.ParameterReadComponents.HasValue);
+            if (shader.ParameterReadComponents is { } reads)
+            {
+                Gen5ParameterReads.Split(reads, out var word0, out var word1, out var word2, out var word3);
+                writer.Write(word0);
+                writer.Write(word1);
+                writer.Write(word2);
+                writer.Write(word3);
+            }
         }
 
         return stream.ToArray();
@@ -144,6 +154,9 @@ public static class Gen5MslShaderPayload
             var persistentThreads = reader.ReadBoolean();
             var tessellation = ReadTessellation(reader);
             var flattenedTableMinimumWords = reader.ReadUInt32();
+            UInt128? parameterReadComponents = reader.ReadBoolean()
+                ? Gen5ParameterReads.Join(reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32())
+                : null;
             if (stream.Position != stream.Length)
             {
                 error = $"{stream.Length - stream.Position} bytes past the end of the shader";
@@ -162,6 +175,7 @@ public static class Gen5MslShaderPayload
                 PersistentThreads = persistentThreads,
                 Tessellation = tessellation,
                 FlattenedTableMinimumWords = flattenedTableMinimumWords,
+                ParameterReadComponents = parameterReadComponents,
             };
             error = string.Empty;
             return true;

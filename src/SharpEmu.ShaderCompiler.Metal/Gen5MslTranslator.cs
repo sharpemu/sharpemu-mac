@@ -804,6 +804,16 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
+                // A param the paired pixel program never reads is neither declared nor computed: Metal links a
+                // fragment input to the vertex output of the same user(locnN) name, and a vertex output no
+                // fragment input names is allowed. Every location the pixel program declares is in the mask
+                // (Gen5MslPixelReads), so the interface still covers it; its export is skipped like an export
+                // to an undeclared location, and the code feeding it is dead.
+                if (_stage is Gen5MslStage.Vertex or Gen5MslStage.Mesh && _request.PixelReadComponents is { } pixelReads)
+                {
+                    _vertexOutputs.RemoveWhere(location => !Gen5ParameterReads.Reads(pixelReads, location));
+                }
+
                 // Emit the block bodies first: block translation discovers nothing
                 // that changes the signature in the compute stage, but keeping the
                 // order body-then-wrap matches how the pixel/vertex stages need it
@@ -861,6 +871,9 @@ public static partial class Gen5MslTranslator
                     PersistentThreads = IsPersistentThreadsKernel(),
                     Tessellation = _request.Tessellation,
                     FlattenedTableMinimumWords = _flattenedTableMinimumWords,
+                    ParameterReadComponents = _stage == Gen5MslStage.Pixel && Gen5ParameterReads.Enabled
+                        ? PixelReadComponents(source.ToString())
+                        : null,
                 };
                 return true;
             }
@@ -869,6 +882,25 @@ public static partial class Gen5MslTranslator
                 error = exception.Message;
                 return false;
             }
+        }
+
+        private static long _pixelReadRefusals;
+
+        /// <summary>Pixel translations whose read mask could not be taken (their vertex halves keep every output).</summary>
+        public static long PixelReadRefusals => Interlocked.Read(ref _pixelReadRefusals);
+
+        // Null, logged and counted, when the inputs are not all params this knows: the paired vertex program then keeps
+        // every output, as without the mask.
+        private UInt128? PixelReadComponents(string source)
+        {
+            var reads = Gen5MslPixelReads.Components(source, out var refusal);
+            if (reads is null && Interlocked.Increment(ref _pixelReadRefusals) <= 16)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] pixel 0x{_request.Hash:X16}: no param read mask ({refusal}); its vertex outputs stay untrimmed.");
+            }
+
+            return reads;
         }
 
         /// <summary>Mirrors the SPIR-V translator's subgroup-usage predicates:

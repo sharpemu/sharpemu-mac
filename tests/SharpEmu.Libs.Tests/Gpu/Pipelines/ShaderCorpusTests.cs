@@ -94,6 +94,8 @@ public sealed class ShaderCorpusTests : IDisposable
                 ClipSpace = new ClipSpaceTransform(true, 1, -1, 0.5f, 0.5f, 2, 2) { PositionYDown = true },
             },
             RequiredVertexOutputCount = 2,
+            // A param read mask past 64 bits, so the record keeps all 128.
+            PixelReadComponents = SharpEmu.ShaderCompiler.Gen5ParameterReads.Join(0x601, 0, 0xF0, 0x80000000),
         };
         var cursor = 0u;
         guest.Programs.GetOrCompile(source, options, ref cursor, out _);
@@ -104,6 +106,7 @@ public sealed class ShaderCorpusTests : IDisposable
         Assert.NotNull(request);
         Assert.Equal(live.Stage, request.Stage);
         Assert.Equal(live.RequiredVertexOutputCount, request.RequiredVertexOutputCount);
+        Assert.Equal(options.PixelReadComponents, request.PixelReadComponents);
         Assert.Equal(live.ClipSpace, request.ClipSpace);
         Assert.Equal(live.VertexInputs.Count, request.VertexInputs.Count);
         Assert.Equal(live.Program.Instructions.Count, request.Program.Instructions.Count);

@@ -54,6 +54,11 @@ public sealed class StageCompileOptions
     public uint? MeshOutputLocationMask { get; set; }
     public MeshDrawConfiguration? MeshInfo { get; set; }
 
+    // The param channels the paired pixel program reads (ShaderCompileRequest.PixelReadComponents): a vertex or mesh
+    // program is built per mask and exports only those. Null (SHARPEMU_MSL_TRIM_UNREAD_OUTPUTS=0, or a pixel program
+    // without one) keeps every export.
+    public UInt128? PixelReadComponents { get; set; }
+
     // Set when the draw selected the NGG primitive-shader stage and the backend can run it
     // as a workgroup; the emitter then compiles the merged ES/GS stage instead of a plain
     // vertex shader.
@@ -2331,6 +2336,21 @@ internal sealed partial class ShaderProgramCache
 
     private static void BuildStaticState(ShaderStage stage, StageCompileOptions options) => BuildStaticState(stage, options, StaticState);
 
+    private const uint PixelReadIdentity = 0x50524431u;
+
+    // Last, and only with a mask: keys without one stay what they were. Behind an identity word, so a key with packed
+    // parameters (one more word) never reads as one with a mask (five more).
+    private static void AddPixelReadState(UInt128? reads, List<uint> state)
+    {
+        if (reads is not { } mask) return;
+        Gen5ParameterReads.Split(mask, out var word0, out var word1, out var word2, out var word3);
+        state.Add(PixelReadIdentity);
+        state.Add(word0);
+        state.Add(word1);
+        state.Add(word2);
+        state.Add(word3);
+    }
+
     // Into a list of the caller's: the prewarm builds its own.
     private static void BuildStaticState(ShaderStage stage, StageCompileOptions options, List<uint> state)
     {
@@ -2352,6 +2372,7 @@ internal sealed partial class ShaderProgramCache
                 // interpolants stay what they were. The mask comes from the paired pixel shader, so one
                 // vertex shader can be built for several.
                 if (options.PackedParameterMask != 0) state.Add(options.PackedParameterMask);
+                AddPixelReadState(options.PixelReadComponents, state);
                 break;
             case ShaderStage.TessellationEvaluation:
                 StageStaticKey.Build(options.VertexInfo ?? throw new ArgumentException("The vertex lookup has no vertex input info."), options.RequiredVertexOutputCount, state);
@@ -2388,6 +2409,7 @@ internal sealed partial class ShaderProgramCache
                 state.Add(options.MeshOutputLocationMask.HasValue ? 1u : 0u);
                 state.Add(options.MeshOutputLocationMask.GetValueOrDefault());
                 if (options.PackedParameterMask != 0) state.Add(options.PackedParameterMask);
+                AddPixelReadState(options.PixelReadComponents, state);
                 break;
             default:
                 StageStaticKey.Build(options.ComputeInfo ?? throw new ArgumentException("The compute lookup has no compute input info."), state);
@@ -3027,6 +3049,7 @@ internal sealed partial class ShaderProgramCache
         var id = Interlocked.Increment(ref _nextProgramId);
         var module = _host.CreateShaderModule(compiled, source.Stage, source.Hash, id);
         var info = CreateProgramInfo(source, entry, resources, layout, request, compiled.InputLocationMask, compiled.FlattenedTableMinimumWords);
+        info.ParameterReadComponents = compiled.ParameterReadComponents;
         if (source.Stage != ShaderStage.Compute &&
             _host.GraphicsPrewarm is { } graphicsPrewarm &&
             _codeCaptures.TryGetValue((source.Hash, source.CodeSize, source.ContinuationAddressOffset), out var graphicsCapture))
@@ -3093,6 +3116,7 @@ internal sealed partial class ShaderProgramCache
                 RequiredVertexOutputCount = options.RequiredVertexOutputCount,
                 PackedParameterMask = options.PackedParameterMask,
                 MeshOutputLocationMask = options.MeshOutputLocationMask,
+                PixelReadComponents = options.PixelReadComponents,
                 Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                 DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                 PreferHeapRecords = plan.PreferredHeapRecords,
@@ -3187,6 +3211,7 @@ internal sealed partial class ShaderProgramCache
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PrimitiveShader = options.PrimitiveShader,
             PackedParameterMask = options.PackedParameterMask,
+            PixelReadComponents = options.PixelReadComponents,
             Tessellation = options.Tessellation,
             TessellationInfo = options.TessellationInfo,
             MeshPerVertexParameterMask = options.MeshPerVertexParameterMask,
@@ -3254,6 +3279,7 @@ internal sealed partial class ShaderProgramCache
             PositionExportControl = info.Geometry.PositionExportControl,
             PackedParameterMask = options.PackedParameterMask,
             MeshOutputLocationMask = options.MeshOutputLocationMask,
+            PixelReadComponents = options.PixelReadComponents,
             ClipSpace = ToShaderClipSpace(info.Geometry.ClipSpace),
             LocalSizeX = info.Geometry.ThreadsPerGroup,
             Mesh = new MeshShaderConfiguration(info.Geometry.OutputVertexCapacity, info.Geometry.OutputPrimitiveCapacity,
@@ -3849,6 +3875,7 @@ internal sealed partial class ShaderProgramCache
                 RequiredVertexOutputCount = record.RequiredVertexOutputCount,
                 PackedParameterMask = record.PackedParameterMask,
                 MeshOutputLocationMask = record.MeshOutputLocationMask,
+                PixelReadComponents = record.PixelReadComponents,
             };
             EmbeddedVertexFetchPlan? fetch = null;
             ShaderVertexInput[] vertexInputs = [];

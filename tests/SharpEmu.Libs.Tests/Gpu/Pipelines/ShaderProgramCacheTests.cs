@@ -245,6 +245,31 @@ public sealed class ShaderProgramCacheTests : IDisposable
         Assert.Equal(new[] { false, true }, _guest.Compiler.Requests.Select(request => request.PixelEarlyDepth));
     }
 
+    // The paired pixel shader's param reads (SHARPEMU_MSL_TRIM_UNREAD_OUTPUTS) choose which vertex outputs are kept, so
+    // one vertex shader drawn with two pixel shaders that read differently is two programs; no mask is the old key.
+    [Fact]
+    public void PixelReadMasksHaveSeparateProgramKeysAndReachTheCompiler()
+    {
+        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.EndProgram);
+        var source = _guest.Source(CodeA, ShaderStage.Vertex, new uint[8]);
+        var cursor = 0u;
+        ShaderProgram Compile(UInt128? reads, uint packed = 0) => _guest.Programs.GetOrCompile(source, new StageCompileOptions
+        {
+            VertexInfo = new VertexInputInfo(), PixelReadComponents = reads, PackedParameterMask = packed,
+        }, ref cursor, out _);
+
+        var plain = Compile(null);
+        var none = Compile(UInt128.Zero);
+        var one = Compile(0x601u);
+        var other = Compile(0x201u);
+        var packed = Compile(null, 0b0010);
+        Assert.Equal(5, new[] { plain, none, one, other, packed }.Distinct().Count());
+        Assert.Equal(plain, Compile(null));
+        Assert.Equal(one, Compile(0x601u));
+        Assert.Equal(new UInt128?[] { null, UInt128.Zero, 0x601u, 0x201u, null },
+            _guest.Compiler.Requests.Select(request => request.PixelReadComponents));
+    }
+
     // The paired pixel shader chooses which vertex outputs are packed FP16 (exported as uint4), so one
     // vertex shader drawn with two pixel shaders is two programs.
     [Theory]

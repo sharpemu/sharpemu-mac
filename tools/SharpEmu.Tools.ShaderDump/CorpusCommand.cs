@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Metal;
 
 // Re-translates every record a game run wrote under SHARPEMU_SHADER_CORPUS_DIR through the
@@ -35,6 +36,11 @@ internal static partial class CorpusCommand
         var files = Directory.EnumerateFiles(directories[0], "*" + ShaderCorpus.FileExtension).Order(StringComparer.Ordinal).ToArray();
         var failures = new List<Failure>();
         var succeeded = 0;
+        // SHARPEMU_CORPUS_PIXEL_READS=1: the corpus records no vertex/pixel link pairs, so each vertex record is also
+        // translated (and compiled with --metal) once per distinct param read mask (Gen5ParameterReads) of the pixel
+        // records whose input count equals its required output count: the trimmed variants a game could build.
+        var pixelReads = Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_PIXEL_READS") == "1" ? CollectPixelReads(files) : null;
+        var variants = 0;
         foreach (var file in files)
         {
             var name = Path.GetFileNameWithoutExtension(file);
@@ -46,6 +52,30 @@ internal static partial class CorpusCommand
             {
                 succeeded++;
             }
+
+            if (pixelReads is not null && name.StartsWith("vertex-", StringComparison.Ordinal))
+            {
+                var required = ShaderCorpus.Load(file).Options?.RequiredVertexOutputCount ?? -1;
+                foreach (var reads in pixelReads.TryGetValue(required, out var masks) ? masks : [])
+                {
+                    variants++;
+                    var suffix = $"r{Gen5ParameterReads.LocationMask(reads):X}-{(ulong)(reads >> 64):X16}{(ulong)reads:X16}";
+                    if (!TryTranslate(file, metal, out var variantError, reads, suffix))
+                    {
+                        failures.Add(new Failure(Normalize(variantError), $"{name} reads {Gen5ParameterReads.Describe(reads)}"));
+                    }
+                    else
+                    {
+                        succeeded++;
+                    }
+                }
+            }
+        }
+
+        if (pixelReads is not null)
+        {
+            Console.WriteLine($"pixel reads: {pixelReads.Sum(pair => pair.Value.Count)} distinct masks over {pixelReads.Count} input counts; " +
+                $"{variants} trimmed vertex variants translated");
         }
 
         foreach (var group in failures.GroupBy(failure => failure.Message).OrderByDescending(group => group.Count()).ThenBy(group => group.Key, StringComparer.Ordinal))
@@ -59,12 +89,36 @@ internal static partial class CorpusCommand
         return failures.Count == 0 ? 0 : 1;
     }
 
-    private static bool TryTranslate(string file, bool metal, out string error)
+    // Distinct param read masks of the pixel records, by input count (SHARPEMU_CORPUS_PIXEL_READS).
+    private static Dictionary<int, HashSet<UInt128>> CollectPixelReads(string[] files)
+    {
+        var reads = new Dictionary<int, HashSet<UInt128>>();
+        foreach (var file in files.Where(file => Path.GetFileName(file).StartsWith("pixel-", StringComparison.Ordinal)))
+        {
+            var record = ShaderCorpus.Load(file);
+            if (record.Options?.PixelInfo is not { } pixel || !ShaderCorpus.TryBuildRequest(record, out var request, out _) || request is null ||
+                !Gen5MslTranslator.TryCompileProgram(request, out var shader, out _) || shader.ParameterReadComponents is not { } mask)
+            {
+                continue;
+            }
+
+            if (!reads.TryGetValue((int)pixel.InputCount, out var masks)) reads[(int)pixel.InputCount] = masks = [];
+            masks.Add(mask);
+        }
+
+        return reads;
+    }
+
+    private static bool TryTranslate(string file, bool metal, out string error, UInt128? pixelReads = null, string? variantSuffix = null)
     {
         error = string.Empty;
         try
         {
             var record = ShaderCorpus.Load(file);
+            if (pixelReads is not null && record.Options is { } readOptions)
+            {
+                readOptions.PixelReadComponents = pixelReads;
+            }
 
             // SHARPEMU_CORPUS_MANUAL_INTERP=1: a pixel record taken on the mesh path (its per-vertex values from the
             // primitives) is translated with host interpolants instead, as the hybrid path would now pair it, so a
@@ -137,7 +191,8 @@ internal static partial class CorpusCommand
             if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_MSL_OUT") is { Length: > 0 } mslDirectory)
             {
                 Directory.CreateDirectory(mslDirectory);
-                File.WriteAllText(Path.Combine(mslDirectory, Path.GetFileNameWithoutExtension(file) + ".metal"), shader.Source);
+                File.WriteAllText(Path.Combine(mslDirectory, Path.GetFileNameWithoutExtension(file) +
+                    (variantSuffix is null ? string.Empty : "-" + variantSuffix) + ".metal"), shader.Source);
             }
 
             // SHARPEMU_CORPUS_LIST_OUT=<dir>: each record's instructions by pc, for aiming SHARPEMU_MSL_PC_PROBE.

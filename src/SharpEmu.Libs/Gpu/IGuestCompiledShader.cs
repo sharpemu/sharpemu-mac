@@ -14,6 +14,9 @@ public interface IGuestCompiledShader
     byte[] Payload { get; }
     uint? InputLocationMask => null;
 
+    /// <summary>A pixel program's param read mask (ShaderCompiler.Gen5ParameterReads), when the backend reports one.</summary>
+    UInt128? ParameterReadComponents => null;
+
     /// <summary>What the translation disk cache keeps of this shader (TranslationDiskCache), and what the backend's
     /// <see cref="IGuestGpuBackend.CreateCachedShader(byte[], uint?, ShaderCompiler.ShaderCompileRequest)"/> builds it
     /// again from: the payload, unless the payload alone does not make the shader (Metal's is the source text without

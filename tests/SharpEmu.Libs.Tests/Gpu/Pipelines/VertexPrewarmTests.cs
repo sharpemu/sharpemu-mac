@@ -77,7 +77,7 @@ public sealed class VertexPrewarmTests : IDisposable
         Specialization = new ResourceSpecialization(),
     };
 
-    private static VertexPrewarmRecord MeshRecord(ShaderCodeCapture code, uint? ringItemSize) => new()
+    private static VertexPrewarmRecord MeshRecord(ShaderCodeCapture code, uint? ringItemSize, UInt128? pixelReads = null) => new()
     {
         Mesh = true,
         Hash = code.Hash,
@@ -104,6 +104,7 @@ public sealed class VertexPrewarmTests : IDisposable
         },
         RequiredVertexOutputCount = 4,
         MeshOutputLocationMask = 0x13,
+        PixelReadComponents = pixelReads,
         Specialization = new ResourceSpecialization { BaseBufferCount = 1, Buffers = [new BufferSpecialization(4, 0xFAC)] },
         DeviceRecordCounts = true,
     };
@@ -122,6 +123,15 @@ public sealed class VertexPrewarmTests : IDisposable
         InputAddress = 0x2,
         Specialization = new ResourceSpecialization(),
     };
+
+    [Fact]
+    public void APixelReadMaskIsPartOfAVertexRecordsIdentity()
+    {
+        var code = Code(0x3333, continuationOffset: 0x40);
+        var plain = ShaderPrewarmList.Identity(MeshRecord(code, null));
+        Assert.NotEqual(plain, ShaderPrewarmList.Identity(MeshRecord(code, null, UInt128.Zero)));
+        Assert.NotEqual(ShaderPrewarmList.Identity(MeshRecord(code, null, 0x601u)), ShaderPrewarmList.Identity(MeshRecord(code, null, 0x201u)));
+    }
 
     [Fact]
     public void AVertexRecordLeavesOutBufferAddressesAndRecordCounts()
@@ -198,15 +208,19 @@ public sealed class VertexPrewarmTests : IDisposable
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData(1u)]
-    public void PixelProgramsAndPreRasterizationStatesLoadInTheOrderTheyWereRecorded(uint? ringItemSize)
+    [InlineData(null, false)]
+    [InlineData(1u, false)]
+    [InlineData(null, true)]
+    [InlineData(1u, true)]
+    public void PixelProgramsAndPreRasterizationStatesLoadInTheOrderTheyWereRecorded(uint? ringItemSize, bool withPixelReads)
     {
+        // A param read mask with a bit in every dword, so a dword lost or swapped on the way shows.
+        UInt128? pixelReads = withPixelReads ? SharpEmu.ShaderCompiler.Gen5ParameterReads.Join(0x601, 0x10, 0xF000, 0x80000001) : null;
         var pixelCode = Code(0x1111);
         var vertexCode = Code(0x2222);
         var meshCode = Code(0x3333, continuationOffset: 0x40);
         var vertex = VertexRecord(vertexCode, EmbeddedFetchInfo(DataBase, 16, 4));
-        var mesh = MeshRecord(meshCode, ringItemSize);
+        var mesh = MeshRecord(meshCode, ringItemSize, pixelReads);
         var first = new PreRasterizationState(0, 2, 1, true, false, true, false);
         var second = new PreRasterizationState(2, 0, 0, false, true, false, true, ProvokingVertexLast: true);
         using (var list = Open())
@@ -247,6 +261,7 @@ public sealed class VertexPrewarmTests : IDisposable
                 Assert.True(part.Program.Mesh);
                 Assert.Equal(mesh.MeshInfo, part.Program.MeshInfo);
                 Assert.Equal(mesh.MeshOutputLocationMask, part.Program.MeshOutputLocationMask);
+                Assert.Equal(pixelReads, part.Program.PixelReadComponents);
                 Assert.Equal(0x40ul, part.Program.ContinuationAddressOffset);
                 Assert.True(part.Program.DeviceRecordCounts);
                 Assert.Equal(new BufferSpecialization(4, 0xFAC), Assert.Single(part.Program.Specialization.Buffers));

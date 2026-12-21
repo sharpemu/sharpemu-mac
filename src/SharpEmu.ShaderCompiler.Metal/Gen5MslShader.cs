@@ -256,4 +256,9 @@ public sealed partial record Gen5MslShader(
     /// source reads the fixed slots below this without a bounds check, so a host binds a
     /// shorter table zero-padded to it (see <see cref="Gen5MslCodegenOptions.ConstantTableSlots"/>).</summary>
     public uint FlattenedTableMinimumWords { get; init; }
+
+    /// <summary>A pixel program's param reads (<see cref="Gen5ParameterReads"/>, <see cref="Gen5MslPixelReads"/>): what
+    /// the vertex or mesh program linked with it must export. Null for other stages, with SHARPEMU_MSL_TRIM_UNREAD_OUTPUTS=0,
+    /// or when the inputs could not be read.</summary>
+    public UInt128? ParameterReadComponents { get; init; }
 }

@@ -59,6 +59,8 @@ public class ShaderProgramInfo
     public uint UserDataCount { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
+    // A pixel program's param read mask (IGuestCompiledShader.ParameterReadComponents); null when unknown.
+    public UInt128? ParameterReadComponents { get; set; }
     internal bool PixelProvokingVertexLast { get; init; }
     // Four component bits per color target (MRT0 in the low nibble) the pixel program exports.
     public uint PixelColorExportMasks { get; init; } = uint.MaxValue;

@@ -27,6 +27,8 @@ internal sealed class VertexPrewarmRecord
     public required int RequiredVertexOutputCount { get; init; }
     public uint PackedParameterMask { get; init; }
     public uint? MeshOutputLocationMask { get; init; }
+    // The paired pixel program's param reads (StageCompileOptions.PixelReadComponents); optional, after the ring item size.
+    public UInt128? PixelReadComponents { get; init; }
     public required ResourceSpecialization Specialization { get; init; }
     public bool DeviceRecordCounts { get; init; }
     // The program's image table selects more images than a draw can bind, so its plan reads them from the bindless heap
@@ -293,9 +295,18 @@ public sealed partial class ShaderPrewarmList
         if (record.PackedParameterMask != 0) writer.Write(record.PackedParameterMask);
         var ringItemSize = record.MeshInfo?.Geometry.ExportRingItemSize;
         if (ringItemSize is { } size) writer.Write(size);
+        if (record.PixelReadComponents is { } reads)
+        {
+            SharpEmu.ShaderCompiler.Gen5ParameterReads.Split(reads, out var word0, out var word1, out var word2, out var word3);
+            writer.Write(word0);
+            writer.Write(word1);
+            writer.Write(word2);
+            writer.Write(word3);
+        }
+
         // The trailing byte identifies optional state after the draw registers.
         var extension = (record.PreferHeapRecords ? 1 : 0) | (record.PackedParameterMask != 0 ? 2 : 0) |
-            (ringItemSize.HasValue ? 4 : 0);
+            (ringItemSize.HasValue ? 4 : 0) | (record.PixelReadComponents.HasValue ? 8 : 0);
         if (extension != 0) writer.Write((byte)extension);
         writer.Flush();
         return stream.ToArray();
@@ -396,11 +407,12 @@ public sealed partial class ShaderPrewarmList
             var trailing = reader.BaseStream.Length - reader.BaseStream.Position;
             var hasExtension = trailing % sizeof(int) == 1;
             var extension = hasExtension ? payload[^1] : 0;
-            if (hasExtension && extension is 0 or > 7) return null;
+            if (hasExtension && extension is 0 or > 15) return null;
             var hasPackedParameters = (extension & 2) != 0;
             var hasRingItemSize = (extension & 4) != 0;
+            var hasPixelReads = (extension & 8) != 0;
             var drawParameters = trailing - (hasExtension ? 1 : 0) - (hasPackedParameters ? sizeof(uint) : 0) -
-                (hasRingItemSize ? sizeof(uint) : 0);
+                (hasRingItemSize ? sizeof(uint) : 0) - (hasPixelReads ? 4 * sizeof(uint) : 0);
             if (vertexInfo is not null && drawParameters is sizeof(int) or 2 * sizeof(int))
             {
                 vertexInfo.StartInstanceUserData = reader.ReadInt32();
@@ -417,6 +429,9 @@ public sealed partial class ShaderPrewarmList
                 if (meshInfo is null || size > 0x7FFFu) return null;
                 meshInfo = meshInfo with { Geometry = meshInfo.Geometry with { ExportRingItemSize = size } };
             }
+            UInt128? pixelReads = hasPixelReads
+                ? SharpEmu.ShaderCompiler.Gen5ParameterReads.Join(reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32())
+                : null;
             if (hasExtension)
             {
                 reader.ReadByte();
@@ -442,6 +457,7 @@ public sealed partial class ShaderPrewarmList
                 RequiredVertexOutputCount = requiredOutputCount,
                 PackedParameterMask = packedParameterMask,
                 MeshOutputLocationMask = hasOutputMask ? outputMask : null,
+                PixelReadComponents = pixelReads,
                 Specialization = specialization,
                 DeviceRecordCounts = deviceRecordCounts,
                 PreferHeapRecords = (extension & 1) != 0,

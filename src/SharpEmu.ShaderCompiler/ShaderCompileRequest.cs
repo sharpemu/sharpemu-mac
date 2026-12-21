@@ -607,6 +607,10 @@ public sealed class ShaderCompileRequest
     public int RequiredVertexOutputCount { get; init; }
     public uint PackedParameterMask { get; init; }
     public uint? MeshOutputLocationMask { get; init; }
+
+    /// <summary>The param channels the paired pixel program reads (<see cref="Gen5ParameterReads"/>): a vertex or mesh
+    /// program keeps only those params and computes only those channels. Null keeps every export.</summary>
+    public UInt128? PixelReadComponents { get; init; }
     public IReadOnlyList<ShaderVertexInput> VertexInputs { get; init; } = [];
     public uint PositionExportControl { get; init; }
     public bool SupportsClipDistance { get; init; } = true;

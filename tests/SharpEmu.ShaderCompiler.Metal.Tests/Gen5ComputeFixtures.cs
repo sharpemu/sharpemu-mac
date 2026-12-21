@@ -889,7 +889,7 @@ internal static class Gen5ComputeFixtures
         Gen5TessellationLaunch? tessellation = null, bool pixelEarlyDepth = false, bool supportsDrawParameters = false,
         int baseVertexUserData = -1, int startInstanceUserData = -1, bool? graphicsPartialSubgroupLanes = null,
         bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null,
-        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount)
+        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount, UInt128? pixelReadComponents = null)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, userDataBase, UserDataCount,
             excludedUserDataRegisters: excludedUserDataRegisters);
@@ -924,6 +924,7 @@ internal static class Gen5ComputeFixtures
             PrimitiveShader = primitiveShader,
             MeshPerVertexParameterMask = meshPerVertexParameterMask,
             PackedParameterMask = packedParameterMask,
+            PixelReadComponents = pixelReadComponents,
             VertexInterpolants = vertexInterpolants ?? [],
             ScratchDwords = scratchDwords,
             LocalDataShareDwords = localDataShareDwords,

@@ -178,6 +178,11 @@ public static partial class Gen5MslTranslator
             _stage is Gen5MslStage.Vertex or Gen5MslStage.Mesh &&
             location < 32 && (_request.PackedParameterMask & (1u << (int)location)) != 0;
 
+        // The channels of a param export that reach the paired pixel program (ShaderCompileRequest.PixelReadComponents):
+        // an unread channel is exported as a disabled one is, so nothing computes it. Every channel without a mask.
+        private uint ReadExportChannels(uint location, uint enableMask) =>
+            _request.PixelReadComponents is { } reads ? enableMask & Gen5ParameterReads.Channels(reads, location) : enableMask;
+
         private string ParameterType(uint location) => IsPackedParameter(location) ? "uint4" : "float4";
 
         private bool IsPackedPixelAttribute(uint attribute) =>
@@ -199,9 +204,11 @@ public static partial class Gen5MslTranslator
             }
 
             var values = new string[4];
+            var enabled = ReadExportChannels(
+                export.Target - (_stage == Gen5MslStage.Mesh ? Gen5NggExports.FirstParameterTarget : 32u), export.EnableMask);
             for (var component = 0; component < 4; component++)
             {
-                values[component] = (export.EnableMask & (1u << component)) != 0
+                values[component] = (enabled & (1u << component)) != 0
                     ? $"v[{instruction.Sources[component].Value}]"
                     : $"{field}[{component}]";
             }

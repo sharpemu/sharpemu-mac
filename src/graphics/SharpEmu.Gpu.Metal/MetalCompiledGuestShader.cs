@@ -92,6 +92,8 @@ internal sealed class MetalCompiledGuestShader(Gen5MslShader shader, ShaderCompi
 
     public uint FlattenedTableMinimumWords => Shader.FlattenedTableMinimumWords;
 
+    public UInt128? ParameterReadComponents => Shader.ParameterReadComponents;
+
     /// <summary>XxHash3 of the UTF-8 <see cref="Payload"/>, computed once and kept.</summary>
     internal ulong PayloadHash
     {

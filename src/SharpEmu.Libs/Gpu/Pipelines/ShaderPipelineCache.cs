@@ -1926,6 +1926,11 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             vertexOptions.VertexInterpolants = manualInterpolation is null ? [] : EncodedInterpolantsOf(manualInterpolation);
             vertexOptions.MeshInfo = mesh;
             vertexOptions.MeshOutputLocationMask = mesh is null ? null : pixelSource is null ? 0u : pixelStage.Program?.InputLocationMask;
+            // Without a pixel program the draw's fragment stage reads nothing (the depth-only function), so no param is
+            // linked; a pixel program without a mask keeps every export.
+            vertexOptions.PixelReadComponents = !Gen5ParameterReads.Enabled ? null
+                : pixelSource is null ? UInt128.Zero
+                : pixelStage.Program?.ParameterReadComponents;
             if (!TryPrepareProgram(
                 vertexCompileSource,
                 vertexOptions,

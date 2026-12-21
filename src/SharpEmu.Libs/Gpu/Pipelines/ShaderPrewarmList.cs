@@ -1425,9 +1425,9 @@ public sealed partial class ShaderPrewarmList : IDisposable
                     continue;
                 }
 
-                // Packed parameter masks are optional in both pre-rasterization record encodings.
+                // Packed parameter masks and pixel read masks are optional in both pre-rasterization record encodings.
                 if ((type == typeof(VertexPrewarmRecord) || type == typeof(StageCompileOptions)) &&
-                    property.Name == nameof(StageCompileOptions.PackedParameterMask))
+                    property.Name is nameof(StageCompileOptions.PackedParameterMask) or nameof(StageCompileOptions.PixelReadComponents))
                 {
                     continue;
                 }
@@ -2120,8 +2120,18 @@ public sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(options.DeviceRecordCounts);
         WriteSpecialization(writer, record.Specialization);
         if (options.PackedParameterMask != 0) writer.Write(options.PackedParameterMask);
+        if (options.PixelReadComponents is { } reads)
+        {
+            Gen5ParameterReads.Split(reads, out var word0, out var word1, out var word2, out var word3);
+            writer.Write(word0);
+            writer.Write(word1);
+            writer.Write(word2);
+            writer.Write(word3);
+        }
+
         var extension = (record.PreferHeapRecords ? 1 : 0) | (options.PackedParameterMask != 0 ? 2 : 0) |
-            (options.PixelPerPixelSampleInputs ? 4 : 0) | (options.PixelProvokingVertexLast ? 8 : 0);
+            (options.PixelPerPixelSampleInputs ? 4 : 0) | (options.PixelProvokingVertexLast ? 8 : 0) |
+            (options.PixelReadComponents.HasValue ? 16 : 0);
         if (extension != 0) writer.Write((byte)extension);
         writer.Flush();
         return stream.ToArray();
@@ -2189,7 +2199,8 @@ public sealed partial class ShaderPrewarmList : IDisposable
         var specialization = ReadSpecialization(reader, limit);
         var remaining = reader.BaseStream.Length - reader.BaseStream.Position;
         var extension = remaining == 0 ? 0 : payload[^1];
-        if (remaining != 0 && (extension is 0 or > 15 || remaining != ((extension & 2) != 0 ? 5 : 1)))
+        if (remaining != 0 && (extension is 0 or > 31 ||
+            remaining != 1 + ((extension & 2) != 0 ? 4 : 0) + ((extension & 16) != 0 ? 16 : 0)))
         {
             throw new ArgumentException("Unknown prewarm stage extension.");
         }
@@ -2198,6 +2209,9 @@ public sealed partial class ShaderPrewarmList : IDisposable
             VertexInfo = vertexInfo,
             RequiredVertexOutputCount = requiredVertexOutputCount,
             PackedParameterMask = (extension & 2) != 0 ? reader.ReadUInt32() : 0u,
+            PixelReadComponents = (extension & 16) != 0
+                ? Gen5ParameterReads.Join(reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32())
+                : null,
             PixelInfo = pixelInfo,
             PixelOutputs = outputs,
             PixelInputEnable = pixelInputEnable,
