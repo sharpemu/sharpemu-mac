@@ -196,9 +196,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         var thread = _commandThread!;
-        // A slice whose prologue is still owed posts it ahead of this item: that is something between the two.
-        if (ElideRepeatOrdering && thread.PostSequence == _orderingPostedAt && (kind & ~_orderingPostedKind) == 0 &&
-            !thread.SlicePrologueOwed)
+        if (ElidesRepeatOrdering(ElideRepeatOrdering, thread.PostSequence, _orderingPostedAt, kind, _orderingPostedKind,
+                thread.SlicePrologueOwed))
         {
             _orderingRepeatsElided++;
             return;
@@ -216,6 +215,14 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     private Action? _emitGlobalBarrier;
+
+    /// <summary>
+    /// Whether an ordering item (kind: 1 barrier, 2 release, 3 both) is left out: the last item posted was an ordering
+    /// item that did at least as much, and nothing was posted since. A slice whose prologue is still owed posts it ahead
+    /// of the item, which is something between the two. Pure, so the rule is testable without a command thread.
+    /// </summary>
+    internal static bool ElidesRepeatOrdering(bool elide, long postSequence, long postedAt, int kind, int postedKind, bool prologueOwed) =>
+        elide && postedAt >= 0 && postSequence == postedAt && (kind & ~postedKind) == 0 && !prologueOwed;
 
     // On the worker: what the two items did, in their order.
     private void OrderBarrierAndRelease()
@@ -496,7 +503,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     internal long TakeSliceFlushesNotCounted() => Interlocked.Exchange(ref _sliceFlushesNotCounted, 0);
 
     // Worker: a slice of this submission begins.
-    private void NoteStreamSubmission(int queueId, ulong submissionId)
+    internal void NoteStreamSubmission(int queueId, ulong submissionId)
     {
         _streamQueue = queueId;
         _streamSubmission = submissionId;

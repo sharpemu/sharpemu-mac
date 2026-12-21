@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Tests.Shared;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.GpuCommands;
@@ -225,6 +226,7 @@ public sealed class CommandStreamSliceWorkTests
         {
             while (Volatile.Read(ref stop) == 0)
             {
+                GcSafePoint.Poll();
                 if (producer.RunBatch(long.MaxValue, 64, () => { }) == 0)
                 {
                     _ = producer.ParkConsumer(wake, 250);
