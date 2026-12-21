@@ -3508,6 +3508,10 @@ internal sealed partial class ShaderProgramCache
         return info is not null;
     }
 
+    // The resource plan of a corpus record, as a draw of it would plan it (resolver benches).
+    internal static bool TryPlanCorpusRecord(ShaderCorpusRecord record, out ShaderResourcePlan? plan, out string error) =>
+        TryPlan(record, out plan, out error);
+
     private static bool TryPlan(ShaderCorpusRecord record, out ShaderResourcePlan? plan, out string error)
     {
         plan = null;

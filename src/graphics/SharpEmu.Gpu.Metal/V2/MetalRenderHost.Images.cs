@@ -562,14 +562,17 @@ internal sealed partial class MetalRenderHost
 
     public void NoteHtileCleared(ulong address) => _imageCache.NoteHtileCleared(address);
 
+    // The three stand-ins for a consumed fill or clear dispatch below log the bytes they take the clear of in the GPU write log
+    // (no pending record: what owns them now is the image or the bytes written): a program resolution ahead of the dispatch
+    // that read any of them is refused at its take (IConcurrentResolveHost.ImageClearWritesLogged).
     public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)
     {
         _ = EnsureCommandBuffer();
-        return _imageCache.TryClearImageFromBuffer(address, size, packedClear);
+        return LogHostClear(_imageCache.TryClearImageFromBuffer(address, size, packedClear), address, size);
     }
 
     public bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue) =>
-        _imageCache.TryAbsorbDccFill(address, size, fillValue);
+        LogHostClear(_imageCache.TryAbsorbDccFill(address, size, fillValue), address, size);
 
     public bool TryFillDccMetadata(ulong address, ulong size, uint fillValue)
     {
@@ -580,7 +583,17 @@ internal sealed partial class MetalRenderHost
 
         _imageCache.RecordDccFill(address, size, fillValue);
         FillGuestMemory(address, size, fillValue);
-        return true;
+        return LogHostClear(true, address, size);
+    }
+
+    private bool LogHostClear(bool taken, ulong address, ulong size)
+    {
+        if (taken)
+        {
+            _gpuWrites.LogHostWrite(address, size);
+        }
+
+        return taken;
     }
 
     public void PrepareMemoryWritingDraw()

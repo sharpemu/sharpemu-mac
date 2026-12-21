@@ -480,11 +480,51 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     public void NoteDispatchEffect(DispatchEffectKind kind)
     {
         Interlocked.Increment(ref _dispatchEffects[(int)kind]);
-        Volatile.Write(ref IsExactEffect(kind) ? ref _lastExactDispatchEffect : ref _lastDispatchEffect, Volatile.Read(ref _executedGate));
+        var exact = IsExactEffect(kind);
+        Volatile.Write(ref exact ? ref _lastExactDispatchEffect : ref _lastDispatchEffect, Volatile.Read(ref _executedGate));
+        if (exact && IsClear(kind))
+        {
+            Volatile.Write(ref _lastExactClearEffect, Volatile.Read(ref _executedGate));
+        }
     }
 
     private bool IsExactEffect(DispatchEffectKind kind) =>
-        ExactEffects && kind is DispatchEffectKind.KernelFill or DispatchEffectKind.KernelCopy && _concurrent.KernelFillWritesLogged;
+        ExactEffects && (kind is DispatchEffectKind.KernelFill or DispatchEffectKind.KernelCopy && _concurrent.KernelFillWritesLogged ||
+                         IsClear(kind) && ExactClears != ExactClearMode.Off && _concurrent.ImageClearWritesLogged);
+
+    // The consumed fills whose host stand-ins log the bytes they clear: TryClearImageFromBuffer and TryAbsorbDccFill
+    // (ImageClear, ConstantFill), TryFillDccMetadata (ImageClear, DccFill).
+    private static bool IsClear(DispatchEffectKind kind) =>
+        kind is DispatchEffectKind.ImageClear or DispatchEffectKind.ConstantFill or DispatchEffectKind.DccFill;
+
+    // SHARPEMU_PREFETCH_EXACT_CLEARS: a compute image clear, constant fill or DCC fill (IsClear) on a host that logs its destination
+    // (IConcurrentResolveHost.ImageClearWritesLogged) is an exact effect like a kernel fill: a job resolved ahead of it is
+    // refused only when that logged range covers what it read. =0 refuses every such job again (blunt); =verify also
+    // resolves every draw and dispatch taken across one again and compares (VerifyLookahead, VerifyCompute). Demon's Souls:
+    // ~7 image clears and ~3 metadata clears a frame refused ~53 draw takes. Metadata clears stay blunt: the host's
+    // ClearMetadata knows no byte range to log.
+    internal enum ExactClearMode : byte
+    {
+        Off,
+        On,
+        Verify,
+    }
+
+    internal static ExactClearMode ParseExactClears(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "0" or "off" => ExactClearMode.Off,
+        "verify" => ExactClearMode.Verify,
+        _ => Environment.GetEnvironmentVariable("SHARPEMU_PERF_VERIFY") == "1" ? ExactClearMode.Verify : ExactClearMode.On,
+    };
+
+    internal ExactClearMode ExactClears { get; set; } = ParseExactClears(Environment.GetEnvironmentVariable("SHARPEMU_PREFETCH_EXACT_CLEARS"));
+
+    // The last clear (IsClear) noted exactly, as _lastExactDispatchEffect; -1 while none was (=verify only reads it).
+    private long _lastExactClearEffect = -1;
+
+    // =verify of SHARPEMU_PREFETCH_EXACT_CLEARS: an exact image clear ran after the job's resolution began.
+    private bool ClearVerifies(Job job) =>
+        ExactClears == ExactClearMode.Verify && Volatile.Read(ref _lastExactClearEffect) >= job.ExecutedAtStart;
 
     private static readonly bool ExactEffectsDefault =
         Environment.GetEnvironmentVariable("SHARPEMU_PREFETCH_EXACT_EFFECTS") != "0";
@@ -835,7 +875,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
         // =verify keeps a taken look-ahead's assumptions to its comparison (VerifyLookahead): a difference whose answers
         // changed after the take is a race, not a hole.
-        var verifies = refusal == DrawLookaheadRefusal.Count && lookedAhead && LookaheadMode == DrawLookaheadMode.Verify;
+        // A take the host decided by a shortcut under that shortcut's verify (IConcurrentResolveHost.TakeVerifies) is resolved
+        // again and compared too, looked ahead or not.
+        var verifies = refusal == DrawLookaheadRefusal.Count &&
+            ((lookedAhead && LookaheadMode == DrawLookaheadMode.Verify) || TakeVerifies(job) || ClearVerifies(job));
         if (!verifies)
         {
             ReleaseAssumptions(job);
@@ -870,17 +913,17 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             {
                 Interlocked.Increment(ref _collectLookaheadTaken);
             }
+        }
 
-            if (verifies)
+        if (verifies)
+        {
+            try
             {
-                try
-                {
-                    programs = VerifyLookahead(job, banks, in inputs);
-                }
-                finally
-                {
-                    ReleaseAssumptions(job);
-                }
+                programs = VerifyLookahead(job, banks, in inputs);
+            }
+            finally
+            {
+                ReleaseAssumptions(job);
             }
         }
 
@@ -1045,7 +1088,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             var stable = SharpEmu.Libs.Gpu.Pipelines.GraphicsProgramsComparer.Difference(resolved, again) is { } againDifference
                 ? "differs again: " + againDifference
                 : "same";
-            throw _fatal($"A draw's programs resolved ahead of the dispatches or collector calls before it differ from the worker's: {difference} " +
+            throw _fatal($"A draw's programs resolved ahead of {(job.ExecutedAtStart < job.FullGate ? "the dispatches or collector calls before it" : "it (a take a host shortcut decided)")} differ from the worker's: {difference} " +
                 $"(job {job.Index}, gate {job.Gate}, full gate {job.FullGate}, executed at start {job.ExecutedAtStart}, last collector call {job.LastCollectGate}). " +
                 $"differences=[{SharpEmu.Libs.Gpu.Pipelines.GraphicsProgramsComparer.Differences(job.Programs!, resolved)}] " +
                 $"ahead=[{SharpEmu.Libs.Gpu.Pipelines.GraphicsProgramsComparer.Describe(job.Programs!)}] " +
@@ -1112,7 +1155,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             Interlocked.Increment(ref _computeTakenOver);
         }
         // =verify keeps a taken job's assumptions to its comparison (VerifyCompute), as for a draw's look-ahead.
-        var verifies = refusal == ComputeRefusal.Count && LookaheadMode == DrawLookaheadMode.Verify;
+        var verifies = refusal == ComputeRefusal.Count && (LookaheadMode == DrawLookaheadMode.Verify || TakeVerifies(job) || ClearVerifies(job));
         if (!verifies)
         {
             ReleaseAssumptions(job);
@@ -1253,6 +1296,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             .Append(",refused=").Append(Interlocked.Exchange(ref _exactEffectRefused, 0))
             .Append(",taken=").Append(Interlocked.Exchange(ref _exactEffectTaken, 0))
             .Append(",draws=").Append(ExactDrawEffects ? "on" : "off")
+            .Append(",clears=").Append(ExactEffects && _concurrent.ImageClearWritesLogged ? ExactClears.ToString().ToLowerInvariant() : "off")
             .Append(",draw_refused=").Append(Interlocked.Exchange(ref _exactDrawEffectRefused, 0))
             .Append(",draw_taken=").Append(Interlocked.Exchange(ref _exactDrawEffectTaken, 0)).Append(')').ToString();
     }
@@ -1438,6 +1482,9 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     private static extern int ProcessThreadInfo(int pid, int flavor, ulong argument, ref ulong buffer, int size);
 
     // The job is finished with: nothing reads its assumptions again.
+    // The host decided this job's take by a shortcut whose verify mode asks for a fresh resolution to compare.
+    private bool TakeVerifies(Job job) => job.Assumptions is { } assumptions && _concurrent.TakeVerifies(assumptions);
+
     private void ReleaseAssumptions(Job job)
     {
         if (job.Assumptions is { } assumptions)

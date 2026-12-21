@@ -523,7 +523,57 @@ public static partial class ResourceMaterializer
         FormattableString.Invariant($"no_comparer={_proofNoComparer.Take()},normalized={_proofNormalized.Take()},refused={_proofRefusedCurrent.Take()},changed={_proofChanged.Take()},") +
         FormattableString.Invariant($"recorded={_proofRecorded.Take()},torn={_proofTorn.Take()},unmatched={_proofUnmatched.Take()},verified={_proofVerified.Take()},") +
         FormattableString.Invariant($"verify_raced={_proofVerifyRaced.Take()},verify_superseded={_proofVerifySuperseded.Take()},verify_failed={Interlocked.Read(ref _proofVerifyFailed)},") +
-        FormattableString.Invariant($"backoff={(ReadProofBackoff ? "on" : "off")},backoffs={_proofBackoffs.Take()},backed_off={_proofBackedOff.Take()})");
+        FormattableString.Invariant($"backoff={(ReadProofBackoff ? "on" : "off")},backoffs={_proofBackoffs.Take()},backed_off={_proofBackedOff.Take()}) ") +
+        FormattableString.Invariant($"rebuilds=(base_only={_rebuildBaseOnly.Take()},other={_rebuildOther.Take()})");
+
+    // Rebuilds (RevalidateOrRebuildFast) by what changed (program-prefetch finding 1's kill test): base_only, every word that
+    // differs from the snapshot rebuilt is a buffer descriptor's base address (word 0, word 1 bits 0..15), with the images and
+    // samplers equal (the table and device ranges follow from those); other, anything else.
+    private static readonly ThreadCounter _rebuildBaseOnly = new();
+    private static readonly ThreadCounter _rebuildOther = new();
+
+    internal static bool OnlyBuffersBasesDiffer(ResourceSnapshot before, ResourceSnapshot after)
+    {
+        if (before.Buffers.Length != after.Buffers.Length || before.Images.Length != after.Images.Length ||
+            before.Samplers.Length != after.Samplers.Length)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < before.Images.Length; index++)
+        {
+            if (!ReferenceEquals(before.Images[index], after.Images[index]) && !before.Images[index].AsSpan().SequenceEqual(after.Images[index]))
+            {
+                return false;
+            }
+        }
+
+        for (var index = 0; index < before.Samplers.Length; index++)
+        {
+            if (!ReferenceEquals(before.Samplers[index], after.Samplers[index]) && !before.Samplers[index].AsSpan().SequenceEqual(after.Samplers[index]))
+            {
+                return false;
+            }
+        }
+
+        for (var index = 0; index < before.Buffers.Length; index++)
+        {
+            var left = before.Buffers[index];
+            var right = after.Buffers[index];
+            if (ReferenceEquals(left, right))
+            {
+                continue;
+            }
+
+            if (left.Length != right.Length || left.Length < 2 || ((left[1] ^ right[1]) & 0xFFFF_0000u) != 0 ||
+                !left.AsSpan(2).SequenceEqual(right.AsSpan(2)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     // The proof a fast snapshot's origin holds (tests).
     internal static MaterializationProgram.ReadProof? ReadProofOf(ResourceSnapshot snapshot) => (snapshot.Origin as FastOrigin)?.Proof;
@@ -615,6 +665,58 @@ public static partial class ResourceMaterializer
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// The relocation census of a plan (a static analysis; resolver bench only): of its buffer descriptors, how many have
+    /// their base word (word 0) read from memory, and of those how many are pure copies (the base reaches only emitted
+    /// words and device address ranges, never a read's address, bound or offset nor a select's condition), so that a
+    /// descriptor whose base alone moved could be patched into the snapshot instead of evaluating the program again.
+    /// </summary>
+    public readonly record struct RelocationCensus(bool HasProgram, int Buffers, int BaseFromMemory, int BasePureCopy, int BaseFromOther,
+        int Reads, int ReadsUsedAsAddress, int ReadsUsedAsControl);
+
+    public static RelocationCensus DescribeRelocation(ShaderResourcePlan plan)
+    {
+        if (plan.MaterializationProgram is not { } program)
+        {
+            return new RelocationCensus(false, plan.Info.Buffers.Count, 0, 0, 0, 0, 0, 0);
+        }
+
+        var uses = program.RegisterUses();
+        int fromMemory = 0, pure = 0, other = 0;
+        var buffers = Math.Min(plan.Info.Buffers.Count, program.SourceCount);
+        for (var index = 0; index < buffers; index++)
+        {
+            var registers = program.SourceRegisters(index);
+            if (registers.Length < 2)
+            {
+                continue;
+            }
+
+            if (!program.IsReadRegister(registers[0]))
+            {
+                other++;
+                continue;
+            }
+
+            fromMemory++;
+            const MaterializationProgram.RegisterUse steering = MaterializationProgram.RegisterUse.Address | MaterializationProgram.RegisterUse.Control;
+            if ((uses[registers[0]] & steering) == 0)
+            {
+                pure++;
+            }
+        }
+
+        int reads = 0, address = 0, control = 0;
+        foreach (var (register, _) in program.ReadTargets())
+        {
+            reads++;
+            if ((uses[register] & MaterializationProgram.RegisterUse.Address) != 0) address++;
+            if ((uses[register] & MaterializationProgram.RegisterUse.Control) != 0) control++;
+        }
+
+        return new RelocationCensus(true, plan.Info.Buffers.Count, fromMemory, pure, other, reads, address, control);
     }
 
     // The test seam for verify: puts a proof on a fast snapshot's origin as if its evaluation had recorded it.
@@ -736,6 +838,7 @@ public static partial class ResourceMaterializer
                 AttachProof(plan, next, output, proof);
             }
 
+            (OnlyBuffersBasesDiffer(snapshot, next) ? _rebuildBaseOnly : _rebuildOther).Increment();
             rebuilt = next;
             return FastRevalidation.Rebuilt;
         }

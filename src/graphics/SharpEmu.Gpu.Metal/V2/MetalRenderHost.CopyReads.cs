@@ -406,6 +406,8 @@ internal sealed partial class MetalRenderHost
                 assumptions.IsCleanPage(ConcurrentQuery.Word, (source + runBytes - 1) & ~(ConcurrentPageBytes - 1)) &&
                 _backing.TryReadBacking(source, assumptions.CopyLineBytes.AsSpan((int)(at - line), (int)runBytes)))
             {
+                // Read under those clean page answers without a test of its own: marked for the write log (PageReads).
+                assumptions.NoteRead(source, runBytes);
                 AuditCopyRead("line", copy, at, assumptions.CopyLineBytes.AsSpan((int)(at - line), (int)runBytes));
                 var first = (int)((at - line) / sizeof(uint));
                 words |= (runWords >= 64 ? ulong.MaxValue : (1UL << (int)runWords) - 1) << first;
