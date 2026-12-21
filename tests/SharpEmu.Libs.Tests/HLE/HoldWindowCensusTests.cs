@@ -163,4 +163,50 @@ public sealed class HoldWindowCensusTests
         Assert.Contains("load_label=1 load_data=0", window);
         Assert.Contains("hazard_ms= ", window + " ");
     }
+
+    // Eight job threads fault on one read-watched page at once: the first is attributed and lets the page go, the
+    // others (and a fault after the window closed, before the guest applied the release) are retried, not declined.
+    [Fact]
+    public void ConcurrentAndLateFaultsOnAReleasedPageAreRetried()
+    {
+        var watches = new FakeWatches();
+        var census = Create(watches);
+        RecordFrontAndTail(census);
+        census.OnCommit(4, present: false);
+        census.OnCompleted(3);
+        Assert.True(census.TryHandleFault(FaultKind.Read, 0x300010, out _));
+        for (var thread = 0; thread < 7; thread++)
+        {
+            Assert.True(census.TryHandleFault(FaultKind.Read, 0x300010, out _));
+        }
+
+        _now += Ms(50);
+        census.OnCommit(5, present: false);
+        Assert.Equal(0, watches.Live);
+        Assert.True(census.TryHandleFault(FaultKind.Read, 0x400000, out _));
+        // A page the census never held is left to its owner.
+        Assert.False(census.TryHandleFault(FaultKind.Read, 0x900000, out _));
+        var window = Assert.Single(_lines, l => l.StartsWith("[HOLD-CENSUS] B ", StringComparison.Ordinal));
+        Assert.Contains("load_data=1 ", window);
+        Assert.Contains("late_faults=7 ", window);
+    }
+
+    // A present that completes while another window is open is skipped, never armed later.
+    [Fact]
+    public void APresentCompletedDuringAnOpenWindowIsNotArmedLate()
+    {
+        var watches = new FakeWatches();
+        var census = Create(watches);
+        RecordFrontAndTail(census);
+        census.OnCommit(4, present: false);
+        census.OnCompleted(3);
+        census.NoteWrite(0x700000, 0x40, OverlapWrite.Storage, OverlapTag.StorageWritten, 0xC1);
+        census.OnCommit(5, present: true);
+        census.OnCommit(6, present: false);
+        census.OnCompleted(5);
+        _now += Ms(50);
+        census.OnCompleted(6);
+        Assert.Equal(0, watches.Live);
+        Assert.Contains(_lines, l => l.StartsWith("[HOLD-CENSUS] B ", StringComparison.Ordinal) && l.Contains("stale_skipped=1 "));
+    }
 }

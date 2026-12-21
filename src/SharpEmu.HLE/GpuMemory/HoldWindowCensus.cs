@@ -320,11 +320,33 @@ public sealed class HoldWindowCensus
         lock (_gate)
         {
             ExpireWindowLocked(now);
+            Frame? candidate = null;
             foreach (var frame in _frames)
             {
-                if (!frame.Armed && serial >= frame.Present && _window is null)
+                if (!frame.Armed && serial >= frame.Present)
                 {
-                    armed = Arm(frame, now);
+                    if (candidate is not null)
+                    {
+                        // A newer present completed too: the older frame's moment to arm has passed.
+                        candidate.Armed = true;
+                        _staleSkipped++;
+                    }
+
+                    candidate = frame;
+                }
+            }
+
+            if (candidate is not null)
+            {
+                if (_window is null)
+                {
+                    armed = Arm(candidate, now);
+                }
+                else
+                {
+                    // Its present completed while another window was open: skipped, not armed late.
+                    candidate.Armed = true;
+                    _staleSkipped++;
                 }
             }
         }
@@ -545,9 +567,23 @@ public sealed class HoldWindowCensus
 
     private const byte ReadWatch = 1, WriteWatch = 2;
 
+    private const int MaxRetriesPerPage = 256;
+    private readonly Dictionary<ulong, int> _released = new();
+    private bool _anyReleased;
+    private long _lateFaults, _staleSkipped;
+
+    private void Release(ulong page)
+    {
+        _released[page] = 0;
+        Volatile.Write(ref _anyReleased, true);
+    }
+
     private bool Arm(Frame frame, long now)
     {
         frame.Armed = true;
+        // Late faults of the previous window (hundreds of milliseconds ago) are over.
+        _released.Clear();
+        Volatile.Write(ref _anyReleased, false);
         if (frame.Hold.Count == 0)
         {
             frame.Hold = HoldSetOf(frame);
@@ -659,6 +695,8 @@ public sealed class HoldWindowCensus
                 {
                     SetMask(masks, pair.Key, reads: false);
                 }
+
+                Release(pair.Key);
             }
 
             Apply(masks, add: false);
@@ -673,7 +711,7 @@ public sealed class HoldWindowCensus
             $"store_into_hold_read={frame.StoreRead} store_into_hold_write={frame.StoreWrite} store_neighbour={frame.StoreNeighbour} " +
             $"other_faults_load={frame.LoadAnyOther} other_faults_store={frame.StoreAnyOther} " +
             $"host_staged={frame.HostStaged} host_cp_write={frame.HostCpWrite} host_cp_write_into_read={frame.HostCpWriteRead} hle_writes={frame.HostManaged} " +
-            $"hazard_ms={string.Join(',', frame.HazardMs.Select(ms => ms.ToString("F1", CultureInfo.InvariantCulture)))}"));
+            $"late_faults={_lateFaults} stale_skipped={_staleSkipped} hazard_ms={string.Join(',', frame.HazardMs.Select(ms => ms.ToString("F1", CultureInfo.InvariantCulture)))}"));
     }
 
     /// <summary>
@@ -683,7 +721,7 @@ public sealed class HoldWindowCensus
     public bool TryHandleFault(FaultKind kind, ulong address, out bool stillBlocked)
     {
         stillBlocked = false;
-        if (Volatile.Read(ref _window) is null)
+        if (Volatile.Read(ref _window) is null && !Volatile.Read(ref _anyReleased))
         {
             return false;
         }
@@ -691,19 +729,34 @@ public sealed class HoldWindowCensus
         var now = _clock();
         lock (_gate)
         {
-            if (_window is not { } window)
-            {
-                return false;
-            }
-
             var page = address & ~(PageBytes - 1);
             var ours = _pages.TryGetValue(page, out var flags) &&
                 (kind == FaultKind.Read ? (flags & ReadWatch) != 0 : flags != 0);
-            AttributeFault(window, kind, address, ours, now);
             if (!ours)
             {
+                // A page the census let go (another thread's fault, or the window closed) whose access met the
+                // protection the watch had: once the release is applied it goes through, so it is retried.
+                if (_released.TryGetValue(page, out var retries) && !_watches!.StillBlocks(page, kind))
+                {
+                    if (retries < MaxRetriesPerPage)
+                    {
+                        _released[page] = retries + 1;
+                        _lateFaults++;
+                        return true;
+                    }
+
+                    Output($"[HOLD-CENSUS][WARN] page 0x{page:X}: {MaxRetriesPerPage} retries answered since it was released, declining the fault");
+                }
+
+                if (_window is { } open)
+                {
+                    AttributeFault(open, kind, address, ours: false, now);
+                }
+
                 return false;
             }
+
+            AttributeFault(_window!, kind, address, ours: true, now);
 
             var masks = new Dictionary<(ulong, bool), PageMask>();
             if ((flags & ReadWatch) != 0)
@@ -717,6 +770,7 @@ public sealed class HoldWindowCensus
             }
 
             _pages.Remove(page);
+            Release(page);
             Apply(masks, add: false);
             stillBlocked = _watches!.StillBlocks(page, kind);
             return true;
@@ -793,9 +847,13 @@ public sealed class HoldWindowCensus
 
     private void Count(string key) => _hazardTable[key] = _hazardTable.GetValueOrDefault(key) + 1;
 
+    private readonly HashSet<string> _detailKeys = new();
+
     private void Detail(Frame frame, string text)
     {
-        if (_details < DetailBudget)
+        // Each distinct finding once (addresses, ops and times aside), within the budget.
+        var key = System.Text.RegularExpressions.Regex.Replace(text, @"0x[0-9A-F]+\+0x[0-9A-F]+|op=\d+|ms=[\d.]+|at=\S+", "#");
+        if (_details < DetailBudget && _detailKeys.Add(key))
         {
             _details++;
             Output($"[HOLD-CENSUS] detail frame={frame.Index} t={frame.Seconds:F1} {text}");
