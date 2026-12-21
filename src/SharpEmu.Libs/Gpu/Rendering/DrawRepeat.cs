@@ -15,8 +15,8 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 /// arguments comes from those registers and from guest memory no item between the two draws could have written, and
 /// the host checks that nothing it bound has moved since (command buffer, encoder, pass, image epochs, pipeline).
 /// <list type="bullet">
-/// <item>unset or 1: on.</item>
-/// <item>0: off.</item>
+/// <item>unset or 0: off (the default until a game verification run with <c>verify</c> has passed).</item>
+/// <item>1: on.</item>
 /// <item>verify: every draw that would take the fast path runs the full path instead, and the bound state and draw
 /// arguments it ends with are compared with what the fast path would have encoded; a difference is fatal.</item>
 /// <item>census: counts the draws that would take it and why the others would not, and takes none (diagnostic).</item>
@@ -36,8 +36,8 @@ public static class DrawRepeat
 
     internal static RepeatMode Parse(string? value) => value?.Trim().ToLowerInvariant() switch
     {
-        null or "" or "1" or "on" => RepeatMode.On,
-        "0" or "off" => RepeatMode.Off,
+        null or "" or "0" or "off" => RepeatMode.Off,
+        "1" or "on" => RepeatMode.On,
         "verify" => RepeatMode.Verify,
         "census" => RepeatMode.Census,
         _ => throw new InvalidOperationException($"SHARPEMU_DRAW_REPEAT={value} is not 0, 1, verify or census."),
