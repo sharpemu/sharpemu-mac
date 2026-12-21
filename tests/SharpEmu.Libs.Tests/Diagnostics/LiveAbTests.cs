@@ -259,6 +259,32 @@ public sealed class LiveAbTests
     }
 
     [Fact]
+    public void ACommandFileThatCanNoLongerBeReadIsReportedOnceAndTheScheduleRunsOn()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"sharpemu-live-{Guid.NewGuid():N}.txt");
+        File.WriteAllText(path, "");
+        var log = new StringWriter();
+        var controller = new LiveAbController("gpuhost", LiveSchedule.Parse("0:3:1:delay.present=0|1"), path, 1.0, 0, log, () => _now);
+        try
+        {
+            File.Delete(path);
+            for (var step = 0; step < 5; step++)
+            {
+                _now = At(step);
+                controller.Tick();
+            }
+
+            Assert.Single(log.ToString().Split('\n'), line => line.StartsWith("[LIVE-AB][ERROR]", StringComparison.Ordinal) &&
+                line.Contains("can no longer be read"));
+            Assert.Equal(2, Lines(log, "begin").Length);
+        }
+        finally
+        {
+            LiveSwitches.Delays[(int)DelaySite.Present].SetNow(0);
+        }
+    }
+
+    [Fact]
     public void CommandFileSetsSwitchesAndMeasuresWindows()
     {
         var path = Path.Combine(Path.GetTempPath(), $"sharpemu-live-{Guid.NewGuid():N}.txt");

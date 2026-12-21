@@ -279,6 +279,7 @@ public sealed class LiveAbController
     private long _workerFrameCount;
     private long _controlOffset;
     private string _controlPartial = string.Empty;
+    private bool _controlFailed;
     private int _manualWindows;
     private Thread? _thread;
 
@@ -342,14 +343,7 @@ public sealed class LiveAbController
             while (true)
             {
                 Thread.Sleep(TimeSpan.FromSeconds(PollSeconds));
-                try
-                {
-                    Tick();
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    Log($"[LIVE-AB][ERROR] proc={_process} control file: {exception.Message}");
-                }
+                Tick();
             }
         })
         {
@@ -367,9 +361,20 @@ public sealed class LiveAbController
     public void Tick()
     {
         var now = _clock();
-        if (_controlPath is not null)
+        if (_controlPath is not null && !_controlFailed)
         {
-            PollControl(now);
+            try
+            {
+                PollControl(now);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Once, loudly: a sandbox applied after the start (the GPU host's, the guest's) hides a file outside the
+                // logs folder. The schedule keeps running; the file's commands do not.
+                _controlFailed = true;
+                Log($"[LIVE-AB][ERROR] proc={_process} {LiveAb.ControlVariable}={_controlPath} can no longer be read " +
+                    $"({exception.Message}); its commands stop here. Put it in the logs folder when the sandbox is on.");
+            }
         }
 
         lock (_gate)
