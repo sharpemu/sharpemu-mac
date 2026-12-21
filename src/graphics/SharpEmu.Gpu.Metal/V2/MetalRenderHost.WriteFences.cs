@@ -266,11 +266,33 @@ internal sealed partial class MetalRenderHost
         _writeFenceDeferred = false;
     }
 
+    private Func<ulong, ulong, bool>? _heldCopyLandsAfterFence;
+
+    /// <summary>Tests: plants a write fence at this point, as a boundary that wanted one does.</summary>
+    internal bool PlantWriteFenceForTest()
+    {
+        if (!EnsureWriteFenceEvent())
+        {
+            return false;
+        }
+
+        EndEncoders(PassEndCause.Other);
+        SignalWriteFence(maxSequence: ulong.MaxValue);
+        return true;
+    }
+
+    /// <summary>Tests: the write fence a read of the range in the open buffer would wait for (0: the whole serial).</summary>
+    internal ulong WriteFenceOfForTest(ulong address, ulong size) => _gpuWrites.WriteFence(address, size, _submissionSerial);
+
     private void SignalWriteFence(ulong maxSequence)
     {
         var value = ++_writeFencePlanted;
         MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _writeFenceEvent, value);
-        _gpuWrites.StampFence(_submissionSerial, value, maxSequence);
+        // A copy still held for the commit (LabelsAtCommit: a held occlusion dump, a label, a CP store) was noted when
+        // it was recorded but is encoded after this signal: its record keeps waiting for the serial, or a read at the
+        // fence would see the bytes from before the copy.
+        _gpuWrites.StampFence(_submissionSerial, value, maxSequence,
+            _deferredLabelCopies.Count != 0 ? _heldCopyLandsAfterFence ??= DeferredLabelCopiesTouch : null);
         Interlocked.Increment(ref _writeFencesPlanted);
         WriteFencePlantedHook?.Invoke(_commandBuffer);
     }
