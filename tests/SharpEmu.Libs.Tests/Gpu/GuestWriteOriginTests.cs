@@ -35,7 +35,11 @@ public sealed class GuestWriteOriginTests
     public void TheScopeBelongsToItsThread()
     {
         using var scope = GuestWriteOrigin.Enter(GuestWriteKind.FileRead);
-        var other = Task.Run(() => GuestWriteOrigin.Current).Result;
+        // A thread of its own: waiting on a pool task may run the task on the waiting thread.
+        GuestWriteKind? other = null;
+        var thread = new Thread(() => other = GuestWriteOrigin.Current);
+        thread.Start();
+        thread.Join();
         Assert.Equal(GuestWriteKind.Other, other);
         Assert.Equal(GuestWriteKind.FileRead, GuestWriteOrigin.Current);
     }
