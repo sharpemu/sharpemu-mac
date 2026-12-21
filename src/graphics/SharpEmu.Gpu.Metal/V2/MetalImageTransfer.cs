@@ -705,9 +705,11 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
     {
         if (MetalGuestFormats.IsDepthStencil(format))
         {
-            // A multisampled one with a stencil plane may be read through a stencil view
-            // (MetalImageCache.StencilTwin.cs), which takes the view usage.
-            return description.Samples > 1 && format == MtlPixelFormat.Depth32FloatStencil8
+            // One with a stencil plane may be read through a stencil view (MetalImageCache.StencilTwin.cs),
+            // which takes the view usage: multisampled always, single-sample unless
+            // SHARPEMU_METAL_V2_STENCIL_TWIN_SINGLE=0.
+            return format == MtlPixelFormat.Depth32FloatStencil8 &&
+                (description.Samples > 1 || MetalImageCache.SingleSampleStencilTwins)
                 ? MtlTextureUsage.ShaderRead | MtlTextureUsage.RenderTarget | MtlTextureUsage.PixelFormatView
                 : MtlTextureUsage.ShaderRead | MtlTextureUsage.RenderTarget;
         }
@@ -2303,8 +2305,9 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
     // buffer and the widening the upload did is undone inside the same kernel. The
     // stencil plane still takes a blit, because its only route out of a combined
     // depth-stencil texture is MTLBlitOptionStencilFromDepthStencil: reading it in a
-    // shader would need an X32_Stencil8 view, and the PixelFormatView usage that view
-    // asks for is what turns off the attachment's lossless compression while it renders.
+    // shader would need an X32_Stencil8 view. (The PixelFormatView usage that view asks
+    // for was thought to turn off the attachment's lossless compression; on an M4 a 1080p
+    // D32S8 attachment loads and stores as fast with it, MetalImageCache.StencilTwin.cs.)
     private void EncodeTiledDepthDownload(IMetalSubmissionContext context, in ImageDescription description,
         TransferPlan plan, SubresourceRange range, nint texture, MetalGuestRange destination,
         MetalGuestRange stencilDestination, ulong guestBase, ulong pieceSize)
