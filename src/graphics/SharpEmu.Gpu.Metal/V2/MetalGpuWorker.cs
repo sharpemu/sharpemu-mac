@@ -653,6 +653,9 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
     }
 
+    /// <summary>Whether the calling thread is this queue's, which runs the completion work.</summary>
+    public bool IsCompletionThread => _thread.IsCurrentThread;
+
     /// <summary>
     /// True on the completion thread while it runs the work of a serial the event has not passed: a failed submission
     /// the handler recorded, or one before it, released by <see cref="ReleaseFailedThrough"/>.

@@ -690,6 +690,9 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
         // What a guest thread waiting for a recorded writeback does; a test supplies it.
         public Func<ulong, int, bool>? WaitOffWorker { get; set; }
 
+        // The calling thread stands for the one that runs completion work.
+        public bool IsCompletionThread { get; set; }
+
         public bool WaitForSubmissionOffWorker(ulong serial, int timeoutMilliseconds) =>
             WaitOffWorker?.Invoke(serial, timeoutMilliseconds) ?? CompletedSerial >= serial;
 

@@ -1843,6 +1843,8 @@ internal sealed partial class MetalRenderHost :
 
     bool IMetalImageCacheOwner.IsWorkerThread => _relay.IsGpuQueueThread;
 
+    bool IMetalImageCacheOwner.IsCompletionThread => _completions.IsCompletionThread;
+
     bool IMetalImageCacheOwner.CompletionWaitsEnded => _completions.WaitsCancelled || _completions.IsStopping;
 
     void IMetalImageCacheOwner.CommitRecorded()
@@ -1855,22 +1857,35 @@ internal sealed partial class MetalRenderHost :
 
     private ulong _commitRequestedSerial;
 
-    // One relay command per serial however many stores wait for it.
+    // One relay command per serial however many stores wait for it. A request that lost the exchange to one for an
+    // older serial asks again: that one's commit does not cover it.
     private void RequestCommitThrough(ulong serial)
     {
         var requested = Volatile.Read(ref _commitRequestedSerial);
-        if (requested >= serial || Interlocked.CompareExchange(ref _commitRequestedSerial, serial, requested) != requested)
+        while (requested < serial)
         {
-            return;
-        }
-
-        _ = _relay.TryPost(() =>
-        {
-            if (_commandBuffer != 0 && _submissionSerial <= serial)
+            var seen = Interlocked.CompareExchange(ref _commitRequestedSerial, serial, requested);
+            if (seen == requested)
             {
-                FlushCommandBuffer(MetalFlushCause.WaitUncommitted);
+                _ = _relay.TryPost(_serviceCommitRequest ??= ServiceCommitRequest);
+                return;
             }
-        });
+
+            requested = seen;
+        }
+    }
+
+    private Action? _serviceCommitRequest;
+
+    // On the worker where it may commit: as a relay command between packets, and while it waits for a compile
+    // (AwaitServingStores), which takes no relay command and can last seconds. The open buffer goes out when a thread
+    // waits for its serial.
+    private void ServiceCommitRequest()
+    {
+        if (_commandBuffer != 0 && _submissionSerial <= Volatile.Read(ref _commitRequestedSerial))
+        {
+            FlushCommandBuffer(MetalFlushCause.WaitUncommitted);
+        }
     }
 
     void IMetalImageCacheOwner.FillGuestRange(ulong address, ulong size, uint value) =>

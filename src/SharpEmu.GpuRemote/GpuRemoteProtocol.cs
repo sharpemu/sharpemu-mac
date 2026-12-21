@@ -42,8 +42,10 @@ public static class GpuRemoteProtocol
     /// <see cref="GpuRemoteMessage.InputSettings"/>, <see cref="GpuSplitControl.MouseCapture"/>,
     /// <see cref="GpuSplitNotice.ActiveController"/> and <see cref="GamepadStateWire.InputProfile"/>.
     /// 22: the guest address space both processes track is 2 TiB (<c>TrackerLayout.SpaceBytes</c>): the application
-    /// block's page bitmaps double and the GPU process's replica covers guest [0, 0x200_0000_0000).</remarks>
-    public const uint Version = 22;
+    /// block's page bitmaps double and the GPU process's replica covers guest [0, 0x200_0000_0000).
+    /// 23: <see cref="CpuWriteRequest.Origin"/> and <see cref="CpuWriteRequest.ThreadId"/> (who writes), and
+    /// <see cref="HandledResponse.Again"/> (a managed write that must be announced again before it lands).</remarks>
+    public const uint Version = 23;
 
 }
 

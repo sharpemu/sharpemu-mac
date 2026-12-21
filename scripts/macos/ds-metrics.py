@@ -45,7 +45,8 @@ the game):
                             limit is not a crash.
   writeback_fence_gave_up   game.log lines "... did not wait for it": a CPU write went ahead of a GPU
                             writeback over the same bytes (MetalImageCache.WritebackFence.cs), so the
-                            writeback may have landed over it. Count and the first line.
+                            writeback may have landed over it. Also a write whose call to the GPU process
+                            timed out ("did not complete CpuWrite: TimedOut"). Count and the first line.
   hangs                     no guest flip for >= 30 s while the process was alive, from the first
                             flip on, not counting gaps that begin inside a segment whose name starts
                             with `load.` (known loading screens) or that start before the first flip.
@@ -59,7 +60,7 @@ import sys
 
 HANG_SECONDS = 30.0
 FATAL = re.compile(r"\]\[FATAL\]|\[CRASH\]|Unhandled exception|Fatal error")
-FENCE_GAVE_UP = re.compile(r"did not wait for it")
+FENCE_GAVE_UP = re.compile(r"did not wait for it|did not complete CpuWrite: TimedOut")
 PRESENT = re.compile(r"\[METAL-PRESENT\].*?gpu_alloc_mb=(\d+) gpu_images=(\d+) gpu_image_cache_mb=(\d+)")
 
 

@@ -113,6 +113,13 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(0, summary["writeback_fence_gave_up"]["count"])
             self.assertIn("('did not wait for it') | none |", module.markdown(summary))
 
+    def test_a_write_whose_call_to_the_gpu_process_timed_out_is_flagged(self):
+        line = "[+  65.000] [GPU][SPLIT] The GPU process did not complete CpuWrite: TimedOut, status 0."
+        other = "[+  66.000] [GPU][SPLIT] The GPU process did not complete SubmitDone: TimedOut, status 0."
+        with tempfile.TemporaryDirectory() as folder:
+            summary = module.summarise(make_run(folder, extra_log=[line, other]), "x")
+            self.assertEqual(1, summary["writeback_fence_gave_up"]["count"])
+
     def test_memory_columns_from_memstat_and_system_logs(self):
         MB = 1048576
         with tempfile.TemporaryDirectory() as folder:

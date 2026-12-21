@@ -146,6 +146,10 @@ internal interface IMetalImageCacheOwner
     // Whether the calling thread is the GPU worker.
     bool IsWorkerThread => false;
 
+    // Whether the calling thread runs the completion work of submissions (MetalCompletionQueue), which the worker waits
+    // for. No default: a wait of that thread for a submission still open would never end.
+    bool IsCompletionThread { get; }
+
     // Whether waits for a submission now end before it completes: the host is stopping (the presenter
     // cancelled the completion waits, the worker stopped, or its teardown ran out of time).
     bool CompletionWaitsEnded => false;

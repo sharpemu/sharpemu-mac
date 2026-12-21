@@ -907,6 +907,7 @@ internal sealed partial class MetalRenderHost
         do
         {
             _imageCache.ServiceStoreRequests();
+            ServiceCommitRequest();
         }
         while (!done.WaitOne(LibraryWaitServiceMilliseconds));
     }

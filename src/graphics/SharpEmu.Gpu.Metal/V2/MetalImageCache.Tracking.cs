@@ -376,8 +376,10 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        // A writeback still in flight over the page lands first; the store waits for it.
-        var fenced = Volatile.Read(ref _fencedWritebackCount) != 0 && WaitForFencedWritebacks(address, size);
+        // A writeback still in flight over the page lands first; the store waits for it. Not a write that is in
+        // memory already (publish false): waiting could not put it over the writeback any more, and the thread that
+        // reports it is often the one that reads the guest's records, whose stop would never be read behind the wait.
+        var fenced = publish && Volatile.Read(ref _fencedWritebackCount) != 0 && WaitForFencedWritebacks(address, size);
 
         // A cached staged copy over the page is stale from here; the store may land once its watch is gone.
         var stagedHit = StagedRanges?.OnCpuWrite(address, size) ?? false;

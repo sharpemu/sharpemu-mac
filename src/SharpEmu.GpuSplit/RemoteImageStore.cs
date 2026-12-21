@@ -70,7 +70,7 @@ internal sealed unsafe class RemoteImageStore : IGuestImageStore, IGuestSpanObse
         request.Size = size;
         HandledResponse response;
         response.Handled = 0;
-        response.Reserved = 0;
+        response.Again = 0;
         response.RestorationVersion = 0;
         var result = _calls.Call(
             (uint)GpuRemoteSyncOpcode.Fault,
@@ -121,7 +121,7 @@ internal sealed unsafe class RemoteImageStore : IGuestImageStore, IGuestSpanObse
         request.Size = 8;
         HandledResponse response;
         response.Handled = 0;
-        response.Reserved = 0;
+        response.Again = 0;
         response.RestorationVersion = 0;
         var result = _calls.Call(
             (uint)GpuRemoteSyncOpcode.Fault,
@@ -170,8 +170,18 @@ internal sealed unsafe class RemoteImageStore : IGuestImageStore, IGuestSpanObse
             ThreadId = (uint)Environment.CurrentManagedThreadId,
         };
         var start = SplitCrossingStats.Enabled ? Stopwatch.GetTimestamp() : 0;
-        var handled = _session.Call(GpuRemoteSyncOpcode.CpuWrite, request, out HandledResponse response, SplitGpuSession.CallNanoseconds) &&
-            response.Handled != 0;
+        // Called again while the GPU process answers that the writeback under the write is still in flight: it holds a
+        // call thread for a bounded time only (GuestWriteWait), and the write must not land before the writeback. A
+        // session that is lost or stopping fails the call and ends this.
+        bool called;
+        HandledResponse response;
+        do
+        {
+            called = _session.Call(GpuRemoteSyncOpcode.CpuWrite, request, out response, SplitGpuSession.CallNanoseconds);
+        }
+        while (called && response.Again != 0);
+
+        var handled = called && response.Handled != 0;
         if (SplitCrossingStats.Enabled)
         {
             SplitCrossingStats.Count(SplitCrossing.ManagedWriteCall);

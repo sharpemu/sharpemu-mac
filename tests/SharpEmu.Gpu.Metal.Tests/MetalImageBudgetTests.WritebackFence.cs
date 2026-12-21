@@ -279,6 +279,100 @@ public sealed partial class MetalImageBudgetTests
         rig.Harness.Begin();
     }
 
+    // The completion thread lands a command-processor store of an earlier submission, which the stream made before the
+    // writeback: it does not wait for the writeback (the worker that commits it may be waiting for this very landing),
+    // and the writeback, which belongs over it, lands last.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACompletionThreadWriteLandsAheadOfAWritebackRecordedAfterIt(bool guestStorePath)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var (_, written) = ReleaseAGpuWrittenImage(rig);
+        var waits = 0;
+        // Would never end: the writeback's submission is still open.
+        rig.CacheOwner.WaitOffWorker = (_, _) => ++waits > 3 && (rig.CacheOwner.WaitsEnded = true);
+        rig.CacheOwner.IsCompletionThread = true;
+
+        IGuestImageStore store = rig.Cache;
+        _ = guestStorePath ? store.MarkCpuWrite(GuestBase + 0x40, 8) : store.MarkPreciseCpuWrite(GuestBase + 0x40, 8);
+        rig.WriteGuest(GuestBase + 0x40, [1, 2, 3, 4, 5, 6, 7, 8]);
+        _ = store.MarkCpuWriteLanded(GuestBase + 0x40, 8);
+
+        Assert.Equal(0, waits);
+        Assert.Equal((0L, 0L), rig.Cache.FenceWaitCounts);
+        Assert.True(rig.Cache.FenceCompletionWrites >= 1);
+        // A guest store still waits for it.
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        Assert.False(rig.Pages.Allows(GuestBase, FaultKind.Write));
+        rig.CacheOwner.IsCompletionThread = false;
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        Assert.Equal(written, rig.ReadGuest(GuestBase, ImageSize));
+    }
+
+    // A write reported after it landed cannot be put over the writeback by waiting, and the thread that reports it is the
+    // one that reads the guest's records in the GPU process: it does not wait, and the fence stays for the next store.
+    [Fact]
+    public void AWriteThatHasLandedDoesNotWaitForAWriteback()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        _ = ReleaseAGpuWrittenImage(rig);
+        var waits = 0;
+        rig.CacheOwner.WaitOffWorker = (_, _) => ++waits > 3 && (rig.CacheOwner.WaitsEnded = true);
+
+        _ = ((IGuestImageStore)rig.Cache).MarkCpuWriteLanded(GuestBase + 0x40, 8);
+
+        Assert.Equal(0, waits);
+        Assert.Equal((0L, 0L), rig.Cache.FenceWaitCounts);
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        Assert.False(rig.Pages.Allows(GuestBase, FaultKind.Write));
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+    }
+
+    // The GPU process answers a guest's write on one of a few call threads, under a bound (GuestWriteWait): the wait ends
+    // there with the writeback still owed, says so, and keeps the fence, so the write that is announced again (a retried
+    // guest store faults again) waits for the same writeback. It is not a wait that gave up.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWaitAtItsThreadsBoundKeepsTheFenceAndIsAskedAgain(bool guestStore)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        _ = ReleaseAGpuWrittenImage(rig);
+        rig.Cache.WritebackFenceTimeoutMilliseconds = 10_000;
+        using var gpuDone = new ManualResetEventSlim();
+        rig.CacheOwner.WaitOffWorker = (serial, timeout) => gpuDone.Wait(timeout) && rig.Harness.CompletedSerial >= serial;
+        IGuestImageStore store = rig.Cache;
+        bool Announce(int bound)
+        {
+            using (GuestWriteWait.Enter(bound))
+            {
+                _ = guestStore ? store.MarkCpuWrite(GuestBase + 0x40, 8) : store.MarkPreciseCpuWrite(GuestBase + 0x40, 8);
+                return GuestWriteWait.CutShort;
+            }
+        }
+
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        Assert.True(Announce(50));
+        Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5));
+        Assert.True(Announce(50));
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        Assert.False(rig.Pages.Allows(GuestBase, FaultKind.Write));
+        Assert.Equal(0L, rig.Cache.FenceWaitCounts.Timeouts);
+
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        gpuDone.Set();
+        Assert.False(Announce(5000));
+        Assert.Equal(0L, rig.Cache.FenceWaitCounts.Timeouts);
+        Assert.False(GuestWriteWait.CutShort);
+    }
+
     // A managed write past the fenced bytes does not wait.
     [Fact]
     public void AManagedWritePastAFencedWritebacksBytesDoesNotWait()
