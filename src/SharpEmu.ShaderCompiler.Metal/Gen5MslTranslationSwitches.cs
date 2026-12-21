@@ -19,6 +19,7 @@ public static class Gen5MslTranslationSwitches
     [
         "SHARPEMU_BALLOT",
         "SHARPEMU_BRIDGE_COMPUTE_WAVES",
+        "SHARPEMU_DIAG_MSL_EXEC_SHADOW_REGISTERS",
         "SHARPEMU_DIAG_RCP_ZERO_HASH",
         "SHARPEMU_LB",
         "SHARPEMU_LOD_STATS",
