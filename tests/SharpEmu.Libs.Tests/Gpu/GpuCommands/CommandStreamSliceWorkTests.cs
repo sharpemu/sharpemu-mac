@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Tests.Shared;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.GpuCommands;
