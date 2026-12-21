@@ -1611,6 +1611,13 @@ internal sealed partial class MetalRenderHost
             NoteUnplannedDeviceAddressReach();
         }
 
+        if (unplanned || (info.WritesDeviceAddresses && !declaredWrite) ||
+            (TreatDeviceAddressStoresAsUnboundedForTests && stage.Program.UsesDeviceAddresses))
+        {
+            // A store no evaluated range bounds may land in any reach granule: none may be left unnamed.
+            NameWholeDeviceAddressReach();
+        }
+
         if (!unplanned && (!info.WritesDeviceAddresses || declaredWrite))
         {
             return;
