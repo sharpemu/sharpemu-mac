@@ -107,7 +107,8 @@ internal sealed partial class MetalRenderHost
             $"da_named_mb={_guestMemory.WindowSetBytes(_deviceAddressNamedWindows) >> 20} " +
             $"da_buffer_builds={Interlocked.Exchange(ref _deviceAddressBufferBuilds, 0)} " +
             $"da_buffer_reuses={Interlocked.Exchange(ref _deviceAddressBufferReuses, 0)} " +
-            $"da_buffer_lookups={Interlocked.Exchange(ref _deviceAddressBufferLookups, 0)}");
+            $"da_buffer_lookups={Interlocked.Exchange(ref _deviceAddressBufferLookups, 0)} " +
+            $"da_table_writes={_deviceAddressTableMemo.TakeWrites()} da_table_copies={_deviceAddressTableMemo.TakeCopies()}");
     }
 
     // The device-address side of the [MEM] singlecopy section: the table's trap entries and the
