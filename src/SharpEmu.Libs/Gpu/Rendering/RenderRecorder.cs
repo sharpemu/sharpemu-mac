@@ -1359,6 +1359,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             if (meshInput is null && indirectMesh is null && imageSnapshot == 0)
             {
                 SealReplay(record, in state, vertexInput, pixelInput);
+                ArmRepeat(record, in state, vertexInput, pixelInput);
             }
         }
 
@@ -1746,6 +1747,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _drawTableReplays.Increment();
         }
 
+        ArmRepeat(record, in state, vertexInput, pixelInput);
         return true;
     }
 

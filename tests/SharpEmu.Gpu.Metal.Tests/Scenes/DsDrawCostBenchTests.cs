@@ -393,6 +393,8 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             }
         }
 
+        var drawIdenticalRun = Setting("IDENTICAL_RUN", 1);
+        var drawIdenticalExtras = 0;
         uint[] DrawStream()
         {
             var pm4 = new ScenePm4();
@@ -448,6 +450,21 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                     default:
                         pm4.DrawAuto(6);
                         break;
+                }
+
+                // SHARPEMU_DS_DRAW_BENCH_IDENTICAL_RUN=n: n - 1 more draws under the same registers, differing only in first
+                // index and count (indexed) or count (automatic), as in a run of the game's identical draws.
+                for (var repeat = 1; repeat < drawIdenticalRun && draw % 10 is < 7 or 9; repeat++)
+                {
+                    drawIdenticalExtras++;
+                    if (draw % 10 == 9)
+                    {
+                        pm4.DrawAuto(3);
+                        continue;
+                    }
+
+                    var first = (uint)(repeat % 2) * 3;
+                    pm4.DrawIndexed(mesh.indices + first * 2, 6 - first, 3);
                 }
             }
 
@@ -547,6 +564,13 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
         // SHARPEMU_DS_DRAW_BENCH_MESH_REPEAT=n: each game mesh is drawn in n draws in a row (2 by default). With 1, _MESHES
         // at _GAME_DRAWS and _CHURN_EVERY=1, every draw has a mesh of its own whose table changes every round.
         var meshRepeat = Setting("MESH_REPEAT", 2);
+        // SHARPEMU_DS_DRAW_BENCH_IDENTICAL_RUN=n: each direct game draw (indexed or automatic, not indirect) is followed by
+        // n - 1 draws that write no register and differ from it only in first index and count (an indexed draw: one of
+        // the quad's two triangles, from the same index buffer; an automatic draw: its first triangle), as Demon's Souls
+        // issues runs of draws under one material (1, the default, adds none). The wall and CPU times are then per draw
+        // of the longer stream, which counts them as items.
+        var identicalRun = Setting("IDENTICAL_RUN", 1);
+        var identicalExtras = 0;
         var dispatchEvery = int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DS_DRAW_BENCH_DISPATCH_EVERY"), out var every) && every > 0 ? every : 0;
         // SHARPEMU_DS_DRAW_BENCH_DISPATCH_REBIND=1: those dispatches run each program over the four tables in turn, so a
         // dispatch's user data differs from the last of its program and its kept program is rebound (Demon's Souls: ~95%
@@ -568,6 +592,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
         (uint[][] Streams, ulong[] Written, ulong[] Churn, (ulong Address, uint[] Even, uint[] Odd)[] WordChurn, (int Stream, int Word)[] KeyChurn)
             GameStreams(bool churnWords)
         {
+            identicalExtras = 0;
             if (copiedTables)
             {
                 copyWords = (ulong)gameMeshCount * 32;
@@ -654,6 +679,18 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 var emittedFrom = pm4!.Count;
                 EmitDraw(pm4!, draw, pass, passStart || firstOfSubmission, mesh, material, newKey ? pixelConstantCopies[0] : 0);
                 if (newKey) keyChurnStarts.Add((submission, emittedFrom, pm4!.Count));
+                for (var repeat = 1; repeat < identicalRun && draw % 10 is < 7 or 9; repeat++)
+                {
+                    identicalExtras++;
+                    if (draw % 10 == 9)
+                    {
+                        pm4!.DrawAuto(3);
+                        continue;
+                    }
+
+                    var first = (uint)(repeat % 2) * 3;
+                    pm4!.DrawIndexed(mesh.indices + first * 2, 6 - first, 3);
+                }
                 if (dispatchEvery != 0 && draw % dispatchEvery == dispatchEvery - 1)
                 {
                     var dispatch = draw / dispatchEvery % dispatchTables.Length;
@@ -703,9 +740,9 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             };
             var items = variation switch
             {
-                Variation.Draws => drawCount,
+                Variation.Draws => drawCount + drawIdenticalExtras,
                 Variation.Dispatches => dispatchCount,
-                _ => gameDrawCount,
+                _ => gameDrawCount + identicalExtras,
             };
             var streamAddress = words.Length != 0 ? rig.Memory.Upload<uint>(words, 256) : 0;
             var gameStreams = game.Streams?.Select(stream => (Address: rig.Memory.Upload<uint>(stream, 256), Length: (uint)stream.Length)).ToArray();
@@ -882,6 +919,8 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             {
                 variation = variation.ToString(),
                 items,
+                identicalRun,
+                identicalExtras = identicalExtras + drawIdenticalExtras,
                 rounds,
                 wallMedianMicroseconds = wall[wall.Count / 2],
                 wallP25Microseconds = wall[wall.Count / 4],

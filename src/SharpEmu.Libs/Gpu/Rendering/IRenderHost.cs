@@ -355,6 +355,34 @@ public interface IRenderHost
     // (the engine replays only with the same table words). A host that does not keep that rule answers false.
     bool ReplaysTableDraws => false;
 
+    // Draw repeat (DrawRepeat, RenderRecorder.Repeat.cs). The stream items the worker has finished plus the commands other
+    // threads ran on it, so two items are adjacent only when it moved by one between them; 0 when the host does not count
+    // its items, which refuses every repeat.
+    long DrawRepeatItem => 0;
+
+    // After a draw recorded as one plain native draw call: whether the host can draw it again with only another index
+    // range (the draw branch, the face passes), keeping the bindings it was encoded with. False disarms.
+    bool ArmDrawRepeat() => false;
+
+    // Once the armed draw's item has ended (its binding reset included): what its bindings stand on.
+    void SealDrawRepeat()
+    {
+    }
+
+    // Whether everything the sealed draw bound still stands (Count) or which part moved; disarms on a refusal.
+    DrawRepeat.Refusal CheckDrawRepeat() => DrawRepeat.Refusal.HostOff;
+
+    // Puts back the bindings the armed draw was encoded with that its binding reset cleared (CheckDrawRepeat passed).
+    void RestoreDrawRepeat()
+    {
+    }
+
+    // SHARPEMU_DRAW_REPEAT=verify: the state the last armed draw was encoded with besides its index buffer, as named
+    // values, and the index buffer it was drawn from.
+    IReadOnlyList<(string Name, object? Value)> DescribeDrawRepeatState() => [];
+
+    BufferBinding BoundIndexBuffer => default;
+
     void SealDispatchReplay()
     {
     }
