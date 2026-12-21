@@ -47,4 +47,37 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         Assert.Equal(2L * Rounds, made + reused);
         Assert.Equal(pool ? 2L : 2L * Rounds, made);
     }
+
+    // Metal can allocate a new command buffer at the address of one that completed. The barrier events must still be
+    // taken anew for it (and retired with its own serial): kept, they would be retired later with the completed
+    // buffer's serial, go back to the pool at once and be handed to the next buffer while this one still runs on them.
+    [Fact]
+    public void ABufferAtACompletedBuffersAddressTakesItsOwnBarrierEvents()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        host.LabelEventPool = true;
+
+        _ = host.EnsureComputeEncoder();
+        var first = host.SubmissionSerial;
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.WriteBack64, 1, WindowedLabel, 1));
+        host.FlushCommandBuffer();
+        WaitForGpu(host, host.LastWorkSerial);
+        WaitForCompletions(host);
+        Assert.Equal(first, host.LabelBarrierSerials.Label);
+        Assert.Equal(first, host.LabelBarrierSerials.Device);
+
+        _ = host.EnsureComputeEncoder();
+        var second = host.SubmissionSerial;
+        Assert.NotEqual(first, second);
+        host.AliasLabelBarrierBuffersForTest();
+        host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.WriteBack64, 1, WindowedLabel, 2));
+        host.FlushCommandBuffer();
+        WaitForGpu(host, host.LastWorkSerial);
+        WaitForCompletions(host);
+        Assert.Equal(2UL, rig.Backing.Read64(WindowedLabel));
+        Assert.Equal(second, host.LabelBarrierSerials.Label);
+        Assert.Equal(second, host.LabelBarrierSerials.Device);
+    }
 }
