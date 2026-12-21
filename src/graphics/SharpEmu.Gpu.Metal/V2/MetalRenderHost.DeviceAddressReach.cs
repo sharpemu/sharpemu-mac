@@ -287,6 +287,7 @@ internal sealed partial class MetalRenderHost
             $"da_unplanned={Interlocked.Exchange(ref _deviceAddressUnplanned, 0)} da_named={_deviceAddressNamedWindows.Count} " +
             $"da_untouched_skipped_mb={Interlocked.Exchange(ref _untouchedSkippedBytes, 0) >> 20} " +
             $"da_whole_reach={Interlocked.Exchange(ref _wholeReachSubmissions, 0)} " +
+            $"da_miss_reached={_reach?.TakeReachedMissGranules() ?? 0} " +
             $"da_named_mb={_guestMemory.WindowSetBytes(_deviceAddressNamedWindows) >> 20} " +
             $"da_buffer_builds={Interlocked.Exchange(ref _deviceAddressBufferBuilds, 0)} " +
             $"da_buffer_reuses={Interlocked.Exchange(ref _deviceAddressBufferReuses, 0)} " +
@@ -401,6 +402,13 @@ internal sealed class MetalDeviceAddressReach
                     added++;
                     _learnedGranules.Add((ulong)granule);
                 }
+                else
+                {
+                    // Already reached: a submission recorded before the granule was learned, or, with
+                    // SHARPEMU_METAL_V2_DA_SKIP_UNTOUCHED, a granule left unnamed as untouched (whose loads
+                    // read zero, its content).
+                    _reachedMissGranules++;
+                }
             }
         }
 
@@ -413,6 +421,11 @@ internal sealed class MetalDeviceAddressReach
 
         return added;
     }
+
+    private long _reachedMissGranules;
+
+    /// <summary>Granules a miss reported that were already reached, since the last take (see TakeFeedback).</summary>
+    public long TakeReachedMissGranules() => Interlocked.Exchange(ref _reachedMissGranules, 0);
 
     public (long Misses, long Learned) TakeCounters() =>
         (Interlocked.Exchange(ref _misses, 0), Interlocked.Exchange(ref _learned, 0));
