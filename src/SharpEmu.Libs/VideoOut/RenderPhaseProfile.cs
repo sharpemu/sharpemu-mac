@@ -234,6 +234,14 @@ public static class RenderPhaseProfile
         DispatchPipeline,
         CommandPacketHandler,
         CommandSpaceWait,
+        // Parts of RecordDrawCommands (DrawResourcePreparation keeps what is left): the checks before the
+        // preparation opens (leave-out decision, program waits, owed stores), the host's preparation open and close,
+        // and the draw replay (the engine's comparison and emission; DrawReplayHost is the host's own check and bind).
+        DrawReplayPrelude,
+        DrawPreparationBegin,
+        DrawPreparationEnd,
+        DrawReplay,
+        DrawReplayHost,
         Count,
     }
 

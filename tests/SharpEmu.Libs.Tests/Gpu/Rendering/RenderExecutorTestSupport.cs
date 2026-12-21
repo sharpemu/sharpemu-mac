@@ -261,6 +261,20 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     public void AwaitProgramsBeforePreparation(ShaderProgram first, ShaderProgram second) => Calls.Add("await_programs");
+
+    // Stands in for a host that owes stores before a preparation (the Metal host's pending completion stores).
+    public bool OwesStores { get; set; }
+
+    bool IRenderHost.OwesStoresBeforePreparation => OwesStores;
+
+    // Runs as the owed stores land: work the host does there (a relay command moving the item sequence).
+    public Action? OnLandOwedStores { get; set; }
+
+    void IRenderHost.LandOwedStoresBeforePreparation(ReadOnlySpan<ShaderStageResources> stages, ReadOnlySpan<(ulong Address, ulong Size)> ranges)
+    {
+        Calls.Add("land_owed_stores");
+        OnLandOwedStores?.Invoke();
+    }
     public DrawScopeToken Scope { get; set; }
     public bool EndScopeOnBindingCommit { get; set; }
 
@@ -550,6 +564,19 @@ internal sealed class RecordingRenderHost : IRenderHost
     long IRenderHost.CurrentItemSequence => ItemSequence;
 
     public bool AcceptDispatchReplay { get; set; } = true;
+
+    // Draw replay: off unless a test asks for it, so the draws of other tests take the full path as before.
+    public bool AcceptDrawReplay { get; set; }
+
+    public bool ReplaysTableDraws { get; set; }
+
+    void IRenderHost.SealDrawReplay() => Calls.Add("seal_draw");
+
+    bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
+    {
+        Calls.Add("replay_draw");
+        return AcceptDrawReplay;
+    }
 
     void IRenderHost.SealDispatchReplay() => Calls.Add("seal_dispatch");
 
