@@ -17,7 +17,8 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 ///   * math mode: an ALU-heavy loop (fmac, mul+add, sqrt, rcp, sin) in the safe and the relaxed
 ///     mode (<see cref="MslMathMode"/>);
 ///   * device-address spans: a compute loop of GLOBAL_LOAD_DWORDX4 / GLOBAL_STORE_DWORDX4
-///     through the guest page table, resolved per dword and per record;
+///     through the guest page table, resolved per dword and per record, and with the per-dword
+///     fallback inlined or called out of line;
 ///   * early Z: an eight-layer overdraw of a fragment function that stores to a device buffer,
 ///     with and without [[early_fragment_tests]].
 /// </summary>
@@ -142,6 +143,28 @@ public sealed class MslGpuShaderTimeBenchTests(ITestOutputHelper output)
         {
             Time(perDword, "global records, per dword", tables);
             Time(perRecord, "global records, per record", tables);
+        }
+    }
+
+    // The same loop with every record inside one page, so only the span path runs: the per-dword
+    // fallback inlined beside it (SHARPEMU_MSL_DEVICE_FALLBACK_CALLS=0) against called out of line.
+    [Fact]
+    public void GlobalRecordLoopInlineVersusCalledFallback()
+    {
+        if (!Enabled)
+        {
+            return;
+        }
+
+        var inline = Compile(GlobalRecords, new Gen5MslCodegenOptions { DeviceFallbackCalls = false });
+        var called = Compile(GlobalRecords, new Gen5MslCodegenOptions { DeviceFallbackCalls = true });
+        Assert.DoesNotContain("_fallback(sharpemu_ranges", inline.Source, StringComparison.Ordinal);
+        Assert.Contains("sharpemu_load_device_dword_fallback(sharpemu_ranges", called.Source, StringComparison.Ordinal);
+        var (tables, _) = MetalNative.CreateGuestMapping(GuestBase, new byte[GuestBytes], 0x1000);
+        for (var round = 0; round < 3; round++)
+        {
+            Time(inline, "global records, inline fallback", tables);
+            Time(called, "global records, called fallback", tables);
         }
     }
 

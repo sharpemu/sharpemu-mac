@@ -81,11 +81,12 @@ public sealed class MslShaderTimeChangesTests
     // ---- one lookup per global record ----
 
     // global_load_dwordx4 v[4:7], v[9:10], off; global_store_dwordx4 v[11:12], v[4:7], off.
-    private static Gen5ComputeFixture Copy(uint[] addressSetup) => new(
+    // glc: the load is GLC (coherent), so its fallback is sharpemu_load_device_dword_coherent.
+    private static Gen5ComputeFixture Copy(uint[] addressSetup, bool glc = false) => new(
         "global-record-copy",
         [
             .. addressSetup,
-            0xDC388000, 0x047D0009, // global_load_dwordx4 v[4:7], v[9:10], off
+            glc ? 0xDC398000u : 0xDC388000u, 0x047D0009, // global_load_dwordx4 v[4:7], v[9:10], off [glc]
             0xBF8C3F70,             // s_waitcnt vmcnt(0)
             0xDC788000, 0x007D040B, // global_store_dwordx4 v[11:12], v[4:7], off
             0xBF810000,             // s_endpgm
@@ -99,10 +100,27 @@ public sealed class MslShaderTimeChangesTests
         var setup = new uint[] { 0x7E1202FF, 0x40000000, 0x7E140280, 0x7E1602FF, 0x40001000, 0x7E180280 };
         var shader = Gen5ComputeFixtures.CompileRequestOrThrow(Copy(setup));
 
-        // One lookup for the record's load and one for its store, the per-dword forms as fallback.
+        // One lookup for the record's load and one for its store, the per-dword forms as fallback,
+        // called out of line (DeviceFallbackCalls) rather than inlined per dword.
         Assert.Equal(2, CountOccurrences(shader.Source, "sharpemu_resolve_device_span(sharpemu_ranges"));
-        Assert.Equal(4, CountOccurrences(shader.Source, "sharpemu_load_device_dword(sharpemu_ranges"));
-        Assert.Equal(4, CountOccurrences(shader.Source, "sharpemu_store_device_dword(sharpemu_ranges"));
+        Assert.Equal(4, CountOccurrences(shader.Source, "sharpemu_load_device_dword_fallback(sharpemu_ranges"));
+        Assert.Equal(4, CountOccurrences(shader.Source, "sharpemu_store_device_dword_fallback(sharpemu_ranges"));
+        Assert.Equal(0, CountOccurrences(shader.Source, "sharpemu_load_device_dword(sharpemu_ranges"));
+        Assert.Equal(0, CountOccurrences(shader.Source, "sharpemu_store_device_dword(sharpemu_ranges"));
+        Assert.Contains("__attribute__((noinline)) static uint sharpemu_load_device_dword_fallback(", shader.Source, StringComparison.Ordinal);
+
+        // SHARPEMU_MSL_DEVICE_FALLBACK_CALLS=0: the per-dword forms inline as before, no out-of-line copies.
+        var inline = Gen5ComputeFixtures.CompileRequestOrThrow(Copy(setup), options: new Gen5MslCodegenOptions { DeviceFallbackCalls = false });
+        Assert.Equal(4, CountOccurrences(inline.Source, "sharpemu_load_device_dword(sharpemu_ranges"));
+        Assert.Equal(4, CountOccurrences(inline.Source, "sharpemu_store_device_dword(sharpemu_ranges"));
+        Assert.DoesNotContain("_fallback", inline.Source, StringComparison.Ordinal);
+
+        // A GLC record calls the coherent fallback, defined after the function it wraps.
+        var coherent = Gen5ComputeFixtures.CompileRequestOrThrow(Copy(setup, glc: true)).Source;
+        Assert.Equal(4, CountOccurrences(coherent, "sharpemu_load_device_dword_coherent_fallback(sharpemu_ranges"));
+        Assert.True(
+            coherent.IndexOf("uint sharpemu_load_device_dword_coherent(", StringComparison.Ordinal) <
+            coherent.IndexOf("uint sharpemu_load_device_dword_coherent_fallback(", StringComparison.Ordinal));
 
         var request = Gen5ComputeFixtures.CreateComputeRequest(Copy(setup));
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var off, out var error, new Gen5MslCodegenOptions(DeviceAddressSpans: false)), error);
@@ -120,9 +138,10 @@ public sealed class MslShaderTimeChangesTests
         return bytes;
     }
 
-    private static byte[] RunCopy(Gen5ComputeFixture fixture, byte[] guest, uint guestBytesMapped)
+    private static byte[] RunCopy(Gen5ComputeFixture fixture, byte[] guest, uint guestBytesMapped, bool fallbackCalls = true)
     {
-        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture, localSizeX: Lanes);
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(
+            fixture, localSizeX: Lanes, options: new Gen5MslCodegenOptions { DeviceFallbackCalls = fallbackCalls });
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
         try
         {
@@ -148,8 +167,12 @@ public sealed class MslShaderTimeChangesTests
         }
     }
 
-    [Fact]
-    public void AGlobalRecordCopyMovesEveryByteIncludingRecordsAcrossAPageBoundary()
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void AGlobalRecordCopyMovesEveryByteIncludingRecordsAcrossAPageBoundary(bool fallbackCalls, bool glc)
     {
         if (!DeviceRequired)
         {
@@ -166,8 +189,8 @@ public sealed class MslShaderTimeChangesTests
             0x7E140280,             // v_mov_b32 v10, 0
             0x4A1612FF, 0x00008000, // v_add_nc_u32 v11, 0x8000, v9
             0x7E180280,             // v_mov_b32 v12, 0
-        ]);
-        var result = RunCopy(fixture, guest, GuestBytes);
+        ], glc);
+        var result = RunCopy(fixture, guest, GuestBytes, fallbackCalls);
         for (var lane = 0; lane < Lanes; lane++)
         {
             var source = 0x3FF8 + (lane * 16);
@@ -177,8 +200,10 @@ public sealed class MslShaderTimeChangesTests
         }
     }
 
-    [Fact]
-    public void AGlobalRecordRunningOffTheMappedRangeLoadsZeroAndStoresOnlyWhatIsMapped()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AGlobalRecordRunningOffTheMappedRangeLoadsZeroAndStoresOnlyWhatIsMapped(bool fallbackCalls)
     {
         if (!DeviceRequired)
         {
@@ -196,7 +221,7 @@ public sealed class MslShaderTimeChangesTests
             0x7E1602FF, 0x40001000, // v_mov_b32 v11, 0x40001000
             0x7E180280,             // v_mov_b32 v12, 0
         ]);
-        var result = RunCopy(fixture, guest, 1 << 14);
+        var result = RunCopy(fixture, guest, 1 << 14, fallbackCalls);
         Assert.Equal(Convert.ToHexString(guest.AsSpan(0x3FF8, 8)), Convert.ToHexString(result.AsSpan(0x1000, 8)));
         Assert.Equal("0000000000000000", Convert.ToHexString(result.AsSpan(0x1008, 8)));
     }

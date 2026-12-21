@@ -363,6 +363,14 @@ public sealed record Gen5MslCodegenOptions(
     /// structured loop of an invocation against one shared counter again.</summary>
     public bool PerLoopStepCounters { get; init; } = true;
 
+    /// <summary>The per-dword path of a multi-dword device-address access whose span did not resolve whole (it
+    /// crosses a 16 KB page or is unmapped; <see cref="DeviceAddressSpans"/>) calls out-of-line copies of the dword load
+    /// and store (sharpemu_load_device_dword_fallback, Gen5MslTranslator.Resources.cs) instead of inlining the page-table
+    /// walk once per dword: a 16-byte load inlined it four times beside its span. The span's own resolve stays inline,
+    /// so the common path is unchanged; words, fault feedback and the range cache are the same functions'.
+    /// SHARPEMU_MSL_DEVICE_FALLBACK_CALLS=0 inlines every dword's walk again.</summary>
+    public bool DeviceFallbackCalls { get; init; } = true;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -418,6 +426,7 @@ public sealed record Gen5MslCodegenOptions(
         BranchlessDwordLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRANCHLESS_LOADS") != "0",
         StaticScratchSlots = Environment.GetEnvironmentVariable("SHARPEMU_MSL_STATIC_SCRATCH") != "0",
         MeshExitJoin = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_EXIT_JOIN") == "1",
+        DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",
         MultiWaveCompute64 = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64") != "0",
         MultiWaveComputeByNeed = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64_BY_NEED") != "0",

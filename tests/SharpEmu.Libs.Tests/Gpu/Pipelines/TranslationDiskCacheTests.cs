@@ -38,6 +38,7 @@ public sealed class TranslationDiskCacheTests : IDisposable
     [InlineData("sharpemu_log_agc", true)]
     [InlineData("SHARPEMU_SKIP_RT", true)]
     [InlineData("SHARPEMU_BRANCHES_WITH_WRITES", false)]
+    [InlineData("SHARPEMU_MANUAL_INTERP_PRECISE", false)]
     public void OnlyTheVariablesTheTranslatorReadsAreInTheKey(string name, bool ignored) =>
         Assert.Equal(ignored, !TranslationDiskCache.KeyedVariables.Contains(name.ToUpperInvariant()));
 

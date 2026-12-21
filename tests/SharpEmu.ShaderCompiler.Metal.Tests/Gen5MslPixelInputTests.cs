@@ -697,6 +697,45 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         }
     }
 
+    // ManualHalfInterpolation with the DS G-buffer idiom on P1's register (v5): before its low
+    // half is converted, byte 2 is overwritten (v_cvt_u32_f32 v5, v9 dst_sel:BYTE_2
+    // dst_unused:UNUSED_PRESERVE, v9 = 4.0) and a shift reads that byte alone
+    // (v_lshlrev_b32 v7, v10, v5 src1_sel:BYTE_2, v10 = 8), exported as the green channel.
+    private static readonly uint[] ManualHalfInterpolationWithByteWrite =
+    [
+        Interp(4, 2, 0, 0, 2),
+        Interp(5, 2, 0, 0, 0),
+        Interp(6, 2, 0, 0, 1),
+        Vop1(0x01, 9, 246), Vop1(0x01, 10, 136),
+        Vop1(0x07, 5, 0xF9), 9u | (2u << 8) | (2u << 11) | (6u << 16) | (6u << 24),
+        Vop2(0x1A, 7, 0xF9, 5), 10u | (6u << 8) | (6u << 16) | (2u << 24),
+        Vop1(OpCvtF32F16, 4, V4), Vop1(OpCvtF32F16, 5, V4 + 1), Vop1(OpCvtF32F16, 6, V4 + 2),
+        Vop2(OpSubF32, 5, V4 + 1, 4), Vop2(OpSubF32, 6, V4 + 2, 4),
+        Vop2(OpMacF32, 4, V0, 5), Vop2(OpMacF32, 4, V1, 6),
+        .. ExportAndEnd(4, 7, 4, 4),
+    ];
+
+    [Fact]
+    public void ManualInterpolationOfAValueWhoseOtherByteIsRewritten_RendersTheGuestsResults()
+    {
+        if (SkipWithoutMetalDevice("the manual interpolation byte-write render test")) return;
+
+        var texels = Render(ManualInterpolationVertexSource, "manual_vs", 3, ManualHalfInterpolationWithByteWrite, PerspCenter,
+            Gen5PixelOutputKind.Float, languageVersion: null, cntl: [0x400], customMask: 1u, manualInterpolation: true);
+
+        var vertices = new (double X, double Y)[] { (0, TargetHeight * 1.0), (0, -TargetHeight * 1.0), (TargetWidth * 2.0, TargetHeight * 1.0) };
+        double[] values = [10, 20, 40];
+        foreach (var (x, y) in new (uint, uint)[] { (1, 1), (7, 3), (12, 6) })
+        {
+            var texel = (((y * TargetWidth) + x) * 4);
+            var actual = BitConverter.UInt32BitsToSingle(texels[texel]);
+            var expected = Interpolate(vertices, values, x + 0.5, y + 0.5);
+            Assert.True(Math.Abs(actual - expected) < 1e-3, $"({x},{y}): {actual} != {expected}");
+            // byte 2 = (uint)4.0, shifted by 8.
+            Assert.Equal(0x400u, texels[texel + 1]);
+        }
+    }
+
     [Fact]
     public void ProvokingVertexMoveFromPrimitive_StaysAFlatInput()
     {
