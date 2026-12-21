@@ -1270,6 +1270,13 @@ public static class Gen5ManualInterpolation
             var written = WrittenBytes(instruction);
             if (written != 0xFu && count == 1 && maybe == 0)
             {
+                // An accumulating op (V_FMAC_F16, V_MAC_F16) also reads the bytes it writes: a vertex value there
+                // reaches the result, which the byte bookkeeping below would treat as a fresh value.
+                if (Precise && AccumulatesIntoDestination(instruction) && ReadVector(state, (uint)start).DependentIn(written))
+                {
+                    throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X} accumulates into a vertex value");
+                }
+
                 WriteVector(state, (uint)start, ReadVector(state, (uint)start).WithoutBytes(written));
                 return;
             }
@@ -1355,6 +1362,11 @@ public static class Gen5ManualInterpolation
 
         private static readonly string[] DestinationReadingParts =
             ["Mac", "Fmac", "Dot", "Writelane", "Permlane", "Swap", "Qsad", "Interp", "Mix"];
+
+        // The ops that read their destination as an operand (an accumulator), not only to keep its other bytes
+        // (a Mix form writes one half and keeps the other).
+        private static bool AccumulatesIntoDestination(Gen5ShaderInstruction instruction) =>
+            DestinationReadingParts.Any(part => part != "Mix" && instruction.Opcode.Contains(part, StringComparison.Ordinal));
 
         // The bytes of an SDWA operand select (BYTE_0..3, WORD_0, WORD_1, DWORD).
         private static uint SelectBytes(uint select) => select switch

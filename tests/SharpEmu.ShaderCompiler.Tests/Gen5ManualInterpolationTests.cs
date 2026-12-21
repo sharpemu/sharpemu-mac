@@ -200,6 +200,32 @@ public sealed class Gen5ManualInterpolationTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A16BitAccumulateIntoAVertexValue_ReadsIt(bool highHalf)
+    {
+        // v_fmac_f16 v11, 1.0, v40 writes one half of v11 from that same half (the accumulator), which holds
+        // P1: the result depends on the vertex value, so a later read of that half must refuse. The VOP3 form
+        // with op_sel[3] writes (and accumulates into) the high half.
+        var fmac = highHalf
+            ? new Gen5ShaderInstruction(0x30, Gen5ShaderEncoding.Vop3, "VFmacF16", [0], [Inline(242), V(40)], [V(11)],
+                new Gen5Vop3Control(0, 0, 0, false, 8, null))
+            : new Gen5ShaderInstruction(0x30, Gen5ShaderEncoding.Vop2, "VFmacF16", [0], [Inline(242), V(40)], [V(11)], null);
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20), fmac, SdwaShift(0x34, 21, 11, highHalf ? 5u : 4u), Export(21), Export(20)],
+            out var reason);
+
+        Assert.Null(plan);
+        Assert.StartsWith("VFmacF16 at 0x30 accumulates into a vertex value", reason);
+
+        // The same accumulate into a register that holds no vertex value is no read of one.
+        var fresh = fmac with { Destinations = [V(41)] };
+        Assert.NotNull(Analyze(
+            [.. HalfInterpolation(false, result: 20), fresh, SdwaShift(0x34, 21, 41, highHalf ? 5u : 4u), Export(21), Export(20)],
+            out reason));
+    }
+
     [Fact]
     public void WithThePreciseAnalysisOff_ByteWritesAndNsaPaddingRefuseAsBefore()
     {
