@@ -679,6 +679,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
         }
 
+        if (DrawIdentityCensus.Enabled)
+        {
+            NoteRecordedForIdentity(record, ref state);
+        }
+
         if (record.ResetBindings)
         {
             _host.ResetBindings();
@@ -1747,6 +1752,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _drawTableReplays.Increment();
         }
 
+        _identityReplayed = true;
         ArmRepeat(record, in state, vertexInput, pixelInput);
         return true;
     }
