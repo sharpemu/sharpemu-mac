@@ -54,7 +54,8 @@ internal static partial class CorpusCommand
             Console.WriteLine($"       e.g. {group.First().Example}");
         }
 
-        Console.WriteLine($"corpus: {files.Length} records, {succeeded} ok, {failures.Count} failed{(metal ? " (with xcrun metal)" : string.Empty)}");
+        Console.WriteLine($"corpus: {files.Length} records, {succeeded} ok, {failures.Count} failed{(metal ? " (with xcrun metal)" : string.Empty)}, " +
+            $"{GC.GetTotalAllocatedBytes(precise: true) / 1048576} MB allocated, {GC.CollectionCount(0)} gen0 collections");
         return failures.Count == 0 ? 0 : 1;
     }
 

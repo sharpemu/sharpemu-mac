@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics.Tracing;
+using System.Runtime.InteropServices;
 
 namespace SharpEmu.CLI;
 
@@ -10,9 +11,11 @@ namespace SharpEmu.CLI;
 /// [ALLOC-PROFILE] line with the GC counts, total pause and allocation volume of that
 /// interval, plus (SHARPEMU_ALLOC_PROFILE_TYPES=1) a histogram of what the managed heap
 /// allocated, from the runtime's sampled GCAllocationTick events (one per ~100 KB, so
-/// the byte figures are estimates; the type ranking is what matters).
+/// the byte figures are estimates; the type ranking is what matters). On macOS each thread is
+/// labelled with its name (proc_pidinfo), so the per-thread split names the command stream,
+/// resolver and worker threads.
 /// </summary>
-internal static class AllocationProfiler
+internal static unsafe class AllocationProfiler
 {
     public static void StartIfRequested()
     {
@@ -101,9 +104,38 @@ internal static class AllocationProfiler
             lock (_lock)
             {
                 _byType[$"{type} {kind}"] = _byType.GetValueOrDefault($"{type} {kind}") + amount;
-                var thread = $"os_tid={data.OSThreadId}";
+                var thread = ThreadLabel(data.OSThreadId);
                 _byThread[thread] = _byThread.GetValueOrDefault(thread) + amount;
             }
+        }
+
+        private readonly Dictionary<long, string> _labels = new();
+
+        // Called under _lock. A thread's name is read once; threads that exit keep their first label.
+        private string ThreadLabel(long osThreadId)
+        {
+            if (_labels.TryGetValue(osThreadId, out var label))
+            {
+                return label;
+            }
+
+            label = $"os_tid={osThreadId}";
+            if (OperatingSystem.IsMacOS())
+            {
+                ProcThreadInfo info;
+                if (ProcPidInfo(Environment.ProcessId, ProcPidThreadId64Info, (ulong)osThreadId, &info,
+                        sizeof(ProcThreadInfo)) == sizeof(ProcThreadInfo))
+                {
+                    var name = Marshal.PtrToStringUTF8((nint)info.Name);
+                    if (!string.IsNullOrEmpty(name))
+                    {
+                        label += $" '{name}'";
+                    }
+                }
+            }
+
+            _labels[osThreadId] = label;
+            return label;
         }
 
         public void Dump()
@@ -126,4 +158,19 @@ internal static class AllocationProfiler
                     .Select(p => $"{p.Key}={p.Value / 1048576.0:F1}")));
         }
     }
+
+    private const int ProcPidThreadId64Info = 15;
+
+    // <sys/proc_info.h> struct proc_threadinfo.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcThreadInfo
+    {
+        public ulong UserTime;
+        public ulong SystemTime;
+        public int CpuUsage, Policy, RunState, Flags, SleepTime, CurrentPriority, Priority, MaxPriority;
+        public fixed byte Name[64];
+    }
+
+    [DllImport("libc", EntryPoint = "proc_pidinfo")]
+    private static extern int ProcPidInfo(int pid, int flavor, ulong arg, ProcThreadInfo* buffer, int size);
 }
