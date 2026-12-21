@@ -75,6 +75,15 @@ internal static partial class CorpusCommand
                 meshOptions.PerVertexInputsFromPrimitive = false;
                 meshOptions.ManualInterpolation = true;
             }
+
+            // SHARPEMU_CORPUS_VERTEX_INTERPOLANTS=<encoded,...> (Gen5Interpolant.Encoded, decimal): the vertex side of that
+            // pairing, a vertex record taken with per-vertex params for its primitives writes those host interpolants instead.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_VERTEX_INTERPOLANTS") is { Length: > 0 } interpolants &&
+                record.Options is { MeshPerVertexParameterMask: not 0 } vertexOptions)
+            {
+                vertexOptions.MeshPerVertexParameterMask = 0;
+                vertexOptions.VertexInterpolants = interpolants.Split(',').Select(uint.Parse).ToArray();
+            }
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))
             {
                 return false;
