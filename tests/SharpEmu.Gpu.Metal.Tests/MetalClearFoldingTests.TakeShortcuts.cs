@@ -184,4 +184,60 @@ public sealed unsafe partial class MetalClearFoldingTests
         Assert.Equal(ushort.MaxValue, assumptions.ReadLines(0x11000));
         Assert.Equal(ushort.MaxValue, assumptions.ReadLines(0x12000));
     }
+
+    // The owned shortcut trusts an owned answer only from a scope whose tests shared one completed serial: an owned
+    // answer recorded unscoped, or before the serial was read, turns it off (OwnedLapsesUnseen), and a clean one does not.
+    [Fact]
+    public void AnOwnedAnswerOutsideOneScopedSerialTurnsTheOwnedShortcutOff()
+    {
+        var unscoped = new MetalRenderHost.ConcurrentAssumptions(default, static () => 7);
+        unscoped.Scoped = false;
+        _ = unscoped.Serial();
+        unscoped.Record(MetalRenderHost.ConcurrentQuery.Word, 0x1000, 4, owned: false);
+        Assert.False(unscoped.OwnedLapsesUnseen, "a clean answer");
+        unscoped.Record(MetalRenderHost.ConcurrentQuery.Word, 0x2000, 4, owned: true);
+        Assert.True(unscoped.OwnedLapsesUnseen, "owned, unscoped");
+
+        var unread = new MetalRenderHost.ConcurrentAssumptions(default, static () => 7);
+        unread.Scoped = true;
+        unread.Record(MetalRenderHost.ConcurrentQuery.Word, 0x2000, 4, owned: true);
+        Assert.True(unread.OwnedLapsesUnseen, "owned, scoped, the serial never read");
+
+        var scoped = new MetalRenderHost.ConcurrentAssumptions(default, static () => 7);
+        scoped.Scoped = true;
+        _ = scoped.Serial();
+        scoped.Record(MetalRenderHost.ConcurrentQuery.Word, 0x2000, 4, owned: true);
+        Assert.False(scoped.OwnedLapsesUnseen, "owned, under one scoped serial");
+    }
+
+    // The same through the host: with ConcurrentScopedSerial off, a pending GPU write's owned answer does not take the
+    // shortcut; the take re-tests it.
+    [Fact]
+    public void WithoutAScopedSerialAnOwnedGpuWriteAnswerIsRetested()
+    {
+        if (!RequireDevice()) return;
+        WithShortcuts(MetalRenderHost.OwnedShortcutMode.On, MetalRenderHost.OwnedShortcutMode.On, () =>
+        {
+            using var rig = new Rig(Device.Value);
+            var host = rig.Host;
+            host.ConcurrentScopedSerial = false;
+            rig.WriteBacking32(PredicateWord, 0x1234);
+            host.NoteGuestMemoryWrite(PredicateWord, sizeof(uint), MetalGpuWriteOrigin.StorageBuffer);
+            var assumptions = ResolveRefusedGuardRead(host);
+            var concurrent = (IConcurrentResolveHost)host;
+            try
+            {
+                var typed = (MetalRenderHost.ConcurrentAssumptions)assumptions;
+                Assert.True(typed.ReliesOnOwned);
+                Assert.True(typed.OwnedLapsesUnseen, "owned answers outside one scoped serial");
+                _ = host.FormatTakeRecheckCounters();
+                Assert.True(concurrent.IsStillCurrent(assumptions), "the refusal stands while the write is pending");
+                Assert.Contains("owned=1,owned_equal=0,", host.FormatTakeRecheckCounters());
+            }
+            finally
+            {
+                concurrent.ReleaseAssumptions(assumptions);
+            }
+        });
+    }
 }

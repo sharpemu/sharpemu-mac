@@ -878,7 +878,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                 }
 
                 Interlocked.Increment(ref _takeOwnedShortcutVerifyFailed);
-                throw new InvalidOperationException(
+                throw GpuFatal.Fatal(
                     "[METAL-V2][TAKE_OWNED] verify mismatch: the owned-answer shortcut took a resolution whose answers " +
                     $"re-test otherwise: field=answers first={FirstDifferingAnswer(assumptions)} serial={assumptions.KnownSerial} answers={assumptions.Answers.Count}.");
             }
@@ -1375,6 +1375,14 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         if (owned && (_lastConcurrentOwner != AbandonCause.GpuWrite || t_ownerUndecided))
         {
             assumptions.OwnedLapsesUnseen = true;
+        }
+
+        // A clean answer of exactly one aligned page from here (the page was owned or tested owned, and the write
+        // retired before this test) reads as a page answer at the take (LoggedWriteCoversRead narrows those to the
+        // lines in PageReads), so its lines are noted like every other page answer's.
+        if (!owned)
+        {
+            assumptions.NoteRead(address, size);
         }
 
         assumptions.Record(query, address, size, owned);

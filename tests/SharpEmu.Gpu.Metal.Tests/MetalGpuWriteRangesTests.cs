@@ -801,4 +801,33 @@ public sealed class MetalGpuWriteRangesTests
             }
         }
     }
+
+    // A resolution on another thread reads Version and WriteLogVersion when it begins and trusts the records as of
+    // them. Both must move only once the mutation's records are in place: a resolution that begins inside a Note
+    // then sees the old values and its take sees them move. Bumped first, it read the new range as clean while holding
+    // the new version, and nothing moved at its take.
+    [Fact]
+    public void VersionAndWriteLogMoveOnlyAfterTheRecordsChange()
+    {
+        var ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x1000, 0x100, 5);
+        foreach (var mutate in new Action[]
+                 {
+                     () => ranges.Note(0x9000, 0x100, 6),
+                     () => ranges.Note(0x1000, 0x80, 5, MetalGpuWriteOrigin.EndOfPipeLabel),
+                     () => ranges.NoteUnbounded(7),
+                     () => ranges.Clear(4),
+                 })
+        {
+            var version = ranges.Version;
+            var log = ranges.WriteLogVersion;
+            (ulong Version, ulong Log)? seen = null;
+            ranges.MutationProbeForTest = () => seen = (ranges.Version, ranges.WriteLogVersion);
+            mutate();
+            ranges.MutationProbeForTest = null;
+            Assert.NotNull(seen);
+            Assert.Equal((version, log), (seen.Value.Version, seen.Value.Log));
+            Assert.True(ranges.Version > version);
+        }
+    }
 }
