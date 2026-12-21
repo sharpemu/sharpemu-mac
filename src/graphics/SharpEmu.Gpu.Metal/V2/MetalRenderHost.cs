@@ -795,6 +795,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         _flushCauses[(int)why]++;
+        CheckContextEncodersClosedAtCommit();
         DropDeferredWriteFence();
         RequestLabelLanding(LabelLandCause.Commit);
         _passEndFlushReason = reason;

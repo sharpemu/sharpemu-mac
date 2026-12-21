@@ -217,8 +217,45 @@ internal sealed partial class MetalRenderHost
 
     void IMetalSubmissionContext.EncoderEnding(nint encoder, bool render)
     {
-        _contextEncodersOpen = Math.Max(0, _contextEncodersOpen - 1);
+        if (_contextEncodersOpen == 0)
+        {
+            NoteContextEncoderImbalance("an encoder ended that the context never saw start");
+        }
+        else
+        {
+            _contextEncodersOpen--;
+        }
+
         UpdateEncoderFence(encoder, render);
+    }
+
+    private long _contextEncoderImbalances;
+
+    /// <summary>Encoders the submission context saw start but never end (or the reverse), counted at the imbalance.</summary>
+    internal long ContextEncoderImbalances => Interlocked.Read(ref _contextEncoderImbalances);
+
+    /// <summary>Context encoders started and not yet ended (zero outside an encode).</summary>
+    internal int ContextEncodersOpen => _contextEncodersOpen;
+
+    // An encoder opened through the context is ended within the call that opened it, so none is open at a commit. One
+    // that was ended without EncoderEnding (MetalTiler.EndEncoding without the context) left the count up for good, and
+    // with it every lazy write fence was dropped from then on: say so, and start the count again at the commit.
+    private void CheckContextEncodersClosedAtCommit()
+    {
+        if (_contextEncodersOpen != 0)
+        {
+            NoteContextEncoderImbalance($"{_contextEncodersOpen} context encoder(s) still counted open at a commit");
+            _contextEncodersOpen = 0;
+        }
+    }
+
+    private void NoteContextEncoderImbalance(string what)
+    {
+        if (Interlocked.Increment(ref _contextEncoderImbalances) <= 8)
+        {
+            Console.Error.WriteLine($"[METAL-V2][ENCODER] context encoder count out of balance: {what} " +
+                "(an encoder opened through IMetalSubmissionContext must end through MetalTiler.EndEncoding(context, encoder)).");
+        }
     }
 
     private void EndAndReleaseEncoder(nint encoder, bool render)
@@ -1513,7 +1550,6 @@ internal sealed partial class MetalRenderHost
 
             EndRendering();
             EncodeStagedStores();
-            PlantDeferredWriteFence();
             // Copies that land here and need no shared event land in the encoder this opens, after its fence wait
             // (MetalRenderHost.LabelScatter.cs), instead of in a copy encoder of their own ahead of it. A clear this
             // dispatch sees cannot land after them: MaterializePendingClearsForCompute below encodes it through
@@ -1524,6 +1560,10 @@ internal sealed partial class MetalRenderHost
             if (!foldAtOpen)
             {
                 EncodeDeferredLabelCopies(LabelLandCause.EnsureCompute);
+                // After the copies: a held copy was noted when it was recorded, so the fence stamps its record and
+                // must be signalled behind it. Folded copies land in the encoder this opens, after any signal here,
+                // so then the fence waits for the next plant point, which follows that encoder's end.
+                PlantDeferredWriteFence();
             }
         }
 

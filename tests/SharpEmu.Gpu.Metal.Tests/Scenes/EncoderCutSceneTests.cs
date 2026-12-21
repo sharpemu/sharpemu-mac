@@ -73,13 +73,21 @@ public sealed class EncoderCutSceneTests(ITestOutputHelper output) : SceneTestBa
 
     // The lazy fence is planted where the compute encoder ends anyway: here a draw in the next submission opens a pass.
     // A read of the writer's word then waits for that fence only, while the GPU is held right after it, before the draw.
-    [Fact]
-    public void ALazyWriteFencePlantedAtTheNextEncoderEndServesAReadOfTheWord()
+    // afterDenseAlias: a dense alias copy (a compute encoder the tiler opens through the host's submission context) ran
+    // in an earlier command buffer. It used to end its encoder without telling the host, which then counted a context
+    // encoder open for good and never planted a lazy fence again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALazyWriteFencePlantedAtTheNextEncoderEndServesAReadOfTheWord(bool afterDenseAlias)
     {
         using var rig = CreateRig();
         if (rig is null) return;
         var host = rig.Host;
         host.LazyWriteFences = true;
+        // The two submissions share one command buffer whatever the machine's load: the 2 ms age limit would commit
+        // between them on a slow step and drop the deferred fence there.
+        host.CoalesceMaxTicks = long.MaxValue / 4;
         var word = rig.Memory.Allocate(Words * 4, 256);
         var writer = rig.Dispatch(new ScenePm4(), ScenePrograms.StoreGlobalId, Descriptors.Buffer(word, 4, Words, format: 20), 1).ToArray();
         var target = rig.ColorTarget(W, H);
@@ -90,7 +98,14 @@ public sealed class EncoderCutSceneTests(ITestOutputHelper output) : SceneTestBa
         rig.Submit(draw);
         rig.Memory.Write(word, new byte[Words * 4]);
         rig.Memory.Write(target, new byte[SceneDraws.LinearPitchBytes(W, 4) * H]);
+        if (afterDenseAlias)
+        {
+            EncodeDenseAliasThroughTheHost(host);
+        }
+
         var plantedBefore = host.WriteFenceCounters;
+        var lazyBefore = host.LazyWriteFenceCounters;
+        var causesBefore = host.StreamCommitReasonSnapshot;
 
         var gate = MetalNative.Send(DeviceOf(host), SelNewSharedEvent);
         Assert.NotEqual(0, gate);
@@ -101,7 +116,9 @@ public sealed class EncoderCutSceneTests(ITestOutputHelper output) : SceneTestBa
             host.WriteFencePlantedHook = buffer => MetalV2Native.SendEventValue(buffer, SelEncodeWaitForEvent, gate, 1);
             RunBoth(rig, writer, draw);
             host.WriteFencePlantedHook = null;
-            Assert.True(host.WriteFenceCounters.Planted > plantedBefore.Planted, "no fence was planted where the compute encoder ended");
+            Assert.True(host.WriteFenceCounters.Planted > plantedBefore.Planted,
+                $"no fence was planted where the compute encoder ended: before={plantedBefore} after={host.WriteFenceCounters} " +
+                $"lazy={lazyBefore}->{host.LazyWriteFenceCounters} open={host.ContextEncodersOpen} imbalances={host.ContextEncoderImbalances} causes {causesBefore} -> {host.StreamCommitReasonSnapshot}");
 
             Assert.Equal(5u ^ 0x5A5A, ReadWord(host, word + 5 * 4));
             Assert.Equal(0, Volatile.Read(ref released));
@@ -121,6 +138,23 @@ public sealed class EncoderCutSceneTests(ITestOutputHelper output) : SceneTestBa
         watchdog.Dispose();
         MetalNative.SendVoid(gate, SelRelease);
         Assert.Empty(rig.Fatals);
+    }
+
+    private static void EncodeDenseAliasThroughTheHost(MetalRenderHost host)
+    {
+        using var harness = new MetalTransferHarness(DeviceOf(host));
+        // A reshaping alias: no blit can do it, so it takes the dense compute path.
+        var source = MetalImageTransferTests.AliasDescription(SharpEmu.Libs.Gpu.Images.GuestTileMode.RenderTarget, 256, 256, 16);
+        var target = MetalImageTransferTests.AliasDescription(SharpEmu.Libs.Gpu.Images.GuestTileMode.Linear, 512, 512, 4);
+        Assert.Equal(source.Data.Size, target.Data.Size);
+        var sourceTexture = harness.Texture(harness.Transfer.ShapeFor(source));
+        var targetTexture = harness.Texture(harness.Transfer.ShapeFor(target));
+        var imbalancesBefore = host.ContextEncoderImbalances;
+        Assert.True(harness.Transfer.TryEncodeFusedAlias(host, source, sourceTexture, target, targetTexture, out var refusal), refusal);
+        Assert.Equal(0, host.ContextEncodersOpen);
+        host.FlushAndWaitForGpu();
+        host.PollGpuCompletions();
+        Assert.Equal(imbalancesBefore, host.ContextEncoderImbalances);
     }
 
     // A write after the remembered boundary, in the encoder whose end plants the lazy fence, is not stamped with that

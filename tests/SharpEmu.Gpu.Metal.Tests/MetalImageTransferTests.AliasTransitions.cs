@@ -94,8 +94,12 @@ public sealed partial class MetalImageTransferTests
         harness.Submit();
         var stagingBefore = harness.Tiler.StagingBytes;
         harness.Begin();
+        var (startedBefore, endedBefore) = (harness.EncodersStarted, harness.EncodersEnded);
         Assert.True(harness.Transfer.TryEncodeFusedAlias(harness, source, sourceTexture,
             target, actualTexture, out var refusal), refusal);
+        // Every encoder the alias opened through the context also ended through it (the host counts them: one ended
+        // behind its back kept lazy write fences from being planted for the rest of the process).
+        Assert.Equal(harness.EncodersStarted - startedBefore, harness.EncodersEnded - endedBefore);
         harness.Submit();
         Assert.Equal(stagingBefore, harness.Tiler.StagingBytes);
         harness.Begin();
@@ -190,7 +194,7 @@ public sealed partial class MetalImageTransferTests
         Assert.Equal(ReadTexels(harness, source, sourceTexture), ReadTexels(harness, target, targetTexture));
     }
 
-    private static ImageDescription AliasDescription(GuestTileMode tile, uint width, uint height, uint bytes) =>
+    internal static ImageDescription AliasDescription(GuestTileMode tile, uint width, uint height, uint bytes) =>
         Color2D(bytes switch
         {
             4 => GuestPixelFormat.Bits8_8_8_8UNorm,

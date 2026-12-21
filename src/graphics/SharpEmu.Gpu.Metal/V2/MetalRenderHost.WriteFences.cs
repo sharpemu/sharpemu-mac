@@ -116,7 +116,8 @@ internal sealed partial class MetalRenderHost
         $" write_fence_reads={Interlocked.Exchange(ref _writeFenceReads, 0)}" +
         $" write_fence_render_skips={Interlocked.Exchange(ref _writeFenceRenderSkips, 0)}" +
         $" write_fence_deferred={Interlocked.Exchange(ref _writeFencesDeferred, 0)}" +
-        $" write_fence_dropped={Interlocked.Exchange(ref _writeFencesDropped, 0)}";
+        $" write_fence_dropped={Interlocked.Exchange(ref _writeFencesDropped, 0)}" +
+        $" context_encoder_imbalances={ContextEncoderImbalances}";
 
     // A read that had to wait for recorded work: its bytes are worth a fence next time.
     private void NoteObservedRead(ulong address, ulong size)

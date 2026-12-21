@@ -453,6 +453,10 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     private readonly Dictionary<string, long> _streamCommitReasons = new();
 
+    /// <summary>Stream commits by reason so far (tests).</summary>
+    internal string StreamCommitReasonSnapshot =>
+        string.Join(' ', _streamCommitReasons.OrderBy(pair => pair.Key).Select(pair => $"{pair.Key}={pair.Value}"));
+
     private void NoteStreamCommit(string reason)
     {
         ref var count = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
