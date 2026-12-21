@@ -121,6 +121,11 @@ public interface IConcurrentResolveHost
     // of refused for the effect (ParallelProgramPrefetch.ExactEffects). False keeps the blunt refusal.
     bool KernelFillWritesLogged => false;
 
+    // On the render thread, right after IsStillCurrent or IsStillCurrentAcrossDispatches accepted the assumptions: the host
+    // decided the take by a shortcut whose verify mode asks the prefetch to resolve the work again and compare
+    // (ParallelProgramPrefetch.VerifyTake). False on a host without such a shortcut.
+    bool TakeVerifies(object assumptions) => false;
+
     // On the render thread, for a dispatch's resolution that may have read guest memory before the dispatches ahead of
     // it ran: the answers hold, and none of the GPU writes those dispatches recorded covers what it read.
     bool IsStillCurrentAcrossDispatches(object assumptions) => IsStillCurrent(assumptions);

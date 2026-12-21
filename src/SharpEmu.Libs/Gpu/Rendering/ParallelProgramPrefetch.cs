@@ -835,7 +835,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
         // =verify keeps a taken look-ahead's assumptions to its comparison (VerifyLookahead): a difference whose answers
         // changed after the take is a race, not a hole.
-        var verifies = refusal == DrawLookaheadRefusal.Count && lookedAhead && LookaheadMode == DrawLookaheadMode.Verify;
+        // A take the host decided by a shortcut under that shortcut's verify (IConcurrentResolveHost.TakeVerifies) is resolved
+        // again and compared too, looked ahead or not.
+        var verifies = refusal == DrawLookaheadRefusal.Count &&
+            ((lookedAhead && LookaheadMode == DrawLookaheadMode.Verify) || TakeVerifies(job));
         if (!verifies)
         {
             ReleaseAssumptions(job);
@@ -870,17 +873,17 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             {
                 Interlocked.Increment(ref _collectLookaheadTaken);
             }
+        }
 
-            if (verifies)
+        if (verifies)
+        {
+            try
             {
-                try
-                {
-                    programs = VerifyLookahead(job, banks, in inputs);
-                }
-                finally
-                {
-                    ReleaseAssumptions(job);
-                }
+                programs = VerifyLookahead(job, banks, in inputs);
+            }
+            finally
+            {
+                ReleaseAssumptions(job);
             }
         }
 
@@ -1045,7 +1048,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             var stable = SharpEmu.Libs.Gpu.Pipelines.GraphicsProgramsComparer.Difference(resolved, again) is { } againDifference
                 ? "differs again: " + againDifference
                 : "same";
-            throw _fatal($"A draw's programs resolved ahead of the dispatches or collector calls before it differ from the worker's: {difference} " +
+            throw _fatal($"A draw's programs resolved ahead of {(job.ExecutedAtStart < job.FullGate ? "the dispatches or collector calls before it" : "it (a take a host shortcut decided)")} differ from the worker's: {difference} " +
                 $"(job {job.Index}, gate {job.Gate}, full gate {job.FullGate}, executed at start {job.ExecutedAtStart}, last collector call {job.LastCollectGate}). " +
                 $"differences=[{SharpEmu.Libs.Gpu.Pipelines.GraphicsProgramsComparer.Differences(job.Programs!, resolved)}] " +
                 $"ahead=[{SharpEmu.Libs.Gpu.Pipelines.GraphicsProgramsComparer.Describe(job.Programs!)}] " +
@@ -1112,7 +1115,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             Interlocked.Increment(ref _computeTakenOver);
         }
         // =verify keeps a taken job's assumptions to its comparison (VerifyCompute), as for a draw's look-ahead.
-        var verifies = refusal == ComputeRefusal.Count && LookaheadMode == DrawLookaheadMode.Verify;
+        var verifies = refusal == ComputeRefusal.Count && (LookaheadMode == DrawLookaheadMode.Verify || TakeVerifies(job));
         if (!verifies)
         {
             ReleaseAssumptions(job);
@@ -1438,6 +1441,9 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     private static extern int ProcessThreadInfo(int pid, int flavor, ulong argument, ref ulong buffer, int size);
 
     // The job is finished with: nothing reads its assumptions again.
+    // The host decided this job's take by a shortcut whose verify mode asks for a fresh resolution to compare.
+    private bool TakeVerifies(Job job) => job.Assumptions is { } assumptions && _concurrent.TakeVerifies(assumptions);
+
     private void ReleaseAssumptions(Job job)
     {
         if (job.Assumptions is { } assumptions)
