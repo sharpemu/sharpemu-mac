@@ -38,7 +38,123 @@ internal static class AcmReverbStats
     private static long _contended;
     private static long _evicted;
     private static long _oversize;
+    private static long _comparedBytes;
+    private static long _zeroTransformsSkipped;
+    private static long _sharedMixes;
+    private static readonly long[] SharedMixRefusals = new long[(int)SharedMixRefusal.Count];
+
+    /// <summary>Why a shared mix (one pass over a mono ring for every filter channel) was not taken.</summary>
+    internal enum SharedMixRefusal
+    {
+        /// <summary>A read or a check failed; the one-by-one mix repeats it in its own order and reports it.</summary>
+        Read,
+
+        /// <summary>A filter channel is not cached (held by another job, or over the budget).</summary>
+        Uncached,
+
+        /// <summary>Two channels share a filter entry that changed between their lookups.</summary>
+        FilterChanged,
+
+        /// <summary>A channel's output or tail write overlaps what a later channel reads.</summary>
+        Overlap,
+
+        Count,
+    }
+
+    /// <summary>
+    /// On this thread, always counted (for tests): transforms skipped as all-zero, shared mixes taken, shared mixes
+    /// refused.
+    /// </summary>
+    [ThreadStatic]
+    internal static (long ZeroTransforms, long SharedMixes, long SharedRefusals) ThreadCounts;
+
+    internal static void ZeroTransformSkipped()
+    {
+        ThreadCounts.ZeroTransforms++;
+        Count(ref _zeroTransformsSkipped);
+    }
+
+    internal static void SharedMixTaken()
+    {
+        ThreadCounts.SharedMixes++;
+        Count(ref _sharedMixes);
+    }
+
+    /// <summary>On this thread, the reason of the last shared mix refused (for tests).</summary>
+    [ThreadStatic]
+    internal static SharedMixRefusal LastSharedMixRefusal;
+
+    internal static void SharedMixRefused(SharedMixRefusal reason)
+    {
+        ThreadCounts.SharedRefusals++;
+        LastSharedMixRefusal = reason;
+        Count(ref SharedMixRefusals[(int)reason]);
+    }
+
+
+    private static readonly long[] PhaseTicks = new long[(int)Phase.Count];
     private static readonly ConcurrentThreadSet Threads = new();
+
+    /// <summary>Where a job's wall time goes, for the per-phase split of <c>acm.reverb_stats</c>.</summary>
+    internal enum Phase
+    {
+        /// <summary>Cache lookups of rings and filters: compares, reads and widening of what changed.</summary>
+        Lookup,
+
+        /// <summary>The multiply-accumulate over partitions (and the zero-partition skip checks).</summary>
+        Mix,
+
+        /// <summary>Forward and inverse FFTs.</summary>
+        Fft,
+
+        /// <summary>Format conversions: the newest partition written as halves and widened, uncached widening.</summary>
+        Convert,
+
+        /// <summary>Descriptor reads, guest reads and writes of blocks and tails, scaling and overlap.</summary>
+        Other,
+
+        Count,
+    }
+
+    /// <summary>A timestamp to start a phase at, or 0 when the stats are off.</summary>
+    internal static long Mark() => Enabled ? Stopwatch.GetTimestamp() : 0;
+
+    /// <summary>Adds the time since <paramref name="mark"/> to a phase and moves the mark to now.</summary>
+    internal static void Lap(Phase phase, ref long mark)
+    {
+        if (!Enabled)
+        {
+            return;
+        }
+
+        var now = Stopwatch.GetTimestamp();
+        Interlocked.Add(ref PhaseTicks[(int)phase], now - mark);
+        mark = now;
+    }
+
+    /// <summary>Partitions mixed and skipped as zero since the last call (for benches); resets them.</summary>
+    internal static (long Mixed, long SkippedZero) TakePartitionCounts() =>
+        (Interlocked.Exchange(ref _partitionsMixed, 0), Interlocked.Exchange(ref _partitionsSkippedZero, 0));
+
+    internal static void Compared(int bytes)
+    {
+        if (Enabled)
+        {
+            Interlocked.Add(ref _comparedBytes, bytes);
+        }
+    }
+
+    /// <summary>Milliseconds spent in each phase since the last call (for benches), and the guest bytes compared.</summary>
+    internal static (double[] PhaseMilliseconds, long ComparedBytes) TakePhases()
+    {
+        var milliseconds = new double[(int)Phase.Count];
+        for (var phase = 0; phase < milliseconds.Length; phase++)
+        {
+            milliseconds[phase] = Interlocked.Exchange(ref PhaseTicks[phase], 0) * 1000.0 / Stopwatch.Frequency;
+        }
+
+        return (milliseconds, Interlocked.Exchange(ref _comparedBytes, 0));
+    }
 
     /// <summary>
     /// The calling thread's CPU time (user plus system) in nanoseconds, at microsecond resolution, or 0 off macOS.
@@ -128,6 +244,9 @@ internal static class AcmReverbStats
         var calls = Math.Max(1, fast + reference);
         var wallMs = Interlocked.Exchange(ref _wallTicks, 0) * 1000.0 / Stopwatch.Frequency;
         var cpuMs = Interlocked.Exchange(ref _cpuNanoseconds, 0) / 1e6;
+        var (phases, compared) = TakePhases();
+        var split = string.Join(' ', Enumerable.Range(0, (int)Phase.Count)
+            .Select(phase => $"{((Phase)phase).ToString().ToLowerInvariant()}={phases[phase] / calls:F3}"));
         Console.Error.WriteLine(
             $"[LOADER][INFO] acm.reverb_stats window={seconds:F1}s calls={fast + reference} fast={fast} " +
             $"reference={reference} rate={(fast + reference) / seconds:F0}/s wall_ms_per_call={wallMs / calls:F3} " +
@@ -140,7 +259,14 @@ internal static class AcmReverbStats
             $"silent_inputs={Interlocked.Exchange(ref _silentInputs, 0)} contended={Interlocked.Exchange(ref _contended, 0)} " +
             $"evicted={Interlocked.Exchange(ref _evicted, 0)} oversize={Interlocked.Exchange(ref _oversize, 0)} " +
             $"cache_entries={AcmSpectrumCache.Shared.Count} cache_mb={AcmSpectrumCache.Shared.Bytes / 1048576.0:F1} " +
-            $"cache_peak_mb={AcmSpectrumCache.Shared.PeakBytes / 1048576.0:F1} mxcsr={Mxcsr()}");
+            $"cache_peak_mb={AcmSpectrumCache.Shared.PeakBytes / 1048576.0:F1} mxcsr={Mxcsr()} " +
+            $"phase_ms_per_call: {split} untimed={(wallMs - phases.Sum()) / calls:F3} " +
+            $"compared_kb_per_call={compared / 1024.0 / calls:F0} " +
+            $"zero_transforms_skipped={Interlocked.Exchange(ref _zeroTransformsSkipped, 0)} " +
+            $"shared_mix={Interlocked.Exchange(ref _sharedMixes, 0)} shared_mix_refused=" +
+            string.Join(',', Enumerable.Range(0, (int)SharedMixRefusal.Count).Select(reason =>
+                $"{((SharedMixRefusal)reason).ToString().ToLowerInvariant()}:" +
+                $"{Interlocked.Exchange(ref SharedMixRefusals[reason], 0)}")));
     }
 
     // The control register this guest worker runs the job under (x86-64 fenv_t: x87 control and status words, then

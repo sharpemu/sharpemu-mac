@@ -196,6 +196,7 @@ internal sealed class AcmSpectrumCache
         hit = false;
         if (entry.Valid && partitionBytes.SequenceEqual(entry.PartitionBytes))
         {
+            AcmReverbStats.Compared(entry.Raw.Length);
             if (memory.TryCompare(entry.Key.Address, entry.Raw, out var equal) && equal)
             {
                 hit = true;
@@ -232,6 +233,7 @@ internal sealed class AcmSpectrumCache
             var offset = first * partitionBytes;
             var raw = entry.Raw.AsSpan(offset, run * partitionBytes);
             var address = entry.Key.Address + (ulong)offset;
+            AcmReverbStats.Compared(raw.Length);
             if (!memory.TryCompare(address, raw, out var equal) || !equal)
             {
                 hit = false;
