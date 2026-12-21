@@ -2779,7 +2779,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                         return false;
                     }
 
-                    if (!bytes[..count].SequenceEqual(expected.Slice(compared, count)))
+                    if (!GuestBytesCompare.Equal(bytes[..count], expected.Slice(compared, count)))
                     {
                         return true;
                     }
@@ -2819,7 +2819,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                 return false;
             }
 
-            equal = new ReadOnlySpan<byte>(srcPtr, expected.Length).SequenceEqual(expected);
+            equal = GuestBytesCompare.Equal(new ReadOnlySpan<byte>(srcPtr, expected.Length), expected);
             return true;
         }
         finally
