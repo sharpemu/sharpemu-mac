@@ -429,6 +429,26 @@ public static unsafe class DsTrace
         }
     }
 
+    private static string? _processSuffix;
+
+    /// <summary>
+    /// Starts the sink in a second process of the same run (the GPU host of the two-process split).
+    /// That process inherits the guest's environment, so without its own name it would resolve the
+    /// same output path and truncate the guest's file. The file gets <paramref name="suffix"/> before
+    /// its extension (dstrace.log becomes dstrace-gpu.log); both processes stamp records with the same
+    /// host clock, so the two files merge on one time line.
+    /// </summary>
+    public static void StartAsSecondaryProcess(string suffix)
+    {
+        if (!On)
+        {
+            return;
+        }
+
+        _processSuffix = suffix;
+        Start();
+    }
+
     /// <summary>Drains, writes the END line, flushes and closes (idempotent, 3 s budget).</summary>
     public static void Shutdown()
     {
@@ -454,6 +474,15 @@ public static unsafe class DsTrace
     internal static bool Closed => _closed;
 
     private static string ResolveOutputPath()
+    {
+        var path = ResolveBaseOutputPath();
+        return _processSuffix is null
+            ? path
+            : Path.Combine(Path.GetDirectoryName(path)!,
+                Path.GetFileNameWithoutExtension(path) + "-" + _processSuffix + Path.GetExtension(path));
+    }
+
+    private static string ResolveBaseOutputPath()
     {
         var explicitPath = Env("SHARPEMU_DSTRACE_OUT");
         if (!string.IsNullOrWhiteSpace(explicitPath))
