@@ -2105,6 +2105,30 @@ internal sealed partial class MetalRenderHost
     // the masks over as dynamic state, so the object is cached on the pair.
     private nint GetDepthStencilState(MetalPipelineEntry entry, in DynamicDrawState state)
     {
+        if (!DepthStencilMemo)
+        {
+            return LookUpDepthStencilState(entry, in state);
+        }
+
+        // Consecutive draws mostly keep the pipeline and the depth/stencil fields: the previous answer stands when every
+        // input of MixDepthStencilKey is the same (DepthStencilMemoFields is a superset of the key's dynamic inputs).
+        var fields = DepthStencilMemoFields.Of(in state);
+        if (ReferenceEquals(entry, _dsMemoEntry) && fields == _dsMemoFields)
+        {
+            _depthStencilMemoHits++;
+            return _dsMemoState;
+        }
+
+        _depthStencilMemoMisses++;
+        var found = LookUpDepthStencilState(entry, in state);
+        _dsMemoEntry = entry;
+        _dsMemoFields = fields;
+        _dsMemoState = found;
+        return found;
+    }
+
+    private nint LookUpDepthStencilState(MetalPipelineEntry entry, in DynamicDrawState state)
+    {
         var parameters = entry.StaticParameters;
         var stencilEnabled = state.StencilTestEnabled && entry.HasStencil && parameters is not null &&
             !MetalV2Diagnostics.IgnoreStencilTest;
@@ -2281,6 +2305,15 @@ internal sealed partial class MetalRenderHost
     // The depth/stencil state a draw with this pipeline state and dynamic state gets (tests).
     internal nint DepthStencilStateForTest(bool hasDepth, bool hasStencil, PipelineStaticParameters parameters, in DynamicDrawState state) =>
         GetDepthStencilState(new MetalPipelineEntry { HasDepth = hasDepth, HasStencil = hasStencil, StaticParameters = parameters }, in state);
+
+    // One pipeline entry's depth/stencil state through the draw path (with SHARPEMU_METAL_DEPTH_STENCIL_MEMO) and through
+    // the keyed lookup alone (tests).
+    internal (Func<DynamicDrawState, nint> Draw, Func<DynamicDrawState, nint> Lookup) DepthStencilPathsForTest(
+        bool hasDepth, bool hasStencil, PipelineStaticParameters parameters)
+    {
+        var entry = new MetalPipelineEntry { HasDepth = hasDepth, HasStencil = hasStencil, StaticParameters = parameters };
+        return (state => GetDepthStencilState(entry, in state), state => LookUpDepthStencilState(entry, in state));
+    }
 
     private static readonly bool DynamicStencilOperations =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DYNAMIC_STENCIL_OPS") != "0";
@@ -2772,12 +2805,14 @@ internal sealed partial class MetalRenderHost
         }
 
         _pipelineEntries.Clear();
+        ForgetUnionJoinMemo();
         foreach (var state in _depthStencilStates.Values)
         {
             MetalNative.SendVoid(state, SelRelease);
         }
 
         _depthStencilStates.Clear();
+        ForgetDepthStencilMemo();
         foreach (var module in _modules)
         {
             try

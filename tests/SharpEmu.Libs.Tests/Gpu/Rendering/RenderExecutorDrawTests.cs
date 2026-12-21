@@ -518,6 +518,110 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Equal(2, GraphicsResolutions());
     }
 
+    private int Recorded() => _host.Calls.Count(c => c == "pending");
+
+    // A program the host ran as a mesh pipeline is learned at the half-way question; its next indirect draw asks the host
+    // before resolving anything and, with no GPU write pending on the counts, reads them and draws once: one resolution,
+    // one record (no skipped half-built record first), the same draw (RenderExecutor.MeshIndirectEarly).
+    [Fact]
+    public void ALearnedMeshProgramReadsItsCountsBeforeResolvingAndDrawsOnce()
+    {
+        _host.IndirectDrawArgumentsTaken = false;
+        _host.MeshIndirectDrawArgumentsTaken = false;
+        WriteIndirectArguments(6, 2, 4, 3, 1);
+        _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+        var banks = Banks();
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+        _executor.DrawIndexed(7, banks, arguments);
+        Assert.Equal(2, Recorded());
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("takes_mesh_indirect", StringComparison.Ordinal));
+        var firstDraw = _host.Calls.Where(c => c.StartsWith("draw_indexed ", StringComparison.Ordinal)).ToArray();
+        var resolutions = GraphicsResolutions();
+
+        _host.Calls.Clear();
+        _executor.DrawIndexed(8, banks, arguments);
+
+        Assert.Equal(1, Recorded());
+        Assert.Equal(resolutions + 1, GraphicsResolutions());
+        Assert.Contains(_host.Calls, c => c.StartsWith("takes_mesh_indirect", StringComparison.Ordinal));
+        Assert.Equal(firstDraw, _host.Calls.Where(c => c.StartsWith("draw_indexed ", StringComparison.Ordinal)).ToArray());
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("draw_indexed_indirect", StringComparison.Ordinal));
+    }
+
+    // GPU work still writes the counts: the learned program's draw takes the half-way path, which hands them to the GPU.
+    [Fact]
+    public void ALearnedMeshProgramWhoseCountsTheGpuStillWritesTakesTheHalfWayPath()
+    {
+        _host.IndirectDrawArgumentsTaken = false;
+        WriteIndirectArguments(6, 2, 4, 3, 1);
+        _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+        var banks = Banks();
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+        _executor.DrawIndexed(7, banks, arguments);
+
+        _host.Calls.Clear();
+        _host.IndirectDrawArgumentsTaken = true;
+        _host.MeshIndirectDrawArgumentsTaken = true;
+        _executor.DrawIndexed(8, banks, arguments);
+
+        Assert.Contains(_host.Calls, c => c.StartsWith("takes_mesh_indirect", StringComparison.Ordinal));
+        Assert.Contains(_host.Calls, c => c.StartsWith("draw_indexed_indirect", StringComparison.Ordinal));
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("draw_indexed ", StringComparison.Ordinal));
+    }
+
+    // A learned address whose program is no longer run as a mesh pipeline: the early read draws the exact counts (no GPU
+    // write was pending), the address is forgotten, and the next draw hands its counts to the GPU again.
+    [Fact]
+    public void ALearnedAddressWhoseProgramIsNotAMeshPipelineIsForgotten()
+    {
+        _host.IndirectDrawArgumentsTaken = false;
+        _host.MeshIndirectDrawArgumentsTaken = false;
+        WriteIndirectArguments(6, 2, 4, 3, 1);
+        _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+        var banks = Banks();
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+        _executor.DrawIndexed(7, banks, arguments);
+        Assert.True(_executor.HasLearnedMeshIndirectProgram(banks.Shader.Vertex.ExportAddress));
+
+        _host.IndirectDrawArgumentsTaken = true;
+        _host.Calls.Clear();
+        _executor.DrawIndexed(8, banks, arguments);
+        Assert.Contains(_host.Calls, c => c.StartsWith("draw_indexed 6 2 ", StringComparison.Ordinal));
+        Assert.False(_executor.HasLearnedMeshIndirectProgram(banks.Shader.Vertex.ExportAddress));
+
+        _host.Calls.Clear();
+        _executor.DrawIndexed(9, banks, arguments);
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("takes_mesh_indirect", StringComparison.Ordinal));
+        Assert.Contains(_host.Calls, c => c.StartsWith("draw_indexed_indirect", StringComparison.Ordinal));
+    }
+
+    // SHARPEMU_MESH_INDIRECT_EARLY=0: nothing is learned and every such draw takes the half-way path, as before.
+    [Fact]
+    public void WithTheEarlyMeshSwitchOffEveryDrawTakesTheHalfWayPath()
+    {
+        var saved = RenderExecutor.EarlyMeshIndirectCounts;
+        RenderExecutor.EarlyMeshIndirectCounts = false;
+        try
+        {
+            _host.IndirectDrawArgumentsTaken = false;
+            _host.MeshIndirectDrawArgumentsTaken = false;
+            WriteIndirectArguments(6, 2, 4, 3, 1);
+            _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+            var banks = Banks();
+            var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+            _executor.DrawIndexed(7, banks, arguments);
+            _host.Calls.Clear();
+            _executor.DrawIndexed(8, banks, arguments);
+
+            Assert.Equal(2, Recorded());
+            Assert.DoesNotContain(_host.Calls, c => c.StartsWith("takes_mesh_indirect", StringComparison.Ordinal));
+        }
+        finally
+        {
+            RenderExecutor.EarlyMeshIndirectCounts = saved;
+        }
+    }
+
     // SHARPEMU_CARRY_DRAW_PROGRAMS=0: the re-entered draw resolves its programs again, as before the carry.
     [Fact]
     public void WithTheCarrySwitchedOffTheReenteredDrawResolvesAgain()

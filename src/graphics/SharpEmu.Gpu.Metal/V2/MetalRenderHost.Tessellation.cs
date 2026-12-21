@@ -163,6 +163,7 @@ internal sealed partial class MetalRenderHost
         var launch = stackalloc uint[2] { patchCount, 0 };
         MetalV2Native.SendSetBytes(
             _renderEncoder, SelSetVertexBytes, (nint)launch, 2 * sizeof(uint), Gen5TessellationLaunch.DomainLaunchBufferIndex);
+        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5TessellationLaunch.DomainLaunchBufferIndex);
         // A vertex-buffer slot another pipeline may use; forget it.
         _boundVertexBuffers[Gen5TessellationLaunch.DomainLaunchBufferIndex - VertexBufferSlotBase] = -1;
         var passes = FacePassCount(entry);

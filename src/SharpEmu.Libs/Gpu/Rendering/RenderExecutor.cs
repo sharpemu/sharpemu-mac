@@ -138,6 +138,11 @@ public sealed partial class RenderExecutor
                     DrawIndexedWithCpuArguments(submitId, banks, in arguments, vertexOrder);
                     return;
                 }
+
+                if (TryDrawLearnedMeshIndirect(submitId, banks, in arguments))
+                {
+                    return;
+                }
             }
 
             DrawIndexedCore(submitId, banks, in arguments);
@@ -565,9 +570,13 @@ public sealed partial class RenderExecutor
             return;
         }
 
+        if (originalIndirectIndexedDraw is { } earlyIndirect && _earlyMeshCheckPending)
+        {
+            CheckLearnedMeshIndirect(banks, in state, in earlyIndirect);
+        }
+
         if (arguments.IndirectArgumentsAddress != 0 &&
-            (!_host.TakesIndirectDrawArguments(
-                    state.Programs.Vertex, arguments.IndirectArgumentsAddress, IndexedIndirectArgumentsSize) ||
+            (!TakesIndexedIndirectArguments(banks, in state, in arguments) ||
                 (IsRectangleList(banks.UserConfig.PrimitiveType) &&
                     !_host.TakesIndirectIndexedRectangleListArguments(
                         state.Programs.VertexInput,

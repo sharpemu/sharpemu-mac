@@ -482,6 +482,15 @@ internal sealed class RecordingRenderHost : IRenderHost
         return IndirectDrawArgumentsTaken;
     }
 
+    /// <summary>What a mesh-pipeline host answers before the program is resolved (RenderExecutor.EarlyMeshIndirectCounts).</summary>
+    public bool MeshIndirectDrawArgumentsTaken { get; set; } = true;
+
+    public bool TakesMeshIndirectDrawArguments(ulong argumentsAddress, ulong argumentsSize)
+    {
+        Calls.Add($"takes_mesh_indirect {argumentsAddress:X} {argumentsSize}");
+        return MeshIndirectDrawArgumentsTaken;
+    }
+
     /// <summary>Set to false for a backend that draws a rectangle list as patches.</summary>
     public bool TakesIndirectRectangleListArguments { get; set; } = true;
 
