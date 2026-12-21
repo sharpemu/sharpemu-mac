@@ -65,6 +65,16 @@ internal static partial class CorpusCommand
         try
         {
             var record = ShaderCorpus.Load(file);
+
+            // SHARPEMU_CORPUS_MANUAL_INTERP=1: a pixel record taken on the mesh path (its per-vertex values from the
+            // primitives) is translated with host interpolants instead, as the hybrid path would now pair it, so a
+            // plan the analysis newly finds is translated and compiled before a game reaches it.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_MANUAL_INTERP") == "1" &&
+                record.Options is { PerVertexInputsFromPrimitive: true } meshOptions)
+            {
+                meshOptions.PerVertexInputsFromPrimitive = false;
+                meshOptions.ManualInterpolation = true;
+            }
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))
             {
                 return false;
@@ -96,6 +106,22 @@ internal static partial class CorpusCommand
                     trackWholeWave: true, nestedMasks: Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0");
                 Console.WriteLine($"lane observation {Path.GetFileNameWithoutExtension(file)[8..24]}: plan={(lanePlan is null ? "null" : lanePlan.WriteCount.ToString())}");
                 Console.WriteLine($"observation {Path.GetFileNameWithoutExtension(file)[8..24]}: plan={(plan is null ? "null" : plan.WriteCount.ToString())} undescribed=[{string.Join(",", undescribed)}]");
+            }
+
+            // SHARPEMU_CORPUS_INTERP=1: the manual-interpolation plan of each pixel record that reads per-vertex
+            // values (Gen5ManualInterpolation, as ShaderPipelineCache.ResolvePerVertexInputs decides it), or the reason
+            // it has none, for finding which programs fall back to the mesh or flat path and why.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_INTERP") == "1" && request.Stage == SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel)
+            {
+                var controls = request.PixelInputCntl?.ToArray() ?? [];
+                var interpolation = SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(
+                    request.Program, controls, request.PixelCustomInterpolationMask, request.PixelInputAddress, out var interpReason);
+                if (interpReason != "no per-vertex input")
+                {
+                    Console.WriteLine($"interp {Path.GetFileNameWithoutExtension(file)}: " +
+                        $"{(interpolation is null ? "refused" : "plan")} custom=0x{request.PixelCustomInterpolationMask:X} " +
+                        $"addr=0x{request.PixelInputAddress:X} interpolants={interpolation?.Interpolants.Count ?? 0} reason={interpReason}");
+                }
             }
 
             // SHARPEMU_CORPUS_MSL_OUT=<dir>: each record's translated MSL, for reading a program's code.
