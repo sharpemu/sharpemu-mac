@@ -169,6 +169,7 @@ internal sealed partial class MetalRenderHost :
         _labelBaselineReader = memory.TryRead;
         _backing = backing;
         _relay = relay;
+        InitializeLive();
         PerVertexPixelInputsSupported = SupportsApple10Features(device);
         DepthBoundsTestSupported = SupportsApple10Features(device);
         PixelSubgroupArithmetic = PixelSubgroupArithmeticRequested && GraphicsSubgroupOperationsEnabled &&
@@ -3192,6 +3193,10 @@ internal sealed partial class MetalRenderHost :
         var partial = Interlocked.Exchange(ref _partialWaits, 0);
         var waitTicks = Interlocked.Exchange(ref _gpuWaitTicks, 0);
         var idleTicks = Interlocked.Exchange(ref _idleTicks, 0);
+        if (SharpEmu.HLE.Diagnostics.LiveAb.Enabled)
+        {
+            NoteLiveCounters(draws, idleTicks, gpuBusyMs);
+        }
         var pipelines = Interlocked.Exchange(ref _pipelineCreations, 0);
         var pipelineMs = Interlocked.Exchange(ref _pipelineTicks, 0) * 1000.0 /
             System.Diagnostics.Stopwatch.Frequency;
@@ -3221,6 +3226,7 @@ internal sealed partial class MetalRenderHost :
             (SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.DcbHashEnabled
                 ? $"dcbhash_checks={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashChecks} dcbhash_mismatches={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashMismatches} "
                 : string.Empty) +
+            SharpEmu.HLE.Diagnostics.DiagDelay.FormatCounters(_delayReport) +
             $"draws={draws} passes={passes} mixed_depth_passes={TakeMixedDepthPasses()} flushes={flushes} flush_by=[{flushBy}] flush_deferred={TakeDeferredStreamFlushes()} stream_by=[{TakeStreamCommitReasons()}] slice_flushes_uncounted={TakeSliceFlushesNotCounted()} empty_slice_flushes={Interlocked.Exchange(ref _emptySliceFlushes, 0)} label_events={FormatLabelEventCounts()} " +
             // Page-guard write watches held, and the most one page reached (the guard fails past 127).
             $"page_watches={pageWatches} page_watch_peak={pageWatchPeak} " +

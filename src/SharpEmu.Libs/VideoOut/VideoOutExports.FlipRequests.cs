@@ -236,6 +236,11 @@ public static partial class VideoOutExports
 
         requestId = request.RequestId;
         _frameTimes?.Record();
+        if (SharpEmu.HLE.Diagnostics.LiveAb.Enabled)
+        {
+            SharpEmu.HLE.Diagnostics.LiveAb.GuestFrame();
+        }
+
         // The CPU export and GPU capture can process the same request; count its acceptance once.
         PerfOverlay.RecordSubmit();
         ReportFrameRate(presented: false);

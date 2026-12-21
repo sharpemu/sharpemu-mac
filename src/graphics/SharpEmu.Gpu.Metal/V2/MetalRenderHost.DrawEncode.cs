@@ -15,16 +15,13 @@ internal sealed partial class MetalRenderHost
 
     // SHARPEMU_METAL_BUFFER_OFFSET_REBIND=0: a slot whose buffer is already bound and only the offset moved is bound
     // again in full (-set*Buffer:offset:atIndex:) instead of with -set*BufferOffset:atIndex:.
-    internal bool BufferOffsetRebind { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_BUFFER_OFFSET_REBIND") != "0";
+    internal bool BufferOffsetRebind { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.BufferOffsetRebind.Value != 0;
 
     // SHARPEMU_METAL_RASTER_STATE_SHADOW=0: cull, winding, depth clip and fill are sent on every pipeline change.
-    internal bool RasterStateShadow { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_RASTER_STATE_SHADOW") != "0";
+    internal bool RasterStateShadow { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.RasterStateShadow.Value != 0;
 
     // SHARPEMU_METAL_DEPTH_STENCIL_MEMO=0: every draw hashes its depth/stencil key and looks the state object up.
-    internal bool DepthStencilMemo { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_DEPTH_STENCIL_MEMO") != "0";
+    internal bool DepthStencilMemo { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.DepthStencilMemo.Value != 0;
 
     private MetalEncodeVerify? _encodeVerify =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_ENCODE_VERIFY") == "1" ? new MetalEncodeVerify() : null;

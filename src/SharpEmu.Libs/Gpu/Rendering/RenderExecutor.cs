@@ -279,23 +279,8 @@ public sealed partial class RenderExecutor
         DrawIndexedCore(submitId, banks, in resolved, originalIndirectIndexedDraw: arguments);
     }
 
-    // SHARPEMU_DEBUG_DRAW_DELAY_US=<n>: spins n microseconds on the thread that executes each draw.
-    // A diagnostic only: how much the frame time grows with it says how much of the executing
-    // thread's time per draw is on the frame's critical path.
-    private static readonly long DebugDrawDelayTicks =
-        double.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DEBUG_DRAW_DELAY_US"),
-            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var delayUs) && delayUs > 0
-            ? (long)(delayUs * System.Diagnostics.Stopwatch.Frequency / 1_000_000)
-            : 0;
-
-    private static void SpinDebugDelay()
-    {
-        var until = System.Diagnostics.Stopwatch.GetTimestamp() + DebugDrawDelayTicks;
-        while (System.Diagnostics.Stopwatch.GetTimestamp() < until)
-        {
-            Thread.SpinWait(4);
-        }
-    }
+    // SHARPEMU_DIAG_DELAY=worker_draw:<us> (SHARPEMU_DEBUG_DRAW_DELAY_US=<us> is its alias): the delay probe spins that
+    // long on the thread that executes each draw (SharpEmu.HLE.Diagnostics.DiagDelay).
 
     // The draw the indirect arguments in guest memory describe.
     private bool TryReadCpuArguments(RegisterBanks banks, ulong submitId, in DrawIndexedArguments arguments, out DrawIndexedArguments resolved,
@@ -374,9 +359,9 @@ public sealed partial class RenderExecutor
     {
         if (MeshDrawTrace.Active) MeshDrawTrace.Write("selection", $"indexed=true count={arguments.IndexCount}");
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawExecutor);
-        if (DebugDrawDelayTicks > 0)
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.WorkerDraw)
         {
-            SpinDebugDelay();
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.WorkerDraw);
         }
 
         var record = _pool.RentDraw();
@@ -881,9 +866,9 @@ public sealed partial class RenderExecutor
         if (MeshDrawTrace.Active)
             MeshDrawTrace.Write("selection", $"count={arguments.VertexCount} instances={arguments.InstanceCount} firstVertex={arguments.FirstVertex} firstInstance={arguments.FirstInstance} primitive={banks.UserConfig.PrimitiveType} geometry=0x{banks.Shader.Vertex.GeometryAddress:X16} hull=0x{banks.Shader.Vertex.HullAddress:X16} local=0x{banks.Shader.Vertex.LocalAddress:X16}");
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawExecutor);
-        if (DebugDrawDelayTicks > 0)
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.WorkerDraw)
         {
-            SpinDebugDelay();
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.WorkerDraw);
         }
 
         var record = _pool.RentDraw();

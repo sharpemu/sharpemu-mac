@@ -19,7 +19,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// word that changes (no entry: another key), user data that changes (a hit with the new user data), and a texture
 /// the GPU writes (refused: images).
 /// </summary>
-public sealed class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+public sealed partial class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     private static readonly bool EngineReplayOff = Environment.GetEnvironmentVariable("SHARPEMU_DRAW_REPLAY") == "0";
 
@@ -289,9 +289,12 @@ public sealed class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBa
     }
 
     // The frame plan: what changes before each frame. Returns the target bytes after each frame and the counters.
-    private List<byte[]> RenderFrames(DrawRetain.RetainMode mode, out Dictionary<string, long> counters, out long served)
+    private List<byte[]> RenderFrames(DrawRetain.RetainMode mode, out Dictionary<string, long> counters, out long served,
+        int liveAt = -1, DrawRetain.RetainMode liveTo = DrawRetain.RetainMode.Off)
     {
         using var retain = new RetainMode(mode);
+        // A live change (DrawRetainSceneTests.Live.cs) goes through the live switch, from the mode the run starts in.
+        using var live = liveAt >= 0 ? new LiveMode(mode) : null;
         using var rig = CreateRig()!;
         var tables = new ulong[2];
         for (var index = 0; index < tables.Length; index++)
@@ -334,8 +337,15 @@ public sealed class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBa
             () => world.Constant = 0.75f,
             () => { },
         ];
+        var frameIndex = 0;
         foreach (var change in plan)
         {
+            if (frameIndex++ == liveAt)
+            {
+                // The worker's frame boundary (the rig runs the worker on this thread): the commit LiveAb.WorkerFrame makes.
+                SharpEmu.HLE.Diagnostics.LiveSwitches.DrawRetain.SetNow((int)liveTo);
+            }
+
             change();
             Frame(world);
             images.Add(rig.ReadImage(target, Width, Width, 16));

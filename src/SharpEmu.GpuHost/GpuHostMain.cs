@@ -79,6 +79,15 @@ public static class GpuHostMain
         }
 
         MirrorConsoleToLogFile();
+        // The delay probe and live A/B: the same settings as the guest process, against its clock (LiveAb).
+        try
+        {
+            SharpEmu.HLE.Diagnostics.LiveAb.Start("gpuhost");
+        }
+        catch (InvalidOperationException)
+        {
+            return GpuProcessClient.ExitUsage;
+        }
 
         // The window title's CPU and memory cover the guest process as well as this one.
         PerfOverlay.SetGuestProcessId(parent);

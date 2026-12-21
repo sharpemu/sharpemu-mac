@@ -1064,6 +1064,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             return;
         }
 
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.WorkerItem)
+        {
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.WorkerItem);
+        }
+
         // A write still waits for the resolutions before it: they read the bytes as they were.
         if (!item.Ungated || item.RangeSize != 0)
         {
@@ -1239,6 +1244,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             while (!_stopping)
             {
                 _producerState = ProducerBusy;
+                if (SharpEmu.HLE.Diagnostics.DiagDelay.Pm4)
+                {
+                    SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.Pm4);
+                }
+
                 var result = _queue.ProcessOne();
                 switch (result)
                 {

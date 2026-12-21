@@ -34,6 +34,11 @@ public static partial class AgcExports
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
         }
 
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.GuestSubmit)
+        {
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.GuestSubmit);
+        }
+
         var profileEnabled = DcbSubmissionProfile.Enabled;
         // DSTRACE SUBMIT reuses the profile's tick locals; timed equals profileEnabled
         // whenever SHARPEMU_DSTRACE is unset.
@@ -381,6 +386,11 @@ public static partial class AgcExports
         if (HostSessionControl.IsShutdownRequested)
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
+        }
+
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.GuestSubmit)
+        {
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.GuestSubmit);
         }
 
         var addressArray = ctx[CpuRegister.Rdi];
