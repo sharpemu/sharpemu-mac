@@ -22,6 +22,24 @@ public static class AcmExports
     private static readonly bool FastReverb = !string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_ACM_FAST_REVERB"), "0", StringComparison.Ordinal);
 
+    // SHARPEMU_ACM_REVERB_CACHE=0 reads and widens every history ring and filter on each reverb call instead of
+    // keeping them widened between calls (AcmSpectrumCache); the output is the same either way.
+    private static readonly bool ReverbCache = !string.Equals(
+        Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_CACHE"), "0", StringComparison.Ordinal);
+
+    // SHARPEMU_ACM_REVERB_SHARED_MIX=0 mixes each filter channel on its own even when several read one cached history
+    // ring; with it on (the default) they are mixed in one pass that loads each history partition once.
+    // SHARPEMU_ACM_REVERB_ZERO_FFT=0 transforms every block, including blocks of +0 (silent input, or a channel that
+    // mixed nothing), whose transforms are +0 by construction. Output is bit-identical either way.
+    internal static readonly ReverbPaths DefaultReverbPaths = new(
+        SharedMix: !string.Equals(
+            Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_SHARED_MIX"), "0", StringComparison.Ordinal),
+        ZeroFft: !string.Equals(
+            Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_ZERO_FFT"), "0", StringComparison.Ordinal));
+
+    /// <summary>The optional exact shortcuts of the optimised reverb (each has an off-switch).</summary>
+    internal readonly record struct ReverbPaths(bool SharedMix, bool ZeroFft);
+
     private static readonly bool TraceEnabled = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_ACM"), "1", StringComparison.Ordinal);
 
@@ -206,11 +224,24 @@ public static class AcmExports
         ExportName = "sceAcm_ConvReverb_SharedInput",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceAcm")]
-    public static int AcmConvReverbSharedInput(CpuContext ctx) => ConvReverbSharedInput(ctx, FastReverb);
+    public static int AcmConvReverbSharedInput(CpuContext ctx) =>
+        ConvReverbSharedInput(ctx, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null);
 
     /// <summary>The export with the implementation chosen by the caller: the optimised job, or the reference.</summary>
-    internal static int ConvReverbSharedInput(CpuContext ctx, bool fast)
+    internal static int ConvReverbSharedInput(CpuContext ctx, bool fast) =>
+        ConvReverbSharedInput(ctx, fast, ReverbCache ? AcmSpectrumCache.Shared : null);
+
+    /// <summary>
+    /// The export with the implementation chosen by the caller: the optimised job with or without the spectrum cache,
+    /// or the reference.
+    /// </summary>
+    internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache) =>
+        ConvReverbSharedInput(ctx, fast, cache, DefaultReverbPaths);
+
+    internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache, ReverbPaths paths)
     {
+        var startTicks = AcmReverbStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        var startCpu = AcmReverbStats.Enabled ? AcmReverbStats.ThreadCpuNanoseconds() : 0;
         // rdi: batch info, rdx: input descriptor shared by every output, ecx: output count,
         // r8: impulse response descriptors, r9: output gains, stack arg 0: output descriptors.
         var inputAddress = ctx[CpuRegister.Rdx];
@@ -224,8 +255,14 @@ public static class AcmExports
         }
 
         var result = fast
-            ? RunConvReverbSharedInput(ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors)
+            ? RunConvReverbSharedInput(
+                ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors, cache, paths)
             : AcmConvReverbReference.Run(ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors);
+        if (AcmReverbStats.Enabled)
+        {
+            AcmReverbStats.Call(fast, startTicks, startCpu);
+        }
+
         return result != OrbisGen2Result.ORBIS_GEN2_OK
             ? ctx.SetReturn(result)
             : AdvanceBatchInfo(ctx, 1024);
@@ -271,7 +308,39 @@ public static class AcmExports
         uint outputCount,
         ulong impulseDescriptors,
         ulong gains,
-        ulong outputDescriptors)
+        ulong outputDescriptors,
+        AcmSpectrumCache? cache,
+        ReverbPaths paths)
+    {
+        var scratch = t_convScratch ??= new ConvolutionScratch();
+        try
+        {
+            return RunConvReverbSharedInput(
+                ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors, cache, paths, scratch);
+        }
+        finally
+        {
+            // Cache entries stay locked for the whole job: its spectra are read until the last output is written.
+            foreach (var entry in scratch.Held)
+            {
+                cache!.Release(entry);
+            }
+
+            scratch.Held.Clear();
+            Array.Clear(scratch.HistoryEntries);
+        }
+    }
+
+    private static OrbisGen2Result RunConvReverbSharedInput(
+        CpuContext ctx,
+        ulong inputAddress,
+        uint outputCount,
+        ulong impulseDescriptors,
+        ulong gains,
+        ulong outputDescriptors,
+        AcmSpectrumCache? cache,
+        ReverbPaths paths,
+        ConvolutionScratch scratch)
     {
         Span<byte> input = stackalloc byte[0x28];
         if (inputAddress == 0 || outputCount == 0 || impulseDescriptors == 0 || outputDescriptors == 0)
@@ -312,12 +381,18 @@ public static class AcmExports
         var newestBlock = (availableBlocks == 0 || currentBlock == 0 ? partitions : currentBlock) - 1;
         var validBlocks = Math.Min(availableBlocks + 1, partitions);
         // A long impulse response moves megabytes per block, so the job reuses its working buffers on each thread.
-        var scratch = t_convScratch ??= new ConvolutionScratch();
-        var histories = ConvolutionScratch.Fit(ref scratch.Histories, (int)channels * channelHistoryBytes);
+        var histories = cache is not null ? Array.Empty<byte>() : ConvolutionScratch.Fit(ref scratch.Histories, (int)channels * channelHistoryBytes);
+        var historyLayout = cache is not null
+            ? ConvolutionScratch.Layout(ref scratch.HistoryLayout, (int)partitions, spectrumBytes)
+            : default;
+        var mixedBlocks = cache is not null
+            ? MixedBlocks(ctx, outputCount, impulseDescriptors, validBlocks)
+            : (int)validBlocks;
         var block = ConvolutionScratch.Fit(ref scratch.Block, n).AsSpan(0, n);
         var real = ConvolutionScratch.Fit(ref scratch.Real, n).AsSpan(0, n);
         var imaginary = ConvolutionScratch.Fit(ref scratch.Imaginary, n).AsSpan(0, n);
 
+        var mark = AcmReverbStats.Mark();
         // Record this block's spectrum as the newest history partition of each input channel.
         for (var channel = 0u; channel < channels; channel++)
         {
@@ -335,7 +410,69 @@ public static class AcmExports
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
 
-            AcmConvolution.ForwardBlock(block, real, imaginary);
+            if (AcmReverbStats.Enabled && AcmConvolution.IsZero(block))
+            {
+                AcmReverbStats.SilentInput();
+            }
+
+            AcmReverbStats.Lap(AcmReverbStats.Phase.Other, ref mark);
+            if (paths.ZeroFft && AcmConvolution.IsPositiveZero(block) && AcmConvolution.ZeroTransformsToZero())
+            {
+                real.Clear();
+                imaginary.Clear();
+                AcmReverbStats.ZeroTransformSkipped();
+            }
+            else
+            {
+                AcmConvolution.ForwardBlock(block, real, imaginary);
+            }
+
+            AcmReverbStats.Lap(AcmReverbStats.Phase.Fft, ref mark);
+            var entry = cache is not null
+                ? cache.TryAcquire(
+                    AcmSpectrumCache.Kind.History, historyBase, channelHistoryBytes, format)
+                : null;
+            if (entry is not null && Array.IndexOf(scratch.HistoryEntries, entry, 0, (int)channel) >= 0)
+            {
+                // Two channels name the same ring: each must see the ring as it was before its own write, as the
+                // private copies do.
+                cache!.Release(entry);
+                entry = null;
+            }
+
+            if (entry is not null)
+            {
+                scratch.Held.Add(entry);
+                scratch.HistoryEntries[channel] = entry;
+                // Only the partitions some filter mixes are read, and not the newest, which this job writes.
+                if (!cache!.RefreshRing(
+                        ctx.Memory, entry, historyLayout, (int)((newestBlock + 1) % partitions), mixedBlocks - 1, out var hit))
+                {
+                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                }
+
+                AcmReverbStats.HistoryLookup(hit);
+                AcmReverbStats.Lap(AcmReverbStats.Phase.Lookup, ref mark);
+                var newestOffset = (int)newestBlock * spectrumBytes;
+                var newest = entry.Raw.AsSpan(newestOffset, spectrumBytes);
+                AcmConvolution.WriteBins(real, imaginary, format, newest);
+                entry.UpdatePartition((int)newestBlock, newestOffset);
+                AcmReverbStats.Lap(AcmReverbStats.Phase.Convert, ref mark);
+                if (!ctx.Memory.TryWrite(historyBase + (ulong)newestOffset, newest))
+                {
+                    // The next job's compare finds the guest bytes differ and reads them again.
+                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                }
+
+                continue;
+            }
+
+            if (histories.Length < (int)channels * channelHistoryBytes)
+            {
+                // This ring's cache entry is busy with another job: work on a private copy.
+                histories = ConvolutionScratch.Fit(ref scratch.Histories, (int)channels * channelHistoryBytes);
+            }
+
             var history = histories.AsSpan((int)channel * channelHistoryBytes, channelHistoryBytes);
             if (!ctx.Memory.TryRead(historyBase, history))
             {
@@ -352,7 +489,6 @@ public static class AcmExports
 
         Span<byte> impulse = stackalloc byte[0x20];
         Span<byte> output = stackalloc byte[0x18];
-        Span<byte> impulseEntry = stackalloc byte[0x10];
         Span<byte> gainBytes = stackalloc byte[sizeof(float)];
         var accumulator = ConvolutionScratch.Fit(ref scratch.Accumulator, n * 2).AsSpan(0, n * 2);
         var samples = ConvolutionScratch.Fit(ref scratch.Samples, n * 2).AsSpan(0, n * 2);
@@ -416,67 +552,74 @@ public static class AcmExports
                 .AsSpan(0, partitionsToMix);
             var sizeRecords = ConvolutionScratch.Fit(ref scratch.PartitionSizeRecords, partitionsToMix * sizeof(uint))
                 .AsSpan(0, partitionsToMix * sizeof(uint));
+            var job = new OutputJob(
+                impulseAddress, impulsePartitions, impulseChannels, impulseFormat, impulseEntries, tails, outputs,
+                outputChannels, partitionsToMix, gain);
+            if (paths.SharedMix && cache is not null && channels == 1 && outputChannels > 1 &&
+                scratch.HistoryEntries[0] is { } sharedRing)
+            {
+                var shared = TryMixSharedRing(
+                    ctx, cache, scratch, sharedRing, job, n, partitions, newestBlock, partitionGains, sizeRecords, paths,
+                    block, samples, tail, ref mark);
+                if (shared == SharedMixOutcome.Fault)
+                {
+                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                }
+
+                if (shared == SharedMixOutcome.Done)
+                {
+                    continue;
+                }
+            }
+
             for (var channel = 0u; channel < outputChannels; channel++)
             {
                 // A mono input or filter is shared across the other side's channels.
                 var inputChannel = channels == 1 ? 0u : channel;
-                var impulseChannel = impulseChannels == 1 ? 0u : channel;
-                if (!ctx.TryReadUInt64(impulseEntries + (impulseChannel * sizeof(ulong)), out var impulseEntryAddress) ||
-                    impulseEntryAddress == 0 ||
-                    !ctx.Memory.TryRead(impulseEntryAddress, impulseEntry) ||
-                    !ctx.TryReadUInt64(tails + (channel * sizeof(ulong)), out var tailAddress) ||
-                    !ctx.TryReadUInt64(outputs + (channel * sizeof(ulong)), out var outputBlock) ||
-                    tailAddress == 0 || outputBlock == 0 ||
-                    !ctx.Memory.TryRead(tailAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes(tail)))
+                var read = ReadChannel(
+                    ctx, cache, scratch, job, channel, n, partitionBytes, sizeRecords, tail, readUncached: true, ref mark,
+                    out var plan);
+                if (read != OrbisGen2Result.ORBIS_GEN2_OK)
                 {
-                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                    return read;
                 }
 
-                var impulseBase = BinaryPrimitives.ReadUInt64LittleEndian(impulseEntry);
-                var partitionSizes = BinaryPrimitives.ReadUInt64LittleEndian(impulseEntry[8..]);
-                if (impulseBase == 0 || (partitionSizes != 0 && !ctx.Memory.TryRead(partitionSizes, sizeRecords)))
-                {
-                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-                }
-
-                var filterByteCount = 0L;
-                for (var partition = 0; partition < partitionsToMix; partition++)
-                {
-                    partitionBytes[partition] = partitionSizes == 0
-                        ? n * impulseBinBytes
-                        : BinaryPrimitives.ReadUInt16LittleEndian(sizeRecords[(partition * sizeof(uint))..]);
-                    if (partitionBytes[partition] % impulseBinBytes != 0 ||
-                        partitionBytes[partition] > n * impulseBinBytes)
-                    {
-                        return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-                    }
-
-                    filterByteCount += partitionBytes[partition];
-                }
-
-                if (filterByteCount > Array.MaxLength)
-                {
-                    return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-                }
-
-                var filterBytes = ConvolutionScratch.Fit(ref scratch.Impulse, (int)filterByteCount)
-                    .AsSpan(0, (int)filterByteCount);
-                if (!ctx.Memory.TryRead(impulseBase, filterBytes))
-                {
-                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-                }
-
+                var impulseChannel = plan.ImpulseChannel;
+                var filterEntry = plan.FilterEntry;
+                ReadOnlySpan<byte> filterBytes = filterEntry is not null
+                    // The guest bytes, for a mix without a cached history; the planar mix reads the widened values.
+                    ? filterEntry.Raw
+                    : scratch.Impulse.AsSpan(0, plan.FilterByteCount);
+                var filterFormat = impulseFormat;
                 accumulator.Clear();
-                var history = histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
+                // Known to hold no -0 (it starts as +0 everywhere); null when a mix may have changed that.
+                bool? accumulatorHasNegativeZero = false;
+                // Whether anything was mixed: if not, the accumulator still holds +0 everywhere.
+                var mixedAny = false;
+                var historyEntry = scratch.HistoryEntries[inputChannel];
+                // Both spectra cached: mix the widened, split values. Otherwise the guest bytes (a cached ring's raw
+                // bytes hold every partition this job mixes, checked or written this call).
+                var planar = historyEntry is not null && filterEntry is not null;
+                var accumulatorReal = accumulator[..n];
+                var accumulatorImaginary = accumulator[n..];
+                var history = historyEntry is not null
+                    ? historyEntry.Raw.AsSpan()
+                    : histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
                 var historyFormat = format;
-                if (format == AcmConvolution.FormatHalf && (outputChannels > channels || outputCount > 1))
+                if (!planar && format == AcmConvolution.FormatHalf &&
+                    (outputChannels > channels || outputCount > 1))
                 {
                     // Several filters read this input channel's history: widen it to floats once (exactly) instead
                     // of converting every half again in each multiply-accumulate.
                     var wide = ConvolutionScratch.Fit(ref scratch.WideHistories, (int)channels * channelHistoryBytes / 2);
                     var wideHistory = MemoryMarshal.AsBytes(
                         wide.AsSpan((int)inputChannel * channelHistoryBytes / 2, channelHistoryBytes / 2));
-                    if ((widened & (1UL << (int)inputChannel)) == 0)
+                    if (historyEntry is not null)
+                    {
+                        // Contended filter beside a cached ring: widen from the ring's bytes, every time.
+                        AcmConvolution.HalfToSingle(history, MemoryMarshal.Cast<byte, float>(wideHistory));
+                    }
+                    else if ((widened & (1UL << (int)inputChannel)) == 0)
                     {
                         AcmConvolution.HalfToSingle(history, MemoryMarshal.Cast<byte, float>(wideHistory));
                         widened |= 1UL << (int)inputChannel;
@@ -486,27 +629,26 @@ public static class AcmExports
                     historyFormat = AcmConvolution.FormatFloat;
                 }
 
+                AcmReverbStats.Lap(AcmReverbStats.Phase.Convert, ref mark);
                 var historyBinBytes = AcmConvolution.BinBytes(historyFormat);
                 var historySpectrumBytes = n * historyBinBytes;
+                var filterBinBytes = AcmConvolution.BinBytes(filterFormat);
                 var filterOffset = 0;
                 for (var partition = 0; partition < partitionsToMix; partition++)
                 {
-                    var filter = filterBytes.Slice(filterOffset, partitionBytes[partition]);
+                    // In guest bytes: bins * impulseBinBytes. The cached filter holds the same bins as singles.
+                    var bins = partitionBytes[partition] / impulseBinBytes;
+                    var filter = filterBytes.Slice(filterOffset, bins * filterBinBytes);
                     filterOffset += filter.Length;
                     var partitionGain = partitionGains[partition];
-                    if (!float.IsFinite(partitionGain) ||
-                        (partitionGain != 0 && !AcmConvolution.IsFiniteSpectrum(filter, impulseFormat)))
+                    var finite = filterEntry is not null
+                        ? filterEntry.Finite[partition]
+                        : partitionGain == 0 || AcmConvolution.IsFiniteSpectrum(filter, impulseFormat);
+                    if (!float.IsFinite(partitionGain) || (partitionGain != 0 && !finite))
                     {
                         // Keep the valid prefix of the filter. Data beyond a malformed partition cannot be
                         // trusted, and a NaN in the accumulator would also persist in the next block's tail.
-                        if (ClaimInvalidSpectrumReport())
-                        {
-                            Console.Error.WriteLine(
-                                $"[LOADER][WARN] ACM reverb filter 0x{impulseAddress:X16}, channel {impulseChannel}, " +
-                                $"partition {partition + 1}/{impulsePartitions} has a non-finite gain or coefficients. " +
-                                "Using the preceding partitions.");
-                        }
-
+                        ReportInvalidSpectrum(job, impulseChannel, partition);
                         break;
                     }
 
@@ -515,33 +657,574 @@ public static class AcmExports
                         continue;
                     }
 
-                    var bins = filter.Length / impulseBinBytes;
                     var slot = (int)((newestBlock + (uint)partition) % partitions);
+                    if (planar)
+                    {
+                        if (historyEntry!.Zero[slot] &&
+                            CanSkipZeroHistory(partitionGain, filterEntry!.MaxMagnitude[partition], accumulator,
+                                ref accumulatorHasNegativeZero))
+                        {
+                            cache!.CountZeroPartitionSkipped();
+                            continue;
+                        }
+
+                        AcmConvolution.MultiplyAccumulatePlanar(
+                            historyEntry.Real(slot, bins),
+                            historyEntry.Imaginary(slot, bins),
+                            filterEntry!.Real(partition, bins),
+                            filterEntry.Imaginary(partition, bins),
+                            partitionGain,
+                            accumulatorReal[..bins],
+                            accumulatorImaginary[..bins]);
+                        accumulatorHasNegativeZero = null;
+                        mixedAny = true;
+                        AcmReverbStats.Mixed();
+                        continue;
+                    }
+
                     AcmConvolution.MultiplyAccumulate(
                         history.Slice(slot * historySpectrumBytes, bins * historyBinBytes),
                         historyFormat,
                         filter,
-                        impulseFormat,
+                        filterFormat,
                         partitionGain,
                         accumulator[..(bins * 2)]);
+                    accumulatorHasNegativeZero = null;
+                    mixedAny = true;
+                    AcmReverbStats.Mixed();
                 }
 
-                AcmConvolution.InverseBlock(accumulator, samples);
+                AcmReverbStats.Lap(AcmReverbStats.Phase.Mix, ref mark);
+                if (!mixedAny && paths.ZeroFft && AcmConvolution.ZeroTransformsToZero())
+                {
+                    samples.Clear();
+                    AcmReverbStats.ZeroTransformSkipped();
+                }
+                else if (planar)
+                {
+                    AcmConvolution.InverseBlockPlanar(accumulatorReal, accumulatorImaginary, samples);
+                }
+                else
+                {
+                    AcmConvolution.InverseBlock(accumulator, samples);
+                }
+
+                AcmReverbStats.Lap(AcmReverbStats.Phase.Fft, ref mark);
                 ScaleAndOverlap(gain, samples, block, tail);
 
-                if (!ctx.Memory.TryWrite(outputBlock, System.Runtime.InteropServices.MemoryMarshal.AsBytes(block)) ||
-                    !ctx.Memory.TryWrite(tailAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes(tail)))
+                if (!ctx.Memory.TryWrite(plan.OutputBlock, MemoryMarshal.AsBytes(block)) ||
+                    !ctx.Memory.TryWrite(plan.TailAddress, MemoryMarshal.AsBytes(tail)))
                 {
                     return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
                 }
             }
         }
 
+        AcmReverbStats.Lap(AcmReverbStats.Phase.Other, ref mark);
         BinaryPrimitives.WriteUInt32LittleEndian(input[0x10..], newestBlock);
         BinaryPrimitives.WriteUInt32LittleEndian(input[0x14..], validBlocks);
         return ctx.Memory.TryWrite(inputAddress + 0x10, input[0x10..0x18])
             ? OrbisGen2Result.ORBIS_GEN2_OK
             : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+    }
+
+    /// <summary>One output of a reverb job: its impulse (filter) descriptor and its output descriptor, decoded.</summary>
+    private readonly record struct OutputJob(
+        ulong ImpulseAddress,
+        uint ImpulsePartitions,
+        uint ImpulseChannels,
+        uint ImpulseFormat,
+        ulong ImpulseEntries,
+        ulong Tails,
+        ulong Outputs,
+        uint OutputChannels,
+        int PartitionsToMix,
+        float Gain);
+
+    /// <summary>What <see cref="ReadChannel"/> read for one output channel.</summary>
+    private struct ChannelPlan
+    {
+        public uint ImpulseChannel;
+        public ulong ImpulseEntryAddress;
+        public ulong TailAddress;
+        public ulong OutputBlock;
+        public ulong ImpulseBase;
+        public ulong PartitionSizes;
+        public int FilterByteCount;
+
+        /// <summary>The cached filter (held by the job), or null: then its guest bytes are in the scratch's Impulse.</summary>
+        public AcmSpectrumCache.Entry? FilterEntry;
+
+        /// <summary>Whether the cached filter already held the guest bytes (no rebuild).</summary>
+        public bool FilterHit;
+    }
+
+    /// <summary>
+    /// Reads an output channel's filter entry, tail and output pointers, its tail (unless <paramref name="tail"/> is
+    /// empty), its partition sizes into <paramref name="partitionBytes"/>, and looks its filter up in the cache (or, when
+    /// <paramref name="readUncached"/>, reads it into the scratch). The checks and the reads in the order the job has
+    /// always made them, with the same results.
+    /// </summary>
+    private static OrbisGen2Result ReadChannel(
+        CpuContext ctx,
+        AcmSpectrumCache? cache,
+        ConvolutionScratch scratch,
+        in OutputJob job,
+        uint channel,
+        int n,
+        Span<int> partitionBytes,
+        Span<byte> sizeRecords,
+        Span<float> tail,
+        bool readUncached,
+        ref long mark,
+        out ChannelPlan plan)
+    {
+        plan = default;
+        Span<byte> impulseEntry = stackalloc byte[0x10];
+        var impulseChannel = job.ImpulseChannels == 1 ? 0u : channel;
+        plan.ImpulseChannel = impulseChannel;
+        if (!ctx.TryReadUInt64(job.ImpulseEntries + (impulseChannel * sizeof(ulong)), out var impulseEntryAddress) ||
+            impulseEntryAddress == 0 ||
+            !ctx.Memory.TryRead(impulseEntryAddress, impulseEntry) ||
+            !ctx.TryReadUInt64(job.Tails + (channel * sizeof(ulong)), out var tailAddress) ||
+            !ctx.TryReadUInt64(job.Outputs + (channel * sizeof(ulong)), out var outputBlock) ||
+            tailAddress == 0 || outputBlock == 0 ||
+            (!tail.IsEmpty && !ctx.Memory.TryRead(tailAddress, MemoryMarshal.AsBytes(tail))))
+        {
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        plan.ImpulseEntryAddress = impulseEntryAddress;
+        plan.TailAddress = tailAddress;
+        plan.OutputBlock = outputBlock;
+        var impulseBase = BinaryPrimitives.ReadUInt64LittleEndian(impulseEntry);
+        var partitionSizes = BinaryPrimitives.ReadUInt64LittleEndian(impulseEntry[8..]);
+        plan.ImpulseBase = impulseBase;
+        plan.PartitionSizes = partitionSizes;
+        if (impulseBase == 0 || (partitionSizes != 0 && !ctx.Memory.TryRead(partitionSizes, sizeRecords)))
+        {
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        var impulseBinBytes = AcmConvolution.BinBytes(job.ImpulseFormat);
+        var filterByteCount = 0L;
+        for (var partition = 0; partition < job.PartitionsToMix; partition++)
+        {
+            partitionBytes[partition] = partitionSizes == 0
+                ? n * impulseBinBytes
+                : BinaryPrimitives.ReadUInt16LittleEndian(sizeRecords[(partition * sizeof(uint))..]);
+            if (partitionBytes[partition] % impulseBinBytes != 0 ||
+                partitionBytes[partition] > n * impulseBinBytes)
+            {
+                return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            }
+
+            filterByteCount += partitionBytes[partition];
+        }
+
+        if (filterByteCount > Array.MaxLength)
+        {
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        plan.FilterByteCount = (int)filterByteCount;
+        AcmReverbStats.Lap(AcmReverbStats.Phase.Other, ref mark);
+        var filterEntry = cache is not null && filterByteCount > 0
+            ? cache.TryAcquire(AcmSpectrumCache.Kind.Filter, impulseBase, (int)filterByteCount, job.ImpulseFormat)
+            : null;
+        if (filterEntry is not null)
+        {
+            scratch.Held.Add(filterEntry);
+            if (!cache!.Refresh(ctx.Memory, filterEntry, partitionBytes, out var filterHit))
+            {
+                return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+
+            AcmReverbStats.FilterLookup(filterHit);
+            plan.FilterEntry = filterEntry;
+            plan.FilterHit = filterHit;
+        }
+        else if (readUncached)
+        {
+            var bytes = ConvolutionScratch.Fit(ref scratch.Impulse, (int)filterByteCount)
+                .AsSpan(0, (int)filterByteCount);
+            if (!ctx.Memory.TryRead(impulseBase, bytes))
+            {
+                return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+        }
+
+        AcmReverbStats.Lap(AcmReverbStats.Phase.Lookup, ref mark);
+        return OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static void ReportInvalidSpectrum(in OutputJob job, uint impulseChannel, int partition)
+    {
+        if (ClaimInvalidSpectrumReport())
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] ACM reverb filter 0x{job.ImpulseAddress:X16}, channel {impulseChannel}, " +
+                $"partition {partition + 1}/{job.ImpulsePartitions} has a non-finite gain or coefficients. " +
+                "Using the preceding partitions.");
+        }
+    }
+
+    private enum SharedMixOutcome
+    {
+        /// <summary>Nothing was written; the caller mixes the channels one by one.</summary>
+        NotTaken,
+
+        /// <summary>Every channel of the output was mixed and written.</summary>
+        Done,
+
+        /// <summary>A guest access failed after the channels before it were written, as the one-by-one mix would.</summary>
+        Fault,
+    }
+
+    /// <summary>
+    /// Mixes every channel of one output whose filter channels all read the same cached mono history ring in one pass
+    /// over the partitions, loading each history partition once for up to four channels
+    /// (<see cref="AcmConvolution.MultiplyAccumulatePlanar(ReadOnlySpan{float}, ReadOnlySpan{float}, in AcmConvolution.PlanarMix, in AcmConvolution.PlanarMix)"/>).
+    /// Each channel's accumulator sees exactly the operations, in the same order, that the one-by-one mix gives it, so
+    /// the output is the same bits.
+    /// </summary>
+    /// <remarks>
+    /// The one-by-one mix reads a channel's descriptors and filter only after it wrote the previous channel's output and
+    /// tail; here every channel's are read first. That is only taken when no output or tail write of a channel overlaps
+    /// what a later channel reads (otherwise the order would matter), and when every read succeeded and every filter is
+    /// cached: in any other case nothing has been written yet, and the caller runs the one-by-one mix, which repeats the
+    /// reads in its own order and so meets the same faults and checks. Each refusal is counted by reason.
+    /// </remarks>
+    private static SharedMixOutcome TryMixSharedRing(
+        CpuContext ctx,
+        AcmSpectrumCache cache,
+        ConvolutionScratch scratch,
+        AcmSpectrumCache.Entry ring,
+        in OutputJob job,
+        int n,
+        uint partitions,
+        uint newestBlock,
+        ReadOnlySpan<float> partitionGains,
+        Span<byte> sizeRecords,
+        ReverbPaths paths,
+        Span<float> block,
+        Span<float> samples,
+        Span<float> tail,
+        ref long mark)
+    {
+        var channels = (int)job.OutputChannels;
+        var count = job.PartitionsToMix;
+        var plans = ConvolutionScratch.Fit(ref scratch.SharedPlans, channels);
+        var allBytes = ConvolutionScratch.Fit(ref scratch.SharedPartitionBytes, channels * count);
+        for (var channel = 0; channel < channels; channel++)
+        {
+            var partitionBytes = allBytes.AsSpan(channel * count, count);
+            if (ReadChannel(
+                    ctx, cache, scratch, job, (uint)channel, n, partitionBytes, sizeRecords, tail: default,
+                    readUncached: false, ref mark, out plans[channel]) != OrbisGen2Result.ORBIS_GEN2_OK)
+            {
+                AcmReverbStats.SharedMixRefused(AcmReverbStats.SharedMixRefusal.Read);
+                return SharedMixOutcome.NotTaken;
+            }
+
+            // An empty filter (every partition size zero) mixes nothing and needs no entry.
+            if (plans[channel].FilterEntry is null && plans[channel].FilterByteCount > 0)
+            {
+                AcmReverbStats.SharedMixRefused(AcmReverbStats.SharedMixRefusal.Uncached);
+                return SharedMixOutcome.NotTaken;
+            }
+
+            for (var earlier = 0; earlier < channel; earlier++)
+            {
+                // A channel that looked up an earlier channel's filter entry again must have found it as that channel
+                // left it, or the earlier channel's spectra changed under its plan.
+                if (plans[channel].FilterEntry is not null &&
+                    ReferenceEquals(plans[earlier].FilterEntry, plans[channel].FilterEntry) &&
+                    (!plans[channel].FilterHit ||
+                     !partitionBytes.SequenceEqual(allBytes.AsSpan(earlier * count, count))))
+                {
+                    AcmReverbStats.SharedMixRefused(AcmReverbStats.SharedMixRefusal.FilterChanged);
+                    return SharedMixOutcome.NotTaken;
+                }
+            }
+        }
+
+        var blockBytes = (ulong)n * sizeof(float);
+        for (var channel = 1; channel < channels; channel++)
+        {
+            ref var reader = ref plans[channel];
+            for (var earlier = 0; earlier < channel; earlier++)
+            {
+                ref var writer = ref plans[earlier];
+                if (WritesOverlapReads(writer.OutputBlock, blockBytes, in reader, in job, channel, count) ||
+                    WritesOverlapReads(writer.TailAddress, blockBytes, in reader, in job, channel, count))
+                {
+                    AcmReverbStats.SharedMixRefused(AcmReverbStats.SharedMixRefusal.Overlap);
+                    return SharedMixOutcome.NotTaken;
+                }
+            }
+        }
+
+        AcmReverbStats.Lap(AcmReverbStats.Phase.Other, ref mark);
+        var accumulators = ConvolutionScratch.Fit(ref scratch.SharedAccumulators, channels * n * 2)
+            .AsSpan(0, channels * n * 2);
+        accumulators.Clear();
+        var limits = ConvolutionScratch.Fit(ref scratch.SharedLimits, channels);
+        var negativeZero = ConvolutionScratch.Fit(ref scratch.SharedNegativeZero, channels);
+        var mixedAny = ConvolutionScratch.Fit(ref scratch.SharedMixedAny, channels);
+        var impulseBinBytes = AcmConvolution.BinBytes(job.ImpulseFormat);
+        var longest = 0;
+        for (var channel = 0; channel < channels; channel++)
+        {
+            // Known to hold no -0 (it starts as +0 everywhere); null when a mix may have changed that.
+            negativeZero[channel] = false;
+            mixedAny[channel] = false;
+            limits[channel] = count;
+            var filter = plans[channel].FilterEntry;
+            for (var partition = 0; partition < count; partition++)
+            {
+                var partitionGain = partitionGains[partition];
+                if (!float.IsFinite(partitionGain) || (partitionGain != 0 && filter is not null && !filter.Finite[partition]))
+                {
+                    ReportInvalidSpectrum(job, plans[channel].ImpulseChannel, partition);
+                    limits[channel] = partition;
+                    break;
+                }
+            }
+
+            longest = Math.Max(longest, limits[channel]);
+        }
+
+        Span<int> mixers = stackalloc int[64];
+        for (var partition = 0; partition < longest; partition++)
+        {
+            var partitionGain = partitionGains[partition];
+            if (partitionGain == 0)
+            {
+                continue;
+            }
+
+            var slot = (int)((newestBlock + (uint)partition) % partitions);
+            var mixing = 0;
+            for (var channel = 0; channel < channels; channel++)
+            {
+                var bins = allBytes[(channel * count) + partition] / impulseBinBytes;
+                if (partition >= limits[channel] || bins == 0)
+                {
+                    continue;
+                }
+
+                var accumulator = accumulators.Slice(channel * n * 2, n * 2);
+                if (ring.Zero[slot] &&
+                    CanSkipZeroHistory(partitionGain, plans[channel].FilterEntry!.MaxMagnitude[partition], accumulator,
+                        ref negativeZero[channel]))
+                {
+                    cache.CountZeroPartitionSkipped();
+                    continue;
+                }
+
+                mixers[mixing++] = channel;
+            }
+
+            for (var first = 0; first < mixing;)
+            {
+                var group = mixing - first >= 4 ? 4 : mixing - first >= 2 ? 2 : 1;
+                MixShared(
+                    ring, slot, partition, partitionGain, mixers.Slice(first, group), plans, allBytes, count,
+                    impulseBinBytes, accumulators, n);
+                first += group;
+            }
+
+            for (var index = 0; index < mixing; index++)
+            {
+                negativeZero[mixers[index]] = null;
+                mixedAny[mixers[index]] = true;
+                AcmReverbStats.Mixed();
+            }
+        }
+
+        AcmReverbStats.Lap(AcmReverbStats.Phase.Mix, ref mark);
+        for (var channel = 0; channel < channels; channel++)
+        {
+            ref var plan = ref plans[channel];
+            if (!ctx.Memory.TryRead(plan.TailAddress, MemoryMarshal.AsBytes(tail)))
+            {
+                return SharedMixOutcome.Fault;
+            }
+
+            AcmReverbStats.Lap(AcmReverbStats.Phase.Other, ref mark);
+            var accumulator = accumulators.Slice(channel * n * 2, n * 2);
+            if (!mixedAny[channel] && paths.ZeroFft && AcmConvolution.ZeroTransformsToZero())
+            {
+                samples.Clear();
+                AcmReverbStats.ZeroTransformSkipped();
+            }
+            else
+            {
+                AcmConvolution.InverseBlockPlanar(accumulator[..n], accumulator[n..], samples);
+            }
+
+            AcmReverbStats.Lap(AcmReverbStats.Phase.Fft, ref mark);
+            ScaleAndOverlap(job.Gain, samples, block, tail);
+            if (!ctx.Memory.TryWrite(plan.OutputBlock, MemoryMarshal.AsBytes(block)) ||
+                !ctx.Memory.TryWrite(plan.TailAddress, MemoryMarshal.AsBytes(tail)))
+            {
+                return SharedMixOutcome.Fault;
+            }
+        }
+
+        AcmReverbStats.SharedMixTaken();
+        return SharedMixOutcome.Done;
+    }
+
+    // Mixes one history partition into one, two or four channels' accumulators: the bins all of them have together in
+    // one pass, then each channel's own further bins.
+    private static void MixShared(
+        AcmSpectrumCache.Entry ring,
+        int slot,
+        int partition,
+        float partitionGain,
+        ReadOnlySpan<int> group,
+        ChannelPlan[] plans,
+        int[] allBytes,
+        int count,
+        int impulseBinBytes,
+        Span<float> accumulators,
+        int n)
+    {
+        var common = int.MaxValue;
+        foreach (var channel in group)
+        {
+            common = Math.Min(common, allBytes[(channel * count) + partition] / impulseBinBytes);
+        }
+
+        var inputReal = ring.Real(slot, common);
+        var inputImaginary = ring.Imaginary(slot, common);
+        switch (group.Length)
+        {
+            case 4:
+                AcmConvolution.MultiplyAccumulatePlanar(
+                    inputReal,
+                    inputImaginary,
+                    SharedMixOf(plans, accumulators, n, partition, partitionGain, group[0], common),
+                    SharedMixOf(plans, accumulators, n, partition, partitionGain, group[1], common),
+                    SharedMixOf(plans, accumulators, n, partition, partitionGain, group[2], common),
+                    SharedMixOf(plans, accumulators, n, partition, partitionGain, group[3], common));
+                break;
+            case 2:
+                AcmConvolution.MultiplyAccumulatePlanar(
+                    inputReal, inputImaginary, SharedMixOf(plans, accumulators, n, partition, partitionGain, group[0], common), SharedMixOf(plans, accumulators, n, partition, partitionGain, group[1], common));
+                break;
+            default:
+                var single = SharedMixOf(plans, accumulators, n, partition, partitionGain, group[0], common);
+                AcmConvolution.MultiplyAccumulatePlanar(
+                    inputReal,
+                    inputImaginary,
+                    single.FilterReal,
+                    single.FilterImaginary,
+                    partitionGain,
+                    single.AccumulatorReal,
+                    single.AccumulatorImaginary);
+                break;
+        }
+
+        foreach (var channel in group)
+        {
+            var bins = allBytes[(channel * count) + partition] / impulseBinBytes;
+            if (bins == common)
+            {
+                continue;
+            }
+
+            // The same operations on the further bins as one call over all of them: each bin is mixed on its own.
+            var filter = plans[channel].FilterEntry!;
+            var accumulator = accumulators.Slice(channel * n * 2, n * 2);
+            AcmConvolution.MultiplyAccumulatePlanar(
+                ring.Real(slot, bins)[common..],
+                ring.Imaginary(slot, bins)[common..],
+                filter.Real(partition, bins)[common..],
+                filter.Imaginary(partition, bins)[common..],
+                partitionGain,
+                accumulator[common..bins],
+                accumulator.Slice(n + common, bins - common));
+        }
+
+    }
+
+    private static AcmConvolution.PlanarMix SharedMixOf(
+        ChannelPlan[] plans, Span<float> accumulators, int n, int partition, float partitionGain, int channel, int bins)
+    {
+        var filter = plans[channel].FilterEntry!;
+        var accumulator = accumulators.Slice(channel * n * 2, n * 2);
+        return new AcmConvolution.PlanarMix(
+            filter.Real(partition, bins),
+            filter.Imaginary(partition, bins),
+            partitionGain,
+            accumulator[..bins],
+            accumulator.Slice(n, bins));
+    }
+
+    // Whether a write of [address, address + length) by an earlier channel overlaps anything the shared mix read for
+    // a later channel before that write would have happened in the one-by-one mix.
+    private static bool WritesOverlapReads(
+        ulong address, ulong length, in ChannelPlan reader, in OutputJob job, int channel, int count) =>
+        Overlaps(address, length, job.ImpulseEntries + (reader.ImpulseChannel * sizeof(ulong)), sizeof(ulong)) ||
+        Overlaps(address, length, reader.ImpulseEntryAddress, 0x10) ||
+        Overlaps(address, length, job.Tails + ((ulong)channel * sizeof(ulong)), sizeof(ulong)) ||
+        Overlaps(address, length, job.Outputs + ((ulong)channel * sizeof(ulong)), sizeof(ulong)) ||
+        (reader.PartitionSizes != 0 &&
+         Overlaps(address, length, reader.PartitionSizes, (ulong)count * sizeof(uint))) ||
+        Overlaps(address, length, reader.ImpulseBase, (ulong)reader.FilterByteCount);
+
+    internal static bool Overlaps(ulong first, ulong firstLength, ulong second, ulong secondLength) =>
+        firstLength != 0 && secondLength != 0 &&
+        first < SaturatingEnd(second, secondLength) && second < SaturatingEnd(first, firstLength);
+
+    private static ulong SaturatingEnd(ulong address, ulong length) =>
+        address > ulong.MaxValue - length ? ulong.MaxValue : address + length;
+
+    /// <summary>
+    /// How many history partitions, newest first, the job's filters mix: the most partitions of any filter, at most
+    /// the valid blocks. A descriptor that cannot be read counts as all of them (the job then reports it).
+    /// </summary>
+    private static int MixedBlocks(CpuContext ctx, uint outputCount, ulong impulseDescriptors, uint validBlocks)
+    {
+        var mixed = 1u;
+        for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
+        {
+            if (!ctx.TryReadUInt64(impulseDescriptors + (index * sizeof(ulong)), out var impulseAddress) ||
+                !ctx.TryReadUInt32(impulseAddress + 4, out var impulsePartitions))
+            {
+                return (int)validBlocks;
+            }
+
+            mixed = Math.Max(mixed, Math.Min(impulsePartitions, validBlocks));
+        }
+
+        return (int)mixed;
+    }
+
+    /// <summary>
+    /// Whether mixing a history partition of zeros would leave the accumulator bit for bit as it is, so the mix can be
+    /// skipped. Each product is then x * (gain * h) with x = +-0 and gain * h finite (the filter partition is finite
+    /// and the bound keeps the scaled value from overflowing), so it is +-0, and so is each bin's sum of two products.
+    /// Adding +-0 leaves every accumulator value unchanged except -0, which +0 turns into +0; the accumulator starts as
+    /// +0 and only reaches -0 through a negative result flushed to zero, which the scan finds. All of this holds in
+    /// every rounding mode except round-down, where +0 + -0 is -0: then nothing is skipped.
+    /// </summary>
+    internal static bool CanSkipZeroHistory(
+        float partitionGain, float filterMagnitude, ReadOnlySpan<float> accumulator, ref bool? hasNegativeZero)
+    {
+        // Rounding down, +0 + -0 is -0 (and so is +0 - +0, which the bin's sum of two products can be): a mix of zeros
+        // can then turn a +0 accumulator value into -0, so it cannot be skipped.
+        if (!((double)Math.Abs(partitionGain) * filterMagnitude < float.MaxValue / 2.0) ||
+            !AcmConvolution.ZeroTransformsToZero())
+        {
+            return false;
+        }
+
+        hasNegativeZero ??= AcmConvolution.ContainsNegativeZero(accumulator);
+        return hasNegativeZero == false;
     }
 
     // block = gain * samples[..n] + tail; tail = gain * samples[n..], element by element.
@@ -641,6 +1324,27 @@ public static class AcmExports
         public float[] Samples = [];
         public float[] Tail = [];
         public float[] WideHistories = [];
+        public int[] HistoryLayout = [];
+        public ChannelPlan[] SharedPlans = [];
+        public int[] SharedPartitionBytes = [];
+        public float[] SharedAccumulators = [];
+        public int[] SharedLimits = [];
+        public bool?[] SharedNegativeZero = [];
+        public bool[] SharedMixedAny = [];
+        public readonly List<AcmSpectrumCache.Entry> Held = [];
+        public readonly AcmSpectrumCache.Entry?[] HistoryEntries = new AcmSpectrumCache.Entry?[64];
+
+        /// <summary>A history ring's partition sizes: <paramref name="partitions"/> spectra of the same size.</summary>
+        public static ReadOnlySpan<int> Layout(ref int[] buffer, int partitions, int spectrumBytes)
+        {
+            if (buffer.Length != partitions || (partitions > 0 && buffer[0] != spectrumBytes))
+            {
+                buffer = new int[partitions];
+                buffer.AsSpan().Fill(spectrumBytes);
+            }
+
+            return buffer;
+        }
 
         public static T[] Fit<T>(ref T[] buffer, int length)
         {
@@ -656,6 +1360,7 @@ public static class AcmExports
     internal static void ResetForTests()
     {
         Contexts.Clear();
+        AcmSpectrumCache.Shared.Clear();
         Interlocked.Exchange(ref _nextContextHandle, 0);
         Interlocked.Exchange(ref _nextBatchHandle, 0);
     }

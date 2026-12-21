@@ -92,6 +92,375 @@ internal static class AcmConvolution
         return false;
     }
 
+    /// <summary>Whether every value is a zero of either sign.</summary>
+    internal static bool IsZero(ReadOnlySpan<float> values) =>
+        !AnyNonZeroBits(MemoryMarshal.Cast<float, uint>(values), 0x7FFF_FFFFu);
+
+    /// <summary>Whether any value is -0 (only the sign bit set).</summary>
+    internal static bool ContainsNegativeZero(ReadOnlySpan<float> values)
+    {
+        var bits = MemoryMarshal.Cast<float, uint>(values);
+        ref var start = ref MemoryMarshal.GetReference(bits);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var negativeZero = Vector128.Create(0x8000_0000u);
+            for (; index <= bits.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                if (Vector128.EqualsAny(Vector128.LoadUnsafe(ref start, (nuint)index), negativeZero))
+                {
+                    return true;
+                }
+            }
+        }
+
+        for (; index < bits.Length; index++)
+        {
+            if (Unsafe.Add(ref start, index) == 0x8000_0000u)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The largest magnitude among finite values (NaN lanes are ignored by the caller's finite check).</summary>
+    internal static float MaxMagnitude(ReadOnlySpan<float> values)
+    {
+        var bits = MemoryMarshal.Cast<float, uint>(values);
+        ref var start = ref MemoryMarshal.GetReference(bits);
+        var index = 0;
+        // A finite magnitude orders like its bit pattern, so the largest one is an integer maximum.
+        var largest = 0u;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var mask = Vector128.Create(0x7FFF_FFFFu);
+            var lanes = Vector128<uint>.Zero;
+            for (; index <= bits.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                lanes = Vector128.Max(lanes, Vector128.LoadUnsafe(ref start, (nuint)index) & mask);
+            }
+
+            for (var lane = 0; lane < Vector128<uint>.Count; lane++)
+            {
+                largest = Math.Max(largest, lanes.GetElement(lane));
+            }
+        }
+
+        for (; index < bits.Length; index++)
+        {
+            largest = Math.Max(largest, Unsafe.Add(ref start, index) & 0x7FFF_FFFFu);
+        }
+
+        return BitConverter.UInt32BitsToSingle(largest);
+    }
+
+    private static bool AnyNonZeroBits(ReadOnlySpan<uint> values, uint mask)
+    {
+        ref var start = ref MemoryMarshal.GetReference(values);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var masks = Vector128.Create(mask);
+            var any = Vector128<uint>.Zero;
+            for (; index <= values.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                any |= Vector128.LoadUnsafe(ref start, (nuint)index) & masks;
+            }
+
+            if (any != Vector128<uint>.Zero)
+            {
+                return true;
+            }
+        }
+
+        for (; index < values.Length; index++)
+        {
+            if ((Unsafe.Add(ref start, index) & mask) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Widens a spectrum of interleaved (real, imaginary) bins stored in <paramref name="format"/> into its real parts
+    /// followed by its imaginary parts, exactly.
+    /// </summary>
+    internal static void Deinterleave(ReadOnlySpan<byte> spectrum, uint format, Span<float> destination)
+    {
+        var values = spectrum.Length / (format == FormatFloat ? sizeof(float) : sizeof(ushort));
+        var bins = values / 2;
+        if (destination.Length != values)
+        {
+            throw new ArgumentException("The destination must hold every value.", nameof(destination));
+        }
+
+        Span<float> interleaved = values <= 8192 ? stackalloc float[values] : new float[values];
+        if (format == FormatFloat)
+        {
+            MemoryMarshal.Cast<byte, float>(spectrum).CopyTo(interleaved);
+        }
+        else
+        {
+            HalfToSingle(spectrum, interleaved);
+        }
+
+        for (var bin = 0; bin < bins; bin++)
+        {
+            destination[bin] = interleaved[2 * bin];
+            destination[bins + bin] = interleaved[(2 * bin) + 1];
+        }
+    }
+
+    /// <summary>
+    /// <see cref="MultiplyAccumulate(ReadOnlySpan{byte}, uint, ReadOnlySpan{byte}, uint, float, Span{float})"/> on
+    /// split real and imaginary parts: the same operations on each bin in the same order, so the same bits, without
+    /// the lane shuffles interleaved bins need.
+    /// </summary>
+    internal static void MultiplyAccumulatePlanar(
+        ReadOnlySpan<float> inputReal,
+        ReadOnlySpan<float> inputImaginary,
+        ReadOnlySpan<float> filterReal,
+        ReadOnlySpan<float> filterImaginary,
+        float gain,
+        Span<float> accumulatorReal,
+        Span<float> accumulatorImaginary)
+    {
+        var bins = accumulatorReal.Length;
+        if (inputReal.Length != bins || inputImaginary.Length != bins || filterReal.Length != bins ||
+            filterImaginary.Length != bins || accumulatorImaginary.Length != bins)
+        {
+            throw new ArgumentException("The spectra and the accumulator must hold the same number of bins.");
+        }
+
+        ref var xr = ref MemoryMarshal.GetReference(inputReal);
+        ref var xi = ref MemoryMarshal.GetReference(inputImaginary);
+        ref var hr = ref MemoryMarshal.GetReference(filterReal);
+        ref var hi = ref MemoryMarshal.GetReference(filterImaginary);
+        ref var ar = ref MemoryMarshal.GetReference(accumulatorReal);
+        ref var ai = ref MemoryMarshal.GetReference(accumulatorImaginary);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var scale = Vector128.Create(gain);
+            for (; index <= bins - Vector128<float>.Count; index += Vector128<float>.Count)
+            {
+                var offset = (nuint)index;
+                var xReal = Vector128.LoadUnsafe(ref xr, offset);
+                var xImaginary = Vector128.LoadUnsafe(ref xi, offset);
+                var hReal = Vector128.LoadUnsafe(ref hr, offset) * scale;
+                var hImaginary = Vector128.LoadUnsafe(ref hi, offset) * scale;
+                (Vector128.LoadUnsafe(ref ar, offset) + ((xReal * hReal) - (xImaginary * hImaginary)))
+                    .StoreUnsafe(ref ar, offset);
+                (Vector128.LoadUnsafe(ref ai, offset) + ((xImaginary * hReal) + (xReal * hImaginary)))
+                    .StoreUnsafe(ref ai, offset);
+            }
+        }
+
+        for (; index < bins; index++)
+        {
+            var xReal = Unsafe.Add(ref xr, index);
+            var xImaginary = Unsafe.Add(ref xi, index);
+            var hReal = gain * Unsafe.Add(ref hr, index);
+            var hImaginary = gain * Unsafe.Add(ref hi, index);
+            Unsafe.Add(ref ar, index) += (xReal * hReal) - (xImaginary * hImaginary);
+            Unsafe.Add(ref ai, index) += (xImaginary * hReal) + (xReal * hImaginary);
+        }
+    }
+
+    /// <summary>
+    /// One filter channel of a shared mix: its split spectrum for a partition, the partition gain, and its accumulator.
+    /// </summary>
+    internal readonly ref struct PlanarMix(
+        ReadOnlySpan<float> filterReal,
+        ReadOnlySpan<float> filterImaginary,
+        float gain,
+        Span<float> accumulatorReal,
+        Span<float> accumulatorImaginary)
+    {
+        internal readonly ReadOnlySpan<float> FilterReal = filterReal;
+        internal readonly ReadOnlySpan<float> FilterImaginary = filterImaginary;
+        internal readonly float Gain = gain;
+        internal readonly Span<float> AccumulatorReal = accumulatorReal;
+        internal readonly Span<float> AccumulatorImaginary = accumulatorImaginary;
+
+        internal void Check(int bins)
+        {
+            if (FilterReal.Length != bins || FilterImaginary.Length != bins || AccumulatorReal.Length != bins ||
+                AccumulatorImaginary.Length != bins)
+            {
+                throw new ArgumentException("The spectra and the accumulators must hold the same number of bins.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="MultiplyAccumulatePlanar"/> for two filter channels that read the same input spectrum, which is loaded
+    /// once for both. Each channel gets exactly the operations, in the same order, that its own call would do.
+    /// </summary>
+    internal static void MultiplyAccumulatePlanar(
+        ReadOnlySpan<float> inputReal, ReadOnlySpan<float> inputImaginary, in PlanarMix first, in PlanarMix second)
+    {
+        var bins = inputReal.Length;
+        if (inputImaginary.Length != bins)
+        {
+            throw new ArgumentException("The input spectrum's parts must hold the same number of bins.");
+        }
+
+        first.Check(bins);
+        second.Check(bins);
+        ref var xr = ref MemoryMarshal.GetReference(inputReal);
+        ref var xi = ref MemoryMarshal.GetReference(inputImaginary);
+        ref var ar0 = ref MemoryMarshal.GetReference(first.AccumulatorReal);
+        ref var ai0 = ref MemoryMarshal.GetReference(first.AccumulatorImaginary);
+        ref var hr0 = ref MemoryMarshal.GetReference(first.FilterReal);
+        ref var hi0 = ref MemoryMarshal.GetReference(first.FilterImaginary);
+        ref var ar1 = ref MemoryMarshal.GetReference(second.AccumulatorReal);
+        ref var ai1 = ref MemoryMarshal.GetReference(second.AccumulatorImaginary);
+        ref var hr1 = ref MemoryMarshal.GetReference(second.FilterReal);
+        ref var hi1 = ref MemoryMarshal.GetReference(second.FilterImaginary);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var scale0 = Vector128.Create(first.Gain);
+            var scale1 = Vector128.Create(second.Gain);
+            for (; index <= bins - Vector128<float>.Count; index += Vector128<float>.Count)
+            {
+                var offset = (nuint)index;
+                var xReal = Vector128.LoadUnsafe(ref xr, offset);
+                var xImaginary = Vector128.LoadUnsafe(ref xi, offset);
+                MixLanes(xReal, xImaginary, scale0, ref hr0, ref hi0, ref ar0, ref ai0, offset);
+                MixLanes(xReal, xImaginary, scale1, ref hr1, ref hi1, ref ar1, ref ai1, offset);
+            }
+        }
+
+        for (; index < bins; index++)
+        {
+            MixScalar(Unsafe.Add(ref xr, index), Unsafe.Add(ref xi, index), first.Gain, ref hr0, ref hi0, ref ar0, ref ai0, index);
+            MixScalar(Unsafe.Add(ref xr, index), Unsafe.Add(ref xi, index), second.Gain, ref hr1, ref hi1, ref ar1, ref ai1, index);
+        }
+    }
+
+    /// <summary>The four-channel form of the shared <see cref="MultiplyAccumulatePlanar"/>.</summary>
+    internal static void MultiplyAccumulatePlanar(
+        ReadOnlySpan<float> inputReal,
+        ReadOnlySpan<float> inputImaginary,
+        in PlanarMix first,
+        in PlanarMix second,
+        in PlanarMix third,
+        in PlanarMix fourth)
+    {
+        var bins = inputReal.Length;
+        if (inputImaginary.Length != bins)
+        {
+            throw new ArgumentException("The input spectrum's parts must hold the same number of bins.");
+        }
+
+        first.Check(bins);
+        second.Check(bins);
+        third.Check(bins);
+        fourth.Check(bins);
+        ref var xr = ref MemoryMarshal.GetReference(inputReal);
+        ref var xi = ref MemoryMarshal.GetReference(inputImaginary);
+        ref var ar0 = ref MemoryMarshal.GetReference(first.AccumulatorReal);
+        ref var ai0 = ref MemoryMarshal.GetReference(first.AccumulatorImaginary);
+        ref var hr0 = ref MemoryMarshal.GetReference(first.FilterReal);
+        ref var hi0 = ref MemoryMarshal.GetReference(first.FilterImaginary);
+        ref var ar1 = ref MemoryMarshal.GetReference(second.AccumulatorReal);
+        ref var ai1 = ref MemoryMarshal.GetReference(second.AccumulatorImaginary);
+        ref var hr1 = ref MemoryMarshal.GetReference(second.FilterReal);
+        ref var hi1 = ref MemoryMarshal.GetReference(second.FilterImaginary);
+        ref var ar2 = ref MemoryMarshal.GetReference(third.AccumulatorReal);
+        ref var ai2 = ref MemoryMarshal.GetReference(third.AccumulatorImaginary);
+        ref var hr2 = ref MemoryMarshal.GetReference(third.FilterReal);
+        ref var hi2 = ref MemoryMarshal.GetReference(third.FilterImaginary);
+        ref var ar3 = ref MemoryMarshal.GetReference(fourth.AccumulatorReal);
+        ref var ai3 = ref MemoryMarshal.GetReference(fourth.AccumulatorImaginary);
+        ref var hr3 = ref MemoryMarshal.GetReference(fourth.FilterReal);
+        ref var hi3 = ref MemoryMarshal.GetReference(fourth.FilterImaginary);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var scale0 = Vector128.Create(first.Gain);
+            var scale1 = Vector128.Create(second.Gain);
+            var scale2 = Vector128.Create(third.Gain);
+            var scale3 = Vector128.Create(fourth.Gain);
+            for (; index <= bins - Vector128<float>.Count; index += Vector128<float>.Count)
+            {
+                var offset = (nuint)index;
+                var xReal = Vector128.LoadUnsafe(ref xr, offset);
+                var xImaginary = Vector128.LoadUnsafe(ref xi, offset);
+                MixLanes(xReal, xImaginary, scale0, ref hr0, ref hi0, ref ar0, ref ai0, offset);
+                MixLanes(xReal, xImaginary, scale1, ref hr1, ref hi1, ref ar1, ref ai1, offset);
+                MixLanes(xReal, xImaginary, scale2, ref hr2, ref hi2, ref ar2, ref ai2, offset);
+                MixLanes(xReal, xImaginary, scale3, ref hr3, ref hi3, ref ar3, ref ai3, offset);
+            }
+        }
+
+        for (; index < bins; index++)
+        {
+            var xReal = Unsafe.Add(ref xr, index);
+            var xImaginary = Unsafe.Add(ref xi, index);
+            MixScalar(xReal, xImaginary, first.Gain, ref hr0, ref hi0, ref ar0, ref ai0, index);
+            MixScalar(xReal, xImaginary, second.Gain, ref hr1, ref hi1, ref ar1, ref ai1, index);
+            MixScalar(xReal, xImaginary, third.Gain, ref hr2, ref hi2, ref ar2, ref ai2, index);
+            MixScalar(xReal, xImaginary, fourth.Gain, ref hr3, ref hi3, ref ar3, ref ai3, index);
+        }
+    }
+
+    // One vector of MultiplyAccumulatePlanar: the same operations in the same order.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void MixLanes(
+        Vector128<float> xReal,
+        Vector128<float> xImaginary,
+        Vector128<float> scale,
+        ref float hr,
+        ref float hi,
+        ref float ar,
+        ref float ai,
+        nuint offset)
+    {
+        var hReal = Vector128.LoadUnsafe(ref hr, offset) * scale;
+        var hImaginary = Vector128.LoadUnsafe(ref hi, offset) * scale;
+        (Vector128.LoadUnsafe(ref ar, offset) + ((xReal * hReal) - (xImaginary * hImaginary))).StoreUnsafe(ref ar, offset);
+        (Vector128.LoadUnsafe(ref ai, offset) + ((xImaginary * hReal) + (xReal * hImaginary))).StoreUnsafe(ref ai, offset);
+    }
+
+    // One bin of MultiplyAccumulatePlanar's scalar tail.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void MixScalar(
+        float xReal, float xImaginary, float gain, ref float hr, ref float hi, ref float ar, ref float ai, int index)
+    {
+        var hReal = gain * Unsafe.Add(ref hr, index);
+        var hImaginary = gain * Unsafe.Add(ref hi, index);
+        Unsafe.Add(ref ar, index) += (xReal * hReal) - (xImaginary * hImaginary);
+        Unsafe.Add(ref ai, index) += (xImaginary * hReal) + (xReal * hImaginary);
+    }
+
+    /// <summary>
+    /// Whether the transforms of all-zero data may be skipped under the current floating-point control. A forward
+    /// <see cref="ForwardBlock"/> of a block of +0 gives +0 in every bin, and an inverse
+    /// (<see cref="InverseBlockPlanar"/>, <see cref="InverseBlock"/>) of bins of +0 gives +0 in every sample: every
+    /// butterfly computes a + t and a - t where a is +0 (the real parts, and for the forward transform the imaginary
+    /// parts too, stay +0 from stage to stage) and t is a sum or difference of products of zeros, so a zero of either
+    /// sign; +0 + +-0 and +0 - +-0 are +0 in every rounding mode except round-down, where +0 - +0 is -0. Flush-to-zero
+    /// and denormals-are-zero do not touch zeros. So this is true unless the thread rounds down; it is read on each
+    /// call, so a guest that changes its rounding mode is followed.
+    /// </summary>
+    internal static bool ZeroTransformsToZero() =>
+        BitConverter.SingleToUInt32Bits(s_zeroProbe - s_zeroProbe) == 0;
+
+    // Not readonly, so the JIT cannot fold the probe's subtraction.
+    private static float s_zeroProbe;
+
+    /// <summary>Whether every value's bits are zero (+0 only; -0 does not count).</summary>
+    internal static bool IsPositiveZero(ReadOnlySpan<float> values) =>
+        MemoryMarshal.Cast<float, uint>(values).IndexOfAnyExcept(0u) < 0;
+
     /// <summary>Transforms a block of N samples into its N stored bins.</summary>
     internal static void ForwardBlock(ReadOnlySpan<float> block, Span<float> real, Span<float> imaginary)
     {
@@ -136,6 +505,37 @@ internal static class AcmConvolution
             im[size - k] = -imaginary;
         }
 
+        InverseTransform(samples, im, size);
+    }
+
+    /// <summary><see cref="InverseBlock"/> for N accumulated bins held as split real and imaginary parts.</summary>
+    internal static void InverseBlockPlanar(ReadOnlySpan<float> real, ReadOnlySpan<float> imaginary, Span<float> samples)
+    {
+        var n = real.Length;
+        var size = n * 2;
+        if (samples.Length < size || imaginary.Length != n)
+        {
+            throw new ArgumentException("The sample buffer must hold 2N samples.", nameof(samples));
+        }
+
+        Span<float> im = size <= 4096 ? stackalloc float[size] : new float[size];
+        samples[0] = real[0];
+        im[0] = 0;
+        samples[n] = 0;
+        im[n] = 0;
+        for (var k = 1; k < n; k++)
+        {
+            samples[k] = real[k];
+            im[k] = imaginary[k];
+            samples[size - k] = real[k];
+            im[size - k] = -imaginary[k];
+        }
+
+        InverseTransform(samples, im, size);
+    }
+
+    private static void InverseTransform(Span<float> samples, Span<float> im, int size)
+    {
         Transform(samples[..size], im, inverse: true);
         var scale = 1f / size;
         var index = 0;
