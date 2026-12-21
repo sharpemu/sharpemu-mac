@@ -1020,6 +1020,40 @@ public sealed class CommandStreamQueue
         return woke;
     }
 
+    /// <summary>Watched waits re-read between slices because other queues stayed runnable.</summary>
+    public ulong BusyWatchRechecks { get; private set; }
+
+    private long _lastBusyWatchRecheckTicks;
+
+    private static readonly long WatchIntervalTicks =
+        WatchIntervalMilliseconds * System.Diagnostics.Stopwatch.Frequency / 1000;
+
+    // Caller holds the gate; at every slice. The idle waits above re-read watched heads only while nothing is runnable,
+    // so a head parked on a label the guest CPU writes stayed parked as long as other queues kept work: no notification
+    // reaches it, and since a yielding release wakes only the older compute heads (SHARPEMU_CP_YIELD_WAKES_OLDER),
+    // releases no longer re-ran it either. Re-read at most once per watch interval while busy, so such a head resumes
+    // within the interval plus a slice, as it does when the stream is idle.
+    private void RecheckWatchedWhileBusyLocked()
+    {
+        if (WatchIntervalMilliseconds == 0)
+        {
+            return;
+        }
+
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (now - _lastBusyWatchRecheckTicks < WatchIntervalTicks)
+        {
+            return;
+        }
+
+        _lastBusyWatchRecheckTicks = now;
+        if (HasWatchedHeadLocked())
+        {
+            BusyWatchRechecks++;
+            _ = RecheckWatchedLocked();
+        }
+    }
+
     // Waits the whole interval unless a submission becomes runnable; stopping does not cut it short.
     public bool WaitForRetryInterval(int intervalMilliseconds)
     {
@@ -1804,6 +1838,7 @@ public sealed class CommandStreamQueue
                 throw _host.Fatal("The command stream queue is already processing a slice.");
             }
 
+            RecheckWatchedWhileBusyLocked();
             if (IsControlBarrierReadyLocked())
             {
                 control = _controlBarriers.Dequeue();
