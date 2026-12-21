@@ -2438,15 +2438,17 @@ internal sealed partial class MetalRenderHost
         }
 
         // The GPU may still own bytes a recorded write covers: refused, as the interface asks, so
-        // the materializer reads them through TryReadGuestWord, which waits for the write.
+        // the materializer reads them through TryReadGuestWord, which waits for the write - unless
+        // the newest pending writer of each such byte is a command-processor write or a label whose
+        // bytes an overlay holds (PendingGpuWriteBytesAnsweredByOverlays), read below as written.
         var size = (ulong)destination.Length;
         if (_imageCache.HasGpuModifiedImageBytes(address, size) ||
-            (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0))
+            (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0 &&
+             !PendingGpuWriteBytesAnsweredByOverlays(address, size, clean)))
         {
             return false;
         }
 
-        _ = clean;
         if (!_backing.TryReadBacking(address, destination))
         {
             return false;
@@ -2454,6 +2456,63 @@ internal sealed partial class MetalRenderHost
 
         ApplyPendingCommandProcessorBytes(address, destination);
         ApplyPendingLabelBytes(address, destination);
+        return true;
+    }
+
+    /// <summary>
+    /// SHARPEMU_METAL_V2_RESIDENT_OVERLAY_READS=0 refuses a resident read over any pending GPU write again, the
+    /// command-processor writes and labels an overlay holds included (a44c29f14).
+    /// </summary>
+    internal bool ResidentOverlayReads { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RESIDENT_OVERLAY_READS") != "0";
+
+    // Longest range answered byte group by byte group; a longer one is refused as before (the caller reads its words).
+    private const ulong ResidentOverlayAnswerMaxBytes = 256;
+
+    /// <summary>
+    /// Whether every byte of the range that a pending GPU write covers is held by a pending command-processor write or
+    /// label: the write recorded last over it (a later GPU write forgets the overlay bytes it covers,
+    /// NoteHeldCopyWrite), so the bytes as written are what memory holds once everything pending has landed, the value
+    /// the overlays answer TryReadGuest and TryReadGuestWord with. A command-processor write or label is itself such a
+    /// pending GPU write until it lands (EncodeOrderedCopies notes it), so without this a resident read of its bytes
+    /// was always refused and the overlay applied after the test never answered one. Tested a dword at a time, each
+    /// dword whole by one overlay; anything else refuses. A clean read is answered only where a clean word read would
+    /// be, as the interface asks (TryReadCleanGuestWord): from a command-processor write's overlay, never a label's
+    /// (a branch write guard's clean word read refuses a pending label), and not with SHARPEMU_CLEAN_READ_LANDED=0 or
+    /// SHARPEMU_METAL_V2_CONCURRENT_OVERLAY_READS=0, which refuse or wait instead.
+    /// </summary>
+    private bool PendingGpuWriteBytesAnsweredByOverlays(ulong address, ulong size, bool clean)
+    {
+        if (!ResidentOverlayReads || size > ResidentOverlayAnswerMaxBytes || address > ulong.MaxValue - size ||
+            (_cpOverlay.Count == 0 && _labelOverlay.Count == 0) ||
+            (clean && (!CleanReadsLanded || !ConcurrentOverlayReads)))
+        {
+            return false;
+        }
+
+        var labels = !clean && _labelOverlay.Count != 0;
+        if (labels)
+        {
+            // A label whose bytes the CPU has rewritten since is no longer what memory will hold.
+            _labelOverlay.DropChangedBaselines(address, size, LabelBaselineReader());
+        }
+
+        var completed = _completedSerialReader ??= () => CompletedSerial;
+        var end = address + size;
+        for (var chunk = address; chunk < end;)
+        {
+            var next = Math.Min((chunk & ~3UL) + sizeof(uint), end);
+            var length = next - chunk;
+            if (_gpuWrites.PendingSerial(chunk, length, CompletedSerial) != 0 &&
+                _cpOverlay.Coverage(chunk, length, completed) != MetalOverlayCoverage.Full &&
+                (!labels || _labelOverlay.Coverage(chunk, length, completed) != MetalOverlayCoverage.Full))
+            {
+                return false;
+            }
+
+            chunk = next;
+        }
+
         return true;
     }
 
