@@ -80,8 +80,48 @@ internal sealed class AcmArrayMemory : ICpuMemory
         }
 
         Compares++;
-        equal = Storage.AsSpan(offset, expected.Length).SequenceEqual(expected);
+        equal = XorCompare
+            ? XorEqual(Storage.AsSpan(offset, expected.Length), expected)
+            : Storage.AsSpan(offset, expected.Length).SequenceEqual(expected);
         return true;
+    }
+
+    /// <summary>
+    /// Benches only: compare by OR-ing the XOR of 64-byte runs and testing once per 4 KiB, instead of SequenceEqual
+    /// (whose per-vector mask test Rosetta 2 translates poorly), to estimate what a faster TryCompare in the guest
+    /// memory layer would save the reverb.
+    /// </summary>
+    public bool XorCompare { get; set; }
+
+    private static bool XorEqual(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
+    {
+        ref var x = ref MemoryMarshal.GetReference(left);
+        ref var y = ref MemoryMarshal.GetReference(right);
+        var length = (nuint)left.Length;
+        nuint index = 0;
+        while (index + 64 <= length)
+        {
+            var end = Math.Min(length & ~(nuint)63, index + 4096);
+            var difference = System.Runtime.Intrinsics.Vector128<byte>.Zero;
+            for (; index < end; index += 64)
+            {
+                difference |= (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref x, index) ^
+                               System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref y, index)) |
+                              (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref x, index + 16) ^
+                               System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref y, index + 16)) |
+                              (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref x, index + 32) ^
+                               System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref y, index + 32)) |
+                              (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref x, index + 48) ^
+                               System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref y, index + 48));
+            }
+
+            if (difference != System.Runtime.Intrinsics.Vector128<byte>.Zero)
+            {
+                return false;
+            }
+        }
+
+        return left[(int)index..].SequenceEqual(right[(int)index..]);
     }
 
     public bool CanRead(ulong address, ulong size) =>
@@ -98,6 +138,16 @@ internal sealed class AcmArrayMemory : ICpuMemory
         offset = (int)(virtualAddress - _base);
         return true;
     }
+}
+
+/// <summary>Guest addresses of one output's structures.</summary>
+internal sealed record OutputLayout(ulong[] ImpulseEntries, ulong[] FilterBases, int[] FilterBytes)
+{
+    /// <summary>The output's array of tail pointers, one per output channel.</summary>
+    public ulong Tails { get; set; }
+
+    /// <summary>The output's array of output block pointers, one per output channel.</summary>
+    public ulong OutputBlocks { get; set; }
 }
 
 /// <summary>The shape of one output of a shared-input convolution reverb job.</summary>
@@ -118,7 +168,8 @@ internal sealed record AcmReverbOutputSpec(
 /// </summary>
 internal sealed class AcmReverbJob
 {
-    private const ulong Base = 0x2_0000_0000;
+    private const ulong DefaultBase = 0x2_0000_0000;
+    private readonly ulong _base;
     private readonly System.Random _random;
     private readonly ulong[] _inputBlocks;
     private readonly ulong _inputDescriptor;
@@ -135,8 +186,10 @@ internal sealed class AcmReverbJob
         int channels,
         uint format,
         IReadOnlyList<AcmReverbOutputSpec> outputs,
-        bool outputGains = true)
+        bool outputGains = true,
+        ulong baseAddress = DefaultBase)
     {
+        _base = baseAddress;
         _random = new System.Random(seed);
         BlockSize = blockSize;
         _outputCount = outputs.Count;
@@ -151,7 +204,7 @@ internal sealed class AcmReverbJob
             bytes += (long)outputChannels * ((blockSize * 8) + 0x400) + 0x1000;
         }
 
-        Memory = new AcmArrayMemory(Base, (int)Math.Min(int.MaxValue - 64, bytes + 0x10000));
+        Memory = new AcmArrayMemory(_base, (int)Math.Min(int.MaxValue - 64, bytes + 0x10000));
 
         // Input: history spectra start as stale memory, as a title's ring does.
         var historyChannels = Memory.Allocate(channels * 8);
@@ -190,6 +243,9 @@ internal sealed class AcmReverbJob
             var spec = outputs[index];
             var impulseBinBytes = AcmConvolution.BinBytes(spec.Format);
             var impulseEntries = Memory.Allocate(spec.ImpulseChannels * 8);
+            var layout = new OutputLayout(new ulong[spec.ImpulseChannels], new ulong[spec.ImpulseChannels],
+                new int[spec.ImpulseChannels]);
+            Outputs.Add(layout);
             for (var channel = 0; channel < spec.ImpulseChannels; channel++)
             {
                 var sizes = new int[spec.Partitions];
@@ -238,6 +294,9 @@ internal sealed class AcmReverbJob
 
                 var entry = Memory.Allocate(16);
                 WriteUInt64(entry, spectra);
+                layout.ImpulseEntries[channel] = entry;
+                layout.FilterBases[channel] = spectra;
+                layout.FilterBytes[channel] = total * impulseBinBytes;
                 if (spec.PartitionSizes)
                 {
                     var records = Memory.Allocate(spec.Partitions * 4);
@@ -284,6 +343,8 @@ internal sealed class AcmReverbJob
             var outputChannels = Math.Max(channels, spec.ImpulseChannels);
             var tails = Memory.Allocate(outputChannels * 8);
             var outputBlocks = Memory.Allocate(outputChannels * 8);
+            layout.Tails = tails;
+            layout.OutputBlocks = outputBlocks;
             for (var channel = 0; channel < outputChannels; channel++)
             {
                 var tail = Memory.Allocate(blockSize * 4);
@@ -314,6 +375,50 @@ internal sealed class AcmReverbJob
     }
 
     public AcmArrayMemory Memory { get; }
+
+    /// <summary>Where each output's structures live, in the order of the outputs.</summary>
+    public List<OutputLayout> Outputs { get; } = [];
+
+    /// <summary>Points an output channel's output block (or, with <paramref name="tail"/>, its tail) elsewhere.</summary>
+    public void Redirect(int output, int channel, ulong address, bool tail = false) =>
+        WriteUInt64((tail ? Outputs[output].Tails : Outputs[output].OutputBlocks) + (ulong)(channel * 8), address);
+
+    /// <summary>Makes a filter channel read another channel's spectra (its impulse entry points there).</summary>
+    public void ShareFilter(int output, int from, int to)
+    {
+        var layout = Outputs[output];
+        layout.FilterBases[to] = layout.FilterBases[from];
+        layout.FilterBytes[to] = layout.FilterBytes[from];
+        WriteUInt64(layout.ImpulseEntries[to], layout.FilterBases[from]);
+    }
+
+    /// <summary>
+    /// Moves a filter channel to a fresh copy (its impulse entry then points there) and changes one value of the copy,
+    /// as a title that rebuilds a filter somewhere else would.
+    /// </summary>
+    public void MoveFilter(int output, int channel, float sample)
+    {
+        var layout = Outputs[output];
+        var bytes = layout.FilterBytes[channel];
+        var copy = new byte[bytes];
+        if (bytes == 0 || !Memory.TryRead(layout.FilterBases[channel], copy))
+        {
+            throw new InvalidOperationException("The filter cannot be moved.");
+        }
+
+        var moved = Memory.Allocate(bytes);
+        Write(moved, copy);
+        var format = Spectra.First(spectrum => spectrum.Address == layout.FilterBases[channel]).Format;
+        if (Memory.HoldsHalves((int)(layout.FilterBases[channel] - _base)))
+        {
+            Memory.MarkHalves(moved, bytes);
+        }
+
+        Spectra.Add((moved, bytes / (format == AcmConvolution.FormatFloat ? 4 : 2), format));
+        Poke(Spectra.Count - 1, 0, sample);
+        layout.FilterBases[channel] = moved;
+        WriteUInt64(layout.ImpulseEntries[channel], moved);
+    }
 
     public CpuContext Context { get; }
 

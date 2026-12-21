@@ -495,6 +495,33 @@ public sealed class AcmConvReverbEquivalenceTests
         Assert.True(AcmExports.CanSkipZeroHistory(1e19f, 1e18f, accumulator, ref known));
     }
 
+    /// <summary>
+    /// Rounding down, +0 + -0 is -0, so a mix of zeros can turn a +0 accumulator value into -0: the skip must be
+    /// refused (the cached job wrote +0 where the reference wrote -0 before this was checked).
+    /// </summary>
+    [Fact]
+    public void CanSkipZeroHistory_RefusesWhenRoundingDown()
+    {
+        if (!GuestFloatingPointControl.IsSupported)
+        {
+            return;
+        }
+
+        var accumulator = new float[16];
+        bool? known = false;
+        bool roundingDown;
+        float mixed;
+        using (GuestFloatingPointControl.Enter(roundDown: true))
+        {
+            roundingDown = !AcmExports.CanSkipZeroHistory(1f, 4f, accumulator, ref known);
+            // What the skipped mix would have done to a +0 accumulator value: +0 + ((+0 * h) - (+0 * h)).
+            mixed = accumulator[0] + ((accumulator[1] * 4f) - (accumulator[2] * 4f));
+        }
+
+        Assert.True(roundingDown);
+        Assert.Equal(0x8000_0000u, BitConverter.SingleToUInt32Bits(mixed));
+    }
+
     [Fact]
     public void SpectrumFacts_AreExact()
     {
@@ -511,6 +538,11 @@ public sealed class AcmConvReverbEquivalenceTests
     /// <summary>
     /// Milliseconds per call of the reference and the optimised job at the job shapes Demon's Souls runs. Skipped
     /// (passes) unless SHARPEMU_ACM_BENCH=1; run it in the x64 process to measure what the game pays under Rosetta 2.
+    /// SHARPEMU_ACM_BENCH_JOBS=N rotates the calls over N jobs (one shared cache, budget large enough for all), so
+    /// their data comes from memory rather than the core's caches, as in a game; SHARPEMU_ACM_BENCH_SILENT=1 feeds
+    /// stretches of silence (loud 150 blocks, silent 100), so rings hold zero partitions as they do in a game.
+    /// SHARPEMU_ACM_STATS=1 adds the per-phase split of the cached arms. The cached job is timed with the exact
+    /// shortcuts off and on (<see cref="AcmExports.ReverbPaths"/>), in the order off, on, on, off.
     /// </summary>
     [Fact]
     public void Benchmark_ReportsMillisecondsPerCall()
@@ -520,45 +552,170 @@ public sealed class AcmConvReverbEquivalenceTests
             return;
         }
 
+        var jobs = int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_ACM_BENCH_JOBS"), out var count) ? count : 1;
+        var silent = Environment.GetEnvironmentVariable("SHARPEMU_ACM_BENCH_SILENT") == "1";
         _output.WriteLine(
             $"arch={RuntimeInformation.ProcessArchitecture} vector128={Vector128.IsHardwareAccelerated} " +
-            $"vector256={Vector256.IsHardwareAccelerated}");
+            $"vector256={Vector256.IsHardwareAccelerated} jobs={jobs} silent={silent}");
+        var off = new AcmExports.ReverbPaths(SharedMix: false, ZeroFft: false);
         foreach (var shape in AcmReverbBenchShapes.All)
         {
-            var reference = Measure(shape, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false));
-            var optimised = Measure(shape, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache: null));
-            var cache = new AcmSpectrumCache();
-            var cached = Measure(shape, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache));
+            if (jobs == 1)
+            {
+                var reference = Measure(shape, 1, silent, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false), out _);
+                var optimised = Measure(
+                    shape, 1, silent, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache: null), out _);
+                _output.WriteLine($"{shape.Name}: reference {reference:F3} ms/call, optimised {optimised:F3} ms/call");
+            }
+
+            var budget = jobs == 1 ? AcmSpectrumCache.DefaultBudgetBytes : 1L << 30;
+            var offCache = new AcmSpectrumCache(budget);
+            var onCache = new AcmSpectrumCache(budget);
+            var (offMs, onMs, offSplit, onSplit) = MeasurePair(
+                shape,
+                jobs,
+                silent,
+                ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, offCache, off),
+                ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, onCache, AcmExports.DefaultReverbPaths));
             _output.WriteLine(
-                $"{shape.Name}: reference {reference:F3} ms/call, optimised {optimised:F3} ms/call, " +
-                $"cached {cached:F3} ms/call; {reference / optimised:F1}x, cache {optimised / cached:F2}x");
+                $"{shape.Name}: cached median ms/call, calls alternated: off {offMs:F3}, on {onMs:F3} ({offMs / onMs:F2}x)");
+            if (offSplit is not null)
+            {
+                _output.WriteLine($"  off split (mean): {offSplit}");
+                _output.WriteLine($"  on  split (mean): {onSplit}");
+            }
+
+            if (Environment.GetEnvironmentVariable("SHARPEMU_ACM_BENCH_XOR_COMPARE") == "1")
+            {
+                // The same job and paths, with the memory's compare kernel as the only difference.
+                var plainCache = new AcmSpectrumCache(budget);
+                var xorCache = new AcmSpectrumCache(budget);
+                var (plainMs, xorMs, plainSplit, xorSplit) = MeasurePair(
+                    shape,
+                    jobs,
+                    silent,
+                    ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, plainCache),
+                    ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, xorCache),
+                    (job, arm) => job.Memory.XorCompare = arm == 1);
+                _output.WriteLine(
+                    $"{shape.Name}: compare kernel median ms/call: SequenceEqual {plainMs:F3}, xor-or {xorMs:F3} " +
+                    $"({plainMs / xorMs:F2}x)");
+                if (plainSplit is not null)
+                {
+                    _output.WriteLine($"  SequenceEqual split (mean): {plainSplit}");
+                    _output.WriteLine($"  xor-or split (mean): {xorSplit}");
+                }
+            }
         }
     }
 
-    private static double Measure(AcmReverbBenchShape shape, Func<CpuContext, int> export)
+    private static double Measure(
+        AcmReverbBenchShape shape, int jobCount, bool silent, Func<CpuContext, int> export, out string? split)
     {
-        var job = new AcmReverbJob(1, shape.BlockSize, shape.Partitions, shape.Channels, shape.Format, shape.Outputs);
-        var elapsed = 0.0;
-        var calls = 0;
+        var (ms, _, splitOf, _) = MeasurePair(shape, jobCount, silent, export, null);
+        split = splitOf;
+        return ms;
+    }
+
+    // Times two implementations call by call, alternating (each on its own twin jobs), so machine load moves both
+    // alike; returns the median ms per call of each and, with SHARPEMU_ACM_STATS=1, the per-phase split (mean ms).
+    private static (double First, double Second, string? FirstSplit, string? SecondSplit) MeasurePair(
+        AcmReverbBenchShape shape,
+        int jobCount,
+        bool silent,
+        Func<CpuContext, int> first,
+        Func<CpuContext, int>? second,
+        Action<AcmReverbJob, int>? configure = null)
+    {
+        var arms = second is null ? new[] { first } : new[] { first, second };
+        var jobs = arms.Select((_, arm) => Enumerable.Range(1, jobCount)
+                // Each job at its own guest addresses, as a game's voices are (the cache is keyed by address).
+                .Select(seed => new AcmReverbJob(
+                    seed, shape.BlockSize, shape.Partitions, shape.Channels, shape.Format, shape.Outputs,
+                    baseAddress: 0x2_0000_0000UL + ((ulong)seed << 32)))
+                .Select(job =>
+                {
+                    configure?.Invoke(job, arm);
+                    return job;
+                })
+                .ToArray())
+            .ToArray();
+        var blocks = new int[jobCount];
+        var times = arms.Select(_ => new List<double>()).ToArray();
+        var phaseSums = arms.Select(_ => new double[(int)AcmReverbStats.Phase.Count]).ToArray();
+        var counts = arms.Select(_ => new long[4]).ToArray();
+        var turn = 0;
         var total = Stopwatch.StartNew();
-        // Warm up past tiered compilation, then time calls only (not the input writes).
-        while (total.Elapsed.TotalSeconds < 0.75)
+        var timing = false;
+        while (true)
         {
-            job.NextInput();
-            Assert.Equal(0, job.Run(export));
+            if (!timing && total.Elapsed.TotalSeconds >= 0.75 && turn >= jobCount * shape.Partitions)
+            {
+                // Warmed up past tiered compilation with every ring filled: time from here.
+                timing = true;
+                total.Restart();
+            }
+            else if (timing && total.Elapsed.TotalSeconds >= 3)
+            {
+                break;
+            }
+
+            var index = turn++ % jobCount;
+            var quiet = silent && blocks[index]++ % 250 >= 150;
+            for (var arm = 0; arm < arms.Length; arm++)
+            {
+                var job = jobs[arm][index];
+                job.NextInput(silent: quiet);
+                AcmReverbStats.TakePhases();
+                AcmReverbStats.TakePartitionCounts();
+                var skippedBefore = AcmReverbStats.ThreadCounts.ZeroTransforms;
+                var start = Stopwatch.GetTimestamp();
+                Assert.Equal(0, job.Run(arms[arm]));
+                var ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                var (phases, compared) = AcmReverbStats.TakePhases();
+                var (mixed, skipped) = AcmReverbStats.TakePartitionCounts();
+                if (!timing)
+                {
+                    continue;
+                }
+
+                times[arm].Add(ms);
+                for (var phase = 0; phase < phases.Length; phase++)
+                {
+                    phaseSums[arm][phase] += phases[phase];
+                }
+
+                counts[arm][0] += compared;
+                counts[arm][1] += mixed;
+                counts[arm][2] += skipped;
+                counts[arm][3] += AcmReverbStats.ThreadCounts.ZeroTransforms - skippedBefore;
+            }
         }
 
-        total.Restart();
-        while (total.Elapsed.TotalSeconds < 1.5)
+        string? Split(int arm)
         {
-            job.NextInput();
-            var start = Stopwatch.GetTimestamp();
-            job.Run(export);
-            elapsed += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-            calls++;
+            if (!AcmReverbStats.Enabled)
+            {
+                return null;
+            }
+
+            double calls = times[arm].Count;
+            return string.Join(' ', Enum.GetValues<AcmReverbStats.Phase>().Where(phase => phase != AcmReverbStats.Phase.Count)
+                       .Select(phase => $"{phase}={phaseSums[arm][(int)phase] / calls:F3}")) +
+                   $" untimed={(times[arm].Sum() - phaseSums[arm].Sum()) / calls:F3} " +
+                   $"compared_kb={counts[arm][0] / 1024.0 / calls:F0} mixed={counts[arm][1] / calls:F0} " +
+                   $"zero_skipped={counts[arm][2] / calls:F0} zero_transforms={counts[arm][3] / calls:F2} calls={calls}";
         }
 
-        return elapsed / calls;
+        double Median(int arm)
+        {
+            var sorted = times[arm].Order().ToArray();
+            return sorted[sorted.Length / 2];
+        }
+
+        return arms.Length == 1
+            ? (Median(0), 0, Split(0), null)
+            : (Median(0), Median(1), Split(0), Split(1));
     }
 
     private static byte[] RandomSpectrum(System.Random random, int bins, uint format)
