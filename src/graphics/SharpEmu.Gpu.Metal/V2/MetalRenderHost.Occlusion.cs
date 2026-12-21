@@ -263,7 +263,7 @@ internal sealed partial class MetalRenderHost
         NoteRecordedWork();
     }
 
-    private unsafe void EncodeOcclusionReduction(nint encoder, OcclusionBatch batch, uint length)
+    private unsafe void EncodeOcclusionReduction(nint encoder, OcclusionBatch batch, uint length, bool concurrent = false)
     {
         MetalNative.SendVoid(encoder, SelOcclusionPipeline, _oqPipeline);
         // One prefix sum per run of slots, each carried from and into its own queue's count; the encoder is
@@ -275,6 +275,12 @@ internal sealed partial class MetalRenderHost
             if (first >= length) break;
             var end = index + 1 < segments.Count ? Math.Min((uint)segments[index + 1].FirstSlot, length) : length;
             var count = end - first;
+            if (concurrent && index != 0)
+            {
+                // A concurrent encoder does not order its dispatches: the next run may carry this one's count.
+                MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
+            }
+
             MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, batch.Counts, (nuint)(first * sizeof(ulong)), 0);
             MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, batch.Results, (nuint)(first * sizeof(ulong)), 1);
             MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, _oqBank, (nuint)(segments[index].Queue * sizeof(ulong)), 2);
@@ -284,6 +290,48 @@ internal sealed partial class MetalRenderHost
         }
 
         _oqReductions++;
+    }
+
+    // SHARPEMU_METAL_V2_OCCLUSION_SUMS_IN_ENCODER (on; =0 off): prefix sums still owed when a guest compute encoder is
+    // about to end (EndEncoders, a held-label fold) are encoded at its end instead of in a compute encoder of their own
+    // after it. The open encoder began after every pass whose counts they read had ended (a pass ends any compute
+    // encoder, and the encoder fence makes the next one wait for its fragment stage), so they read the same counts; a
+    // buffer memory barrier before, between (a concurrent encoder does not order its dispatches) and after them orders
+    // them after the encoder's earlier dispatches and before whatever lands in it later (a folded label copy that reads
+    // them). Demon's Souls opened ~18 such encoders a frame (PASS-PROF occlusion-prefix-sums, 0.54 ms).
+    internal bool OcclusionSumsInEncoder { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_OCCLUSION_SUMS_IN_ENCODER") != "0";
+
+    private long _oqSumsInEncoder;
+
+    /// <summary>Batches of occlusion prefix sums encoded at the end of an open compute encoder.</summary>
+    internal long OcclusionSumsFoldedInEncoder => Interlocked.Read(ref _oqSumsInEncoder);
+
+    private void TryEncodeOcclusionReductionsInComputeEncoder()
+    {
+        if (_oqPendingReductions.Count == 0 || !OcclusionSumsInEncoder || _computeEncoder == 0 || _renderEncoder != 0 ||
+            EncoderOrdering != EncoderOrderingMode.Fence)
+        {
+            return;
+        }
+
+        var encoder = _computeEncoder;
+        NoteRecordedWork();
+        foreach (var (batch, length) in _oqPendingReductions)
+        {
+            MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
+            EncodeOcclusionReduction(encoder, batch, length, concurrent: _computeEncoderConcurrent);
+        }
+
+        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
+        // The next guest dispatch binds its own pipeline again; its buffers are bound per dispatch.
+        _boundComputePipeline = 0;
+        _oqPendingReductions.Clear();
+        _oqSumsInEncoder++;
+        if (PassProfileEnabled)
+        {
+            PassProfileNoteWork("occlusion-prefix-sums", "transfer");
+        }
     }
 
     // Called with no encoder open, before label copies are encoded and before the command buffer commits: the

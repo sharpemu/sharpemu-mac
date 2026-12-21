@@ -57,9 +57,22 @@ internal sealed partial class MetalRenderHost
     internal (long Batches, long Copies, long Declined) LabelScatterTotals =>
         (_labelScatterBatches, _labelScatterCopies, _labelScatterDeclined);
 
-    private unsafe bool TryEncodeLabelScatter(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false)
+    // The occlusion prefix sums still owed ride in the first segment's scatter encoder, after its barrier and ahead of
+    // its copies (SHARPEMU_METAL_V2_OCCLUSION_SUMS_IN_ENCODER): one compute encoder at a landing instead of a sums encoder
+    // and a copy encoder. The barrier orders them after every pass whose counts they read, as the encoder fence did, and
+    // a buffer barrier orders the copies (which read the sums through device addresses) after them. They publish
+    // nothing for the CPU themselves, so landing after the barrier rather than before it changes no visibility.
+    private bool _sumsRideFirstSegment;
+    private long _oqSumsWithLabels;
+
+    /// <summary>Landings whose owed occlusion prefix sums were encoded in the label scatter encoder.</summary>
+    internal long OcclusionSumsWithLabels => Interlocked.Read(ref _oqSumsWithLabels);
+
+    private unsafe bool TryEncodeLabelScatter(
+        nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false, bool withSums = false)
     {
-        if (!LabelScatterEnabled || copies.Length < LabelScatterMinCopies)
+        // With sums owed the encoder is paid for anyway, so a short batch scatters too.
+        if (!LabelScatterEnabled || (copies.Length < LabelScatterMinCopies && !withSums))
         {
             return false;
         }
@@ -80,6 +93,20 @@ internal sealed partial class MetalRenderHost
         }
 
         WaitForPreviousEncoder(encoder, render: false);
+        if (withSums && _oqPendingReductions.Count != 0)
+        {
+            // The encoder is serial: the sums run in pass order, each queue's count carried from one to the next.
+            foreach (var (batch, length) in _oqPendingReductions)
+            {
+                EncodeOcclusionReduction(encoder, batch, length);
+            }
+
+            _oqPendingReductions.Clear();
+            MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
+            _oqSumsWithLabels++;
+            NoteRecordedWork();
+        }
+
         EncodeLabelScatterDispatch(encoder, in list, sources, buffers, count);
         EndAndReleaseEncoder(encoder, render: false);
         _encodersInBuffer++;
@@ -269,6 +296,12 @@ internal sealed partial class MetalRenderHost
     private bool TryLandHeldCopiesInComputeEncoder()
     {
         var copies = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_deferredLabelCopies);
+        if (_computeEncoder != 0 && _renderEncoder == 0 && !_encodingDeferredLabels)
+        {
+            // Prefix sums the copies may read go ahead of them in the same encoder rather than refusing the fold.
+            TryEncodeOcclusionReductionsInComputeEncoder();
+        }
+
         if (_computeEncoder == 0 || _renderEncoder != 0 || _encodingDeferredLabels || !MayFoldHeldCopies(copies))
         {
             return false;

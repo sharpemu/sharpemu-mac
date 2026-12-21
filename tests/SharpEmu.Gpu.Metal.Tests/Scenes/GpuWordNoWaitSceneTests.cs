@@ -34,6 +34,9 @@ public sealed class GpuWordNoWaitSceneTests(ITestOutputHelper output) : SceneTes
         if (rig is null) return;
         var host = rig.Host;
         Assert.True(host.WriteFences && host.EagerWriteFences, "eager write fences are on by default");
+        // Both submissions are compute: a lazy eager fence would wait for the encoder they share to end
+        // (EncoderCutSceneTests); the eager fence that ends it is what this read is served by.
+        host.LazyWriteFences = false;
         var (word, later, writer, consumer) = WriterAndLater(rig);
         var plantedBefore = host.WriteFenceCounters.Planted;
         var waitsBefore = host.WriteFenceCounters;

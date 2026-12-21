@@ -27,15 +27,20 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
     private const uint Words = 64;
     private const uint LaterGroups = 16;
 
-    [Fact]
-    public void AWordAnEarlySubmissionWroteIsReadWhileALaterSubmissionInTheSameBufferIsHeld()
+    // With eager fences on (the default) the learned block still ends the compute encoder the two submissions would
+    // share: lazy eager fences (SHARPEMU_METAL_V2_LAZY_WRITE_FENCES) leave only unlearned writes to the next encoder end.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWordAnEarlySubmissionWroteIsReadWhileALaterSubmissionInTheSameBufferIsHeld(bool eager)
     {
         using var rig = CreateRig();
         if (rig is null) return;
         var host = rig.Host;
         Assert.True(host.WriteFences, "write fences are on by default");
+        host.LazyWriteFences = true;
         // The learned fences: an eager one would answer the first read too (GpuWordNoWaitSceneTests).
-        host.EagerWriteFences = false;
+        host.EagerWriteFences = eager;
         var word = rig.Memory.Allocate(Words * 4, 256);
         // Apart, so the two submissions' write ranges stay two records rather than merging into one.
         var later = rig.Memory.Allocate(Words * 4 * LaterGroups, 0x10000);
@@ -84,7 +89,8 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
             host.WriteFencePlantedHook = buffer => MetalV2Native.SendEventValue(buffer, SelEncodeWaitForEvent, gate, 1);
             RunBoth(rig, writer, consumer);
             host.WriteFencePlantedHook = null;
-            Assert.Equal(plantedBefore + 1, host.WriteFenceCounters.Planted);
+            // The learned block's fence after the writer; with eager fences the consumer's boundary may remember one more.
+            Assert.InRange(host.WriteFenceCounters.Planted, plantedBefore + 1, plantedBefore + (eager ? 2 : 1));
 
             var value = ReadWord(host, word + 4);
             Assert.Equal(0, Volatile.Read(ref released));
@@ -124,6 +130,9 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
         if (rig is null) return;
         var host = rig.Host;
         Assert.True(host.WriteFences, "write fences are on by default");
+        // The fence has to sit between the two compute submissions: an eager one that ends their shared encoder (a lazy
+        // one would wait for that encoder to end, EncoderCutSceneTests).
+        host.LazyWriteFences = false;
         var word = rig.Memory.Allocate(Words * 4, 256);
         var later = rig.Memory.Allocate(Words * 4 * LaterGroups, 0x10000);
         var writer = rig.Dispatch(new ScenePm4(), ScenePrograms.StoreGlobalId, Descriptors.Buffer(word, 4, Words, format: 20), 1).ToArray();
