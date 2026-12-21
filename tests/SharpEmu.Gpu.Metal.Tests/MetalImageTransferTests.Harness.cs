@@ -50,6 +50,11 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
 
     void IMetalSubmissionContext.EncoderStarted(nint encoder, bool render) => EncodersStarted++;
 
+    /// <summary>The encoders ended through this context, where the host updates its encoder fence.</summary>
+    public int EncodersEnded { get; private set; }
+
+    void IMetalSubmissionContext.EncoderEnding(nint encoder, bool render) => EncodersEnded++;
+
     public void Begin() => CommandBuffer = MetalNative.Send(MetalNative.Send(_queue, SelCommandBuffer), SelRetain);
 
     public void Submit()
