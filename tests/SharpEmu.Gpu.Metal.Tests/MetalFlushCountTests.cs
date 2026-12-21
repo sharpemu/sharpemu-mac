@@ -196,6 +196,55 @@ public sealed class MetalFlushCountTests(ITestOutputHelper output)
         return (rig.Read(Address, Width * Height * 4), passes, encoderOpen);
     }
 
+    // A deferred flush owes a commit, then the command thread stays busy with slices that post nothing: the worker's
+    // passes run no item. The park is bounded by what is left of the age limit, the first pass after the limit commits
+    // ("stream-overdue"), and a commit held for a buffer queued on the GPU parks 1 ms at a time and commits on the first
+    // pass after the GPU is down to one buffer. Before, the overdue check ran only after a pass that ran an item.
+    [Fact]
+    public void AnOwedCommitIsMadeByAPassThatRanNoItem()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        host.AssumeStreamBusy = true;
+        host.HoldFlushForPass = false;
+        host.HoldAgeWhileGpuQueued = true;
+        host.AssumeBuffersInFlight = 1;
+        host.CoalesceMaxTicks = long.MaxValue / 4;
+        _ = host.TakeStreamCommitReasons();
+        _ = host.TakeQueuedGpuHeldCommits();
+
+        // Nothing owed: the park is what the worker asked for.
+        Assert.Equal(100, host.CommandThreadParkMilliseconds(100));
+
+        _ = host.EnsureComputeEncoder();
+        host.NoteStreamSubmission(1, 1);
+        ((ICommandStreamHost)host).Flush();
+        Assert.Equal(string.Empty, host.TakeStreamCommitReasons());
+
+        // Owed, far from the limit: the full park. Then a limit 5 ms away: at most 5 ms.
+        Assert.Equal(100, host.CommandThreadParkMilliseconds(100));
+        host.CoalesceMaxTicks = System.Diagnostics.Stopwatch.Frequency / 200;
+        Assert.InRange(host.CommandThreadParkMilliseconds(100), 1, 5);
+        host.FinishCommandThreadBatch(ran: 0);
+        Assert.Equal(string.Empty, host.TakeStreamCommitReasons());
+
+        // Past the limit with a buffer queued behind the running one: held, the park is 1 ms.
+        host.CoalesceMaxTicks = 0;
+        host.AssumeBuffersInFlight = 2;
+        Assert.Equal(1, host.CommandThreadParkMilliseconds(100));
+        host.FinishCommandThreadBatch(ran: 0);
+        Assert.Equal(string.Empty, host.TakeStreamCommitReasons());
+        Assert.Equal(1L, host.TakeQueuedGpuHeldCommits());
+
+        // The GPU is down to one buffer: the next pass that ran nothing commits.
+        host.AssumeBuffersInFlight = 1;
+        host.FinishCommandThreadBatch(ran: 0);
+        Assert.Equal("stream-overdue:1", host.TakeStreamCommitReasons());
+        Assert.Equal(100, host.CommandThreadParkMilliseconds(100));
+        host.FlushCommandBuffer();
+    }
+
     private bool RequireDevice()
     {
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")

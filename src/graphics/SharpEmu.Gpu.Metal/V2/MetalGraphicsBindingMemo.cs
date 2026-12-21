@@ -43,5 +43,14 @@ internal sealed class MetalGraphicsBindingMemo
     internal void Record(MetalGraphicsBindingStage stage, nint selector, int slot, nint buffer, ulong offset) =>
         _entries[(int)stage * 2 + slot] = new Entry { Known = true, Selector = selector, Buffer = buffer, Offset = offset };
 
+    // Another writer sent something else to the slot (MetalRenderHost.SendRenderBuffer and its siblings).
+    internal void Forget(MetalGraphicsBindingStage stage, int slot)
+    {
+        if ((uint)slot < 2)
+        {
+            _entries[(int)stage * 2 + slot] = default;
+        }
+    }
+
     internal void Reset() => Array.Clear(_entries);
 }

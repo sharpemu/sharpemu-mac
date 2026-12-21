@@ -69,10 +69,13 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     bool IConcurrentResolveHost.KernelFillWritesLogged => true;
 
     // TryClearImageFromBuffer, TryAbsorbDccFill and TryFillDccMetadata log their destination range when they take a clear
-    // (MetalGpuWriteRanges.LogHostWrite), so a resolution ahead of one is checked against it at the take.
-    bool IConcurrentResolveHost.ImageClearWritesLogged => true;
+    // (MetalGpuWriteRanges.LogHostWrite), so a resolution ahead of one is checked against it at the take; with
+    // LogHostClears off they log nothing and the prefetch refuses such a job as before.
+    bool IConcurrentResolveHost.ImageClearWritesLogged => LogHostClears;
 
     bool IConcurrentResolveHost.IsStillCurrentAcrossDispatches(object assumptions) => IsConcurrentResolveStillCurrentAcrossDispatches(assumptions);
+
+    bool IConcurrentResolveHost.StillHoldsUncounted(object assumptions) => IsConcurrentResolveStillCurrent(assumptions, count: false);
 
     private long _writeLogRefusals;
     // Clean word reads under a pending recorded GPU write: on the worker answered with the landed value (through the copy
@@ -814,13 +817,13 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // is open belongs to an item ahead of the draw (the worker takes the draw only after them), so the draw sees it;
     // once that write has completed its record is gone and a clean answer read before it is clean again (the bytes it
     // read are not), which only the log still shows (ACleanReadIsNotCurrentOnceAWriteRecordedAfterItCompletes).
-    internal bool IsConcurrentResolveStillCurrent(object assumptionsObject)
+    internal bool IsConcurrentResolveStillCurrent(object assumptionsObject, bool count = true)
     {
         var assumptions = (ConcurrentAssumptions)assumptionsObject;
         if (assumptions.Superseded ||
-            (assumptions.WriteLogVersion != _gpuWrites.WriteLogVersion && LoggedWriteCoversRead(assumptions)))
+            (assumptions.WriteLogVersion != _gpuWrites.WriteLogVersion && LoggedWriteCoversRead(assumptions, count)))
         {
-            Interlocked.Increment(ref _writeLogRefusals);
+            CountTake(ref _writeLogRefusals, count);
             return false;
         }
 
@@ -829,7 +832,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             var now = OwnershipVersions();
             if (assumptions.Versions == now)
             {
-                Interlocked.Increment(ref _takeRecheckEqual);
+                CountTake(ref _takeRecheckEqual, count);
                 return true;
             }
 
@@ -842,7 +845,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                 // refused), and with no owned answer nothing retiring can turn an answer: every answer stands as the
                 // re-test below would give it for the bytes read. The re-test can still differ where an owner test is
                 // coarser than the read (a pending write elsewhere in a tested line); the bytes read cannot.
-                Interlocked.Increment(ref _takeRecheckWriteLogOnly);
+                CountTake(ref _takeRecheckWriteLogOnly, count);
                 if (!TakeWriteLogRecheckVerify)
                 {
                     return true;
@@ -850,13 +853,13 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
                 if (!RecheckAnswers(assumptions))
                 {
-                    Interlocked.Increment(ref _takeRecheckVerifyDiffered);
+                    CountTake(ref _takeRecheckVerifyDiffered, count);
                 }
 
                 return true;
             }
 
-            Interlocked.Increment(ref _takeRecheckMoved[moved]);
+            CountTake(ref _takeRecheckMoved[moved], count);
         }
         else if (TakeOwnedShortcut != OwnedShortcutMode.Off && !assumptions.OwnedLapsesUnseen && assumptions.SerialKnown &&
                  assumptions.Versions == OwnershipVersions() && SignaledSerial() == assumptions.KnownSerial)
@@ -866,7 +869,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             // which drops only records the completed serial reaches, and a serial that reaches none of them now is the
             // one they were answered under. Every clean answer stands while no version moved (nothing made bytes newly
             // owned). So the re-test below would give every answer again.
-            Interlocked.Increment(ref _takeRecheckOwnedEqual);
+            CountTake(ref _takeRecheckOwnedEqual, count);
             assumptions.TakenByShortcut = true;
             if (TakeOwnedShortcut == OwnedShortcutMode.Verify && !RecheckAnswers(assumptions))
             {
@@ -877,7 +880,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                     return false;
                 }
 
-                Interlocked.Increment(ref _takeOwnedShortcutVerifyFailed);
+                CountTake(ref _takeOwnedShortcutVerifyFailed, count);
                 throw GpuFatal.Fatal(
                     "[METAL-V2][TAKE_OWNED] verify mismatch: the owned-answer shortcut took a resolution whose answers " +
                     $"re-test otherwise: field=answers first={FirstDifferingAnswer(assumptions)} serial={assumptions.KnownSerial} answers={assumptions.Answers.Count}.");
@@ -887,7 +890,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         }
         else
         {
-            Interlocked.Increment(ref _takeRecheckOwned);
+            CountTake(ref _takeRecheckOwned, count);
         }
 
         return RecheckAnswers(assumptions);
@@ -1043,6 +1046,16 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     internal bool IsConcurrentResolveStillCurrentAcrossDispatches(object assumptionsObject) =>
         IsConcurrentResolveStillCurrent(assumptionsObject);
 
+    // A take check's counters count takes: a verify path that asks again after a difference (whether the answers still
+    // hold, to tell a race from a hole) does not count the same take twice.
+    private static void CountTake(ref long counter, bool count)
+    {
+        if (count)
+        {
+            Interlocked.Increment(ref counter);
+        }
+    }
+
     // On a resolving thread ahead of the worker, for a verify that found two readers of one resolution disagreeing: a
     // GPU write logged since the resolution began covers what it read, so its reads straddle that write (an answer
     // cached before it, a fresh test or a copy read after it) and the take refuses it (latched: Superseded). The worker
@@ -1112,7 +1125,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
     // On the worker, which logs: whether a GPU write logged since the resolution began covers a range it answered or read
     // through a copy.
-    private bool LoggedWriteCoversRead(ConcurrentAssumptions assumptions)
+    private bool LoggedWriteCoversRead(ConcurrentAssumptions assumptions, bool count)
     {
         foreach (var (_, address, size, owned) in assumptions.Answers)
         {
@@ -1124,7 +1137,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                     (address & (ConcurrentPageBytes - 1)) == 0 && assumptions.ReadLines(address) is { } lines &&
                     !LoggedWriteCoversLines(assumptions.WriteLogVersion, address, lines))
                 {
-                    Interlocked.Increment(ref _writeLogLinesExcused);
+                    CountTake(ref _writeLogLinesExcused, count);
                     assumptions.TakenByShortcut = true;
                     continue;
                 }
@@ -1260,7 +1273,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     }
 
     // Diagnostics (DescribeGuestRangeForDiagnostics): the first owner the resolving thread's test names, any thread.
-    private string ConcurrentOwnerForDiagnostics(ulong address, ulong size) =>
+    internal string ConcurrentOwnerForDiagnostics(ulong address, ulong size) =>
         ConcurrentOwner(address, size, scope: null) is var cause && cause == AbandonCause.None ? "none" : AbandonCauseNames[(int)cause];
 
     private bool PendingCommandWriteHoldsForDiagnostics(ulong address, ulong size) => PendingCommandWriteHolds(address, size);

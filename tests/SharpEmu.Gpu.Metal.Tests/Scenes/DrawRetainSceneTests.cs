@@ -493,6 +493,75 @@ public sealed class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBa
         return CounterPattern.Matches(report).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
     }
 
+    // Verify counts a draw as verified only once its bindings compared equal. When the command buffer is committed
+    // between the expectation and the full path's binds (here right after the expectation), the expected argument bytes
+    // name the committed buffer's uploads and are not comparable: the comparison is skipped and counted, not refused.
+    [Fact]
+    public void VerifySkipsAComparisonACommitCameBetween()
+    {
+        if (EngineReplayOff)
+        {
+            return;
+        }
+
+        using var retain = new RetainMode(DrawRetain.RetainMode.Verify);
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var world = CreateWorld(rig);
+        Frame(world);
+        Frame(world);
+        _ = DrawRetain.TakeReport();
+        var skippedBefore = rig.Host.RetainVerifySkipped;
+        rig.Host.RetainExpectedProbe = () => rig.Host.FlushCommandBuffer();
+        Frame(world);
+        rig.Host.RetainExpectedProbe = null;
+        var report = DrawRetain.TakeReport();
+        Output.WriteLine(report);
+        var counters = CounterPattern.Matches(report).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
+        Assert.Empty(rig.Fatals);
+        Assert.True(Count(counters, "verify_skipped") >= 1, report);
+        Assert.Equal(0, Count(counters, "verified"));
+        Assert.Equal(Count(counters, "verify_skipped"), rig.Host.RetainVerifySkipped - skippedBefore);
+
+        // Without a commit between, the same draws compare and count as verified.
+        Frame(world);
+        var after = CounterPattern.Matches(DrawRetain.TakeReport()).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
+        Assert.True(Count(after, "verified") >= 1);
+        Assert.Equal(0, Count(after, "verify_skipped"));
+        Assert.Empty(rig.Fatals);
+    }
+
+    // A capture holds sampler handles; once the host's samplers are released and made anew (the sampler generation
+    // moves), a retained draw is refused (samplers) and the full path binds the current ones.
+    [Fact]
+    public void ARetainedDrawIsRefusedOnceTheSamplersWereReleased()
+    {
+        if (EngineReplayOff)
+        {
+            return;
+        }
+
+        using var retain = new RetainMode(DrawRetain.RetainMode.On);
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var world = CreateWorld(rig);
+        Frame(world);
+        Frame(world);
+        Assert.True(rig.Host.RetainCounts.Served > 0, "nothing was served from a retained capture");
+        _ = DrawRetain.TakeReport();
+
+        rig.Host.AdvanceSamplerGenerationForTest();
+        Frame(world);
+        var report = DrawRetain.TakeReport();
+        Output.WriteLine(report);
+        var counters = CounterPattern.Matches(report).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
+        // Each capture made under the released samplers is refused once and its key captured again by the full path;
+        // later draws of that key in the frame hit the new capture.
+        Assert.True(Count(counters, "samplers") >= 1, report);
+        Assert.True(Count(counters, "captures") >= Count(counters, "samplers"), report);
+        Assert.Empty(rig.Fatals);
+    }
+
     // A host movie that gains a frame after a draw was captured: the full path may now swap the draw's texture for a
     // decoded plane, so a retained draw is refused (host_movie) and the full path decides.
     [Fact]

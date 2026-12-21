@@ -87,16 +87,26 @@ internal sealed partial class MetalRenderHost
             ran = _commandThread.RunBatch(deadline, CommandItemBatch, _betweenCommandItems!);
         }
 
-        // The worker running out of items says nothing about the stream: the command thread is usually
-        // still interpreting. The open buffer goes out when the stream has nothing runnable
-        // (RequestIdleCommit), when it holds enough, or when its first deferred flush is overdue.
-        // Held label copies go out with that commit too: flushing them after every batch committed the
-        // buffer some 2500 times a second, a batch being a handful of items.
+        FinishCommandThreadBatch(ran);
+    }
+
+    // The worker running out of items says nothing about the stream: the command thread is usually
+    // still interpreting. The open buffer goes out when the stream has nothing runnable
+    // (RequestIdleCommit), when it holds enough, or when its first deferred flush is overdue.
+    // Held label copies go out with that commit too: flushing them after every batch committed the
+    // buffer some 2500 times a second, a batch being a handful of items.
+    // The overdue check runs after every pass, also one that ran nothing: with the lazy slice prologue a producer busy
+    // with slices that post nothing (blocked heads re-run by wakes, yield checks) no longer wakes the worker, so the
+    // pass that follows a timed park (WaitForCommandThreadWork) or a completion's wake is the only one that would see
+    // the age limit or the queued-GPU hold run out. It costs one field read while no commit is owed.
+    internal void FinishCommandThreadBatch(int ran)
+    {
         if (ran != 0)
         {
             _lastProgressTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-            CommitCoalescedIfOverdue();
         }
+
+        CommitCoalescedIfOverdue();
     }
 
     private string FormatCommandThreadCounters()
@@ -172,7 +182,31 @@ internal sealed partial class MetalRenderHost
 
         // The flag is set, fenced, then the work checked: the command thread reads it after it queues
         // (DeferredCommandThread.ParkConsumer). A wake from elsewhere (a relay command, a completion) sets the event.
-        _ = thread.ParkConsumer(_workerWake, milliseconds, WorkerSpinTicks);
+        _ = thread.ParkConsumer(_workerWake, CommandThreadParkMilliseconds(milliseconds), WorkerSpinTicks);
+    }
+
+    /// <summary>
+    /// How long the worker may park for the command thread's next item. While a deferred Stream flush owes a commit,
+    /// at most until its age limit runs out (at least 1 ms), and 1 ms once it is past the limit but held (an open
+    /// pass, a buffer queued on the GPU): no item may come to end the park, so the next pass's overdue check
+    /// (<see cref="FinishCommandThreadBatch"/>) is what bounds the commit's delay.
+    /// </summary>
+    internal int CommandThreadParkMilliseconds(int requested)
+    {
+        var since = _commitWantedSince;
+        if (since == 0 || requested <= 1)
+        {
+            return requested;
+        }
+
+        var remaining = CoalesceMaxTicks - (System.Diagnostics.Stopwatch.GetTimestamp() - since);
+        if (remaining <= 0)
+        {
+            return 1;
+        }
+
+        var milliseconds = Math.Ceiling(remaining * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+        return milliseconds >= requested ? requested : Math.Max(1, (int)milliseconds);
     }
 
     // SHARPEMU_METAL_V2_WORKER_SPIN_US: how long the worker spins for the command thread's next item before it parks

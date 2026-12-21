@@ -1032,7 +1032,14 @@ internal sealed class MetalGpuWriteRanges
     /// <paramref name="maxSequence"/> (<see cref="Sequence"/> when the fence's point was chosen):
     /// a record noted or folded since then keeps waiting for the serial.
     /// </summary>
-    public void StampFence(ulong serial, ulong fence, ulong maxSequence)
+    public void StampFence(ulong serial, ulong fence, ulong maxSequence) => StampFence(serial, fence, maxSequence, landsLater: null);
+
+    /// <summary>
+    /// <see cref="StampFence(ulong, ulong, ulong)"/>, leaving out the records over which <paramref name="landsLater"/>
+    /// (start, size) says a write recorded now lands only after the fence (a copy held to the commit): they keep
+    /// waiting for the serial.
+    /// </summary>
+    public void StampFence(ulong serial, ulong fence, ulong maxSequence, Func<ulong, ulong, bool>? landsLater)
     {
         BeginMutation();
         try
@@ -1040,7 +1047,8 @@ internal sealed class MetalGpuWriteRanges
             for (var index = 0; index < _count; index++)
             {
                 ref var record = ref _records[index];
-                if (record.Serial == serial && record.Fence == 0 && record.Sequence <= maxSequence)
+                if (record.Serial == serial && record.Fence == 0 && record.Sequence <= maxSequence &&
+                    (landsLater is null || !landsLater(record.Start, record.End - record.Start)))
                 {
                     record.Fence = fence;
                 }

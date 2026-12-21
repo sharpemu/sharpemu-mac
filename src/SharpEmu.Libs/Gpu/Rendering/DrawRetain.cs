@@ -71,6 +71,8 @@ public static class DrawRetain
         // A host movie has a frame: the full path may swap a texture for a decoded plane (FindHostMovieBindings),
         // which depends on the movie's state, not on anything the capture is stamped by.
         HostMovie,
+        // The host released its samplers since the capture (a sampler generation moved): the captured handles may be gone.
+        Samplers,
         Patch,
         VertexClamp,
         Images,
@@ -80,7 +82,7 @@ public static class DrawRetain
     }
 
     private static readonly string[] RefusalNames =
-        ["no_entry", "content", "host_off", "rendering", "traces", "bindless", "host_movie", "patch", "vertex_clamp", "images", "buffers", "vertex"];
+        ["no_entry", "content", "host_off", "rendering", "traces", "bindless", "host_movie", "samplers", "patch", "vertex_clamp", "images", "buffers", "vertex"];
 
     /// <summary>Why a sealed draw left no retained basis.</summary>
     public enum CaptureRefusal
@@ -97,6 +99,7 @@ public static class DrawRetain
     private static readonly ThreadCounter _lookups = new();
     private static readonly ThreadCounter _hits = new();
     private static readonly ThreadCounter _verified = new();
+    private static readonly ThreadCounter _verifySkipped = new();
     private static readonly ThreadCounter _captures = new();
     private static readonly ThreadCounter _evictions = new();
     private static readonly ThreadCounter[] _refusals = Array.ConvertAll(RefusalNames, _ => new ThreadCounter());
@@ -106,7 +109,11 @@ public static class DrawRetain
 
     internal static void NoteHit() => _hits.Increment();
 
+    // Verify: a retained draw whose bindings were compared with the full path's and found equal, and one whose
+    // comparison was skipped (the full path bound nothing, or committed the command buffer in between).
     internal static void NoteVerified() => _verified.Increment();
+
+    internal static void NoteVerifySkipped() => _verifySkipped.Increment();
 
     internal static void NoteCapture() => _captures.Increment();
 
@@ -124,14 +131,15 @@ public static class DrawRetain
 
     /// <summary>
     /// The counters since the last call: lookups (draws the adjacent replay did not take that looked up a basis),
-    /// hits (or, under verify, draws that would have hit and were compared), captures, table evictions, and the
+    /// hits, verified (under verify, draws that would have hit whose bindings compared equal with the full path's),
+    /// verify_skipped (such draws with nothing to compare), captures, table evictions, and the
     /// refusals of lookups and of captures by reason.
     /// </summary>
     public static string TakeReport()
     {
         var builder = new StringBuilder();
         builder.Append(CultureInfo.InvariantCulture,
-            $"draw_retain=(mode={Mode.ToString().ToLowerInvariant()},lookups={_lookups.Take()},hits={_hits.Take()},verified={_verified.Take()},captures={_captures.Take()},evictions={_evictions.Take()},refused=[");
+            $"draw_retain=(mode={Mode.ToString().ToLowerInvariant()},lookups={_lookups.Take()},hits={_hits.Take()},verified={_verified.Take()},verify_skipped={_verifySkipped.Take()},captures={_captures.Take()},evictions={_evictions.Take()},refused=[");
         Append(builder, RefusalNames, _refusals);
         builder.Append("],capture_refused=[");
         Append(builder, CaptureRefusalNames, _captureRefusals);

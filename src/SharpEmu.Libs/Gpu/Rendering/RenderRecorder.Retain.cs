@@ -199,13 +199,14 @@ internal sealed partial class RenderRecorder
             // with this key captures again.
             _retained.Remove(basis.Key);
             _retainedOld.Remove(basis.Key);
+
             return DrawRetain.Refuse(refusal);
         }
 
         if (verify)
         {
+            // Counted as verified once the full path's bindings compared equal (FinishRetainVerify).
             _retainVerifyPending = true;
-            DrawRetain.NoteVerified();
             return false;
         }
 
@@ -267,9 +268,18 @@ internal sealed partial class RenderRecorder
     private void FinishRetainVerify()
     {
         _retainVerifyPending = false;
-        if (_host.VerifyRetainedDraw() is { } difference)
+        if (_host.VerifyRetainedDraw(out var compared) is { } difference)
         {
             throw _host.Fatal($"A retained draw (SHARPEMU_DRAW_RETAIN=verify) differs from the full path: {difference}.");
+        }
+
+        if (compared)
+        {
+            DrawRetain.NoteVerified();
+        }
+        else
+        {
+            DrawRetain.NoteVerifySkipped();
         }
     }
 }

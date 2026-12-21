@@ -97,11 +97,12 @@ public sealed unsafe class MetalDrawEncodeTests(ITestOutputHelper output)
         return buffer;
     }
 
-    private static PipelineHandle Pipeline(MetalPassRig rig, ulong id)
+    private static PipelineHandle Pipeline(MetalPassRig rig, ulong id, string vertexSource = VertexSource,
+        GpuPrimitiveTopology topology = GpuPrimitiveTopology.TriangleList)
     {
         var host = rig.Host;
         var vertex = new ShaderProgram(id, host.CreateShaderModule(
-            new MetalCompiledGuestShader(new Gen5MslShader(VertexSource, "gen5_vs", Gen5MslStage.Vertex, 1)),
+            new MetalCompiledGuestShader(new Gen5MslShader(vertexSource, "gen5_vs", Gen5MslStage.Vertex, 1)),
             ShaderStage.Vertex, id, id));
         var pixel = new ShaderProgram(id + 1, host.CreateShaderModule(
             new MetalCompiledGuestShader(new Gen5MslShader(PixelSource, "gen5_ps", Gen5MslStage.Pixel, 1)),
@@ -109,7 +110,7 @@ public sealed unsafe class MetalDrawEncodeTests(ITestOutputHelper output)
         var parameters = new PipelineStaticParameters
         {
             ColorCount = 1,
-            Topology = GpuPrimitiveTopology.TriangleList,
+            Topology = topology,
             Samples = 1,
             DepthClipEnable = true,
         };
@@ -183,6 +184,94 @@ public sealed unsafe class MetalDrawEncodeTests(ITestOutputHelper output)
             Assert.Equal((byte)(Colours[quad].Red * 255), fast.Pixels[at]);
             Assert.Equal((byte)(Colours[quad].Green * 255), fast.Pixels[at + 1]);
             Assert.Equal((byte)255, fast.Pixels[at + 3]);
+        }
+    }
+
+    // A vertex program that reads its one vertex stream from the last vertex-buffer slot, 30 (stream 28), where the point
+    // form's per-draw size block also goes. It draws the second quarter of the target, red when the record it reads is
+    // the first quad's first corner (x = -1) and black otherwise.
+    private const string Slot30Source =
+        """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Gen5VsOut
+        {
+            float4 sharpemu_position [[position]];
+            float4 color;
+        };
+
+        vertex Gen5VsOut gen5_vs(uint vertex_id [[vertex_id]], device const float4* records [[buffer(30)]])
+        {
+            const float2 corners[6] = { float2(-0.5f, -1.0f), float2(0.0f, -1.0f), float2(-0.5f, 1.0f),
+                                        float2(-0.5f, 1.0f), float2(0.0f, -1.0f), float2(0.0f, 1.0f) };
+            Gen5VsOut result = {};
+            result.sharpemu_position = float4(corners[vertex_id], 0.5f, 1.0f);
+            result.color = records[0].x == -1.0f ? float4(1.0f, 0.0f, 0.0f, 1.0f) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+            return result;
+        }
+        """;
+
+    // The point form wraps the entry, so its header and parameters stand on lines of their own.
+    private const string PointSource =
+        """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Gen5VsOut
+        {
+            float4 sharpemu_position [[position]];
+            float4 color;
+        };
+
+        vertex Gen5VsOut gen5_vs(
+            uint vertex_id [[vertex_id]],
+            device const float4* records [[buffer(2)]])
+        {
+            float4 record = records[vertex_id];
+            Gen5VsOut result = {};
+            result.sharpemu_position = float4(record.xy, 0.5f, 1.0f);
+            result.color = float4(record.z, record.w, 0.0f, 1.0f);
+            return result;
+        }
+        """;
+
+    // A draw with 29 vertex streams binds stream 28 at slot 30, a point draw sends its size block to slot 30, then a draw
+    // with the same stream 28 must bind it again: the vertex-buffer shadow still says slot 30 holds that buffer at that
+    // offset unless the point draw forgot it, and a skipped bind leaves the size block where the stream should be. The
+    // pixels are the check (the encode verify is off), so this holds whatever the verify records.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void APointDrawsSizeBlockInSlot30IsReplacedByTheNextDrawsStream28(bool shadows)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        host.EncodeVerify = false;
+        host.BufferOffsetRebind = shadows;
+        host.RasterStateShadow = shadows;
+        var buffer = QuadBuffer();
+        try
+        {
+            var slot30 = Pipeline(rig, 0x5EED_0000_7500, Slot30Source);
+            var points = Pipeline(rig, 0x5EED_0000_7600, PointSource, GpuPrimitiveTopology.PointList);
+            var target = rig.MakeTarget(Target, GpuFormat.R8G8B8A8Unorm, Width, Height);
+            var streams = new BufferBinding[29];
+            Array.Fill(streams, new BufferBinding((ulong)buffer, 0));
+            void BindStreams(MetalRenderHost h) => h.BindVertexBuffers(streams, new VertexInputInfo());
+
+            rig.Draw(slot30, [target], bind: BindStreams);
+            // The points are the last quad's black corners, in the last quarter.
+            rig.Draw(points, [target], bind: h => h.BindVertexBuffers([new BufferBinding((ulong)buffer, 3 * QuadStride)], new VertexInputInfo()));
+            rig.Draw(slot30, [target], bind: BindStreams);
+            host.FlushCommandBuffer();
+            var pixels = rig.Read(Target, TargetBytes);
+            var at = ((2 * (int)Width) + (int)(Width / 4) + 2) * 4;
+            output.WriteLine($"shadows={shadows} quarter1=({pixels[at]},{pixels[at + 1]},{pixels[at + 2]},{pixels[at + 3]})");
+            Assert.Equal(new byte[] { 255, 0, 0, 255 }, pixels[at..(at + 4)]);
+        }
+        finally
+        {
+            MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
         }
     }
 

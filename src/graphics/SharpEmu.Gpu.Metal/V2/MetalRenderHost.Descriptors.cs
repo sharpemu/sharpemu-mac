@@ -3089,6 +3089,11 @@ internal sealed partial class MetalRenderHost
             MetalNative.SendSetBuffer(encoder, selector, buffer, (nuint)offset, (nuint)slot);
             return;
         }
+        if (encoder != _renderEncoder)
+        {
+            throw Fatal($"A graphics stage buffer was bound to an encoder other than the open render encoder: slot={slot}.");
+        }
+
         _graphicsBindingAttempts[(int)stage]++;
         _encodeVerify?.ExpectBuffer(stage, slot, buffer, offset);
         var match = GraphicsBindingReuseEnabled
@@ -3103,14 +3108,12 @@ internal sealed partial class MetalRenderHost
         if (match == MetalGraphicsBindingMatch.Offset && BufferOffsetRebind)
         {
             // Argument and push blocks are ranges of one ring buffer: the slot holds it already, only the offset moves.
-            MetalV2Native.SendSetBufferOffset(encoder, OffsetSelectorOf(stage), (nuint)offset, (nuint)slot);
-            _encodeVerify?.NoteOffset(stage, slot, offset);
+            SendRenderBufferOffset(stage, offset, slot);
             _stageBufferOffsetRebinds++;
         }
         else
         {
-            MetalNative.SendSetBuffer(encoder, selector, buffer, (nuint)offset, (nuint)slot);
-            _encodeVerify?.NoteBuffer(stage, slot, buffer, offset);
+            SendRenderBuffer(stage, buffer, offset, slot);
         }
 
         if (GraphicsBindingReuseEnabled) _graphicsBindings.Record(stage, selector, slot, buffer, offset);

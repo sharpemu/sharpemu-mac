@@ -67,6 +67,8 @@ internal sealed partial class MetalRenderHost
         public ulong[] VertexOffsets = [];
         public ReplayObtain[] Obtains = [];
         public ulong[] ObtainRequested = [];
+        // The sampler generation the captured sampler handles belong to.
+        public long SamplerGeneration;
     }
 
     private long _drawRetainsServed;
@@ -97,13 +99,21 @@ internal sealed partial class MetalRenderHost
     private nint[] _retainExpectedVertexBuffers = [];
     private ulong[] _retainExpectedVertexOffsets = [];
     private long _retainExpectedCommits = -1;
+    private ulong _retainExpectedSerial;
     private long _retainVerifySkipped;
 
-    /// <summary>=verify comparisons skipped because the full path bound nothing (left out while compiling), for tests.</summary>
+    /// <summary>=verify comparisons skipped because the full path bound nothing (left out while compiling) or committed
+    /// the command buffer after the expectation was worked out, for tests.</summary>
     internal long RetainVerifySkipped => _retainVerifySkipped;
 
     /// <summary>Tests: runs at the start of TryRetainDraw, before any check, as work between two draws would.</summary>
     internal Action? RetainProbe { get; set; }
+
+    /// <summary>Tests: the host's samplers released and made anew (DisposePipelines), as far as captures can tell.</summary>
+    internal void AdvanceSamplerGenerationForTest() => _samplerGeneration++;
+
+    /// <summary>Tests: runs once TryRetainDraw(verifyOnly) has worked out what the capture would bind.</summary>
+    internal Action? RetainExpectedProbe { get; set; }
 
     object? IRenderHost.CaptureRetainedDraw(out DrawRetain.CaptureRefusal refusal)
     {
@@ -178,6 +188,7 @@ internal sealed partial class MetalRenderHost
         retained.VertexOffsets = capture.VertexOffsets.AsSpan(0, capture.VertexCount).ToArray();
         retained.Obtains = capture.Obtains.AsSpan(0, capture.ObtainCount).ToArray();
         retained.ObtainRequested = capture.ObtainRequested.AsSpan(0, capture.ObtainCount).ToArray();
+        retained.SamplerGeneration = _samplerGeneration;
         _drawRetainCaptures++;
         refusal = DrawRetain.CaptureRefusal.Count;
         return retained;
@@ -257,6 +268,13 @@ internal sealed partial class MetalRenderHost
         if (_hostMovie.HasFrame)
         {
             return DrawRetain.Refusal.HostMovie;
+        }
+
+        // The captured sampler handles are released with their table (DisposePipelines); a capture from before that
+        // would bind released objects. As the stage plan checks it (StagePlan.cs).
+        if (capture.SamplerGeneration != _samplerGeneration)
+        {
+            return DrawRetain.Refusal.Samplers;
         }
 
         if (capture.Stages.Length != (pixelActive ? 2 : 1))
@@ -349,6 +367,7 @@ internal sealed partial class MetalRenderHost
         if (verifyOnly)
         {
             ExpectRetainedBindings(capture);
+            RetainExpectedProbe?.Invoke();
             return DrawRetain.Refusal.Count;
         }
 
@@ -437,6 +456,7 @@ internal sealed partial class MetalRenderHost
         _retainExpectedVertexBuffers = capture.VertexBuffers;
         _retainExpectedVertexOffsets = capture.VertexOffsets;
         _retainExpectedCommits = _replayCommits;
+        _retainExpectedSerial = SubmissionSerial;
     }
 
     // Bytes whose value is a ring address of this submission's own upload (the flattened table): equal only when both
@@ -464,8 +484,9 @@ internal sealed partial class MetalRenderHost
         return masked;
     }
 
-    string? IRenderHost.VerifyRetainedDraw()
+    string? IRenderHost.VerifyRetainedDraw(out bool compared)
     {
+        compared = false;
         if (_retainExpectedCommits < 0)
         {
             return "no retained draw was prepared for verification";
@@ -480,6 +501,16 @@ internal sealed partial class MetalRenderHost
             return null;
         }
 
+        if (SubmissionSerial != _retainExpectedSerial)
+        {
+            // The command buffer was committed between the expectation and the full path's binds: the expected argument
+            // bytes hold ring addresses of the committed buffer's uploads (the flattened table), which the full path
+            // uploaded again into the new one. Not comparable; counted, not refused.
+            _retainVerifySkipped++;
+            return null;
+        }
+
+        compared = true;
         foreach (var (index, expected, masked) in _retainExpectedArguments)
         {
             if (expected.Length == 0)
