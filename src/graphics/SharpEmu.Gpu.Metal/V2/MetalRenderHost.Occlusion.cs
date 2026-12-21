@@ -299,8 +299,8 @@ internal sealed partial class MetalRenderHost
     // buffer memory barrier before, between (a concurrent encoder does not order its dispatches) and after them orders
     // them after the encoder's earlier dispatches and before whatever lands in it later (a folded label copy that reads
     // them). Demon's Souls opened ~18 such encoders a frame (PASS-PROF occlusion-prefix-sums, 0.54 ms).
-    internal bool OcclusionSumsInEncoder { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_OCCLUSION_SUMS_IN_ENCODER") != "0";
+    // A live switch (LiveSwitches.OcclusionSumsInEncoder): the worker sets it at its frame boundary (MetalRenderHost.Live.cs).
+    internal bool OcclusionSumsInEncoder { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.OcclusionSumsInEncoder.Value != 0;
 
     private long _oqSumsInEncoder;
 

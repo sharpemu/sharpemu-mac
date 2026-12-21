@@ -39,6 +39,19 @@ internal sealed partial class RenderRecorder
     /// <summary>Retained bases held, for tests.</summary>
     internal int RetainedCount => _retained.Count + _retainedOld.Count;
 
+    private long _retainEpoch;
+
+    // A live change of SHARPEMU_DRAW_RETAIN (DrawRetain.Epoch) drops the bases held under the mode before.
+    private void SyncRetainEpoch()
+    {
+        var epoch = DrawRetain.Epoch;
+        if (_retainEpoch != epoch)
+        {
+            _retainEpoch = epoch;
+            ClearRetained();
+        }
+    }
+
     /// <summary>Drops every retained basis (tests, teardown).</summary>
     internal void ClearRetained()
     {
@@ -169,6 +182,7 @@ internal sealed partial class RenderRecorder
 
     private bool TryFindRetained(in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
     {
+        SyncRetainEpoch();
         DrawRetain.NoteLookup();
         var key = RetainKeyOf(in state, vertexInput, pixelInput);
         if (!TryGetRetained(key, out var basis))
@@ -232,6 +246,7 @@ internal sealed partial class RenderRecorder
     // After a full draw SealReplay sealed: the host's capture of what it bound, kept under the draw's key.
     private void RetainSealed(in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
     {
+        SyncRetainEpoch();
         // Verify: this full draw stands in for one a retained capture would have served. Keep that capture, as =1 would
         // keep serving it: recaptured here, verify only ever compared captures one occurrence old and never saw what
         // goes stale over many frames.

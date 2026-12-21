@@ -38,17 +38,31 @@ public static class DrawRetain
         Verify,
     }
 
-    public static RetainMode Mode { get; set; } = Parse(Environment.GetEnvironmentVariable("SHARPEMU_DRAW_RETAIN"));
+    // A live switch (SharpEmu.HLE.Diagnostics.LiveSwitches.DrawRetain): a change commits on the worker at its frame boundary,
+    // sets Mode and moves Epoch, and every recorder drops its retained bases before its next lookup (SyncRetainEpoch), so
+    // no basis captured under one mode serves a draw under another.
+    public static RetainMode Mode { get; set; } = SubscribeLive();
 
     public static bool Enabled => Mode != RetainMode.Off;
 
-    internal static RetainMode Parse(string? value) => value?.Trim().ToLowerInvariant() switch
+    private static long _epoch;
+
+    /// <summary>Moves at every live change of the mode; a recorder holding bases of another epoch drops them.</summary>
+    internal static long Epoch => Volatile.Read(ref _epoch);
+
+    // The mode at start, and the subscription that moves it at a live change.
+    private static RetainMode SubscribeLive()
     {
-        null or "" or "0" or "off" => RetainMode.Off,
-        "1" or "on" => RetainMode.On,
-        "verify" => RetainMode.Verify,
-        _ => throw new InvalidOperationException($"SHARPEMU_DRAW_RETAIN={value} is not 0, 1 or verify."),
-    };
+        SharpEmu.HLE.Diagnostics.LiveSwitches.DrawRetain.Subscribe(value =>
+        {
+            Mode = (RetainMode)value;
+            Interlocked.Increment(ref _epoch);
+        });
+        return (RetainMode)SharpEmu.HLE.Diagnostics.LiveSwitches.DrawRetain.Value;
+    }
+
+    internal static RetainMode Parse(string? value) =>
+        (RetainMode)SharpEmu.HLE.Diagnostics.LiveSwitches.ParseDrawRetainEnvironment(value);
 
     /// <summary>
     /// Retained bases per generation: the recorder keeps two (RenderRecorder.Retain.cs), so at most 2 x Capacity bases

@@ -54,9 +54,6 @@ internal sealed partial class MetalRenderHost
     private static readonly bool EagerWriteFencesDefault =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_EAGER_WRITE_FENCES") != "0";
 
-    private static readonly bool LazyWriteFencesDefault =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LAZY_WRITE_FENCES") != "0";
-
     private static readonly nint SelNotifyListener = MetalNative.Selector("notifyListener:atValue:block:");
 
     private const int ObservedBlockShift = 16;
@@ -94,7 +91,8 @@ internal sealed partial class MetalRenderHost
     internal bool EagerWriteFences { get; set; } = EagerWriteFencesDefault;
 
     /// <summary>Whether a fence only the eager rule wants waits for the next encoder end instead of ending one.</summary>
-    internal bool LazyWriteFences { get; set; } = LazyWriteFencesDefault;
+    // A live switch (LiveSwitches.LazyWriteFences): the worker sets it at its frame boundary (MetalRenderHost.Live.cs).
+    internal bool LazyWriteFences { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.LazyWriteFences.Value != 0;
 
     /// <summary>Boundaries whose fence was left for a later encoder end, and those a commit dropped.</summary>
     internal (long Deferred, long Dropped) LazyWriteFenceCounters =>

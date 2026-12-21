@@ -352,3 +352,54 @@ single optimization (for example `SHARPEMU_METAL_V2_FLUSH_COALESCE`,
 `SHARPEMU_METAL_V2_FOLD_CLEARS` and `SHARPEMU_METAL_V2_KERNEL_FILLS`, all on by
 default). They are listed in `MetalV2Diagnostics.cs` and next to the code that
 reads them, and are not supported settings.
+
+## Live switches, in-run A/B and the delay probe
+
+Diagnostics for measuring one change inside one game run instead of across boots (frame time moves about ±5%
+between Demon's Souls boots). How to run and read them: `docs/macos/testing.md`, "Live A/B".
+
+| Variable | Effect |
+| --- | --- |
+| `SHARPEMU_DIAG_DELAY=<site>:<us>[,<site>:<us>...]` | Causal delay probe. A busy-wait (a spin, not a sleep) of that many microseconds (fractions allowed, at most 100000) per item at each named site. Sites: `worker_draw` (GPU worker, per draw), `worker_dispatch` (GPU worker, per compute dispatch), `worker_item` (GPU worker, per command-thread item that is not a draw: label writes, host calls, flips), `worker_frame` (GPU worker, once per published flip), `pm4` (command thread, per command-stream slice it interprets), `resolver_job` (program prefetch resolver threads, per job), `guest_submit` (guest thread, per `sceAgcDriverSubmitDcb` / `SubmitMultiDcbs`, before its locks), `present` (presenter, per newly presented guest frame), `idle` (negative control: a thread of its own that does no frame work spins this long once per worker frame; match its microseconds to the site's delay per frame and subtract its slope, because a spinning core slows the others on a power-limited chip). An unknown site or value is fatal at start. Each process writes `[DIAG-DELAY] proc=<guest|gpuhost> configured ...` once at start, and the periodic lines carry `diag_delay=[<site>:<count>@<us>,...]` (applied since the line before): `[METAL-V2][PERF]` in the GPU host, `[LOADER][PERF] videoout` in the guest process. Slope = (frame-time change) / (count per frame x delay); about 1 means the site is on the frame's critical path, about 0 that it is not. An unarmed site costs one `static readonly bool` test, which the JIT folds away. No GPU-side site: a GPU load of known size needs a calibration this probe does not have. |
+| `SHARPEMU_DEBUG_DRAW_DELAY_US=<us>` | The draw delay of before: an alias of `SHARPEMU_DIAG_DELAY=worker_draw:<us>` (both set to different values is fatal). |
+| `SHARPEMU_LIVE_AB=<start_s>:<window_s>:<rounds>:<NAME>=<a>\|<b>[;<NAME>=<a>\|<b>...]` | In-run A/B. From `start_s` seconds after the guest process started (wall clock, the same clock in both processes of the split; the harness reaches Demon's Souls gameplay at about 118 s and measures from 150 s), windows of `window_s` seconds (at least 2) in A B B A order, `rounds` times: A sets every `NAME` to its `a`, B to its `b`. The sequence form `<NAME>=<v0>/<v1>/.../<vk>` gives one window per value in that order per round (for delay steps such as `delay.worker_draw=0/500/0/1000`). All assignments switch together and need the same form and number of values. After the last window every switch returns to its value at start. Names: the live switches below, and `delay.<site>` for the delay probe (microseconds). An unknown name, a switch that is not live, or a value the switch does not take is fatal at start. Quote the value in the shell (`\|`). |
+| `SHARPEMU_LIVE_AB_SETTLE_S=<s>` | Seconds at the start of each window that are not measured (default 1): the change lands at the next frame boundary and caches refill. |
+| `SHARPEMU_LIVE_CONTROL=<path>` | A command file both processes poll every 100 ms; append lines to it while the game runs. `set <NAME>=<value>` changes a live switch (committed like a schedule's change), `measure <seconds> <label>` writes one window line for the next `seconds`. Lines present at start are not run; `#` starts a comment. The file must exist before the launch and be readable by both processes: with the sandbox on, put it in the logs folder (`SHARPEMU_LOG_DIR`, or `<data root>/user/logs`); a file the process cannot read is fatal at start. An unknown name or bad value is logged as `[LIVE-AB][ERROR] ... ok=0` and changes nothing. Setting it arms every delay site (one volatile load per item at each). |
+| `SHARPEMU_LIVE_AB_EPOCH_UNIX_MS` | Set by the guest process for the GPU host it launches (the schedule's clock); not for users. |
+
+Each process writes tagged lines (`[LIVE-AB]`): `start` (the configuration), `begin` (a window and the values it
+sets), `ack` (a switch committed by the process that owns it: `ok=1`, the frame and the delay since the request; `ok=0
+late=1` when the commit came after the settle time, which voids the window), `window` and `restore`. The window line:
+`w`, `label`, `round`, `slot` (A, B or v<n>), `values`, `seconds` measured, `source` (`guest_flips`: the guest's flip
+requests, the frames `SHARPEMU_FRAME_TIMES` records, in the guest process; `worker_flips`: flips the GPU worker
+published, in the GPU host), `frames`, `mean_ms`, `median_ms`, `p95_ms` (frame intervals inside the window),
+`acked` (`1` all its switches committed here in time, `0` not, `-` this process owns none of them), then in the
+process with the render host `worker_frames`, `worker_frame_ms`, `worker_busy_ms` (wall time minus the worker's idle
+time, per frame), `gpu_ms` (command-buffer GPU time per frame, the periodic `gpu_busy_ms` counter) and `draws` (per
+frame), and with the delay probe `delay_per_frame=[<site>:<count>@<us>]` and `delay_ms_per_frame`. These come from
+counters that are always on; no profiling mode is turned on. With `SHARPEMU_FRAME_TIMES` set, the guest process also
+writes `# mark <us> live-ab w=<n> label=<l> begin|end` lines into that file. `scripts/macos/live-ab-report.py <run dir>`
+turns the lines into per-switch means and per-pair differences.
+
+Live switches. Each is read on its hot path as before (a plain field or `Value`, one load); a change is committed by
+the GPU worker at its frame boundary (after a published flip's command buffer went out, before the next item), and
+its subscribers reset what depends on it there:
+
+| Switch | Values | Reset on change |
+| --- | --- | --- |
+| `SHARPEMU_DRAW_RETAIN` | `0`, `1`, `verify` | Every recorder drops its retained bases (`DrawRetain.Epoch`), so no capture made under one mode serves a draw under another. |
+| `SHARPEMU_METAL_V2_LAZY_WRITE_FENCES` | `0`, `1` | None needed: the flip's commit already planted or dropped a remembered boundary. |
+| `SHARPEMU_METAL_V2_OCCLUSION_SUMS_IN_ENCODER` | `0`, `1` | None needed: where owed sums go is decided and used within one call. |
+| `SHARPEMU_METAL_V2_ENCODER_BARRIER` | `0`, `1`/`fence`, `event` | None needed: the next command buffer's encoders take the new mode. |
+| `SHARPEMU_METAL_BUFFER_OFFSET_REBIND` | `0`, `1` | None needed: the bound buffers are tracked in either mode and forgotten when an encoder begins. |
+| `SHARPEMU_METAL_RASTER_STATE_SHADOW` | `0`, `1` | None needed: the raster shadow is kept in either mode and forgotten when an encoder begins. |
+| `SHARPEMU_METAL_DEPTH_STENCIL_MEMO` | `0`, `1` | The depth/stencil memo is forgotten (off, it is not kept up to date). |
+| `delay.<site>` | microseconds | Applied at once (no state). |
+
+Never live (a schedule naming them is fatal): `SHARPEMU_MANUAL_INTERP_PRECISE`, `SHARPEMU_MSL_DEVICE_FALLBACK_CALLS`
+(shader translation and its cache key), `SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS`, `..._BUFFER_WORD_COMPUTE`,
+`..._BUFFER_WORD_MESH` (pipeline variants). Every other switch is still read once at start.
+
+With none of `SHARPEMU_LIVE_AB`, `SHARPEMU_LIVE_CONTROL` and `SHARPEMU_DIAG_DELAY` set, nothing runs: the frame hooks
+and delay sites are `static readonly bool` tests the JIT folds, and the converted switches are the same field loads
+as before.
