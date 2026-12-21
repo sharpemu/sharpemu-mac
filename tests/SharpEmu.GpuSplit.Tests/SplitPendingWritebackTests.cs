@@ -230,6 +230,42 @@ public sealed unsafe class SplitPendingWritebackTests
         Assert.Equal(0, store.LostGpuBytes);
     }
 
+    /// <summary>
+    /// The GPU process sees a new, short wait each time the guest announces a write again, so no stall report there ever
+    /// covers the whole one. The guest reports it, once however long it goes on.
+    /// </summary>
+    [MacOSFact]
+    public void AWriteThatWaitsLongForAWritebackIsReportedOnceByTheGuest()
+    {
+        var store = new WritebackImageStore();
+        using var split = Start(store, out var image);
+        var savedBound = RemoteImageStore.WriteWaitReportMilliseconds;
+        RemoteImageStore.WriteWaitReportMilliseconds = 1500;
+        try
+        {
+            store.Render(0x6B);
+            var snapshot = store.RecordWriteback()!;
+            var slot = image + (ulong)WritebackImageStore.GpuBytes;
+            var reported = RemoteImageStore.WriteWaitsReported;
+            var writer = Task.Factory.StartNew(() => ManagedWrite(split, slot, 7), TaskCreationOptions.LongRunning);
+            // The first call's second is under the bound; the later ones are past it.
+            Wait.Until(() => store.PreciseCalls >= 2, "the write's second call");
+            Assert.Equal(reported, RemoteImageStore.WriteWaitsReported);
+            Wait.Until(() => store.PreciseCalls >= 5, "the write's fifth call");
+            Assert.Equal(reported + 1, RemoteImageStore.WriteWaitsReported);
+            Assert.False(writer.IsCompleted);
+
+            store.LandWriteback(snapshot);
+            Assert.True(writer.Wait(10_000));
+            Assert.Equal(7UL, *(ulong*)slot);
+            Assert.Equal(reported + 1, RemoteImageStore.WriteWaitsReported);
+        }
+        finally
+        {
+            RemoteImageStore.WriteWaitReportMilliseconds = savedBound;
+        }
+    }
+
     [MacOSFact]
     public void AWatchedWriteCallsOnlyWhereTheGpuHoldsBytesGuestMemoryLacks()
     {

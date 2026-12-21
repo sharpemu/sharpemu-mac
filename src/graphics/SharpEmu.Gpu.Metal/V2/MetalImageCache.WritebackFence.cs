@@ -66,6 +66,7 @@ internal sealed partial class MetalImageCache
     private long _fenceStalls;
     private long _fenceStallMaxTicks;
     private long _fenceCompletionWrites;
+    private long _fenceStoresUnderWritebacks;
     private int _fenceStallReports;
     // A negative page-filter answer avoids the monitor on unrelated guest stores.
     // Counts are published before installing a watch, and removed after dropping it.
@@ -141,6 +142,12 @@ internal sealed partial class MetalImageCache
     /// <summary>Writes of the completion thread over a page some fence watches, which never wait for one.</summary>
     internal long FenceCompletionWrites => Interlocked.Read(ref _fenceCompletionWrites);
 
+    /// <summary>
+    /// Writes of the completion thread that found a writeback of their exact bytes in flight, which completes over them:
+    /// order failures (<see cref="LandsAheadOfFences"/>), always 0 while the stores keep their order.
+    /// </summary>
+    internal long FenceStoresUnderWritebacks => Interlocked.Read(ref _fenceStoresUnderWritebacks);
+
     /// <summary>Waits that went past the stall report (and kept waiting).</summary>
     internal long FenceWaitStalls => Interlocked.Read(ref _fenceStalls);
 
@@ -172,6 +179,7 @@ internal sealed partial class MetalImageCache
         return $" wb_fenced={added} wb_fence_extended={extended} wb_fence_live={FencedWritebackCount} wb_fence_waits={waits} " +
             $"wb_fence_wait_ms={waitMs:F1} wb_fence_timeouts={timeouts} wb_fence_stalls={stalls} wb_fence_stall_max_ms={stallMaxMs:F1} " +
             $"wb_fence_completion_writes_total={Interlocked.Read(ref _fenceCompletionWrites)} " +
+            $"wb_fence_stores_under_total={Interlocked.Read(ref _fenceStoresUnderWritebacks)} " +
             $"wb_staged_runs_total={Interlocked.Read(ref _stagedWritebackRuns)} " +
             $"wb_partial_total={Interlocked.Read(ref _shortWritebacks)} " +
             $"wb_unrecorded_total={Interlocked.Read(ref _unrecordedWritebacks)} " +
@@ -185,6 +193,13 @@ internal sealed partial class MetalImageCache
     // Caller holds the lock, on the GPU worker.
     private void FenceWriteback(ulong address, ulong size, ulong serial, MetalWritebackCause cause)
     {
+        if (size != 0 && Volatile.Read(ref PendingCompletionStores) != 0)
+        {
+            // Every recorded writeback comes through here: none may cover a store a completion still owes
+            // (MetalImageCache.CompletionStores.cs).
+            _owner.NoteWritebackRecorded(address, size, serial);
+        }
+
         if (!WritebackFenceEnabled || _watchingStopped || size == 0 || serial <= _owner.CompletedSerial)
         {
             return;
@@ -364,11 +379,13 @@ internal sealed partial class MetalImageCache
     /// land over it. A managed write never faults, so nothing retries it and no watch is
     /// dropped here; a fence ends when its submission completes. The wait is a faulting
     /// store's (WaitForFencedSubmission): until the submission completes, the worker's a
-    /// commit and a wait for the GPU. Called without the cache lock.
+    /// commit and a wait for the GPU. The completion thread does not wait: a writeback it finds
+    /// in flight is an order failure it reports (LandsAheadOfFences). Called without the cache lock.
     /// </summary>
     private void WaitForFencedWritebacksUnder(ulong address, ulong size)
     {
-        if (!MayOverlapFence(address, size) || LandsAheadOfFences()) return;
+        if (!MayOverlapFence(address, size)) return;
+        var landsAhead = LandsAheadOfFences();
         ulong pending = 0;
         MetalWritebackCause cause = default;
         lock (_fenceGate)
@@ -391,15 +408,40 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        if (landsAhead)
+        {
+            Interlocked.Increment(ref _fenceStoresUnderWritebacks);
+            _owner.NoteStoreUnderWriteback(address, size, pending);
+            return;
+        }
+
         t_storeWaitedSerial = pending;
         _ = WaitForFencedSubmission(pending, cause, "A managed write", address, size, GuestWriteOrigin.Current);
     }
 
-    // A write the completion thread makes is the completion work of a submission: a command-processor store or a label
-    // the stream made before everything recorded into later submissions. Every writeback of its own and of earlier
-    // submissions has completed by then, so one still fenced was recorded after the write and belongs over it. Waiting
-    // for it would land the older bytes last - and would never end when its submission is still open and the worker,
-    // which commits it, waits for this very completion work (MetalRenderHost.LandCompletionStores, WaitForCommittedSerial).
+    // Whether the calling thread writes without waiting for a fenced writeback: the completion thread, which the worker
+    // waits for while a submission is still open (MetalRenderHost.LandCompletionStores, WaitForCommittedSerial). Waiting for
+    // that submission's writeback there would never end.
+    //
+    // It needs no wait because no writeback over the bytes it writes is in flight when it writes them. That does not
+    // follow from the writeback's submission: one recorded after a store can carry pixels from before it, because a
+    // release writes back what was rendered long ago. Who makes sure of it, for everything that thread writes:
+    //
+    // - WRITE_DATA landed at completion, end-of-pipe labels and clocks, GDS stores and atomic adds
+    //   (MetalRenderHost.OweCompletionStore): the packet writes back every image over the bytes ahead of the store and
+    //   takes their ownership, and no image takes it back before the store has landed (MetalImageCache.CompletionStores.cs).
+    //   So a writeback of the bytes was recorded before the store, and has completed with the store's submission, or holds
+    //   what was rendered after the store landed.
+    // - The labels and copies of a failed submission (MetalRenderHost.WriteReplay): the images were told when the GPU's copy
+    //   was recorded, but a writeback recorded since may have read the bytes the failed copy never wrote. Nothing orders
+    //   that one; it is reported.
+    // - A finished flip's display-buffer labels (VideoOutExports): in blocks the emulator allocated for them, which hold no
+    //   image.
+    // - The probes that publish early on purpose (SHARPEMU_METAL_V2_EARLY_LABEL_PROBE, SHARPEMU_FRAME_OVERLAP_PROBE) keep no
+    //   order; reported.
+    //
+    // A managed write that still finds a writeback of its exact bytes in flight is an order failure: counted
+    // (wb_fence_stores_under_total), and the first per host is an error line (WaitForFencedWritebacksUnder).
     private bool LandsAheadOfFences()
     {
         if (!_owner.IsCompletionThread)

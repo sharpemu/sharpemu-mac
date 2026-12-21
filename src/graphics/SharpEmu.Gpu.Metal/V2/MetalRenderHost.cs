@@ -519,6 +519,9 @@ internal sealed partial class MetalRenderHost :
 
     void IMetalImageCacheOwner.NoteUploadFromGuest(ulong address, ulong size) => NoteUploadOverCompletionStores(address, size);
 
+    void IMetalImageCacheOwner.NoteWritebackRecorded(ulong address, ulong size, ulong serial) =>
+        NoteWritebackOverCompletionStores(address, size, serial);
+
     IMetalSubmissionContext IMetalImageCacheOwner.BeginTransfer(MetalTransferCause cause) =>
         BeginTransferTouching(cause, 0, 0);
 

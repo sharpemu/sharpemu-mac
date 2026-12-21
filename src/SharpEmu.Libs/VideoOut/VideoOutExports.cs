@@ -904,6 +904,7 @@ public static partial class VideoOutExports
             ? long.MaxValue
             : started + (long)Math.Ceiling(timeoutUsec * (double)Stopwatch.Frequency / 1_000_000d);
 
+        var timedOut = false;
         lock (_stateGate)
         {
             while (true)
@@ -922,12 +923,8 @@ public static partial class VideoOutExports
                 var remainingUsec = RemainingMicroseconds(deadline);
                 if (remainingUsec <= 0)
                 {
-                    if (timeoutAddress != 0)
-                    {
-                        _ = ctx.TryWriteUInt32(timeoutAddress, 0);
-                    }
-
-                    return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT;
+                    timedOut = true;
+                    break;
                 }
 
                 Monitor.Wait(
@@ -936,6 +933,17 @@ public static partial class VideoOutExports
                         ? Timeout.Infinite
                         : Math.Max(1, (int)Math.Min(int.MaxValue, (remainingUsec + 999) / 1000)));
             }
+        }
+
+        if (timedOut)
+        {
+            // Outside the gate: a guest write can wait for the GPU, whose flip completion takes the gate.
+            if (timeoutAddress != 0)
+            {
+                _ = ctx.TryWriteUInt32(timeoutAddress, 0);
+            }
+
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT;
         }
 
         if (extraUsec != 0)

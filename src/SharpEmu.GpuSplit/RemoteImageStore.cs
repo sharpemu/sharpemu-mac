@@ -169,17 +169,29 @@ internal sealed unsafe class RemoteImageStore : IGuestImageStore, IGuestSpanObse
             Origin = (uint)GuestWriteOrigin.Current,
             ThreadId = (uint)Environment.CurrentManagedThreadId,
         };
-        var start = SplitCrossingStats.Enabled ? Stopwatch.GetTimestamp() : 0;
+        var start = Stopwatch.GetTimestamp();
         // Called again while the GPU process answers that the writeback under the write is still in flight: it holds a
         // call thread for a bounded time only (GuestWriteWait), and the write must not land before the writeback. A
-        // session that is lost or stopping fails the call and ends this.
+        // session that is lost or stopping fails the call and ends this. The GPU process sees a new short wait each time,
+        // so the length of the whole one is known, and reported, only here.
         bool called;
         HandledResponse response;
-        do
+        var reported = false;
+        while (true)
         {
             called = _session.Call(GpuRemoteSyncOpcode.CpuWrite, request, out response, SplitGpuSession.CallNanoseconds);
+            if (!called || response.Again == 0)
+            {
+                break;
+            }
+
+            var waited = Stopwatch.GetElapsedTime(start);
+            if (!reported && waited.TotalMilliseconds >= WriteWaitReportMilliseconds)
+            {
+                reported = true;
+                ReportLongWriteWait(address, size, waited);
+            }
         }
-        while (called && response.Again != 0);
 
         var handled = called && response.Handled != 0;
         if (SplitCrossingStats.Enabled)
@@ -189,6 +201,32 @@ internal sealed unsafe class RemoteImageStore : IGuestImageStore, IGuestSpanObse
         }
 
         return handled;
+    }
+
+    private const int MaxWriteWaitReports = 16;
+
+    private static long _writeWaitsReported;
+
+    /// <summary>How long a managed write waits for the writeback under it before that is reported, once per wait.</summary>
+    internal static int WriteWaitReportMilliseconds { get; set; } = 3000;
+
+    /// <summary>Managed writes that waited past <see cref="WriteWaitReportMilliseconds"/>.</summary>
+    internal static long WriteWaitsReported => Interlocked.Read(ref _writeWaitsReported);
+
+    private static void ReportLongWriteWait(ulong address, ulong size, TimeSpan waited)
+    {
+        var count = Interlocked.Increment(ref _writeWaitsReported);
+        if (count > MaxWriteWaitReports)
+        {
+            return;
+        }
+
+        Console.Error.WriteLine(
+            $"[GPU-SPLIT][WARN] A managed write is still waiting for the GPU writeback of its bytes: " +
+            $"address=0x{address:X16} size=0x{size:X} kind={GuestWriteOrigin.Name(GuestWriteOrigin.Current)} " +
+            $"{GuestWriteOrigin.DescribeThread()} waited_ms={waited.TotalMilliseconds:F0}. " +
+            "The write lands once the writeback has." +
+            (count == MaxWriteWaitReports ? " Later ones are counted only." : string.Empty));
     }
 
     public bool MarkCpuWriteLanded(ulong address, ulong size) =>

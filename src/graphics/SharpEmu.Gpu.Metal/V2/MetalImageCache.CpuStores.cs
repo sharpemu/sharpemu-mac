@@ -62,7 +62,8 @@ internal sealed partial class MetalImageCache
     internal enum StorePublishFallback
     {
         // No worker could be handed the request: the store came from the worker itself, which
-        // cannot wait for its own writeback in the middle of a packet, or the worker is gone.
+        // cannot wait for its own writeback in the middle of a packet, from the completion thread,
+        // which the worker may be waiting for, or the worker is gone.
         Worker,
         // The worker did not take the request in time.
         Hung,
@@ -422,6 +423,15 @@ internal sealed partial class MetalImageCache
                 return true;
             }
 
+            return false;
+        }
+
+        if (_owner.IsCompletionThread)
+        {
+            // The worker may be waiting for this thread's completion work (MetalCompletionQueue.WaitFor) and would take the
+            // request only after it. No store of the completion thread should get here: the images were told of it at its
+            // packet and hold nothing over it (MetalImageCache.CompletionStores.cs), so one that does lost its order, which
+            // the fallback counts and reports.
             return false;
         }
 

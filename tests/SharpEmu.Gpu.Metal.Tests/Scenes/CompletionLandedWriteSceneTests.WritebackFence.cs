@@ -12,7 +12,9 @@ public sealed partial class CompletionLandedWriteSceneTests
     /// The completion thread lands a WRITE_DATA while the open submission holds a writeback over the same page, and the
     /// worker waits for that landing (a copy reads the written word). In the GPU process the landing announces its write
     /// to the image cache; there it waited for the writeback's submission, which only the waiting worker commits, and
-    /// neither ever moved again. It now lands without waiting: the writeback was recorded after the write.
+    /// neither ever moved again. The completion thread waits for no writeback. The announced bytes here are the writeback's
+    /// own, which no recorded store meets (MetalImageCache.CompletionStores.cs), so it is also reported as one that lost its
+    /// order.
     /// </summary>
     [Fact]
     public void AStoreLandingUnderAnOpenWritebackDoesNotHoldTheWorkerThatWaitsForIt()
@@ -20,6 +22,8 @@ public sealed partial class CompletionLandedWriteSceneTests
         using var rig = CreateRig(gpuLabels: false);
         if (rig is null) return;
         var host = rig.Host;
+        var errors = new StringWriter();
+        host.ErrorLines = errors;
         IGuestImageStore images = host.ImageCache;
         // One page: a colour target the GPU draws (256 bytes a row at this pitch), and a word past its bytes.
         var target = rig.ColorTarget(Side, Side);
@@ -84,6 +88,8 @@ public sealed partial class CompletionLandedWriteSceneTests
         Assert.True(fencesAtWait >= 1, "no writeback was fenced when the worker waited");
         Assert.InRange(took, 0, 5_000);
         Assert.True(host.ImageCache.FenceCompletionWrites >= 1, "the landing met no fence, so this tested nothing");
+        Assert.True(host.ImageCache.FenceStoresUnderWritebacks >= 1, "the write under the writeback was not counted");
+        Assert.Contains("found an image writeback of its bytes in flight", errors.ToString());
         Assert.Equal(0xAAAAAAAAu, rig.Read<uint>(copyOfWord, 1)[0]);
         Assert.Empty(rig.Fatals);
     }

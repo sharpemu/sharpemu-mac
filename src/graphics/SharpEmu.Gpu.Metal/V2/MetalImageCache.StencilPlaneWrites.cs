@@ -95,8 +95,8 @@ internal sealed partial class MetalImageCache
     // The same before a transfer, a flip or a resolve that refreshes the image by its identifier, outside the lock: a
     // copy source or destination, a display surface, the target of a resolve or a depth copy.
     /// <summary>
-    /// Command-processor stores queued for a completion to land and not landed yet (the host counts them,
-    /// MetalRenderHost.RecordCommandProcessorWrite): a field, so an acquire with none pending pays one read.
+    /// Stores queued for a completion to land and not landed yet (the host counts them, MetalRenderHost.OweCompletionStore;
+    /// MetalImageCache.CompletionStores.cs): a field, so an acquire with none pending pays one read.
     /// </summary>
     internal int PendingCompletionStores;
 
@@ -131,21 +131,54 @@ internal sealed partial class MetalImageCache
     /// WRITE_DATA, a report): what the host still owes guest memory under the write goes out now, ahead of the write in
     /// the stream, so it cannot land over the write later. That is the HTile words of depth a pass rendered (generated
     /// from the depth texture, MetalImageCache.Htile.cs; upstream publishes them ahead of a raw write,
-    /// GuestImageCache.PublishImagesUnderRawWrite), and the stencil a pass wrote into a plane, whose texture then goes
-    /// stale. Off a stale HTile and a plane this is two lock-free span tests.
+    /// GuestImageCache.PublishImagesUnderRawWrite), the stencil a pass wrote into a plane, whose texture then goes
+    /// stale, and the pixels of an image that will give up its whole texture to the write (it cannot keep the rest of it
+    /// and go stale over the written bytes alone, InvalidateImagesUnderGpuWriteLocked). Off a stale HTile, a plane and
+    /// every image's pages this is three lock-free tests.
     /// </summary>
     public void PublishUnderGpuWrite(ulong address, ulong size)
     {
         // On the PS5 the DB wrote the words while the pass ran, and the write lands over them. Left stale, they would be
         // generated at the next read, over the write that has landed by then.
         PublishStaleHtiles(address, size);
-        if (!IsValidRange(address, size) || !MayHaveStencilPlane(address, size))
+        if (!IsValidRange(address, size))
+        {
+            return;
+        }
+
+        var planes = MayHaveStencilPlane(address, size);
+        var images = _pageOwners.MayHaveOwners(address, size);
+        if (!planes && !images)
         {
             return;
         }
 
         using var held = _lock.Hold();
-        PublishStencilPlanesLocked(address, size, written: true, MetalWritebackCause.GuestCopy);
+        if (planes)
+        {
+            PublishStencilPlanesLocked(address, size, written: true, MetalWritebackCause.GuestCopy);
+        }
+
+        if (images)
+        {
+            foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
+            {
+                if (_slots.TryGet(imageIdentifier) is { IsGpuModified: true } image &&
+                    !ReplacesWholeImage(image, address, size) && !KeepsGpuOwnershipOverGpuWrite(image, address, size))
+                {
+                    // A writeback that records nothing is counted and warned; the write then drops those pixels.
+                    _ = WriteBackToGuest(image, MetalWritebackCause.GuestCopy);
+                }
+            }
+        }
+    }
+
+    // A write of every byte the image holds leaves none of its pixels to publish.
+    private static bool ReplacesWholeImage(MetalCachedImage image, ulong address, ulong size)
+    {
+        ref readonly var description = ref image.Description;
+        return !description.HasStencil && address <= description.Data.Address &&
+            description.Data.Size <= size && description.Data.Address - address <= size - description.Data.Size;
     }
 
     // The stencil planes under an access of the range: a plane whose depth image owes guest memory its stencil (a pass
@@ -251,21 +284,6 @@ internal sealed partial class MetalImageCache
 
             MarkStencilPlaneOverwrittenLocked(depth);
         }
-    }
-
-    /// <summary>
-    /// A store the CPU made into the range outside <see cref="InvalidateMemory"/> (an end-of-pipe label landed at its
-    /// completion, which published the plane when it was recorded): a stencil plane under it goes stale.
-    /// </summary>
-    public void NoteStencilPlaneStore(ulong address, ulong size)
-    {
-        if (!IsValidRange(address, size) || !MayHaveStencilPlane(address, size))
-        {
-            return;
-        }
-
-        using var held = _lock.Hold();
-        NoteStencilPlanesCpuWrittenLocked(address, size);
     }
 
     // A bind that uses stencil claims its plane. Upstream has one record per plane, which AssociateStencilRange

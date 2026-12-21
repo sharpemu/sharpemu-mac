@@ -53,6 +53,18 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // A writeback of these guest bytes was recorded into the submission with this serial: a store a completion still owes
+    // into them would lie under it, which is an order failure, counted (MetalRenderHost.NoteWritebackOverCompletionStores).
+    void NoteWritebackRecorded(ulong address, ulong size, ulong serial)
+    {
+    }
+
+    // A store the completion thread lands found a writeback of its bytes in flight, which will complete over it: an order
+    // failure, counted (MetalRenderHost.NoteStoreUnderWriteback).
+    void NoteStoreUnderWriteback(ulong address, ulong size, ulong serial)
+    {
+    }
+
     // Whether a GPU write recorded ahead of now and held to an encoder boundary or the commit - a command-processor copy,
     // a guest fill the open pass holds - lands in these guest bytes (MetalImageCache.OrderWindowViewAfterHeldWrites).
     // With nothing held this is a count read.
@@ -1639,7 +1651,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// <summary>The texture a shader binds for one image request, with its cached gpuResourceID.</summary>
     public nint AcquireTextureView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ulong resourceId)
     {
-        LandCompletionStoresUnder(in request.Description);
+        LandCompletionStoresUnder(imageIdentifier, in request.Description);
         using var held = _lock.Hold();
         return AcquireTextureViewLocked(imageIdentifier, in request, out resourceId);
     }
@@ -1655,7 +1667,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore,
         out ulong resourceId, out TextureMemoStamp? stamp)
     {
-        LandCompletionStoresUnder(in request.Description);
+        LandCompletionStoresUnder(imageIdentifier, in request.Description);
         using var held = _lock.Hold();
         var view = AcquireTextureViewLocked(imageIdentifier, in request, out resourceId);
         stamp = TryStampTextureLocked(imageIdentifier, in request, requestPagesBefore);
@@ -2109,7 +2121,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public nint AcquireColorTargetView(
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, bool deferRefresh = false)
     {
-        LandCompletionStoresUnder(in request.Description);
+        LandCompletionStoresUnder(imageIdentifier, in request.Description);
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
         DrainOverlappingDeferredRefreshesLocked(image);
@@ -2242,7 +2254,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         bool deferRefresh = false,
         bool usesStencil = true)
     {
-        LandCompletionStoresUnder(in request.Description);
+        LandCompletionStoresUnder(imageIdentifier, in request.Description);
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
         DrainOverlappingDeferredRefreshesLocked(image);
@@ -2584,8 +2596,9 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     // The images over a GPU or command-processor write: a window view's memos stop holding; an owned image keeps the
     // texture's other bytes where it can and goes stale over the written ones, or gives the texture up to guest memory
-    // and goes stale over them. Caller holds the lock.
-    private void InvalidateImagesUnderGpuWriteLocked(ulong address, ulong size, bool held)
+    // and goes stale over them. keepWatch leaves a stale image's page watch, so a guest store into the rest of it is still
+    // seen before its next use. Caller holds the lock.
+    private void InvalidateImagesUnderGpuWriteLocked(ulong address, ulong size, bool held, bool keepWatch = false)
     {
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true))
         {
@@ -2632,7 +2645,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 image.MarkCpuDirty(MetalImageDirtyCause.GpuWrite);
             }
 
-            UnwatchImage(imageIdentifier);
+            if (!keepWatch)
+            {
+                UnwatchImage(imageIdentifier);
+            }
         }
     }
 
@@ -4130,6 +4146,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             context.ProfileEncoded(ProfileLabel("writeback", in description));
         }
+        // Asked before the flags are cleared: a plane that is stale or left to the guest is not in this writeback.
+        var carriesStencil = description.HasStencil && !image.StencilPlaneStale && !image.StencilPlaneUnclaimed;
         image.ClearGpuModified();
         _writebackBytes += (long)written;
         // The retile is a GPU store into guest memory: until it completes the bytes
@@ -4137,7 +4155,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         NoteOwnGuestWrite(description.Data.Address, description.Data.Size);
         // And a guest store into them waits for it too (MetalImageCache.WritebackFence.cs).
         FenceWriteback(description.Data.Address, description.Data.Size, context.SubmissionSerial, cause);
-        if (description.HasStencil)
+        if (carriesStencil)
         {
             // Noted whether or not every piece of the plane found a window: the hazard is
             // that a read sees stale bytes, and over-noting only costs a wait.

@@ -89,6 +89,56 @@ public sealed class VideoOutLatencyTests
         }
     }
 
+    // A guest write can wait for the GPU (a writeback in flight over its bytes), and the GPU's flip completion takes the
+    // video-out gate: a write made under the gate could wait for a completion that waits for it.
+    [Fact]
+    public void ATimedOutLatencyWaitWritesItsTimeoutWithoutTheStateGate()
+    {
+        var gate = typeof(SharpEmu.Libs.VideoOut.VideoOutExports)
+            .GetField("_stateGate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)?.GetValue(null);
+        Assert.NotNull(gate);
+        var manager = CreateManager();
+        var memory = new FakeCpuMemory(MemoryBase, 0x1000);
+        var handle = Open(manager, new CpuContext(memory, Generation.Gen5));
+        var context = new CpuContext(memory, Generation.Gen5);
+        try
+        {
+            WriteControl(memory, control: 1, target: 99, extraUsec: 0);
+            Span<byte> timeout = stackalloc byte[sizeof(uint)];
+            BinaryPrimitives.WriteUInt32LittleEndian(timeout, 2000);
+            Assert.True(memory.TryWrite(TimeoutAddress, timeout));
+
+            var writes = 0;
+            var underGate = 0;
+            var probed = new CpuContext(new ProbedMemory(memory, address =>
+            {
+                if (address != TimeoutAddress) return;
+                writes++;
+                if (Monitor.IsEntered(gate)) underGate++;
+            }), Generation.Gen5);
+            Assert.Equal(TimedOut, Wait(manager, probed, handle, ControlAddress, TimeoutAddress));
+
+            Assert.Equal((1, 0), (writes, underGate));
+            Assert.True(memory.TryRead(TimeoutAddress, timeout));
+            Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(timeout));
+        }
+        finally
+        {
+            Close(manager, context, handle);
+        }
+    }
+
+    private sealed class ProbedMemory(FakeCpuMemory memory, Action<ulong> onWrite) : ICpuMemory
+    {
+        public bool TryRead(ulong virtualAddress, Span<byte> destination) => memory.TryRead(virtualAddress, destination);
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
+        {
+            onWrite(virtualAddress);
+            return memory.TryWrite(virtualAddress, source);
+        }
+    }
+
     [Fact]
     public async Task ClosingPortReleasesBlockedLatencyWait()
     {

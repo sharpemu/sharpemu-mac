@@ -247,10 +247,19 @@ internal sealed unsafe class SceneMemory : IGuestBackedSpace, ICpuMemory, IDispo
         return true;
     }
 
+    /// <summary>
+    /// Called around every CPU write with its range, and whether it has landed: what the GPU process's address space tells
+    /// the image cache (RemoteGuestAddressSpace.TryWrite). Null, as for most scenes, writes with no announcement.
+    /// </summary>
+    public Action<ulong, ulong, bool>? WriteAnnounced { get; set; }
+
     public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
     {
         if (!Contains(virtualAddress, (ulong)source.Length)) return false;
+        var announced = WriteAnnounced;
+        announced?.Invoke(virtualAddress, (ulong)source.Length, false);
         source.CopyTo(new Span<byte>((byte*)_block + (virtualAddress - Origin), source.Length));
+        announced?.Invoke(virtualAddress, (ulong)source.Length, true);
         return true;
     }
 
