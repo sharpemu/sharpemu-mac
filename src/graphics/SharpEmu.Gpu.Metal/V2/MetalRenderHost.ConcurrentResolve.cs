@@ -68,6 +68,10 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // sees a dispatch's store. A DCC or constant fill and an image clear are not logged this way and stay blunt.
     bool IConcurrentResolveHost.KernelFillWritesLogged => true;
 
+    // TryClearImageFromBuffer, TryAbsorbDccFill and TryFillDccMetadata log their destination range when they take a clear
+    // (MetalGpuWriteRanges.LogHostWrite), so a resolution ahead of one is checked against it at the take.
+    bool IConcurrentResolveHost.ImageClearWritesLogged => true;
+
     bool IConcurrentResolveHost.IsStillCurrentAcrossDispatches(object assumptions) => IsConcurrentResolveStillCurrentAcrossDispatches(assumptions);
 
     private long _writeLogRefusals;

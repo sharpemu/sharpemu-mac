@@ -178,6 +178,29 @@ internal sealed class MetalGpuWriteRanges
     }
 
     /// <summary>
+    /// Logs a write the host made in place of GPU work (a clear taken by the image cache, a fill written on the CPU)
+    /// without a pending record: nothing waits for it, but a program resolution that began before it and read any of the
+    /// bytes is refused at its take (<see cref="LoggedWriteSince"/>). Only the worker, which logs.
+    /// </summary>
+    public void LogHostWrite(ulong address, ulong size)
+    {
+        if (size == 0 || address > ulong.MaxValue - size)
+        {
+            return;
+        }
+
+        BeginMutation();
+        try
+        {
+            LogWrite(address, address + size);
+        }
+        finally
+        {
+            EndMutation();
+        }
+    }
+
+    /// <summary>
     /// Whether a write logged after <paramref name="version"/> overlaps the range, retired or not; true too
     /// when the log no longer reaches back that far. Only the worker, which logs, asks.
     /// </summary>
