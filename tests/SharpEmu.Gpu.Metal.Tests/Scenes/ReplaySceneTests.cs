@@ -801,9 +801,14 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
 
     private sealed record RebindRun(uint[] Words, long Replays, long Rebinding, long Verified);
 
-    // Sixteen dispatches of one program, each into the output buffer its index picks, with its own word: consecutive
-    // dispatches differ in their buffer descriptor. extra, when given, is the address the fifth dispatch writes instead,
-    // and draw draws a quad first (into the target that holds it, for the image case).
+    // Sixteen dispatches of one program, each into an output buffer of its own, with its own word: consecutive dispatches
+    // differ in their buffer descriptor. With drawTarget a quad is drawn first and the fifth dispatch writes the render
+    // target's bytes instead (the image case).
+    // Each dispatch writes bytes no other one writes. The stream puts no barrier between the dispatches, so two of them
+    // writing the same bytes may run together and land in either order (DispatchChain.KeepsOverlap, OverlapWritesApart:
+    // the console leaves that order open too). An earlier version wrote four rotating buffers four times each, and the
+    // full path with replay off once left the third write of a buffer last (109 for 113): a scene that relied on an order
+    // the stream does not ask for, not a replay race.
     private RebindRun StoreRotating(bool replay, bool bufferChanges, bool verify, bool drawTarget)
     {
         using var rig = CreateReplayRig()!;
@@ -814,7 +819,7 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
             rig.Host.DrawReplayEnabled = replay;
             rig.Host.DispatchReplayEnabled = replay;
             rig.Host.DispatchReplayBufferChanges = bufferChanges;
-            var outputs = Enumerable.Range(0, 4).Select(_ => rig.Memory.Allocate(64 * 4, 0x10000)).ToArray();
+            var outputs = Enumerable.Range(0, 16).Select(_ => rig.Memory.Allocate(64 * 4, 0x10000)).ToArray();
             foreach (var output in outputs)
             {
                 rig.Memory.Write(output, new byte[64 * 4]);
@@ -840,7 +845,7 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
 
             for (var index = 0u; index < 16; index++)
             {
-                var address = drawTarget && index == 4 ? target : outputs[index % 4];
+                var address = drawTarget && index == 4 ? target : outputs[index];
                 rig.Dispatch(pm4, StoreUserWord, [.. Descriptors.Buffer(address, 4, 64), 100 + index], 1);
             }
 
@@ -876,10 +881,16 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         var rebinding = StoreRotating(replay: true, bufferChanges: true, verify: false, drawTarget);
         var verified = StoreRotating(replay: true, bufferChanges: true, verify: true, drawTarget);
 
-        for (var output = 0; output < 4; output++)
+        for (var output = 0; output < 16; output++)
         {
-            // The last of the four dispatches into each buffer (the fifth went to the target when there is one).
-            Assert.All(without.Words.AsSpan(output * 64, 64).ToArray(), word => Assert.Equal(112u + (uint)output, word));
+            // Each buffer holds its dispatch's word; the fifth dispatch went to the target when there is one.
+            var expected = drawTarget && output == 4 ? 0u : 100u + (uint)output;
+            Assert.All(without.Words.AsSpan(output * 64, 64).ToArray(), word => Assert.Equal(expected, word));
+        }
+
+        if (drawTarget)
+        {
+            Assert.All(without.Words.AsSpan(16 * 64, 64).ToArray(), word => Assert.Equal(104u, word));
         }
 
         Assert.Equal(without.Words, missing.Words);
@@ -893,6 +904,181 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         Assert.True(rebinding.Replays > missing.Replays);
         Assert.Equal(verified.Replays, verified.Verified);
         Assert.True(verified.Verified >= 10, $"verified replays: {verified.Verified}");
+    }
+
+    // 64-thread groups; thread t adds record t of the read-only V# s[12:15] and record t of the read-only V# the table at
+    // s[4:5] holds (a scalar load materialized into the flattened resource table), and writes the sum to record s6 + t of
+    // the V# s[0:3].
+    private static readonly uint[] LoadTwoStore =
+    [
+        0xF4080202, 0xFA000000,    // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xE0302000, 0x80030200,    // buffer_load_dword v2, v0, s[12:15], 0 idxen
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0xE0302000, 0x80020300,    // buffer_load_dword v3, v0, s[8:11], 0 idxen
+        0xBF8C3F70,                // s_waitcnt vmcnt(0)
+        0x4A040503,                // v_add_nc_u32_e32 v2, v3, v2
+        0x4A020006,                // v_add_nc_u32_e32 v1, s6, v0
+        0xE0702000, 0x80000201,    // buffer_store_dword v2, v1, s[0:3], 0 idxen
+        0xBF810000,                // s_endpgm
+    ];
+
+    private sealed record SourceTableRun(uint[] Words, long Replays, long Rebinding, long Tables, long Verified, long Kept, long Mismatches,
+        string[] Fatals);
+
+    private const int SourceTableDispatches = 16;
+
+    // SourceTableDispatches dispatches of LoadTwoStore into one output buffer, each into 64 records of its own (so no
+    // two write the same bytes; see StoreRotating), reading the read-only source buffer source(i) and the table table(i).
+    // The output descriptor never changes; what moves between consecutive dispatches is the read-only source buffer in the
+    // user data, the table words (the V# of the other read-only buffer), or both.
+    private SourceTableRun LoadAddTable(Func<int, int> source, Func<int, int> table, bool replay, bool bufferChanges, bool verify,
+        bool staleTable = false)
+    {
+        using var rig = CreateReplayRig()!;
+        var savedVerify = DispatchReplayOptions.Verify;
+        DispatchReplayOptions.Verify = verify;
+        try
+        {
+            rig.Host.DrawReplayEnabled = replay;
+            rig.Host.DispatchReplayEnabled = replay;
+            rig.Host.DispatchReplayBufferChanges = bufferChanges;
+            rig.Host.DispatchReplayStaleTableForTest = staleTable;
+            var output = rig.Memory.Allocate(SourceTableDispatches * 64 * 4, 0x10000);
+            rig.Memory.Write(output, new byte[SourceTableDispatches * 64 * 4]);
+            var sources = Enumerable.Range(0, 4).Select(index =>
+            {
+                var address = rig.Memory.Allocate(64 * 4, 0x10000);
+                rig.Memory.Write<uint>(address, Enumerable.Range(0, 64).Select(record => (uint)(1000 * (index + 1) + record)).ToArray());
+                return address;
+            }).ToArray();
+            // The buffers the tables name: table j's holds 100000 * (j + 1) in every record.
+            var tableSources = Enumerable.Range(0, 4).Select(index =>
+            {
+                var address = rig.Memory.Allocate(64 * 4, 0x10000);
+                rig.Memory.Write<uint>(address, Enumerable.Repeat((uint)(100000 * (index + 1)), 64).ToArray());
+                return address;
+            }).ToArray();
+            var tables = Enumerable.Range(0, SourceTableDispatches).Select(index =>
+            {
+                // A table of its own per dispatch, holding the V# of table(index)'s buffer: the pointer always differs,
+                // the words only where table(index) does.
+                var address = rig.Memory.Allocate(256, 256);
+                rig.Memory.Write<uint>(address, Descriptors.Buffer(tableSources[table(index)], 4, 64));
+                return address;
+            }).ToArray();
+            var pm4 = new ScenePm4();
+            for (var index = 0; index < SourceTableDispatches; index++)
+            {
+                rig.Dispatch(pm4, LoadTwoStore,
+                [
+                    .. Descriptors.Buffer(output, 4, SourceTableDispatches * 64), (uint)tables[index], (uint)(tables[index] >> 32),
+                    (uint)(index * 64), 0, 0, 0, 0, 0, .. Descriptors.Buffer(sources[source(index)], 4, 64),
+                ], 1);
+            }
+
+            try
+            {
+                rig.Submit(pm4);
+            }
+            catch (SceneFatalException exception) when (staleTable)
+            {
+                // The verify fatal: the run stops there, with nothing to read back.
+                Output.WriteLine($"stopped by the fatal error: {exception.Message}");
+                return new SourceTableRun([], rig.Host.ReplayCounts.Dispatches, rig.Host.RebindingReplays, rig.Host.TableReplays,
+                    rig.Host.VerifiedDispatchReplays, rig.Host.DispatchReplayVerifyKeptCaptures, rig.Host.DispatchReplayVerifyMismatches,
+                    [.. rig.Fatals]);
+            }
+
+            Report(rig, $"source/table replay={replay} buffers={bufferChanges} verify={verify} stale={staleTable}");
+            Output.WriteLine("  engine: " + EngineDispatchReplayReport());
+            return new SourceTableRun(rig.Read<uint>(output, SourceTableDispatches * 64), rig.Host.ReplayCounts.Dispatches,
+                rig.Host.RebindingReplays, rig.Host.TableReplays, rig.Host.VerifiedDispatchReplays, rig.Host.DispatchReplayVerifyKeptCaptures,
+                rig.Host.DispatchReplayVerifyMismatches, [.. rig.Fatals]);
+        }
+        finally
+        {
+            DispatchReplayOptions.Verify = savedVerify;
+        }
+    }
+
+    // The engine's side (RenderRecorder: dispatch_replays, dispatch_replay_miss=..., and why programs cannot seal).
+    private static string EngineDispatchReplayReport()
+    {
+        var recorder = typeof(DispatchReplayOptions).Assembly.GetType("SharpEmu.Libs.Gpu.Rendering.RenderRecorder")!;
+        const System.Reflection.BindingFlags Flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Public;
+        return recorder.GetMethod("TakeDispatchReplayReport", Flags)!.Invoke(null, null) + " unreplayable=" +
+            recorder.GetMethod("DescribeUnreplayablePrograms", Flags)!.Invoke(null, null);
+    }
+
+    private static uint[] ExpectedLoadAddTable(Func<int, int> source, Func<int, int> table) =>
+    [
+        .. Enumerable.Range(0, SourceTableDispatches).SelectMany(index =>
+            Enumerable.Range(0, 64).Select(record => (uint)(1000 * (source(index) + 1) + record + 100000 * (table(index) + 1)))),
+    ];
+
+    private void AssertLoadAddTable(Func<int, int> source, Func<int, int> table, int minimumRebinding, int minimumTables)
+    {
+        var expected = ExpectedLoadAddTable(source, table);
+        var without = LoadAddTable(source, table, replay: false, bufferChanges: false, verify: false);
+        var rebinding = LoadAddTable(source, table, replay: true, bufferChanges: true, verify: false);
+        var verified = LoadAddTable(source, table, replay: true, bufferChanges: true, verify: true);
+        Assert.Empty(without.Fatals);
+        Assert.Empty(rebinding.Fatals);
+        Assert.Empty(verified.Fatals);
+        Assert.Equal(expected, without.Words);
+        Assert.Equal(expected, rebinding.Words);
+        Assert.Equal(expected, verified.Words);
+        Assert.Equal(0, without.Replays);
+        Assert.True(rebinding.Rebinding >= minimumRebinding, $"rebinding replays: {rebinding.Rebinding}");
+        Assert.True(rebinding.Tables + rebinding.Rebinding >= minimumTables, $"table replays: {rebinding.Tables}");
+        Assert.Equal(verified.Replays, verified.Verified);
+        Assert.Equal(0, verified.Mismatches);
+        Assert.True(verified.Verified >= minimumRebinding, $"verified replays: {verified.Verified}");
+        // Verify keeps the capture a replay kept, as the normal mode does, so replays of a replay-updated capture
+        // (BuffersRebound) are compared too, not only first replays after a full bind.
+        Assert.True(verified.Kept >= minimumRebinding - 1, $"captures verify kept: {verified.Kept}");
+    }
+
+    // A read-only buffer that moves from one dispatch to the next (the written one and the table words stand): the
+    // rebinding replay binds it again and every dispatch reads its own source, as the full path does.
+    [Fact]
+    public void AReadOnlyBufferThatMovesBetweenDispatchesIsReadFromItsNewPlace()
+    {
+        if (CreateReplayRig() is not { } probe) return;
+        probe.Dispose();
+        AssertLoadAddTable(index => index % 4, _ => 0, minimumRebinding: 12, minimumTables: 0);
+    }
+
+    // The read-only buffer and the table words change apart and together: source 0,1,1,2,2,3,3,0,..., table 0,0,0,1,1,1,0,...
+    // (one dispatch moves the buffer, the next the table, some both), so a replay starts from a capture a rebinding replay
+    // updated with the other's table.
+    [Fact]
+    public void ABufferAndATableThatChangeApartAndTogetherReplayAsTheFullPath()
+    {
+        if (CreateReplayRig() is not { } probe) return;
+        probe.Dispose();
+        AssertLoadAddTable(index => (index + 1) / 2 % 4, index => index / 3 % 2, minimumRebinding: 8, minimumTables: 10);
+    }
+
+    // A replay that leaves the argument buffer naming the sealed dispatch's table (the test seam writes the last table
+    // upload's pointer where the replay writes the argument buffer again) is caught by verify: the bytes the replayed table pointer names are not
+    // the stage's table words (field flattened_table), counted and fatal. (Here the shader's buffer is bound from the
+    // materialized descriptor, so the stale words do not change what it writes: only the bytes behind the pointer show it,
+    // which is why verify reads them. A program that reads table words as data uses device addresses and is not replayed.)
+    [Fact]
+    public void VerifyFindsAReplayThatKeptAStaleTable()
+    {
+        if (CreateReplayRig() is not { } probe) return;
+        probe.Dispose();
+        Func<int, int> source = _ => 0;
+        Func<int, int> table = index => index % 3;
+        var stale = LoadAddTable(source, table, replay: true, bufferChanges: true, verify: false, staleTable: true);
+        Assert.Empty(stale.Fatals);
+        Assert.True(stale.Replays >= 12, $"replays with the stale table: {stale.Replays}");
+        var caught = LoadAddTable(source, table, replay: true, bufferChanges: true, verify: true, staleTable: true);
+        Assert.True(caught.Mismatches >= 1, "verify did not count the stale table");
+        Assert.Contains(caught.Fatals, message => message.Contains("verify mismatch field=flattened_table", StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -912,6 +1098,97 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         {
             MeasureDispatchReplay(rounds, texture);
         }
+    }
+
+    /// <summary>
+    /// SHARPEMU_BENCH_DISPATCH_BINDS=&lt;rounds&gt; (with SHARPEMU_PROFILE_RENDER=1): the worker's time per dispatch in the
+    /// written-buffer binding chain (BindStageStorageBuffer: check, flush/resolve, invalidate, write note, report) for runs
+    /// of 256 dispatches that all write one buffer (the best case for a per-submission binding memo: every bind after the
+    /// first repeats the one before it) and that write eight buffers in turn, replay off, ABBA. What a memo could save per
+    /// written bind is at most the chain's time here.
+    /// </summary>
+    [Fact]
+    public void DispatchWrittenBindCost()
+    {
+        if (!int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_BENCH_DISPATCH_BINDS"), out var rounds) || rounds <= 0)
+        {
+            return;
+        }
+
+        using var rig = CreateReplayRig();
+        if (rig is null) return;
+        rig.Host.DispatchReplayEnabled = false;
+        const int Dispatches = 256;
+        var outputs = Enumerable.Range(0, 8).Select(_ => rig.Memory.Allocate(64 * 4, 0x10000)).ToArray();
+        ScenePm4 Stream(int buffers)
+        {
+            var pm4 = new ScenePm4();
+            for (var index = 0; index < Dispatches; index++)
+            {
+                rig.Dispatch(pm4, StoreUserWord, [.. Descriptors.Buffer(outputs[index % buffers], 4, 64), (uint)index], 1);
+            }
+
+            return pm4;
+        }
+
+        var phaseTicks = typeof(SharpEmu.Libs.VideoOut.RenderPhaseProfile).GetMethod("PhaseTicks",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
+            .CreateDelegate<Func<SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase, long>>();
+        var phases = new[]
+        {
+            SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DeferredDispatchTranslation,
+            SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.ResourceBinding,
+            SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingBufferCheck,
+            SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenBuffer,
+            SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenInvalidate,
+            SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingWrittenNote,
+            SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingReport,
+        };
+        var arms = new (string Name, ScenePm4 Stream)[] { ("one buffer", Stream(1)), ("eight buffers", Stream(8)) };
+        var totals = new double[arms.Length, phases.Length + 1];
+
+        (double Cpu, double[] Phases) Run(ScenePm4 pm4)
+        {
+            var before = phases.Select(phase => phaseTicks(phase)).ToArray();
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            var cpuBefore = process.TotalProcessorTime;
+            for (var round = 0; round < rounds; round++)
+            {
+                rig.Submit(pm4);
+            }
+
+            process.Refresh();
+            var per = (double)rounds * Dispatches;
+            return ((process.TotalProcessorTime - cpuBefore).TotalMilliseconds * 1000 / per,
+                phases.Select((phase, index) => (phaseTicks(phase) - before[index]) * 1e6 / System.Diagnostics.Stopwatch.Frequency / per).ToArray());
+        }
+
+        foreach (var arm in arms)
+        {
+            _ = Run(arm.Stream);
+        }
+
+        foreach (var order in new[] { new[] { 0, 1 }, new[] { 1, 0 }, new[] { 1, 0 }, new[] { 0, 1 } })
+        {
+            foreach (var arm in order)
+            {
+                var (cpu, times) = Run(arms[arm].Stream);
+                totals[arm, 0] += cpu / 4;
+                for (var phase = 0; phase < phases.Length; phase++)
+                {
+                    totals[arm, phase + 1] += times[phase] / 4;
+                }
+            }
+        }
+
+        for (var arm = 0; arm < arms.Length; arm++)
+        {
+            Output.WriteLine($"written binds, {arms[arm].Name}: process cpu {totals[arm, 0]:F2} us per dispatch, worker " +
+                string.Join(", ", phases.Select((phase, index) => $"{phase} {totals[arm, index + 1]:F3}")) +
+                (SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled ? string.Empty : " (SHARPEMU_PROFILE_RENDER is off: no phases)"));
+        }
+
+        Assert.Empty(rig.Fatals);
     }
 
     private void MeasureDispatchReplay(int rounds, bool texture)

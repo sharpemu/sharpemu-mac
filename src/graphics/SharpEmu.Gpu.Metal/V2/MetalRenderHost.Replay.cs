@@ -307,9 +307,9 @@ internal sealed partial class MetalRenderHost
     {
         var text = string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"replay_host=(draws={_drawReplaysServed},captured={_drawCaptures},capture_refused=[{FormatReplayCounts(_drawCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_drawReplayMisses, ReplayMissNames)}]) dispatch_replay_host=(dispatches={_dispatchReplaysServed},rebound={_dispatchReplaysRebound},rebinding={_dispatchReplaysRebinding},table={_dispatchReplaysTable},captured={_dispatchCaptures},capture_refused=[{FormatReplayCounts(_dispatchCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_dispatchReplayMisses, ReplayMissNames)}])");
+            $"replay_host=(draws={_drawReplaysServed},captured={_drawCaptures},capture_refused=[{FormatReplayCounts(_drawCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_drawReplayMisses, ReplayMissNames)}]) dispatch_replay_host=(dispatches={_dispatchReplaysServed},rebound={_dispatchReplaysRebound},rebinding={_dispatchReplaysRebinding},table={_dispatchReplaysTable},verified={_dispatchReplaysVerifiedWindow},verify_kept={_dispatchReplayVerifyKeptWindow},verify_mismatch={_dispatchReplayVerifyMismatches},captured={_dispatchCaptures},capture_refused=[{FormatReplayCounts(_dispatchCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_dispatchReplayMisses, ReplayMissNames)}])");
         _drawReplaysServed = _drawCaptures = _dispatchReplaysServed = _dispatchCaptures = _dispatchReplaysRebound = _dispatchReplaysTable = 0;
-        _dispatchReplaysRebinding = 0;
+        _dispatchReplaysRebinding = _dispatchReplaysVerifiedWindow = _dispatchReplayVerifyKeptWindow = 0;
         return text;
     }
 
@@ -1115,6 +1115,7 @@ internal sealed partial class MetalRenderHost
         // looked up after it, as the full path looks it up. A range or length other than the captured one rewrites
         // the argument buffer, and the next seal captures the stage again.
         RestoreUsedResources(capture);
+        _replayingDispatch = true;
         if (captured.WrittenCount != 0 || rebindBuffers)
         {
             var count = bindings.BufferCount;
@@ -1136,6 +1137,15 @@ internal sealed partial class MetalRenderHost
                     rebound = bindings.Buffers[index] != before[index] || bindings.BufferLengths[index] != lengths[index];
                 }
 
+                if (rebindBuffers)
+                {
+                    // Descriptors other than the captured ones were bound, even where they resolved to the captured
+                    // ranges (two guest addresses of one range): the capture's read records (address, footprint) are
+                    // no longer this dispatch's, so a later dispatch equal to this one must not be tested against them
+                    // (ReadBuffersStand) but bound again too.
+                    captured.BuffersRebound = true;
+                }
+
                 if (rebound)
                 {
                     WriteArgumentBuffer(bindings, StageCompute);
@@ -1150,7 +1160,6 @@ internal sealed partial class MetalRenderHost
                         captured.ArgumentOffset = _stageArgumentOffsets[StageCompute];
                         captured.ArgumentValid = _stageArgumentValid[StageCompute];
                         captured.UsesDeviceAddresses = _stageUsesDeviceAddresses[StageCompute];
-                        captured.BuffersRebound = true;
                     }
                     else
                     {
@@ -1178,6 +1187,7 @@ internal sealed partial class MetalRenderHost
             _dispatchReplaysTable++;
         }
 
+        _replayingDispatch = false;
         NoteBufferWordComputeStage(entry, [bindings]);
         PublishReplayPushData(capture);
         _dispatchReplaysServed++;

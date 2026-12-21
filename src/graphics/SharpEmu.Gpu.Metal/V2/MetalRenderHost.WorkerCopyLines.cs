@@ -181,11 +181,17 @@ internal sealed partial class MetalRenderHost
         return mask;
     }
 
-    // =verify: the word read again through the copy, the way it is read without the line.
+    // =verify: the word read again through the copy, the way it is read without the line (TryReadThroughPendingCopy), and
+    // nothing else: TryReadGuest would fall back to waiting for the GPU when the copy read refuses, which hides a line
+    // that served a word the per-word rules refuse whenever the landed value happens to match, and drains the pending
+    // state the next words are tested against. A refusal is a mismatch, except where no recorded write over the word is
+    // pending any more (the copy completed since the fill): the per-word path then reads memory, which now holds the
+    // copied bytes, and so does this, without waiting.
     private void VerifyWorkerCopyLineWord(ulong address, uint lined, ulong line)
     {
         Span<byte> bytes = stackalloc byte[sizeof(uint)];
-        var read = TryReadGuest(address, bytes);
+        var read = TryReadThroughPendingCopy(address, bytes) ||
+            (PendingSerialHinted(address, sizeof(uint), out _) == 0 && _memory.TryRead(address, bytes));
         var word = BinaryPrimitives.ReadUInt32LittleEndian(bytes);
         if (read && word == lined)
         {

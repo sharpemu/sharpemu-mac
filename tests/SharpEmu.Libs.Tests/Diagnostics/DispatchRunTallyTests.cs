@@ -7,7 +7,12 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Diagnostics;
 
-// The tally is static and shared: these tests do not run beside each other.
+// The tally is static and shared, and every recorder in the process notes into it while it is on: these tests run alone,
+// after the parallel ones. (With only a collection of their own, a recorder test running beside them noted its dispatches
+// into the enabled tally: two single-dispatch runs in a full run, runs_by_length 1:2 for 1:0.)
+[CollectionDefinition(nameof(DispatchRunTallyTests), DisableParallelization = true)]
+public sealed class DispatchRunTallyCollection;
+
 [Collection(nameof(DispatchRunTallyTests))]
 public sealed class DispatchRunTallyTests
 {

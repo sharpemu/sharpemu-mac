@@ -2308,7 +2308,13 @@ internal sealed partial class MetalRenderHost
                     : MetalNative.SendGpuAddress(_guestMemory.NullBuffer, SelGpuAddress);
             case DescriptorBindingKind.FlattenedResourceTable:
                 TraceFlattenedTable(stage);
-                return UploadFlattenedTable(stage.StageResources.Resources.FlattenedResourceTable, stage.Program.FlattenedTableMinimumWords);
+                if (_replayingDispatch && DispatchReplayStaleTableForTest && _lastFlattenedTableUpload != 0)
+                {
+                    return _lastFlattenedTableUpload;
+                }
+
+                return _lastFlattenedTableUpload =
+                    UploadFlattenedTable(stage.StageResources.Resources.FlattenedResourceTable, stage.Program.FlattenedTableMinimumWords);
             case DescriptorBindingKind.ShaderData:
                 if (HasGpuThreadLimits(stage) && !stage.Program.Bindings!.UsesPushData)
                 {
