@@ -3041,6 +3041,19 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <summary>The event label barriers signal and wait on; zero until the first one.</summary>
     internal nint LabelBarrierEvent => _labelBarrierEvent;
 
+    /// <summary>The serials of the command buffers the current label and device barrier events belong to.</summary>
+    internal (ulong Label, ulong Device) LabelBarrierSerials => (_labelBarrierSerial, _deviceBarrierSerial);
+
+    /// <summary>
+    /// Test seam: makes the barrier events look as if they belonged to the open command buffer's pointer, which is
+    /// what Metal does when it allocates a new buffer at the address of a completed one.
+    /// </summary>
+    internal void AliasLabelBarrierBuffersForTest()
+    {
+        _labelBarrierCommandBuffer = _commandBuffer;
+        _deviceBarrierCommandBuffer = _commandBuffer;
+    }
+
     // The windows are untracked, so Metal orders nothing between the encoders of a
     // command buffer: Apple silicon starts an encoder while the ones before it are still
     // running (the pass profile shows compute encoders starting more than a millisecond
@@ -3117,7 +3130,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // The command buffer's device-only event (made on first use in it) and the next value to signal on it.
     private ulong NextDeviceBarrierValue(nint commandBuffer)
     {
-        if (_deviceBarrierEvent == 0 || commandBuffer != _deviceBarrierCommandBuffer)
+        if (_deviceBarrierEvent == 0 || commandBuffer != _deviceBarrierCommandBuffer || _deviceBarrierSerial != _submissionSerial)
         {
             if (_deviceBarrierEvent != 0)
             {
@@ -3146,7 +3159,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // earlier one's signal and its wait, which then waited for a value no one signals
         // again: Black Myth: Wukong's save load stopped with every guest thread waiting on a
         // label and the GPU idle. Within one command buffer the barriers run in order.
-        if (_labelBarrierEvent == 0 || commandBuffer != _labelBarrierCommandBuffer)
+        //
+        // A command buffer is known by its serial as well as its pointer: a buffer allocated later at a completed
+        // buffer's address is a new buffer, and keeping the event (and the old serial it would be retired with) let
+        // the pool hand that event to the next buffer while this one still ran on it.
+        if (_labelBarrierEvent == 0 || commandBuffer != _labelBarrierCommandBuffer || _labelBarrierSerial != _submissionSerial)
         {
             if (_labelBarrierEvent != 0)
             {
