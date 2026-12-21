@@ -55,7 +55,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
         " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") +
-        (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "");
+        (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "") +
+        (DrawCostSplit.Enabled ? " " + DrawCostSplit.TakeReport() : "") +
+        (DrawRetain.Enabled ? " " + DrawRetain.TakeReport() : "");
 
     // Why a draw did not get the previous draw's targets (RepeatsPreviousTargets): the previous draw left none
     // kept (dropped_by, what dropped them), no pass open or refreshes owed now (inactive), another pass (scope),
@@ -127,11 +129,21 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         ["sequence", "pixel_active", "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras",
          "vertex_ranges", "vertex_heaps", "vertex_mips",
          "pixel_program", "pixel_images", "pixel_samplers", "pixel_buffers", "pixel_table", "pixel_extras", "pixel_ranges", "pixel_heaps", "pixel_mips",
-         "vertex_input", "targets", "host", "program_handles"];
+         "vertex_input", "targets", "host", "program_handles",
+         // Draws that never reach the comparisons (IsReplayCandidate's first test), by the first reason that holds.
+         "indirect_run", "not_in_place", "kind", "writes", "stores", "trace", "unsealed"];
     private static readonly ThreadCounter[] _replayMisses = Array.ConvertAll(ReplayMissNames, _ => new ThreadCounter());
+
+    /// <summary>Draws this recorder replayed (TryReplayDraw), for the worker's per-draw cost split (DrawCostSplit).</summary>
+    internal long DrawsReplayed;
+
+    // The reason of the last ReplayMiss on this thread (the retained lookup asks which comparison failed).
+    [ThreadStatic]
+    private static int _lastReplayMiss;
 
     private static bool ReplayMiss(int reason)
     {
+        _lastReplayMiss = reason;
         _replayMisses[reason].Increment();
         _drawReplayMisses.Increment();
         return false;
@@ -675,6 +687,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 }
 
                 RecordDrawCommands(record, ref state, inPlace, out issuedRun);
+                if (_retainVerifyPending)
+                {
+                    FinishRetainVerify();
+                }
+
                 break;
             }
         }
@@ -897,7 +914,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // the replay reads too, and the host's replay restores into the open preparation.
         var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput);
         var preludeScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplayPrelude);
-        if (!replayCandidate &&
+        // A retained basis may come from another frame, whose compiles say nothing of now: it waits as a full draw does.
+        if ((!replayCandidate || _retainHit is not null) &&
             !MayLeaveOutBeforeAcquiring(record, ref state, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null,
                 meshInput is not null && emission.IndirectArgumentsAddress != 0))
         {
@@ -1593,6 +1611,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replaySequence = sequence;
         _replayValid = true;
         _host.SealDrawReplay();
+        if (DrawRetain.Enabled)
+        {
+            RetainSealed(in state, vertexInput, pixelInput);
+        }
     }
 
     // The replay's comparisons of the draw with the sealed one: what the record and the resolved programs say, nothing
@@ -1600,11 +1622,35 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // preparation is open (TryReplayDraw): landing owed stores may run work between the two.
     private bool IsReplayCandidate(ResolvedDraw record, in DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
     {
+        _retainHit = null;
+        if (IsAdjacentReplayCandidate(record, in state, inPlace, vertexInput, pixelInput))
+        {
+            return true;
+        }
+
+        return DrawRetain.Enabled && DrawReplayEnabled && RetainableMiss(_lastReplayMiss) &&
+            TryFindRetained(in state, vertexInput, pixelInput);
+    }
+
+    private bool IsAdjacentReplayCandidate(ResolvedDraw record, in DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
+    {
         using var phaseScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplay);
-        if (record.IndirectOffsets is not null || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
-            record.WriteStages != GpuPipelineStage.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
+        _lastReplayMiss = -1;
+        if (!DrawReplayEnabled)
         {
             return false;
+        }
+
+        if (record.IndirectOffsets is not null || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
+            record.WriteStages != GpuPipelineStage.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
+        {
+            return ReplayMiss(record.IndirectOffsets is not null ? 24
+                : !inPlace ? 25
+                : record.Kind != ResolvedDrawKind.Draw ? 26
+                : record.WritesMemory ? 27
+                : record.WriteStages != GpuPipelineStage.None ? 28
+                : record.IndexedTrace is not null || MeshDrawTrace.Active ? 29
+                : 30);
         }
 
         var sequence = _host.CurrentItemSequence;
@@ -1649,7 +1695,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         using var phaseScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplay);
         var sequence = _host.CurrentItemSequence;
-        if (sequence != _replaySequence + 1)
+        var retained = _retainHit;
+        _retainHit = null;
+        if (retained is null && sequence != _replaySequence + 1)
         {
             return ReplayMiss(0);
         }
@@ -1675,7 +1723,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return true;
         }
 
-        if (!_host.TryReplayDraw(in pipeline, vertexInput.Stage.Resources.UserData,
+        if (retained is not null)
+        {
+            if (!TryBindRetained(retained, in pipeline, in state, vertexInput, pixelInput))
+            {
+                return false;
+            }
+        }
+        else if (!_host.TryReplayDraw(in pipeline, vertexInput.Stage.Resources.UserData,
                 state.PixelActive ? pixelInput.Stage.Resources.UserData : ReadOnlySpan<uint>.Empty))
         {
             return ReplayMiss(22);
@@ -1744,9 +1799,20 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x700);
         }
 
+        if (retained is not null)
+        {
+            // The retained draw becomes the adjacent basis, as a full draw does at SealReplay; the host seals what it
+            // committed for it.
+            _identityReplayed = true;
+            SealRetainedAsBasis(in state, vertexInput, pixelInput, sequence);
+            ArmRepeat(record, in state, vertexInput, pixelInput);
+            return true;
+        }
+
         _replaySequence = sequence;
         _host.SealDrawReplay();
         _drawReplays.Increment();
+        DrawsReplayed++;
         if (ReadsFlattenedTable(vertexInput.Stage.Program) || (state.PixelActive && ReadsFlattenedTable(pixelInput.Stage.Program)))
         {
             _drawTableReplays.Increment();

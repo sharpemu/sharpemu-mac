@@ -532,6 +532,9 @@ public static partial class AgcExports
 
                     var recordsBefore = _sinkRecords;
                     var armsBefore = _recorder?.RepeatArms ?? 0;
+                    var costStarted = DrawCostSplit.Begin();
+                    var replayedBefore = _recorder?.DrawsReplayed ?? 0;
+                    var retainedBefore = _recorder?.DrawsRetained ?? 0;
                     using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DeferredDrawTranslation);
                     var executing = _executing;
                     _executing = draw.State;
@@ -554,6 +557,14 @@ public static partial class AgcExports
                         if (_parallel is not null)
                         {
                             _parallel.Current = null;
+                        }
+
+                        if (costStarted != 0)
+                        {
+                            DrawCostSplit.End(costStarted,
+                                (_recorder?.DrawsReplayed ?? 0) != replayedBefore ? DrawCostSplit.Kind.Replayed
+                                : (_recorder?.DrawsRetained ?? 0) != retainedBefore ? DrawCostSplit.Kind.Retained
+                                : DrawCostSplit.Kind.Full);
                         }
                     }
 
