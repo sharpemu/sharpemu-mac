@@ -226,6 +226,26 @@ public sealed class Gen5ManualInterpolationTests
             out reason));
     }
 
+    [Theory]
+    [InlineData(0x24u, "BufferLoadShortD16")]
+    [InlineData(0x25u, "BufferLoadShortD16Hi")]
+    public void AHalfRegisterBufferLoadKeepsTheVertexValueInItsOtherHalf(uint op, string opcode)
+    {
+        // buffer_load_short_d16[_hi] v11, v40, s[4:7], 0 offen, through the decoder: it fills one half of v11,
+        // which holds P1, and keeps the other, so exporting v11 exports part of a vertex value.
+        var load = DecodeHarness.Decode(0xE0001000u | (op << 18), 0x80010B28u, 0xBF810000u).Instructions[0];
+        Assert.Equal(opcode, load.Opcode);
+        var plan = Analyze([.. HalfInterpolation(false, result: 20), load with { Pc = 0x30 }, Export(11), Export(20)], out var reason);
+
+        Assert.Null(plan);
+        Assert.StartsWith($"{opcode} at 0x30 keeps part of a vertex value", reason);
+
+        // A full-register load over it is a new value.
+        var full = DecodeHarness.Decode(0xE0301000u, 0x80010B28u, 0xBF810000u).Instructions[0];
+        Assert.Equal("BufferLoadDword", full.Opcode);
+        Assert.NotNull(Analyze([.. HalfInterpolation(false, result: 20), full with { Pc = 0x30 }, Export(11), Export(20)], out reason));
+    }
+
     [Fact]
     public void WithThePreciseAnalysisOff_ByteWritesAndNsaPaddingRefuseAsBefore()
     {
