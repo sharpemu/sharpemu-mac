@@ -1433,7 +1433,17 @@ public static class Gen5ManualInterpolation
             DestinationReadingParts.Any(part => instruction.Opcode.Contains(part, StringComparison.Ordinal)) ||
             instruction.Control is Gen5SdwaControl { DestinationSelect: not 6 } ||
             instruction.Control is Gen5Vop3Control { OperandSelect: not 0 } ||
-            instruction.Control is Gen5ImageControl { D16: true } or Gen5ImageControl { Tfe: true } or Gen5ImageControl { Lwe: true };
+            instruction.Control is Gen5ImageControl { D16: true } or Gen5ImageControl { Tfe: true } or Gen5ImageControl { Lwe: true } ||
+            KeepsHalfOfALoadedRegister(instruction.Opcode);
+
+        // A buffer D16 load that fills only half of a register keeps the other half (BUFFER_LOAD_SHORT_D16[_HI], the
+        // byte forms, FORMAT_D16_X/HI_X, and FORMAT_D16_XYZ's last register). The MUBUF/MTBUF decoders do not list
+        // the destination as a source, as the DS and FLAT D16 loads do, so it is read here.
+        private static bool KeepsHalfOfALoadedRegister(string opcode) =>
+            opcode.StartsWith("BufferLoad", StringComparison.Ordinal) || opcode.StartsWith("TBufferLoad", StringComparison.Ordinal)
+                ? opcode.Contains("D16", StringComparison.Ordinal) &&
+                  !opcode.EndsWith("D16Xy", StringComparison.Ordinal) && !opcode.EndsWith("D16Xyzw", StringComparison.Ordinal)
+                : false;
 
         // ---- SGPRs (constants only) and EXEC ----
 
