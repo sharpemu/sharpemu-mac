@@ -116,7 +116,7 @@ public sealed class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBa
 
     // One frame: stripes alternate a table draw, a texture draw and a constant-colour draw, so no draw has the programs
     // of the draw before it.
-    private static void Frame(World world, int draws = StripeCount)
+    private static void Frame(World world, int draws = StripeCount, bool settle = false)
     {
         var pm4 = new ScenePm4();
         var table = world.Tables[world.Table];
@@ -137,7 +137,19 @@ public sealed class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBa
             }
         }
 
-        world.Rig.Submit(pm4);
+        if (settle)
+        {
+            // The command thread and the resolver run the frame ahead before the worker records it, so the worker's
+            // time per draw holds no wait for a resolution (the game's resolver is ahead of most draws).
+            world.Rig.Enqueue(pm4.ToArray());
+            Thread.Sleep(40);
+            world.Rig.Drain();
+        }
+        else
+        {
+            world.Rig.Submit(pm4);
+        }
+
         // Each frame in a command buffer of its own, as the game's frames are.
         world.Rig.Host.FlushAndWaitForGpu();
     }
@@ -215,6 +227,65 @@ public sealed class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBa
         on.Sort();
         Output.WriteLine($"bench: off median={(off[1] + off[2]) / 2:F2} on median={(on[1] + on[2]) / 2:F2} us/draw " +
             $"(off=[{string.Join(' ', off.Select(value => value.ToString("F2")))}] on=[{string.Join(' ', on.Select(value => value.ToString("F2")))}])");
+    }
+
+    // SHARPEMU_DRAW_RETAIN_SPLIT=1: the worker's time per draw item (DrawCostSplit; with SHARPEMU_DIAG_DRAW_COST=steps
+    // split into the steps a retained hit passes) and, with SHARPEMU_PROFILE_RENDER=1, the self time per render phase
+    // per draw, over frames of 600 alternating draws, retain off and on in ABBA order. Each frame is handed to the
+    // command thread and resolver 40 ms before the worker records it, so the worker's time holds no resolver wait. On,
+    // almost every draw of a measured frame is a retained hit.
+    [Fact]
+    public void HitCostSplit()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_DRAW_RETAIN_SPLIT") != "1" || EngineReplayOff)
+        {
+            return;
+        }
+
+        const int draws = 600;
+        const int frames = 40;
+        var phases = Enum.GetValues<SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase>()
+            .Where(phase => phase != SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.Count).ToArray();
+        var phaseTicks = typeof(SharpEmu.Libs.VideoOut.RenderPhaseProfile)
+            .GetMethod("PhaseTicks", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
+            .CreateDelegate<Func<SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase, long>>();
+        void Arm(DrawRetain.RetainMode mode)
+        {
+            using var retain = new RetainMode(mode);
+            using var rig = CreateRig()!;
+            var world = CreateWorld(rig);
+            for (var warm = 0; warm < 5; warm++)
+            {
+                Frame(world, draws);
+            }
+
+            _ = DrawCostSplit.TakeReport();
+            _ = DrawRetain.TakeReport();
+            var before = phases.Select(phaseTicks).ToArray();
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            for (var frame = 0; frame < frames; frame++)
+            {
+                Frame(world, draws, settle: true);
+            }
+
+            var us = watch.Elapsed.TotalMicroseconds / (frames * draws);
+            var split = string.Join(" ", phases.Select((phase, index) =>
+                    (phase, us: (phaseTicks(phase) - before[index]) * 1e6 /
+                        System.Diagnostics.Stopwatch.Frequency / (frames * draws)))
+                .Where(pair => pair.us >= 0.01).OrderByDescending(pair => pair.us).Select(pair => $"{pair.phase}={pair.us:F3}"));
+            Output.WriteLine($"{mode}: wall {us:F2} us/draw {DrawCostSplit.TakeReport()} {DrawRetain.TakeReport()}");
+            Output.WriteLine($"{mode}: phases us/draw {split}");
+            Assert.Empty(rig.Fatals);
+        }
+
+        Arm(DrawRetain.RetainMode.Off);
+        for (var round = 0; round < 2; round++)
+        {
+            Arm(DrawRetain.RetainMode.Off);
+            Arm(DrawRetain.RetainMode.On);
+            Arm(DrawRetain.RetainMode.On);
+            Arm(DrawRetain.RetainMode.Off);
+        }
     }
 
     // The frame plan: what changes before each frame. Returns the target bytes after each frame and the counters.

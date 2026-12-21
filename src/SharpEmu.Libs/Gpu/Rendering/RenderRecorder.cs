@@ -674,6 +674,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 break;
             case ResolvedDrawKind.Draw:
             {
+                DrawCostSplit.Mark(DrawCostSplit.Step.Executor);
                 var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope, out var restoreMask);
                 if (inPlace)
                 {
@@ -686,6 +687,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     NoteFoundTargets(record.State, ref state);
                 }
 
+                DrawCostSplit.Mark(DrawCostSplit.Step.KeptTargets);
                 RecordDrawCommands(record, ref state, inPlace, out issuedRun);
                 if (_retainVerifyPending)
                 {
@@ -913,6 +915,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // ResolvePipeline on either path. Everything else before the preparation stays: owed stores land into what
         // the replay reads too, and the host's replay restores into the open preparation.
         var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput);
+        DrawCostSplit.Mark(DrawCostSplit.Step.Decision);
         var preludeScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplayPrelude);
         // A retained basis may come from another frame, whose compiles say nothing of now: it waits as a full draw does.
         if ((!replayCandidate || _retainHit is not null) &&
@@ -940,6 +943,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         preludeScope.Dispose();
+        DrawCostSplit.Mark(DrawCostSplit.Step.Prelude);
         using var preparation = _host.BeginPreparation();
         using var indirectMesh = meshInput is not null && emission.IndirectArgumentsAddress != 0
             ? _host.PrepareIndirectMeshDraw(emission.Indexed
@@ -1723,6 +1727,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return true;
         }
 
+        DrawCostSplit.Mark(DrawCostSplit.Step.AttachmentsPipeline);
         if (retained is not null)
         {
             if (!TryBindRetained(retained, in pipeline, in state, vertexInput, pixelInput))
@@ -1736,6 +1741,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return ReplayMiss(22);
         }
 
+        DrawCostSplit.Mark(DrawCostSplit.Step.HostBind);
         NoteSampledTextures(vertexInput.Stage);
         if (state.PixelActive)
         {
@@ -1769,6 +1775,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var (upcomingCount, upcomingFirst) = UpcomingVertices(record.PrimitiveType, in draw, in emission);
         _host.NoteUpcomingDraw(in pipeline, upcomingCount, upcomingFirst);
         BeginDrawRendering(ref state, reusedAttachments: true);
+        DrawCostSplit.Mark(DrawCostSplit.Step.PassBegin);
         _host.BindPipeline(GpuBindPoint.Graphics, in pipeline);
         if (record.SetAutoDebug)
         {
@@ -1793,7 +1800,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x600);
         }
 
+        DrawCostSplit.Mark(DrawCostSplit.Step.Emit);
         KeepTargets(record, ref state);
+        DrawCostSplit.Mark(DrawCostSplit.Step.KeepTargets);
         if (record.SetAutoDebug)
         {
             SetDrawDebugPhase(submitId, in draw, 0x700);
@@ -1806,11 +1815,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _identityReplayed = true;
             SealRetainedAsBasis(in state, vertexInput, pixelInput, sequence);
             ArmRepeat(record, in state, vertexInput, pixelInput);
+            DrawCostSplit.Mark(DrawCostSplit.Step.Seal);
             return true;
         }
 
         _replaySequence = sequence;
         _host.SealDrawReplay();
+        DrawCostSplit.Mark(DrawCostSplit.Step.Seal);
         _drawReplays.Increment();
         DrawsReplayed++;
         if (ReadsFlattenedTable(vertexInput.Stage.Program) || (state.PixelActive && ReadsFlattenedTable(pixelInput.Stage.Program)))
