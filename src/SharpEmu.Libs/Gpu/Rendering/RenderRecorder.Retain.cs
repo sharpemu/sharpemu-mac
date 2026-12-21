@@ -232,6 +232,14 @@ internal sealed partial class RenderRecorder
     // After a full draw SealReplay sealed: the host's capture of what it bound, kept under the draw's key.
     private void RetainSealed(in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
     {
+        // Verify: this full draw stands in for one a retained capture would have served. Keep that capture, as =1 would
+        // keep serving it: recaptured here, verify only ever compared captures one occurrence old and never saw what
+        // goes stale over many frames.
+        if (_retainVerifyPending)
+        {
+            return;
+        }
+
         var capture = _host.CaptureRetainedDraw(out var refusal);
         if (capture is null)
         {

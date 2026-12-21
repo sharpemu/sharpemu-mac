@@ -251,6 +251,14 @@ internal sealed partial class MetalRenderHost
             return DrawRetain.Refusal.Bindless;
         }
 
+        // While a host movie holds a frame, the full path substitutes decoded planes for the textures that match it.
+        // The match follows the movie, which no capture stamp sees, so a capture made before the movie started would
+        // keep sampling the guest texture. The full path decides it.
+        if (_hostMovie.HasFrame)
+        {
+            return DrawRetain.Refusal.HostMovie;
+        }
+
         if (capture.Stages.Length != (pixelActive ? 2 : 1))
         {
             throw Fatal($"A retained draw capture has {capture.Stages.Length} stages for a draw with pixelActive={pixelActive}.");

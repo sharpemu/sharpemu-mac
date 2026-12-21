@@ -68,6 +68,9 @@ public static class DrawRetain
         Rendering,
         Traces,
         Bindless,
+        // A host movie has a frame: the full path may swap a texture for a decoded plane (FindHostMovieBindings),
+        // which depends on the movie's state, not on anything the capture is stamped by.
+        HostMovie,
         Patch,
         VertexClamp,
         Images,
@@ -77,7 +80,7 @@ public static class DrawRetain
     }
 
     private static readonly string[] RefusalNames =
-        ["no_entry", "content", "host_off", "rendering", "traces", "bindless", "patch", "vertex_clamp", "images", "buffers", "vertex"];
+        ["no_entry", "content", "host_off", "rendering", "traces", "bindless", "host_movie", "patch", "vertex_clamp", "images", "buffers", "vertex"];
 
     /// <summary>Why a sealed draw left no retained basis.</summary>
     public enum CaptureRefusal

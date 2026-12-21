@@ -453,4 +453,74 @@ public sealed class DrawRetainSceneTests(ITestOutputHelper output) : SceneTestBa
         Assert.True(rig.Fatals.Count > 0, $"no refusal (thrown: {thrown?.Message ?? "nothing"})");
         Assert.Contains(rig.Fatals, message => message.Contains("differs from the full path", StringComparison.Ordinal));
     }
+
+    // Verify keeps the capture a hit would have served instead of recapturing every verified draw: over frames whose
+    // inputs do not change, verify makes exactly the captures =1 makes (the draws no capture serves), so it keeps
+    // comparing the old captures =1 would serve.
+    [Fact]
+    public void VerifyKeepsComparingTheCaptureRetainWouldServe()
+    {
+        if (EngineReplayOff)
+        {
+            return;
+        }
+
+        if (CreateRig() is not { } probe) return;
+        probe.Dispose();
+        var on = StableFrameCounters(DrawRetain.RetainMode.On);
+        var verify = StableFrameCounters(DrawRetain.RetainMode.Verify);
+        Assert.True(Count(verify, "verified") >= 6, $"only {Count(verify, "verified")} verified");
+        Assert.True(Count(on, "hits") >= 6, $"only {Count(on, "hits")} hits");
+        Assert.Equal(Count(on, "captures"), Count(verify, "captures"));
+    }
+
+    private Dictionary<string, long> StableFrameCounters(DrawRetain.RetainMode mode)
+    {
+        using var retain = new RetainMode(mode);
+        using var rig = CreateRig()!;
+        var world = CreateWorld(rig);
+        Frame(world);
+        Frame(world);
+        _ = DrawRetain.TakeReport();
+        for (var frame = 0; frame < 6; frame++)
+        {
+            Frame(world);
+        }
+
+        var report = DrawRetain.TakeReport();
+        Output.WriteLine($"{mode}: {report}");
+        Assert.Empty(rig.Fatals);
+        return CounterPattern.Matches(report).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
+    }
+
+    // A host movie that gains a frame after a draw was captured: the full path may now swap the draw's texture for a
+    // decoded plane, so a retained draw is refused (host_movie) and the full path decides.
+    [Fact]
+    public void ARetainedDrawIsRefusedWhileAHostMovieHasAFrame()
+    {
+        if (EngineReplayOff)
+        {
+            return;
+        }
+
+        using var retain = new RetainMode(DrawRetain.RetainMode.On);
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var world = CreateWorld(rig);
+        Frame(world);
+        Frame(world);
+        var servedBefore = rig.Host.RetainCounts.Served;
+        Assert.True(servedBefore > 0, "nothing was served from a retained capture before the movie");
+        _ = DrawRetain.TakeReport();
+
+        rig.Host.AcceptHostMovieFrameForTest(new byte[64 * 64 * 4], 64, 64, 1);
+        Frame(world);
+        var report = DrawRetain.TakeReport();
+        Output.WriteLine(report);
+        var counters = CounterPattern.Matches(report).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
+        Assert.True(Count(counters, "host_movie") >= 1, report);
+        Assert.Equal(0, Count(counters, "hits"));
+        Assert.Equal(servedBefore, rig.Host.RetainCounts.Served);
+        Assert.Empty(rig.Fatals);
+    }
 }
