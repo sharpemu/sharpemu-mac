@@ -1900,6 +1900,10 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <c>pair_locks</c> argument field, Templates/pair_atomic_prelude.msl): one zeroed
     /// sequence word per slot, resident like the windows. Created on first use and never
     /// reset; a lock is even again whenever no access holds it.</summary>
+    /// <summary>The pair-lock table's buffer once <see cref="PairLockTableGpuAddress"/> made it, else zero (the kernel
+    /// capture reads it).</summary>
+    public nint PairLockTable => Volatile.Read(ref _pairLockTable);
+
     public ulong PairLockTableGpuAddress
     {
         get

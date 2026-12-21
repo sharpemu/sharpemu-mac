@@ -2336,6 +2336,7 @@ internal sealed partial class MetalRenderHost
             OrderAfterDeferredCopies(0, ulong.MaxValue, LabelLandCause.Persistent);
         }
 
+        var kernelCapture = KernelCaptureBegin(groupsX, groupsY, groupsZ, default);
         var encoder = EncodeStagedLabelReads(EnsureComputeEncoder());
         var entry = _pendingComputePipeline ?? throw Fatal("A dispatch has no bound Metal compute pipeline state.");
         if (entry.PersistentThreads && PersistentThreadGroups != 0 && groupsY <= 1 && groupsZ <= 1 &&
@@ -2363,6 +2364,7 @@ internal sealed partial class MetalRenderHost
             SelDispatchThreadgroups,
             new MtlSize { Width = Math.Max(groupsX, 1), Height = Math.Max(groupsY, 1), Depth = Math.Max(groupsZ, 1) },
             entry.ThreadsPerThreadgroup);
+        KernelCaptureEnd(kernelCapture);
         CountDraw(started);
         SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.RecordDispatch();
         ProfileWork(
@@ -2441,6 +2443,7 @@ internal sealed partial class MetalRenderHost
         // The GPU reads the group counts where the dispatch sits in the stream.
         OrderAfterDeferredCopies(argumentsAddress, 3 * sizeof(uint), LabelLandCause.Indirect);
         TraceIndirectDispatch(argumentsAddress);
+        var kernelCapture = KernelCaptureBegin(0, 0, 0, range);
         var started = DrawTimingStart();
         var encoder = EncodeStagedLabelReads(EnsureComputeEncoder());
         var entry = _pendingComputePipeline ??
@@ -2459,6 +2462,7 @@ internal sealed partial class MetalRenderHost
             PassProfileNoteIndirectGroups(encoder, range.Buffer, range.Offset);
         }
 
+        KernelCaptureEnd(kernelCapture);
         CountDraw(started);
         SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.RecordDispatch();
         ProfileWork(

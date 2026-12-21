@@ -3074,6 +3074,28 @@ internal sealed partial class MetalRenderHost
 
     private nint CreateSampler(in SamplerDescriptorWords words, bool integerView)
     {
+        var descriptor = NewSamplerDescriptor(in words, integerView);
+        try
+        {
+            var sampler = MetalNative.Send(_device, SelNewSamplerState, descriptor);
+            if (sampler == 0)
+            {
+                throw Fatal(
+                    $"A Metal sampler state could not be created: words={words[0]:X8},{words[1]:X8},{words[2]:X8},{words[3]:X8}.");
+            }
+
+            return sampler;
+        }
+        finally
+        {
+            MetalNative.SendVoid(descriptor, SelRelease);
+        }
+    }
+
+    // The descriptor a sampler of these words is made from; the caller releases it. Also read back by the kernel
+    // capture (MetalRenderHost.KernelCapture), which records the sampler a dispatch bound.
+    private nint NewSamplerDescriptor(in SamplerDescriptorWords words, bool integerView)
+    {
         var descriptor = MetalNative.Send(
             MetalNative.Send(MetalNative.Class("MTLSamplerDescriptor"), MetalNative.Selector("alloc")),
             MetalNative.Selector("init"));
@@ -3149,18 +3171,12 @@ internal sealed partial class MetalRenderHost
             // An argument buffer stores a sampler by gpuResourceID, which Metal only
             // provides for a sampler created with argument-buffer support.
             MetalNative.SendVoidBool(descriptor, MetalNative.Selector("setSupportArgumentBuffers:"), true);
-            var sampler = MetalNative.Send(_device, SelNewSamplerState, descriptor);
-            if (sampler == 0)
-            {
-                throw Fatal(
-                    $"A Metal sampler state could not be created: words={words[0]:X8},{words[1]:X8},{words[2]:X8},{words[3]:X8}.");
-            }
-
-            return sampler;
+            return descriptor;
         }
-        finally
+        catch
         {
             MetalNative.SendVoid(descriptor, SelRelease);
+            throw;
         }
     }
 
