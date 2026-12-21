@@ -39,9 +39,6 @@
 #                   object counted once (footprint charges every mapping of the guest's shared backing object),
 #                   by category, next to the kernel's phys_footprint. Needs task_for_pid: runs through
 #                   memstat (signed cs.debugger; the app needs get-task-allow, SHARPEMU_MAC_GET_TASK_ALLOW=1), or passwordless `sudo -n` when present.
-#   memstat-zero-<t>.json  SHARPEMU_MEMSTAT_ZERO_AT="60,120": at the first sample at or after each second, one
-#                   memstat --zero-scan line (how many resident guest_shm pages are entirely zero, plus a
-#                   per-32-MiB-granule histogram); same sudo requirement, independent of SHARPEMU_MEMSTAT.
 #   SHARPEMU_LOG_MEMORY=1 (read by the app) adds [MEM] lines to game.log, see MemoryTelemetry.cs.
 set -uo pipefail
 
@@ -325,14 +322,6 @@ if [[ "$(setting SHARPEMU_MEMSTAT 0)" == 1 ]]; then
     echo "memstat disabled: could not build memstat or passwordless sudo is unavailable (see memstat.err)" >&2
   fi
 fi
-zero_at=()
-if [[ -n "${SHARPEMU_MEMSTAT_ZERO_AT:-}" ]]; then
-  if ZERO_BIN="$("$REPO_ROOT/scripts/macos/build-memstat.sh" 2>>"$OUT/memstat.err")"; then
-    IFS=, read -r -a zero_at <<< "$SHARPEMU_MEMSTAT_ZERO_AT"
-  else
-    echo "memstat zero scans disabled: could not build memstat or passwordless sudo is unavailable (see memstat.err)" >&2
-  fi
-fi
 status=""
 while :; do
   now=$(( $(date +%s) - start ))
@@ -368,12 +357,6 @@ while :; do
       DOTNET_ROOT="${DOTNET_ROOT:-$HOME/.dotnet}" "$HOME/.dotnet/tools/dotnet-gcdump" report "$gcdump.gcdump" > "$gcdump.txt" 2>> "$gcdump.log" ) &
     EVIDENCE_PIDS+=($!)
     gcdump_at=("${gcdump_at[@]:1}")
-  fi
-  if (( ${#zero_at[@]} > 0 )) && (( now >= zero_at[0] )); then
-    python3 "$REPO_ROOT/scripts/macos/memstat.py" zero --pid "$GPID" --bin "$ZERO_BIN" \
-      --out "$OUT/memstat-zero-$(printf %04d "$now").json" >> "$OUT/memstat.err" 2>&1 &
-    EVIDENCE_PIDS+=($!)
-    zero_at=("${zero_at[@]:1}")
   fi
   if (( ${#fs_usage_at[@]} > 0 )) && (( now >= fs_usage_at[0] )); then
     sudo -n "$(command -v timeout)" "${SHARPEMU_FS_USAGE_SECONDS:-5}" fs_usage -w -f filesys "$GPID" \

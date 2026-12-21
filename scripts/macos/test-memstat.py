@@ -5,15 +5,13 @@
 
 The self-test builds memstat, starts a child that maps one 64 MiB shared-memory object three times
 and touches 40 MiB of it through two of the mappings, and expects memstat to count the object once
-(40 MiB unique, 120 MiB when every mapping is summed). A second test runs `--zero-scan` on a child
-with a 128 MiB object (three 32 MiB granules written: all nonzero, all explicit zeros, 62.5% zeros;
-the fourth untouched) and expects 96 MiB resident, 52 MiB zero, and the untouched tail never read.
-It needs passwordless `sudo -n` for task_for_pid and is skipped without it.
+(40 MiB unique, 120 MiB when every mapping is summed). It needs passwordless `sudo -n` for
+task_for_pid and is skipped without it.
 """
 import importlib.util
 import json
 from pathlib import Path
-import select
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,49 +42,6 @@ ctypes.memset(views[1] + 24 * MB, 2, 16 * MB)  # 24..40 MiB through view 1: 8 Mi
 print("ready", flush=True)
 time.sleep(60)
 '''
-
-ZERO_CHILD = CHILD.split("size = 64 * MB")[0] + r'''
-size = 128 * MB
-name = ("/mz-%d" % os.getpid()).encode()
-fd = libc.shm_open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-libc.shm_unlink(name)
-os.ftruncate(fd, size)
-views = [libc.mmap(None, size, 3, 1, fd, 0) for _ in range(3)]
-ctypes.memset(views[0], 1, 32 * MB)                  # granule 0: all nonzero
-ctypes.memset(views[1] + 32 * MB, 0, 32 * MB)        # granule 1: zeros written explicitly (resident, all zero)
-ctypes.memset(views[2] + 64 * MB, 0, 20 * MB)        # granule 2: 20 MiB zeros ...
-ctypes.memset(views[0] + 84 * MB, 3, 12 * MB)        # ... then 12 MiB nonzero; granule 3 untouched
-print("ready", flush=True)
-time.sleep(60)
-'''
-
-X86_HELPER_C = r'''
-#include <fcntl.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#define MB (1ul << 20)
-int main(void) {
-  size_t size = 128 * MB;
-  char name[32];
-  snprintf(name, sizeof name, "/mx-%d", getpid());
-  int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
-  shm_unlink(name);
-  ftruncate(fd, size);
-  char *v[3];
-  for (int i = 0; i < 3; i++) v[i] = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  memset(v[0], 1, 32 * MB);
-  memset(v[1] + 32 * MB, 0, 32 * MB);
-  memset(v[2] + 64 * MB, 0, 20 * MB);
-  memset(v[0] + 84 * MB, 3, 12 * MB);
-  printf("ready\n");
-  fflush(stdout);
-  sleep(60);
-  return 0;
-}
-'''
-
 
 def sample_row(t, unique_resident, swapped, footprint, shm_resident=0, shm_swapped=0):
     return {"t": t, "unique": {"resident": unique_resident * MB, "dirty": 0, "swapped": swapped * MB},
@@ -147,6 +102,13 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(684, values["Translation faults"])
 
 
+class SourceRuleTests(unittest.TestCase):
+    def test_memstat_never_maps_or_reads_another_process(self):
+        # Reading a Rosetta process's pages from outside kernel-panicked the Mac (see memstat.c).
+        source = (HERE / "memstat.c").read_text()
+        self.assertIsNone(re.search(r"\b(mach_)?vm_(remap|read|map)(_\w+)?\b", source))
+
+
 def sudo_available():
     return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
 
@@ -178,60 +140,6 @@ class ToolSelfTest(unittest.TestCase):
             child.kill()
             child.wait()
             child.stdout.close()
-
-
-    def check_zero_scan(self, pid, target_page_size):
-        binary = subprocess.run([str(HERE / "build-memstat.sh")], capture_output=True, text=True, check=True).stdout.strip()
-        proc = subprocess.run(["sudo", "-n", binary, str(pid), "--zero-scan"], capture_output=True, text=True, check=True)
-        row = json.loads(proc.stdout)
-        scan = row["zero_scan"]
-        slack = 256 * 1024  # the interpreter's own few KiB of shared memory
-        self.assertEqual(target_page_size, row["page_size"])
-        self.assertEqual(16384, scan["page_size"])  # zero is judged per 16 KiB host page, also for a 4 KiB-paged target
-        self.assertEqual(0, scan["read_errors"])
-        self.assertLess(scan["resident_pages"] * 16384 - 96 * MB, slack)
-        self.assertGreaterEqual(scan["resident_pages"] * 16384, 96 * MB)  # once, not 3 x; the untouched 32 MiB is not read
-        self.assertLess(scan["zero_bytes"] - 52 * MB, slack)
-        self.assertGreaterEqual(scan["zero_bytes"], 52 * MB)
-        self.assertEqual(scan["zero_pages"] * 16384, scan["zero_bytes"])
-        self.assertEqual(scan["resident_pages"] * 16384, scan["scanned_bytes"])
-        self.assertEqual(32, scan["granule_mib"])
-        granules = scan["granules"]  # the helper's three resident granules; the tail granule has no resident pages
-        self.assertGreaterEqual(granules["zero_lt50"], 1)
-        self.assertGreaterEqual(granules["zero_gt90"], 1)
-        self.assertGreaterEqual(granules["zero_50_90"], 1)
-        self.assertLessEqual(sum(granules.values()), 3 + 4)  # plus a few tiny foreign shm granules
-        plain = subprocess.run(["sudo", "-n", binary, str(pid)], capture_output=True, text=True, check=True)
-        self.assertNotIn("zero_scan", json.loads(plain.stdout))
-
-    def test_zero_scan_counts_resident_zero_pages_once_and_skips_untouched_pages(self):
-        child = subprocess.Popen([sys.executable, "-c", ZERO_CHILD], stdout=subprocess.PIPE, text=True)
-        try:
-            self.assertEqual("ready", child.stdout.readline().strip())
-            self.check_zero_scan(child.pid, 16384)
-        finally:
-            child.kill()
-            child.wait()
-            child.stdout.close()
-
-    def test_zero_scan_on_an_x86_64_rosetta_target(self):
-        # A translated process has 4 KiB task pages, and the kernel rejects mach_vm_page_range_query on its
-        # map from memstat's own 16 KiB-paged task; the scan must still work (it queries a remapped alias).
-        with tempfile.TemporaryDirectory() as folder:
-            source, binary = Path(folder) / "helper.c", Path(folder) / "helper"
-            source.write_text(X86_HELPER_C)
-            built = subprocess.run(["/usr/bin/cc", "-arch", "x86_64", str(source), "-o", str(binary)], capture_output=True)
-            if built.returncode != 0:
-                self.skipTest("cannot build an x86_64 helper")
-            child = subprocess.Popen([str(binary)], stdout=subprocess.PIPE, text=True)
-            try:
-                if not select.select([child.stdout], [], [], 60)[0] or child.stdout.readline().strip() != "ready":
-                    self.skipTest("the x86_64 helper did not start (Rosetta unavailable)")
-                self.check_zero_scan(child.pid, 4096)
-            finally:
-                child.kill()
-                child.wait()
-                child.stdout.close()
 
 
 if __name__ == "__main__":
