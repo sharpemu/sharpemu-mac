@@ -1823,7 +1823,13 @@ public static partial class AmprExports
         out ulong bytesRead)
     {
         var profile = FileIoProfile.Begin();
-        var outcome = TryReadFileToGuestMemoryCore(ctx, hostPath, fileOffset, destination, size, out bytesRead);
+        int outcome;
+        // Names the writer if the read has to wait for a GPU writeback over its destination.
+        using (SharpEmu.HLE.GpuMemory.GuestWriteOrigin.Enter(SharpEmu.HLE.GpuMemory.GuestWriteKind.AmprRead))
+        {
+            outcome = TryReadFileToGuestMemoryCore(ctx, hostPath, fileOffset, destination, size, out bytesRead);
+        }
+
         FileIoProfile.End(
             FileIoProfile.Op.AmprHostRead,
             profile,

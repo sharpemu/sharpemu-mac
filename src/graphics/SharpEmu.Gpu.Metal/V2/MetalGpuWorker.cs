@@ -583,6 +583,9 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// Inside a teardown a cancellation does not count: its waits are for the GPU to finish
     /// with what the teardown is about to free.
     /// </summary>
+    /// <summary>The completion worker is stopping: no wait for a serial blocks any more.</summary>
+    public bool IsStopping => _stopping;
+
     public bool WaitsCancelled
     {
         get

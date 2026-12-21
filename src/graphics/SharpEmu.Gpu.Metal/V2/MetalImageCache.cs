@@ -145,6 +145,10 @@ internal interface IMetalImageCacheOwner
     // Whether the calling thread is the GPU worker.
     bool IsWorkerThread => false;
 
+    // Whether waits for a submission now end before it completes: the host is stopping (the presenter
+    // cancelled the completion waits, the worker stopped, or its teardown ran out of time).
+    bool CompletionWaitsEnded => false;
+
     // Commits the command buffer being recorded. On the worker.
     void CommitRecorded()
     {

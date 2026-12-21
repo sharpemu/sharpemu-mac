@@ -1299,6 +1299,7 @@ public static partial class KernelMemoryCompatExports
         }
 
         SharpEmu.HLE.GpuWriteRing.RecordHle(destination, (ulong)count, source, SharpEmu.HLE.GpuWriteRing.CopyKind, null);
+        using var origin = SharpEmu.HLE.GpuMemory.GuestWriteOrigin.Enter(SharpEmu.HLE.GpuMemory.GuestWriteKind.Memcpy);
         if (count > 0 && !ctx.Memory.TryCopy(destination, source, (ulong)count))
         {
             var payload = GC.AllocateUninitializedArray<byte>(count);
@@ -3144,6 +3145,7 @@ public static partial class KernelMemoryCompatExports
                     positionBefore = -1;
                 }
 
+                using var origin = SharpEmu.HLE.GpuMemory.GuestWriteOrigin.Enter(SharpEmu.HLE.GpuMemory.GuestWriteKind.FileRead);
                 if (useBinkCompletionShim ||
                     !ctx.Memory.TryFillInPlace(bufferAddress, requested, stream,
                         static (source, destination) => source.Read(destination), out read))

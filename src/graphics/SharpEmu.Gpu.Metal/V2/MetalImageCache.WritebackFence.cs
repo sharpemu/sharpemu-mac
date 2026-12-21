@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 
 namespace SharpEmu.Gpu.Metal.V2;
@@ -24,14 +26,21 @@ namespace SharpEmu.Gpu.Metal.V2;
 // and the fenced ranges share one page-guard watch per page (MetalPageWatchSet): the guard
 // counts at most 127 watches a page, and Silent Hill, 400 ms behind on the GPU, reached that.
 //
-// The wait never runs on the GPU worker (it would be waiting for itself), holds no cache lock,
-// asks the worker to commit a submission it is still recording, and gives up after
-// SHARPEMU_METAL_V2_WRITEBACK_FENCE_TIMEOUT_MS (250 ms) with a warning - a store that cannot
-// wait lands as it did before. SHARPEMU_METAL_V2_WRITEBACK_FENCE=0 keeps no watch at all.
+// The wait holds no cache lock and asks the worker to commit a submission it is still recording;
+// a committed command buffer needs nothing more from the CPU to complete (or to fail, which
+// counts as completed). So it waits until the submission completes, however long the GPU takes:
+// it used to give up after SHARPEMU_METAL_V2_WRITEBACK_FENCE_TIMEOUT_MS (250 ms), let the write
+// land, and the late writeback then landed over it - under load Demon's Souls' GPU ran 244-327 ms
+// behind, a file read into a reused target's memory was replaced by its texels, and the load
+// never finished. The timeout is now the point a wait is reported as stalled (once per wait,
+// wb_fence_stalls, wb_fence_stall_max_ms) and keeps waiting. It returns early only when the host
+// is stopping (shutdown, the cache stops watching, the completion waits are cancelled), and that
+// is warned as a write that "did not wait for it". On the GPU worker, which cannot wait for a
+// submission off itself, the wait is a commit and a wait for the GPU (WaitForGpu).
+// SHARPEMU_METAL_V2_WRITEBACK_FENCE=0 keeps no watch at all.
 //
 // A managed (HLE) write never faults, so it asks before it lands instead: it waits for a
-// fenced writeback over its exact bytes (WaitForFencedWritebacksUnder). On the worker, which
-// may be such a writer, that wait is a commit and a wait for the GPU.
+// fenced writeback over its exact bytes (WaitForFencedWritebacksUnder).
 internal sealed partial class MetalImageCache
 {
     private static readonly bool WritebackFenceDefault =
@@ -54,6 +63,9 @@ internal sealed partial class MetalImageCache
     private long _fenceWaitTicks;
     private long _fenceTimeouts;
     private int _fenceTimeoutReports;
+    private long _fenceStalls;
+    private long _fenceStallMaxTicks;
+    private int _fenceStallReports;
     // A negative page-filter answer avoids the monitor on unrelated guest stores.
     // Counts are published before installing a watch, and removed after dropping it.
     // Collisions and large queries take the original locked path.
@@ -101,7 +113,7 @@ internal sealed partial class MetalImageCache
     /// <summary>Whether a recorded writeback keeps its guest range watched until it completes.</summary>
     internal bool WritebackFenceEnabled { get; set; } = WritebackFenceDefault;
 
-    /// <summary>How long a faulting guest store waits for a writeback's submission.</summary>
+    /// <summary>How long a wait for a writeback's submission goes before it is reported as stalled; it keeps waiting.</summary>
     internal int WritebackFenceTimeoutMilliseconds { get; set; } = WritebackFenceTimeoutDefault;
 
     /// <summary>Writebacks whose range is still watched for their submission.</summary>
@@ -118,9 +130,15 @@ internal sealed partial class MetalImageCache
         (Interlocked.Read(ref _stagedWritebackRuns), Interlocked.Read(ref _shortWritebacks),
             Interlocked.Read(ref _unrecordedWritebacks));
 
-    /// <summary>Guest stores that waited for a writeback, and the waits that gave up.</summary>
+    /// <summary>
+    /// Writes that waited for a writeback, and the waits that gave up (only a stopping host ends a wait
+    /// before the writeback completes).
+    /// </summary>
     internal (long Waits, long Timeouts) FenceWaitCounts =>
         (Interlocked.Read(ref _fenceWaits), Interlocked.Read(ref _fenceTimeouts));
+
+    /// <summary>Waits that went past the stall report (and kept waiting).</summary>
+    internal long FenceWaitStalls => Interlocked.Read(ref _fenceStalls);
 
     /// <summary>
     /// The page guard's write watches held now (every watcher's, one per page each), and the
@@ -144,9 +162,11 @@ internal sealed partial class MetalImageCache
         var waits = Interlocked.Exchange(ref _fenceWaits, 0);
         var ticks = Interlocked.Exchange(ref _fenceWaitTicks, 0);
         var timeouts = Interlocked.Exchange(ref _fenceTimeouts, 0);
+        var stalls = Interlocked.Exchange(ref _fenceStalls, 0);
+        var stallMaxMs = Interlocked.Exchange(ref _fenceStallMaxTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         var waitMs = ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         return $" wb_fenced={added} wb_fence_extended={extended} wb_fence_live={FencedWritebackCount} wb_fence_waits={waits} " +
-            $"wb_fence_wait_ms={waitMs:F1} wb_fence_timeouts={timeouts} " +
+            $"wb_fence_wait_ms={waitMs:F1} wb_fence_timeouts={timeouts} wb_fence_stalls={stalls} wb_fence_stall_max_ms={stallMaxMs:F1} " +
             $"wb_staged_runs_total={Interlocked.Read(ref _stagedWritebackRuns)} " +
             $"wb_partial_total={Interlocked.Read(ref _shortWritebacks)} " +
             $"wb_unrecorded_total={Interlocked.Read(ref _unrecordedWritebacks)} " +
@@ -314,21 +334,9 @@ internal sealed partial class MetalImageCache
             }
         }
 
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var landed = _owner.WaitForSubmissionOffWorker(pending, WritebackFenceTimeoutMilliseconds);
-        Interlocked.Add(ref _fenceWaitTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
-        Interlocked.Increment(ref _fenceWaits);
-        if (!landed)
-        {
-            Interlocked.Increment(ref _fenceTimeouts);
-            if (Interlocked.Increment(ref _fenceTimeoutReports) <= MaxFenceTimeoutReports)
-            {
-                Console.Error.WriteLine(
-                    $"[METAL-V2][WARN] A guest store into a recorded writeback did not wait for it: " +
-                    $"address=0x{address:X16} serial={pending} completed={_owner.CompletedSerial} cause={cause} " +
-                    $"timeout_ms={WritebackFenceTimeoutMilliseconds}. The writeback may land over the store.");
-            }
-        }
+        // Kept until the submission completes: dropping the watch earlier lets the retried store land
+        // under the writeback. Only a stopping host ends the wait first (warned in it).
+        _ = WaitForFencedSubmission(pending, cause, "A guest store", address, size, GuestWriteKind.GuestStore);
 
         lock (_fenceGate)
         {
@@ -343,11 +351,9 @@ internal sealed partial class MetalImageCache
     /// A managed write of exactly these bytes, about to land: waits for the newest recorded
     /// writeback still storing into them, which would otherwise complete after the write and
     /// land over it. A managed write never faults, so nothing retries it and no watch is
-    /// dropped here; a fence ends when its submission completes. Off the worker the wait is
-    /// a faulting store's, bounded by the same timeout. The worker cannot wait for a
-    /// submission it may still be recording, so it commits and waits for the GPU, as it does
-    /// for the writeback it records before its own managed write (AwaitStoreRequest). Called
-    /// without the cache lock.
+    /// dropped here; a fence ends when its submission completes. The wait is a faulting
+    /// store's (WaitForFencedSubmission): until the submission completes, the worker's a
+    /// commit and a wait for the GPU. Called without the cache lock.
     /// </summary>
     private void WaitForFencedWritebacksUnder(ulong address, ulong size)
     {
@@ -375,20 +381,33 @@ internal sealed partial class MetalImageCache
         }
 
         t_storeWaitedSerial = pending;
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        bool landed;
-        var onWorker = _owner.IsWorkerThread;
-        if (onWorker)
-        {
-            // False when the stop cut the wait short: the writeback may still land over the write, said below.
-            landed = _owner.WaitForGpu();
-        }
-        else
-        {
-            landed = _owner.WaitForSubmissionOffWorker(pending, WritebackFenceTimeoutMilliseconds);
-        }
+        _ = WaitForFencedSubmission(pending, cause, "A managed write", address, size, GuestWriteOrigin.Current);
+    }
 
-        Interlocked.Add(ref _fenceWaitTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+    /// <summary>
+    /// Blocks until the submission carrying a fenced writeback has completed, so the CPU write
+    /// that waits lands after the writeback rather than under it. Off the worker: asks for the
+    /// commit and waits, past <see cref="WritebackFenceTimeoutMilliseconds"/> too (reported once
+    /// as a stall). On the worker: commits and waits for the GPU. False only when the host is
+    /// stopping and the wait ended first, warned as a write that did not wait.
+    /// </summary>
+    /// <remarks>
+    /// Cannot deadlock: the caller holds neither the cache lock nor the fence gate, and what
+    /// completes the serial is the worker's commit (a relay item it takes between packets, the
+    /// same one a store's publish already waits for unbounded, WaitForStoreWriteback) and then the
+    /// GPU, which needs no CPU thread; a failed command buffer counts as completed. The worker
+    /// never waits off itself here. A stop ends every completion wait (CancelWaits, the worker's
+    /// stop, the teardown deadline), which <see cref="IMetalImageCacheOwner.CompletionWaitsEnded"/>
+    /// reports, as do shutdown and the cache's stop.
+    /// </remarks>
+    private bool WaitForFencedSubmission(ulong serial, MetalWritebackCause cause, string writer, ulong address, ulong size,
+        GuestWriteKind kind)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var onWorker = _owner.IsWorkerThread;
+        var landed = onWorker ? _owner.WaitForGpu() : WaitOffWorkerUntilCompleted(serial, cause, writer, address, size, kind, started);
+        var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        Interlocked.Add(ref _fenceWaitTicks, waited);
         Interlocked.Increment(ref _fenceWaits);
         if (!landed)
         {
@@ -396,12 +415,81 @@ internal sealed partial class MetalImageCache
             if (Interlocked.Increment(ref _fenceTimeoutReports) <= MaxFenceTimeoutReports)
             {
                 Console.Error.WriteLine(
-                    $"[METAL-V2][WARN] A managed write into a recorded writeback did not wait for it: " +
-                    $"address=0x{address:X16} serial={pending} completed={_owner.CompletedSerial} cause={cause} " +
-                    $"timeout_ms={WritebackFenceTimeoutMilliseconds} worker={onWorker}. The writeback may land over the write.");
+                    $"[METAL-V2][WARN] {writer} into a recorded writeback did not wait for it: " +
+                    FenceWaitDetails(serial, cause, address, size, kind, waited) +
+                    $" worker={onWorker} stopping=True. The writeback may land over it.");
             }
         }
+
+        return landed;
     }
+
+    private bool WaitOffWorkerUntilCompleted(ulong serial, MetalWritebackCause cause, string writer, ulong address, ulong size,
+        GuestWriteKind kind, long started)
+    {
+        var reportMilliseconds = Math.Max(1, WritebackFenceTimeoutMilliseconds);
+        var stalled = false;
+        while (true)
+        {
+            var attempt = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_owner.WaitForSubmissionOffWorker(serial, reportMilliseconds))
+            {
+                break;
+            }
+
+            if (_owner.CompletedSerial >= serial)
+            {
+                break;
+            }
+
+            if (FenceWaitMustEnd())
+            {
+                return false;
+            }
+
+            if (!stalled)
+            {
+                stalled = true;
+                Interlocked.Increment(ref _fenceStalls);
+                if (Interlocked.Increment(ref _fenceStallReports) <= MaxFenceTimeoutReports)
+                {
+                    Console.Error.WriteLine(
+                        $"[METAL-V2][WARN] {writer} into a recorded writeback is still waiting for it: " +
+                        FenceWaitDetails(serial, cause, address, size, kind, System.Diagnostics.Stopwatch.GetTimestamp() - started) +
+                        ". The GPU is behind; the write lands once the writeback has.");
+                }
+            }
+
+            // A wait that returned at once without the serial (an owner that cannot block) must not spin.
+            if ((System.Diagnostics.Stopwatch.GetTimestamp() - attempt) * 1000 < System.Diagnostics.Stopwatch.Frequency)
+            {
+                Thread.Sleep(1);
+            }
+        }
+
+        if (stalled)
+        {
+            var total = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            long seen;
+            while ((seen = Interlocked.Read(ref _fenceStallMaxTicks)) < total &&
+                Interlocked.CompareExchange(ref _fenceStallMaxTicks, total, seen) != seen)
+            {
+            }
+        }
+
+        return true;
+    }
+
+    // The host is stopping: no completion is coming, or nobody is left to wait for it.
+    private bool FenceWaitMustEnd() =>
+        _watchingStopped || HostSessionControl.IsShutdownRequested || _owner.CompletionWaitsEnded || _owner.IsWorkerThread;
+
+    private string FenceWaitDetails(ulong serial, MetalWritebackCause cause, ulong address, ulong size, GuestWriteKind kind,
+        long waitedTicks) =>
+        $"address=0x{address:X16} size=0x{size:X} kind={GuestWriteOrigin.Name(kind)} {GuestWriteOrigin.DescribeThread()} " +
+        $"serial={serial} completed={_owner.CompletedSerial} cause={cause} " +
+        $"waited_ms={waitedTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} " +
+        $"report_ms={WritebackFenceTimeoutMilliseconds}";
 
     // Shutdown: the page guard refuses to be freed with a watch outstanding.
     private void ReleaseAllFencedWritebacks()

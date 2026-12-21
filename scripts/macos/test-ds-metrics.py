@@ -100,6 +100,19 @@ class MetricsTests(unittest.TestCase):
             reasons = module.summarise(run, "x")["crash"]["reasons"]
             self.assertEqual(2, len(reasons))
 
+    def test_a_write_a_writeback_may_have_overwritten_is_flagged(self):
+        line = ("[+  65.000] [METAL-V2][WARN] A managed write into a recorded writeback did not wait for it: "
+                "address=0x00000071CEB00000 size=0x10000 kind=ampr-read")
+        with tempfile.TemporaryDirectory() as folder:
+            summary = module.summarise(make_run(folder, extra_log=[line, line]), "x")
+            self.assertEqual(2, summary["writeback_fence_gave_up"]["count"])
+            self.assertIn("kind=ampr-read", summary["writeback_fence_gave_up"]["first"])
+            self.assertIn("YES: 2", module.markdown(summary))
+        with tempfile.TemporaryDirectory() as folder:
+            summary = module.summarise(make_run(folder), "x")
+            self.assertEqual(0, summary["writeback_fence_gave_up"]["count"])
+            self.assertIn("('did not wait for it') | none |", module.markdown(summary))
+
     def test_memory_columns_from_memstat_and_system_logs(self):
         MB = 1048576
         with tempfile.TemporaryDirectory() as folder:

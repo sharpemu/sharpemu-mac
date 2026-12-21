@@ -413,5 +413,11 @@ echo "$status" > "$OUT/result.txt"
 echo "peak_footprint_mb=$peak_fp_mb" >> "$OUT/result.txt"
 echo "peak_rss_mb=$peak_mb" >> "$OUT/result.txt"
 cleanup
+# A CPU write that went ahead of a GPU writeback over its bytes (MetalImageCache.WritebackFence.cs): the
+# writeback may have landed over it, so the run's guest data may be corrupt. Counted once the game has stopped.
+fence_gave_up=$(grep -c 'did not wait for it' "$OUT/game.log" 2>/dev/null || true)
+if (( ${fence_gave_up:-0} > 0 )); then
+  echo "writeback_fence_gave_up=$fence_gave_up (game.log: 'did not wait for it')" >> "$OUT/result.txt"
+fi
 echo "$OUT"
 cat "$OUT/result.txt"

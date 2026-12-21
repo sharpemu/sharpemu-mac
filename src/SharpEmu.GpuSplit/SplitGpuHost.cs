@@ -736,7 +736,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                         return 0;
                     }
 
-                    var handled = _memory!.MarkCpuWrite(call.Address, call.Size);
+                    // A fence wait this write meets names the guest's writer, not this thread.
+                    bool handled;
+                    using (SharpEmu.HLE.GpuMemory.GuestWriteOrigin.Enter(
+                               (SharpEmu.HLE.GpuMemory.GuestWriteKind)call.Origin, (int)Math.Max(call.ThreadId, 1)))
+                    {
+                        handled = _memory!.MarkCpuWrite(call.Address, call.Size);
+                    }
+
                     return GpuSplitWire.Write(response, new HandledResponse { Handled = handled ? 1u : 0u });
                 }
 

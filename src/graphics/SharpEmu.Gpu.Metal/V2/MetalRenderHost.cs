@@ -1843,6 +1843,8 @@ internal sealed partial class MetalRenderHost :
 
     bool IMetalImageCacheOwner.IsWorkerThread => _relay.IsGpuQueueThread;
 
+    bool IMetalImageCacheOwner.CompletionWaitsEnded => _completions.WaitsCancelled || _completions.IsStopping;
+
     void IMetalImageCacheOwner.CommitRecorded()
     {
         if (_commandBuffer != 0)

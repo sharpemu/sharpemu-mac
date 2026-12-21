@@ -703,6 +703,11 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
 
         public bool IsWorkerThread => OnWorker;
 
+        // Whether waits for a submission end before it completes (the host is stopping); a test sets it.
+        public bool WaitsEnded { get; set; }
+
+        public bool CompletionWaitsEnded => WaitsEnded;
+
         public void CommitRecorded()
         {
         }
