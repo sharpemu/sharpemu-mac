@@ -102,6 +102,8 @@ public sealed unsafe class RingWriter
     private long _tail;
     private long _headCache;
     private long _pendingTail = -1;
+    private uint _pendingType;
+    private int _pendingLength;
 
     internal RingWriter(byte* block, int capacity, uint* peerState)
     {
@@ -169,6 +171,8 @@ public sealed unsafe class RingWriter
         var header = (RecordHeader*)(_data + offset);
         header->Length = (uint)length;
         header->Type = type;
+        _pendingType = type;
+        _pendingLength = length;
         _pendingTail = _tail + size;
         payload = new Span<byte>(_data + offset + SpscRing.RecordHeaderSize, length);
         return true;
@@ -182,10 +186,14 @@ public sealed unsafe class RingWriter
             throw new InvalidOperationException("No record is being written.");
         }
 
+        TransportStats.NoteWrite(_pendingType, _pendingLength);
         _tail = _pendingTail;
         _pendingTail = -1;
         Volatile.Write(ref _control->Tail, _tail);
-        new Doorbell(&_control->DataBell).Ring();
+        if (new Doorbell(&_control->DataBell).Ring())
+        {
+            TransportStats.NoteWake(TransportStats.Wake.RingData);
+        }
     }
 
     public bool TryWrite(uint type, ReadOnlySpan<byte> payload)
@@ -249,7 +257,12 @@ public sealed unsafe class RingWriter
                 return true;
             }
 
+            var slept = TransportStats.Enabled ? RemoteNative.MonotonicNanoseconds() : 0;
             _ = spaceBell.CommitWait(ticket, left);
+            if (TransportStats.Enabled)
+            {
+                TransportStats.NoteSleep(TransportStats.WaitSite.RingWriterSpace, RemoteNative.MonotonicNanoseconds() - slept);
+            }
         }
     }
 
@@ -302,7 +315,12 @@ public sealed unsafe class RingWriter
                 return true;
             }
 
+            var slept = TransportStats.Enabled ? RemoteNative.MonotonicNanoseconds() : 0;
             _ = spaceBell.CommitWait(ticket, left);
+            if (TransportStats.Enabled)
+            {
+                TransportStats.NoteSleep(TransportStats.WaitSite.RingWriterSpace, RemoteNative.MonotonicNanoseconds() - slept);
+            }
         }
     }
 }
@@ -382,6 +400,7 @@ public sealed unsafe class RingReader
             type = header->Type;
             payload = new ReadOnlySpan<byte>(_data + offset + SpscRing.RecordHeaderSize, (int)length);
             _pendingHead = _head + size;
+            TransportStats.NoteRead(type);
             return true;
         }
     }
@@ -409,7 +428,10 @@ public sealed unsafe class RingReader
         _head = _pendingHead;
         _pendingHead = -1;
         Volatile.Write(ref _control->Head, _head);
-        new Doorbell(&_control->SpaceBell).Ring();
+        if (new Doorbell(&_control->SpaceBell).Ring())
+        {
+            TransportStats.NoteWake(TransportStats.Wake.RingSpace);
+        }
     }
 
     /// <summary>
@@ -430,6 +452,7 @@ public sealed unsafe class RingReader
     {
         if (HasData)
         {
+            TransportStats.NoteWaitImmediate(TransportStats.WaitSite.RingReader);
             return true;
         }
 
@@ -442,12 +465,14 @@ public sealed unsafe class RingReader
             var sequence = dataBell.Sequence;
             if (HasData)
             {
+                TransportStats.NoteWaitImmediate(TransportStats.WaitSite.RingReader);
                 return true;
             }
 
             var spin = timeoutNanoseconds >= 0 ? Math.Min(spinNanoseconds, timeoutNanoseconds) : spinNanoseconds;
             if (RemoteWait.SpinWhileEqual(&_control->DataBell.Sequence, sequence, spin) && HasData)
             {
+                TransportStats.NoteWaitSpun(TransportStats.WaitSite.RingReader);
                 return true;
             }
         }
@@ -485,7 +510,14 @@ public sealed unsafe class RingReader
 
             // Only the producer's publish and a WakeAll move the data doorbell, so a wake that
             // brings no data is a stop request (or an interrupted wait): hand it to the caller.
-            if (dataBell.CommitWait(ticket, left) && !HasData)
+            var slept = TransportStats.Enabled ? RemoteNative.MonotonicNanoseconds() : 0;
+            var woken = dataBell.CommitWait(ticket, left);
+            if (TransportStats.Enabled)
+            {
+                TransportStats.NoteSleep(TransportStats.WaitSite.RingReader, RemoteNative.MonotonicNanoseconds() - slept);
+            }
+
+            if (woken && !HasData)
             {
                 return false;
             }

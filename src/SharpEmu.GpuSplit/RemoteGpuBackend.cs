@@ -140,6 +140,7 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
             Address = address,
             SubmissionId = submissionId,
             ViewLogSequence = _session.ViewLogSequence,
+            SentClockLow = TransportStats.Enabled ? TransportStats.ClockLow | 1 : 0,
         };
         var writer = _session.Writer;
         lock (writer.Gate)
