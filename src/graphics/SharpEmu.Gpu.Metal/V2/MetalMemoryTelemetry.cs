@@ -18,7 +18,12 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// (named or not), windows_created/released the churn of buffers over the interval,
 /// window_moves the cuts moved for a range that crossed one, window_conflicts the ranges that
 /// had no window for one command buffer because their cut could not move inside it, and
-/// windows_cut the windows the backing is cut into now.
+/// windows_cut the windows the backing is cut into now; first_named_mb the granules named for the first
+/// time since startup, first_named_untouched_mb the bytes of them with no page at that moment (neither
+/// resident nor compressed: never touched), which the naming then faults in as zero pages;
+/// first_named_whole_untouched_mb the granules of those with not one page (all of it made by the naming),
+/// first_named_reach_only_mb / _untouched_mb the granules first named only for a device-address
+/// encoder's reach (no binding of the command buffer resolved into their window).
 /// </summary>
 internal static class MetalMemoryTelemetry
 {
@@ -42,6 +47,15 @@ internal static class MetalMemoryTelemetry
     private static long _movesBefore;
     private static long _conflictsBefore;
     private static readonly MetalWindowSet Distinct = new();
+    // Granules named at least once, and what their first naming found never touched (faulted in as zeros by it).
+    private static readonly MetalWindowSet EverNamed = new();
+    private static readonly MetalWindowSet FirstNamed = new();
+    private static ulong _firstNamedBytes;
+    private static ulong _firstNamedUntouchedBytes;
+    private static ulong _firstNamedWholeUntouchedBytes;
+    private static ulong _firstNamedReachOnlyBytes;
+    private static ulong _firstNamedReachOnlyUntouchedBytes;
+    private static readonly MetalWindowSet ReachOnlyGranules = new();
     private static readonly MetalWindowSet Named = new();
     private static readonly MetalWindowSet ReachOnly = new();
     private static readonly Dictionary<int, ulong> NamedBytesByGib = new();
@@ -79,6 +93,33 @@ internal static class MetalMemoryTelemetry
             }
 
             memory.AddCoveredGranules(Named, Distinct);
+            FirstNamed.SetDifference(Distinct, EverNamed);
+            if (!FirstNamed.IsEmpty)
+            {
+                ReachOnlyGranules.Clear();
+                memory.AddCoveredGranules(ReachOnly, ReachOnlyGranules);
+            }
+
+            foreach (var granule in FirstNamed)
+            {
+                var (untouched, total) = memory.GranuleUntouchedBytes(granule);
+                _firstNamedBytes += total;
+                _firstNamedUntouchedBytes += untouched;
+                if (total != 0 && untouched == total)
+                {
+                    // Not one page of the granule existed: naming it alone made every page.
+                    _firstNamedWholeUntouchedBytes += total;
+                }
+
+                if (ReachOnlyGranules.Contains(granule))
+                {
+                    // Named for a device-address encoder's reach, by no binding of the command buffer.
+                    _firstNamedReachOnlyBytes += total;
+                    _firstNamedReachOnlyUntouchedBytes += untouched;
+                }
+            }
+
+            EverNamed.UnionWith(FirstNamed);
             memory.ForEachWindow(Named, static (offset, size) =>
             {
                 var gib = (int)(offset >> 30);
@@ -109,7 +150,12 @@ internal static class MetalMemoryTelemetry
                 $"granule_mb={memory.GranuleBytes / Mb:F0} alias_mb={memory.AliasBytes / Mb:F0} " +
                 $"windows_alive={alive} windows_created={created - _createdBefore} windows_released={released - _releasedBefore} " +
                 $"window_mb={mappedBytes / Mb:F0} window_moves={moves - _movesBefore} " +
-                $"window_conflicts={conflicts - _conflictsBefore} windows_cut={cut} named_mb_by_gib={{{perGib}}}");
+                $"window_conflicts={conflicts - _conflictsBefore} windows_cut={cut} " +
+                $"first_named_mb={_firstNamedBytes / Mb:F0} first_named_untouched_mb={_firstNamedUntouchedBytes / Mb:F0} " +
+                $"first_named_whole_untouched_mb={_firstNamedWholeUntouchedBytes / Mb:F0} " +
+                $"first_named_reach_only_mb={_firstNamedReachOnlyBytes / Mb:F0} " +
+                $"first_named_reach_only_untouched_mb={_firstNamedReachOnlyUntouchedBytes / Mb:F0} " +
+                $"named_mb_by_gib={{{perGib}}}");
             _buffers = 0;
             _sumBytes = _maxBytes = _sumDeviceAddressOnlyBytes = _maxDeviceAddressOnlyBytes = 0;
             _sumWindows = 0;

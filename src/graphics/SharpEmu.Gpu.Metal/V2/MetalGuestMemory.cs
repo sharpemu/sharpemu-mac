@@ -646,6 +646,43 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         return (offset, Math.Min(_granuleBytes, _aliasSize - offset));
     }
 
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "mincore")]
+    private static extern unsafe int MinCore(nint address, nuint length, byte* vector);
+
+    private const byte MincoreInCore = 0x1;
+    private const byte MincorePagedOut = 0x20;
+
+    /// <summary>
+    /// Bytes of a granule of the backing with no page anywhere (neither resident nor compressed
+    /// nor swapped): never touched, so naming its window would fault them in as zero pages. And
+    /// the bytes of the granule (SHARPEMU_LOG_MEMORY's first-naming census; one mincore).
+    /// </summary>
+    public unsafe (ulong Untouched, ulong Total) GranuleUntouchedBytes(int granule)
+    {
+        var (offset, size) = GranuleBacking(granule);
+        var page = (ulong)Environment.SystemPageSize;
+        var pages = (size + page - 1) / page;
+        var vector = new byte[pages];
+        fixed (byte* bytes = vector)
+        {
+            if (MinCore((nint)(_aliasBase + offset), (nuint)size, bytes) != 0)
+            {
+                return (0, 0);
+            }
+        }
+
+        ulong untouched = 0;
+        foreach (var disposition in vector)
+        {
+            if ((disposition & (MincoreInCore | MincorePagedOut)) == 0)
+            {
+                untouched++;
+            }
+        }
+
+        return (untouched * page, size);
+    }
+
     /// <summary>The granule a backing offset lies in.</summary>
     public int GranuleOfBacking(ulong offset) =>
         (int)Math.Min(offset >> _granuleBits, (ulong)(_granuleCount - 1));
