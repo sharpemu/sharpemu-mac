@@ -33,8 +33,19 @@ namespace SharpEmu.Gpu.Metal.V2;
 // pass is open, so what it orders is exactly what the learned fence orders; only how often one is
 // planted changes (at most once per coalesced submission, CoalesceMaxSubmissions per buffer).
 //
+// Lazy eager fences: a fence asked for only by the eager rule (no write since the last one touched a block a
+// read waited on) does not end an open encoder. Demon's Souls planted ~70 such fences a frame, each ending the
+// concurrent compute encoder its coalesced submissions shared, and no read waited on one in 108 s of gameplay.
+// The submission boundary is remembered instead (the write-record sequence at that point, a point where a commit
+// was legal) and the fence is planted at the next point where no encoder is open and the staged stores are encoded
+// anyway (EndEncoders, a render or compute encoder about to open); only records noted up to the boundary take it,
+// so what a fence orders is still exactly what the boundary's fence ordered, it just signals later. A commit drops
+// a remembered boundary: the serial's own signal follows at once. A write into a learned block still ends the
+// encoder at the boundary, as before, so a word the CPU has waited on keeps its narrow wait.
+//
 // SHARPEMU_METAL_V2_WRITE_FENCES=0 plants none and waits for whole command buffers again.
 // SHARPEMU_METAL_V2_EAGER_WRITE_FENCES=0 plants them only for blocks reads have waited on.
+// SHARPEMU_METAL_V2_LAZY_WRITE_FENCES=0 ends the open compute encoder for an eager fence too (the old behaviour).
 internal sealed partial class MetalRenderHost
 {
     private static readonly bool WriteFencesDefault =
@@ -42,6 +53,9 @@ internal sealed partial class MetalRenderHost
 
     private static readonly bool EagerWriteFencesDefault =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_EAGER_WRITE_FENCES") != "0";
+
+    private static readonly bool LazyWriteFencesDefault =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LAZY_WRITE_FENCES") != "0";
 
     private static readonly nint SelNotifyListener = MetalNative.Selector("notifyListener:atValue:block:");
 
@@ -56,6 +70,14 @@ internal sealed partial class MetalRenderHost
 
     private readonly HashSet<ulong> _observedReadBlocks = [];
     private bool _writeFenceWanted;
+    // A write into a block a read waited on: this want ends the open compute encoder at the boundary.
+    private bool _writeFenceObservedWanted;
+    // A boundary whose eager fence waits for the next point with no encoder open (lazy eager fences).
+    private bool _writeFenceDeferred;
+    private ulong _writeFenceDeferredSerial;
+    private ulong _writeFenceDeferredSequence;
+    private long _writeFencesDeferred;
+    private long _writeFencesDropped;
     private nint _writeFenceEvent;
     private nint _writeFenceListener;
     private bool _writeFenceUnavailable;
@@ -71,6 +93,13 @@ internal sealed partial class MetalRenderHost
     /// <summary>Whether any recorded write asks for a fence, not only one into a block a read waited on.</summary>
     internal bool EagerWriteFences { get; set; } = EagerWriteFencesDefault;
 
+    /// <summary>Whether a fence only the eager rule wants waits for the next encoder end instead of ending one.</summary>
+    internal bool LazyWriteFences { get; set; } = LazyWriteFencesDefault;
+
+    /// <summary>Boundaries whose fence was left for a later encoder end, and those a commit dropped.</summary>
+    internal (long Deferred, long Dropped) LazyWriteFenceCounters =>
+        (Interlocked.Read(ref _writeFencesDeferred), Interlocked.Read(ref _writeFencesDropped));
+
     /// <summary>Tests only: runs with the command buffer just after a fence is planted.</summary>
     internal Action<nint>? WriteFencePlantedHook { get; set; }
 
@@ -85,7 +114,9 @@ internal sealed partial class MetalRenderHost
         $" write_fences={Interlocked.Exchange(ref _writeFencesPlanted, 0)}" +
         $" write_fence_waits={Interlocked.Exchange(ref _writeFenceWaits, 0)}" +
         $" write_fence_reads={Interlocked.Exchange(ref _writeFenceReads, 0)}" +
-        $" write_fence_render_skips={Interlocked.Exchange(ref _writeFenceRenderSkips, 0)}";
+        $" write_fence_render_skips={Interlocked.Exchange(ref _writeFenceRenderSkips, 0)}" +
+        $" write_fence_deferred={Interlocked.Exchange(ref _writeFencesDeferred, 0)}" +
+        $" write_fence_dropped={Interlocked.Exchange(ref _writeFencesDropped, 0)}";
 
     // A read that had to wait for recorded work: its bytes are worth a fence next time.
     private void NoteObservedRead(ulong address, ulong size)
@@ -114,18 +145,23 @@ internal sealed partial class MetalRenderHost
     }
 
     // A recorded write: any one (eager), or one into a block the CPU has waited on, asks for a fence
-    // at the next boundary.
+    // at the next boundary. Only the second kind ends an open encoder for it when fences are lazy.
     private void NoteFencedWrite(ulong address, ulong size)
     {
-        if (_writeFenceWanted || !WriteFences || size == 0 || address > ulong.MaxValue - size)
+        if (_writeFenceObservedWanted || !WriteFences || size == 0 || address > ulong.MaxValue - size)
         {
             return;
         }
 
+        var lazy = LazyWriteFences;
         if (EagerWriteFences && !_writeFenceUnavailable)
         {
             _writeFenceWanted = true;
-            return;
+            if (!lazy)
+            {
+                _writeFenceObservedWanted = true;
+                return;
+            }
         }
 
         if (_observedReadBlocks.Count == 0)
@@ -133,6 +169,15 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        if (WritesObservedBlock(address, size))
+        {
+            _writeFenceWanted = true;
+            _writeFenceObservedWanted = true;
+        }
+    }
+
+    private bool WritesObservedBlock(ulong address, ulong size)
+    {
         var first = address >> ObservedBlockShift;
         var last = (address + size - 1) >> ObservedBlockShift;
         if ((ulong)_observedReadBlocks.Count <= last - first)
@@ -141,22 +186,22 @@ internal sealed partial class MetalRenderHost
             {
                 if (block >= first && block <= last)
                 {
-                    _writeFenceWanted = true;
-                    return;
+                    return true;
                 }
             }
 
-            return;
+            return false;
         }
 
         for (var block = first; block <= last; block++)
         {
             if (_observedReadBlocks.Contains(block))
             {
-                _writeFenceWanted = true;
-                return;
+                return true;
             }
         }
+
+        return false;
     }
 
     /// <summary>
@@ -167,6 +212,26 @@ internal sealed partial class MetalRenderHost
     {
         if (!_writeFenceWanted || !WriteFences || _commandBuffer == 0)
         {
+            return;
+        }
+
+        var encoderOpen = _renderEncoder != 0 || _computeEncoder != 0;
+        if (encoderOpen && !_writeFenceObservedWanted)
+        {
+            // Only the eager rule wants this one: remember the boundary (a commit is legal here, so every
+            // write noted so far is encoded or owed to the staged stores the next encoder end encodes) and
+            // plant at that end instead of cutting the encoder now.
+            if (!EnsureWriteFenceEvent())
+            {
+                _writeFenceWanted = false;
+                return;
+            }
+
+            _writeFenceDeferred = true;
+            _writeFenceDeferredSerial = _submissionSerial;
+            _writeFenceDeferredSequence = _gpuWrites.Sequence;
+            _writeFenceWanted = false;
+            Interlocked.Increment(ref _writeFencesDeferred);
             return;
         }
 
@@ -181,23 +246,64 @@ internal sealed partial class MetalRenderHost
         if (!EnsureWriteFenceEvent())
         {
             _writeFenceWanted = false;
+            _writeFenceObservedWanted = false;
             return;
         }
 
         // The signal goes between encoders, after the staged stores and label copies the
-        // encoders owe, which ending them encodes.
+        // encoders owe, which ending them encodes. The fence below covers a remembered boundary too.
+        _writeFenceDeferred = false;
         EndEncoders(PassEndCause.Other);
         if (_renderEncoder != 0 || _computeEncoder != 0)
         {
             return;
         }
 
+        SignalWriteFence(maxSequence: ulong.MaxValue);
+        _writeFenceWanted = false;
+        _writeFenceObservedWanted = false;
+        _writeFenceDeferred = false;
+    }
+
+    private void SignalWriteFence(ulong maxSequence)
+    {
         var value = ++_writeFencePlanted;
         MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _writeFenceEvent, value);
-        _gpuWrites.StampFence(_submissionSerial, value);
-        _writeFenceWanted = false;
+        _gpuWrites.StampFence(_submissionSerial, value, maxSequence);
         Interlocked.Increment(ref _writeFencesPlanted);
         WriteFencePlantedHook?.Invoke(_commandBuffer);
+    }
+
+    /// <summary>
+    /// A point with no encoder open and the staged stores encoded: plants the fence a boundary left
+    /// for it. Only the records noted up to that boundary take it.
+    /// </summary>
+    private void PlantDeferredWriteFence()
+    {
+        if (!_writeFenceDeferred || _renderEncoder != 0 || _computeEncoder != 0 || _contextEncodersOpen != 0)
+        {
+            return;
+        }
+
+        _writeFenceDeferred = false;
+        if (_commandBuffer == 0 || _writeFenceDeferredSerial != _submissionSerial || _writeFenceEvent == 0)
+        {
+            // The boundary's command buffer was committed without passing here: its serial says it all.
+            Interlocked.Increment(ref _writeFencesDropped);
+            return;
+        }
+
+        SignalWriteFence(_writeFenceDeferredSequence);
+    }
+
+    /// <summary>The command buffer is being committed: its own signal follows, so a remembered boundary needs no fence.</summary>
+    private void DropDeferredWriteFence()
+    {
+        if (_writeFenceDeferred)
+        {
+            _writeFenceDeferred = false;
+            Interlocked.Increment(ref _writeFencesDropped);
+        }
     }
 
     private bool EnsureWriteFenceEvent()

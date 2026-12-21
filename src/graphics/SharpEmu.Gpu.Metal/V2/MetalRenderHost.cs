@@ -739,6 +739,7 @@ internal sealed partial class MetalRenderHost :
 
         if (_computeEncoder != 0)
         {
+            TryEncodeOcclusionReductionsInComputeEncoder();
             _encodersInBuffer++;
             PassProfileNoteEnd(cause == PassEndCause.Transfer ? _ppTransferCause : PassEndCauseNames[(int)cause]);
             EndAndReleaseEncoder(_computeEncoder, render: false);
@@ -750,6 +751,7 @@ internal sealed partial class MetalRenderHost :
 
         EncodeStagedStores();
         EncodeDeferredLabelCopies();
+        PlantDeferredWriteFence();
     }
 
     /// <summary>Signals the shared event, commits, and opens no new command buffer.</summary>
@@ -793,6 +795,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         _flushCauses[(int)why]++;
+        DropDeferredWriteFence();
         RequestLabelLanding(LabelLandCause.Commit);
         _passEndFlushReason = reason;
         EndEncoders(cause);

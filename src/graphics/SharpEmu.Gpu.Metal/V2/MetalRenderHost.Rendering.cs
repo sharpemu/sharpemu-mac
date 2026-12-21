@@ -205,9 +205,21 @@ internal sealed partial class MetalRenderHost
         Interlocked.Increment(ref _encoderBarriers);
     }
 
-    void IMetalSubmissionContext.EncoderStarted(nint encoder, bool render) => WaitForPreviousEncoder(encoder, render);
+    // Encoders opened through the submission context (tiler, staged stores, sparse) and not yet ended: a point inside
+    // one is no place for a command-buffer signal (PlantDeferredWriteFence).
+    private int _contextEncodersOpen;
 
-    void IMetalSubmissionContext.EncoderEnding(nint encoder, bool render) => UpdateEncoderFence(encoder, render);
+    void IMetalSubmissionContext.EncoderStarted(nint encoder, bool render)
+    {
+        _contextEncodersOpen++;
+        WaitForPreviousEncoder(encoder, render);
+    }
+
+    void IMetalSubmissionContext.EncoderEnding(nint encoder, bool render)
+    {
+        _contextEncodersOpen = Math.Max(0, _contextEncodersOpen - 1);
+        UpdateEncoderFence(encoder, render);
+    }
 
     private void EndAndReleaseEncoder(nint encoder, bool render)
     {
@@ -1047,6 +1059,7 @@ internal sealed partial class MetalRenderHost
         NativeOcclusionMakeRoom();
         EncodeStagedStores();
         EncodeDeferredLabelCopies();
+        PlantDeferredWriteFence();
         MaterializePendingClears();
         if (launch is { } pending)
         {
@@ -1498,6 +1511,7 @@ internal sealed partial class MetalRenderHost
 
             EndRendering();
             EncodeStagedStores();
+            PlantDeferredWriteFence();
             // Copies that land here and need no shared event land in the encoder this opens, after its fence wait
             // (MetalRenderHost.LabelScatter.cs), instead of in a copy encoder of their own ahead of it. A clear this
             // dispatch sees cannot land after them: MaterializePendingClearsForCompute below encodes it through

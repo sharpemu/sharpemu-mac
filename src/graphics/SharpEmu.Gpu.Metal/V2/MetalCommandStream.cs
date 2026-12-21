@@ -2915,8 +2915,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     {
         using var encodeScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(
             SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandLabelEncode);
-        // An occlusion dump's copy reads the prefix sum of the passes before it.
-        EncodePendingOcclusionReductions();
+        // An occlusion dump's copy reads the prefix sum of the passes before it: the sums go ahead of the copies, in the
+        // first segment's scatter encoder when it has one (LandOwedSumsWithCopies), else in an encoder of their own.
+        _sumsRideFirstSegment = _oqPendingReductions.Count != 0 && OcclusionSumsInEncoder &&
+            EncoderOrdering == EncoderOrderingMode.Fence && LabelScatterEnabled;
+        if (!_sumsRideFirstSegment)
+        {
+            EncodePendingOcclusionReductions();
+        }
+
         if (!LabelsCpuOrderedNow || !NeedsCpuOrderedLabels(copies, _storesAwaitCpuBarrier))
         {
             EncodeLabelCopySegment(commandBuffer, copies, cpuOrdered: false);
@@ -2972,9 +2979,17 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     private void EncodeLabelCopySegmentCore(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
     {
-        if (TryEncodeLabelScatter(commandBuffer, copies, cpuOrdered))
+        var withSums = _sumsRideFirstSegment;
+        _sumsRideFirstSegment = false;
+        if (TryEncodeLabelScatter(commandBuffer, copies, cpuOrdered, withSums))
         {
             return;
+        }
+
+        if (withSums)
+        {
+            // The scatter declined the batch: the sums take their own encoder ahead of the barrier, as before.
+            EncodePendingOcclusionReductions();
         }
 
         EncodeLabelBarrier(commandBuffer, copies, cpuOrdered);

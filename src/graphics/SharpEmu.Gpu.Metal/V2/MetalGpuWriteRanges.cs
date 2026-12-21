@@ -142,6 +142,9 @@ internal sealed class MetalGpuWriteRanges
 
     public long Recorded => _recorded;
 
+    /// <summary>The sequence of the newest write noted (labels included); 0 before the first.</summary>
+    public ulong Sequence => _sequence;
+
     public long Folds => _folds;
 
     public bool IsEmpty => _count == 0 && _labelCount == 0 && _unboundedSerial == 0;
@@ -968,7 +971,14 @@ internal sealed class MetalGpuWriteRanges
     /// <paramref name="serial"/>: each of its records without a fence takes this one. Labels and
     /// unbounded writes keep waiting for the serial.
     /// </summary>
-    public void StampFence(ulong serial, ulong fence)
+    public void StampFence(ulong serial, ulong fence) => StampFence(serial, fence, ulong.MaxValue);
+
+    /// <summary>
+    /// <see cref="StampFence(ulong, ulong)"/> for the records whose newest write is at most
+    /// <paramref name="maxSequence"/> (<see cref="Sequence"/> when the fence's point was chosen):
+    /// a record noted or folded since then keeps waiting for the serial.
+    /// </summary>
+    public void StampFence(ulong serial, ulong fence, ulong maxSequence)
     {
         BeginMutation();
         try
@@ -976,7 +986,7 @@ internal sealed class MetalGpuWriteRanges
             for (var index = 0; index < _count; index++)
             {
                 ref var record = ref _records[index];
-                if (record.Serial == serial && record.Fence == 0)
+                if (record.Serial == serial && record.Fence == 0 && record.Sequence <= maxSequence)
                 {
                     record.Fence = fence;
                 }

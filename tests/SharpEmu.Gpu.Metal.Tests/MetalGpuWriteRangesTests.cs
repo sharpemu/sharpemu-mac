@@ -504,6 +504,29 @@ public sealed class MetalGpuWriteRangesTests
         Assert.Equal(0UL, ranges.WriteFence(0x20_0000, 4, serial: 5));
     }
 
+    // A lazy write fence (MetalRenderHost.WriteFences) covers only what was noted up to the boundary it was chosen at:
+    // a record noted, or folded into, after that point keeps waiting for the serial even when the signal comes later.
+    [Fact]
+    public void AFenceStampedUpToASequenceLeavesLaterRecordsAndFoldsUnfenced()
+    {
+        var ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x10_0000, 0x100, serial: 5);
+        ranges.Note(0x20_0000, 0x100, serial: 5);
+        var boundary = ranges.Sequence;
+        // After the boundary: a new record, and a write folded into the first one.
+        ranges.Note(0x30_0000, 0x100, serial: 5);
+        ranges.Note(0x10_0080, 0x100, serial: 5);
+        ranges.StampFence(serial: 5, fence: 7, maxSequence: boundary);
+        Assert.Equal(7UL, ranges.WriteFence(0x20_0000, 4, serial: 5));
+        Assert.Equal(0UL, ranges.WriteFence(0x30_0000, 4, serial: 5));
+        Assert.Equal(0UL, ranges.WriteFence(0x10_0000, 4, serial: 5));
+        // The next fence, chosen after all of them, takes the rest; the stamped record keeps its own.
+        ranges.StampFence(serial: 5, fence: 8, maxSequence: ranges.Sequence);
+        Assert.Equal(8UL, ranges.WriteFence(0x30_0000, 4, serial: 5));
+        Assert.Equal(8UL, ranges.WriteFence(0x10_0000, 4, serial: 5));
+        Assert.Equal(7UL, ranges.WriteFence(0x20_0000, 4, serial: 5));
+    }
+
     // The indexes over the records and labels (the bucket dictionary PendingSerial uses, the hashed
     // counts the snapshot another thread reads) only let a query skip what cannot reach it: both
     // answer what the unindexed walk of every record and label answers, over narrow and wide writes,
