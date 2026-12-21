@@ -3,8 +3,17 @@
 
 namespace SharpEmu.Libs.Diagnostics;
 
+// The [PERF][DISPATCH_RUNS] report: how dispatches group into runs of one program, and why runs end. A diagnostic only:
+// it is off unless the render phase profile is (SHARPEMU_PROFILE_RENDER=1), because every dispatch hashes its user data on
+// the command thread and its image and sampler descriptors on the worker. The run state is written by both threads
+// (NoteDispatch and the breaks on the command thread, NoteResolved on the worker), so it is changed under one lock.
 public static class DispatchRunTally
 {
+    /// <summary>Whether the tally records anything; callers test it before computing arguments.</summary>
+    public static bool Enabled { get; internal set; } = VideoOut.RenderPhaseProfile.Enabled;
+
+    private static readonly object _runLock = new();
+
     public enum End
     {
         Sync,
@@ -37,7 +46,13 @@ public static class DispatchRunTally
         ["issued", "rewind", "suppressed", "empty", "no_kept", "gpu_threads", "shader_calls", "kernel", "not_fast", "chain", "capacity", "claim"];
     private static readonly long[] _deferrals = new long[(int)Deferral.Count];
 
-    public static void NoteDeferral(Deferral outcome) => Interlocked.Increment(ref _deferrals[(int)outcome]);
+    public static void NoteDeferral(Deferral outcome)
+    {
+        if (Enabled)
+        {
+            Interlocked.Increment(ref _deferrals[(int)outcome]);
+        }
+    }
 
     private static string TakeDeferralReport() =>
         " deferral=" + string.Join(",", Enumerable.Range(0, DeferralNames.Length).Select(index =>
@@ -91,6 +106,21 @@ public static class DispatchRunTally
     public static void NoteDispatch(object queue, ulong address, uint threadsX, uint threadsY, uint threadsZ, uint localDataShare,
         ReadOnlySpan<uint> userData, uint groupsX, uint groupsY, uint groupsZ, bool indirect)
     {
+        if (!Enabled)
+        {
+            return;
+        }
+
+        var hash = Hash(userData);
+        lock (_runLock)
+        {
+            NoteDispatchLocked(queue, address, threadsX, threadsY, threadsZ, localDataShare, hash, groupsX, groupsY, groupsZ, indirect);
+        }
+    }
+
+    private static void NoteDispatchLocked(object queue, ulong address, uint threadsX, uint threadsY, uint threadsZ, uint localDataShare,
+        ulong hash, uint groupsX, uint groupsY, uint groupsZ, bool indirect)
+    {
         _dispatches++;
         if (indirect)
         {
@@ -100,7 +130,6 @@ public static class DispatchRunTally
         FinishMember();
 
         var threads = threadsX | (threadsY << 10) | (threadsZ << 20);
-        var hash = Hash(userData);
         var dims = groupsX | ((ulong)groupsY << 21) | ((ulong)groupsZ << 42);
         if (_length != 0 && _pendingEnd == End.Program)
         {
@@ -154,13 +183,26 @@ public static class DispatchRunTally
 
     public static void NoteResolved(ulong programId, uint[][] images, uint[][] samplers, bool tableBlock, bool globalDataShare, bool consumeCandidate, bool knownWrite)
     {
+        if (!Enabled)
+        {
+            return;
+        }
+
+        var imageHash = Hash(images) * 31 + Hash(samplers);
+        lock (_runLock)
+        {
+            NoteResolvedLocked(programId, imageHash, tableBlock, globalDataShare, consumeCandidate, knownWrite);
+        }
+    }
+
+    private static void NoteResolvedLocked(ulong programId, ulong imageHash, bool tableBlock, bool globalDataShare, bool consumeCandidate, bool knownWrite)
+    {
         if (!_memberPending)
         {
             return;
         }
 
         _memberPending = false;
-        var imageHash = Hash(images) * 31 + Hash(samplers);
         if (_resolved)
         {
             _programVaries |= programId != _programId;
@@ -193,6 +235,11 @@ public static class DispatchRunTally
 
     public static void NoteConsume(ulong programHash, int kinds, bool consumed)
     {
+        if (!Enabled)
+        {
+            return;
+        }
+
         for (var kind = 0; kind < ConsumeKindNames.Length; kind++)
         {
             if ((kinds & (1 << kind)) != 0)
@@ -237,9 +284,17 @@ public static class DispatchRunTally
 
     private static void Break(End reason)
     {
-        if (_length != 0 && _pendingEnd == End.Program)
+        if (!Enabled)
         {
-            _pendingEnd = reason;
+            return;
+        }
+
+        lock (_runLock)
+        {
+            if (_length != 0 && _pendingEnd == End.Program)
+            {
+                _pendingEnd = reason;
+            }
         }
     }
 
@@ -307,6 +362,14 @@ public static class DispatchRunTally
 
     public static string TakeReport()
     {
+        lock (_runLock)
+        {
+            return TakeRunReportLocked() + TakeConsumeReport() + TakeDeferralReport();
+        }
+    }
+
+    private static string TakeRunReportLocked()
+    {
         var lengths = string.Join(",", Enumerable.Range(0, _lengths.Length).Select(index =>
             FormattableString.Invariant($"{Label(index)}:{Interlocked.Exchange(ref _lengths[index], 0)}/{Interlocked.Exchange(ref _dispatchesByLength[index], 0)}")));
         var ends = string.Join(",", Enumerable.Range(0, EndNames.Length).Select(index =>
@@ -316,8 +379,7 @@ public static class DispatchRunTally
             FormattableString.Invariant($"long_runs={Interlocked.Exchange(ref _longRuns, 0)} user_data_varies={Interlocked.Exchange(ref _longRunsWithVaryingUserData, 0)} dims_vary={Interlocked.Exchange(ref _longRunsWithVaryingDims, 0)} ") +
             FormattableString.Invariant($"program_varies={Interlocked.Exchange(ref _longRunsWithVaryingProgram, 0)} images_vary={Interlocked.Exchange(ref _longRunsWithVaryingImages, 0)} no_table={Interlocked.Exchange(ref _longRunsWithoutTableBlock, 0)} gds={Interlocked.Exchange(ref _longRunsWithGlobalDataShare, 0)} ") +
             FormattableString.Invariant($"consume={Interlocked.Exchange(ref _longRunsWithConsumeCandidates, 0)} known_write={Interlocked.Exchange(ref _longRunsWithKnownWrites, 0)} indirect={Interlocked.Exchange(ref _longRunsWithIndirect, 0)} skipped={Interlocked.Exchange(ref _longRunsWithSkippedMembers, 0)} ") +
-            FormattableString.Invariant($"mergeable={Interlocked.Exchange(ref _longRunsMergeable, 0)}/{Interlocked.Exchange(ref _mergeableDispatches, 0)}") +
-            TakeConsumeReport() + TakeDeferralReport();
+            FormattableString.Invariant($"mergeable={Interlocked.Exchange(ref _longRunsMergeable, 0)}/{Interlocked.Exchange(ref _mergeableDispatches, 0)}");
     }
 
     private static string Label(int index) => index switch

@@ -2347,7 +2347,8 @@ internal sealed partial class MetalRenderHost
             return true;
         }
 
-        if (_wordLineThread == Environment.CurrentManagedThreadId && TryReadWordFromLine(address, out word))
+        if (_wordLineThread == Environment.CurrentManagedThreadId &&
+            (TryReadWordFromLine(address, out word) || TryReadWordFromCopyLine(address, out word)))
         {
             return true;
         }
@@ -2386,7 +2387,9 @@ internal sealed partial class MetalRenderHost
         // instead of waited for (GuardReadsRefusePending): its plan writes memory and kept every source before it had
         // blocks, so both paths of its predicate are what it materialized then.
         Span<byte> bytes = stackalloc byte[sizeof(uint)];
-        if (_gpuWrites.MayCover(address, sizeof(uint)) && _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial) != 0)
+        // The hinted test asks the GPU for its completed serial only when the hint leaves the word pending, and that serial
+        // is the one the read-through below tests with.
+        if (_gpuWrites.MayCover(address, sizeof(uint)) && PendingSerialHinted(address, sizeof(uint), out var completed) != 0)
         {
             if (!CleanReadsLanded)
             {
@@ -2399,7 +2402,7 @@ internal sealed partial class MetalRenderHost
                 // (GuardReadsRefusePending; the resolving thread refuses the word the same way).
                 if (!TryReadPendingCommandProcessorBytes(address, bytes))
                 {
-                    if (!TryReadThroughPendingCopy(address, bytes))
+                    if (!TryReadThroughPendingCopy(address, bytes, completed))
                     {
                         Interlocked.Increment(ref _guardReadsRefused);
                         return false;
@@ -2444,7 +2447,7 @@ internal sealed partial class MetalRenderHost
         // the materializer reads them through TryReadGuestWord, which waits for the write.
         var size = (ulong)destination.Length;
         if (_imageCache.HasGpuModifiedImageBytes(address, size) ||
-            (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0))
+            (_gpuWrites.MayCover(address, size) && PendingSerialHinted(address, size) != 0))
         {
             return false;
         }

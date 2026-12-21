@@ -456,7 +456,11 @@ internal sealed partial class MetalRenderHost
     /// Answers a read the GPU is still writing from the source of the pending copy that
     /// writes it, without waiting. False leaves the read to wait as before.
     /// </summary>
-    private bool TryReadThroughPendingCopy(ulong address, Span<byte> destination)
+    private bool TryReadThroughPendingCopy(ulong address, Span<byte> destination) => TryReadThroughPendingCopy(address, destination, 0);
+
+    // knownCompleted: a completed serial the caller read for these bytes' pending test (non-zero), reused instead of
+    // asking the GPU again. An earlier serial only keeps more records pending, which the source tests then refuse.
+    private bool TryReadThroughPendingCopy(ulong address, Span<byte> destination, ulong knownCompleted)
     {
         if (!MetalV2Diagnostics.CopyReadThrough)
         {
@@ -470,12 +474,24 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        if (!_gpuWrites.MayCover(address, size) || PendingSerialHinted(address, size) == 0)
+        if (!_gpuWrites.MayCover(address, size))
         {
             return false;
         }
 
-        var completed = CompletedSerial;
+        ulong completed;
+        if (knownCompleted != 0)
+        {
+            completed = knownCompleted;
+            if (_gpuWrites.PendingSerial(address, size, completed) == 0)
+            {
+                return false;
+            }
+        }
+        else if (PendingSerialHinted(address, size, out completed) == 0)
+        {
+            return false;
+        }
 
         RetirePendingCopies(completed);
         var index = FindPendingCopy(address, size, -1);

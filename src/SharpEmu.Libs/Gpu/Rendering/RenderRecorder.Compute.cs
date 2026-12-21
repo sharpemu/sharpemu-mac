@@ -176,7 +176,7 @@ internal sealed partial class RenderRecorder
 
             var kinds = (record.MetadataClearCount != 0 ? 1 : 0) | (record.ConstantFill is not null ? 2 : 0) | (record.BoundedFill is not null ? 4 : 0) |
                 (record.BoundedCopy is not null ? 8 : 0) | (record.ImageClear is not null ? 16 : 0);
-            if (kinds != 0)
+            if (kinds != 0 && Diagnostics.DispatchRunTally.Enabled)
             {
                 Diagnostics.DispatchRunTally.NoteConsume(program.Hash, kinds, consumed);
             }

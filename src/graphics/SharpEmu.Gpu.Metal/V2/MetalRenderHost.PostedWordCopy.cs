@@ -124,6 +124,17 @@ internal sealed partial class MetalRenderHost
             return PostedWordCopyRefusal.Thread;
         }
 
+        // The store class refuses a copy whenever recorded GPU work is open or held (NoGpuWorkCanTouch), which mid-frame
+        // is nearly always (Demon's Souls: busy for every one of ~190 copies a frame). Those states are tested first, so
+        // such a copy is refused before the image and metadata tests, the draw drain and the completion-store landing:
+        // the dispatch it runs as instead orders itself (RenderRecorder.LandOwedStoresBeforeConsume lands the stores owed
+        // into its source and destination, RunPendingOperations the deferred draws), as it does for every other refusal
+        // and with SHARPEMU_POSTED_WORD_COPY=0. SHARPEMU_METAL_V2_POSTED_WORD_COPY_EARLY_BUSY=0 tests them last, as before.
+        if (PostedWordCopyHostStore && PostedWordCopyEarlyBusy && RecordedGpuWorkOpen())
+        {
+            return PostedWordCopyRefusal.Busy;
+        }
+
         // Exact (upstream 90d306cb1): only an image whose bytes the store meets refuses it, not one that merely shares
         // a page with it; the store's GPU copy touches no byte such an image holds.
         if (_imageCache.MayOwn(destination, size) &&
@@ -228,9 +239,17 @@ internal sealed partial class MetalRenderHost
     // to land, every submission complete, and no recorded write or GPU-modified image over them. Reads by recorded work
     // are not tracked on this host, so only an idle GPU proves it.
     private bool NoGpuWorkCanTouch(ulong address, ulong size) =>
-        _commandBuffer == 0 && _deferredLabelCopies.Count == 0 && _computeEncoder == 0 && _renderEncoder == 0 &&
+        !RecordedGpuWorkOpen() &&
         CompletedSerial >= Volatile.Read(ref _submittedSerial) &&
         CanWriteGuestOnHost(address, size);
+
+    // An open command buffer or encoder, or held copies still to land: the part of NoGpuWorkCanTouch that reads fields only.
+    private bool RecordedGpuWorkOpen() =>
+        _commandBuffer != 0 || _deferredLabelCopies.Count != 0 || _computeEncoder != 0 || _renderEncoder != 0;
+
+    /// <summary>SHARPEMU_METAL_V2_POSTED_WORD_COPY_EARLY_BUSY=0 tests the store class's busy state after the other refusals.</summary>
+    internal static bool PostedWordCopyEarlyBusy { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_POSTED_WORD_COPY_EARLY_BUSY") != "0";
 
     // The copy's bytes stored now, as a host fill stores (TryFillGuestMemoryOnHost), and logged with no pending serial: a
     // look-ahead resolution that read these bytes before the store is refused at its take (LoggedWriteCoversRead). The
