@@ -81,48 +81,16 @@ internal sealed class AcmArrayMemory : ICpuMemory
 
         Compares++;
         equal = XorCompare
-            ? XorEqual(Storage.AsSpan(offset, expected.Length), expected)
+            ? SharpEmu.Core.Memory.GuestBytesCompare.Equal(Storage.AsSpan(offset, expected.Length), expected)
             : Storage.AsSpan(offset, expected.Length).SequenceEqual(expected);
         return true;
     }
 
     /// <summary>
-    /// Benches only: compare by OR-ing the XOR of 64-byte runs and testing once per 4 KiB, instead of SequenceEqual
-    /// (whose per-vector mask test Rosetta 2 translates poorly), to estimate what a faster TryCompare in the guest
-    /// memory layer would save the reverb.
+    /// Benches only: compare with the guest memory's kernel (<see cref="SharpEmu.Core.Memory.GuestBytesCompare"/>)
+    /// instead of SequenceEqual, to measure what it saves the reverb.
     /// </summary>
     public bool XorCompare { get; set; }
-
-    private static bool XorEqual(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
-    {
-        ref var x = ref MemoryMarshal.GetReference(left);
-        ref var y = ref MemoryMarshal.GetReference(right);
-        var length = (nuint)left.Length;
-        nuint index = 0;
-        while (index + 64 <= length)
-        {
-            var end = Math.Min(length & ~(nuint)63, index + 4096);
-            var difference = System.Runtime.Intrinsics.Vector128<byte>.Zero;
-            for (; index < end; index += 64)
-            {
-                difference |= (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref x, index) ^
-                               System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref y, index)) |
-                              (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref x, index + 16) ^
-                               System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref y, index + 16)) |
-                              (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref x, index + 32) ^
-                               System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref y, index + 32)) |
-                              (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref x, index + 48) ^
-                               System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref y, index + 48));
-            }
-
-            if (difference != System.Runtime.Intrinsics.Vector128<byte>.Zero)
-            {
-                return false;
-            }
-        }
-
-        return left[(int)index..].SequenceEqual(right[(int)index..]);
-    }
 
     public bool CanRead(ulong address, ulong size) =>
         size != 0 && size <= int.MaxValue && TryResolve(address, (int)size, out _);
