@@ -200,7 +200,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         var dispatches = $" dispatch_jobs={computeSubmitted} dispatch_taken={computeTaken} dispatch_refused=(abandoned={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Abandoned]}," +
             $"provider={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Provider]}{FormatProviderRefusals(prefetch.TakeProviderRefusals())},inputs={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Inputs]}," +
             $"ownership={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Ownership]},effects={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Effects]},replanned={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Replanned]}) {prefetch.TakeComputeReport()} " +
-            $"write_log_refusals={Interlocked.Exchange(ref _writeLogRefusals, 0)} superseded_verifies={Interlocked.Exchange(ref _supersededVerifies, 0)} owned_now_clean_refusals={Interlocked.Exchange(ref _ownedNowCleanRefusals, 0)} clean_under_write=(landed={Interlocked.Exchange(ref _cleanReadsLanded, 0)},copied={Interlocked.Exchange(ref _cleanReadsCopied, 0)},abandoned={Interlocked.Exchange(ref _cleanReadsAbandoned, 0)},guard_refused={Interlocked.Exchange(ref _guardReadsRefused, 0)}) dispatch_wait_ms={computeWaitMs.ToString("F1", culture)} " +
+            $"{FormatTakeRecheckCounters()} write_log_refusals={Interlocked.Exchange(ref _writeLogRefusals, 0)} superseded_verifies={Interlocked.Exchange(ref _supersededVerifies, 0)} owned_now_clean_refusals={Interlocked.Exchange(ref _ownedNowCleanRefusals, 0)} clean_under_write=(landed={Interlocked.Exchange(ref _cleanReadsLanded, 0)},copied={Interlocked.Exchange(ref _cleanReadsCopied, 0)},abandoned={Interlocked.Exchange(ref _cleanReadsAbandoned, 0)},guard_refused={Interlocked.Exchange(ref _guardReadsRefused, 0)}) dispatch_wait_ms={computeWaitMs.ToString("F1", culture)} " +
             $"dispatch_saved_ms={computeSavedMs.ToString("F1", culture)}";
         return $"resolved={resolved} abandoned={abandoned} abandoned_by=({TakeAbandonCauses()}) abandoned_verify={GpuFatal.TakeSpeculativeVerifyFailures()} taken={taken} refused={refused} drains={drains} drained={drained} deferred_barriers={deferredBarriers} operand_reads_kept={operandReadsKept} " +
             $"wait_ms={waitMs.ToString("F1", culture)} resolve_ms={prefetch.TakeResolveMilliseconds().ToString("F1", culture)} " +
@@ -738,11 +738,94 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             return false;
         }
 
-        if (!assumptions.ReliesOnOwned && assumptions.Versions == OwnershipVersions())
+        if (!assumptions.ReliesOnOwned)
         {
-            return true;
+            var now = OwnershipVersions();
+            if (assumptions.Versions == now)
+            {
+                Interlocked.Increment(ref _takeRecheckEqual);
+                return true;
+            }
+
+            var moved = MovedOwnershipVersions(assumptions.Versions, now);
+            if (moved == OwnershipMovedGpuWrites && TakeWriteLogRecheck)
+            {
+                // Only the GPU write records moved since the resolution began: a write was recorded (each one logged
+                // first, MetalGpuWriteRanges.Note/NoteUnbounded) or the records were cleared (which only takes
+                // ownership away). No logged write covers what the resolution read (tested above, the log read whole or
+                // refused), and with no owned answer nothing retiring can turn an answer: every answer stands as the
+                // re-test below would give it for the bytes read. The re-test can still differ where an owner test is
+                // coarser than the read (a pending write elsewhere in a tested line); the bytes read cannot.
+                Interlocked.Increment(ref _takeRecheckWriteLogOnly);
+                if (!TakeWriteLogRecheckVerify)
+                {
+                    return true;
+                }
+
+                if (!RecheckAnswers(assumptions))
+                {
+                    Interlocked.Increment(ref _takeRecheckVerifyDiffered);
+                }
+
+                return true;
+            }
+
+            Interlocked.Increment(ref _takeRecheckMoved[moved]);
+        }
+        else
+        {
+            Interlocked.Increment(ref _takeRecheckOwned);
         }
 
+        return RecheckAnswers(assumptions);
+    }
+
+    // SHARPEMU_TAKE_WRITE_LOG_RECHECK=0 re-tests every answer of a take whenever any ownership version moved; =verify
+    // re-tests the takes the write log accepts too and counts those the re-test would refuse (take_recheck verify_differed).
+    internal static bool TakeWriteLogRecheck { get; set; } =
+        SharpEmu.ShaderCompiler.PerfSwitches.Enabled("SHARPEMU_TAKE_WRITE_LOG_RECHECK");
+
+    private static readonly bool TakeWriteLogRecheckVerify =
+        SharpEmu.ShaderCompiler.PerfSwitches.Verify("SHARPEMU_TAKE_WRITE_LOG_RECHECK");
+
+    private const int OwnershipMovedGpuWrites = 1 << 2;
+
+    // Which of OwnershipVersions' five components differ: bit 0 overlay, 1 labels, 2 GPU writes, 3 images, 4 GPU-modified.
+    internal static int MovedOwnershipVersions(
+        (long Overlay, long Labels, ulong GpuWrites, long Images, long GpuModified) before,
+        (long Overlay, long Labels, ulong GpuWrites, long Images, long GpuModified) now) =>
+        (before.Overlay != now.Overlay ? 1 : 0) | (before.Labels != now.Labels ? 2 : 0) |
+        (before.GpuWrites != now.GpuWrites ? OwnershipMovedGpuWrites : 0) | (before.Images != now.Images ? 8 : 0) |
+        (before.GpuModified != now.GpuModified ? 16 : 0);
+
+    // How takes were checked (FormatTakeRecheckCounters).
+    private long _takeRecheckEqual;
+    private long _takeRecheckWriteLogOnly;
+    private long _takeRecheckOwned;
+    private long _takeRecheckVerifyDiffered;
+    private readonly long[] _takeRecheckMoved = new long[32];
+
+    internal string FormatTakeRecheckCounters()
+    {
+        var moved = new System.Text.StringBuilder();
+        for (var mask = 1; mask < _takeRecheckMoved.Length; mask++)
+        {
+            var count = Interlocked.Exchange(ref _takeRecheckMoved[mask], 0);
+            if (count != 0)
+            {
+                moved.Append(moved.Length == 0 ? "" : ",").Append(System.Globalization.CultureInfo.InvariantCulture, $"{mask}:{count}");
+            }
+        }
+
+        return System.FormattableString.Invariant(
+            $"take_recheck=(equal={Interlocked.Exchange(ref _takeRecheckEqual, 0)},write_log_only={Interlocked.Exchange(ref _takeRecheckWriteLogOnly, 0)},") +
+            System.FormattableString.Invariant(
+            $"owned={Interlocked.Exchange(ref _takeRecheckOwned, 0)},verify_differed={Interlocked.Exchange(ref _takeRecheckVerifyDiffered, 0)},moved=[{moved}])");
+    }
+
+    // Re-tests every answer of a resolution against ownership now.
+    private bool RecheckAnswers(ConcurrentAssumptions assumptions)
+    {
         // One serial for the whole re-check (ConcurrentScopedSerial): an older serial can only turn a clean
         // answer owned, so a re-check that passes with it would pass with every newer one.
         var scope = t_recheckScope;
