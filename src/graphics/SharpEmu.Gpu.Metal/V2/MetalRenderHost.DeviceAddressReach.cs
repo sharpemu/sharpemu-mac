@@ -283,7 +283,7 @@ internal sealed partial class MetalRenderHost
         var rangeLearned = _reach?.TakeRangeLearned() ?? 0;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $" da_misses={misses} da_learned={learned} da_range_learned={rangeLearned} " +
+            $" da_misses={misses} da_no_entry={_reach?.TakeNoEntry() ?? 0} da_learned={learned} da_range_learned={rangeLearned} " +
             $"da_unplanned={Interlocked.Exchange(ref _deviceAddressUnplanned, 0)} da_named={_deviceAddressNamedWindows.Count} " +
             $"da_untouched_skipped_mb={Interlocked.Exchange(ref _untouchedSkippedBytes, 0) >> 20} " +
             $"da_whole_reach={Interlocked.Exchange(ref _wholeReachSubmissions, 0)} " +
@@ -314,7 +314,8 @@ internal sealed partial class MetalRenderHost
 /// that landed outside the named set; word 1 counts accesses to single-copy trap entries
 /// (MetalDeviceAddressTable.TrapFlag), words 2 and 3 locate the bitmap of backing pages they
 /// reached (first word, word count) and word 4 is set in the shadow mode, where such an
-/// access goes through; from word 8 one bit per granule, then the trap bitmap.
+/// access goes through; word 5 counts lookups that found no entry at all (the access read zero or was dropped);
+/// from word 8 one bit per granule, then the trap bitmap.
 /// </summary>
 internal sealed class MetalDeviceAddressReach
 {
@@ -323,6 +324,8 @@ internal sealed class MetalDeviceAddressReach
     internal const int TrapBitmapWord = 2;
     internal const int TrapBitmapCountWord = 3;
     internal const int TrapShadowWord = 4;
+    // Lookups that found no entry for their page (a load read zero, a store was dropped).
+    internal const int NoEntryCountWord = 5;
     internal const int HeaderWords = 8;
 
     // Submissions whose trap bitmap words may land after their count was taken: the bitmap is
@@ -337,6 +340,8 @@ internal sealed class MetalDeviceAddressReach
     private readonly int _trapWords;
     private readonly List<ulong> _learnedGranules = new();
     private long _misses;
+    private long _noEntry;
+    private long _noEntryTotal;
     private long _learned;
     private int _trapRescans;
 
@@ -386,6 +391,18 @@ internal sealed class MetalDeviceAddressReach
     {
         var words = (int*)_contents;
         Interlocked.Add(ref _misses, (uint)Interlocked.Exchange(ref words[MissCountWord], 0));
+        var noEntry = (uint)Interlocked.Exchange(ref words[NoEntryCountWord], 0);
+        if (noEntry != 0)
+        {
+            Interlocked.Add(ref _noEntry, noEntry);
+            if (Interlocked.Add(ref _noEntryTotal, noEntry) == noEntry)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][DA] {noEntry} device-address lookup(s) found no table entry: their loads read zero and their " +
+                    "stores were dropped (counted as da_no_entry from now on).");
+            }
+        }
+
         var added = 0;
         for (var word = 0; word < _bitmapWords; word++)
         {
@@ -426,6 +443,9 @@ internal sealed class MetalDeviceAddressReach
 
     /// <summary>Granules a miss reported that were already reached, since the last take (see TakeFeedback).</summary>
     public long TakeReachedMissGranules() => Interlocked.Exchange(ref _reachedMissGranules, 0);
+
+    /// <summary>Lookups that found no table entry since the last take.</summary>
+    public long TakeNoEntry() => Interlocked.Exchange(ref _noEntry, 0);
 
     public (long Misses, long Learned) TakeCounters() =>
         (Interlocked.Exchange(ref _misses, 0), Interlocked.Exchange(ref _learned, 0));
