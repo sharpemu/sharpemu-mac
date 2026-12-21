@@ -76,8 +76,10 @@ internal sealed partial class RenderRecorder
         var vertex = vertexInput.Stage;
         var pixel = state.PixelActive ? pixelInput.Stage : default;
 
-        // Pipeline: the host pipeline the recorder last bound, the programs, the vertex layout, the dynamic state.
-        fact.PipelineHandle = _pipeline.Valid ? Mix(_pipeline.Handle.Pipeline, _pipeline.Handle.Layout) : 0;
+        // Pipeline: the host pipeline the recorder last bound (the front of the pipeline memo, which a hit moves there
+        // and a full lookup is remembered at), the programs, the vertex layout, the dynamic state.
+        var lastPipeline = _keptPipelines.Latest;
+        fact.PipelineHandle = lastPipeline.Valid ? Mix(lastPipeline.Handle.Pipeline, lastPipeline.Handle.Layout) : 0;
         var programs = Mix(vertex.Program?.Hash ?? 0, vertex.ShaderBase);
         programs = Mix(programs, state.PixelActive ? 1ul : 2ul);
         programs = Mix(programs, pixel.Program?.Hash ?? 0);
