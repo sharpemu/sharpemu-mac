@@ -92,6 +92,186 @@ internal static class AcmConvolution
         return false;
     }
 
+    /// <summary>Whether every value is a zero of either sign.</summary>
+    internal static bool IsZero(ReadOnlySpan<float> values) =>
+        !AnyNonZeroBits(MemoryMarshal.Cast<float, uint>(values), 0x7FFF_FFFFu);
+
+    /// <summary>Whether any value is -0 (only the sign bit set).</summary>
+    internal static bool ContainsNegativeZero(ReadOnlySpan<float> values)
+    {
+        var bits = MemoryMarshal.Cast<float, uint>(values);
+        ref var start = ref MemoryMarshal.GetReference(bits);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var negativeZero = Vector128.Create(0x8000_0000u);
+            for (; index <= bits.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                if (Vector128.EqualsAny(Vector128.LoadUnsafe(ref start, (nuint)index), negativeZero))
+                {
+                    return true;
+                }
+            }
+        }
+
+        for (; index < bits.Length; index++)
+        {
+            if (Unsafe.Add(ref start, index) == 0x8000_0000u)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The largest magnitude among finite values (NaN lanes are ignored by the caller's finite check).</summary>
+    internal static float MaxMagnitude(ReadOnlySpan<float> values)
+    {
+        var bits = MemoryMarshal.Cast<float, uint>(values);
+        ref var start = ref MemoryMarshal.GetReference(bits);
+        var index = 0;
+        // A finite magnitude orders like its bit pattern, so the largest one is an integer maximum.
+        var largest = 0u;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var mask = Vector128.Create(0x7FFF_FFFFu);
+            var lanes = Vector128<uint>.Zero;
+            for (; index <= bits.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                lanes = Vector128.Max(lanes, Vector128.LoadUnsafe(ref start, (nuint)index) & mask);
+            }
+
+            for (var lane = 0; lane < Vector128<uint>.Count; lane++)
+            {
+                largest = Math.Max(largest, lanes.GetElement(lane));
+            }
+        }
+
+        for (; index < bits.Length; index++)
+        {
+            largest = Math.Max(largest, Unsafe.Add(ref start, index) & 0x7FFF_FFFFu);
+        }
+
+        return BitConverter.UInt32BitsToSingle(largest);
+    }
+
+    private static bool AnyNonZeroBits(ReadOnlySpan<uint> values, uint mask)
+    {
+        ref var start = ref MemoryMarshal.GetReference(values);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var masks = Vector128.Create(mask);
+            var any = Vector128<uint>.Zero;
+            for (; index <= values.Length - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                any |= Vector128.LoadUnsafe(ref start, (nuint)index) & masks;
+            }
+
+            if (any != Vector128<uint>.Zero)
+            {
+                return true;
+            }
+        }
+
+        for (; index < values.Length; index++)
+        {
+            if ((Unsafe.Add(ref start, index) & mask) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Widens a spectrum of interleaved (real, imaginary) bins stored in <paramref name="format"/> into its real parts
+    /// followed by its imaginary parts, exactly.
+    /// </summary>
+    internal static void Deinterleave(ReadOnlySpan<byte> spectrum, uint format, Span<float> destination)
+    {
+        var values = spectrum.Length / (format == FormatFloat ? sizeof(float) : sizeof(ushort));
+        var bins = values / 2;
+        if (destination.Length != values)
+        {
+            throw new ArgumentException("The destination must hold every value.", nameof(destination));
+        }
+
+        Span<float> interleaved = values <= 8192 ? stackalloc float[values] : new float[values];
+        if (format == FormatFloat)
+        {
+            MemoryMarshal.Cast<byte, float>(spectrum).CopyTo(interleaved);
+        }
+        else
+        {
+            HalfToSingle(spectrum, interleaved);
+        }
+
+        for (var bin = 0; bin < bins; bin++)
+        {
+            destination[bin] = interleaved[2 * bin];
+            destination[bins + bin] = interleaved[(2 * bin) + 1];
+        }
+    }
+
+    /// <summary>
+    /// <see cref="MultiplyAccumulate(ReadOnlySpan{byte}, uint, ReadOnlySpan{byte}, uint, float, Span{float})"/> on
+    /// split real and imaginary parts: the same operations on each bin in the same order, so the same bits, without
+    /// the lane shuffles interleaved bins need.
+    /// </summary>
+    internal static void MultiplyAccumulatePlanar(
+        ReadOnlySpan<float> inputReal,
+        ReadOnlySpan<float> inputImaginary,
+        ReadOnlySpan<float> filterReal,
+        ReadOnlySpan<float> filterImaginary,
+        float gain,
+        Span<float> accumulatorReal,
+        Span<float> accumulatorImaginary)
+    {
+        var bins = accumulatorReal.Length;
+        if (inputReal.Length != bins || inputImaginary.Length != bins || filterReal.Length != bins ||
+            filterImaginary.Length != bins || accumulatorImaginary.Length != bins)
+        {
+            throw new ArgumentException("The spectra and the accumulator must hold the same number of bins.");
+        }
+
+        ref var xr = ref MemoryMarshal.GetReference(inputReal);
+        ref var xi = ref MemoryMarshal.GetReference(inputImaginary);
+        ref var hr = ref MemoryMarshal.GetReference(filterReal);
+        ref var hi = ref MemoryMarshal.GetReference(filterImaginary);
+        ref var ar = ref MemoryMarshal.GetReference(accumulatorReal);
+        ref var ai = ref MemoryMarshal.GetReference(accumulatorImaginary);
+        var index = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var scale = Vector128.Create(gain);
+            for (; index <= bins - Vector128<float>.Count; index += Vector128<float>.Count)
+            {
+                var offset = (nuint)index;
+                var xReal = Vector128.LoadUnsafe(ref xr, offset);
+                var xImaginary = Vector128.LoadUnsafe(ref xi, offset);
+                var hReal = Vector128.LoadUnsafe(ref hr, offset) * scale;
+                var hImaginary = Vector128.LoadUnsafe(ref hi, offset) * scale;
+                (Vector128.LoadUnsafe(ref ar, offset) + ((xReal * hReal) - (xImaginary * hImaginary)))
+                    .StoreUnsafe(ref ar, offset);
+                (Vector128.LoadUnsafe(ref ai, offset) + ((xImaginary * hReal) + (xReal * hImaginary)))
+                    .StoreUnsafe(ref ai, offset);
+            }
+        }
+
+        for (; index < bins; index++)
+        {
+            var xReal = Unsafe.Add(ref xr, index);
+            var xImaginary = Unsafe.Add(ref xi, index);
+            var hReal = gain * Unsafe.Add(ref hr, index);
+            var hImaginary = gain * Unsafe.Add(ref hi, index);
+            Unsafe.Add(ref ar, index) += (xReal * hReal) - (xImaginary * hImaginary);
+            Unsafe.Add(ref ai, index) += (xImaginary * hReal) + (xReal * hImaginary);
+        }
+    }
+
     /// <summary>Transforms a block of N samples into its N stored bins.</summary>
     internal static void ForwardBlock(ReadOnlySpan<float> block, Span<float> real, Span<float> imaginary)
     {
@@ -136,6 +316,37 @@ internal static class AcmConvolution
             im[size - k] = -imaginary;
         }
 
+        InverseTransform(samples, im, size);
+    }
+
+    /// <summary><see cref="InverseBlock"/> for N accumulated bins held as split real and imaginary parts.</summary>
+    internal static void InverseBlockPlanar(ReadOnlySpan<float> real, ReadOnlySpan<float> imaginary, Span<float> samples)
+    {
+        var n = real.Length;
+        var size = n * 2;
+        if (samples.Length < size || imaginary.Length != n)
+        {
+            throw new ArgumentException("The sample buffer must hold 2N samples.", nameof(samples));
+        }
+
+        Span<float> im = size <= 4096 ? stackalloc float[size] : new float[size];
+        samples[0] = real[0];
+        im[0] = 0;
+        samples[n] = 0;
+        im[n] = 0;
+        for (var k = 1; k < n; k++)
+        {
+            samples[k] = real[k];
+            im[k] = imaginary[k];
+            samples[size - k] = real[k];
+            im[size - k] = -imaginary[k];
+        }
+
+        InverseTransform(samples, im, size);
+    }
+
+    private static void InverseTransform(Span<float> samples, Span<float> im, int size)
+    {
         Transform(samples[..size], im, inverse: true);
         var scale = 1f / size;
         var index = 0;
