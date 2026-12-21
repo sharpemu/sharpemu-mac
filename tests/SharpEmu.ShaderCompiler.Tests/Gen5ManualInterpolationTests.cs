@@ -174,6 +174,106 @@ public sealed class Gen5ManualInterpolationTests
         Assert.Equal("no per-vertex input", reason);
     }
 
+    [Theory]
+    [InlineData(2u, true)]
+    [InlineData(3u, false)]
+    [InlineData(5u, false)]
+    public void ByteWrittenOverARawVertexValue_IsNoLongerAVertexValue(uint readSelect, bool expectPlan)
+    {
+        // The DS G-buffer idiom (ps 0x708EBDAD at 0x334/0x364): byte 2 of the register holding
+        // P1 is overwritten (SDWA dst_sel BYTE_2, UNUSED_PRESERVE) while its low half still feeds
+        // the interpolation, then a shift reads byte 2 alone. Bytes 0, 1 and 3 still hold P1.
+        var instructions = HalfInterpolation(false, result: 20);
+        var plan = Analyze(
+            [.. instructions.Take(3), SdwaByteWrite(0x0A, 11, 2), .. instructions.Skip(3),
+             SdwaShift(0x30, 21, 11, readSelect), Export(21), Export(20)],
+            out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (expectPlan)
+        {
+            Assert.Single(plan!.Rewrites);
+        }
+        else
+        {
+            Assert.StartsWith("VLshlrevB32 at 0x30 reads a vertex value", reason);
+        }
+    }
+
+    [Fact]
+    public void WithThePreciseAnalysisOff_ByteWritesAndNsaPaddingRefuseAsBefore()
+    {
+        var instructions = HalfInterpolation(false, result: 20);
+        var sample = new Gen5ShaderInstruction(0x40, Gen5ShaderEncoding.Mimg, "ImageSample", [0],
+            [V(20), V(20), V(0), Gen5Operand.Scalar(4), Gen5Operand.Scalar(8)], [V(30)],
+            new Gen5ImageControl(1, 20, [20, 20, 0], 30, 4, 8, 1, false, false, false, false, false));
+        Gen5ShaderInstruction[] byteIdiom =
+            [.. instructions.Take(3), SdwaByteWrite(0x0A, 11, 2), .. instructions.Skip(3), SdwaShift(0x30, 21, 11, 2), Export(21)];
+        Gen5ShaderInstruction[] nsa = [.. instructions, sample, Export(30)];
+        Assert.NotNull(Analyze(byteIdiom, out _));
+        Assert.NotNull(Analyze(nsa, out _));
+
+        Gen5ManualInterpolation.Precise = false;
+        try
+        {
+            Assert.Null(Analyze(byteIdiom, out var byteReason));
+            Assert.StartsWith("VLshlrevB32 at 0x30 reads a vertex value", byteReason);
+            Assert.Null(Analyze(nsa, out var nsaReason));
+            Assert.StartsWith("ImageSample at 0x40 reads a vertex value", nsaReason);
+        }
+        finally
+        {
+            Gen5ManualInterpolation.Precise = true;
+        }
+    }
+
+    [Theory]
+    [InlineData(2u, true)]
+    [InlineData(4u, false)]
+    public void ByteWrittenOverABarycentric_IsNoLongerAVertexValue(uint readSelect, bool expectPlan)
+    {
+        // The same over v1 (J) after its last use (ps 0x8F38439B at 0x370/0x400).
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20), SdwaByteWrite(0x2A, 1, 2), SdwaShift(0x30, 21, 1, readSelect),
+             Export(21), Export(20)],
+            out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Fact]
+    public void ByteWrittenOverABarycentricUnderNarrowedExec_StaysAVertexValueForTheOtherLanes()
+    {
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20), SaveExec(0x28), SdwaByteWrite(0x2C, 1, 2), RestoreExec(0x30),
+             SdwaShift(0x34, 21, 1, 2), Export(21), Export(20)],
+            out var reason);
+
+        Assert.Null(plan);
+        Assert.StartsWith("VLshlrevB32 at 0x34 reads a vertex value", reason);
+    }
+
+    [Theory]
+    [InlineData(new uint[] { 20, 21, 0, 0, 0 }, true)]
+    [InlineData(new uint[] { 20, 11, 0, 0, 0 }, false)]
+    public void NsaImageAddress_ReadsOnlyTheRegistersTheInstructionUses(uint[] addresses, bool expectPlan)
+    {
+        // An NSA sample lists every address byte of its encoding; the unused ones decode as v0,
+        // which holds I. A 2D sample reads two.
+        var sample = new Gen5ShaderInstruction(0x40, Gen5ShaderEncoding.Mimg, "ImageSample", [0],
+            [.. addresses.Select(V), Gen5Operand.Scalar(4), Gen5Operand.Scalar(8)], [V(30)],
+            new Gen5ImageControl(1, addresses[0], addresses, 30, 4, 8, 1, false, false, false, false, false));
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20), Vop2(0x30, "VMulF32", 21, V(20), V(20)), sample, Export(30)],
+            out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (!expectPlan)
+        {
+            Assert.StartsWith("ImageSample at 0x40 reads a vertex value", reason);
+        }
+    }
+
     [Fact]
     public void EncodedInterpolant_RoundTrips()
     {
@@ -248,6 +348,16 @@ public sealed class Gen5ManualInterpolationTests
 
     private static Gen5ShaderInstruction Vop3(uint pc, string opcode, uint destination, params Gen5Operand[] sources) =>
         new(pc, Gen5ShaderEncoding.Vop3, opcode, [0], sources, [V(destination)], new Gen5Vop3Control(0, 0, 0, false, 0, null));
+
+    // v_cvt_u32_f32 v[register] (byte select only), 1.0 with SDWA dst_sel BYTE_n, UNUSED_PRESERVE.
+    private static Gen5ShaderInstruction SdwaByteWrite(uint pc, uint register, uint select) =>
+        new(pc, Gen5ShaderEncoding.Vop1, "VCvtU32F32", [0], [Inline(242)], [V(register)],
+            new Gen5SdwaControl(select, 2, 6, 6, false, false, 0, 0, 0, false, null));
+
+    // v_lshlrev_b32 v[destination], 8, v[source] with SDWA src1_sel (BYTE_0..3, WORD_0/1, DWORD).
+    private static Gen5ShaderInstruction SdwaShift(uint pc, uint destination, uint source, uint select) =>
+        new(pc, Gen5ShaderEncoding.Vop2, "VLshlrevB32", [0], [Inline(136), V(source)], [V(destination)],
+            new Gen5SdwaControl(6, 0, 6, select, false, false, 0, 0, 0, false, null));
 
     private static Gen5ShaderInstruction Export(uint register) =>
         new(0xFF00, Gen5ShaderEncoding.Exp, "Exp", [0], [V(register)], [], new Gen5ExportControl(0, 1, false, true, true));
