@@ -327,11 +327,13 @@ internal sealed partial class MetalRenderHost
 
                         // A view (a mip, a format reinterpretation, the stencil of a depth-stencil texture) is made
                         // again on the replayed root, so views of one texture alias as in the game.
-                        elements.Add(handle == root
+                        // A root made with a swizzle (MTLTextureDescriptor.swizzle) is replayed with it, through a view.
+                        elements.Add(handle == root && (KernelCaptureValue(handle, "swizzle") & 0xFFFFFFFF) == 0x05040302
                             ? $"{{\"texture\":{position}}}"
                             : $"{{\"texture\":{position},\"view\":[{KernelCaptureValue(handle, "pixelFormat")},{KernelCaptureValue(handle, "textureType")}," +
                               $"{KernelCaptureValue(handle, "parentRelativeLevel")},{KernelCaptureValue(handle, "mipmapLevelCount")}," +
-                              $"{KernelCaptureValue(handle, "parentRelativeSlice")},{KernelCaptureViewSlices(handle)}]}}");
+                              $"{KernelCaptureValue(handle, "parentRelativeSlice")},{KernelCaptureViewSlices(handle)}," +
+                              $"{KernelCaptureValue(handle, "swizzle") & 0xFFFFFFFF}]}}");
                     }
 
                     break;
@@ -685,7 +687,7 @@ internal sealed partial class MetalRenderHost
             _stageArgumentBuffers[StageCompute], _stageArgumentOffsets[StageCompute], (ulong)capture.Arguments.Length);
         var total = capture.Arguments.LongLength + capture.Push.LongLength +
             capture.Regions.Sum(region => (long)region.Length) + capture.Textures.Sum(texture => (long)texture.Bytes);
-        if (total * 2 > KernelCaptureConfig!.MaxBytes)
+        if (total > KernelCaptureConfig!.MaxBytes)
         {
             KernelCaptureRefuse(hash, $"{total >> 20} MiB of inputs is past SHARPEMU_DIAG_KERNEL_CAPTURE_MAX_MB");
             return;

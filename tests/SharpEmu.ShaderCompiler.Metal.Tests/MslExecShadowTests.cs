@@ -67,6 +67,55 @@ public sealed class MslExecShadowTests
         }
     }
 
+    // The inner if again, with an S_CBRANCH_EXECZ over one more instruction before the restore. The analysis counts an
+    // EXEC branch as a merge point, so v5's select goes before the branch and none before the restore; the branch is a
+    // block's last instruction, and the translator's branch code returned before writing the merge, which left lanes
+    // 20..63 with the clobbered v5 (Demon's Souls kernel 2119E37A).
+    private static readonly uint[] BranchMergeProgram =
+    [
+        0xD7650000, 0x000100C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+        0xD7660000, 0x000200C1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+        0x34080082,             // v_lshlrev_b32 v4, 2, v0
+        0x7E0A0287,             // v_mov_b32 v5, 7
+        0xBE82047E,             // s_mov_b64 s[2:3], exec
+        0x7DA80094,             // v_cmpx_gt_u32 exec, 20, v0
+        0x4A0A0105,             // v_add_nc_u32 v5, v5, v0
+        0x4A0A0105,             // v_add_nc_u32 v5, v5, v0
+        0x4A0A0105,             // v_add_nc_u32 v5, v5, v0
+        0xBF880001,             // s_cbranch_execz 1
+        0x4A0E0100,             // v_add_nc_u32 v7, v0, v0
+        0xBEFE0402,             // s_mov_b64 exec, s[2:3]
+        0x4A0C0105,             // v_add_nc_u32 v6, v5, v0
+        0xE0701000, 0x80020604, // buffer_store_dword v6, v4, s[8:11], 0 offen
+        0xBF810000,             // s_endpgm
+    ];
+
+    [Fact]
+    public void AMergeBeforeABlockEndingBranch_IsWritten()
+    {
+        var fixture = new Gen5ComputeFixture("exec-shadow-branch-merge", BranchMergeProgram, 8, 64 * 4);
+        var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shadowed, out var error,
+            new Gen5MslCodegenOptions { ExecShadows = true }), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error,
+            new Gen5MslCodegenOptions(ExecGuardElision: false)), error);
+
+        Assert.Contains("v5 = exec ? v5 : vsh5;", shadowed.Source);
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            return;
+        }
+
+        Assert.True(MetalNative.IsAvailable, "A Metal device is required.");
+        var actual = Execute(fixture, shadowed);
+        Assert.Equal(Execute(fixture, guarded), actual);
+        for (var lane = 0; lane < 64; lane++)
+        {
+            var value = BinaryPrimitives.ReadUInt32LittleEndian(actual.AsSpan(lane * 4, 4));
+            Assert.Equal(lane < 20 ? (uint)(7 + 4 * lane) : (uint)(7 + lane), value);
+        }
+    }
+
     // The switch is part of the translation identity: a cached translation of one setting is never served to the other.
     [Fact]
     public void TheSwitch_IsATranslationSwitch() =>

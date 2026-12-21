@@ -257,8 +257,68 @@ public static partial class Gen5MslTranslator
                     unguardable: IsLaneLocalAlu,
                     guarded: instruction => !IsExecKnownFull(instruction.Pc) &&
                         !CoversVectorDestinations(instruction, UnobservedLaneWrites(instruction.Pc)));
+                _shadowPlan = RestrictShadows(_shadowPlan);
                 return _shadowPlan;
             }
+        }
+
+        // Diagnostic, for bisecting a shadow plan on captured inputs: SHARPEMU_DIAG_MSL_EXEC_SHADOW_REGISTERS=<n,n-m,...>
+        // keeps only those registers' shadows (their writes stay guarded otherwise, which is always sound).
+        private static Ir.Gen5ExecShadowAnalysis.Plan? RestrictShadows(Ir.Gen5ExecShadowAnalysis.Plan? plan)
+        {
+            var text = Environment.GetEnvironmentVariable("SHARPEMU_DIAG_MSL_EXEC_SHADOW_REGISTERS");
+            if (plan is null || string.IsNullOrWhiteSpace(text))
+            {
+                return plan;
+            }
+
+            Ir.VectorRegisterSet keep = default;
+            foreach (var part in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var bounds = part.Split('-');
+                for (var register = uint.Parse(bounds[0]); register <= uint.Parse(bounds[^1]); register++)
+                {
+                    keep = keep.With(register);
+                }
+            }
+
+            Ir.VectorRegisterSet Keep(Ir.VectorRegisterSet set) => set.Except(set.Except(keep));
+            return plan with
+            {
+                Shadowed = Keep(plan.Shadowed),
+                Selects = plan.Selects.ToDictionary(pair => pair.Key, pair => Keep(pair.Value)),
+                Copies = plan.Copies.ToDictionary(pair => pair.Key, pair => Keep(pair.Value)),
+            };
+        }
+
+        private readonly HashSet<uint> _shadowMergePcs = [];
+
+        private static bool IsBranchTerminator(Gen5ShaderInstruction instruction) =>
+            instruction.Opcode is "SEndpgm" or "SBranch" || instruction.Opcode.StartsWith("SCbranch", StringComparison.Ordinal);
+
+        /// <summary>Refuses a block whose instructions the plan merges before but whose merges were
+        /// never written: the plan's later writes run unguarded on the merge having happened, and
+        /// a lost merge hands masked-off lanes another lane's value.</summary>
+        private bool ShadowMergesEmitted(ShaderBlock block, out string error)
+        {
+            error = string.Empty;
+            if (!_shadowPlanBuilt || _shadowPlan is not { } shadows)
+            {
+                return true;
+            }
+
+            var instructions = _request.Program.Instructions;
+            for (var index = block.StartIndex; index < block.EndIndex; index++)
+            {
+                var pc = instructions[index].Pc;
+                if ((!shadows.SelectsBefore(pc).IsEmpty || !shadows.CopiesBefore(pc).IsEmpty) && !_shadowMergePcs.Contains(pc))
+                {
+                    error = $"EXEC shadow merge before pc=0x{pc:X} ({instructions[index].Opcode}) was not emitted";
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static string ShadowName(uint register) => $"vsh{register}";
@@ -275,6 +335,7 @@ public static partial class Gen5MslTranslator
                 return;
             }
 
+            _shadowMergePcs.Add(instruction.Pc);
             var selects = shadows.SelectsBefore(instruction.Pc);
             var copies = shadows.CopiesBefore(instruction.Pc);
             if (selects.IsEmpty && copies.IsEmpty)

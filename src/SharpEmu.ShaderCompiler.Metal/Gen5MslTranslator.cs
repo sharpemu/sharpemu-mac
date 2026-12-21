@@ -1959,7 +1959,8 @@ public static partial class Gen5MslTranslator
             out string error)
         {
             _ldsPhase = LdsPhase.None;
-            var emitted = TryEmitBlockBodyCore(blocks, blockIndex, out terminator, out error);
+            var emitted = TryEmitBlockBodyCore(blocks, blockIndex, out terminator, out error) &&
+                ShadowMergesEmitted(blocks[blockIndex], out error);
             CloseExecRun();
             // Without a flow analysis the phase rule orders only within a block, so the
             // block hands over with no half's LDS access still in flight.
@@ -2148,6 +2149,13 @@ public static partial class Gen5MslTranslator
                             _ldsPhase = nextPhase;
                         }
                     }
+                }
+
+                // A block's last instruction may be a merge point too (an EXEC branch is one by
+                // the analysis's reading), and the branch code below returns before the merges.
+                if (isTerminator && IsBranchTerminator(instruction))
+                {
+                    EmitShadowMerges(instruction);
                 }
 
                 if (instruction.Opcode == "SEndpgm")

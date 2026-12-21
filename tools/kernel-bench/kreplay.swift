@@ -153,8 +153,12 @@ final class Instance {
                 } else if let t = el["texture"] as? NSNumber, let v = el["view"] as? [NSNumber] {
                     // [format, type, first level, levels, first slice, slices] of the captured root
                     let x = v.map { $0.intValue }
+                    // the seventh value, when present, is MTLTextureSwizzleChannels packed red..alpha from the low byte
+                    let z = x.count > 6 ? UInt32(x[6]) : 0x05040302
+                    func ch(_ k: UInt32) -> MTLTextureSwizzle { MTLTextureSwizzle(rawValue: UInt8((z >> (8 * k)) & 0xFF))! }
                     let view = textures[t.intValue].makeTextureView(pixelFormat: MTLPixelFormat(rawValue: UInt(x[0]))!,
-                        textureType: MTLTextureType(rawValue: UInt(x[1]))!, levels: x[2]..<(x[2] + x[3]), slices: x[4]..<(x[4] + x[5]))!
+                        textureType: MTLTextureType(rawValue: UInt(x[1]))!, levels: x[2]..<(x[2] + x[3]), slices: x[4]..<(x[4] + x[5]),
+                        swizzle: MTLTextureSwizzleChannels(red: ch(0), green: ch(1), blue: ch(2), alpha: ch(3)))!
                     views.append(view)
                     put(at, view.gpuResourceID._impl)
                 } else if let t = el["texture"] as? NSNumber {
@@ -222,7 +226,10 @@ let kreplayTextures = textures
 
 func build(_ file: String) -> MTLComputePipelineState {
     let src = try! String(contentsOfFile: file, encoding: .utf8)
-    let opts = MTLCompileOptions(); opts.mathMode = .relaxed   // as the emulator compiles (MslMathMode.Default)
+    // As the emulator compiles translated MSL (MetalNative.ApplyMslCompileOptions): relaxed math with precise library
+    // functions, invariance preserved, MSL 3.2.
+    let opts = MTLCompileOptions(); opts.mathMode = .relaxed; opts.mathFloatingPointFunctions = .precise
+    opts.preserveInvariance = true; opts.languageVersion = .version3_2
     let lib: MTLLibrary
     do { lib = try device.makeLibrary(source: src, options: opts) } catch { fail("\(file): \(error)") }
     let base = lib.makeFunction(name: "gen5_cs")!
