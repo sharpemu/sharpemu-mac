@@ -91,6 +91,36 @@ public sealed class MetalShaderPrewarmGateTests
         Assert.True(waiter.Wait(Released));
     }
 
+    // The game waits for the prewarm, without a call, for as long as a cold one takes (46 to 114 s): the guest's stall
+    // watchdog must see that something is getting done. A prewarm nobody waits for says nothing about the game's frame.
+    [Fact]
+    public void WhatThePrewarmDoesIsGpuProgressWhileItHoldsTheGame()
+    {
+        var progress = new SharpEmu.HLE.GuestGpuProgress();
+        var gate = new MetalShaderPrewarmGate(disabled: false, progress);
+        gate.Begin();
+        gate.SetTotal(3);
+        gate.SetRunning(true);
+        gate.Advance();
+        Assert.Equal(default, progress.Sample() with { SampledAt = 0 });
+
+        var waiter = WaitOn(gate);
+        Assert.True(SpinWait.SpinUntil(() => progress.Sample().Compiles == 1, Released), "the hold is not counted");
+        // Each program that is done moves the date the five-minute limit of a hung compile counts from.
+        var before = progress.Sample().LastWork;
+        gate.Advance();
+        Assert.True(progress.Sample().LastWork > before);
+
+        gate.SetRunning(false);
+        Assert.True(waiter.Wait(Released));
+        Assert.Equal(0, progress.Sample().Compiles);
+        // A holder that passes straight through is no wait.
+        var released = progress.Sample().LastWork;
+        gate.Wait("test", static () => false);
+        gate.Advance();
+        Assert.Equal(released, progress.Sample().LastWork);
+    }
+
     private static Task WaitOn(MetalShaderPrewarmGate gate) =>
         Task.Run(() => gate.Wait("test", static () => false));
 }

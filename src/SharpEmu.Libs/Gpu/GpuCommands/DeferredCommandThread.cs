@@ -97,6 +97,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     private int _producerThreadId;
     private int _started;
+    // The item the consumer runs, for a stall report (DescribeState). Written by the consumer alone; an item is recycled
+    // after it ran, so a report may name the next one.
+    private Item? _executing;
     private readonly object _lock = new();
     private List<Item> _incoming = new();
     private List<Item> _draining = new();
@@ -199,6 +202,30 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     /// (<c>GuestFramePacer</c>).
     /// </summary>
     public bool Producing => _producerState is ProducerBusy or ProducerSpaceWait or ProducerRunWait;
+
+    /// <summary>For a stall report, from any thread and without a lock: what the stream and its consumer are doing.</summary>
+    public string DescribeState()
+    {
+        var stream = _producerState switch
+        {
+            ProducerBusy => "interpreting",
+            ProducerIdleState => "idle",
+            ProducerBlockedState => "blocked",
+            ProducerSpaceWait => "waiting for queue room",
+            ProducerRunWait => "waiting for a call to the worker",
+            var other => $"state {other}",
+        };
+        var executing = _executing is { } item
+            ? item.Kind switch
+            {
+                Kind.Deferred => item.Work?.GetType().Name ?? "deferred",
+                Kind.Write => "write",
+                _ => $"call {item.Action?.Method.DeclaringType?.Name}.{item.Action?.Method.Name}",
+            }
+            : "none";
+        return $"stream=[{stream}] queued_items={Volatile.Read(ref _outstanding)} executing=[{executing}]" +
+            (_failure is { } failure ? $" failed=[{failure.GetType().Name}: {failure.Message}]" : string.Empty);
+    }
 
     /// <summary>Every queue waits on a label (the GPU's work, if any, is what the stream waits for).</summary>
     public bool Blocked => _producerState == ProducerBlockedState;
@@ -973,7 +1000,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     {
         // The frame waits for the render thread to catch up, as it waits for a pipeline compile (upstream's
         // Vulkan CommandThread.WaitForSpace scope): a scene that creates and uploads thousands of images keeps it.
-        using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
+        using var stall = SharpEmu.HLE.HostCompileStall.Shared.BeginWorkerWait();
         lock (_lock)
         {
             // The flag is set before the check: the render thread reads it after it changes what is checked.
@@ -1059,7 +1086,14 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             var item = _draining[_drainIndex];
             _draining[_drainIndex++] = null!;
+            _executing = item;
             Execute(item);
+            _executing = null;
+            if (IsGuestWork(item))
+            {
+                _queue.Progress.Advance();
+            }
+
             ran++;
             var outstanding = Interlocked.Decrement(ref _outstanding);
             // One pulse per wait: the producer sets its flag again if it keeps waiting.
@@ -1097,6 +1131,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
         return ran;
     }
+
+    // What the stall watchdog counts as the GPU side getting on (GuestGpuProgress): the guest's draws, dispatches, writes,
+    // copies and labels. A plain call is not one: a stream blocked on a label that never comes posts them for ever (the
+    // commit before each wait, the submission it re-enters every retry interval).
+    private static bool IsGuestWork(Item item) => item.Kind != Kind.Call || item.RangeSize != 0;
 
     private void Execute(Item item)
     {

@@ -70,6 +70,51 @@ public sealed class SplitCompileStallTests
         Assert.False(guestStall.IsHolding);
     }
 
+    // What the guest process's stall watchdog reads of the GPU process, over two mappings of the region as the two
+    // processes have them.
+    [MacOSFact]
+    public void TheGpuProcessesProgressIsReadInTheGuestProcess()
+    {
+        using var host = GpuRemoteChannel.Create(SharedMemoryRegion.CreateUniqueName("progress"), SplitSharedState.Layout);
+        using var peer = GpuRemoteChannel.Attach(host.Name);
+        var gpuSide = new SplitSharedState(peer);
+        var guestSide = new SplitSharedState(host);
+        var gpu = new GuestGpuProgress();
+        var guest = new GuestGpuProgress { Remote = guestSide.ReadGpuProgress };
+        Assert.Equal(default, guestSide.ReadGpuProgress());
+        Assert.Equal(0, guest.Sample().LastProgress);
+
+        void Publish()
+        {
+            var state = gpu.SampleLocal();
+            gpuSide.PublishGpuProgress(state);
+            Assert.Equal(state, guestSide.ReadGpuProgress());
+        }
+
+        gpu.Advance();
+        Publish();
+        Assert.Equal(gpu.SampleLocal().LastWork, guest.Sample().LastProgress);
+        Assert.NotEqual(0, guest.Sample().LastProgress);
+
+        using (gpu.BeginCompile())
+        {
+            Publish();
+            Assert.Equal(1, guest.Sample().Compiles);
+            // A GPU process that stops here compiles no further in the guest process's eyes.
+            var published = guestSide.ReadGpuProgress().SampledAt;
+            Thread.Sleep(5);
+            Assert.Equal(published, guest.Sample().LastProgress);
+            Publish();
+            Assert.True(guest.Sample().LastProgress > published);
+        }
+
+        Publish();
+        Assert.Equal(0, guest.Sample().Compiles);
+        Assert.Equal(gpu.SampleLocal().LastWork, guest.Sample().LastProgress);
+        // The neighbours in the block are left alone.
+        Assert.Equal(default, guestSide.Read());
+    }
+
     // The guest process publishes the GPU process's refresh-rate notice where the video-out exports read it.
     [Fact]
     public void TheRefreshRateNoticeIsPublishedInTheGuestProcess()

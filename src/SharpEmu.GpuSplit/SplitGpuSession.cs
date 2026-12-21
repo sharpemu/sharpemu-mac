@@ -77,6 +77,7 @@ public sealed class SplitGpuSession : IDisposable
     private long _protectsApplied;
     private long _protectsSkipped;
     private bool _globalsInstalled;
+    private Func<GuestGpuProgressState>? _readGpuProgress;
     private bool _residencyMirrored;
 
     internal SplitGpuSession(GpuRemoteChannel channel, object outboundLock, GuestGpuMemory memory, GuestViewTable viewTable,
@@ -298,6 +299,9 @@ public sealed class SplitGpuSession : IDisposable
         MirrorResidencyRanges();
         // The GPU process's compile waits hold this process's long guest sleeps (its held lines are written here).
         HostCompileStall.Shared.Remote = _state;
+        // The stall watchdog runs here and the GPU work it may be waiting for runs there.
+        _readGpuProgress = _state.ReadGpuProgress;
+        GuestGpuProgress.Shared.Remote = _readGpuProgress;
         // The PSSR capture is kept there, with the images; the guest's requests and questions go there.
         PsmlExports.CaptureRelay = new PssrCaptureRelay(this);
         // The pause menu runs here, on its own thread; captures and the paused frame cross to the presenter.
@@ -467,6 +471,22 @@ public sealed class SplitGpuSession : IDisposable
         }
 
         return false;
+    }
+
+    private const long StallReportNanoseconds = 3_000_000_000;
+    private readonly object _stallReportGate = new();
+
+    /// <summary>
+    /// Has the GPU process describe itself (<see cref="GpuSplitQuery.StallReport"/>). The watchdog asks on a thread of its
+    /// own, which <see cref="Dispose"/> lets off the region before it is unmapped.
+    /// </summary>
+    internal bool AskStallReport()
+    {
+        lock (_stallReportGate)
+        {
+            return IsAlive && Call(GpuRemoteSyncOpcode.Query, new QueryRequest { Which = (uint)GpuSplitQuery.StallReport },
+                out QueryResponse response, StallReportNanoseconds) && response.A != 0;
+        }
     }
 
     // ---- brackets ----
@@ -1029,6 +1049,11 @@ public sealed class SplitGpuSession : IDisposable
                 HostCompileStall.Shared.Remote = null;
             }
 
+            if (_readGpuProgress is not null && ReferenceEquals(GuestGpuProgress.Shared.Remote, _readGpuProgress))
+            {
+                GuestGpuProgress.Shared.Remote = null;
+            }
+
             if (PsmlExports.CaptureRelay is PssrCaptureRelay)
             {
                 PsmlExports.CaptureRelay = null;
@@ -1083,6 +1108,11 @@ public sealed class SplitGpuSession : IDisposable
             {
                 _ = thread.Join(TimeSpan.FromSeconds(2));
             }
+        }
+
+        // And a stall report under way: it ends with its call's limit at the latest, and none starts any more.
+        lock (_stallReportGate)
+        {
         }
 
         _process?.Dispose();

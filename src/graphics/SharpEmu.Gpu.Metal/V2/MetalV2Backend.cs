@@ -277,5 +277,19 @@ internal sealed class MetalV2Backend : IGuestGpuBackend
     public (long Draws, double DrawMs, long Pipelines, long ShaderCompilations) ReadAndResetPerfCounters() =>
         MetalV2Presenter.IsStarted ? MetalV2Presenter.Host.ReadAndResetPerfCounters() : (0, 0, 0, 0);
 
+    public bool ReportStall()
+    {
+        if (MetalV2Presenter.IsStarted)
+        {
+            MetalV2Presenter.Host.ReportStall();
+        }
+        else
+        {
+            Console.Error.WriteLine("[METAL-V2][STALL-REPORT] The render host has not started: no GPU work was submitted yet.");
+        }
+
+        return true;
+    }
+
     public void RequestClose() => MetalV2Presenter.RequestClose();
 }

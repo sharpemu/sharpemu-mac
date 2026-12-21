@@ -59,10 +59,30 @@ everything for a title in one go, run it once with `--precompile-only`.
 
 ## The game stops with exit code 4
 
-The stall watchdog ends the process when the guest makes no import progress for
-20 seconds, scaled up when the machine's load average is high. It logs an error
-and a snapshot first, then exits. Set `SHARPEMU_STALL_WATCHDOG_SECONDS` to a
-larger value, or to `0` to turn it off.
+The stall watchdog ends the process when, for 20 seconds (scaled up when the
+machine's load average is high), the guest makes no import progress and the GPU
+side it may be waiting for does nothing either: no command-stream slice, draw,
+dispatch or write finishes, no shader the game needs compiles, and no shader
+prewarm holds the game. A first frame that compiles shaders for a minute is
+therefore not a stall. The log then says
+`No import progress for 20s, but the GPU side is still working (...); continuing.`
+once per period, and `[METAL-V2][COMPILE-SLOW]` names every compile of the game's
+that took 2 seconds or more. Compiles stop counting once nothing has finished for
+5 minutes.
+
+Before it exits the watchdog logs an error and a snapshot. For a bug report, these
+lines say what hangs:
+
+- `Stall entry import`: the call the main guest code is in.
+- `Stall guest clock`: whether the guest clock is held. While it is, no guest
+  sleep, timed wait or audio push returns, so quiet guest threads are expected.
+- `Stall GPU side`: when the GPU side last finished anything.
+- `[METAL-V2][STALL-REPORT]`: the command stream, the item the GPU worker runs,
+  the compiles, and what each queue waits for. With the GPU process, that process
+  writes them; if it does not answer within seconds, the log says so.
+
+Set `SHARPEMU_STALL_WATCHDOG_SECONDS` to a larger value, or to `0` to turn the
+watchdog off.
 
 ## Memory use and paging
 

@@ -24,8 +24,10 @@ namespace SharpEmu.HLE;
 // Under the two-process split the waits happen in the GPU process and the sleeps in the guest process: the GPU process's
 // stall writes the state of its waits to a block both processes map (Publisher), and the guest process's stall counts
 // that state as its own waits (Remote). Its held and released lines, and IsHolding, are then the guest process's.
+// A frame also waits when one GPU thread waits for another (BeginWorkerWait): that holds sleeps just the same, but it is
+// not a compile, and the guest stall watchdog must not take it for one (GuestGpuProgress): the thread waited for may be stuck.
 public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool enabled, Action<bool>? held = null,
-    TimeSpan minimumWait = default, TimeSpan joinGap = default, TimeSpan maxHold = default)
+    TimeSpan minimumWait = default, TimeSpan joinGap = default, TimeSpan maxHold = default, GuestGpuProgress? progress = null)
 {
     public static HostCompileStall Shared { get; } = new(
         TimeSpan.FromMilliseconds(100),
@@ -34,7 +36,8 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
         static holding => Console.Error.WriteLine(holding ? HostCompileStallLog.HeldLine : HostCompileStallLog.ReleasedLine),
         TimeSpan.FromMilliseconds(50),
         TimeSpan.FromMilliseconds(5),
-        TimeSpan.FromSeconds(5));
+        TimeSpan.FromSeconds(5),
+        GuestGpuProgress.Shared);
 
     /// <summary>The longest a sleep is held when the stall is made without a maxHold of its own.</summary>
     public static readonly TimeSpan DefaultMaxHold = TimeSpan.FromSeconds(5);
@@ -97,12 +100,21 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
         }
     }
 
-    // Marks a wait for a host compile, or for a program the host prepares, until the scope is disposed.
-    public Scope Begin()
+    // Marks a wait for a host compile, or for a program the host prepares, until the scope is disposed. It counts as
+    // progress of the GPU side (GuestGpuProgress.BeginCompile: one scope for a wait, not one for each of its polls) with the
+    // holds turned off too.
+    public Scope Begin() => Begin(progress);
+
+    // Marks a wait of the frame for another GPU thread to catch up. Whether that thread is getting anywhere is for its own
+    // work to say.
+    public Scope BeginWorkerWait() => Begin(null);
+
+    private Scope Begin(GuestGpuProgress? compile)
     {
+        compile?.CompileStarted();
         if (!enabled)
         {
-            return default;
+            return new Scope(null, compile);
         }
 
         var start = Stopwatch.GetTimestamp();
@@ -116,7 +128,7 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
             PublishLocked();
         }
 
-        return new Scope(this);
+        return new Scope(this, compile);
     }
 
     // Returns once no compile has held a frame for the grace period, or after maxHold (DefaultMaxHold if none). A sleep shorter
@@ -233,10 +245,19 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
     public readonly struct Scope : IDisposable
     {
         private readonly HostCompileStall? _owner;
+        private readonly GuestGpuProgress? _compile;
 
-        internal Scope(HostCompileStall owner) => _owner = owner;
+        internal Scope(HostCompileStall? owner, GuestGpuProgress? compile)
+        {
+            _owner = owner;
+            _compile = compile;
+        }
 
-        public void Dispose() => _owner?.End();
+        public void Dispose()
+        {
+            _owner?.End();
+            _compile?.CompileEnded();
+        }
     }
 }
 

@@ -568,6 +568,21 @@ public sealed unsafe class SplitInProcessTests
         Assert.Equal((11L, 2.5, 3L, 4L), backend.ReadAndResetPerfCounters());
         Assert.True(backend.QueryHdrOutputSupport());
 
+        // Protocol 23: the stall watchdog's question. A GPU side that hangs is given up after seconds, not a minute.
+        Assert.True(backend.ReportStall());
+        Assert.Contains("report-stall", split.Backend.Calls);
+        split.Backend.StallReportRelease.Reset();
+        try
+        {
+            var asked = Stopwatch.StartNew();
+            Assert.False(backend.ReportStall());
+            Assert.InRange(asked.Elapsed, TimeSpan.FromSeconds(2.5), TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            split.Backend.StallReportRelease.Set();
+        }
+
         // The pad lives with the window: its output crosses to the GPU side's input source.
         var source = new RecordingInputSource();
         HostWindowInputSource.Set(source);
@@ -800,6 +815,30 @@ public sealed unsafe class SplitInProcessTests
         split.Host.ForwardGuestClock(false);
         Wait.Until(() => !split.Session.GuestClockHeld, "the guest side releases its clock");
         Assert.Equal([true, false], split.GuestSide.ClockHolds);
+    }
+
+    // The watchdog's question waits on a thread of its own, in the region the session's end unmaps.
+    [MacOSFact]
+    public void TheSessionsEndWaitsForAStallReportUnderWay()
+    {
+        using var split = new InProcessSplit();
+        split.Backend.StallReportRelease.Reset();
+        try
+        {
+            var answered = true;
+            var asking = new Thread(() => answered = split.Session.AskStallReport()) { IsBackground = true };
+            asking.Start();
+            Assert.True(SpinWait.SpinUntil(() => split.Backend.StallReportAsked, TimeSpan.FromSeconds(10)), "the GPU side was never asked");
+            split.Session.Dispose();
+            // Only what is left of the thread once its call is over.
+            Assert.True(asking.Join(TimeSpan.FromMilliseconds(200)), "the call outlived the session");
+            Assert.False(answered);
+            Assert.False(split.Session.AskStallReport());
+        }
+        finally
+        {
+            split.Backend.StallReportRelease.Set();
+        }
     }
 
     [MacOSFact]

@@ -127,13 +127,14 @@ public sealed unsafe class GpuRemoteChannelTests
     [InlineData(19u)]
     [InlineData(20u)]
     [InlineData(21u)]
+    [InlineData(22u)]
     public void CombinedLayoutRefusesEveryIndependentRecoveryProtocol(uint version)
     {
         if (!OperatingSystem.IsMacOS()) return;
         using var host = GpuRemoteChannel.Create(SharedMemoryRegion.CreateUniqueName("setest"));
         using (var raw = SharedMemoryRegion.Open(host.Name))
             ((RegionHeader*)raw.Pointer)->Version = version;
-        Assert.Equal(22u, GpuRemoteProtocol.Version);
+        Assert.Equal(23u, GpuRemoteProtocol.Version);
         Assert.Throws<InvalidDataException>(() => GpuRemoteChannel.Attach(host.Name));
     }
 
