@@ -1100,7 +1100,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             // the take and this resolution, and a refused clean read is answered now): both resolutions are right for
             // their moment, the worker's is the later one. Counted, not fatal; a difference under answers that still
             // hold is a hole and stops below.
-            if (job.Assumptions is { } assumptions && !_concurrent.IsStillCurrentAcrossDispatches(assumptions))
+            if (job.Assumptions is { } assumptions && !_concurrent.StillHoldsUncounted(assumptions))
             {
                 Interlocked.Increment(ref _lookaheadVerifyRaced);
                 return resolved;
@@ -1239,7 +1239,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             return resolved;
         }
 
-        if (job.Assumptions is { } assumptions && !_concurrent.IsStillCurrentAcrossDispatches(assumptions))
+        if (job.Assumptions is { } assumptions && !_concurrent.StillHoldsUncounted(assumptions))
         {
             Interlocked.Increment(ref _computeVerifyRaced);
             return null;

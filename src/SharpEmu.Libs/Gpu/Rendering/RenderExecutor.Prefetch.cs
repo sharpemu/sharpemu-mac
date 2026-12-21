@@ -137,6 +137,10 @@ public interface IConcurrentResolveHost
     // it ran: the answers hold, and none of the GPU writes those dispatches recorded covers what it read.
     bool IsStillCurrentAcrossDispatches(object assumptions) => IsStillCurrent(assumptions);
 
+    // IsStillCurrentAcrossDispatches asked again for a take already checked (a verify path telling a race from a hole
+    // after a difference): the same answer, without counting the take a second time in the host's diagnostics.
+    bool StillHoldsUncounted(object assumptions) => IsStillCurrentAcrossDispatches(assumptions);
+
     // On the render thread, once a taken resolution's assumptions were checked: the host may reuse
     // them for a later resolution.
     void ReleaseAssumptions(object assumptions)

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 
@@ -15,7 +16,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 public sealed unsafe partial class MetalClearFoldingTests
 {
     // A branch write guard's read of a word a pending GPU write owns: refused, with the owned answer recorded.
-    private static object ResolveRefusedGuardRead(MetalRenderHost host)
+    private static object ResolveRefusedGuardRead(MetalRenderHost host, ulong word = PredicateWord)
     {
         using var reads = SharpEmu.ShaderCompiler.Resources.ResourceBranchWriteGuard.EnterReads();
         var concurrent = (IConcurrentResolveHost)host;
@@ -23,7 +24,7 @@ public sealed unsafe partial class MetalClearFoldingTests
         object ended;
         try
         {
-            Assert.False(host.TryReadCleanGuestWord(PredicateWord, out _));
+            Assert.False(host.TryReadCleanGuestWord(word, out _));
         }
         finally
         {
@@ -208,6 +209,61 @@ public sealed unsafe partial class MetalClearFoldingTests
         _ = scoped.Serial();
         scoped.Record(MetalRenderHost.ConcurrentQuery.Word, 0x2000, 4, owned: true);
         Assert.False(scoped.OwnedLapsesUnseen, "owned, under one scoped serial");
+    }
+
+    // An owned answer whose owner is not a pending GPU write record (a command-processor overlay entry, a label overlay
+    // entry, a GPU-modified image) can lapse with no ownership version and no completed serial moving (an overlay entry
+    // released when its bytes land, an image published), so it turns the owned shortcut off: the take re-tests the
+    // answer (owned_equal=0) instead of trusting it. Each owner is the only one of the word: no GPU write record.
+    [Theory]
+    [InlineData("cp")]
+    [InlineData("label")]
+    [InlineData("image")]
+    public void AnOwnedAnswerFromAnOwnerOtherThanAGpuWriteRecordIsRetested(string owner)
+    {
+        if (!RequireDevice()) return;
+        WithShortcuts(MetalRenderHost.OwnedShortcutMode.On, MetalRenderHost.OwnedShortcutMode.On, () =>
+        {
+            using var rig = new Rig(Device.Value);
+            var host = rig.Host;
+            var word = owner == "image" ? TargetAddress + 0x40 : PredicateWord;
+            rig.WriteBacking32(word, 0x1234);
+            object? held = null;
+            if (owner == "image")
+            {
+                var request = Rig.Request(TargetAddress, ImageRole.Texture);
+                host.ImageCache.MarkGpuWritten(host.ImageCache.FindImage(ref request));
+                Assert.True(host.ImageCache.HasGpuModifiedImageBytes(word, sizeof(uint)));
+            }
+            else
+            {
+                held = host.HoldOverlayBytesForTest(owner == "label", word, BitConverter.GetBytes(0x5678u));
+            }
+
+            Assert.Equal(owner, host.ConcurrentOwnerForDiagnostics(word, sizeof(uint)));
+            var assumptions = ResolveRefusedGuardRead(host, word);
+            var concurrent = (IConcurrentResolveHost)host;
+            try
+            {
+                var typed = (MetalRenderHost.ConcurrentAssumptions)assumptions;
+                Assert.True(typed.ReliesOnOwned);
+                Assert.True(typed.OwnedLapsesUnseen, $"a {owner} owner can lapse unseen");
+                _ = host.FormatTakeRecheckCounters();
+                Assert.True(concurrent.IsStillCurrent(assumptions), "the refusal stands while the owner holds the word");
+                Assert.Contains("owned=1,owned_equal=0,", host.FormatTakeRecheckCounters());
+                // A verify path's second ask (race or hole) answers the same and counts nothing.
+                Assert.True(concurrent.StillHoldsUncounted(assumptions));
+                Assert.Contains("owned=0,owned_equal=0,", host.FormatTakeRecheckCounters());
+            }
+            finally
+            {
+                concurrent.ReleaseAssumptions(assumptions);
+                if (held is not null)
+                {
+                    host.ReleaseOverlayBytesForTest(owner == "label", held);
+                }
+            }
+        });
     }
 
     // The same through the host: with ConcurrentScopedSerial off, a pending GPU write's owned answer does not take the

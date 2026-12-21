@@ -586,9 +586,15 @@ internal sealed partial class MetalRenderHost
         return LogHostClear(true, address, size);
     }
 
+    // SHARPEMU_PREFETCH_EXACT_CLEARS=0 (or off): the prefetch refuses every job resolved ahead of a consumed clear again
+    // (ImageClearWritesLogged false), so the clears log nothing either, as before the log existed: no extra refusals and
+    // no faster log wrap. Tests set it on one host.
+    internal bool LogHostClears { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_PREFETCH_EXACT_CLEARS")?.Trim().ToLowerInvariant() is not ("0" or "off");
+
     private bool LogHostClear(bool taken, ulong address, ulong size)
     {
-        if (taken)
+        if (taken && LogHostClears)
         {
             _gpuWrites.LogHostWrite(address, size);
         }
