@@ -66,6 +66,24 @@ internal sealed class AcmArrayMemory : ICpuMemory
         return true;
     }
 
+    /// <summary>When false, compares fail as on memory that cannot compare in place (the job must read instead).</summary>
+    public bool SupportsCompare { get; set; } = true;
+
+    public int Compares { get; private set; }
+
+    public bool TryCompare(ulong virtualAddress, ReadOnlySpan<byte> expected, out bool equal)
+    {
+        equal = false;
+        if (!SupportsCompare || !TryResolve(virtualAddress, expected.Length, out var offset))
+        {
+            return false;
+        }
+
+        Compares++;
+        equal = Storage.AsSpan(offset, expected.Length).SequenceEqual(expected);
+        return true;
+    }
+
     public bool CanRead(ulong address, ulong size) =>
         size != 0 && size <= int.MaxValue && TryResolve(address, (int)size, out _);
 
@@ -143,6 +161,7 @@ internal sealed class AcmReverbJob
         {
             var history = Memory.Allocate(partitions * blockSize * binBytes);
             FillSpectrum(history, partitions * blockSize, format, -1);
+            Spectra.Add((history, partitions * blockSize * 2, format));
             if (format == AcmConvolution.FormatHalf)
             {
                 Memory.MarkHalves(history, partitions * blockSize * binBytes);
@@ -189,6 +208,11 @@ internal sealed class AcmReverbJob
                 var total = sizes.Sum();
                 var spectra = Memory.Allocate(Math.Max(1, total * impulseBinBytes));
                 FillSpectrum(spectra, total, spec.Format, 0);
+                if (total > 0)
+                {
+                    Spectra.Add((spectra, total * 2, spec.Format));
+                }
+
                 if (spec.NonFinitePartition >= 0 && spec.NonFinitePartition < spec.Partitions &&
                     sizes[spec.NonFinitePartition] > 0)
                 {
@@ -295,14 +319,34 @@ internal sealed class AcmReverbJob
 
     public int BlockSize { get; }
 
-    /// <summary>Writes the next block of each input channel; a NaN or infinity now and then when asked.</summary>
-    public void NextInput(bool nonFinite = false)
+    /// <summary>Every history ring and filter channel: address, value count (two per bin) and format.</summary>
+    public List<(ulong Address, int Values, uint Format)> Spectra { get; } = [];
+
+    /// <summary>Overwrites one value of a spectrum, as a title rewriting a filter or a ring between blocks would.</summary>
+    public void Poke(int spectrum, int value, float sample)
+    {
+        var (address, values, format) = Spectra[spectrum % Spectra.Count];
+        var index = value % values;
+        if (format == AcmConvolution.FormatFloat)
+        {
+            WriteUInt32(address + (ulong)(index * 4), BitConverter.SingleToUInt32Bits(sample));
+        }
+        else
+        {
+            var half = new byte[2];
+            BinaryPrimitives.WriteHalfLittleEndian(half, (Half)sample);
+            Write(address + (ulong)(index * 2), half);
+        }
+    }
+
+    /// <summary>Writes the next block of each input channel; a NaN or infinity now and then when asked, or silence.</summary>
+    public void NextInput(bool nonFinite = false, bool silent = false)
     {
         foreach (var block in _inputBlocks)
         {
             for (var i = 0; i < BlockSize; i++)
             {
-                var sample = nonFinite && _random.Next(BlockSize * 2) == 0 ? float.NaN : NextSample();
+                var sample = silent ? 0f : nonFinite && _random.Next(BlockSize * 2) == 0 ? float.NaN : NextSample();
                 WriteUInt32(block + (ulong)(i * 4), BitConverter.SingleToUInt32Bits(sample));
             }
         }
