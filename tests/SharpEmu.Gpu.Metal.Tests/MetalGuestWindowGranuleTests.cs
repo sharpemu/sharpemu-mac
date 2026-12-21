@@ -41,11 +41,39 @@ public sealed unsafe class MetalGuestWindowGranuleTests(ITestOutputHelper output
 
     internal sealed class Backing : IGuestBackedSpace, IDisposable
     {
-        private readonly void* _block = NativeMemory.AlignedAlloc((nuint)BackingSize, 16384);
+        private readonly void* _block;
+        private readonly bool _mapped;
 
-        public Backing() => NativeMemory.Clear(_block, (nuint)BackingSize);
+        /// <param name="untouched">Fresh anonymous pages, none of them touched (the first-naming census).</param>
+        public Backing(bool untouched = false)
+        {
+            _mapped = untouched;
+            if (untouched)
+            {
+                // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON.
+                var block = Mmap(0, (nuint)BackingSize, 3, 0x0002 | 0x1000, -1, 0);
+                Assert.NotEqual(-1, block);
+                _block = (void*)block;
+                return;
+            }
 
-        public void Dispose() => NativeMemory.AlignedFree(_block);
+            _block = NativeMemory.AlignedAlloc((nuint)BackingSize, 16384);
+            NativeMemory.Clear(_block, (nuint)BackingSize);
+        }
+
+        [DllImport("libc", EntryPoint = "mmap")]
+        private static extern nint Mmap(nint address, nuint length, int protection, int flags, int fd, long offset);
+
+        [DllImport("libc", EntryPoint = "munmap")]
+        private static extern int Munmap(nint address, nuint length);
+
+        public void Dispose()
+        {
+            if (_mapped)
+                Munmap((nint)_block, (nuint)BackingSize);
+            else
+                NativeMemory.AlignedFree(_block);
+        }
 
         private static bool Contains(ulong address, ulong length) =>
             address >= GuestBase && address - GuestBase + length <= BackingSize;
@@ -97,6 +125,28 @@ public sealed unsafe class MetalGuestWindowGranuleTests(ITestOutputHelper output
     // to hand out the same buffer. A range across the edge resolved first moves the edge, and
     // its two halves resolved after it lie in the same window: a GPU write through the halves
     // is what a read through the whole range sees, in the same command buffer.
+    // The first-naming census (SHARPEMU_LOG_MEMORY's windows line) asks which bytes of a granule
+    // have no page anywhere, without faulting any in: what naming its window would make as zeros.
+    [Fact]
+    public void AGranulesUntouchedBytesAreThoseWithNoPageAndAskingTouchesNone()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new Backing(untouched: true);
+        using var memory = Memory(backing);
+        var page = (ulong)Environment.SystemPageSize;
+        Assert.Equal((GranuleBytes, GranuleBytes), memory.GranuleUntouchedBytes(0));
+        backing.TryWriteBacking(GuestBase + GranuleBytes + 3 * page, [1]);
+        backing.TryWriteBacking(GuestBase + 2 * GranuleBytes - 1, [0]);
+        Assert.Equal((GranuleBytes - 2 * page, GranuleBytes), memory.GranuleUntouchedBytes(1));
+        // Asking again found the same: the query itself made no page.
+        Assert.Equal((GranuleBytes, GranuleBytes), memory.GranuleUntouchedBytes(0));
+        Assert.Equal((GranuleBytes - 2 * page, GranuleBytes), memory.GranuleUntouchedBytes(1));
+    }
+
     [Fact]
     public void WritesAndReadsThroughDifferentResolvesInOneCommandBufferAgree()
     {

@@ -96,14 +96,21 @@ public sealed class OwnMemorySceneTests(ITestOutputHelper output) : SceneTestBas
         rig.Submit(pm4);
     }
 
-    /// <summary>A pointer into a range that was unmapped when the table was built reads zero; mapped mid-run, the next dispatch reads the bytes.</summary>
+    /// <summary>
+    /// A pointer into a range that was unmapped when the table was built reads zero; mapped mid-run, the next dispatch reads
+    /// the bytes and its stores land. The mapping lies in a granule nothing else the scene binds lies in, and the rig's reach
+    /// profile starts empty, so the granule is reached only through the dispatch's own evaluated range
+    /// (MetalRenderHost.NameDeviceAddressRangeReach): a window the command buffer did not name would read zero and drop
+    /// the stores. No lookup may report a miss.
+    /// </summary>
     [Fact]
     public void AGuestPointerIntoAMappingAddedMidRunIsReadByTheNextDispatch()
     {
         using var rig = CreateRig(ownMemory: true);
         if (rig is null) return;
         const uint threads = 128;
-        var region = rig.Memory.Origin + (8 * Mebibyte);
+        // Past the first two 32 MiB granules of the rig's block; the returned words are allocated at its start.
+        var region = rig.Memory.Origin + (64 * Mebibyte);
         var returned = rig.Memory.Allocate(threads * 4, 256);
         var data = region + 0x10000;
         // The words sit in the block before it is unmapped: a table that covered the range would read them.
@@ -128,6 +135,112 @@ public sealed class OwnMemorySceneTests(ITestOutputHelper output) : SceneTestBas
             Assert.Equal((uint)(index * 3 + 7) + 1000, loaded[index]);
             Assert.Equal((uint)(index * 3 + 7) + 1000, stored[index]);
         }
+
+        var perf = rig.Host.DescribeDeviceAddressReachCounters();
+        Output.WriteLine(perf);
+        Assert.Contains(" da_misses=0 ", perf);
+        Assert.DoesNotContain(" da_range_learned=0 ", perf);
+    }
+
+    /// <summary>
+    /// SHARPEMU_METAL_V2_DA_SKIP_UNTOUCHED: a granule in the title's reach profile that not one page of exists yet is not
+    /// named for a device-address program whose evaluated ranges do not reach it, so naming makes no zero pages there (with
+    /// the switch off the same dispatch wires the granule and faults every page of it in). A dispatch whose range then
+    /// reaches the still-untouched granule names it and reads its zeros, and its stores land.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnUntouchedReachGranuleIsNamedOnlyWhenARangeReachesIt(bool skip)
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        const uint threads = 128;
+        const ulong granule = 32 * Mebibyte;
+        // Granule 1 of the rig's block (32-64 MiB) is in the reach profile; nothing has touched it.
+        Directory.CreateDirectory(rig.Host.ReachProfileDirectory!);
+        File.WriteAllText(Path.Combine(rig.Host.ReachProfileDirectory!, "device-address-reach-v3.txt"), "granule_bits=25\n1\n");
+        rig.Host.SkipUntouchedReach = skip;
+        var (aliasBase, _) = rig.Memory.BackingAliasRange;
+        Assert.Equal(granule, AbsentBytes(aliasBase + granule, granule));
+
+        // A dispatch over granule 0 only.
+        var returned = rig.Memory.Allocate(threads * 4, 256);
+        var data = rig.Memory.Origin + (4 * Mebibyte);
+        rig.Memory.Write<uint>(data, Enumerable.Range(0, 512).Select(i => (uint)i * 3 + 7).ToArray());
+        RunGlobalLoadStore(rig, data, returned, threads);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(Enumerable.Range(0, (int)threads).Select(i => (uint)i * 3 + 7 + 1000).ToArray(), rig.Read<uint>(returned, (int)threads));
+        var perf = rig.Host.DescribeDeviceAddressReachCounters();
+        Output.WriteLine(perf);
+        if (skip)
+        {
+            Assert.Contains(" da_untouched_skipped_mb=32 ", perf);
+            Assert.Equal(granule, AbsentBytes(aliasBase + granule, granule));
+        }
+        else
+        {
+            Assert.Contains(" da_untouched_skipped_mb=0 ", perf);
+            // Naming the granule wired it: every page was made.
+            Assert.Equal(0UL, AbsentBytes(aliasBase + granule, granule));
+        }
+
+        // A dispatch whose range lies in granule 1: named, its zeros read, its stores land.
+        var inside = rig.Memory.Origin + granule + Mebibyte;
+        rig.Memory.Write<uint>(returned, Enumerable.Repeat(0xFFFFFFFFu, (int)threads).ToArray());
+        RunGlobalLoadStore(rig, inside, returned, threads);
+        Assert.Empty(rig.Fatals);
+        Assert.All(rig.Read<uint>(returned, (int)threads), value => Assert.Equal(1000u, value));
+        Assert.All(rig.Read<uint>(inside + 1024, (int)threads), value => Assert.Equal(1000u, value));
+        perf = rig.Host.DescribeDeviceAddressReachCounters();
+        Output.WriteLine(perf);
+        Assert.Contains(" da_misses=0 ", perf);
+    }
+
+    /// <summary>
+    /// SHARPEMU_METAL_V2_DA_SKIP_UNTOUCHED: a program that may store where no evaluated range says could land a store in
+    /// any reach granule, so its submission names the whole reach, untouched granules included.
+    /// </summary>
+    [Fact]
+    public void AProgramThatMayStoreOutsideItsRangesNamesTheWholeReach()
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        const uint threads = 128;
+        const ulong granule = 32 * Mebibyte;
+        Directory.CreateDirectory(rig.Host.ReachProfileDirectory!);
+        File.WriteAllText(Path.Combine(rig.Host.ReachProfileDirectory!, "device-address-reach-v3.txt"), "granule_bits=25\n1\n");
+        rig.Host.SkipUntouchedReach = true;
+        rig.Host.TreatDeviceAddressStoresAsUnboundedForTests = true;
+        var (aliasBase, _) = rig.Memory.BackingAliasRange;
+
+        var returned = rig.Memory.Allocate(threads * 4, 256);
+        var data = rig.Memory.Origin + (4 * Mebibyte);
+        rig.Memory.Write<uint>(data, Enumerable.Range(0, 512).Select(i => (uint)i * 3 + 7).ToArray());
+        RunGlobalLoadStore(rig, data, returned, threads);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(Enumerable.Range(0, (int)threads).Select(i => (uint)i * 3 + 7 + 1000).ToArray(), rig.Read<uint>(returned, (int)threads));
+        var perf = rig.Host.DescribeDeviceAddressReachCounters();
+        Output.WriteLine(perf);
+        Assert.Contains(" da_whole_reach=1 ", perf);
+        // Settled once without the granule, then again with it: the untouched granule was named after all.
+        Assert.Equal(0UL, AbsentBytes(aliasBase + granule, granule));
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "mincore")]
+    private static extern unsafe int MinCore(nint address, nuint length, byte* vector);
+
+    // Bytes of [address, address + size) with no page anywhere (neither resident nor compressed).
+    private static unsafe ulong AbsentBytes(ulong address, ulong size)
+    {
+        var page = (ulong)Environment.SystemPageSize;
+        var vector = new byte[size / page];
+        fixed (byte* bytes = vector)
+        {
+            Assert.Equal(0, MinCore((nint)address, (nuint)size, bytes));
+        }
+
+        return (ulong)vector.Count(disposition => (disposition & 0x21) == 0) * page;
     }
 
     /// <summary>A V# and a T# naming addresses inside a mapping added after the rig's first work are bound and read by the next dispatch and draw.</summary>

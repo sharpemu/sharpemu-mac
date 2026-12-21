@@ -14,8 +14,9 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// (sharpemu_resolve_device_address from resource_prelude.msl): runs are cut at granule
 /// and window edges, every entry points into its own window, a shader reads the guest bytes
 /// at addresses in each of them - also after a range moved a window edge off a granule edge -
-/// and a lookup in a window the submission did not name both performs the access and
-/// reports its granule, which the host then names.
+/// and a lookup in an entry the table flags unnamed reports its granule, which the host then
+/// names (the access itself reads the bytes here only because the probe names every window:
+/// in a command buffer that did not name the window it reads zero, OwnMemorySceneTests).
 /// </summary>
 public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper output)
 {
@@ -89,9 +90,41 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         Assert.Equal((0L, 0L), fixture.Reach.TakeCounters());
     }
 
-    // The submission reaches granules 0 and 1 and names their windows; the table flags the
-    // entries in the windows of 2 and 3. A shader that reads there still gets the guest
-    // bytes, and reports both granules, which the host adds to the reach set and the title's
+    // An evaluated range is resolved to the granules of the entries it overlaps, which the host
+    // names before the program runs: across a granule edge both, across a hole between two spans
+    // the granules on either side, and none for a range the table does not map.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AGuestRangeResolvesToTheGranulesOfTheEntriesItOverlaps(bool movedEdge)
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var fixture = new Fixture(movedEdge: movedEdge);
+        int[] Granules(ulong address, ulong size)
+        {
+            var granules = new MetalWindowSet();
+            fixture.Table.AddGranulesOverlapping(address, size, granules);
+            return granules.ToArray();
+        }
+
+        Assert.Equal([0], Granules(GuestBase + 0x0F0000, 0x10));
+        Assert.Equal([0, 1], Granules(GuestBase + 0x0FFFF0, 0x20));
+        Assert.Equal([1], Granules(GuestBase + 0x108000, 0x4));
+        Assert.Equal([2, 3], Granules(GuestBase + 0x2E0000, 0x100000));
+        Assert.Equal([0, 1, 2, 3], Granules(GuestBase, 0x400000));
+        Assert.Empty(Granules(GuestBase + 0x2F0000, 0x10000));
+        Assert.Empty(Granules(GuestBase, 0x10));
+        Assert.Empty(Granules(GuestBase + 0x3C0000, 0x1000));
+        Assert.Empty(Granules(GuestBase + 0x0F0000, 0));
+    }
+
+    // The submission reaches granules 0 and 1; the table flags the entries in the windows of
+    // 2 and 3. The probe names every window, so the shader reads the guest bytes there and
+    // reports both granules, which the host adds to the reach set and the title's
     // profile: the next table flags nothing and the next run reports no miss.
     [Fact]
     public void AMissInAnUnnamedGranuleNamesItFromTheNextSubmission()

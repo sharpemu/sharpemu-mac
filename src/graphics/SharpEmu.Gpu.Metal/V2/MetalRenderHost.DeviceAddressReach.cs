@@ -19,21 +19,65 @@ namespace SharpEmu.Gpu.Metal.V2;
 // to reach, kept per title next to the shader cache. Every table entry in a window outside
 // that set carries its granule in its page count's upper half; a lookup that lands in one
 // reports the granule in a feedback bitmap, and the host names the windows holding that
-// granule from the next submission on and adds it to the title's profile. The access itself
-// still goes through: the window's pages stay mapped for the life of the buffer (a window a
-// cut replaced is kept until the submission that replaced it completes), so performing it
-// keeps the result the guest expects, where a deterministic zero would return wrong data on
-// every first touch. With 1 GiB windows a cold Demon's Souls run missed only while it learned
-// (none after ~280 s); the learning is now per granule (32 MiB by default), so a reach that
-// touches a few pages of a gigabyte no longer names the whole gigabyte. The profile is kept
+// granule from the next submission on and adds it to the title's profile.
+//
+// Such a lookup does NOT read the guest's bytes: a window the command buffer did not name is
+// not resident, so its loads read zero and its stores are dropped (measured: a pointer into a
+// mapping added mid-run, OwnMemorySceneTests). So no access may depend on learning from a
+// miss. Every range the shader compiler evaluated for the program (its planned handles, the
+// base and the extent it reaches, BindDeviceAddressRanges) is resolved to the granules it
+// spans as the program is bound, before the argument buffer takes the table: a granule not
+// yet reached is learned there and named by this submission, the table rewritten with it
+// named (NameDeviceAddressRangeReach). What is left to the miss feedback is a handle nothing
+// evaluated (da_unplanned counts the bindings with one); a miss there is a wrong read, and
+// SHARPEMU_METAL_V2_DA_REACH=0 is what names everything for such a title.
+// SHARPEMU_METAL_V2_DA_RANGE_REACH=0 turns the range naming off (misses then read zero
+// until learned, as before). The learning is per granule (32 MiB by default), so a reach that
+// touches a few pages of a gigabyte does not name the whole gigabyte. The profile is kept
 // in granules rather than windows because windows move. Misses are counted in the PERF line
-// (da_misses). SHARPEMU_METAL_V2_DA_REACH=0 names every window the table spans instead.
+// (da_misses), granules named from ranges in da_range_learned. SHARPEMU_METAL_V2_DA_REACH=0
+// names every window the table spans instead.
 internal sealed partial class MetalRenderHost
 {
     private static readonly bool DeviceAddressReachEnabled =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_REACH") != "0";
 
+    private static readonly bool DeviceAddressRangeReachEnabled =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_RANGE_REACH") != "0";
+
+    // SHARPEMU_METAL_V2_DA_SKIP_UNTOUCHED=1 (off by default until a game run shows it): a reach
+    // granule not one page of which exists yet (never touched by anyone: mincore through the host's
+    // alias, which sees the backing object's pages through every mapping) is not named for this
+    // submission unless an evaluated range of a program bound in it reaches the granule or a
+    // program may store where no evaluated range says. Naming wires every page of a window, so a
+    // never-touched granule named for reach alone is made of zero pages the guest then carries
+    // (phase-2 census: 3.5-3.7 GB of the 6.4 GB of granules Demon's Souls named were untouched at
+    // their first naming). Loads through the unnamed granule read zero, which is its content; a
+    // store could only be lost through a range nothing evaluated, and such a program names the
+    // whole reach again (NameWholeDeviceAddressReach).
+    internal static bool SkipUntouchedReachDefault { get; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_SKIP_UNTOUCHED") == "1";
+
+    internal bool SkipUntouchedReach { get; set; } = SkipUntouchedReachDefault;
+
+    /// <summary>Tests: every device-address program is taken for one that may store where no evaluated range says.</summary>
+    internal bool TreatDeviceAddressStoresAsUnboundedForTests { get; set; }
+
     private MetalDeviceAddressReach? _reach;
+    private readonly MetalWindowSet _rangeGranules = new();
+    private long _deviceAddressUnplanned;
+
+    // SHARPEMU_METAL_V2_DA_SKIP_UNTOUCHED: granules this submission's evaluated ranges reached (always
+    // named), whether a program of it may store outside them (then nothing is skipped), granules seen
+    // with a page (never asked again), and the skipped bytes and whole-reach submissions of the PERF line.
+    private readonly MetalWindowSet _rangeForced = new();
+    private ulong _rangeForcedSerial = ulong.MaxValue;
+    private bool _wholeReachThisSubmission;
+    private readonly MetalWindowSet _touchedGranules = new();
+    private readonly List<int> _untouchedScratch = new();
+    private readonly MetalWindowSet _skippedThisSubmission = new();
+    private long _untouchedSkippedBytes;
+    private long _wholeReachSubmissions;
 
     // The granules an encoder running a device-address program reaches this submission: the
     // table's granules, narrowed to the reach set when it is on; and the windows it names,
@@ -51,9 +95,12 @@ internal sealed partial class MetalRenderHost
             MetalShaderPrewarm.SanitizeTitleId(VideoOutBackendServices.GetApplicationTitleId()),
             "metal-v2");
 
+    /// <summary>Where the reach profile is kept; null: the title's directory (tests give each host its own).</summary>
+    internal string? ReachProfileDirectory { get; set; }
+
     private MetalDeviceAddressReach OpenReach()
     {
-        var profile = MetalDeviceAddressReachProfile.Open(TitleProfileDirectory(), _guestMemory.GranuleBytes);
+        var profile = MetalDeviceAddressReachProfile.Open(ReachProfileDirectory ?? TitleProfileDirectory(), _guestMemory.GranuleBytes);
         var reach = new MetalDeviceAddressReach(_guestMemory, profile);
         if (profile is not null)
         {
@@ -81,6 +128,7 @@ internal sealed partial class MetalRenderHost
         {
             Reach.TakeFeedback();
             _deviceAddressNamed.SetIntersection(table.Granules, Reach.Reached);
+            SkipUntouchedReachGranules();
             _deviceAddressNamedWindows.Clear();
             table.AddWindowsOfGranules(_deviceAddressNamed, _deviceAddressNamedWindows);
         }
@@ -95,15 +143,151 @@ internal sealed partial class MetalRenderHost
             ResolveDeviceAddressBuffers();
     }
 
+    /// <summary>
+    /// Names, for this submission, the granules an evaluated device-address range of a program
+    /// being bound spans, so that its accesses read the guest's bytes rather than a window the
+    /// command buffer left unnamed (zeros). A granule not yet reached is learned (and persisted);
+    /// if the submission's table was already written, it is written again with that granule named
+    /// and the windows holding it pinned and named. Called before the argument buffer takes the
+    /// table address, so the program reads a table whose flags agree with what is resident.
+    /// </summary>
+    private void NameDeviceAddressRangeReach(ulong address, ulong size)
+    {
+        if (!DeviceAddressReachEnabled || !DeviceAddressRangeReachEnabled || size == 0)
+        {
+            return;
+        }
+
+        // The table as of this submission: a range in a mapping added since the last one is found.
+        UploadDeviceAddressTable();
+        _rangeGranules.Clear();
+        _deviceAddressTableBuilder.AddGranulesOverlapping(address, size, _rangeGranules);
+        if (_rangeGranules.IsEmpty || _rangeGranules.IsSubsetOf(_deviceAddressNamed))
+        {
+            return;
+        }
+
+        if (SkipUntouchedReach)
+        {
+            // Reached granules skipped as untouched are named once a range of this submission reaches them.
+            RangeForcedThisSubmission().UnionWith(_rangeGranules);
+        }
+
+        Reach.LearnBeforeAccess(_rangeGranules);
+        // Settle the reach again for this submission: BeginDeviceAddressReach names the windows of
+        // the granules just learned, pins them and rebuilds the window list; a fresh table carries the flags.
+        _deviceAddressTableSerial = 0;
+        UploadDeviceAddressTable();
+    }
+
+    private MetalWindowSet RangeForcedThisSubmission()
+    {
+        if (_rangeForcedSerial != _submissionSerial)
+        {
+            _rangeForced.Clear();
+            _skippedThisSubmission.Clear();
+            _wholeReachThisSubmission = false;
+            _rangeForcedSerial = _submissionSerial;
+        }
+
+        return _rangeForced;
+    }
+
+    // Takes out of _deviceAddressNamed the reach granules no page of which exists, unless this
+    // submission's ranges reached them or it names the whole reach.
+    private void SkipUntouchedReachGranules()
+    {
+        if (!SkipUntouchedReach || !DeviceAddressRangeReachEnabled)
+        {
+            return;
+        }
+
+        var forced = RangeForcedThisSubmission();
+        if (_wholeReachThisSubmission)
+        {
+            return;
+        }
+
+        _untouchedScratch.Clear();
+        foreach (var granule in _deviceAddressNamed)
+        {
+            if (_touchedGranules.Contains(granule) || forced.Contains(granule))
+            {
+                continue;
+            }
+
+            var (untouched, total) = _guestMemory.GranuleUntouchedBytes(granule);
+            if (total != 0 && untouched == total)
+            {
+                _untouchedScratch.Add(granule);
+            }
+            else
+            {
+                // A granule with a page keeps it until it is released: it is not asked about again.
+                _touchedGranules.Add(granule);
+            }
+        }
+
+        foreach (var granule in _untouchedScratch)
+        {
+            _deviceAddressNamed.Remove(granule);
+            if (_skippedThisSubmission.Add(granule))
+            {
+                // Counted once per submission, however often its reach is settled.
+                _untouchedSkippedBytes += (long)_guestMemory.GranuleBacking(granule).Size;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A program bound in this submission may store where no evaluated range says: no reach
+    /// granule is skipped as untouched for the rest of it, and if one was, the reach is settled
+    /// again (named, pinned, table rewritten) before the program's argument buffer takes the table.
+    /// </summary>
+    private void NameWholeDeviceAddressReach()
+    {
+        if (!SkipUntouchedReach || !DeviceAddressReachEnabled || !DeviceAddressRangeReachEnabled)
+        {
+            return;
+        }
+
+        UploadDeviceAddressTable();
+        RangeForcedThisSubmission();
+        if (_wholeReachThisSubmission)
+        {
+            return;
+        }
+
+        _wholeReachThisSubmission = true;
+        _wholeReachSubmissions++;
+        _deviceAddressTableSerial = 0;
+        UploadDeviceAddressTable();
+    }
+
+    /// <summary>Notes a device-address program bound with a handle nothing evaluated: its reach is the miss feedback's alone.</summary>
+    private void NoteUnplannedDeviceAddressReach() => _deviceAddressUnplanned++;
+
     /// <summary>The windows an encoder that runs a device-address program names.</summary>
     private MetalWindowSet DeviceAddressNamedWindows() => _deviceAddressNamedWindows;
+
+    /// <summary>The reach counters of the PERF line, with the feedback landed so far taken first (tests).</summary>
+    internal string DescribeDeviceAddressReachCounters()
+    {
+        _reach?.TakeFeedback();
+        return TakeDeviceAddressReachCounters();
+    }
 
     private string TakeDeviceAddressReachCounters()
     {
         var (misses, learned) = _reach?.TakeCounters() ?? (0, 0);
+        var rangeLearned = _reach?.TakeRangeLearned() ?? 0;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $" da_misses={misses} da_learned={learned} da_named={_deviceAddressNamedWindows.Count} " +
+            $" da_misses={misses} da_learned={learned} da_range_learned={rangeLearned} " +
+            $"da_unplanned={Interlocked.Exchange(ref _deviceAddressUnplanned, 0)} da_named={_deviceAddressNamedWindows.Count} " +
+            $"da_untouched_skipped_mb={Interlocked.Exchange(ref _untouchedSkippedBytes, 0) >> 20} " +
+            $"da_whole_reach={Interlocked.Exchange(ref _wholeReachSubmissions, 0)} " +
+            $"da_miss_reached={_reach?.TakeReachedMissGranules() ?? 0} " +
             $"da_named_mb={_guestMemory.WindowSetBytes(_deviceAddressNamedWindows) >> 20} " +
             $"da_buffer_builds={Interlocked.Exchange(ref _deviceAddressBufferBuilds, 0)} " +
             $"da_buffer_reuses={Interlocked.Exchange(ref _deviceAddressBufferReuses, 0)} " +
@@ -218,6 +402,13 @@ internal sealed class MetalDeviceAddressReach
                     added++;
                     _learnedGranules.Add((ulong)granule);
                 }
+                else
+                {
+                    // Already reached: a submission recorded before the granule was learned, or, with
+                    // SHARPEMU_METAL_V2_DA_SKIP_UNTOUCHED, a granule left unnamed as untouched (whose loads
+                    // read zero, its content).
+                    _reachedMissGranules++;
+                }
             }
         }
 
@@ -231,8 +422,44 @@ internal sealed class MetalDeviceAddressReach
         return added;
     }
 
+    private long _reachedMissGranules;
+
+    /// <summary>Granules a miss reported that were already reached, since the last take (see TakeFeedback).</summary>
+    public long TakeReachedMissGranules() => Interlocked.Exchange(ref _reachedMissGranules, 0);
+
     public (long Misses, long Learned) TakeCounters() =>
         (Interlocked.Exchange(ref _misses, 0), Interlocked.Exchange(ref _learned, 0));
+
+    /// <summary>
+    /// Adds the granules of <paramref name="granules"/> not yet reached, as an evaluated range
+    /// names them before any access: they are named from the caller's submission on and
+    /// persisted like a learned miss. Returns how many it added.
+    /// </summary>
+    public int LearnBeforeAccess(MetalWindowSet granules)
+    {
+        foreach (var granule in granules)
+        {
+            if (granule < _memory.GranuleCount && Reached.Add(granule))
+            {
+                _learnedGranules.Add((ulong)granule);
+            }
+        }
+
+        var added = _learnedGranules.Count;
+        if (added != 0)
+        {
+            Interlocked.Add(ref _rangeLearned, added);
+            _profile?.Learn(_learnedGranules);
+            _learnedGranules.Clear();
+        }
+
+        return added;
+    }
+
+    private long _rangeLearned;
+
+    /// <summary>Granules an evaluated range named before its access since the last take.</summary>
+    public long TakeRangeLearned() => Interlocked.Exchange(ref _rangeLearned, 0);
 
     /// <summary>
     /// Takes the trap hits submissions reported: how many accesses reached a trap entry, and

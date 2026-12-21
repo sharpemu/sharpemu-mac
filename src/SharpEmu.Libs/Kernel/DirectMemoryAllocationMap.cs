@@ -125,6 +125,22 @@ internal sealed class DirectMemoryAllocationMap
         return false;
     }
 
+    /// <summary>Every allocation, in address order.</summary>
+    public List<Allocation> SnapshotAllocations()
+    {
+        var allocations = new List<Allocation>();
+        ulong cursor = 0;
+        while (cursor < _capacity)
+        {
+            var allocation = _allocations.FindAtOrAbove(cursor);
+            if (allocation.Length == 0)
+                break;
+            allocations.Add(allocation);
+            cursor = allocation.Start + allocation.Length;
+        }
+        return allocations;
+    }
+
     public void SetMemoryType(ulong allocationStart, int memoryType)
     {
         var allocation = _allocations.FindAtOrBelow(allocationStart);

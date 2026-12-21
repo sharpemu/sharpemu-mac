@@ -30,6 +30,12 @@ internal sealed class FlexibleBackingPool
     }
 
     public ulong Capacity => _size;
+
+    /// <summary>Where the pool lies in the backing.</summary>
+    public ulong Offset => _offset;
+
+    /// <summary>The free runs, in backing order.</summary>
+    public List<(ulong Offset, ulong Size)> SnapshotFree() => _free.Select(pair => (pair.Key, pair.Value)).ToList();
     public ulong Used { get; private set; }
     public ulong Available => _size - Used;
 
