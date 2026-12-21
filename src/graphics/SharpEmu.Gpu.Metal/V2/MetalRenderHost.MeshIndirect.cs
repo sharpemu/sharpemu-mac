@@ -441,14 +441,8 @@ internal sealed partial class MetalRenderHost
             _boundRenderState = state;
         }
 
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, slot.Buffer, (nuint)slot.Offset, Gen5MslRectangleList.DrawInfoBufferIndex);
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, _guestMemory.NullBuffer, 0, Gen5MslRectangleList.IndexBufferIndex);
-        _encodeVerify?.NoteBuffer(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.DrawInfoBufferIndex, slot.Buffer, slot.Offset);
-        _encodeVerify?.NoteBuffer(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.IndexBufferIndex, _guestMemory.NullBuffer, 0);
-        _boundVertexBuffers[Gen5MslRectangleList.IndexBufferIndex - VertexBufferSlotBase] = -1;
-        _boundVertexBuffers[Gen5MslRectangleList.DrawInfoBufferIndex - VertexBufferSlotBase] = -1;
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, slot.Buffer, slot.Offset, Gen5MslRectangleList.DrawInfoBufferIndex);
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, _guestMemory.NullBuffer, 0, Gen5MslRectangleList.IndexBufferIndex);
         var factors = _guestMemory.Allocate(6 * sizeof(ushort), 256, out var factorBytes);
         System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(factorBytes).Fill(0x3C00);
         MetalNative.SendSetBuffer(_renderEncoder, SelSetTessellationFactorBuffer, factors.Buffer, (nuint)factors.Offset, 0);
@@ -469,22 +463,18 @@ internal sealed partial class MetalRenderHost
     private void DrawMeshIndirect(MetalPipelineEntry entry, Gen5MslMeshInfo mesh, BufferBinding arguments, bool indexed)
     {
         var slot = TakeLaunchForDraw(entry, arguments, "mesh draw");
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetMeshBuffer, slot.Buffer, (nuint)slot.Offset, (nuint)mesh.DrawInfoBufferIndex);
+        SendRenderBuffer(MetalGraphicsBindingStage.Mesh, slot.Buffer, slot.Offset, mesh.DrawInfoBufferIndex);
         var indexBuffer = indexed && _indexBuffer != 0 ? _indexBuffer : _guestMemory.NullBuffer;
         var indexOffset = indexed && _indexBuffer != 0 ? _indexOffset : 0;
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetMeshBuffer, indexBuffer, (nuint)indexOffset, (nuint)mesh.IndexBufferIndex);
+        SendRenderBuffer(MetalGraphicsBindingStage.Mesh, indexBuffer, indexOffset, mesh.IndexBufferIndex);
         if (!mesh.HasGeometryHalf)
         {
-            MetalNative.SendSetBuffer(
-                _renderEncoder, SelSetMeshBuffer, _guestMemory.NullBuffer, 0, Gen5MslMeshInfo.MeshletBufferIndex);
+            SendRenderBuffer(MetalGraphicsBindingStage.Mesh, _guestMemory.NullBuffer, 0, Gen5MslMeshInfo.MeshletBufferIndex);
         }
 
         if (mesh.DeviceLds)
         {
-            MetalNative.SendSetBuffer(
-                _renderEncoder, SelSetMeshBuffer, _guestMemory.MeshLdsPool, 0, Gen5MslMeshInfo.LdsPoolBufferIndex);
+            SendRenderBuffer(MetalGraphicsBindingStage.Mesh, _guestMemory.MeshLdsPool, 0, Gen5MslMeshInfo.LdsPoolBufferIndex);
         }
 
         var passes = FacePassCount(entry);

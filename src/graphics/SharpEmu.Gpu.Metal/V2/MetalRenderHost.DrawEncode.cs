@@ -65,7 +65,7 @@ internal sealed partial class MetalRenderHost
             $"raster_sent={_rasterStateSends} raster_skipped={_rasterStateSkipped} " +
             $"ds_memo={_depthStencilMemoHits}/{_depthStencilMemoMisses} union_memo={_unionJoinMemoHits}/{_unionJoinMemoMisses}" +
             (_encodeVerify is { } verify ? $" verify_checks={verify.Checks}" : "") +
-            $"] mesh_early=(early={early},mispredicted={mispredicted},late={late})";
+            $"] mesh_early=(early={early},mispredicted={mispredicted},late={late},empty={SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TakeEarlyMeshEmptyDraws()})";
     }
 
     private const int RasterCull = 0;
@@ -99,13 +99,6 @@ internal sealed partial class MetalRenderHost
         _encodeVerify?.NoteRaster(which, value);
         _rasterStateSends++;
     }
-
-    private static nint OffsetSelectorOf(MetalGraphicsBindingStage stage) => stage switch
-    {
-        MetalGraphicsBindingStage.Vertex => SelSetVertexBufferOffset,
-        MetalGraphicsBindingStage.Mesh => SelSetMeshBufferOffset,
-        _ => SelSetFragmentBufferOffset,
-    };
 
     // The depth/stencil state of the previous lookup and everything MixDepthStencilKey reads for it: the pipeline entry
     // (its depth/stencil presence, static parameters and vertex hash never change once built) and the dynamic fields.

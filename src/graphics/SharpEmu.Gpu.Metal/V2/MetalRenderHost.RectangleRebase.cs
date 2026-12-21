@@ -158,27 +158,17 @@ internal sealed partial class MetalRenderHost
         var rebase = RectangleRebasePipeline();
         MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, rebase);
         _boundRenderState = rebase;
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, (nint)arguments.Handle, (nuint)arguments.Offset, RebaseRecordSlot);
-        MetalNative.SendSetBuffer(_renderEncoder, SelSetVertexBuffer, _indexBuffer, (nuint)_indexOffset, RebaseIndexSlot);
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, controlPoints.Buffer, (nuint)controlPoints.Offset, RebaseControlPointSlot);
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, patchArguments.Buffer, (nuint)patchArguments.Offset, RebaseArgumentsSlot);
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, (nint)arguments.Handle, arguments.Offset, RebaseRecordSlot);
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, _indexBuffer, _indexOffset, RebaseIndexSlot);
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, controlPoints.Buffer, controlPoints.Offset, RebaseControlPointSlot);
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, patchArguments.Buffer, patchArguments.Offset, RebaseArgumentsSlot);
         Span<uint> block = [limit, _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u];
         unsafe
         {
             fixed (uint* words = block)
             {
-                MetalV2Native.SendSetBytes(_renderEncoder, SelSetVertexBytes, (nint)words, (nuint)(block.Length * sizeof(uint)), RebaseBlockSlot);
+                SendRenderBytes(MetalGraphicsBindingStage.Vertex, (nint)words, (nuint)(block.Length * sizeof(uint)), RebaseBlockSlot);
             }
-        }
-
-        for (var slot = RectangleRebaseFirstSlot; slot <= RebaseBlockSlot; slot++)
-        {
-            _boundVertexBuffers[slot - VertexBufferSlotBase] = -1;
-            // The rebase's own binds: none of them is a buffer a guest draw binds at that slot.
-            _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, slot);
         }
 
         MetalV2Native.SendDrawIndirect(
@@ -191,21 +181,9 @@ internal sealed partial class MetalRenderHost
         var state = RectangleState(entry, 2);
         MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, state);
         _boundRenderState = state;
-        MetalNative.SendSetBuffer(
-            _renderEncoder,
-            SelSetVertexBuffer,
-            patchArguments.Buffer,
-            (nuint)patchArguments.Offset + (RebaseRectDrawWord * 4u),
-            Gen5MslRectangleList.DrawInfoBufferIndex);
-
-        MetalNative.SendSetBuffer(
-            _renderEncoder,
-            SelSetVertexBuffer,
-            controlPoints.Buffer,
-            (nuint)controlPoints.Offset,
-            Gen5MslRectangleList.IndexBufferIndex);
-        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.DrawInfoBufferIndex);
-        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.IndexBufferIndex);
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, patchArguments.Buffer,
+            patchArguments.Offset + (RebaseRectDrawWord * 4u), Gen5MslRectangleList.DrawInfoBufferIndex);
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, controlPoints.Buffer, controlPoints.Offset, Gen5MslRectangleList.IndexBufferIndex);
         var factors = _guestMemory.Allocate(6 * sizeof(ushort), 256, out var factorBytes);
         System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(factorBytes).Fill(0x3C00);
         MetalNative.SendSetBuffer(_renderEncoder, SelSetTessellationFactorBuffer, factors.Buffer, (nuint)factors.Offset, 0);

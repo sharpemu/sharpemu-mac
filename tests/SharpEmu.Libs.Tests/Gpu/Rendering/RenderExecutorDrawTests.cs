@@ -595,6 +595,54 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Contains(_host.Calls, c => c.StartsWith("draw_indexed_indirect", StringComparison.Ordinal));
     }
 
+    // An indirect draw of a learned mesh program whose counts say there is nothing to draw: the host sees the same calls
+    // with the early read on as off (the half-way path acquires the draw's targets, which applies a pending fast clear
+    // and makes the image, before it records the draw skipped), apart from the early question itself and the count of
+    // CPU reads of the counts.
+    [Theory]
+    [InlineData(0u, 1u)]
+    [InlineData(6u, 0u)]
+    public void AnEmptyDrawOfALearnedMeshProgramDoesWhatItDoesWithTheEarlyReadOff(uint indexCount, uint instanceCount)
+    {
+        string[] Run(bool early)
+        {
+            var saved = RenderExecutor.EarlyMeshIndirectCounts;
+            RenderExecutor.EarlyMeshIndirectCounts = early;
+            try
+            {
+                var host = new RecordingRenderHost { IndirectDrawArgumentsTaken = false, MeshIndirectDrawArgumentsTaken = false };
+                var executor = new RenderExecutor(host, _pipelines) { Prefetch = new InputsCheckingPrefetch(host) };
+                var bytes = new byte[5 * 4];
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes, 6);
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), 2);
+                host.WriteGuest(IndirectArguments, bytes);
+                _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+                var banks = Banks();
+                var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+                executor.DrawIndexed(7, banks, arguments);
+                Assert.Equal(early, executor.HasLearnedMeshIndirectProgram(banks.Shader.Vertex.ExportAddress));
+
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes, indexCount);
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), instanceCount);
+                host.WriteGuest(IndirectArguments, bytes);
+                host.Calls.Clear();
+                executor.DrawIndexed(8, banks, arguments);
+                // The early question and the CPU-read notes (a counter: the early path reads the counts once more) aside.
+                return host.Calls.Where(c => !c.StartsWith("takes_mesh_indirect", StringComparison.Ordinal) &&
+                    !c.StartsWith("indirect_cpu", StringComparison.Ordinal)).ToArray();
+            }
+            finally
+            {
+                RenderExecutor.EarlyMeshIndirectCounts = saved;
+            }
+        }
+
+        var off = Run(early: false);
+        var on = Run(early: true);
+        Assert.DoesNotContain(off, c => c.StartsWith("draw_indexed", StringComparison.Ordinal));
+        Assert.Equal(off, on);
+    }
+
     // SHARPEMU_MESH_INDIRECT_EARLY=0: nothing is learned and every such draw takes the half-way path, as before.
     [Fact]
     public void WithTheEarlyMeshSwitchOffEveryDrawTakesTheHalfWayPath()

@@ -1861,19 +1861,12 @@ internal sealed partial class MetalRenderHost
             if (BufferOffsetRebind && buffer != 0 && _boundVertexBuffers[index] == buffer)
             {
                 // The slot holds this buffer (every other writer of a vertex-buffer slot forgets it): only the offset moves.
-                MetalV2Native.SendSetBufferOffset(_renderEncoder, SelSetVertexBufferOffset, (nuint)offset, (nuint)(VertexBufferSlotBase + index));
-                _encodeVerify?.NoteOffset(MetalGraphicsBindingStage.Vertex, VertexBufferSlotBase + index, offset);
+                SendRenderBufferOffset(MetalGraphicsBindingStage.Vertex, offset, VertexBufferSlotBase + index);
                 _vertexBufferOffsetRebinds++;
             }
             else
             {
-                MetalNative.SendSetBuffer(
-                    _renderEncoder,
-                    SelSetVertexBuffer,
-                    buffer,
-                    (nuint)offset,
-                    (nuint)(VertexBufferSlotBase + index));
-                _encodeVerify?.NoteBuffer(MetalGraphicsBindingStage.Vertex, VertexBufferSlotBase + index, buffer, offset);
+                SendRenderBuffer(MetalGraphicsBindingStage.Vertex, buffer, offset, VertexBufferSlotBase + index);
             }
 
             _boundVertexBuffers[index] = buffer;
@@ -2592,9 +2585,7 @@ internal sealed partial class MetalRenderHost
                     $"offset={_vertexOffsets[binding]} stride={strides[binding]} base={vertexBase}.");
             }
 
-            MetalNative.SendSetBuffer(
-                _renderEncoder, SelSetVertexBuffer, _vertexBuffers[binding], (nuint)offset, (nuint)(VertexBufferSlotBase + binding));
-            _encodeVerify?.NoteBuffer(MetalGraphicsBindingStage.Vertex, VertexBufferSlotBase + binding, _vertexBuffers[binding], (ulong)offset);
+            SendRenderBuffer(MetalGraphicsBindingStage.Vertex, _vertexBuffers[binding], (ulong)offset, VertexBufferSlotBase + binding);
             _boundVertexBuffers[binding] = _vertexBuffers[binding];
             _boundVertexOffsets[binding] = (ulong)offset;
         }
@@ -2610,28 +2601,16 @@ internal sealed partial class MetalRenderHost
         {
             fixed (uint* words = block)
             {
-                MetalV2Native.SendSetBytes(
-                    _renderEncoder,
-                    SelSetVertexBytes,
-                    (nint)words,
-                    Gen5MslRectangleList.DrawInfoByteSize,
+                SendRenderBytes(MetalGraphicsBindingStage.Vertex, (nint)words, Gen5MslRectangleList.DrawInfoByteSize,
                     Gen5MslRectangleList.DrawInfoBufferIndex);
             }
         }
 
         // The index slot is read as a dword stream and must be bound even for an
         // automatic draw; the null buffer serves when the draw has no index buffer.
-        MetalNative.SendSetBuffer(
-            _renderEncoder,
-            SelSetVertexBuffer,
-            indexed ? _indexBuffer : _guestMemory.NullBuffer,
-            indexed ? (nuint)_indexOffset : 0,
-            Gen5MslRectangleList.IndexBufferIndex);
-        // Both slots are vertex-buffer slots another pipeline may use; forget them.
-        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.DrawInfoBufferIndex);
-        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.IndexBufferIndex);
-        _boundVertexBuffers[Gen5MslRectangleList.IndexBufferIndex - VertexBufferSlotBase] = -1;
-        _boundVertexBuffers[Gen5MslRectangleList.DrawInfoBufferIndex - VertexBufferSlotBase] = -1;
+        // Both slots are vertex-buffer slots another pipeline may use: the sends forget them.
+        SendRenderBuffer(MetalGraphicsBindingStage.Vertex, indexed ? _indexBuffer : _guestMemory.NullBuffer,
+            indexed ? _indexOffset : 0, Gen5MslRectangleList.IndexBufferIndex);
 
         // MTLQuadTessellationFactorsHalf: four edge and two inside factors, all 1.0.
         var factors = _guestMemory.Allocate(6 * sizeof(ushort), 256, out var factorBytes);
@@ -2719,29 +2698,22 @@ internal sealed partial class MetalRenderHost
             words[18] = meshlets.PrimitiveBase;
         }
 
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetMeshBuffer, drawInfo.Buffer, (nuint)drawInfo.Offset, (nuint)mesh.DrawInfoBufferIndex);
+        SendRenderBuffer(MetalGraphicsBindingStage.Mesh, drawInfo.Buffer, drawInfo.Offset, mesh.DrawInfoBufferIndex);
         // The index slot is read as a dword stream and must be bound even for an
         // automatic draw; the null buffer serves when the draw has no index buffer.
         var indexBuffer = indexed && _indexBuffer != 0 ? _indexBuffer : _guestMemory.NullBuffer;
         var indexOffset = indexed && _indexBuffer != 0 ? _indexOffset : 0;
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetMeshBuffer, indexBuffer, (nuint)indexOffset, (nuint)mesh.IndexBufferIndex);
+        SendRenderBuffer(MetalGraphicsBindingStage.Mesh, indexBuffer, indexOffset, mesh.IndexBufferIndex);
         if (!mesh.HasGeometryHalf)
         {
             // Always bound, like the index slot: the null buffer when no meshlets are used.
-            MetalNative.SendSetBuffer(
-                _renderEncoder,
-                SelSetMeshBuffer,
-                useMeshlets ? meshlets.Buffer : _guestMemory.NullBuffer,
-                0,
+            SendRenderBuffer(MetalGraphicsBindingStage.Mesh, useMeshlets ? meshlets.Buffer : _guestMemory.NullBuffer, 0,
                 Gen5MslMeshInfo.MeshletBufferIndex);
         }
 
         if (mesh.DeviceLds)
         {
-            MetalNative.SendSetBuffer(
-                _renderEncoder, SelSetMeshBuffer, _guestMemory.MeshLdsPool, 0, Gen5MslMeshInfo.LdsPoolBufferIndex);
+            SendRenderBuffer(MetalGraphicsBindingStage.Mesh, _guestMemory.MeshLdsPool, 0, Gen5MslMeshInfo.LdsPoolBufferIndex);
         }
 
         if (PassProfileEnabled)

@@ -161,11 +161,8 @@ internal sealed partial class MetalRenderHost
         // zero, so its patches were culled in most frames and its wind flashed in and out. The domain needs only its
         // patch's place among the batch's (the hull, which reads the guest's instances, has the first instance itself).
         var launch = stackalloc uint[2] { patchCount, 0 };
-        MetalV2Native.SendSetBytes(
-            _renderEncoder, SelSetVertexBytes, (nint)launch, 2 * sizeof(uint), Gen5TessellationLaunch.DomainLaunchBufferIndex);
-        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5TessellationLaunch.DomainLaunchBufferIndex);
-        // A vertex-buffer slot another pipeline may use; forget it.
-        _boundVertexBuffers[Gen5TessellationLaunch.DomainLaunchBufferIndex - VertexBufferSlotBase] = -1;
+        // A vertex-buffer slot another pipeline may use: the send forgets it.
+        SendRenderBytes(MetalGraphicsBindingStage.Vertex, (nint)launch, 2 * sizeof(uint), Gen5TessellationLaunch.DomainLaunchBufferIndex);
         var passes = FacePassCount(entry);
         for (var pass = 0; pass < passes; pass++)
         {

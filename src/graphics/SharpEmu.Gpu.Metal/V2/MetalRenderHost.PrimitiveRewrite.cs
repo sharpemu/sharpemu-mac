@@ -164,11 +164,9 @@ internal sealed partial class MetalRenderHost
         block[1] = state.PointSizeMin;
         block[2] = state.PointSizeMax;
         block[3] = 0f;
-        MetalV2Native.SendSetBytes(_renderEncoder, SelSetVertexBytes, (nint)block, Gen5MslPointSize.PointStateByteSize,
+        // A vertex-buffer slot another pipeline may use (a point pipeline binds at most 28 buffers): the send forgets it.
+        SendRenderBytes(MetalGraphicsBindingStage.Vertex, (nint)block, Gen5MslPointSize.PointStateByteSize,
             Gen5MslPointSize.PointStateBufferIndex);
-        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslPointSize.PointStateBufferIndex);
-        // A vertex-buffer slot another pipeline may use (a point pipeline binds at most 28 buffers); forget it.
-        _boundVertexBuffers[Gen5MslPointSize.PointStateBufferIndex - VertexBufferSlotBase] = -1;
     }
 
     private bool RewritesDraw(MetalPipelineEntry entry) =>

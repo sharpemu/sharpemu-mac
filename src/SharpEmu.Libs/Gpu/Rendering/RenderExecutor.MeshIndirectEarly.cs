@@ -35,11 +35,15 @@ public sealed partial class RenderExecutor
     private static long _earlyMeshDraws;
     private static long _earlyMeshMispredicted;
     private static long _lateMeshDraws;
+    private static long _earlyMeshEmpty;
 
     /// <summary>Indirect mesh draws read early, learned programs that were not mesh pipelines, and those still read half-way.</summary>
     public static (long Early, long Mispredicted, long Late) TakeEarlyMeshIndirectCounters() =>
         (Interlocked.Exchange(ref _earlyMeshDraws, 0), Interlocked.Exchange(ref _earlyMeshMispredicted, 0),
             Interlocked.Exchange(ref _lateMeshDraws, 0));
+
+    /// <summary>Early reads that found nothing to draw and sent the draw the half-way path.</summary>
+    public static long TakeEarlyMeshEmptyDraws() => Interlocked.Exchange(ref _earlyMeshEmpty, 0);
 
     private bool TryDrawLearnedMeshIndirect(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments)
     {
@@ -50,11 +54,26 @@ public sealed partial class RenderExecutor
             return false;
         }
 
+        if (!TryReadCpuArguments(banks, submitId, in arguments, out var resolved))
+        {
+            throw _host.Fatal($"The indirect draw arguments are unreadable: address=0x{arguments.IndirectArgumentsAddress:X16}.");
+        }
+
+        if (resolved.IndexCount == 0 || resolved.InstanceCount == 0)
+        {
+            // A draw of nothing. The half-way path resolves its targets and records it skipped with them, which acquires
+            // them (a pending fast clear applied, the image made) at this stream position, then records the binding
+            // reset; recording only the reset here would leave that work to a later draw. It takes the half-way path, so
+            // the switch changes no GPU work (the counts are read once more there).
+            Interlocked.Increment(ref _earlyMeshEmpty);
+            return false;
+        }
+
         Interlocked.Increment(ref _earlyMeshDraws);
         _earlyMeshCheckPending = true;
         try
         {
-            DrawIndexedWithCpuArguments(submitId, banks, in arguments);
+            DrawIndexedCore(submitId, banks, in resolved, originalIndirectIndexedDraw: arguments);
         }
         finally
         {
