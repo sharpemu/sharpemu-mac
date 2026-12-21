@@ -256,6 +256,7 @@ public sealed unsafe class MetalKernelFillTests(ITestOutputHelper output)
         public nint Device => harness.Device;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
+        public bool WaitForSubmissionOffWorker(ulong serial, int timeoutMilliseconds) => harness.CompleteThrough(serial);
         public IMetalSubmissionContext BeginTransfer(MetalTransferCause cause) => harness;
         public bool HasPendingGpuWrite(ulong address, ulong size) => false;
         public void FillGuestRange(ulong address, ulong size, uint value) { }

@@ -136,7 +136,8 @@ internal interface IMetalImageCacheOwner
     // Blocks a thread other than the GPU worker until the submission with this serial has
     // completed, asking the worker to commit it if it is still being recorded. False when it
     // did not complete in time, or when called on the worker, which would wait for itself.
-    bool WaitForSubmissionOffWorker(ulong serial, int timeoutMilliseconds) => CompletedSerial >= serial;
+    // No default: an owner that never completes a serial would hold a CPU write forever.
+    bool WaitForSubmissionOffWorker(ulong serial, int timeoutMilliseconds);
 
     // Hands work to the GPU worker from another thread without waiting for it. False when it
     // was not handed over: on the worker itself, or with the worker gone.

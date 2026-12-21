@@ -104,6 +104,7 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
         public nint Device => harness.Device;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
+        public bool WaitForSubmissionOffWorker(ulong serial, int timeoutMilliseconds) => harness.CompleteThrough(serial);
         public IMetalSubmissionContext BeginTransfer(MetalTransferCause cause) => harness;
         public int PendingQueries;
 
