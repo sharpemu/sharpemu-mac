@@ -84,6 +84,9 @@ public sealed class SplitGpuSession : IDisposable
     {
         _channel = channel;
         Writer = new SplitWriter(channel, channel.Outbound, outboundLock);
+        TransportStats.Role = "A";
+        TransportStats.Extra = Libs.Gpu.GpuCommands.TransportPathStats.TakeSummary;
+        TransportStats.Start();
         _state = new SplitSharedState(channel);
         _memory = memory;
         _viewTable = viewTable;

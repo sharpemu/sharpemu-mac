@@ -4279,8 +4279,9 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelMunmap(CpuContext ctx)
     {
-        var address = ctx[CpuRegister.Rdi];
         var length = ctx[CpuRegister.Rsi];
+        // The range the unmap applies to: a request inside the host's blocked hole is moved as UnmapMemoryCore moves it.
+        var address = GuestVaHole.TranslateRange(ctx[CpuRegister.Rdi], length);
         // A range that no GPU-registered span or lazy aperture reaches holds nothing the GPU worker must drop first.
         return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
             ? direct
@@ -6999,25 +7000,111 @@ public static partial class KernelMemoryCompatExports
     // One transaction for the whole batch: every entry would otherwise hand the GPU worker
     // its own mapping change and wait for the GPU to drain before it could run.
     private static int KernelBatchMapCore(CpuContext ctx, int flags)
-        => RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+    {
+        if (!SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled)
+            return RunBatchMap(ctx, flags);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var changesBefore = _workerMappingChangesOnThread;
+        var result = RunBatchMap(ctx, flags);
+        NoteBatchMapStats(ctx, _workerMappingChangesOnThread == changesBefore, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        return result;
+    }
 
-    // Only map operations, each placing memory where the GPU has never looked.
-    private static bool BatchOnlyAddsOutsideGpuMemory(CpuContext ctx, int flags)
+    // A batch every entry of which runs on the guest thread is one direct transaction. Otherwise, with
+    // BatchMapDirectLikeStandalone, a batch with one entry that needs the GPU worker (an unmap of GPU memory, a map
+    // over it) runs each entry as its own call would, so only that entry parks the worker, for itself. Holding the
+    // whole batch in one park kept the worker parked through every map entry as well: Demon's Souls streams with
+    // batches of one unmap and two to four map_direct entries, 6-8 ms each, of which the unmap is ~1.3 ms. A batch
+    // with more such entries (maps back into the GPU-registered window it unmaps) keeps one park for all of them,
+    // which costs less than a park per entry. The count is judged on the state before the batch; a wrong guess only
+    // costs time, since each entry still decides for itself. Entries ran one after another before too; the batch
+    // was never atomic to the guest (a failing entry leaves the earlier ones).
+    private static int RunBatchMap(CpuContext ctx, int flags)
+    {
+        if (!BatchMapDirectLikeStandalone || _insideMappingTransaction || GuestGpuMemoryHook.Current is null)
+            return RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+        if (Monitor.IsEntered(_memoryGate))
+            throw new InvalidOperationException("Cannot start a mapping transaction while holding the mapping lock.");
+        int needingWorker;
+        lock (_memoryGate)
+        {
+            needingWorker = BatchEntriesNeedingWorker(ctx, flags);
+            if (needingWorker == 0)
+                return RunDirectMappingTransaction(() => KernelBatchMapTransaction(ctx, flags));
+        }
+
+        return needingWorker == 1
+            ? KernelBatchMapTransaction(ctx, flags)
+            : RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
+    }
+
+    private static long _batchMapsNoted;
+
+    // SHARPEMU_TRANSPORT_STATS=1: what each batch carried; every 2000th call is printed whole.
+    private static void NoteBatchMapStats(CpuContext ctx, bool direct, long ticks)
+    {
+        var entriesAddress = ctx[CpuRegister.Rdi];
+        var entryCount = Math.Clamp(unchecked((int)ctx[CpuRegister.Rsi]), 0, 64);
+        Span<int> operations = stackalloc int[entryCount];
+        var detail = Interlocked.Increment(ref _batchMapsNoted) % 2000 == 1 ? new System.Text.StringBuilder() : null;
+        for (var index = 0; index < entryCount; index++)
+        {
+            var entryAddress = entriesAddress + (ulong)(index * OrbisKernelBatchMapEntrySize);
+            operations[index] = TryReadBatchMapEntry(ctx, entryAddress, out var entry) ? entry.Operation : -1;
+            detail?.Append(System.Globalization.CultureInfo.InvariantCulture,
+                $" [{entry.Operation} 0x{entry.Start:X}+0x{entry.Length:X} off=0x{entry.Offset:X} prot={entry.Protection} type={entry.Type}]");
+        }
+
+        SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NoteBatchMap(operations, direct, ticks);
+        if (detail is not null)
+            Console.Error.WriteLine(
+                $"[TRANSPORT][BATCHMAP] call {_batchMapsNoted}: entries={unchecked((int)ctx[CpuRegister.Rsi])} direct={direct} " +
+                $"us={ticks * 1e6 / System.Diagnostics.Stopwatch.Frequency:F0}{detail}");
+    }
+
+    /// <summary>
+    /// SHARPEMU_BATCH_MAP_DIRECT=0 restores the old batch: it runs on the guest thread only when every entry maps
+    /// memory where the GPU has never looked, and otherwise the whole batch runs inside one GPU worker park (in the
+    /// split a park and two calls), protect and map entries included, though the same calls made one by one park the
+    /// worker only for an unmap or map of GPU memory (<see cref="RunBatchMap"/>).
+    /// </summary>
+    internal static readonly bool BatchMapDirectLikeStandalone =
+        Environment.GetEnvironmentVariable("SHARPEMU_BATCH_MAP_DIRECT") != "0";
+
+    // Every entry is one its standalone call would run on the guest thread: a map where the GPU has never looked
+    // (sceKernelMapDirectMemory / sceKernelMapFlexibleMemory), a protection change (sceKernelMprotect and
+    // sceKernelMtypeprotect never go through the GPU worker: the GPU side keeps its own view read-write and the page
+    // guard folds the new protection in), or an unmap no GPU-registered span or lazy range reaches (sceKernelMunmap).
+    private static bool BatchOnlyAddsOutsideGpuMemory(CpuContext ctx, int flags) => BatchEntriesNeedingWorker(ctx, flags) == 0;
+
+    // How many entries their standalone call would run through the GPU worker; int.MaxValue for a batch that cannot
+    // be read (its transaction reports the error).
+    private static int BatchEntriesNeedingWorker(CpuContext ctx, int flags)
     {
         var entriesAddress = ctx[CpuRegister.Rdi];
         var entryCount = unchecked((int)ctx[CpuRegister.Rsi]);
         if (entryCount <= 0 || entryCount > 4096)
-            return false;
+            return int.MaxValue;
+        var needingWorker = 0;
         for (var index = 0; index < entryCount; index++)
         {
             var entryAddress = entriesAddress + (ulong)(index * OrbisKernelBatchMapEntrySize);
-            if (!TryReadBatchMapEntry(ctx, entryAddress, out var entry) ||
-                entry.Operation is not (OrbisKernelMapOpMapDirect or OrbisKernelMapOpMapFlexible) ||
-                !IsNewMappingOutsideGpuMemory(ctx, entryAddress + OrbisKernelBatchMapEntryStartOffset, entry.Length, unchecked((uint)flags)))
-                return false;
+            if (!TryReadBatchMapEntry(ctx, entryAddress, out var entry))
+                return int.MaxValue;
+            var standaloneDirect = entry.Operation switch
+            {
+                OrbisKernelMapOpMapDirect or OrbisKernelMapOpMapFlexible =>
+                    IsNewMappingOutsideGpuMemory(ctx, entryAddress + OrbisKernelBatchMapEntryStartOffset, entry.Length, unchecked((uint)flags)),
+                OrbisKernelMapOpProtect or OrbisKernelMapOpTypeProtect => BatchMapDirectLikeStandalone,
+                OrbisKernelMapOpUnmap => BatchMapDirectLikeStandalone &&
+                    IsUnmapOutsideGpuMemory(GuestVaHole.TranslateRange(entry.Start, entry.Length), entry.Length),
+                _ => false,
+            };
+            if (!standaloneDirect)
+                needingWorker++;
         }
 
-        return true;
+        return needingWorker;
     }
 
     private static int KernelBatchMapTransaction(CpuContext ctx, int flags)
@@ -7042,6 +7129,7 @@ public static partial class KernelMemoryCompatExports
                 break;
             }
 
+            var entryStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             result = entry.Operation switch
             {
                 OrbisKernelMapOpMapDirect => InvokeKernelMemoryOperation(
@@ -7080,6 +7168,12 @@ public static partial class KernelMemoryCompatExports
                     entry.Protection),
                 _ => (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT,
             };
+            if (entryStarted != 0 && entry.Operation is OrbisKernelMapOpMapDirect or OrbisKernelMapOpUnmap)
+                SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
+                    entry.Operation == OrbisKernelMapOpUnmap
+                        ? SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapEntry
+                        : SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.MapDirectEntry,
+                    System.Diagnostics.Stopwatch.GetTimestamp() - entryStarted);
 
             if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
             {
