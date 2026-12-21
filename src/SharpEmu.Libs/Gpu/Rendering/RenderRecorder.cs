@@ -34,13 +34,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly HashSet<(ulong ShaderHash, GpuImageType ImageType, GpuImageViewType ViewType)> _reportedDrawImageTypeMismatches = [];
     private readonly BufferBinding[] _vertexBindings = new BufferBinding[VertexInputInfo.MaxBuffers];
     private readonly VertexBufferRange[] _vertexRanges = new VertexBufferRange[VertexInputInfo.MaxBuffers];
-    private readonly KeptPipeline _pipeline = new();
+    private readonly KeptPipelineSet _keptPipelines = new(KeptPipelineSet.ConfiguredWays);
     private readonly InPlaceDraw _inPlace = new();
     private long _sequence;
     private static int _meshDrawsOverLimits;
     private static readonly ThreadCounter _inPlaceDraws = new();
     private static readonly ThreadCounter _inPlaceRefused = new();
     private static readonly ThreadCounter _pipelineKept = new();
+    private static readonly ThreadCounter _pipelineKeptOlder = new();
     private static readonly ThreadCounter _pipelineMissed = new();
     private static readonly ThreadCounter _pipelineSame = new();
     private static readonly ThreadCounter _skippedKept = new();
@@ -50,7 +51,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"in_place={_inPlaceDraws.Take()} in_place_refused={_inPlaceRefused.Take()} ") +
         FormattableString.Invariant($"skipped_targets=(kept={_skippedKept.Take()},found={_skippedFound.Take()}) ") +
         TakeInPlaceMissReport() + RenderExecutor.TakeTargetValueReport() +
-        FormattableString.Invariant($"pipe_kept={_pipelineKept.Take()} ") +
+        FormattableString.Invariant($"pipe_kept={_pipelineKept.Take()} pipe_kept_older={_pipelineKeptOlder.Take()} ") +
         FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
@@ -2193,13 +2194,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             (int)record.Topology,
             record.PrimitiveRestart,
             state.Programs.DisableBlending);
-        var kept = _pipeline;
-        if (kept.Valid && (PipelineKey.ByContent
-                ? kept.Key.SamePipelineAs(in key) && PipelineKey.SamePipelineRendering(in kept.Rendering, in state.Rendering, state.ColorCount)
-                : kept.Key == key && kept.Rendering.Equals(state.Rendering)))
+        if (_keptPipelines.TryFind(in key, in state.Rendering, state.ColorCount, out pipeline, out var position))
         {
             _pipelineKept.Increment();
-            pipeline = kept.Handle;
+            if (position != 0)
+            {
+                _pipelineKeptOlder.Increment();
+            }
+
             return true;
         }
 
@@ -2256,15 +2258,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 state.Programs.Pixel);
         }
 
-        if (kept.Valid && kept.Handle.Equals(pipeline))
+        if (_keptPipelines.Latest is { Valid: true } latest && latest.Handle.Equals(pipeline))
         {
             _pipelineSame.Increment();
         }
 
-        kept.Key = key;
-        kept.Rendering = state.Rendering;
-        kept.Handle = pipeline;
-        kept.Valid = true;
+        _keptPipelines.Remember(in key, in state.Rendering, pipeline);
         return true;
     }
 }

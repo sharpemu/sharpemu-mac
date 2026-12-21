@@ -3063,12 +3063,29 @@ internal sealed partial class MetalRenderHost
             return;
         }
         _graphicsBindingAttempts[(int)stage]++;
-        if (GraphicsBindingReuseEnabled && _graphicsBindings.Matches(stage, selector, slot, buffer, offset))
+        _encodeVerify?.ExpectBuffer(stage, slot, buffer, offset);
+        var match = GraphicsBindingReuseEnabled
+            ? _graphicsBindings.Compare(stage, selector, slot, buffer, offset)
+            : MetalGraphicsBindingMatch.Rebind;
+        if (match == MetalGraphicsBindingMatch.Same)
         {
             _graphicsBindingSkipped[(int)stage]++;
             return;
         }
-        MetalNative.SendSetBuffer(encoder, selector, buffer, (nuint)offset, (nuint)slot);
+
+        if (match == MetalGraphicsBindingMatch.Offset && BufferOffsetRebind)
+        {
+            // Argument and push blocks are ranges of one ring buffer: the slot holds it already, only the offset moves.
+            MetalV2Native.SendSetBufferOffset(encoder, OffsetSelectorOf(stage), (nuint)offset, (nuint)slot);
+            _encodeVerify?.NoteOffset(stage, slot, offset);
+            _stageBufferOffsetRebinds++;
+        }
+        else
+        {
+            MetalNative.SendSetBuffer(encoder, selector, buffer, (nuint)offset, (nuint)slot);
+            _encodeVerify?.NoteBuffer(stage, slot, buffer, offset);
+        }
+
         if (GraphicsBindingReuseEnabled) _graphicsBindings.Record(stage, selector, slot, buffer, offset);
     }
 

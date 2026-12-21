@@ -3282,7 +3282,7 @@ internal sealed partial class MetalRenderHost :
             (NativeOcclusionEnabled ? $"occlusion=[dumps={_oqDumps} reductions={_oqReductions} buffers={_oqBatches.Count} budget_waits={_oqBudgetWaits} unused_passes={_oqUnusedPasses} initialized_slots={_oqInitializedSlots}] " : string.Empty) +
             // Sampled bindings the texture memo answered, those whose stamp failed between the preparation
             // and the bind, lookups made in full, results memoised, and entries held.
-            $"texture_memo=({TakeTextureMemoCounters()}) {FormatGraphicsBindingCounters()} " +
+            $"texture_memo=({TakeTextureMemoCounters()}) {FormatGraphicsBindingCounters()} {FormatDrawEncodeCounters()} " +
             // Read-only bindings answered from the one before (hits), looked up and not (misses), kept, and checked
             // against the full path under =verify; then how often a draw's binding inputs repeat (bind_shape).
             $"{TakeReadBindingCounters()} " +

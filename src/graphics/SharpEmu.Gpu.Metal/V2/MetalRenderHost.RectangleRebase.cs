@@ -177,6 +177,8 @@ internal sealed partial class MetalRenderHost
         for (var slot = RectangleRebaseFirstSlot; slot <= RebaseBlockSlot; slot++)
         {
             _boundVertexBuffers[slot - VertexBufferSlotBase] = -1;
+            // The rebase's own binds: none of them is a buffer a guest draw binds at that slot.
+            _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, slot);
         }
 
         MetalV2Native.SendDrawIndirect(
@@ -202,6 +204,8 @@ internal sealed partial class MetalRenderHost
             controlPoints.Buffer,
             (nuint)controlPoints.Offset,
             Gen5MslRectangleList.IndexBufferIndex);
+        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.DrawInfoBufferIndex);
+        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.IndexBufferIndex);
         var factors = _guestMemory.Allocate(6 * sizeof(ushort), 256, out var factorBytes);
         System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(factorBytes).Fill(0x3C00);
         MetalNative.SendSetBuffer(_renderEncoder, SelSetTessellationFactorBuffer, factors.Buffer, (nuint)factors.Offset, 0);

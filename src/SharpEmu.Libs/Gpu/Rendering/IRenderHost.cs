@@ -471,6 +471,11 @@ public interface IRenderHost
     // a draw from guest memory before the pass begins. No draw is dropped either way.
     bool TakesIndirectDrawArguments(ShaderProgram vertexProgram, ulong argumentsAddress, ulong argumentsSize) => true;
 
+    // TakesIndirectDrawArguments for a program the host runs as a mesh pipeline, asked before the program is resolved:
+    // false when such a draw's counts are read from guest memory now (RenderExecutor.EarlyMeshIndirectCounts). A host
+    // without mesh pipelines never gets a program learned as one and is never asked.
+    bool TakesMeshIndirectDrawArguments(ulong argumentsAddress, ulong argumentsSize) => true;
+
     // True when a targetless indirect draw that cannot be retained for replay may keep its
     // counts on the GPU; otherwise every targetless indirect draw is resolved first.
     bool TakesTargetlessIndirectDrawArguments => false;

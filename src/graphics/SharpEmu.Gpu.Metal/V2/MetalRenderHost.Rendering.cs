@@ -451,6 +451,8 @@ internal sealed partial class MetalRenderHost
         _boundStencilBack = uint.MaxValue;
         Array.Clear(_boundVertexBuffers);
         Array.Clear(_boundVertexOffsets);
+        _boundRasterState.AsSpan().Fill(UnknownRasterState);
+        _encodeVerify?.Reset();
         ForgetResidentResources();
     }
     private MetalPipelineEntry? _pendingGraphicsPipeline;
@@ -1706,11 +1708,12 @@ internal sealed partial class MetalRenderHost
             MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, renderState);
             _boundRenderState = renderState;
             SignpostPipeline(_renderEncoder, entry);
-            MetalV2Native.SendVoidValue(
-                _renderEncoder, SelSetCullMode, (nuint)(MetalV2Diagnostics.IgnoreCulling ? Mtl.CullModeNone : entry.CullMode));
-            MetalV2Native.SendVoidValue(_renderEncoder, SelSetFrontFacingWinding, (nuint)entry.Winding);
-            MetalV2Native.SendVoidValue(_renderEncoder, SelSetDepthClipMode, (nuint)entry.DepthClipMode);
-            MetalV2Native.SendVoidValue(_renderEncoder, SelSetTriangleFillMode, (nuint)entry.FillMode);
+            // Cull, winding, depth clip and fill are encoder state, not pipeline state: a pipeline change keeps them,
+            // so only the ones that differ from what the encoder holds are sent (RasterStateShadow).
+            SetRasterState(RasterCull, MetalV2Diagnostics.IgnoreCulling ? Mtl.CullModeNone : entry.CullMode);
+            SetRasterState(RasterWinding, entry.Winding);
+            SetRasterState(RasterDepthClip, entry.DepthClipMode);
+            SetRasterState(RasterFill, entry.FillMode);
             _boundGraphicsPipeline = entry;
         }
         else if (entry.BufferWordVariants is not null && _boundRenderState != renderState)
@@ -1738,6 +1741,7 @@ internal sealed partial class MetalRenderHost
         {
             MetalNative.SendVoid(_renderEncoder, SelSetDepthStencilState, depthStencilState);
             _boundDepthStencilState = depthStencilState;
+            _encodeVerify?.NoteDepthStencil(depthStencilState);
         }
 
         NativeOcclusionPrepareDraw();
@@ -1792,23 +1796,41 @@ internal sealed partial class MetalRenderHost
 
         for (var index = 0; index < _vertexBufferCount; index++)
         {
-            if (_boundVertexBuffers[index] == _vertexBuffers[index] &&
-                _boundVertexOffsets[index] == _vertexOffsets[index])
+            var buffer = _vertexBuffers[index];
+            var offset = _vertexOffsets[index];
+            _encodeVerify?.ExpectBuffer(MetalGraphicsBindingStage.Vertex, VertexBufferSlotBase + index, buffer, offset);
+            if (_boundVertexBuffers[index] == buffer && _boundVertexOffsets[index] == offset)
             {
                 continue;
             }
 
-            MetalNative.SendSetBuffer(
-                _renderEncoder,
-                SelSetVertexBuffer,
-                _vertexBuffers[index],
-                (nuint)_vertexOffsets[index],
-                (nuint)(VertexBufferSlotBase + index));
-            _boundVertexBuffers[index] = _vertexBuffers[index];
-            _boundVertexOffsets[index] = _vertexOffsets[index];
+            if (BufferOffsetRebind && buffer != 0 && _boundVertexBuffers[index] == buffer)
+            {
+                // The slot holds this buffer (every other writer of a vertex-buffer slot forgets it): only the offset moves.
+                MetalV2Native.SendSetBufferOffset(_renderEncoder, SelSetVertexBufferOffset, (nuint)offset, (nuint)(VertexBufferSlotBase + index));
+                _encodeVerify?.NoteOffset(MetalGraphicsBindingStage.Vertex, VertexBufferSlotBase + index, offset);
+                _vertexBufferOffsetRebinds++;
+            }
+            else
+            {
+                MetalNative.SendSetBuffer(
+                    _renderEncoder,
+                    SelSetVertexBuffer,
+                    buffer,
+                    (nuint)offset,
+                    (nuint)(VertexBufferSlotBase + index));
+                _encodeVerify?.NoteBuffer(MetalGraphicsBindingStage.Vertex, VertexBufferSlotBase + index, buffer, offset);
+            }
+
+            _boundVertexBuffers[index] = buffer;
+            _boundVertexOffsets[index] = offset;
         }
 
         ApplyStageBindings(graphics: true);
+        if (_encodeVerify is not null)
+        {
+            VerifyEncodedDrawState(entry);
+        }
     }
 
     private void SetDepthBias(float constant, float slope, float clamp)
@@ -1864,7 +1886,7 @@ internal sealed partial class MetalRenderHost
     // Sets the cull and the bias of one pass of a draw split by facing (pass 0: front faces).
     private void SelectFacePass(int pass)
     {
-        MetalV2Native.SendVoidValue(_renderEncoder, SelSetCullMode, (nuint)(pass == 0 ? Mtl.CullModeBack : Mtl.CullModeFront));
+        SetRasterState(RasterCull, pass == 0 ? Mtl.CullModeBack : Mtl.CullModeFront);
         if (pass == 0)
         {
             SetDepthBias(_dynamicState.DepthBiasConstantFactor, _dynamicState.DepthBiasSlopeFactor, _dynamicState.DepthBiasClamp);
@@ -1880,7 +1902,7 @@ internal sealed partial class MetalRenderHost
     {
         if (passes > 1)
         {
-            MetalV2Native.SendVoidValue(_renderEncoder, SelSetCullMode, (nuint)entry.CullMode);
+            SetRasterState(RasterCull, entry.CullMode);
         }
     }
 
@@ -2518,6 +2540,7 @@ internal sealed partial class MetalRenderHost
 
             MetalNative.SendSetBuffer(
                 _renderEncoder, SelSetVertexBuffer, _vertexBuffers[binding], (nuint)offset, (nuint)(VertexBufferSlotBase + binding));
+            _encodeVerify?.NoteBuffer(MetalGraphicsBindingStage.Vertex, VertexBufferSlotBase + binding, _vertexBuffers[binding], (ulong)offset);
             _boundVertexBuffers[binding] = _vertexBuffers[binding];
             _boundVertexOffsets[binding] = (ulong)offset;
         }
@@ -2551,6 +2574,8 @@ internal sealed partial class MetalRenderHost
             indexed ? (nuint)_indexOffset : 0,
             Gen5MslRectangleList.IndexBufferIndex);
         // Both slots are vertex-buffer slots another pipeline may use; forget them.
+        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.DrawInfoBufferIndex);
+        _encodeVerify?.NoteBytes(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.IndexBufferIndex);
         _boundVertexBuffers[Gen5MslRectangleList.IndexBufferIndex - VertexBufferSlotBase] = -1;
         _boundVertexBuffers[Gen5MslRectangleList.DrawInfoBufferIndex - VertexBufferSlotBase] = -1;
 

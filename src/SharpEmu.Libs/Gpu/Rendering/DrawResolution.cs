@@ -60,6 +60,88 @@ internal sealed class KeptPipeline
     public PipelineKey Key;
     public RenderingState Rendering;
     public PipelineHandle Handle;
+
+    public bool Matches(in PipelineKey key, in RenderingState rendering, uint colorCount) =>
+        Valid && (PipelineKey.ByContent
+            ? Key.SamePipelineAs(in key) && PipelineKey.SamePipelineRendering(in Rendering, in rendering, colorCount)
+            : Key == key && Rendering.Equals(rendering));
+}
+
+// The pipelines of the last few distinct draw shapes, most recent first. Draws that alternate between two or three
+// materials found a one-entry memo holding the other one and looked the pipeline up in full (key fill, hash, dictionary
+// probe) every time. A hit is exactly the one-entry test against an older entry: the key holds the register stamps,
+// so nothing that changed since an entry was kept can match it, and pipelines are never evicted from the cache.
+// SHARPEMU_PIPELINE_MEMO_WAYS=1 keeps the previous draw's pipeline only, as before.
+internal sealed class KeptPipelineSet
+{
+    public const int DefaultWays = 4;
+    public const int MaxWays = 16;
+
+    internal static readonly int ConfiguredWays =
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_PIPELINE_MEMO_WAYS"), out var ways)
+            ? Math.Clamp(ways, 1, MaxWays)
+            : DefaultWays;
+
+    private readonly KeptPipeline[] _entries;
+
+    public KeptPipelineSet(int ways)
+    {
+        _entries = new KeptPipeline[Math.Clamp(ways, 1, MaxWays)];
+        for (var index = 0; index < _entries.Length; index++)
+        {
+            _entries[index] = new KeptPipeline();
+        }
+    }
+
+    public int Ways => _entries.Length;
+
+    /// <summary>The most recent entry (the one-entry memo's), valid or not.</summary>
+    public KeptPipeline Latest => _entries[0];
+
+    /// <summary>
+    /// The kept pipeline of a draw with this key and rendering, moved to the front; position is where it was found
+    /// (0: the previous draw's), -1 when none matches.
+    /// </summary>
+    public bool TryFind(in PipelineKey key, in RenderingState rendering, uint colorCount, out PipelineHandle handle, out int position)
+    {
+        for (var index = 0; index < _entries.Length; index++)
+        {
+            var entry = _entries[index];
+            if (!entry.Valid)
+            {
+                break;
+            }
+
+            if (entry.Matches(in key, in rendering, colorCount))
+            {
+                if (index != 0)
+                {
+                    Array.Copy(_entries, 0, _entries, 1, index);
+                    _entries[0] = entry;
+                }
+
+                handle = entry.Handle;
+                position = index;
+                return true;
+            }
+        }
+
+        handle = default;
+        position = -1;
+        return false;
+    }
+
+    /// <summary>Keeps a resolved pipeline at the front, dropping the least recent entry when all are in use.</summary>
+    public void Remember(in PipelineKey key, in RenderingState rendering, PipelineHandle handle)
+    {
+        var last = _entries[^1];
+        Array.Copy(_entries, 0, _entries, 1, _entries.Length - 1);
+        _entries[0] = last;
+        last.Key = key;
+        last.Rendering = rendering;
+        last.Handle = handle;
+        last.Valid = true;
+    }
 }
 
 internal readonly record struct PipelineKey(

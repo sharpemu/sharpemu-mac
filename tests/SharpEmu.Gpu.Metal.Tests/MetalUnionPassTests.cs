@@ -95,6 +95,26 @@ public sealed class MetalUnionPassTests(ITestOutputHelper output)
         }
     }
 
+    // Repeated draws of one pipeline continuing the union pass take the pipeline half of the join test from the previous
+    // draw's answer (SHARPEMU_METAL_UNION_JOIN_MEMO): the same passes and the same pixels as without it.
+    [Fact]
+    public void RepeatedJoinsOfOnePipelineReuseTheJoinAnswerWithTheSamePixels()
+    {
+        if (!RequireDevice()) return;
+        const int frames = 4;
+        var memo = RunDemonsSouls(union: true, doubleBuffered: false, frames, joinMemo: true, repeat: true);
+        var full = RunDemonsSouls(union: true, doubleBuffered: false, frames, joinMemo: false, repeat: true);
+
+        Assert.Contains("join_memo=0/0", full.Counters);
+        Assert.DoesNotContain("join_memo=0/", memo.Counters);
+        Assert.Equal(full.PassesPerFrame, memo.PassesPerFrame);
+        Assert.Equal(full.Hits, memo.Hits);
+        for (var index = 0; index < full.Targets.Length; index++)
+        {
+            Assert.True(full.Targets[index].AsSpan().SequenceEqual(memo.Targets[index]), $"target {index} differs");
+        }
+    }
+
     [Fact]
     public void APassThatNeverNeedsTheExtraTargetKeepsItAndIsForgottenAfterTwoMisses()
     {
@@ -231,11 +251,13 @@ public sealed class MetalUnionPassTests(ITestOutputHelper output)
 
     private static readonly GpuFormat[] DsSix = [.. DsFive, GpuFormat.R16G16B16A16Sfloat];
 
-    private DsOutcome RunDemonsSouls(bool union, bool doubleBuffered, int frames)
+    private DsOutcome RunDemonsSouls(bool union, bool doubleBuffered, int frames, bool joinMemo = true, bool repeat = false)
     {
         using var rig = new MetalPassRig(Device.Value, 192UL * 1024 * 1024);
         var host = rig.Host;
         host.UnionPasses = union;
+        host.UnionJoinMemo = joinMemo;
+        host.EncodeVerify = repeat;
         // Each draw covers the screen and leaves a quarter of it, a different quarter for each,
         // so the pixels depend on the order the draws landed in.
         var first = rig.Pipeline(DsFive, DsOutputs(DsFive, 1), mesh: true, discardWhen: DsQuarter(0));
@@ -269,8 +291,10 @@ public sealed class MetalUnionPassTests(ITestOutputHelper output)
                 // draw whose program reaches memory through device addresses may read their bytes.
                 host.RecordCommandProcessorWrite(DsLabel, BitConverter.GetBytes((ulong)frame + 1), "WRITE_DATA");
                 rig.Draw(second, five, deviceAddresses);
+                if (repeat) rig.Draw(second, five, deviceAddresses);
                 host.RecordCommandProcessorWrite(DsLabel + 8, BitConverter.GetBytes((ulong)frame + 1), "WRITE_DATA");
                 rig.Draw(third, five, deviceAddresses);
+                if (repeat) rig.Draw(third, five, deviceAddresses);
                 rig.Draw(six, targets);
                 host.EndRendering();
             }
@@ -280,7 +304,8 @@ public sealed class MetalUnionPassTests(ITestOutputHelper output)
         }
 
         var (_, opened, hits, misses, _, _) = host.TakeUnionPasses();
-        var counters = string.Create(CultureInfo.InvariantCulture, $"continued={host.TakeUnionContinued()} miss=[{host.TakeUnionMissCauses()}]");
+        var counters = string.Create(CultureInfo.InvariantCulture,
+            $"continued={host.TakeUnionContinued()} miss=[{host.TakeUnionMissCauses()}] join_memo={host.UnionJoinMemoCounters.Hits}/{host.UnionJoinMemoCounters.Misses}");
         host.FlushCommandBuffer();
         var read = new List<byte[]>();
         foreach (var set in sets)

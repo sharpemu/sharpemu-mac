@@ -206,6 +206,10 @@ internal sealed partial class MetalRenderHost
         return TakesLaunchArguments(argumentsAddress, argumentsSize);
     }
 
+    // TakesIndirectDrawArguments for a program known to run here as a mesh pipeline (RenderExecutor's early read).
+    public bool TakesMeshIndirectDrawArguments(ulong argumentsAddress, ulong argumentsSize) =>
+        TakesLaunchArguments(argumentsAddress, argumentsSize);
+
     // The kernel reads the record as dwords.
     private bool TakesLaunchArguments(ulong address, ulong size) =>
         IndirectArgumentsOnGpu && (address & 0x3) == 0 && HasPendingGpuWrite(address, size);
@@ -441,6 +445,8 @@ internal sealed partial class MetalRenderHost
             _renderEncoder, SelSetVertexBuffer, slot.Buffer, (nuint)slot.Offset, Gen5MslRectangleList.DrawInfoBufferIndex);
         MetalNative.SendSetBuffer(
             _renderEncoder, SelSetVertexBuffer, _guestMemory.NullBuffer, 0, Gen5MslRectangleList.IndexBufferIndex);
+        _encodeVerify?.NoteBuffer(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.DrawInfoBufferIndex, slot.Buffer, slot.Offset);
+        _encodeVerify?.NoteBuffer(MetalGraphicsBindingStage.Vertex, Gen5MslRectangleList.IndexBufferIndex, _guestMemory.NullBuffer, 0);
         _boundVertexBuffers[Gen5MslRectangleList.IndexBufferIndex - VertexBufferSlotBase] = -1;
         _boundVertexBuffers[Gen5MslRectangleList.DrawInfoBufferIndex - VertexBufferSlotBase] = -1;
         var factors = _guestMemory.Allocate(6 * sizeof(ushort), 256, out var factorBytes);

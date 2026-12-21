@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Rendering;
 
@@ -402,6 +403,11 @@ internal sealed partial class MetalRenderHost
             }
         }
 
+        if (UnionJoinMemo && TryUnionJoinMemo(upcoming, in union, count, out variant))
+        {
+            return null;
+        }
+
         if (upcoming.RectangleStates is not null || upcoming.GraphicsDescription is not { } description ||
             description.Rendering.ColorCount != count || description.StaticParameters.Samples != union.Samples ||
             description.ColorRemap != 0)
@@ -427,7 +433,74 @@ internal sealed partial class MetalRenderHost
         }
 
         variant = SubsetJoinVariant(upcoming, description, in union, 0, placement);
+        if (variant is not null && UnionJoinMemo)
+        {
+            RememberUnionJoin(upcoming, in union, count, variant);
+        }
+
         return variant is null ? "compiling" : null;
+    }
+
+    // SHARPEMU_METAL_UNION_JOIN_MEMO=0: every draw that joins a union pass runs the pipeline half of UnionDrawRefusal
+    // (the description checks and the join variant's lookup) again. With it, the last draw's answer stands for a draw
+    // with the same pipeline entry into the same set of formats: those checks read nothing else (the entry and its
+    // description never change once built, JoinExcludedPixelPrograms is fixed at start-up, and a variant once built
+    // stays registered). The sampled-extra test depends on the draw's bindings and runs for every draw.
+    internal bool UnionJoinMemo { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_UNION_JOIN_MEMO") != "0";
+
+    private MetalPipelineEntry? _unionMemoUpcoming;
+    private MetalPipelineEntry? _unionMemoVariant;
+    private int _unionMemoCount;
+    private uint _unionMemoSamples;
+    private uint _unionMemoAttachments;
+    private readonly GpuFormat[] _unionMemoFormats = new GpuFormat[RenderingState.ColorAttachmentCapacity];
+    private long _unionJoinMemoHits;
+    private long _unionJoinMemoMisses;
+
+    internal (long Hits, long Misses) UnionJoinMemoCounters => (_unionJoinMemoHits, _unionJoinMemoMisses);
+
+    private bool TryUnionJoinMemo(MetalPipelineEntry upcoming, in RenderingState union, int count, out MetalPipelineEntry? variant)
+    {
+        variant = null;
+        if (!ReferenceEquals(upcoming, _unionMemoUpcoming) || count != _unionMemoCount || union.Samples != _unionMemoSamples ||
+            union.ColorAttachmentCount != _unionMemoAttachments)
+        {
+            _unionJoinMemoMisses++;
+            return false;
+        }
+
+        for (var index = 0; index < (int)union.ColorAttachmentCount; index++)
+        {
+            if (union.ColorAttachments[index].Format != _unionMemoFormats[index])
+            {
+                _unionJoinMemoMisses++;
+                return false;
+            }
+        }
+
+        _unionJoinMemoHits++;
+        variant = _unionMemoVariant;
+        return true;
+    }
+
+    private void RememberUnionJoin(MetalPipelineEntry upcoming, in RenderingState union, int count, MetalPipelineEntry variant)
+    {
+        _unionMemoUpcoming = upcoming;
+        _unionMemoVariant = variant;
+        _unionMemoCount = count;
+        _unionMemoSamples = union.Samples;
+        _unionMemoAttachments = union.ColorAttachmentCount;
+        for (var index = 0; index < (int)union.ColorAttachmentCount; index++)
+        {
+            _unionMemoFormats[index] = union.ColorAttachments[index].Format;
+        }
+    }
+
+    private void ForgetUnionJoinMemo()
+    {
+        _unionMemoUpcoming = null;
+        _unionMemoVariant = null;
     }
 
     /// <summary>
