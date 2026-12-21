@@ -215,6 +215,45 @@ public sealed class PhysicalVirtualMemoryTests
         Assert.False(equal);
     }
 
+    // TryCompare's large-range kernel (GuestBytesCompare): exact over pages, unaligned starts and tails, and still
+    // an access failure (false) rather than a mismatch for a range running past the mapping.
+    [Fact]
+    public void TryCompareIsExactOverMultiPageUnalignedRanges()
+    {
+        const int size = 0x4000;
+        using var host = new ReadableHostMemory(size);
+        using var memory = new PhysicalVirtualMemory(host);
+        var address = memory.AllocateAt(0, size, executable: false);
+        Assert.NotEqual(0UL, address);
+        var bytes = new byte[size];
+        new System.Random(42).NextBytes(bytes);
+        Assert.True(memory.TryWrite(address, bytes));
+
+        foreach (var (start, length) in new[] { (0, size), (1, size - 1), (37, 0x2FFF), (0xFC1, 0x1001), (5, 300) })
+        {
+            var expected = bytes.AsSpan(start, length).ToArray();
+            Assert.True(memory.TryCompare(address + (ulong)start, expected, out var equal));
+            Assert.True(equal, $"start {start:X} length {length:X}");
+            foreach (var position in new[] { 0, length - 1, 0x1000 - start, 0x1000 - start - 1, length / 2 })
+            {
+                if (position < 0 || position >= length)
+                {
+                    continue;
+                }
+
+                var changed = expected.ToArray();
+                changed[position] ^= 0x10;
+                Assert.True(memory.TryCompare(address + (ulong)start, changed, out equal));
+                Assert.False(equal, $"start {start:X} length {length:X} position {position:X}");
+            }
+        }
+
+        Assert.True(memory.TryCompare(address + 3, ReadOnlySpan<byte>.Empty, out var empty));
+        Assert.True(empty);
+        Assert.False(memory.TryCompare(address + size - 0x100, new byte[0x200], out var past));
+        Assert.False(past);
+    }
+
     [Fact]
     public void RepeatedTryCopyKeepsSourceAndDestinationCommitRangesCached()
     {
@@ -403,9 +442,12 @@ public sealed class PhysicalVirtualMemoryTests
         private readonly void* _allocation;
         private readonly ulong _address;
 
-        public ReadableHostMemory()
+        private readonly ulong _size;
+
+        public ReadableHostMemory(ulong size = 0x1000)
         {
-            _allocation = System.Runtime.InteropServices.NativeMemory.AllocZeroed(0x2000);
+            _size = size;
+            _allocation = System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)(size + 0x1000));
             _address = ((ulong)_allocation + 0xFFF) & ~0xFFFUL;
         }
 
@@ -441,12 +483,12 @@ public sealed class PhysicalVirtualMemoryTests
 
         public bool Query(ulong address, out HostRegionInfo info)
         {
-            if (address >= _address && address < _address + 0x1000)
+            if (address >= _address && address < _address + _size)
             {
                 info = new HostRegionInfo(
                     _address,
                     _address,
-                    0x1000,
+                    _size,
                     HostRegionState.Committed,
                     RawState: 0x1000,
                     HostPageProtection.ReadWrite,
