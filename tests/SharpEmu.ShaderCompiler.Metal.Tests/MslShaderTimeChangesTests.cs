@@ -81,11 +81,12 @@ public sealed class MslShaderTimeChangesTests
     // ---- one lookup per global record ----
 
     // global_load_dwordx4 v[4:7], v[9:10], off; global_store_dwordx4 v[11:12], v[4:7], off.
-    private static Gen5ComputeFixture Copy(uint[] addressSetup) => new(
+    // glc: the load is GLC (coherent), so its fallback is sharpemu_load_device_dword_coherent.
+    private static Gen5ComputeFixture Copy(uint[] addressSetup, bool glc = false) => new(
         "global-record-copy",
         [
             .. addressSetup,
-            0xDC388000, 0x047D0009, // global_load_dwordx4 v[4:7], v[9:10], off
+            glc ? 0xDC398000u : 0xDC388000u, 0x047D0009, // global_load_dwordx4 v[4:7], v[9:10], off [glc]
             0xBF8C3F70,             // s_waitcnt vmcnt(0)
             0xDC788000, 0x007D040B, // global_store_dwordx4 v[11:12], v[4:7], off
             0xBF810000,             // s_endpgm
@@ -113,6 +114,13 @@ public sealed class MslShaderTimeChangesTests
         Assert.Equal(4, CountOccurrences(inline.Source, "sharpemu_load_device_dword(sharpemu_ranges"));
         Assert.Equal(4, CountOccurrences(inline.Source, "sharpemu_store_device_dword(sharpemu_ranges"));
         Assert.DoesNotContain("_fallback", inline.Source, StringComparison.Ordinal);
+
+        // A GLC record calls the coherent fallback, defined after the function it wraps.
+        var coherent = Gen5ComputeFixtures.CompileRequestOrThrow(Copy(setup, glc: true)).Source;
+        Assert.Equal(4, CountOccurrences(coherent, "sharpemu_load_device_dword_coherent_fallback(sharpemu_ranges"));
+        Assert.True(
+            coherent.IndexOf("uint sharpemu_load_device_dword_coherent(", StringComparison.Ordinal) <
+            coherent.IndexOf("uint sharpemu_load_device_dword_coherent_fallback(", StringComparison.Ordinal));
 
         var request = Gen5ComputeFixtures.CreateComputeRequest(Copy(setup));
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var off, out var error, new Gen5MslCodegenOptions(DeviceAddressSpans: false)), error);
@@ -160,9 +168,11 @@ public sealed class MslShaderTimeChangesTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void AGlobalRecordCopyMovesEveryByteIncludingRecordsAcrossAPageBoundary(bool fallbackCalls)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void AGlobalRecordCopyMovesEveryByteIncludingRecordsAcrossAPageBoundary(bool fallbackCalls, bool glc)
     {
         if (!DeviceRequired)
         {
@@ -179,7 +189,7 @@ public sealed class MslShaderTimeChangesTests
             0x7E140280,             // v_mov_b32 v10, 0
             0x4A1612FF, 0x00008000, // v_add_nc_u32 v11, 0x8000, v9
             0x7E180280,             // v_mov_b32 v12, 0
-        ]);
+        ], glc);
         var result = RunCopy(fixture, guest, GuestBytes, fallbackCalls);
         for (var lane = 0; lane < Lanes; lane++)
         {
