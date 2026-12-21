@@ -1,0 +1,159 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Globalization;
+using System.Text;
+using SharpEmu.HLE.Diagnostics;
+
+namespace SharpEmu.Libs.Gpu.Rendering;
+
+/// <summary>
+/// Retained draw records (SHARPEMU_DRAW_RETAIN): the draw replay (RenderRecorder.TryReplayDraw) with its basis looked up
+/// by content among the draws recorded before (this frame's and earlier frames'), not only the draw just before. A draw
+/// the adjacent replay cannot take (the previous draw had other programs, descriptors or vertex input, or was not
+/// sealed) looks up the retained basis whose key (program identities, shader bases, every descriptor word the replay
+/// compares, vertex input) is its own; the entry is then compared word for word exactly as the adjacent replay compares
+/// (StageInputMismatch, SameVertexInput, program handles), and the host binds what that draw bound, checked again in
+/// full against the current submission, pass and caches (MetalRenderHost.Retain.cs): every texture through its image
+/// cache stamp (the texture memo's rule), every read buffer and vertex stream through the read-binding memo, the
+/// argument buffers written again into this command buffer (the flattened table uploaded again). A draw that takes it
+/// is still one worker item in its own position: targets, pipeline, dynamic state, index buffer, pass and emit run as
+/// the replay runs them.
+/// <list type="bullet">
+/// <item>unset, 0 or off: off (the default until a game run under =verify has passed).</item>
+/// <item>1 or on: on.</item>
+/// <item>verify: every retained hit runs the full path instead and the host compares what the full path bound (argument
+/// bytes of each stage, which name every texture, sampler, buffer and table the stage binds; push data; vertex buffers
+/// and offsets) with what the hit would have bound; any difference is fatal with the field named. The pipeline, dynamic
+/// state, index buffer and draw arguments are not compared: a hit derives them with the same calls as the adjacent
+/// replay and the full path (ResolvePipeline, SetDynamicState, AcquireIndexBuffer, the record's emission).</item>
+/// </list>
+/// </summary>
+public static class DrawRetain
+{
+    public enum RetainMode
+    {
+        Off,
+        On,
+        Verify,
+    }
+
+    public static RetainMode Mode { get; set; } = Parse(Environment.GetEnvironmentVariable("SHARPEMU_DRAW_RETAIN"));
+
+    public static bool Enabled => Mode != RetainMode.Off;
+
+    internal static RetainMode Parse(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "0" or "off" => RetainMode.Off,
+        "1" or "on" => RetainMode.On,
+        "verify" => RetainMode.Verify,
+        _ => throw new InvalidOperationException($"SHARPEMU_DRAW_RETAIN={value} is not 0, 1 or verify."),
+    };
+
+    /// <summary>
+    /// Retained bases per generation: the recorder keeps two (RenderRecorder.Retain.cs), so at most 2 x Capacity bases
+    /// and their host captures (a stage copy cut to its counts: about 0.3 KB per image plus a few hundred bytes) are held.
+    /// A generation turning over is counted as an eviction.
+    /// </summary>
+    public const int Capacity = 4096;
+
+    /// <summary>Why a draw that looked up a retained basis did not take it. Every refused draw takes the full path.</summary>
+    public enum Refusal
+    {
+        // Engine.
+        NoEntry,
+        Content,
+        // Host (MetalRenderHost.Retain.cs), in the order it checks.
+        HostOff,
+        Rendering,
+        Traces,
+        Bindless,
+        Patch,
+        VertexClamp,
+        Images,
+        Buffers,
+        Vertex,
+        Count,
+    }
+
+    private static readonly string[] RefusalNames =
+        ["no_entry", "content", "host_off", "rendering", "traces", "bindless", "patch", "vertex_clamp", "images", "buffers", "vertex"];
+
+    /// <summary>Why a sealed draw left no retained basis.</summary>
+    public enum CaptureRefusal
+    {
+        HostOff,
+        Unsealed,
+        Stale,
+        Images,
+        Count,
+    }
+
+    private static readonly string[] CaptureRefusalNames = ["host_off", "unsealed", "stale", "images"];
+
+    private static readonly ThreadCounter _lookups = new();
+    private static readonly ThreadCounter _hits = new();
+    private static readonly ThreadCounter _verified = new();
+    private static readonly ThreadCounter _captures = new();
+    private static readonly ThreadCounter _evictions = new();
+    private static readonly ThreadCounter[] _refusals = Array.ConvertAll(RefusalNames, _ => new ThreadCounter());
+    private static readonly ThreadCounter[] _captureRefusals = Array.ConvertAll(CaptureRefusalNames, _ => new ThreadCounter());
+
+    internal static void NoteLookup() => _lookups.Increment();
+
+    internal static void NoteHit() => _hits.Increment();
+
+    internal static void NoteVerified() => _verified.Increment();
+
+    internal static void NoteCapture() => _captures.Increment();
+
+    internal static void NoteEviction() => _evictions.Increment();
+
+    internal static bool Refuse(Refusal refusal)
+    {
+        _refusals[(int)refusal].Increment();
+        return false;
+    }
+
+    internal static void RefuseCapture(CaptureRefusal refusal) => _captureRefusals[(int)refusal].Increment();
+
+    public static string RefusalName(Refusal refusal) => RefusalNames[(int)refusal];
+
+    /// <summary>
+    /// The counters since the last call: lookups (draws the adjacent replay did not take that looked up a basis),
+    /// hits (or, under verify, draws that would have hit and were compared), captures, table evictions, and the
+    /// refusals of lookups and of captures by reason.
+    /// </summary>
+    public static string TakeReport()
+    {
+        var builder = new StringBuilder();
+        builder.Append(CultureInfo.InvariantCulture,
+            $"draw_retain=(mode={Mode.ToString().ToLowerInvariant()},lookups={_lookups.Take()},hits={_hits.Take()},verified={_verified.Take()},captures={_captures.Take()},evictions={_evictions.Take()},refused=[");
+        Append(builder, RefusalNames, _refusals);
+        builder.Append("],capture_refused=[");
+        Append(builder, CaptureRefusalNames, _captureRefusals);
+        builder.Append("])");
+        return builder.ToString();
+    }
+
+    private static void Append(StringBuilder builder, string[] names, ThreadCounter[] counters)
+    {
+        var first = true;
+        for (var index = 0; index < names.Length; index++)
+        {
+            var count = counters[index].Take();
+            if (count == 0)
+            {
+                continue;
+            }
+
+            builder.Append(CultureInfo.InvariantCulture, $"{(first ? "" : ",")}{names[index]}:{count}");
+            first = false;
+        }
+
+        if (first)
+        {
+            builder.Append("none");
+        }
+    }
+}

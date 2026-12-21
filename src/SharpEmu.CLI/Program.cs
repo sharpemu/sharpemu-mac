@@ -2098,10 +2098,19 @@ internal static partial class Program
             StrictDynlibResolution = strictDynlibResolution ?? configured.Settings.StrictDynlibResolution,
             ImportTraceLimit = importTraceLimit,
         };
-        if (displayResolutionOverride is null && TryParseDisplayResolution(
-            Environment.GetEnvironmentVariable("SHARPEMU_DISPLAY_RESOLUTION") ?? string.Empty, out var environmentResolution))
+        if (displayResolutionOverride is null &&
+            Environment.GetEnvironmentVariable("SHARPEMU_DISPLAY_RESOLUTION") is { Length: > 0 } displayResolutionSetting)
         {
-            displayResolutionOverride = environmentResolution;
+            // A value that names no video-out mode is refused loudly; it used to be dropped without a word, so a
+            // run asked for a size it never got.
+            if (TryParseDisplayResolution(displayResolutionSetting, out var environmentResolution))
+            {
+                displayResolutionOverride = environmentResolution;
+            }
+            else
+            {
+                Console.Error.WriteLine(GuestDisplayResolutionNames.Refusal(displayResolutionSetting));
+            }
         }
         if (fpsLimitOverride is null && Environment.GetEnvironmentVariable("SHARPEMU_FPS_LIMIT") is { Length: > 0 } fpsLimitSetting)
         {
@@ -2317,19 +2326,8 @@ internal static partial class Program
 
     /// <summary>The display the guest is told about: auto (the output mode that fits
     /// --resolution) or a pinned 720p, 1080p, 1440p or 2160p.</summary>
-    private static bool TryParseDisplayResolution(string value, out GuestDisplayResolution resolution)
-    {
-        resolution = value.Trim().ToLowerInvariant() switch
-        {
-            "auto" => GuestDisplayResolution.Auto,
-            "720p" or "720" or "hd720" or "1280x720" => GuestDisplayResolution.Hd720,
-            "1080p" or "1080" or "fhd" or "hd" or "1920x1080" => GuestDisplayResolution.Hd,
-            "1440p" or "1440" or "qhd" or "2560x1440" => GuestDisplayResolution.Qhd,
-            "2160p" or "2160" or "4k" or "uhd" or "3840x2160" => GuestDisplayResolution.Uhd,
-            _ => (GuestDisplayResolution)(-1),
-        };
-        return Enum.IsDefined(resolution);
-    }
+    private static bool TryParseDisplayResolution(string value, out GuestDisplayResolution resolution) =>
+        GuestDisplayResolutionNames.TryParse(value, out resolution);
 
     private static bool TryParseResolution(string value, out int width, out int height)
     {

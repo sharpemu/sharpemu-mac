@@ -452,6 +452,7 @@ public static partial class AgcExports
                 }
                 else
                 {
+                    owner._sinkRecords++;
                     owner._recorder!.Record(record);
                 }
             }
@@ -460,6 +461,7 @@ public static partial class AgcExports
             {
                 if (!owner.Producing)
                 {
+                    owner._sinkRecords++;
                     owner._recorder!.Record(record);
                     return;
                 }
@@ -521,6 +523,19 @@ public static partial class AgcExports
                     return;
                 case PendingDraw draw:
                 {
+                    RepeatVerification? repeatVerification = null;
+                    if (DrawRepeat.Mode != DrawRepeat.RepeatMode.Off && _recorder is not null &&
+                        TryRepeatPendingDraw(draw, out repeatVerification))
+                    {
+                        return;
+                    }
+
+                    var recordsBefore = _sinkRecords;
+                    var armsBefore = _recorder?.RepeatArms ?? 0;
+                    var costStarted = DrawCostSplit.Begin();
+                    DrawCostSplit.Mark(DrawCostSplit.Step.Start);
+                    var replayedBefore = _recorder?.DrawsReplayed ?? 0;
+                    var retainedBefore = _recorder?.DrawsRetained ?? 0;
                     using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DeferredDrawTranslation);
                     var executing = _executing;
                     _executing = draw.State;
@@ -544,6 +559,20 @@ public static partial class AgcExports
                         {
                             _parallel.Current = null;
                         }
+
+                        DrawCostSplit.Mark(DrawCostSplit.Step.End);
+                        if (costStarted != 0)
+                        {
+                            DrawCostSplit.End(costStarted,
+                                (_recorder?.DrawsReplayed ?? 0) != replayedBefore ? DrawCostSplit.Kind.Replayed
+                                : (_recorder?.DrawsRetained ?? 0) != retainedBefore ? DrawCostSplit.Kind.Retained
+                                : DrawCostSplit.Kind.Full);
+                        }
+                    }
+
+                    if (DrawRepeat.Mode != DrawRepeat.RepeatMode.Off && _recorder is not null)
+                    {
+                        NoteRepeatedDrawRan(draw, recordsBefore, armsBefore, repeatVerification);
                     }
 
                     return;

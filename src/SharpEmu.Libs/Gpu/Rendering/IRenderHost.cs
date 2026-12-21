@@ -355,6 +355,53 @@ public interface IRenderHost
     // (the engine replays only with the same table words). A host that does not keep that rule answers false.
     bool ReplaysTableDraws => false;
 
+    // Retained draw records (DrawRetain, RenderRecorder.Retain.cs). Right after SealDrawReplay sealed a full draw: a
+    // capture of what it bound that a later draw with the same replay-compared content may bind again in another
+    // submission or pass, or null with the reason.
+    object? CaptureRetainedDraw(out DrawRetain.CaptureRefusal refusal)
+    {
+        refusal = DrawRetain.CaptureRefusal.HostOff;
+        return null;
+    }
+
+    // Binds a retained capture for the draw (its own stage resources: user data and words the engine found equal), checked
+    // again in full against what the full path would bind now; Count when bound, else the refusal, before anything was
+    // bound. verifyOnly: binds nothing and keeps what it would have bound for VerifyRetainedDraw after the full path.
+    DrawRetain.Refusal TryRetainDraw(object capture, in PipelineHandle pipeline, in ShaderStageResources vertex,
+        in ShaderStageResources pixel, bool pixelActive, bool verifyOnly) => DrawRetain.Refusal.HostOff;
+
+    // SHARPEMU_DRAW_RETAIN=verify, after the full path of a draw TryRetainDraw(verifyOnly) accepted: null when the full
+    // path bound what the retained capture would have, else the first differing field, named.
+    string? VerifyRetainedDraw() => null;
+
+    // Draw repeat (DrawRepeat, RenderRecorder.Repeat.cs). The stream items the worker has finished plus the commands other
+    // threads ran on it, so two items are adjacent only when it moved by one between them; 0 when the host does not count
+    // its items, which refuses every repeat.
+    long DrawRepeatItem => 0;
+
+    // After a draw recorded as one plain native draw call: whether the host can draw it again with only another index
+    // range (the draw branch, the face passes), keeping the bindings it was encoded with. False disarms.
+    bool ArmDrawRepeat() => false;
+
+    // Once the armed draw's item has ended (its binding reset included): what its bindings stand on.
+    void SealDrawRepeat()
+    {
+    }
+
+    // Whether everything the sealed draw bound still stands (Count) or which part moved; disarms on a refusal.
+    DrawRepeat.Refusal CheckDrawRepeat() => DrawRepeat.Refusal.HostOff;
+
+    // Puts back the bindings the armed draw was encoded with that its binding reset cleared (CheckDrawRepeat passed).
+    void RestoreDrawRepeat()
+    {
+    }
+
+    // SHARPEMU_DRAW_REPEAT=verify: the state the last armed draw was encoded with besides its index buffer, as named
+    // values, and the index buffer it was drawn from.
+    IReadOnlyList<(string Name, object? Value)> DescribeDrawRepeatState() => [];
+
+    BufferBinding BoundIndexBuffer => default;
+
     void SealDispatchReplay()
     {
     }
