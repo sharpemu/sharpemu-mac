@@ -63,6 +63,7 @@ public sealed class DispatchRunTallyTests
                 while (!stop.IsCancellationRequested)
                 {
                     DispatchRunTally.NoteResolved(7, images, NoDescriptors, true, false, false, false);
+                    GcSafePoint.Poll();
                 }
             });
 

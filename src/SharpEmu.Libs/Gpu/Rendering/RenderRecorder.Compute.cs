@@ -77,6 +77,16 @@ internal sealed class ComputeDispatchSuspensions
     }
 }
 
+/// <summary>The dispatch replay's verify mode, settable by device tests.</summary>
+public static class DispatchReplayOptions
+{
+    /// <summary>
+    /// SHARPEMU_DISPATCH_REPLAY=verify: every replayed dispatch is bound again in full after the replay and the host
+    /// compares the two (IRenderHost.VerifyDispatchReplay), stopping at the first field that differs.
+    /// </summary>
+    public static bool Verify { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_REPLAY") == "verify";
+}
+
 internal sealed partial class RenderRecorder
 {
     private ComputeProgram? _keptComputeProgram;
@@ -423,13 +433,16 @@ internal sealed partial class RenderRecorder
     }
 
     private static readonly bool DispatchReplayEnabled = Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_REPLAY") != "0";
+
     private bool _dispatchReplayValid;
     private long _dispatchReplaySequence;
     private ShaderStageResources _dispatchReplayStage;
     private PipelineHandle _dispatchReplayPipeline;
     private static readonly ThreadCounter _dispatchReplays = new();
     private static readonly string[] DispatchMissNames =
-        ["sequence", "pipeline", "program", "images", "samplers", "buffers", "table", "extras", "ranges", "heaps", "mips", "host"];
+        ["sequence", "pipeline", "program", "images", "samplers", "buffers", "table", "extras", "ranges", "heaps", "mips", "host", "buffer_count"];
+    private static readonly ThreadCounter _dispatchReplaysRebinding = new();
+    private static readonly ThreadCounter _dispatchReplaysVerified = new();
     private static readonly ThreadCounter[] _dispatchMisses = Array.ConvertAll(DispatchMissNames, _ => new ThreadCounter());
 
     private static bool DispatchMiss(int reason)
@@ -450,7 +463,8 @@ internal sealed partial class RenderRecorder
             }
         }
 
-        return FormattableString.Invariant($"dispatch_replays={_dispatchReplays.Take()} dispatch_replay_miss=") +
+        return FormattableString.Invariant(
+                $"dispatch_replays={_dispatchReplays.Take()} dispatch_replays_rebinding={_dispatchReplaysRebinding.Take()} dispatch_replays_verified={_dispatchReplaysVerified.Take()} dispatch_replay_miss=") +
             (parts.Count == 0 ? "none" : string.Join(",", parts));
     }
 
@@ -486,25 +500,59 @@ internal sealed partial class RenderRecorder
         }
 
         var replaceTable = false;
+        var rebindBuffers = false;
         if (StageInputMismatch(in stage, in _dispatchReplayStage, compareThreadLimits: false) is var mismatch and >= 0)
         {
-            // Only the flattened table may differ: the host uploads it again and pushes its descriptor alone.
-            if (mismatch != 4)
+            // Only the flattened table may differ: the host uploads it again and pushes its descriptor alone. With a host
+            // that rebinds buffers, the buffer descriptors may differ too (their count may not): the host binds each
+            // buffer again as the full path binds it (IRenderHost.TryReplayDispatchRebinding).
+            if (mismatch == 3 && _host.ReplaysDispatchBufferChanges)
+            {
+                if (stage.Resources.Buffers.Length != _dispatchReplayStage.Resources.Buffers.Length)
+                {
+                    return DispatchMiss(12);
+                }
+
+                rebindBuffers = true;
+                replaceTable = !stage.Resources.FlattenedResourceTable.AsSpan().SequenceEqual(_dispatchReplayStage.Resources.FlattenedResourceTable);
+            }
+            else if (mismatch != 4)
             {
                 return DispatchMiss(2 + mismatch);
+            }
+            else
+            {
+                replaceTable = true;
             }
 
             if (StageInputMismatchAfterTable(in stage, in _dispatchReplayStage) is var after and >= 0)
             {
                 return DispatchMiss(2 + after);
             }
-
-            replaceTable = true;
         }
 
-        if (!_host.TryReplayDispatch(in pipeline, in stage, replaceTable))
+        if (!(rebindBuffers
+                ? _host.TryReplayDispatchRebinding(in pipeline, in stage, replaceTable)
+                : _host.TryReplayDispatch(in pipeline, in stage, replaceTable)))
         {
             return DispatchMiss(11);
+        }
+
+        if (rebindBuffers)
+        {
+            _dispatchReplaysRebinding.Increment();
+        }
+
+        if (DispatchReplayOptions.Verify && _host.SnapshotDispatchReplay() is { } replayed)
+        {
+            // The same dispatch bound in full after the replay; the host compares what each bound, and the full path's
+            // bindings are what the dispatch then runs with.
+            var fresh = PrepareBindings(input.Stage);
+            _host.BindResources(fresh);
+            Span<IPreparedBindings> freshStages = [fresh];
+            _host.CommitBindings(GpuBindPoint.Compute, in pipeline, freshStages);
+            _host.VerifyDispatchReplay(replayed, fresh);
+            _dispatchReplaysVerified.Increment();
         }
 
         var chain = _dispatchChain ??= new DispatchChain();

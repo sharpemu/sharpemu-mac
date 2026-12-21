@@ -586,6 +586,14 @@ internal sealed class RecordingRenderHost : IRenderHost
         return AcceptDispatchReplay;
     }
 
+    public bool ReplaysDispatchBufferChanges { get; set; }
+
+    bool IRenderHost.TryReplayDispatchRebinding(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable)
+    {
+        Calls.Add($"replay_dispatch_rebinding table={replaceTable}");
+        return AcceptDispatchReplay;
+    }
+
     public bool RetainTargetlessDraws { get; set; }
 
     public bool OrdersVertexWritesInsidePass { get; set; }

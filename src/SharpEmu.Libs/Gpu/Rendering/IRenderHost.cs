@@ -363,6 +363,23 @@ public interface IRenderHost
     // uploads again and binds by pushing that one descriptor.
     bool TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable) => false;
 
+    // Whether a dispatch whose buffer descriptors differ from the sealed one's (its images, samplers and the rest equal)
+    // may be replayed by TryReplayDispatchRebinding.
+    bool ReplaysDispatchBufferChanges => false;
+
+    // TryReplayDispatch for a stage whose buffer descriptors may differ from the sealed one's: the host binds every
+    // buffer again, as BindResources binds it, and writes the argument buffer when a range or length moved.
+    bool TryReplayDispatchRebinding(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable) => false;
+
+    // SHARPEMU_DISPATCH_REPLAY=verify: what a replay just bound, taken before the engine binds the same dispatch in full
+    // (PrepareBindings, BindResources, CommitBindings); VerifyDispatchReplay compares it with what the full path bound and
+    // stops with a fatal error naming the first field that differs. Null: the host has nothing to compare.
+    object? SnapshotDispatchReplay() => null;
+
+    void VerifyDispatchReplay(object snapshot, IPreparedBindings fresh)
+    {
+    }
+
     void RebindBuffers(IPreparedBindings prepared)
     {
     }

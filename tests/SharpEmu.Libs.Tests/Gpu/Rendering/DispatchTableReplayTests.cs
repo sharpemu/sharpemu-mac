@@ -39,9 +39,9 @@ public sealed class DispatchTableReplayTests : IDisposable
         GroupsZ = 1,
     };
 
-    private static List<string> RecordTwo(ResolvedDispatch first, ResolvedDispatch second)
+    private static List<string> RecordTwo(ResolvedDispatch first, ResolvedDispatch second, bool rebindsBuffers = false)
     {
-        var host = new RecordingRenderHost();
+        var host = new RecordingRenderHost { ReplaysDispatchBufferChanges = rebindsBuffers };
         var recorder = new RenderRecorder(host, new FakePipelineProvider(), strictDrawResources: true, returnsRecords: false);
         host.ItemSequence = 1;
         recorder.Record(first);
@@ -93,5 +93,33 @@ public sealed class DispatchTableReplayTests : IDisposable
 
         Assert.Equal(2, Count(calls, "commit Compute"));
         Assert.Equal(0, Count(calls, "seal_dispatch"));
+    }
+
+    // A host that rebinds buffers (IRenderHost.ReplaysDispatchBufferChanges) is asked to replay a dispatch whose buffer
+    // descriptors alone differ, with the table rule as before; their count must still match.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADispatchWhoseBuffersDifferReplaysByRebindingThemOnAHostThatDoes(bool tableDiffers)
+    {
+        var program = TableProgram();
+        var calls = RecordTwo(Dispatch(program, [1, 2, 3], [BufferDescriptor(VertexBase, 4, 16)]),
+            Dispatch(program, tableDiffers ? [4, 5, 6] : [1, 2, 3], [BufferDescriptor(VertexBase + 0x100, 4, 32)]), rebindsBuffers: true);
+
+        Assert.Equal(1, Count(calls, "commit Compute"));
+        Assert.Contains($"replay_dispatch_rebinding table={tableDiffers}", calls);
+        Assert.DoesNotContain(calls, call => call.StartsWith("replay_dispatch table", StringComparison.Ordinal));
+        Assert.Equal(2, Count(calls, "dispatch 1 1 1"));
+    }
+
+    [Fact]
+    public void ADispatchWithAnotherBufferCountTakesTheFullPathEvenOnARebindingHost()
+    {
+        var program = TableProgram();
+        var calls = RecordTwo(Dispatch(program, [1, 2, 3], [BufferDescriptor(VertexBase, 4, 16)]),
+            Dispatch(program, [1, 2, 3], [BufferDescriptor(VertexBase, 4, 16), BufferDescriptor(VertexBase + 0x100, 4, 16)]), rebindsBuffers: true);
+
+        Assert.Equal(2, Count(calls, "commit Compute"));
+        Assert.DoesNotContain(calls, call => call.StartsWith("replay_dispatch", StringComparison.Ordinal));
     }
 }
