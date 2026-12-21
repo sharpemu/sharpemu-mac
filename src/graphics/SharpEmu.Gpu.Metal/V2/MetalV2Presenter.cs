@@ -651,10 +651,15 @@ internal static partial class MetalV2Presenter
                 }
 
                 _presentSampler = CreateLinearSampler(_device);
-                _upscaler = new MetalPresentUpscaler(_device, MetalPresentUpscaler.EnabledByEnvironment);
-                Console.Error.WriteLine(
-                    $"[METAL-PRESENT][INFO] Output scaling: {(_upscaler.Enabled ? "MetalFX spatial" : "bilinear")} " +
-                    $"for frames smaller than their place in the window ({MetalPresentUpscaler.EnvironmentVariable}).");
+                _upscaler = new MetalPresentUpscaler(_device, MetalPresentUpscaler.ModeFromEnvironment());
+                Console.Error.WriteLine(_upscaler.Mode switch
+                {
+                    MetalPresentUpscaleMode.Auto =>
+                        $"[METAL-PRESENT][INFO] Output scaling: MetalFX spatial for frames below 1920x1080 smaller than their place in the window, bilinear otherwise ({MetalPresentUpscaler.EnvironmentVariable}=auto).",
+                    MetalPresentUpscaleMode.Always =>
+                        $"[METAL-PRESENT][INFO] Output scaling: MetalFX spatial for frames smaller than their place in the window ({MetalPresentUpscaler.EnvironmentVariable}=1).",
+                    _ => $"[METAL-PRESENT][INFO] Output scaling: bilinear ({MetalPresentUpscaler.EnvironmentVariable}=0 or SHARPEMU_METAL_V2_METALFX=0).",
+                });
                 InitializeHdrOutput(window);
                 SyncDrawableSize();
                 // The system menu and screenshots read frames back and pause on a still frame through this presenter.
@@ -1427,7 +1432,7 @@ internal static partial class MetalV2Presenter
         }
 
         var target = MetalPresentUpscaler.TargetSize(
-            PresentViewportFor(width, height, fill: false), width, height, _videoOptions.ScalingMode);
+            PresentViewportFor(width, height, fill: false), width, height, _videoOptions.ScalingMode, upscaler.Mode);
         var format = (ulong)MetalNative.Send(texture, MetalNative.Selector("pixelFormat"));
         var scaled = upscaler.Scale(commandBuffer, texture, width, height, format, sequence, target);
         return scaled != 0 && target is { } size

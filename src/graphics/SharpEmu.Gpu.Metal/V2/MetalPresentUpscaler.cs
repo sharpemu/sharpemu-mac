@@ -14,11 +14,21 @@ internal enum MetalPresentUpscalePath
     Refused,     // MetalFX was wanted but would not take the frame: drawn bilinear, logged once per reason
 }
 
+/// <summary>When the presenter scales a guest frame with MetalFX (<see cref="MetalPresentUpscaler.EnvironmentVariable"/>).</summary>
+internal enum MetalPresentUpscaleMode
+{
+    Auto,    // unset or "auto": only a frame below 1920x1080 (MetalPresentUpscaler.AutoBelowWidth/Height)
+    Always,  // "1": every frame smaller than its place in the window
+    Never,   // "0", or SHARPEMU_METAL_V2_METALFX=0: the bilinear stretch
+}
+
 /// <summary>
 /// The presenter's output scaler. When the guest's display buffer is smaller than the place the frame takes in the
 /// window (a display resolution below the window size, or a Retina window), the frame is scaled to that size with
 /// MetalFX spatial scaling and then drawn 1:1, instead of being stretched by the present pass's bilinear sampler.
-/// Needs no motion data, so every title gets it. Default on; <see cref="EnvironmentVariable"/>=0 (or
+/// Needs no motion data, so every title gets it. By default (<see cref="MetalPresentUpscaleMode.Auto"/>) only a frame
+/// below 1920x1080 is scaled, so the default 1080p output keeps its picture and its GPU time (about 1.9 ms per frame
+/// into a Retina window); <see cref="EnvironmentVariable"/>=1 scales every frame smaller than its place, and =0 (or
 /// <c>SHARPEMU_METAL_V2_METALFX=0</c>) keeps the bilinear stretch. A frame MetalFX will not take is drawn bilinear and
 /// the reason is logged once and counted (<see cref="Report"/>), never silently.
 /// </summary>
@@ -52,7 +62,7 @@ internal sealed class MetalPresentUpscaler : IDisposable
     private const ulong StorageModePrivate = 2;
 
     private readonly nint _device;
-    private readonly bool _enabled;
+    private readonly MetalPresentUpscaleMode _mode;
     private readonly long[] _paths = new long[Enum.GetValues<MetalPresentUpscalePath>().Length];
     private readonly HashSet<string> _logged = new(StringComparer.Ordinal);
     private readonly HashSet<ScalerKey> _refusedKeys = [];
@@ -63,20 +73,56 @@ internal sealed class MetalPresentUpscaler : IDisposable
     private nint _lastSource;
     private long _lastSequence;
 
-    public MetalPresentUpscaler(nint device, bool enabled)
+    // Auto scales only a frame at most this size on both axes and smaller on one (720p, 1600x900, 1920x800, 540p).
+    internal const uint AutoBelowWidth = 1920;
+    internal const uint AutoBelowHeight = 1080;
+
+    public MetalPresentUpscaler(nint device, MetalPresentUpscaleMode mode)
     {
         _device = device;
-        _enabled = enabled;
+        _mode = mode;
     }
 
-    /// <summary>The switch: on unless <see cref="EnvironmentVariable"/> or <c>SHARPEMU_METAL_V2_METALFX</c> is <c>0</c>.</summary>
-    internal static bool EnabledBy(string? presentSwitch, string? metalFxSwitch) =>
-        presentSwitch?.Trim() != "0" && metalFxSwitch?.Trim() != "0";
+    /// <summary>
+    /// The switch: <c>SHARPEMU_METAL_V2_METALFX=0</c> or <see cref="EnvironmentVariable"/>=0 is
+    /// <see cref="MetalPresentUpscaleMode.Never"/>, 1 is <see cref="MetalPresentUpscaleMode.Always"/>, unset or
+    /// <c>auto</c> is <see cref="MetalPresentUpscaleMode.Auto"/>. Any other value is <c>null</c>: the caller refuses it
+    /// loudly and keeps the default.
+    /// </summary>
+    internal static MetalPresentUpscaleMode? ModeBy(string? presentSwitch, string? metalFxSwitch)
+    {
+        if (metalFxSwitch?.Trim() == "0")
+        {
+            return MetalPresentUpscaleMode.Never;
+        }
 
-    internal static bool EnabledByEnvironment => EnabledBy(
-        Environment.GetEnvironmentVariable(EnvironmentVariable), Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_METALFX"));
+        return presentSwitch?.Trim().ToLowerInvariant() switch
+        {
+            null or "" or "auto" => MetalPresentUpscaleMode.Auto,
+            "1" => MetalPresentUpscaleMode.Always,
+            "0" => MetalPresentUpscaleMode.Never,
+            _ => null,
+        };
+    }
 
-    public bool Enabled => _enabled;
+    /// <summary>The mode the environment asks for; a value <see cref="ModeBy"/> does not know is logged and the default
+    /// (<see cref="MetalPresentUpscaleMode.Auto"/>) is used.</summary>
+    internal static MetalPresentUpscaleMode ModeFromEnvironment()
+    {
+        var present = Environment.GetEnvironmentVariable(EnvironmentVariable);
+        if (ModeBy(present, Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_METALFX")) is { } mode)
+        {
+            return mode;
+        }
+
+        Console.Error.WriteLine(
+            $"[METAL-PRESENT][WARN] {EnvironmentVariable}={present} ignored: expected auto, 1 or 0; output scaling stays auto.");
+        return MetalPresentUpscaleMode.Auto;
+    }
+
+    public MetalPresentUpscaleMode Mode => _mode;
+
+    public bool Enabled => _mode != MetalPresentUpscaleMode.Never;
 
     public long PathCount(MetalPresentUpscalePath path) => Interlocked.Read(ref _paths[(int)path]);
 
@@ -84,12 +130,21 @@ internal sealed class MetalPresentUpscaler : IDisposable
     /// The size a <paramref name="frameWidth"/> x <paramref name="frameHeight"/> frame is scaled to before it is drawn
     /// into <paramref name="viewport"/>, or null when it is drawn as it is: the viewport is not larger on both axes (no
     /// upscale, or a stretch that shrinks one axis), the user asked for integer scaling (whole-pixel blocks, which a
-    /// reconstructing scaler would undo), or the viewport is beyond a texture's size.
+    /// reconstructing scaler would undo), the viewport is beyond a texture's size, or under
+    /// <see cref="MetalPresentUpscaleMode.Auto"/> the frame is not below 1920x1080.
     /// </summary>
     internal static (uint Width, uint Height)? TargetSize(
-        PresentViewport viewport, uint frameWidth, uint frameHeight, HostScalingMode mode)
+        PresentViewport viewport, uint frameWidth, uint frameHeight, HostScalingMode mode,
+        MetalPresentUpscaleMode upscale = MetalPresentUpscaleMode.Always)
     {
-        if (mode == HostScalingMode.Integer || frameWidth == 0 || frameHeight == 0)
+        if (mode == HostScalingMode.Integer || frameWidth == 0 || frameHeight == 0 || upscale == MetalPresentUpscaleMode.Never)
+        {
+            return null;
+        }
+
+        if (upscale == MetalPresentUpscaleMode.Auto &&
+            (frameWidth > AutoBelowWidth || frameHeight > AutoBelowHeight ||
+             (frameWidth == AutoBelowWidth && frameHeight == AutoBelowHeight)))
         {
             return null;
         }
@@ -113,7 +168,7 @@ internal sealed class MetalPresentUpscaler : IDisposable
     public nint Scale(nint commandBuffer, nint source, uint width, uint height, ulong format, long sequence,
         (uint Width, uint Height)? target)
     {
-        if (!_enabled || target is not { } size)
+        if (!Enabled || target is not { } size)
         {
             Count(MetalPresentUpscalePath.Bilinear);
             return 0;

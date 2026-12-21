@@ -21,14 +21,40 @@ public sealed class MetalPresentUpscalerTests(ITestOutputHelper output)
     private static readonly Lazy<nint> Device = new(MetalNative.MTLCreateSystemDefaultDevice);
 
     [Theory]
-    [InlineData(null, null, true)]
-    [InlineData("1", null, true)]
-    [InlineData("0", null, false)]
-    [InlineData(" 0 ", null, false)]
-    [InlineData(null, "0", false)]
-    [InlineData("1", "0", false)]
-    public void TheSwitchIsOnUnlessEitherSwitchIsZero(string? present, string? metalFx, bool enabled) =>
-        Assert.Equal(enabled, MetalPresentUpscaler.EnabledBy(present, metalFx));
+    [InlineData(null, null, "Auto")]
+    [InlineData("", null, "Auto")]
+    [InlineData(" Auto ", null, "Auto")]
+    [InlineData("1", null, "Always")]
+    [InlineData("0", null, "Never")]
+    [InlineData(" 0 ", null, "Never")]
+    [InlineData(null, "0", "Never")]
+    [InlineData("1", "0", "Never")]
+    [InlineData("yes", null, null)]
+    public void TheSwitchIsAutoUnlessSet(string? present, string? metalFx, string? mode) =>
+        Assert.Equal(mode, MetalPresentUpscaler.ModeBy(present, metalFx)?.ToString());
+
+    [Theory]
+    // The default 1080p output in a Retina window keeps the bilinear stretch (no 1.9 ms MetalFX pass, same picture).
+    [InlineData(1920u, 1080u, false)]
+    // A larger display buffer is never scaled up.
+    [InlineData(2560u, 1440u, false)]
+    // Frames below 1920x1080 are.
+    [InlineData(1280u, 720u, true)]
+    [InlineData(960u, 540u, true)]
+    [InlineData(1600u, 900u, true)]
+    [InlineData(1920u, 800u, true)]
+    // Wider than 1920 is not below 1920x1080, whatever its height.
+    [InlineData(2048u, 800u, false)]
+    public void AutoScalesOnlyFramesBelow1080p(uint frameWidth, uint frameHeight, bool scaled)
+    {
+        var viewport = PresentViewport.For(3600, 2025, frameWidth, frameHeight, HostScalingMode.Fit, fill: false);
+        var auto = MetalPresentUpscaler.TargetSize(viewport, frameWidth, frameHeight, HostScalingMode.Fit, MetalPresentUpscaleMode.Auto);
+        Assert.Equal(scaled, auto is not null);
+        // 1 scales every frame smaller than its place; 0 none.
+        Assert.Equal(frameWidth <= 3600 && frameHeight <= 2025,
+            MetalPresentUpscaler.TargetSize(viewport, frameWidth, frameHeight, HostScalingMode.Fit, MetalPresentUpscaleMode.Always) is not null);
+        Assert.Null(MetalPresentUpscaler.TargetSize(viewport, frameWidth, frameHeight, HostScalingMode.Fit, MetalPresentUpscaleMode.Never));
+    }
 
     [Theory]
     // 960x540 into a fitted 3600x2025 viewport: scaled to the viewport.
@@ -85,7 +111,7 @@ public sealed class MetalPresentUpscalerTests(ITestOutputHelper output)
         }
 
         using var rig = new SuperResolutionRig(Device.Value);
-        using var upscaler = new MetalPresentUpscaler(Device.Value, enabled: true);
+        using var upscaler = new MetalPresentUpscaler(Device.Value, MetalPresentUpscaleMode.Always);
         const uint W = 96, H = 54, OutW = 192, OutH = 108;
         var source = rig.Texture(SuperResolutionRig.Rgba16Float, W, H);
         rig.UploadGray(source, W, H, (x, y) => Smooth(x + 0.5, y + 0.5));
@@ -138,7 +164,7 @@ public sealed class MetalPresentUpscalerTests(ITestOutputHelper output)
         }
 
         using var rig = new SuperResolutionRig(Device.Value);
-        using var upscaler = new MetalPresentUpscaler(Device.Value, enabled: true);
+        using var upscaler = new MetalPresentUpscaler(Device.Value, MetalPresentUpscaleMode.Always);
         var source = rig.Texture(MtlFormat.Rgba8Uint, 32, 18);
         var writer = new StringWriter();
         var previous = Console.Error;
@@ -171,13 +197,13 @@ public sealed class MetalPresentUpscalerTests(ITestOutputHelper output)
 
         using var rig = new SuperResolutionRig(Device.Value);
         var source = rig.Texture(SuperResolutionRig.Rgba16Float, 32, 18);
-        using (var off = new MetalPresentUpscaler(Device.Value, enabled: false))
+        using (var off = new MetalPresentUpscaler(Device.Value, MetalPresentUpscaleMode.Never))
         {
             Assert.Equal(0, Run(rig, off, source, 32, 18, sequence: 1, (64, 36)));
             Assert.Equal(1, off.PathCount(MetalPresentUpscalePath.Bilinear));
         }
 
-        using var on = new MetalPresentUpscaler(Device.Value, enabled: true);
+        using var on = new MetalPresentUpscaler(Device.Value, MetalPresentUpscaleMode.Always);
         Assert.Equal(0, Run(rig, on, source, 32, 18, sequence: 1, target: null));
         Assert.Equal(1, on.PathCount(MetalPresentUpscalePath.Bilinear));
         Assert.Equal(0, on.PathCount(MetalPresentUpscalePath.MetalFx));
@@ -222,7 +248,7 @@ public sealed class MetalPresentUpscalerTests(ITestOutputHelper output)
                     continue;
                 }
 
-                using var upscaler = new MetalPresentUpscaler(Device.Value, enabled: true);
+                using var upscaler = new MetalPresentUpscaler(Device.Value, MetalPresentUpscaleMode.Always);
                 nint scaled = 0;
                 var samples = new List<double>();
                 for (var frame = 1; frame <= 24; frame++)
