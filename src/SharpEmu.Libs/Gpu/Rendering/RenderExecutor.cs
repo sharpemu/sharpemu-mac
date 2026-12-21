@@ -379,6 +379,7 @@ public sealed partial class RenderExecutor
             SpinDebugDelay();
         }
 
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorEntry);
         var record = _pool.RentDraw();
         record.Announce = true;
         record.Debug = new DebugInformation(RecordedOperation.DrawIndex, submitId, arguments.IndexCount, 0, 1, arguments.InstanceCount, arguments.IndexAddress);
@@ -534,6 +535,7 @@ public sealed partial class RenderExecutor
             }
         }
 
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorChecks);
         ref var state = ref record.State;
         state.SetDrawOffsets(arguments.StartInstanceUserData, arguments.BaseVertexUserData);
         if (!TryResolveDrawTargets(banks, in draw, ref state, record))
@@ -545,6 +547,7 @@ public sealed partial class RenderExecutor
         }
 
         record.TargetsResolved = true;
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorTargets);
         if (arguments.IndirectArgumentsAddress != 0 && !_host.TakesTargetlessIndirectDrawArguments &&
             state.ColorCount == 0 && !state.Depth.HasTarget)
         {
@@ -555,6 +558,7 @@ public sealed partial class RenderExecutor
         }
 
         ResolveShaderPrograms(banks, ref state, indexed: true);
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorPrograms);
         if (arguments.IndirectArgumentsAddress != 0 && _host.TakesTargetlessIndirectDrawArguments &&
             MayRetainTargetlessDraw(ref state))
         {
@@ -663,6 +667,7 @@ public sealed partial class RenderExecutor
         record.IndexedTrace = traceSample;
         record.PacketAddress = tracePacket;
         FillDraw(record, banks, in draw, ref state, topology, in emission, in indexSource, primitiveRestart, setBindDebug: true, setAutoDebug: false);
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorFill);
         // An indirect draw arrives here with its arguments address when the GPU reads them, and without it once
         // DrawIndexedWithCpuArguments read them.
         record.RepeatableArguments = indirect && expandedIndices is null && traceSample is null && !RenderTrace.Enabled && !MeshDrawTrace.Active &&
@@ -886,6 +891,7 @@ public sealed partial class RenderExecutor
             SpinDebugDelay();
         }
 
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorEntry);
         var record = _pool.RentDraw();
         record.Announce = true;
         record.Debug = new DebugInformation(RecordedOperation.DrawIndexAuto, submitId, arguments.VertexCount, 0, arguments.FirstVertex, arguments.InstanceCount, arguments.FirstInstance);
@@ -972,6 +978,7 @@ public sealed partial class RenderExecutor
 
         ValidateChangedDrawRegisters(banks);
         var draw = new DrawCall("DrawAuto", RecordedOperation.DrawIndexAuto, arguments.VertexCount, arguments.InstanceCount, arguments.FirstInstance);
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorChecks);
         ref var state = ref record.State;
         state.SetDrawOffsets(arguments.StartInstanceUserData, arguments.BaseVertexUserData);
         if (!TryResolveDrawTargets(banks, in draw, ref state, record))
@@ -983,6 +990,7 @@ public sealed partial class RenderExecutor
         }
 
         record.TargetsResolved = true;
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorTargets);
         if (!ResolveTopology(userConfig, out var topology))
         {
             TraceDrawDisposition(banks, in draw, "no-primitive-topology");
@@ -993,6 +1001,7 @@ public sealed partial class RenderExecutor
         }
 
         ResolveShaderPrograms(banks, ref state, indirect: arguments.IndirectArgumentsAddress != 0);
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorPrograms);
         if (arguments.IndirectArgumentsAddress != 0 &&
             (_host.TakesTargetlessIndirectDrawArguments
                 ? MayRetainTargetlessDraw(ref state)
@@ -1110,6 +1119,7 @@ public sealed partial class RenderExecutor
             arguments.IndirectArgumentsAddress);
         record.PacketAddress = arguments.PacketAddress;
         FillDraw(record, banks, in draw, ref state, topology, in emission, default, primitiveRestart: false, setBindDebug: false, setAutoDebug: true);
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorFill);
         TraceDrawTargets(banks, "recorded");
         Record(record);
     }
@@ -1147,7 +1157,9 @@ public sealed partial class RenderExecutor
         record.ContextStamp = banks.ContextStamp;
         record.DynamicStamp = banks.Stamp(RegisterStamp.ContextDynamic);
         record.TargetVersion = _drawResolution.TargetVersion;
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorAdapt);
         record.Dynamic = ResolveDynamicState(banks, in state, WrittenColorTargets(context, in state, pixelProgram), record.SubmitId, record.PacketAddress);
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorDynamic);
         if (record.Dynamic.DepthBiasPerFace && DrawWritesMemory(vertexInput.Stage))
         {
             // The host draws each face separately, which runs the vertex stage twice.
@@ -1726,6 +1738,7 @@ public sealed partial class RenderExecutor
         // How the pixel program reads its sample inputs (upstream's DrawSampleShading); part of the inputs a prefetched
         // resolution must match, and passed to IShaderPipelineProvider.GetGraphicsPrograms by ResolveGraphicsPrograms.
         inputs.SampleShading = SampleShadingOf(banks, ref state);
+        DrawCostSplit.Mark(DrawCostSplit.Step.ExecutorInputs);
         if (TryTakeCarriedPrograms(banks, in inputs, ref state))
         {
             return;

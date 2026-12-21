@@ -13,7 +13,8 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 /// full path. On with SHARPEMU_PROFILE_RENDER=1 or SHARPEMU_DIAG_DRAW_COST=1; it reads two timestamps per draw.
 /// Reported in the recorder's in-place report as draw_cost=(replayed=n/us,retained=n/us,full=n/us), us per draw.
 /// SHARPEMU_DIAG_DRAW_COST=steps also splits a replayed and a retained draw into the steps it passes (Step: the executor
-/// before the record reaches the recorder, the kept-target match, the replay decision, the prelude, attachments + index +
+/// before the record reaches the recorder, itself split at the main path's marks in DrawIndexedCore/DrawAutoCore/FillDraw
+/// (entry, checks, target layout, program inputs, program take, adaptations, dynamic state, fill), the kept-target match, the replay decision, the prelude, attachments + index +
 /// pipeline, the host's bind, state + pass begin, pipeline bind + emit, keep targets, seal, the item's tail), reported as
 /// draw_steps_replayed=(...) and draw_steps_retained=(...) in us per draw.
 /// </summary>
@@ -29,6 +30,14 @@ public static class DrawCostSplit
     public enum Step
     {
         Start,
+        ExecutorEntry,
+        ExecutorChecks,
+        ExecutorTargets,
+        ExecutorInputs,
+        ExecutorPrograms,
+        ExecutorAdapt,
+        ExecutorDynamic,
+        ExecutorFill,
         Executor,
         KeptTargets,
         Decision,
@@ -44,7 +53,8 @@ public static class DrawCostSplit
     }
 
     private static readonly string[] StepNames =
-        ["start", "executor", "kept_targets", "decision", "prelude", "attachments_pipeline", "host_bind", "pass_begin", "emit",
+        ["start", "executor_entry", "executor_checks", "executor_targets", "executor_inputs", "executor_programs", "executor_adapt",
+            "executor_dynamic", "executor_fill", "executor", "kept_targets", "decision", "prelude", "attachments_pipeline", "host_bind", "pass_begin", "emit",
             "keep_targets", "seal", "end"];
 
     // The worker's marks of the item running now (one worker thread records draws).
