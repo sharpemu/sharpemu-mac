@@ -50,15 +50,20 @@ public sealed class Gen5ExactLaneObservationTests
 
     private void Read(uint register) => Write(9, register);
 
-    private uint Image(string opcode, uint dmask, uint address, uint data, uint dimension = 1, uint[]? registers = null, bool d16 = false) =>
+    private uint Image(string opcode, uint dmask, uint address, uint data, uint dimension = 1, uint[]? registers = null, bool d16 = false,
+        bool tfe = false, bool lwe = false) =>
         Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Mimg, opcode, [0u, 0u],
             [Gen5Operand.Vector(address), Gen5Operand.Scalar(40), Gen5Operand.Scalar(48)], [Gen5Operand.Vector(data)],
-            new Gen5ImageControl(dmask, address, registers ?? [], data, 40, 48, dimension, false, Glc: false, Slc: false, A16: false, D16: d16)));
+            new Gen5ImageControl(dmask, address, registers ?? [], data, 40, 48, dimension, false, Glc: false, Slc: false, A16: false, D16: d16)
+            {
+                Tfe = tfe,
+                Lwe = lwe,
+            }));
 
-    private uint Load(string opcode, uint count, uint address, uint data) =>
+    private uint Buffer(string opcode, uint count, uint address, uint data, bool offset = false, bool tfe = false) =>
         Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Mubuf, opcode, [0u, 0u],
             [Gen5Operand.Vector(address), Gen5Operand.Scalar(40)], [Gen5Operand.Vector(data)],
-            new Gen5BufferMemoryControl(count, address, data, 40, 0, IndexEnabled: true, OffsetEnabled: false, Glc: false, Slc: false)));
+            new Gen5BufferMemoryControl(count, address, data, 40, 0, IndexEnabled: true, OffsetEnabled: offset, Glc: false, Slc: false, Tfe: tfe)));
 
     private uint Dpp(uint destination, uint source, bool fetchInactive = false, bool boundControl = true, uint rows = 0xF, uint banks = 0xF) =>
         Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vop1, "VMovB32", [0u, 0u],
@@ -133,11 +138,68 @@ public sealed class Gen5ExactLaneObservationTests
         Narrow();
         var write = Write(register);
         Restore(20);
-        Load(opcode, 1, 4, 10);
+        Buffer(opcode, 1, 4, 10);
         Read(10);
 
         Assert.Equal(free, Unobserved(write, register));
         Assert.False(Unobserved(write, register, exact: false));
+    }
+
+    [Theory]
+    [InlineData("BufferLoadDword", 1u, true, 5u, false)]        // its offset operand
+    [InlineData("BufferLoadDword", 1u, true, 6u, true)]
+    [InlineData("BufferStoreDwordx2", 2u, false, 11u, false)]   // its second data dword
+    [InlineData("BufferStoreDwordx2", 2u, false, 12u, true)]
+    public void ABufferInstruction_ReadsEveryOperandItHas(string opcode, uint count, bool offset, uint register, bool free)
+    {
+        Save(20);
+        Narrow();
+        var write = Write(register);
+        Restore(20);
+        Buffer(opcode, count, 4, 10, offset);
+
+        Assert.Equal(free, Unobserved(write, register));
+    }
+
+    // A status dword follows the data under TFE and LWE. A lane may keep what the register held, so it counts as read.
+    [Theory]
+    [InlineData("ImageLoad", false, false, true)]
+    [InlineData("ImageLoad", true, false, false)]
+    [InlineData("ImageLoad", false, true, false)]
+    [InlineData("BufferLoadDword", false, false, true)]
+    [InlineData("BufferLoadDword", true, false, false)]
+    public void AStatusDword_KeepsWhatItsRegisterHeld(string opcode, bool tfe, bool lwe, bool free)
+    {
+        Save(20);
+        Narrow();
+        var write = Write(11);
+        Restore(20);
+        if (opcode == "ImageLoad")
+        {
+            Image(opcode, 1, 4, 10, tfe: tfe, lwe: lwe);
+        }
+        else
+        {
+            Buffer(opcode, 1, 4, 10, tfe: tfe);
+        }
+
+        Assert.Equal(free, Unobserved(write, 11));
+    }
+
+    [Theory]
+    [InlineData("GlobalLoadDword", true)]
+    [InlineData("GlobalLoadShortD16", false)]
+    [InlineData("GlobalLoadUbyteD16Hi", false)]
+    public void AGlobalLoad_ReplacesWholeRegisters_UnlessItLoadsAHalf(string opcode, bool free)
+    {
+        Save(20);
+        Narrow();
+        var write = Write(10);
+        Restore(20);
+        Add(GlobalMemory(0, opcode, 40, 4, 10, 0));
+        Read(10);
+
+        Assert.Equal(free, Unobserved(write, 10));
     }
 
     // A load's own result under a narrowed EXEC is planned like an ALU write.
@@ -404,6 +466,31 @@ public sealed class Gen5ExactLaneObservationTests
         Assert.Equal(free, Unobserved(write, 6));
     }
 
+    // s22 keeps what the instruction leaves of the outer lanes and s24; the write then runs in s24 and s22 reads it.
+    [Theory]
+    [InlineData("SAndSaveexecB64", true)]
+    [InlineData("SAndn2SaveexecB64", true)]
+    [InlineData("SAndn1SaveexecB64", false)]   // the other branch: the lanes outside s24
+    [InlineData("SOrSaveexecB64", false)]
+    [InlineData("SXorSaveexecB64", false)]
+    [InlineData("SOrn2SaveexecB64", false)]
+    [InlineData("SNandSaveexecB64", false)]
+    public void ASaveexec_LeavesLanesOfItsMaskOnly_WhenItMasksWithIt(string opcode, bool free)
+    {
+        Save(20);
+        Narrow();
+        Save(24);
+        Restore(20);
+        Add(Sop1(0, opcode, 28, Gen5Operand.Scalar(24)));
+        Save(22);
+        Restore(24);
+        var write = Write(6);
+        Restore(22);
+        Read(6);
+
+        Assert.Equal(free, Unobserved(write, 6));
+    }
+
     // ---- The address layout ----
 
     [Theory]
@@ -418,6 +505,8 @@ public sealed class Gen5ExactLaneObservationTests
     [InlineData("ImageSampleD", 1u, false, 6)]
     [InlineData("ImageSampleDG16", 1u, false, 4)]
     [InlineData("ImageSampleD", 2u, false, 9)]
+    [InlineData("ImageSampleDG16", 0u, false, 3)]      // each direction's gradients fill whole dwords
+    [InlineData("ImageSampleDG16", 2u, false, 7)]
     [InlineData("ImageSampleCBClO", 5u, false, 7)]
     [InlineData("ImageGather4CLzO", 1u, false, 4)]
     [InlineData("ImageGetResinfo", 5u, false, 1)]
