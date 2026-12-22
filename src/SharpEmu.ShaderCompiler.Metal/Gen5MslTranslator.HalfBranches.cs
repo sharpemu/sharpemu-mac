@@ -26,22 +26,25 @@ namespace SharpEmu.ShaderCompiler.Metal;
 //     S_CBRANCH_EXECZ inside it is half-local too (one the wave takes as a whole exchanges).
 // Then the branch tests this half's EXEC (simd_ballot) and the mask-ballot elision drops the
 // exchange no reader is left for. The body's emitted text is checked again once the ballots
-// are resolved; one that still exchanges has the program translated without these branches.
+// are resolved; if one still exchanges, the program is translated again with the branches
+// around that exchange taken by the whole wave.
 public static partial class Gen5MslTranslator
 {
     private sealed partial class CompilationContext
     {
         private const int SccLiveSlot = 128;
 
-        /// <summary>Blocks whose closing S_CBRANCH_EXECZ each half takes on its own (null when none).</summary>
-        private bool[]? _halfLocalBranchBlocks;
+        /// <summary>For a block whose closing S_CBRANCH_EXECZ each half takes on its own, the block
+        /// it skips to; 0 for every other block (null when there is none). The blocks between must
+        /// hold no exchange.</summary>
+        private int[]? _halfLocalBranchJoins;
 
-        /// <summary>The blocks those branches skip, which must hold no exchange.</summary>
-        private bool[]? _halfLocalBranchBodies;
+        /// <summary>The PCs of the half-local branches whose body still exchanges once the mask
+        /// ballots are resolved; the program is then compiled again with those refused.</summary>
+        internal IReadOnlyCollection<uint> ExchangingHalfBranches { get; private set; } = [];
 
-        /// <summary>Set when a half-local branch body still exchanges once the mask ballots are
-        /// resolved; the program is then compiled again without half-local branches.</summary>
-        internal bool HalfLocalBranchExchanged { get; private set; }
+        /// <summary>The PCs of branches an earlier translation of the program found exchanging.</summary>
+        private readonly IReadOnlySet<uint> _refusedHalfBranches;
 
         private static readonly bool HalfBranchReport =
             Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCH_REPORT") == "1";
@@ -64,7 +67,7 @@ public static partial class Gen5MslTranslator
         }
 
         private bool IsHalfLocalBranchBlock(int block) =>
-            _halfLocalBranchBlocks is { } blocks && block < blocks.Length && blocks[block];
+            _halfLocalBranchJoins is { } joins && block < joins.Length && joins[block] != 0;
 
         private bool HalfLocalBranchesApply =>
             _options.HalfLocalExecBranches && _stage == Gen5MslStage.Compute && _waveLaneCount == 64 &&
@@ -163,6 +166,12 @@ public static partial class Gen5MslTranslator
                 }
 
                 candidate[block] = true;
+                if (_refusedHalfBranches.Contains(last.Pc))
+                {
+                    ReportHalfBranch(last, "its body exchanged in an earlier translation");
+                    continue;
+                }
+
                 if (join <= block + 1)
                 {
                     ReportHalfBranch(last, "backward or empty body");
@@ -203,27 +212,15 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            bool[]? branches = null;
-            bool[]? bodies = null;
             for (var block = 0; block < count; block++)
             {
-                if (!accepted[block])
+                if (accepted[block])
                 {
-                    continue;
-                }
-
-                ReportHalfBranch(instructions[blocks[block].EndIndex - 1], "accepted");
-                branches ??= new bool[count];
-                bodies ??= new bool[count];
-                branches[block] = true;
-                for (var inside = block + 1; inside < takenTargets[block]; inside++)
-                {
-                    bodies[inside] = true;
+                    ReportHalfBranch(instructions[blocks[block].EndIndex - 1], "accepted");
+                    _halfLocalBranchJoins ??= new int[count];
+                    _halfLocalBranchJoins[block] = takenTargets[block];
                 }
             }
-
-            _halfLocalBranchBlocks = branches;
-            _halfLocalBranchBodies = bodies;
         }
 
         /// <summary>Whether blocks [first, join) form a body a half may skip alone (see the file
@@ -456,7 +453,8 @@ public static partial class Gen5MslTranslator
         private static bool WritesExec(Gen5ShaderInstruction instruction)
         {
             var opcode = instruction.Opcode;
-            if (opcode.StartsWith("VCmpx", StringComparison.Ordinal) || opcode.Contains("Saveexec", StringComparison.Ordinal))
+            if (opcode.StartsWith("VCmpx", StringComparison.Ordinal) || opcode.Contains("Saveexec", StringComparison.Ordinal) ||
+                opcode.Contains("Wrexec", StringComparison.Ordinal))
             {
                 return true;
             }
@@ -558,10 +556,9 @@ public static partial class Gen5MslTranslator
             };
         }
 
-        /// <summary>Scalar registers (and SCC) live into each block. Reads are over-approximated
-        /// (a memory instruction's scalar operand reads the eight registers from it, any other the
-        /// pair), writes kill only what an instruction certainly writes, so a register is never
-        /// missed as live.</summary>
+        /// <summary>Scalar registers (and SCC) live into each block. An ALU instruction reads
+        /// what its operands cover, any other at least that; writes kill only what an instruction
+        /// certainly writes, so a register is never missed as live.</summary>
         private (UInt128[] LiveIn, bool[] SccLiveIn) ScalarLiveness(IReadOnlyList<ShaderBlock> blocks, int[][] successors)
         {
             var instructions = _request.Program.Instructions;
@@ -641,27 +638,11 @@ public static partial class Gen5MslTranslator
                 _ => null,
             };
 
-        private static bool WritesVccImplicitly(Gen5ShaderInstruction instruction)
-        {
-            var opcode = instruction.Opcode;
-            if (!opcode.StartsWith('V') || VectorScalarDestination(instruction) is not null)
-            {
-                return false;
-            }
-
-            return (opcode.StartsWith("VCmp", StringComparison.Ordinal) && !opcode.StartsWith("VCmpx", StringComparison.Ordinal)) ||
-                opcode.Contains("Co", StringComparison.Ordinal) ||
-                opcode is "VAddcU32" or "VSubbU32" or "VSubbrevU32" ||
-                opcode.StartsWith("VDivScale", StringComparison.Ordinal);
-        }
-
         /// <summary>What an instruction may read and write among the scalar registers and SCC,
         /// over-approximated both ways.</summary>
         private static (UInt128 Reads, bool ReadsScc, UInt128 Writes, bool WritesScc) ScalarEffects(Gen5ShaderInstruction instruction)
         {
             var opcode = instruction.Opcode;
-            var memory = instruction.Encoding is Gen5ShaderEncoding.Smrd or Gen5ShaderEncoding.Smem or Gen5ShaderEncoding.Mubuf or
-                Gen5ShaderEncoding.Mtbuf or Gen5ShaderEncoding.Mimg or Gen5ShaderEncoding.Flat or Gen5ShaderEncoding.Ds;
             UInt128 reads = 0;
             var readsScc = false;
             for (var sourceIndex = 0; sourceIndex < instruction.Sources.Count; sourceIndex++)
@@ -669,7 +650,7 @@ public static partial class Gen5MslTranslator
                 var source = instruction.Sources[sourceIndex];
                 if (source.Kind == Gen5OperandKind.ScalarRegister)
                 {
-                    reads |= Bits(source.Value, ScalarSourceWidth(instruction, sourceIndex, memory));
+                    reads |= Bits(source.Value, Ir.Gen5SourceOperands.Width(instruction, sourceIndex));
                 }
                 else if (source.Kind == Gen5OperandKind.EncodedConstant)
                 {
@@ -688,6 +669,15 @@ public static partial class Gen5MslTranslator
                 reads |= Bits(VccLoRegister, 2);
             }
 
+            // The registers a linked call's test, entry and fault read are in their control.
+            reads |= instruction.Control switch
+            {
+                ShaderCallMatchControl match => Bits(match.AddressRegister, 2) | Bits(match.ArgumentRegister, 2),
+                ShaderCallEntryControl entry => Bits(entry.ArgumentRegister, 2),
+                ShaderCallFaultControl fault => Bits(fault.AddressRegister, 2),
+                _ => 0,
+            };
+
             if (instruction.Encoding is Gen5ShaderEncoding.Ds or Gen5ShaderEncoding.Vintrp ||
                 instruction.Control is Gen5BufferMemoryControl { Lds: true } ||
                 opcode.StartsWith("SMovrel", StringComparison.Ordinal) || opcode.StartsWith("VMovrel", StringComparison.Ordinal) ||
@@ -701,11 +691,10 @@ public static partial class Gen5MslTranslator
                 opcode.StartsWith("SCbranchScc", StringComparison.Ordinal);
 
             // S_ADDK, S_MULK, S_CMOVK and S_BITSET0/1 name their destination once, and it is also the
-            // operand they update (or keep, when a conditional move is not taken): a read, not only
-            // a write. Without it the destination looks dead before them.
-            if (opcode.StartsWith("SAddk", StringComparison.Ordinal) || opcode.StartsWith("SMulk", StringComparison.Ordinal) ||
-                opcode.StartsWith("SCmovk", StringComparison.Ordinal) || opcode.StartsWith("SBitset0", StringComparison.Ordinal) ||
-                opcode.StartsWith("SBitset1", StringComparison.Ordinal))
+            // operand they update (or keep, when a conditional move is not taken); S_CMPK, S_SETREG and
+            // the other SOPK forms only read the register their destination field names. Without the read
+            // that register looks dead before them.
+            if (UpdatesOrReadsDestination(instruction))
             {
                 foreach (var destination in instruction.Destinations)
                 {
@@ -717,6 +706,11 @@ public static partial class Gen5MslTranslator
             }
 
             var (writes, _) = DefiniteScalarWrites(instruction);
+            if (instruction.Control is ShaderCallEntryControl { ReturnRegister: var returnRegister })
+            {
+                writes |= Bits(returnRegister, 2);
+            }
+
             var width = MayScalarDestinationWidth(opcode);
             if (IsEnumeratedScalarDestination(instruction, width, out var firstDestination))
             {
@@ -724,7 +718,7 @@ public static partial class Gen5MslTranslator
                 // those and no more: the width already counts them.
                 writes |= Bits(firstDestination, width);
             }
-            else
+            else if (!IsSopkCompare(instruction))
             {
                 foreach (var destination in instruction.Destinations)
                 {
@@ -740,57 +734,15 @@ public static partial class Gen5MslTranslator
             return (reads, readsScc, writes, writesScc);
         }
 
-        /// <summary>How many registers from a scalar source operand an instruction may read, at most.
-        /// A 32-bit ALU operand reads one register, a 64-bit one (an opcode naming 64 anywhere, a
-        /// lane mask, a carry, the SAD family's packed operands) two. A memory operand reads its
-        /// descriptor or address in full: an S_LOAD base pair, an S_BUFFER_LOAD or MUBUF/MTBUF
-        /// buffer resource (4), an image resource (8) and sampler (4), and one register for a
-        /// scalar offset or M0. Anything else reads eight. Under-reading would let a body's write
-        /// go unseen, so every shape not named here keeps the wider count.</summary>
-        private static uint ScalarSourceWidth(Gen5ShaderInstruction instruction, int sourceIndex, bool memory)
-        {
-            var opcode = instruction.Opcode;
-            if (memory)
-            {
-                switch (instruction.Encoding)
-                {
-                    case Gen5ShaderEncoding.Smrd or Gen5ShaderEncoding.Smem
-                        when opcode.StartsWith("SLoad", StringComparison.Ordinal):
-                        return sourceIndex == 0 ? 2u : 1u;
-                    case Gen5ShaderEncoding.Smrd or Gen5ShaderEncoding.Smem
-                        when opcode.StartsWith("SBufferLoad", StringComparison.Ordinal):
-                        return sourceIndex == 0 ? 4u : 1u;
-                    case Gen5ShaderEncoding.Mubuf or Gen5ShaderEncoding.Mtbuf when sourceIndex >= 1:
-                        // Vector address, buffer resource, scalar offset, then M0 for an LDS load.
-                        return sourceIndex == 1 ? 4u : 1u;
-                    case Gen5ShaderEncoding.Mimg when instruction.Control is Gen5ImageControl &&
-                        sourceIndex >= instruction.Sources.Count - 2 &&
-                        instruction.Sources[^2].Kind == Gen5OperandKind.ScalarRegister &&
-                        instruction.Sources[^1].Kind == Gen5OperandKind.ScalarRegister:
-                        // The vector addresses, then the image resource and the sampler.
-                        return sourceIndex == instruction.Sources.Count - 2 ? 8u : 4u;
-                    default:
-                        return 8u;
-                }
-            }
+        /// <summary>S_CMPK compares the register in its destination field with an immediate and writes SCC only.</summary>
+        private static bool IsSopkCompare(Gen5ShaderInstruction instruction) =>
+            instruction.Encoding == Gen5ShaderEncoding.Sopk && instruction.Opcode.StartsWith("SCmpk", StringComparison.Ordinal);
 
-            if (opcode.Contains("64", StringComparison.Ordinal) ||
-                opcode.StartsWith("VCndmask", StringComparison.Ordinal) ||
-                opcode.Contains("Co", StringComparison.Ordinal) ||
-                opcode.Contains("Addc", StringComparison.Ordinal) ||
-                opcode.Contains("Subb", StringComparison.Ordinal) ||
-                opcode.Contains("DivFmas", StringComparison.Ordinal) ||
-                opcode.Contains("sad", StringComparison.OrdinalIgnoreCase))
-            {
-                return 2u;
-            }
-
-            return instruction.Encoding is Gen5ShaderEncoding.Sop1 or Gen5ShaderEncoding.Sop2 or Gen5ShaderEncoding.Sopc or
-                Gen5ShaderEncoding.Sopk or Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
-                Gen5ShaderEncoding.Vop3p or Gen5ShaderEncoding.Vopc
-                ? 1u
-                : 2u;
-        }
+        /// <summary>Whether the value the destination register held before is an operand too.</summary>
+        private static bool UpdatesOrReadsDestination(Gen5ShaderInstruction instruction) =>
+            instruction.Encoding == Gen5ShaderEncoding.Sopk
+                ? instruction.Opcode is not ("SMovkI32" or "SGetregB32" or "SCallB64")
+                : instruction.Opcode.StartsWith("SBitset", StringComparison.Ordinal);
 
         /// <summary>Whether the destinations are exactly <paramref name="width"/> consecutive scalar
         /// registers, the whole write the opcode makes, listed one by one.</summary>
@@ -826,7 +778,7 @@ public static partial class Gen5MslTranslator
             UInt128 writes = 0;
             foreach (var destination in instruction.Destinations)
             {
-                if (destination.Kind == Gen5OperandKind.ScalarRegister)
+                if (destination.Kind == Gen5OperandKind.ScalarRegister && !IsSopkCompare(instruction))
                 {
                     writes |= Bits(destination.Value, wide ? 2u : 1u);
                 }
@@ -837,7 +789,7 @@ public static partial class Gen5MslTranslator
                 writes |= Bits(scalarDestination, 2);
             }
 
-            if (WritesVccImplicitly(instruction))
+            if (Ir.Gen5SourceOperands.WritesVccUnnamed(instruction))
             {
                 writes |= Bits(VccLoRegister, 2);
             }
@@ -864,34 +816,40 @@ public static partial class Gen5MslTranslator
             return (writes, writesScc);
         }
 
-        /// <summary>After the mask ballots are resolved: a body a half may skip must hold no exchange.</summary>
-        private bool HalfLocalBranchesHoldNoExchange()
+        /// <summary>After the mask ballots are resolved: a body a half may skip must hold no exchange,
+        /// and must leave no scalar behind that the code at the join reads.</summary>
+        private bool HalfLocalBranchesHoldNoExchange(IReadOnlyList<ShaderBlock> blocks)
         {
-            if (_halfLocalBranchBodies is not { } bodies)
+            if (_halfLocalBranchJoins is not { } joins)
             {
                 return true;
             }
 
-            for (var block = 0; block < bodies.Length; block++)
+            var exchanging = new HashSet<uint>();
+            for (var branch = 0; branch < joins.Length; branch++)
             {
-                if (bodies[block] &&
-                    (_blockText[block].Contains(WaveSetFlip, StringComparison.Ordinal) ||
-                     _blockText[block].Contains(Wave64Barrier, StringComparison.Ordinal) ||
-                     _blockText[block].Contains("threadgroup_barrier", StringComparison.Ordinal) ||
-                     _blockText[block].Contains("sharpemu_wave_scratch", StringComparison.Ordinal) ||
-                     _blockText[block].Contains("simd_broadcast", StringComparison.Ordinal)))
+                for (var block = branch + 1; block < joins[branch]; block++)
                 {
-                    if (HalfBranchReport)
+                    var exchanges = HoldsExchange(_blockText[block]);
+                    if (exchanges || LeavesScalarLiveAt(block, joins[branch]))
                     {
-                        Console.Error.WriteLine($"[MSL][HALF-BRANCH] 0x{_request.Hash:X16} body block {block} still exchanges");
+                        var last = _request.Program.Instructions[blocks[branch].EndIndex - 1];
+                        ReportHalfBranch(last, exchanges ? $"body block {block} still exchanges" : $"body block {block} writes a scalar the join reads");
+                        exchanging.Add(last.Pc);
+                        break;
                     }
-
-                    HalfLocalBranchExchanged = true;
-                    return false;
                 }
             }
 
-            return true;
+            ExchangingHalfBranches = exchanging;
+            return exchanging.Count == 0;
         }
+
+        private bool HoldsExchange(string text) =>
+            text.Contains(WaveSetFlip, StringComparison.Ordinal) ||
+            text.Contains(Wave64Barrier, StringComparison.Ordinal) ||
+            text.Contains("threadgroup_barrier", StringComparison.Ordinal) ||
+            text.Contains("sharpemu_wave_scratch", StringComparison.Ordinal) ||
+            text.Contains("simd_broadcast", StringComparison.Ordinal);
     }
 }

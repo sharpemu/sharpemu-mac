@@ -589,10 +589,7 @@ public static class Gen5LaneObservationAnalysis
             {
                 written |= Bit(sdst) | Bit(sdst + 1);
             }
-            else if ((opcode.StartsWith("VCmp", StringComparison.Ordinal) && !opcode.StartsWith("VCmpx", StringComparison.Ordinal)) ||
-                opcode.Contains("Co", StringComparison.Ordinal) ||
-                opcode is "VAddcU32" or "VSubbU32" or "VSubbrevU32" ||
-                opcode.StartsWith("VDivScale", StringComparison.Ordinal))
+            else if (Gen5SourceOperands.WritesVccUnnamed(instruction))
             {
                 // VOPC compares and VOP2 carries write VCC without naming it.
                 written |= Bit(Vcc) | Bit(Vcc + 1);
