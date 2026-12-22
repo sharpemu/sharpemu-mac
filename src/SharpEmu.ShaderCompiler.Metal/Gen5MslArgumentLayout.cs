@@ -31,7 +31,7 @@ public enum MslArgumentFieldKind
     // texture's gpuResourceID and the class variant that reads it (sharpemu_bindless_entry).
     BindlessImageTables,
     // The bindless heap's element table (BindlessHeap): one 8-byte texture or sampler handle per element, slot-major
-    // (slot * BindlessHeap.Capacity + element); a zero image handle is the null element. Declared only by a program
+    // (HeapElementsPerArray); a zero image handle is the null element. Declared only by a program
     // that reads heap records (BindingLayout.UsesBindlessHeap).
     BindlessHeapElements,
     // The bindless heap's feedback words (BindlessHeap.FeedbackWords): the mark bitsets the shader sets for every
@@ -67,6 +67,10 @@ public sealed class Gen5MslArgumentLayout
     public const string HeapFeedbackName = "heap_feedback";
     /// <summary>The bytes of one bindless heap element: a texture's or sampler's gpuResourceID.</summary>
     public const int HeapElementBytes = 8;
+    /// <summary>The elements of one array of the bindless heap's element table: element e of slot s is at
+    /// s * HeapElementsPerArray + e. An array holds every index a shader may form - the heap records, the call records
+    /// after them and the null element at the end - so none reaches into the next array.</summary>
+    public const uint HeapElementsPerArray = BindlessHeap.LogicalElements;
     public const string MipStatisticsName = "mip_stats";
     public const string CallRecordsName = "call_records";
     public const string CallRecordWordsName = "call_record_words";

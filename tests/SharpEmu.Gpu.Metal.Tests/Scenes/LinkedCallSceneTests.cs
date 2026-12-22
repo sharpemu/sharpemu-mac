@@ -41,6 +41,17 @@ public sealed class LinkedCallSceneTests(ITestOutputHelper output) : SceneTestBa
     // A second function: v_mov_b32 v1, 0x100; v_add_nc_u32 v1, s16, v1; s_setpc_b64 s[14:15].
     private static readonly uint[] OtherCallee = [0x7E0202FF, 0x00000100, 0x4A020210, 0xBE80200E];
 
+    // The caller with the record chosen by its workgroup (s_lshl_b32 s20, s8, 4 as the load's offset), so the host cannot
+    // tell which record a call takes and gives each record's image an element (ResourceTracker.IsCallRecordArgument).
+    private static readonly uint[] WorkgroupRecordCaller = [0x8F148408, 0xF4280400, 0x28000000, .. Caller.AsSpan(2)];
+
+    // The argument points at a T#: s_load_dwordx8 s[24:31], s[16:17], 0; s_waitcnt; v_mov_b32 v2, 0; v_mov_b32 v3, 0;
+    // image_load v1, v[2:3], s[24:31] dmask:0x1 dim:2D unorm; s_waitcnt; s_setpc_b64 s[14:15].
+    private static readonly uint[] ImageCallee =
+    [
+        0xF40C0608, 0xFA000000, 0xBF8C0000, 0x7E040280, 0x7E060280, 0xF0001108, 0x00060102, 0xBF8C0000, 0xBE80200E,
+    ];
+
     // Run-time records: the first dispatch runs the caller without the callee (its call marks it and returns), the marks
     // reach the program cache, the caller is linked again with the callee, and a later dispatch stores the callee's value.
     // A second host over the same linked cache directory (a later session) links the kept callee into the caller's first
@@ -84,6 +95,35 @@ public sealed class LinkedCallSceneTests(ITestOutputHelper output) : SceneTestBa
                 Assert.Equal(0, later.Host.UnlinkedCalls);
                 Assert.Empty(later.Fatals);
             }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    // A callee that reads an image its record names: the host gives the record's T# an element after the heap records of
+    // its array (BindlessHeap.CallRecordFirstIndex), which the array has to hold (Gen5MslArgumentLayout.HeapElementsPerArray).
+    [Theory]
+    [InlineData(22u, 0x3FC00000u)] // 32_FLOAT, 1.5
+    [InlineData(20u, 0x12345678u)] // 32_UINT, read through the unsigned declaration
+    public void ACalleeReadsTheImageItsRecordNames(uint format, uint texel)
+    {
+        var directory = TemporaryDirectory();
+        try
+        {
+            using var rig = CreateRig();
+            if (rig is null) return;
+            rig.Host.LinkedProgramCacheDirectory = directory;
+            var texture = rig.Memory.Allocate(0x10000, 0x10000);
+            rig.Memory.Write<uint>(texture, Enumerable.Repeat(texel, 0x4000).ToArray());
+            var record = rig.Memory.Allocate(32, 256);
+            rig.Memory.Write<uint>(record, Descriptors.Texture(texture, format, 1, 1));
+            var scene = new CallScene(rig, ImageCallee, record, WorkgroupRecordCaller);
+
+            Assert.True(scene.DispatchUntil(texel, RelinkBound, Output) > 0, $"the texel never landed: {string.Join(", ", rig.Fatals)}");
+            Assert.Equal(0, rig.Host.UnlinkedCalls);
+            Assert.Empty(rig.Fatals);
         }
         finally
         {
@@ -161,14 +201,14 @@ public sealed class LinkedCallSceneTests(ITestOutputHelper output) : SceneTestBa
         private readonly ulong _table;
         private readonly ulong _result;
 
-        public CallScene(SceneRig rig, uint[] function, uint argument)
+        public CallScene(SceneRig rig, uint[] function, ulong argument, uint[]? caller = null)
         {
             _rig = rig;
             var address = rig.Program(function);
             _table = rig.Memory.Allocate(16, 256);
-            rig.Memory.Write<uint>(_table, [(uint)address, (uint)(address >> 32), argument, 0]);
+            rig.Memory.Write<uint>(_table, [(uint)address, (uint)(address >> 32), (uint)argument, (uint)(argument >> 32)]);
             _result = rig.Memory.Allocate(64, 256);
-            _caller = rig.Program(Caller);
+            _caller = rig.Program(caller ?? Caller);
         }
 
         public uint[] Dispatch()

@@ -526,10 +526,10 @@ public sealed class MslLinkedCallTests(ITestOutputHelper output)
         uint[] texel = [0x3F800000, 0x40000000, 0x40400000, 0x40800000];
         var texture = MetalNative.CreateTexelTexture(MetalNative.PixelFormatRgba32Float,
             BindlessHeap.ImageClasses[use.Slot].Dimension == ImageDimension.Dim2D ? MetalNative.TextureType2D : MetalNative.TextureType2DArray, 1, texel);
-        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * Gen5MslArgumentLayout.HeapElementBytes];
-        BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)use.Slot * BindlessHeap.Capacity + element) * 8)),
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * Gen5MslArgumentLayout.HeapElementBytes];
+        BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)use.Slot * Gen5MslArgumentLayout.HeapElementsPerArray + element) * 8)),
             MetalNative.ResourceId(texture));
-        BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)samplerUse.Slot * BindlessHeap.Capacity + samplerElement) * 8)),
+        BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)samplerUse.Slot * Gen5MslArgumentLayout.HeapElementsPerArray + samplerElement) * 8)),
             MetalNative.ResourceId(MetalNative.CreatePointSampler()));
         var feedbackWords = new uint[BindlessHeap.FeedbackWords];
         feedbackWords[BindlessHeap.ClassWordBase + (element >> (int)BindlessHeap.ClassWordShift)] |=
@@ -583,8 +583,8 @@ public sealed class MslLinkedCallTests(ITestOutputHelper output)
         var format = numericClass == ImageNumericClass.Uint ? MetalNative.PixelFormatRgba32Uint : MetalNative.Rgba32SintPixelFormat;
         var texture = MetalNative.CreateTexelTexture(format,
             BindlessHeap.ImageClasses[use.Slot].Dimension == ImageDimension.Dim2D ? MetalNative.TextureType2D : MetalNative.TextureType2DArray, 1, texel);
-        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * Gen5MslArgumentLayout.HeapElementBytes];
-        BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)use.Slot * BindlessHeap.Capacity + element) * 8)),
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * Gen5MslArgumentLayout.HeapElementBytes];
+        BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)use.Slot * Gen5MslArgumentLayout.HeapElementsPerArray + element) * 8)),
             MetalNative.ResourceId(texture));
         var feedbackWords = new uint[BindlessHeap.FeedbackWords];
         feedbackWords[BindlessHeap.ClassWordBase + (element >> (int)BindlessHeap.ClassWordShift)] |=
