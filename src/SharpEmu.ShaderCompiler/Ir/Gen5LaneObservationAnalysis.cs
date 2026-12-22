@@ -475,7 +475,7 @@ public static class Gen5LaneObservationAnalysis
 
     // The SGPRs this instruction writes, EXEC aside; all of them when the decoder does not
     // name its destination.
-    private static UInt128 ScalarWrites(Gen5ShaderInstruction instruction)
+    public static UInt128 ScalarWrites(Gen5ShaderInstruction instruction)
     {
         var opcode = instruction.Opcode;
         if (opcode.StartsWith("SMovrel", StringComparison.Ordinal))

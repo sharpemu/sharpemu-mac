@@ -2019,6 +2019,11 @@ public static partial class Gen5MslTranslator
             }
 
             var aligned = Temp("ulong", $"{address} & ~3ul");
+            if (TryEmitAddressRegionLoad(instruction, aligned))
+            {
+                return true;
+            }
+
             if (control.Glc && control.DwordCount == 2)
             {
                 StorePairLoad(

@@ -75,6 +75,9 @@ internal static partial class MetalNative
     public static DeviceTable CreateTable(DescriptorBindingKind kind, byte[] contents, uint count) =>
         new(kind, SharedBuffer(contents), count, []);
 
+    public static void WriteWord(nint buffer, int index, uint value) =>
+        Marshal.WriteInt32(Send(buffer, Selector("contents")), index * sizeof(uint), unchecked((int)value));
+
     public static uint[] ReadWords(nint buffer, int count)
     {
         var contents = Send(buffer, Selector("contents"));
