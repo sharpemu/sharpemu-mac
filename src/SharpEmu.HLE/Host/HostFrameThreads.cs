@@ -24,11 +24,12 @@ public enum FrameThreadPolicy
 
 /// <summary>
 /// The threads every frame waits on (the GPU worker and the program resolver) and their scheduling
-/// policy, SHARPEMU_FRAME_THREAD_POLICY=qos|realtime|timeshare.
+/// policy, SHARPEMU_FRAME_THREAD_POLICY=realtime|qos|timeshare (realtime when unset).
 /// </summary>
 /// <remarks>
 /// A title's job threads share the performance cores with them, and QoS alone does not keep them there: in Demon's Souls
-/// the worker spent a fifth of its CPU time on efficiency cores, at well under half the instructions per cycle.
+/// the worker spent up to a fifth of its CPU time on efficiency cores, at well under half the instructions per cycle.
+/// Under the time-constraint policy it spends none there: 1.3 ms a frame on a quiet M4, far more beside other work.
 /// </remarks>
 public static unsafe partial class HostFrameThreads
 {

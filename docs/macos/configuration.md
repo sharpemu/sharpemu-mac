@@ -364,7 +364,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_DIRECT_FINAL_RECORDS` | `0`, `1` | None needed: decided per draw. |
 | `SHARPEMU_IDLE_NAP_LENGTH_US` | microseconds | None needed: read at each nap of a guest job worker (`IdleNapExports`). `0` (default) keeps the length the title's patch asks for. |
 | `SHARPEMU_IDLE_NAP_SPIN_US` | microseconds | None needed: how long a worker whose patch asks for a nap goes on spinning first, read at each nap. `0` (default) naps at once. |
-| `SHARPEMU_FRAME_THREAD_POLICY` | `realtime`, `timeshare` (`qos`, the default, at start only) | Set on the GPU worker and the program resolver at once (`HostFrameThreads`). A thread that has left its QoS class cannot return to it, so a schedule compares `realtime` with `timeshare` at the same priority. |
+| `SHARPEMU_FRAME_THREAD_POLICY` | `realtime` (the default), `timeshare` (`qos` at start only) | Set on the GPU worker and the program resolver at once (`HostFrameThreads`). A thread that has left its QoS class cannot return to it, so a schedule compares `realtime` with `timeshare` at the same priority. |
 | `delay.<site>` | microseconds | Applied at once (no state). |
 
 Never live (a schedule naming them is fatal): `SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS` (the MSL and its cache keys),
