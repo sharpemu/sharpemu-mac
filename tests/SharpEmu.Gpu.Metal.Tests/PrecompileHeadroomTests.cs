@@ -81,4 +81,13 @@ public sealed class PrecompileHeadroomTests
         Assert.False(Play(0.05, 84, 57, 50));
         Assert.True(Play(3, 84, 57, 50));
     }
+
+    [Theory]
+    [InlineData(100.0, 100.5, 0.5)]
+    // A finished command buffer without a start time: its end alone is the host's uptime.
+    [InlineData(0, 135_583, 0)]
+    [InlineData(0, 0, 0)]
+    [InlineData(100.5, 100.0, 0)]
+    public void ACommandBufferWithoutAStartTookNoGpuTime(double start, double end, double seconds) =>
+        Assert.Equal(seconds, MetalRenderHost.ExecutionSeconds(start, end), 9);
 }

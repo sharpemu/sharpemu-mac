@@ -1030,6 +1030,13 @@ internal sealed partial class MetalRenderHost :
     }
 
     /// <summary>
+    /// The seconds between two of Metal's command buffer times, which count from the host's boot. Metal has reported a
+    /// finished buffer with an end but no start (0): that is no interval, and taken as one it is the host's uptime (135,583 s
+    /// within one measured second, Demon's Souls 2026-12-23).
+    /// </summary>
+    internal static double ExecutionSeconds(double start, double end) => start > 0 && end > start ? end - start : 0;
+
+    /// <summary>
     /// Commits, waits for the GPU to finish everything committed, and returns the GPU time
     /// the finished submissions took since the last call (the synthetic pass benchmark).
     /// </summary>
@@ -1147,17 +1154,22 @@ internal sealed partial class MetalRenderHost :
         // scheduling gap before it.
         var gpuStart = MetalNative.SendDouble(buffer, SelGpuStartTime);
         var gpuEnd = MetalNative.SendDouble(buffer, SelGpuEndTime);
-        if (gpuEnd > gpuStart)
+        var gpuSeconds = ExecutionSeconds(gpuStart, gpuEnd);
+        if (gpuSeconds > 0)
         {
-            _gpuBusySeconds += gpuEnd - gpuStart;
+            _gpuBusySeconds += gpuSeconds;
             _gpuBusySamples++;
             // The window title's GPU percentage: the overlay unions these intervals, so buffers
             // that overlapped are not counted twice (the sum above does count them twice).
             SharpEmu.Libs.VideoOut.PerfOverlay.RecordGpuBusy(gpuStart, gpuEnd);
         }
+        else if (gpuEnd > 0)
+        {
+            _unsampledSubmissions++;
+        }
 
         OcclusionAuditResolve(serial, true);
-        PassProfileResolve(serial, true, Math.Max(gpuEnd - gpuStart, 0));
+        PassProfileResolve(serial, true, gpuSeconds);
 
         var kernelStart = MetalNative.SendDouble(buffer, SelKernelStartTime);
         var kernelEnd = MetalNative.SendDouble(buffer, SelKernelEndTime);
@@ -1166,10 +1178,7 @@ internal sealed partial class MetalRenderHost :
             DsEmitGpuTimes(serial, kernelStart, kernelEnd, gpuStart, gpuEnd, late: 0);
         }
 
-        if (kernelEnd > kernelStart)
-        {
-            _kernelSeconds += kernelEnd - kernelStart;
-        }
+        _kernelSeconds += ExecutionSeconds(kernelStart, kernelEnd);
 
         if (gpuStart > kernelEnd && gpuStart - kernelEnd < 10.0)
         {
