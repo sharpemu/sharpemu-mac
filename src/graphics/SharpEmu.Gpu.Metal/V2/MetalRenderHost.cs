@@ -3393,6 +3393,7 @@ internal sealed partial class MetalRenderHost :
             .Append(" gpu_cp_writes=").Append(cpWrites.GpuTimed)
             .Append(" host_cp_writes=").Append(cpWrites.Host)
             .Append(" cp_overlay_reads=").Append(TakeOverlayReads())
+            .Append(CompletionStoreCounterText())
             .Append(" label_overlay_hits=").Append(TakeLabelOverlayHits())
             .Append(TakeLabelReaderCounters())
             .Append(SharpEmu.ShaderCompiler.WorkerScratch.TakeCounters())

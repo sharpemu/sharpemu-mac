@@ -240,7 +240,8 @@ public sealed unsafe class SplitPendingWritebackTests
         var store = new WritebackImageStore();
         using var split = Start(store, out var image);
         var savedBound = RemoteImageStore.WriteWaitReportMilliseconds;
-        RemoteImageStore.WriteWaitReportMilliseconds = 1500;
+        // Out of reach, then passed at once: which call is the reported one does not depend on how fast the calls come.
+        RemoteImageStore.WriteWaitReportMilliseconds = int.MaxValue;
         try
         {
             store.Render(0x6B);
@@ -248,9 +249,9 @@ public sealed unsafe class SplitPendingWritebackTests
             var slot = image + (ulong)WritebackImageStore.GpuBytes;
             var reported = RemoteImageStore.WriteWaitsReported;
             var writer = Task.Factory.StartNew(() => ManagedWrite(split, slot, 7), TaskCreationOptions.LongRunning);
-            // The first call's second is under the bound; the later ones are past it.
             Wait.Until(() => store.PreciseCalls >= 2, "the write's second call");
             Assert.Equal(reported, RemoteImageStore.WriteWaitsReported);
+            RemoteImageStore.WriteWaitReportMilliseconds = 1;
             Wait.Until(() => store.PreciseCalls >= 5, "the write's fifth call");
             Assert.Equal(reported + 1, RemoteImageStore.WriteWaitsReported);
             Assert.False(writer.IsCompleted);

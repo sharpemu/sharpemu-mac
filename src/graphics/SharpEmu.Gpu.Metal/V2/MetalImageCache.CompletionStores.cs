@@ -48,7 +48,8 @@ internal sealed partial class MetalImageCache
             return;
         }
 
-        // A store into memory with no backing alias lands through the guest mapping, and takes every image on its pages.
+        // A store into memory with no backing alias lands through the guest mapping, and takes every image on its pages. Rule
+        // 2 orders later acquires against those whole pages too (MetalCommandStream.CompletionStore.Low, High).
         var backed = _guestMemory.IsBacked(address, size);
         using var held = _lock.Hold();
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: !backed))
@@ -119,6 +120,8 @@ internal sealed partial class MetalImageCache
         }
     }
 
+    private readonly List<ResourceSlotIdentifier> _imagesUnderOwedStores = [];
+
     /// <summary>
     /// <see cref="LandCompletionStoresUnder(ResourceSlotIdentifier, in ImageDescription)"/> for a range whose image is not
     /// looked up yet: lands the stores under every image over it. On the worker, without the cache lock.
@@ -131,7 +134,9 @@ internal sealed partial class MetalImageCache
             return;
         }
 
-        var images = new List<ResourceSlotIdentifier>();
+        // On the worker only, and the landing below does not come back here.
+        var images = _imagesUnderOwedStores;
+        images.Clear();
         using (_lock.Hold())
         {
             foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))

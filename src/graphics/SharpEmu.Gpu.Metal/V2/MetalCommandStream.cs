@@ -1652,7 +1652,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         Interlocked.Increment(ref _owedHostLabels);
         Interlocked.Increment(ref _imageCache.PendingCompletionStores);
-        return new CompletionStore(address, size, clock);
+        return new CompletionStore(address, size, clock, _guestMemory.IsBacked(address, size));
     }
 
     // The store's completion is queued on this serial: later readers of the bytes, and acquires of the images over them,
@@ -1742,10 +1742,19 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // A store that a completion lands on the CPU (OweCompletionStore). Serial is the submission whose completion lands it;
     // Landed is set once it did (SettleCompletionStore). Overlay is a WRITE_DATA's MetalPendingWriteOverlay.AddHeld entry:
     // an end-of-pipe store has none, a CPU reader sees it only once it has landed.
-    private sealed class CompletionStore(ulong address, ulong size, bool clock)
+    // Readers and image acquires are ordered against Low to High: the store's bytes, or their whole pages in memory with no
+    // backing alias, where the store lands through the guest mapping and takes every image on those pages.
+    private sealed class CompletionStore(ulong address, ulong size, bool clock, bool backed)
     {
+        private const ulong PageBytes = SharpEmu.HLE.GpuMemory.TrackerLayout.PageBytes;
+
         public readonly ulong Address = address;
         public readonly ulong Size = size;
+        public readonly ulong Low = backed ? address : address / PageBytes * PageBytes;
+        public readonly ulong High = backed ? address + size : ((address + size - 1) / PageBytes + 1) * PageBytes;
+
+        public bool OrdersBefore(ulong address, ulong size) => GuestRangeOverlap.Bytes(Low, High - Low, address, size);
+
         public readonly bool Clock = clock;
         public ulong Serial;
         public object? Overlay;
@@ -1792,8 +1801,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         ulong high = 0;
         foreach (var store in _completionStores)
         {
-            low = Math.Min(low, store.Address);
-            high = Math.Max(high, store.Address + store.Size);
+            low = Math.Min(low, store.Low);
+            high = Math.Max(high, store.High);
         }
 
         Volatile.Write(ref _completionStoreLow, low);
@@ -1881,7 +1890,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             PruneCompletionStoresLocked();
             foreach (var store in _completionStores)
             {
-                if (store.Serial > serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                if (store.Serial > serial && store.OrdersBefore(address, size))
                 {
                     serial = store.Serial;
                 }
@@ -2116,7 +2125,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             foreach (var store in _completionStores)
             {
-                if (!store.Landed && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                if (!store.Landed && store.OrdersBefore(address, size))
                 {
                     first = store;
                     break;
@@ -2161,6 +2170,14 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     private long _completionStoreEarlyUploads;
     private int _completionStoreEarlyUploadLogged;
 
+    // The PERF line: how often a reader waited for an owed store, and the order failures, which stay 0.
+    private string CompletionStoreCounterText() =>
+        $" owed_stores=(waits_total={Interlocked.Read(ref _completionStoreWaits)} " +
+        $"writebacks_over_total={Interlocked.Read(ref _completionStoreWritebacks)} " +
+        $"early_uploads_total={Interlocked.Read(ref _completionStoreEarlyUploads)} " +
+        $"unlanded_total={Interlocked.Read(ref _completionStoreOrderFailures)} " +
+        $"commits_in_preparation_total={Interlocked.Read(ref _completionStoreCommitsInPreparation)})";
+
     /// <summary>Image uploads that read the bytes of a completion-landed store before it landed (an order failure).</summary>
     public long TakeCompletionStoreEarlyUploads() => Interlocked.Exchange(ref _completionStoreEarlyUploads, 0);
 
@@ -2170,7 +2187,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             foreach (var store in _completionStores)
             {
-                if (!store.Landed && store.Serial <= serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                if (!store.Landed && store.Serial <= serial && store.OrdersBefore(address, size))
                 {
                     return store;
                 }
@@ -2489,6 +2506,39 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         _labelOverlay.Forget(address, (ulong)source.Length);
         return _memory.TryWrite(address, source);
     }
+
+    /// <inheritdoc cref="ICommandStreamHost.SettleGuestBytes"/>
+    /// <remarks>
+    /// An atomic or semaphore packet stores on the CPU as it is parsed. A command-processor write of the same bytes that
+    /// is still in a command buffer would answer its read (the overlay) and then land over its store, so here the read
+    /// does not go through the overlay: every owed store and recorded write lands first.
+    /// </remarks>
+    void ICommandStreamHost.SettleGuestBytes(ulong address, ulong size)
+    {
+        if (size == 0)
+        {
+            return;
+        }
+
+        if (OnCommandThread)
+        {
+            RunTagged(() => ((ICommandStreamHost)this).SettleGuestBytes(address, size));
+            return;
+        }
+
+        DrainDraws();
+        OrderAfterCompletionStores(address, size);
+        if (_gpuWrites.MayCover(address, size) || _imageCache.MayOwn(address, size) || _imageCache.HasStaleHtile(address, size))
+        {
+            WaitForGuestBytes(address, size);
+        }
+
+        SupersedeKernelCopyChecks(address, size);
+        _cpOverlay.Forget(address, size);
+        _labelOverlay.Forget(address, size);
+    }
+
+    bool ICommandStreamHost.TryReadSettledGuest(ulong address, Span<byte> destination) => _memory.TryRead(address, destination);
 
     private static ulong FirstValue(ReadOnlySpan<byte> bytes) => bytes.Length switch
     {
