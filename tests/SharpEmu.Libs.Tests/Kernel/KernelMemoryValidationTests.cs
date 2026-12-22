@@ -249,11 +249,12 @@ public sealed class KernelMemoryValidationTests
     }
 
     // The 1 GiB below the PS5 user area is guarded on macOS 27 too ([0xF_C000_0000, 0x10_0000_0000), measured
-    // with mach_vm_region): a fixed map there moves by the same shift as the rest of the window.
+    // with mach_vm_region): a fixed map there moves by the same shift as the rest of the window. The test host's own
+    // mappings (the runtime's heap) sometimes hold part of the GiB it moves to, differently in every process, so the
+    // first of several addresses whose place is free is used.
     [Fact]
     public void AFixedMapInTheGuardBelowTheUserAreaIsRelocated()
     {
-        const ulong guarded = 0xF_C000_0000 + 0x1000_0000;
         Assert.Equal(0xF_C000_0000UL, GuestVaHole.Start);
         Assert.Equal(0x70_0000_0000UL, GuestVaHole.Shift);
         using var test = new BackedKernelMemory();
@@ -262,7 +263,22 @@ public sealed class KernelMemoryValidationTests
         try
         {
             test.Allocate(0, 0x4000);
-            Assert.Equal(0, MapDirect(test, 0, 0x4000, guarded, 0x10));
+            ulong[] candidates = [0xF_D000_0000, 0xF_C000_0000, 0xF_C800_0000, 0xF_E000_0000, 0xF_F000_0000, 0xF_FFFF_C000];
+            var results = new List<string>();
+            var guarded = 0UL;
+            foreach (var candidate in candidates)
+            {
+                var result = MapDirect(test, 0, 0x4000, candidate, 0x10);
+                if (result == 0)
+                {
+                    guarded = candidate;
+                    break;
+                }
+
+                results.Add($"0x{candidate:X}=0x{result:X8}");
+            }
+
+            Assert.True(guarded != 0, $"No address of the guard could be mapped: {string.Join(' ', results)}");
             Assert.True(test.Context.TryReadUInt64(test.Output, out var address));
             Assert.Equal(guarded + 0x70_0000_0000, address);
             Assert.True(test.Memory.IsBackedRange(guarded + 0x70_0000_0000, 0x4000));
