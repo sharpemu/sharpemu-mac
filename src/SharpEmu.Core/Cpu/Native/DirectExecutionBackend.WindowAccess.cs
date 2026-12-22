@@ -99,6 +99,9 @@ public sealed partial class DirectExecutionBackend
         // Used spans, in address order.
         private readonly List<(int Start, int End)> _used = [];
 
+        /// <summary>The trampolines in it, in address order.</summary>
+        public List<WindowTrampoline> Trampolines { get; } = [];
+
         // The smallest size the whole block had no room for: spans are never given back.
         private int _noRoomFor = int.MaxValue;
 
@@ -141,9 +144,12 @@ public sealed partial class DirectExecutionBackend
     }
 
     // All under ImportStubPatchGate, which every rewrite of guest code holds.
-    // Blocks and trampolines are in address order.
+    // Blocks are in address order. The narrow ones serve the shortest sites, whose jumps reach 64 KiB or less: there are
+    // tens of thousands, most with one jump in them, so nobody else looks through them. The last block that had room for
+    // a site that can go anywhere most often has room for the next.
     private readonly List<WindowCodeBlock> _windowCodeBlocks = [];
-    private readonly List<WindowTrampoline> _windowTrampolines = [];
+    private readonly List<WindowCodeBlock> _windowNarrowBlocks = [];
+    private WindowCodeBlock? _windowWideBlock;
     private readonly Dictionary<ulong, WindowSite> _windowSites = [];
     private int _windowSitesFaulting;
     private int _windowSitesMoved;
@@ -153,22 +159,22 @@ public sealed partial class DirectExecutionBackend
     private long _windowSitesForgotten;
 
     /// <summary>
-    /// Sites rewritten, sites that keep faulting, how often those did, how often a jump was aimed anew, and how many
-    /// instructions beside a site were moved to make room.
+    /// Sites rewritten, sites that keep faulting, how often those did, how often a jump was aimed anew, how many
+    /// instructions beside a site were moved to make room, and the memory taken for trampolines.
     /// </summary>
-    internal (long Patched, long Unpatched, long SlowFaults, long AimedAnew, long Moved) WindowAccessCounters
+    internal (long Patched, long Unpatched, long SlowFaults, long AimedAnew, long Moved, long CodeBytes) WindowAccessCounters
     {
         get
         {
             lock (ImportStubPatchGate)
             {
-                return (_windowSites.Count - _windowSitesFaulting - _windowSitesMoved, _windowSitesFaulting, _windowSiteSlowFaults, _windowJumpsAimedAnew, _windowSitesMoved);
+                return (_windowSites.Count - _windowSitesFaulting - _windowSitesMoved, _windowSitesFaulting, _windowSiteSlowFaults, _windowJumpsAimedAnew, _windowSitesMoved, _windowCodeBytes);
             }
         }
     }
 
     private const int WindowBlockBytes = 0x10000;
-    private const int WindowNarrowBlockBytes = 0x4000;
+    private const int WindowNarrowBlockBytes = 0x1000;
     private const int EntryJumpBytes = 5;
 
     // How much code behind a site is searched for registers it no longer needs.
@@ -685,8 +691,24 @@ public sealed partial class DirectExecutionBackend
     {
         lock (ImportStubPatchGate)
         {
-            var next = FirstAbove(_windowTrampolines, static trampoline => trampoline.Start, rip);
-            return next > 0 && rip < _windowTrampolines[next - 1].End ? _windowTrampolines[next - 1] : null;
+            if (FindWindowCodeBlock(rip) is not { } block)
+            {
+                return null;
+            }
+
+            var next = FirstAbove(block.Trampolines, static trampoline => trampoline.Start, rip);
+            return next > 0 && rip < block.Trampolines[next - 1].End ? block.Trampolines[next - 1] : null;
+        }
+    }
+
+    private WindowCodeBlock? FindWindowCodeBlock(ulong address)
+    {
+        return Find(_windowCodeBlocks) ?? Find(_windowNarrowBlocks);
+
+        WindowCodeBlock? Find(List<WindowCodeBlock> blocks)
+        {
+            var next = FirstAbove(blocks, static block => block.Address, address);
+            return next > 0 && address - blocks[next - 1].Address < (ulong)blocks[next - 1].Size ? blocks[next - 1] : null;
         }
     }
 
@@ -762,7 +784,8 @@ public sealed partial class DirectExecutionBackend
         }
 
         var strings = body.RestartIndex >= 0;
-        _windowTrampolines.Insert(FirstAbove(_windowTrampolines, static trampoline => trampoline.Start, place), new WindowTrampoline
+        var trampolines = FindWindowCodeBlock(place)!.Trampolines;
+        trampolines.Insert(FirstAbove(trampolines, static trampoline => trampoline.Start, place), new WindowTrampoline
         {
             Site = rip,
             Start = place,
@@ -874,17 +897,22 @@ public sealed partial class DirectExecutionBackend
             return 0;
         }
 
-        // A site that can go anywhere leaves the small blocks to those that cannot.
         var wide = high - low > 0x1000_0000;
-        var first = Math.Max(FirstAbove(_windowCodeBlocks, static block => block.Address, low) - 1, 0);
-        for (var index = first; index < _windowCodeBlocks.Count && _windowCodeBlocks[index].Address < high; index++)
+        var narrow = high - low <= 0x10000;
+        if (wide && _windowWideBlock is { } recent && recent.Address < high && recent.Address + (ulong)recent.Size > low &&
+            recent.Take(low, high, size) is var again && again != 0)
         {
-            var block = _windowCodeBlocks[index];
-            if (block.Address + (ulong)block.Size > low && (!wide || block.Size == WindowBlockBytes) &&
-                block.Take(low, high, size) is var taken && taken != 0)
-            {
-                return taken;
-            }
+            return again;
+        }
+
+        if (TakeFrom(_windowCodeBlocks) is var taken && taken != 0)
+        {
+            return taken;
+        }
+
+        if (narrow && TakeFrom(_windowNarrowBlocks) is var little && little != 0)
+        {
+            return little;
         }
 
         WindowCodeBlock? added = null;
@@ -899,7 +927,6 @@ public sealed partial class DirectExecutionBackend
 
         if (added is null && (!InApplicationArea(low) || InApplicationArea(rip)))
         {
-            var narrow = high - low <= 0x10000;
             var bytes = narrow ? WindowNarrowBlockBytes : WindowBlockBytes;
             var step = narrow ? (ulong)WindowNarrowBlockBytes : wide ? 0x1000_0000UL : 0x10_0000UL;
             for (var candidate = low & ~(ulong)(WindowNarrowBlockBytes - 1); candidate < high && added is null; candidate += step)
@@ -926,9 +953,30 @@ public sealed partial class DirectExecutionBackend
         new Span<byte>((void*)added.Address, added.Size).Fill(0xCC);
         uint previousProtection = 0;
         VirtualProtect((void*)added.Address, (nuint)added.Size, PAGE_EXECUTE_READ, &previousProtection);
-        _windowCodeBlocks.Insert(FirstAbove(_windowCodeBlocks, static block => block.Address, added.Address), added);
+        var blocks = added.Size == WindowBlockBytes ? _windowCodeBlocks : _windowNarrowBlocks;
+        blocks.Insert(FirstAbove(blocks, static block => block.Address, added.Address), added);
         _windowCodeBytes += added.Size;
+        if (wide)
+        {
+            _windowWideBlock = added;
+        }
+
         return added.Take(low, high, size);
+
+        ulong TakeFrom(List<WindowCodeBlock> blocks)
+        {
+            for (var index = Math.Max(FirstAbove(blocks, static block => block.Address, low) - 1, 0); index < blocks.Count && blocks[index].Address < high; index++)
+            {
+                var block = blocks[index];
+                if (block.Address + (ulong)block.Size > low && block.Take(low, high, size) is var place && place != 0)
+                {
+                    _windowWideBlock = wide ? block : _windowWideBlock;
+                    return place;
+                }
+            }
+
+            return 0;
+        }
     }
 
     // Trampolines next to this one may be running.
@@ -959,7 +1007,7 @@ public sealed partial class DirectExecutionBackend
         {
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Blocked window: {count} access sites rewritten, {_windowSitesFaulting} keep faulting ({_windowSiteSlowFaults} faults), {_windowJumpsAimedAnew} jumps aimed anew, {_windowSitesMoved} instructions beside them moved, " +
-                $"{_windowCodeBytes / 1024} KiB of trampolines in {_windowCodeBlocks.Count} blocks.");
+                $"{_windowCodeBytes / 1024} KiB of trampolines in {_windowCodeBlocks.Count + _windowNarrowBlocks.Count} blocks.");
         }
     }
 

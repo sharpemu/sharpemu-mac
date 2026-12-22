@@ -856,6 +856,35 @@ public sealed class BlockedWindowExecutionTests
         });
 
     /// <summary>
+    /// What stands behind a short site decides where its jump can go, mostly somewhere no other has a jump yet. A title
+    /// has tens of thousands of them, so the memory each of those places takes counts.
+    /// </summary>
+    [Fact]
+    public Task ShortSitesTakeOnePageEachWhereTheirJumpsGo() =>
+        InWorker(nameof(ShortSitesTakeOnePageEachWhereTheirJumpsGo), guest =>
+        {
+            const int Sites = 100;
+            var window = guest.MapFixed(0x12_0000_0000, 0x10000);
+            guest.Memory.TryWrite(window, BitConverter.GetBytes(3UL));
+            var function = guest.Emit(c =>
+            {
+                c.xor(eax, eax);
+                for (var index = 0; index < Sites; index++)
+                {
+                    c.add(rax, __qword_ptr[rdi]); // three bytes; the two behind them are the highest of the jump's distance
+                    c.mov(edx, 0x100 + index);
+                }
+
+                c.ret();
+            });
+
+            Assert.Equal(3UL * Sites, guest.Call(function, window, 0));
+            var counters = guest.Backend.WindowAccessCounters;
+            Assert.Equal((Sites, 0L), (counters.Patched, counters.Unpatched));
+            Assert.InRange(counters.CodeBytes, Sites * 0x1000, Sites * 0x1000 + 0x20000);
+        });
+
+    /// <summary>
     /// Rosetta closes a page to writes when a thread runs code of it that is not translated yet, whatever this process
     /// asked for a moment before, and passes some of the faults that follow on. Without anyone here changing a
     /// protection, a write to a page other threads run must still be made, and be seen by all of them.
