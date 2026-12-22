@@ -51,6 +51,16 @@ internal static class WindowAccessTrampoline
         public int AccessIndex { get; set; } = -1;
 
         public List<TranslatedPointer> Pointers { get; } = [];
+
+        /// <summary>At the guest's instruction: how far RSP is below the guest's, and whose guest values stand at it, in order.</summary>
+        public int Frame { get; set; }
+        public List<Register> Slots { get; } = [];
+
+        /// <summary>The registers (bit n = GPR n) whose guest values are gone at the guest's instruction.</summary>
+        public ushort Lost { get; set; }
+
+        /// <summary>The same of vector registers: a gather computes its addresses in them.</summary>
+        public bool LosesVectors { get; set; }
     }
 
     private static nint _table;
@@ -95,9 +105,10 @@ internal static class WindowAccessTrampoline
     /// <summary>
     /// Builds the trampoline of <paramref name="instruction"/>, ending in the jump to the instruction behind it.
     /// <paramref name="deadRegisters"/> (bit n = GPR n) are overwritten by the code behind the instruction before that
-    /// code reads them. Refuses, with the reason, a form it does not model.
+    /// code reads them, so their values are not kept unless <paramref name="keepAll"/> says that somebody may look at them
+    /// all the same: the guest's own handler of a fault at the instruction. Refuses, with the reason, a form it does not model.
     /// </summary>
-    internal static bool TryBuild(in Instruction instruction, ulong table, ushort deadRegisters, out Body body, out string refusal)
+    internal static bool TryBuild(in Instruction instruction, ulong table, ushort deadRegisters, out Body body, out string refusal, bool keepAll = false)
     {
         body = new Body();
         refusal = string.Empty;
@@ -107,7 +118,7 @@ internal static class WindowAccessTrampoline
             return false;
         }
 
-        var builder = new Builder(instruction, table, deadRegisters, body);
+        var builder = new Builder(instruction, table, deadRegisters, body, keepAll);
         var pointers = StringPointers(in instruction, out var narrow);
         if (narrow || instruction.MemoryBase.IsGPR32() || instruction.MemoryIndex.IsGPR32())
         {
@@ -415,13 +426,18 @@ internal static class WindowAccessTrampoline
         private readonly ushort _writes;
         private readonly ushort _free;
         private readonly bool _withoutRex;
+        private readonly bool _keepAll;
         private readonly List<Register> _saved = [];
+
+        // Stored like the saved ones but not loaded again: the guest's code does not need them.
+        private readonly List<Register> _kept = [];
         private ushort _taken;
         private int _frame;
 
-        public Builder(in Instruction instruction, ulong table, ushort deadRegisters, Body body)
+        public Builder(in Instruction instruction, ulong table, ushort deadRegisters, Body body, bool keepAll)
         {
             _instruction = instruction;
+            _keepAll = keepAll;
             _table = table;
             _body = body;
             Classify(new InstructionInfoFactory(), in instruction, out _reads, out _writes);
@@ -457,6 +473,14 @@ internal static class WindowAccessTrampoline
                     {
                         _saved.Add(candidate);
                     }
+                    else if (_keepAll)
+                    {
+                        _kept.Add(candidate);
+                    }
+                    else
+                    {
+                        _body.Lost |= bit;
+                    }
 
                     return candidate;
                 }
@@ -470,20 +494,24 @@ internal static class WindowAccessTrampoline
         // Every scratch register is taken before this. valueSlots are extra quadwords above the saved registers.
         private void Enter(int valueSlots = 0)
         {
-            _frame = _saved.Count + valueSlots == 0 ? 0 : RedZone + 8 * (_saved.Count + valueSlots);
+            _body.Slots.AddRange(_saved);
+            _body.Slots.AddRange(_kept);
+            var slots = _body.Slots.Count + valueSlots;
+            _frame = slots == 0 ? 0 : RedZone + 8 * slots;
+            _body.Frame = _frame;
             if (_frame == 0)
             {
                 return;
             }
 
             Emit(Instruction.Create(Code.Lea_r64_m, Register.RSP, Stack(-_frame)));
-            for (var index = 0; index < _saved.Count; index++)
+            for (var index = 0; index < _body.Slots.Count; index++)
             {
-                Emit(Instruction.Create(Code.Mov_rm64_r64, Stack(8 * index), _saved[index]));
+                Emit(Instruction.Create(Code.Mov_rm64_r64, Stack(8 * index), _body.Slots[index]));
             }
         }
 
-        private long ValueSlot => 8 * _saved.Count;
+        private long ValueSlot => 8 * _body.Slots.Count;
 
         private void RestoreSaved()
         {
@@ -709,6 +737,7 @@ internal static class WindowAccessTrampoline
                 }
             }
 
+            _body.LosesVectors = true;
             var address = Take();
             var constant = Take();
             Enter(valueSlots: 4 * scratch.Count);

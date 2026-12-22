@@ -8,6 +8,7 @@ using System.Threading;
 using Iced.Intel;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -49,10 +50,16 @@ public sealed partial class DirectExecutionBackend
         public required ulong Start { get; init; }
         public required ulong End { get; init; }
 
-        // String instructions only: where the lookup starts, where the instruction is, and which registers hold what.
-        public ulong Restart { get; init; }
+        // Where the guest's instruction is. String instructions only: where the lookup starts, and which registers hold what.
         public ulong Access { get; init; }
+        public ulong Restart { get; init; }
         public required WindowAccessTrampoline.TranslatedPointer[] Pointers { get; init; }
+
+        // What it takes to put the guest's registers back at that instruction, and what cannot be (WindowAccessTrampoline.Body).
+        public int Frame { get; init; }
+        public required Register[] Slots { get; init; }
+        public ushort Lost { get; init; }
+        public bool LosesVectors { get; init; }
     }
 
     private sealed class WindowSite
@@ -67,6 +74,9 @@ public sealed partial class DirectExecutionBackend
         // Where the jump goes, and how many bytes it has: those past the instruction are the code behind it.
         public ulong Entry { get; set; }
         public int JumpLength { get; set; }
+
+        // The last write to it stopped half way: #UD may stand in its first byte, and it is reached by that alone.
+        public bool IsHalfWritten { get; set; }
 
         // How often it faulted without a jump.
         public long SlowFaults { get; set; }
@@ -400,7 +410,12 @@ public sealed partial class DirectExecutionBackend
         site.Jump = entry != 0 ? bytes : null;
         site.Entry = entry;
         site.JumpLength = prefixes + EntryJumpBytes;
-        if ((before.Jump is null && site.Jump is null) || TryWriteSite(site.Address, bytes))
+        if (before.Jump is not null || site.Jump is not null || site.IsHalfWritten)
+        {
+            site.IsHalfWritten = !TryWriteSite(site.Address, bytes);
+        }
+
+        if (!site.IsHalfWritten)
         {
             _windowSitesFaulting += (site.Jump is null ? 1 : 0) - (before.Jump is null ? 1 : 0);
             _windowJumpsAimedAnew += before.Jump is not null && before.Entry != entry ? 1 : 0;
@@ -417,6 +432,11 @@ public sealed partial class DirectExecutionBackend
     {
         var entry = 0UL;
         prefixes = 0;
+        if (LeansOnWritableCode(site))
+        {
+            return 0;
+        }
+
         var windows = JumpWindows(site.Address, site.Original.Length);
         if (site.Wanted is not null)
         {
@@ -489,7 +509,7 @@ public sealed partial class DirectExecutionBackend
     private void TryMakeRoom(WindowSite site, int depth = 2)
     {
         var length = site.Original.Length;
-        if (site.Jump is not null || length is < 2 or >= EntryJumpBytes || site.RoomAttempts++ >= 2)
+        if (site.Jump is not null || length is < 2 or >= EntryJumpBytes || LeansOnWritableCode(site) || site.RoomAttempts++ >= 2)
         {
             return;
         }
@@ -570,7 +590,7 @@ public sealed partial class DirectExecutionBackend
             TryMakeRoom(neighbour, depth - 1);
         }
 
-        if (neighbour.Jump is null && neighbour.IsMoved)
+        if (neighbour.Jump is null && neighbour.IsMoved && !neighbour.IsHalfWritten)
         {
             // It stands as it was and never faults by itself.
             ForgetWindowSite(neighbour);
@@ -600,7 +620,23 @@ public sealed partial class DirectExecutionBackend
     private static bool StandsAsWritten(WindowSite site)
     {
         var bytes = new byte[site.Original.Length];
-        return TryReadExecutableBytes(site.Address, bytes) && bytes.AsSpan().SequenceEqual(site.Jump ?? site.Original);
+        return TryReadExecutableBytes(site.Address, bytes) &&
+            (bytes.AsSpan().SequenceEqual(site.Jump ?? site.Original) || (site.IsHalfWritten && bytes[0] == InvalidOpcodeByte));
+    }
+
+    /// <summary>
+    /// Whether the guest can write the bytes a short site's jump would lean on, as a JIT does. Nothing says when it does,
+    /// and the jump would go wherever the new bytes point, so there such a site keeps its instruction and faults. What
+    /// this cannot see: code the guest writes through a second mapping of the same memory, or makes writable later.
+    /// </summary>
+    private static unsafe bool LeansOnWritableCode(WindowSite site)
+    {
+        return site.Original.Length < EntryJumpBytes &&
+            (IsWritable(site.Address) || IsWritable(site.Address + (ulong)site.LongestJump - 1));
+
+        static bool IsWritable(ulong address) =>
+            VirtualQuery((void*)address, out var region, (nuint)sizeof(MEMORY_BASIC_INFORMATION64)) != 0 &&
+            (region.Protect & 0xFF) is not (PAGE_EXECUTE or PAGE_EXECUTE_READ);
     }
 
     // Its trampoline stays: a thread may be in it.
@@ -669,6 +705,57 @@ public sealed partial class DirectExecutionBackend
 
         WriteCtxU64(context, CTX_RIP, trampoline.Restart);
         return WindowFault.Resumed;
+    }
+
+    /// <summary>
+    /// A fault in a trampoline that is the guest's own to handle: gives the thread the registers it had at the site, as if
+    /// the instruction there had faulted. Refuses where a register's value is gone, and at every instruction but the
+    /// guest's: those only touch the stack, and how far they got is not known.
+    /// </summary>
+    private unsafe bool TryLeaveWindowTrampoline(WindowTrampoline trampoline, void* context, ref ulong rip, ref ulong rsp)
+    {
+        var reason =
+            trampoline.LosesVectors ? "a gather's trampoline uses vector registers" :
+            rip != trampoline.Access ? $"it is {rip - trampoline.Start} bytes into the trampoline, beside the guest's instruction" :
+            trampoline.Lost != 0 ? $"its trampoline does not have the values of {RegisterNames(trampoline.Lost)}, which the code behind the access " +
+                "does not need; it was rewritten before the guest installed its handler" :
+            null;
+        if (reason is not null)
+        {
+            RefuseGuestSignal($"the fault is one of the access at 0x{trampoline.Site:X16}, rewritten for the host's blocked window, and {reason}", rip);
+            return false;
+        }
+
+        foreach (var (pointer, complement) in trampoline.Pointers)
+        {
+            WriteCtxU64(context, GprContextOffset(pointer),
+                unchecked(ReadCtxU64(context, GprContextOffset(pointer)) + ReadCtxU64(context, GprContextOffset(complement)) + 1));
+        }
+
+        for (var index = 0; index < trampoline.Slots.Length; index++)
+        {
+            WriteCtxU64(context, GprContextOffset(trampoline.Slots[index]), ((ulong*)rsp)[index]);
+        }
+
+        rsp += (ulong)trampoline.Frame;
+        rip = trampoline.Site;
+        WriteCtxU64(context, CTX_RSP, rsp);
+        WriteCtxU64(context, CTX_RIP, rip);
+        return true;
+    }
+
+    private static string RegisterNames(ushort registers)
+    {
+        var names = new List<string>();
+        for (var number = 0; number < 16; number++)
+        {
+            if ((registers & (1 << number)) != 0)
+            {
+                names.Add((Register.RAX + number).ToString());
+            }
+        }
+
+        return string.Join(", ", names);
     }
 
     private static int GprContextOffset(Register register) => CTX_RAX + 8 * (register - Register.RAX);
@@ -747,8 +834,10 @@ public sealed partial class DirectExecutionBackend
             ? WindowAccessTrampoline.FindDeadRegisters(following, instruction.NextIP)
             : (ushort)0;
         refusal = string.Empty;
+        // A guest that handles its own faults sees the registers of the ones at this site.
+        var keepAll = KernelPosixCompatExports.TryGetSignalAction(GuestSigsegv, out _, out _);
         if (!(moved && WindowAccessTrampoline.TryBuildCopy(in instruction, out var body)) &&
-            !WindowAccessTrampoline.TryBuild(in instruction, WindowAccessTrampoline.Table, dead, out body, out refusal))
+            !WindowAccessTrampoline.TryBuild(in instruction, WindowAccessTrampoline.Table, dead, out body, out refusal, keepAll))
         {
             return false;
         }
@@ -791,8 +880,13 @@ public sealed partial class DirectExecutionBackend
             Start = place,
             End = place + (ulong)placed.Length,
             Restart = strings ? place + offsets[body.RestartIndex] : 0,
-            Access = strings ? place + offsets[body.AccessIndex] : 0,
+            // A moved instruction is the first of its trampoline.
+            Access = place + offsets[Math.Max(body.AccessIndex, 0)],
             Pointers = [.. body.Pointers],
+            Frame = body.Frame,
+            Slots = [.. body.Slots],
+            Lost = body.Lost,
+            LosesVectors = body.LosesVectors,
         });
         site = new WindowSite { Address = rip, Original = original, Trampoline = place, IsMoved = moved };
         return true;
@@ -989,8 +1083,9 @@ public sealed partial class DirectExecutionBackend
         {
             if (_windowSitesFaulting <= 8)
             {
+                var reason = LeansOnWritableCode(site) ? "the guest can write the bytes its jump would lean on" : "nothing its jump reaches is free";
                 Console.Error.WriteLine(
-                    $"[LOADER][WARN] Blocked window: {instruction.Mnemonic} at 0x{site.Address:X16} ({instruction.Length} bytes) cannot be rewritten, nothing its jump reaches is free; it faults on every access.");
+                    $"[LOADER][WARN] Blocked window: {instruction.Mnemonic} at 0x{site.Address:X16} ({instruction.Length} bytes) cannot be rewritten, {reason}; it faults on every access.");
             }
 
             return;
