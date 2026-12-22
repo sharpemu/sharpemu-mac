@@ -19,7 +19,7 @@ internal readonly record struct DrawCall(string Name, RecordedOperation Operatio
 // host's tessellator, whatever the guest primitive type (RenderExecutor.Tessellation.cs).
 internal readonly record struct DrawEmission(bool Indexed, int VertexOffset, uint FirstVertex, uint FirstInstance,
     ulong IndirectArgumentsAddress = 0, uint IndirectIndexLimit = uint.MaxValue, uint TriangleListIndices = 0,
-    uint PatchControlPoints = 0);
+    uint PatchControlPoints = 0, uint FirstIndex = 0);
 
 internal readonly record struct IndexSource(bool Enabled, ulong Address, byte[]? HostData, ulong Size, GpuIndexType Type);
 

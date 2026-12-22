@@ -206,6 +206,15 @@ public static class LiveSwitches
         },
         static value => value switch { 0 => "0", 2 => "event", _ => "fence" }));
 
+    // An indexed indirect draw whose record is final is issued with its counts (RenderRecorder.TakeFinalRecord).
+    public static readonly LiveSwitch DirectFinalRecords = Add(Flag("SHARPEMU_DIRECT_FINAL_RECORDS"));
+
+    // The idle nap of guest job workers (IdleNapExports): its length, and how long a worker that has started to nap goes
+    // on spinning first. 0 = what the title patch asked for.
+    public static readonly LiveSwitch IdleNapLength = Add(Microseconds("SHARPEMU_IDLE_NAP_LENGTH_US"));
+
+    public static readonly LiveSwitch IdleNapSpin = Add(Microseconds("SHARPEMU_IDLE_NAP_SPIN_US"));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 
@@ -239,6 +248,23 @@ public static class LiveSwitches
             ? $"{name} must not change while the game runs: {why}."
             : $"{name} is not a live switch (a switch the code reads once at start, or a misspelling). " +
               $"Live switches: {string.Join(", ", _all.Select(entry => entry.Name))}.";
+
+    /// <summary>The start value of a switch in whole microseconds: 0 when unset, refused when not a value the switch takes.</summary>
+    internal static int ParseMicrosecondsEnvironment(string name, string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 0
+        : ParseMicroseconds(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0 to 100000 microseconds.");
+
+    private static int? ParseMicroseconds(string text) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= 100_000 ? value : null;
+
+    private static LiveSwitch Microseconds(string name) => new(name, LiveOwner.Immediate, "0..100000",
+        ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
+        ParseMicroseconds, static value => value.ToString(CultureInfo.InvariantCulture));
+
+    private static LiveSwitch Flag(string name) => new(name, LiveOwner.Worker, "0|1",
+        Environment.GetEnvironmentVariable(name) != "0" ? 1 : 0,
+        static text => text switch { "0" => 0, "1" => 1, _ => null },
+        static value => value != 0 ? "1" : "0");
 
     private static LiveSwitch Add(LiveSwitch entry)
     {

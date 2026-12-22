@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.Libs.Kernel;
 
@@ -39,13 +40,48 @@ public static partial class IdleNapExports
     public static int IdleNap(CpuContext ctx)
     {
         var microseconds = (uint)ctx[CpuRegister.Rdi];
-        if (microseconds != 0 && (_abPeriodTicks == 0 || IsNapPhase()))
+        if (microseconds != 0 && (_abPeriodTicks == 0 || IsNapPhase()) && !StillSpins())
         {
-            Sleep(microseconds);
+            var length = LiveSwitches.IdleNapLength.Value;
+            Sleep(length != 0 ? (uint)length : microseconds);
+            _lastNapEnd = Stopwatch.GetTimestamp();
         }
 
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    // A call this long after the last one starts a new idle spell: between two naps of one spell the worker only looks
+    // for work.
+    private static readonly long _newSpellTicks = Stopwatch.Frequency / 10_000;
+
+    [ThreadStatic]
+    private static long _lastNapEnd;
+
+    [ThreadStatic]
+    private static long _spellStart;
+
+    // SHARPEMU_IDLE_NAP_SPIN_US: the first microseconds of an idle spell return at once, so the guest spins on.
+    private static bool StillSpins()
+    {
+        var spin = LiveSwitches.IdleNapSpin.Value;
+        return spin != 0 && StillSpins(Stopwatch.GetTimestamp(), spin, ref _lastNapEnd, ref _spellStart);
+    }
+
+    internal static bool StillSpins(long now, int spinMicroseconds, ref long lastNapEnd, ref long spellStart)
+    {
+        if (now - lastNapEnd > _newSpellTicks)
+        {
+            spellStart = now;
+        }
+
+        if ((now - spellStart) * 1_000_000 >= spinMicroseconds * Stopwatch.Frequency)
+        {
+            return false;
+        }
+
+        lastNapEnd = now;
+        return true;
     }
 
     /// <summary>Blocks the calling thread for about <paramref name="microseconds"/>.</summary>

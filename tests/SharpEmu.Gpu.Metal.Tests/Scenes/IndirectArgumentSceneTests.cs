@@ -54,6 +54,10 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     private static ScenePm4 Producer(SceneRig rig, ScenePm4 pm4, ulong record, uint x, uint y, uint z) =>
         rig.ComputeSetup(pm4, ComputeScenePrograms.WriteDispatchArgs, [.. Vsharp(record, 4, 3), x, y, z], Threads);
 
+    /// <summary>One group of the producer: the record's first three words are written on the GPU.</summary>
+    internal static void WriteRecordOnTheGpu(SceneRig rig, ScenePm4 pm4, ulong record, uint x, uint y, uint z) =>
+        Producer(rig, pm4, record, x, y, z).DispatchDirect(1, 1, 1);
+
     // ------------------------------------------------------------------ (a) CPU-written record
 
     [Theory]

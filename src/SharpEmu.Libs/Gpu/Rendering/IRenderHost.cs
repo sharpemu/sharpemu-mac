@@ -471,6 +471,10 @@ public interface IRenderHost
     // a draw from guest memory before the pass begins. No draw is dropped either way.
     bool TakesIndirectDrawArguments(ShaderProgram vertexProgram, ulong argumentsAddress, ulong argumentsSize) => true;
 
+    // Reads an indirect draw's record when no recorded GPU work can still write it, so the draw can be issued with its
+    // counts (RenderRecorder.TakeFinalRecord). False keeps the draw indirect.
+    bool TryReadFinalIndirectRecord(ulong address, Span<byte> record) => false;
+
     // True when a targetless indirect draw that cannot be retained for replay may keep its
     // counts on the GPU; otherwise every targetless indirect draw is resolved first.
     bool TakesTargetlessIndirectDrawArguments => false;

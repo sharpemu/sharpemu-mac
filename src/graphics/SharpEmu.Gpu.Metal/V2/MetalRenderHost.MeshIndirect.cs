@@ -100,6 +100,7 @@ internal sealed partial class MetalRenderHost
 
     private long _indirectGpuDraws;
     private long _indirectRectangleDraws;
+    private long _indirectDirectDraws;
     private long _indirectCpuReads;
     private long _indirectCpuWaits;
     private long _indirectLaunchBatches;
@@ -114,6 +115,7 @@ internal sealed partial class MetalRenderHost
     internal string TakeIndirectCounters() =>
         $"indirect_gpu={Interlocked.Exchange(ref _indirectGpuDraws, 0)} " +
         $"indirect_rect_gpu={Interlocked.Exchange(ref _indirectRectangleDraws, 0)} " +
+        $"indirect_direct={Interlocked.Exchange(ref _indirectDirectDraws, 0)} " +
         $"indirect_cpu={Interlocked.Exchange(ref _indirectCpuReads, 0)} " +
         $"indirect_cpu_waits={Interlocked.Exchange(ref _indirectCpuWaits, 0)} " +
         $"indirect_batches={Interlocked.Exchange(ref _indirectLaunchBatches, 0)} " +
@@ -204,6 +206,17 @@ internal sealed partial class MetalRenderHost
         }
 
         return TakesLaunchArguments(argumentsAddress, argumentsSize);
+    }
+
+    public bool TryReadFinalIndirectRecord(ulong address, Span<byte> record)
+    {
+        if ((address & 0x3) != 0 || HasPendingGpuWrite(address, (ulong)record.Length) || !TryReadGuest(address, record))
+        {
+            return false;
+        }
+
+        Interlocked.Increment(ref _indirectDirectDraws);
+        return true;
     }
 
     // The kernel reads the record as dwords.
