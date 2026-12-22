@@ -134,6 +134,7 @@ public static partial class VideoOutExports
             StringComparison.Ordinal);
     // SHARPEMU_FRAME_TIMES=<path>: one timestamped line per guest flip request, for frame-time percentiles.
     private static readonly FrameTimeLog? _frameTimes = FrameTimeLog.FromEnvironment();
+    private static readonly long[] _delayReport = SharpEmu.HLE.Diagnostics.DiagDelay.NewReport();
     private static long _frameRateWindowStart = Stopwatch.GetTimestamp();
     private static long _submittedFrameCount;
     private static int _diagnosticFlipCount;
@@ -2030,7 +2031,8 @@ public static partial class VideoOutExports
             $"[LOADER][PERF] videoout submitted_fps={submitted / elapsedSeconds:F1} " +
             $"presented_fps={presentedCount / elapsedSeconds:F1} " +
             $"draws={draws} draw_ms={drawMs:F0} pipelines={pipelines} spirv={spirvCompiles} " +
-            $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeRelaxedWaits()}");
+            $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeRelaxedWaits()}" +
+            $"{(SharpEmu.HLE.Diagnostics.DiagDelay.Any ? " " + SharpEmu.HLE.Diagnostics.DiagDelay.FormatCounters(_delayReport).TrimEnd() : string.Empty)}");
     }
 
     private static readonly List<long> _presentIntervals = new();

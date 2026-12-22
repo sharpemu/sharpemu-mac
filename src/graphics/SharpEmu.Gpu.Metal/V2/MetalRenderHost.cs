@@ -169,6 +169,7 @@ internal sealed partial class MetalRenderHost :
         _labelBaselineReader = memory.TryRead;
         _backing = backing;
         _relay = relay;
+        InitializeLive();
         PerVertexPixelInputsSupported = SupportsApple10Features(device);
         DepthBoundsTestSupported = SupportsApple10Features(device);
         PixelSubgroupArithmetic = PixelSubgroupArithmeticRequested && GraphicsSubgroupOperationsEnabled &&
@@ -3158,6 +3159,8 @@ internal sealed partial class MetalRenderHost :
     public (long Draws, double DrawMs, long Pipelines, long ShaderCompilations) ReadAndResetPerfCounters()
     {
         var draws = Interlocked.Exchange(ref _drawCount, 0);
+        // The live totals (LiveCounters) count these draws too: the periodic line no longer sees them.
+        Interlocked.Add(ref _liveDrawsReadElsewhere, draws);
         var ticks = Interlocked.Exchange(ref _drawTicks, 0);
         var pipelines = Interlocked.Exchange(ref _pipelineCreations, 0);
         var compilations = Interlocked.Exchange(ref _shaderCompilations, 0);
@@ -3210,6 +3213,11 @@ internal sealed partial class MetalRenderHost :
         var partial = Interlocked.Exchange(ref _partialWaits, 0);
         var waitTicks = Interlocked.Exchange(ref _gpuWaitTicks, 0);
         var idleTicks = Interlocked.Exchange(ref _idleTicks, 0);
+        if (SharpEmu.HLE.Diagnostics.LiveAb.Enabled)
+        {
+            NoteLiveCounters(draws, idleTicks, gpuBusyMs);
+        }
+
         var pipelines = Interlocked.Exchange(ref _pipelineCreations, 0);
         var pipelineMs = Interlocked.Exchange(ref _pipelineTicks, 0) * 1000.0 /
             System.Diagnostics.Stopwatch.Frequency;
@@ -3239,6 +3247,7 @@ internal sealed partial class MetalRenderHost :
             (SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.DcbHashEnabled
                 ? $"dcbhash_checks={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashChecks} dcbhash_mismatches={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashMismatches} "
                 : string.Empty) +
+            SharpEmu.HLE.Diagnostics.DiagDelay.FormatCounters(_delayReport) +
             $"draws={draws} passes={passes} mixed_depth_passes={TakeMixedDepthPasses()} flushes={flushes} flush_by=[{flushBy}] flush_deferred={TakeDeferredStreamFlushes()} " +
             // Page-guard write watches held, and the most one page reached (the guard fails past 127).
             $"page_watches={pageWatches} page_watch_peak={pageWatchPeak} " +

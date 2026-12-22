@@ -1723,6 +1723,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     private void Resolve(Job job, ResolverShard shard)
     {
         // resolve_ms only: sampled like the materialization timings (MaterializationTally.StartTiming).
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.ResolverJob)
+        {
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.ResolverJob);
+        }
+
         var started = SharpEmu.ShaderCompiler.Resources.MaterializationTally.StartTiming();
         try
         {

@@ -48,7 +48,17 @@ internal sealed class FrameTimeLog : IDisposable
     }
 
     /// <summary>The log named by <see cref="EnvironmentVariable"/>, or null when it is unset or cannot be opened.</summary>
-    public static FrameTimeLog? FromEnvironment() => FromEnvironment(EnvironmentVariable, "frame-times");
+    public static FrameTimeLog? FromEnvironment()
+    {
+        var log = FromEnvironment(EnvironmentVariable, "frame-times");
+        if (log is not null && SharpEmu.HLE.Diagnostics.LiveAb.Enabled)
+        {
+            // Live A/B windows mark their begin and end in the flip log (# mark lines; readers skip # lines).
+            SharpEmu.HLE.Diagnostics.LiveAb.MarkSink = log.Mark;
+        }
+
+        return log;
+    }
 
     /// <summary>The log named by <paramref name="variable"/> (same format), or null.</summary>
     public static FrameTimeLog? FromEnvironment(string variable, string defaultName)
@@ -97,6 +107,19 @@ internal sealed class FrameTimeLog : IDisposable
             _writer.Write(' ');
             _writer.Write(microseconds);
             _writer.Write('\n');
+        }
+    }
+
+    /// <summary>Writes <c># mark &lt;microseconds&gt; &lt;label&gt;</c> on the log's clock (a comment line to readers of the samples).</summary>
+    public void Mark(string label)
+    {
+        var microseconds = (Stopwatch.GetTimestamp() - _originTimestamp) * 1_000_000 / _frequency;
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _writer.Write($"# mark {microseconds.ToString(CultureInfo.InvariantCulture)} {label}\n");
+            }
         }
     }
 
