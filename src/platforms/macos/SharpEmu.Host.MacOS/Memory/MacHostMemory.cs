@@ -572,15 +572,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 // Untracked host memory (runtime heaps, stacks, libraries) is
                 // reported as a free block reaching to the next tracked region
                 // so scanning callers keep advancing.
-                var nextBase = ulong.MaxValue;
-                foreach (var regionBase in Regions.Keys)
-                {
-                    if (regionBase > pageAddress)
-                    {
-                        nextBase = regionBase;
-                        break;
-                    }
-                }
+                var above = FirstRegionAboveLocked(pageAddress);
+                var nextBase = above < Regions.Count ? Regions.Keys[above] : ulong.MaxValue;
 
                 info.BaseAddress = pageAddress;
                 info.AllocationBase = 0;
@@ -595,47 +588,30 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
 
         private static bool OverlapsTrackedRegionLocked(ulong start, ulong size)
         {
-            var end = start + size;
-            foreach (var region in Regions.Values)
-            {
-                if (region.Base < end && start < region.End)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            var next = FirstRegionAboveLocked(start);
+            return (next > 0 && start < Regions.Values[next - 1].End) || (next < Regions.Count && Regions.Keys[next] < start + size);
         }
 
         private static bool TryFindRegionLocked(ulong address, out Region region)
         {
-            region = null!;
-            var keys = Regions.Keys;
-            var low = 0;
-            var high = keys.Count - 1;
-            Region? candidate = null;
-            while (low <= high)
+            var next = FirstRegionAboveLocked(address);
+            region = next > 0 ? Regions.Values[next - 1] : null!;
+            return next > 0 && address < region.End;
+        }
+
+        // Regions do not overlap, so an address is in the one before this index or in none. There can be tens of
+        // thousands: the code of a title that uses the blocked window has that many small blocks beside it.
+        private static int FirstRegionAboveLocked(ulong address)
+        {
+            var bases = Regions.Keys;
+            var (low, high) = (0, bases.Count);
+            while (low < high)
             {
                 var middle = low + ((high - low) >> 1);
-                var entry = Regions.Values[middle];
-                if (entry.Base <= address)
-                {
-                    candidate = entry;
-                    low = middle + 1;
-                }
-                else
-                {
-                    high = middle - 1;
-                }
+                (low, high) = bases[middle] > address ? (low, middle) : (middle + 1, high);
             }
 
-            if (candidate is null || address >= candidate.End)
-            {
-                return false;
-            }
-
-            region = candidate;
-            return true;
+            return low;
         }
 
         private static void SetProtectRangeLocked(Region region, ulong start, ulong size, uint protect)
