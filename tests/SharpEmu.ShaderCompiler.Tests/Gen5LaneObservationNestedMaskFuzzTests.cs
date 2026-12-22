@@ -31,11 +31,13 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
         // Added: attacks on the subset/ELSE rules and the image rule.
         SaveMovLo, SetHi, CselOther, MaskNot, MaskLshl, MaskXor, OrSaveexec, Orn2Saveexec, AndExecNarrow, RestoreLo,
         ImgLocal, ImgImplicit, MaskAndn2Exec,
+        // exactLanes only: loads and DPP operations whose results the translator then leaves unguarded.
+        DppZero, DppKeep, DppRows, DppInactive, Dpp8, BufLoad, BufLoadHalf,
     }
 
     private sealed record Op(K Kind, uint A = 0, uint B = 0, uint C = 0) { public int Target = -1; }
 
-    private sealed class Gen(Random random)
+    private sealed class Gen(Random random, bool exact = false)
     {
         public readonly List<Op> Ops = [];
         private int _counters;
@@ -47,6 +49,12 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
         {
             for (var i = 0; i < length; i++)
             {
+                if (exact && random.Next(5) == 0)
+                {
+                    Ops.Add(new Op(K.DppZero + random.Next(7), V(), V()));
+                    continue;
+                }
+
                 var roll = random.Next(depth > 0 ? 38 : 34);
                 switch (roll)
                 {
@@ -166,6 +174,17 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
             [Gen5Operand.Vector(address), Gen5Operand.Scalar(40), Gen5Operand.Scalar(48)], [Gen5Operand.Vector(ImageData)],
             new Gen5ImageControl(1, address, [address, address + 1], ImageData, 40, 48, 1, false, Glc: false, Slc: false, A16: false, D16: false));
 
+    private const uint RowRor1 = 0x121;
+    private const uint Reverse8 = 7 | (6 << 3) | (5 << 6) | (4 << 9) | (3 << 12) | (2 << 15) | (1 << 18);
+
+    private static Gen5ShaderInstruction DppMove(uint pc, Op o, Gen5InstructionControl control) =>
+        new(pc, Gen5ShaderEncoding.Vop1, "VMovB32", [0u, 0u], [Gen5Operand.Vector(o.B)], [Gen5Operand.Vector(o.A)], control);
+
+    private static Gen5ShaderInstruction BufferLoad(uint pc, string opcode, Op o) =>
+        new(pc, Gen5ShaderEncoding.Mubuf, opcode, [0u, 0u],
+            [Gen5Operand.Vector(o.B), Gen5Operand.Scalar(40)], [Gen5Operand.Vector(o.A)],
+            new Gen5BufferMemoryControl(1, o.B, o.A, 40, 0, IndexEnabled: true, OffsetEnabled: false, Glc: false, Slc: false));
+
     private static (Gen5ShaderInstruction[] Code, uint[] Pcs) Build(List<Op> ops, bool wave32)
     {
         var pcs = new uint[ops.Count + 1];
@@ -218,6 +237,13 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
                 K.ImgLocal => ImageOp(pc, "ImageSampleLz", o.A),
                 K.ImgImplicit => ImageOp(pc, "ImageSample", o.A),
                 K.MaskAndn2Exec => Sop2(pc, "SAndn2" + w, o.A, S(o.B), exec),
+                K.DppZero => DppMove(pc, o, new Gen5DppControl(RowRor1, false, true, 0, 0, 0xF, 0xF)),
+                K.DppKeep => DppMove(pc, o, new Gen5DppControl(RowRor1, false, false, 0, 0, 0xF, 0xF)),
+                K.DppRows => DppMove(pc, o, new Gen5DppControl(RowRor1, false, true, 0, 0, 0xF, 0x1)),
+                K.DppInactive => DppMove(pc, o, new Gen5DppControl(RowRor1, true, true, 0, 0, 0xF, 0xF)),
+                K.Dpp8 => DppMove(pc, o, new Gen5Dpp8Control(Reverse8, false)),
+                K.BufLoad => BufferLoad(pc, "BufferLoadDword", o),
+                K.BufLoadHalf => BufferLoad(pc, "BufferLoadShortD16", o),
                 _ => throw new InvalidOperationException(),
             };
         }
@@ -235,8 +261,10 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
     }
 
     // Returns the trace of every vector value a lane reads, or null when the step budget runs out.
-    private static List<(int, int, uint)>? Run(List<Op> ops, Gen5VectorObservationPlan? plan, uint[] pcs, int seed, bool wave32)
+    private static List<(int, int, uint)>? Run(List<Op> ops, Gen5VectorObservationPlan? plan, uint[] pcs, int seed, bool wave32, bool exact = false)
     {
+        // What an unguarded write leaves in a lane that is off: nothing any lane may ever read.
+        const uint Junk = 0xDEAD_0000;
         var lanes = wave32 ? 32 : 64;
         var full = wave32 ? 0xFFFF_FFFFul : ulong.MaxValue;
         var random = new Random(seed);
@@ -293,9 +321,13 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
 
                     for (var lane = 0; lane < lanes; lane++)
                     {
-                        if (all || ((e >> lane) & 1) != 0)
+                        if (((e >> lane) & 1) != 0 || (all && !exact))
                         {
                             m.V[o.A, lane] = values[lane];
+                        }
+                        else if (all)
+                        {
+                            m.V[o.A, lane] = Junk + (uint)lane;
                         }
                     }
 
@@ -330,11 +362,67 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
                         values[lane] = sum;
                     }
 
+                    var unguarded = exact && plan is not null && plan.UnobservedWrites(pcs[i]).Contains(ImageData);
                     for (var lane = 0; lane < lanes; lane++)
                     {
                         if (((e >> lane) & 1) != 0)
                         {
                             m.V[ImageData, lane] = values[lane];
+                        }
+                        else if (unguarded)
+                        {
+                            m.V[ImageData, lane] = Junk + (uint)lane;
+                        }
+                    }
+
+                    break;
+                }
+                case K.DppZero:
+                case K.DppKeep:
+                case K.DppRows:
+                case K.DppInactive:
+                case K.Dpp8:
+                case K.BufLoad:
+                case K.BufLoadHalf:
+                {
+                    var unguarded = plan is not null && plan.UnobservedWrites(pcs[i]).Contains(o.A);
+                    var values = new uint[64];
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (((e >> lane) & 1) == 0)
+                        {
+                            continue;
+                        }
+
+                        uint Reading(uint register, int at)
+                        {
+                            trace.Add((i, lane * 1000 + at, m.V[register, at]));
+                            return m.V[register, at];
+                        }
+
+                        var from = o.Kind == K.Dpp8 ? lane ^ 7 : (lane & ~15) | ((lane + 15) & 15);
+                        var on = ((e >> from) & 1) != 0;
+                        values[lane] = o.Kind switch
+                        {
+                            K.BufLoad => Reading(o.B, lane) * 5 % 8,
+                            // The high half stays.
+                            K.BufLoadHalf => (Reading(o.A, lane) & 0xFFFF_0000) | (Reading(o.B, lane) * 3 % 8),
+                            K.DppRows when lane >> 4 != 0 => Reading(o.A, lane),
+                            K.DppKeep when !on => Reading(o.A, lane),
+                            K.DppInactive => Reading(o.B, from),
+                            _ => on ? Reading(o.B, from) : 0,
+                        };
+                    }
+
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (((e >> lane) & 1) != 0)
+                        {
+                            m.V[o.A, lane] = values[lane];
+                        }
+                        else if (unguarded)
+                        {
+                            m.V[o.A, lane] = Junk + (uint)lane;
                         }
                     }
 
@@ -464,6 +552,80 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
         output.WriteLine($"wave32={wave32}: checked {checkedPrograms} program/input pairs, {planned} planned unobserved writes (nested off: {baselinePlanned})");
         Assert.True(checkedPrograms > 10000);
         Assert.True(planned > baselinePlanned, "the fuzz must reach writes only the nested rules elide");
+    }
+
+    // The same for exactLanes: exact register sets, masks EXEC covers and masks followed through mask operations,
+    // with the results of loads, samples and DPP operations unguarded too.
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(false, 20001)]
+    [InlineData(true, 1)]
+    [InlineData(true, 20001)]
+    public void RandomProgramsNeverReadAClobberedValue_WithExactLanes(bool wave32, int firstSeed)
+    {
+        var checkedPrograms = 0;
+        var planned = 0L;
+        var nestedPlanned = 0L;
+        for (var seed = firstSeed; seed < firstSeed + 20000; seed++)
+        {
+            var random = new Random(seed ^ 0x5EED0000);
+            var gen = new Gen(random, exact: true);
+            if (random.Next(3) != 0)
+            {
+                gen.Ops.Add(new Op(K.CmpxLe, (uint)random.Next(0, 4), 1));
+            }
+
+            gen.Block(3, random.Next(3, 16));
+            var (code, pcs) = Build(gen.Ops, wave32);
+            var plan = Gen5LaneObservationAnalysis.Analyze(Program(code), wave32, trackLaneSpills: true,
+                trackWholeWave: true, nestedMasks: true, exactLanes: true);
+            if (plan is null)
+            {
+                continue;
+            }
+
+            var nested = Gen5LaneObservationAnalysis.Analyze(Program(code), wave32, trackLaneSpills: true,
+                trackWholeWave: true, nestedMasks: true);
+            Assert.NotNull(nested);
+            foreach (var instruction in code)
+            {
+                // Of the registers it writes: the plain description also counts four a load may leave alone.
+                Assert.True(Gen5VectorObservationAnalysis.TryDescribeExact(instruction, out var effect));
+                var before = effect.Writes.Except(effect.Writes.Except(nested.UnobservedWrites(instruction.Pc)));
+                var now = plan.UnobservedWrites(instruction.Pc);
+                Assert.True(before.Except(now).IsEmpty,
+                    $"wave32={wave32} seed {seed}: {instruction.Opcode} at {instruction.Pc} is guarded again");
+                nestedPlanned += before.Count;
+                planned += now.Count;
+            }
+
+            for (var input = 0; input < 6; input++)
+            {
+                var reference = Run(gen.Ops, null, pcs, seed * 31 + input, wave32, exact: true);
+                if (reference is null)
+                {
+                    break;
+                }
+
+                var test = Run(gen.Ops, plan, pcs, seed * 31 + input, wave32, exact: true);
+                if (test is null || !reference.SequenceEqual(test))
+                {
+                    var text = new StringBuilder();
+                    for (var i = 0; i < gen.Ops.Count; i++)
+                    {
+                        text.AppendLine($"{pcs[i],4}: {gen.Ops[i].Kind} {gen.Ops[i].A} {gen.Ops[i].B} target={gen.Ops[i].Target} unobserved={plan.UnobservedWrites(pcs[i]).Count}");
+                    }
+
+                    Assert.Fail($"wave32={wave32} seed {seed} input {input}: a lane reads another value\n{text}");
+                }
+
+                checkedPrograms++;
+            }
+        }
+
+        output.WriteLine($"wave32={wave32}: checked {checkedPrograms} program/input pairs, {planned} planned unobserved writes (nested rules: {nestedPlanned})");
+        Assert.True(checkedPrograms > 5000);
+        Assert.True(planned > nestedPlanned, "the fuzz must reach writes only the exact rules elide");
     }
 
     // Rule 3's opcode parse agrees with the decoder's flag table for every MIMG opcode: only a sample or gather

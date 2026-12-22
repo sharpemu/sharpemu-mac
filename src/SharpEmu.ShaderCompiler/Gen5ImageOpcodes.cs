@@ -255,6 +255,41 @@ public static class Gen5ImageOpcodes
         return d16 ? (components + 1) / 2 : components;
     }
 
+    /// <summary>
+    /// The address dwords an MIMG instruction takes (RDNA2 section 8.2.5): offset, bias, compare reference and
+    /// gradients a dword each (gradients packed in halves under _G16), then the body - the coordinates of its DIM and
+    /// the LOD, clamp, mip level or sample index after them - in halves under A16.
+    /// </summary>
+    public static int AddressDwords(string opcode, Gen5ImageControl image)
+    {
+        var flags = FlagsOf(opcode);
+        if ((flags & Gen5ImageOp.GetResinfo) != 0)
+        {
+            return 1;
+        }
+
+        var (spatial, coordinates) = image.Dimension switch
+        {
+            0 => (1, 1),
+            2 => (3, 3),
+            4 => (1, 2),
+            3 or 5 or 7 => (2, 3),
+            _ => (2, 2),
+        };
+        var dwords = Count(Gen5ImageOp.Offset) + Count(Gen5ImageOp.Bias) + Count(Gen5ImageOp.Compare);
+        if ((flags & Gen5ImageOp.Derivatives) != 0)
+        {
+            dwords += 2 * ((flags & Gen5ImageOp.G16) != 0 ? (spatial + 1) / 2 : spatial);
+        }
+
+        var sampled = (flags & (Gen5ImageOp.Sample | Gen5ImageOp.Gather | Gen5ImageOp.GetLod)) != 0;
+        var body = coordinates + Count(Gen5ImageOp.Lod) + Count(Gen5ImageOp.Clamp) + Count(Gen5ImageOp.Mip) +
+            (!sampled && image.Dimension is (6 or 7) ? 1 : 0);
+        return dwords + (image.A16 ? (body + 1) / 2 : body);
+
+        int Count(Gen5ImageOp flag) => (flags & flag) != 0 ? 1 : 0;
+    }
+
     private static string?[] BuildNames()
     {
         var names = new string?[256];

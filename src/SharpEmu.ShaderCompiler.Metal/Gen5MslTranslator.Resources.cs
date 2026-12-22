@@ -127,6 +127,16 @@ public static partial class Gen5MslTranslator
             compiled = context.TryCompile(out shader, out error);
         }
 
+        if (!compiled && context.ExactLanesRefusal is { } refusal)
+        {
+            // Not a guess: the previous analysis bounds every register an instruction may read.
+            Interlocked.Increment(ref _exactLanesRefused);
+            Console.Error.WriteLine($"[MSL][EXACT-LANES] 0x{request.Hash:X16} retranslated with the previous analysis: {refusal}");
+            options = options with { ExactLaneUnobservedWrites = false };
+            context = new CompilationContext(request, options, sharedCalls);
+            compiled = context.TryCompile(out shader, out error);
+        }
+
         if (!compiled)
         {
             // A run of VALU writes emitted something that is not lane-local; the program is
@@ -137,6 +147,7 @@ public static partial class Gen5MslTranslator
             }
 
             Interlocked.Increment(ref _execRunsRefused);
+            Console.Error.WriteLine($"[MSL][EXEC-RUNS] 0x{request.Hash:X16} retranslated with a guard per write");
             if (!new CompilationContext(request, options with { ExecRuns = false }, sharedCalls).TryCompile(out shader, out error))
             {
                 return false;

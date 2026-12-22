@@ -230,6 +230,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_UNOBSERVED_NESTED=0 keeps the previous analysis.</summary>
     public bool NestedMaskUnobservedWrites { get; init; } = true;
 
+    /// <summary>The lane-exact unobserved writes use exact register sets for image, buffer and DPP instructions,
+    /// know which saved masks EXEC covers and follow a mask through mask operations, and the results of loads,
+    /// samples and DPP operations drop their guard as well, not only those of lane-local ALU writes
+    /// (Gen5LaneObservationAnalysis exactLanes). SHARPEMU_MSL_UNOBSERVED_EXACT=0 keeps the previous analysis.</summary>
+    public bool ExactLaneUnobservedWrites { get; init; } = true;
+
     /// <summary>The unobserved-write elision for every stage but multi-wave mesh shaders.
     /// The analysis follows lanes, not simdgroups: a value an inactive lane never reads
     /// back after EXEC widens is dead in that lane whether the guest wave is one Apple
@@ -418,6 +424,7 @@ public sealed record Gen5MslCodegenOptions(
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
+        ExactLaneUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_EXACT") != "0",
         GeometryOutputCapacity = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GEOMETRY_CAPACITY") == "1",
         PackedFormatLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACKED_FORMAT_LOADS") != "0",
         FormatLoadComponentBounds = Environment.GetEnvironmentVariable("SHARPEMU_METAL_FORMAT_LOAD_COMPONENT_BOUNDS") != "0",

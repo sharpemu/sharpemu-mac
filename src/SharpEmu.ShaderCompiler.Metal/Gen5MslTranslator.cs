@@ -828,6 +828,19 @@ public static partial class Gen5MslTranslator
                     error = "a branch each half of a wave takes on its own skips an exchange between them";
                     return false;
                 }
+
+                if (ExactLanesRefusal is { } refusal)
+                {
+                    error = $"the exact unobserved-write analysis does not describe the text of {refusal}";
+                    return false;
+                }
+
+                if (ExecRunRefused)
+                {
+                    error = "an EXEC run holds a construct that is not lane-local";
+                    return false;
+                }
+
                 NoteWaveScratchUse();
 
                 var source = new StringBuilder();
@@ -2316,6 +2329,7 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
+                CheckExactRegisters(instruction, emittedFrom);
                 RefreshAddressRegions(emittedFrom, index);
                 if (isTerminator)
                 {

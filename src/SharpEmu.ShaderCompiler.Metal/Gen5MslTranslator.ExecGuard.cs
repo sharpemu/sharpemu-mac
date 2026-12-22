@@ -46,6 +46,80 @@ public static partial class Gen5MslTranslator
     /// something that is not lane-local.</summary>
     public static long ExecRunsRefused => Interlocked.Read(ref _execRunsRefused);
 
+    private static long _exactLanesRefused;
+
+    /// <summary>Programs translated again with the previous unobserved-write analysis because the text of a memory
+    /// instruction read a register the exact description does not name, or left one it names as written.</summary>
+    public static long ExactLanesRefused => Interlocked.Read(ref _exactLanesRefused);
+
+    // What must never run in only some lanes: a cross-lane read, a wave-uniform result,
+    // a derivative, a barrier or control flow out of the run. "sharpemu_lane <" alone is not one: a lane picks
+    // its own bit of a saved mask with it.
+    private static readonly string[] NotLaneLocal =
+    [
+        "sharpemu_ballot", "simd_", "quad_", "threadgroup_barrier", "sharpemu_wave", "if (sharpemu_lane",
+        "vcc =", "exec =", "scc =", "atomic_", "sharpemu_lds", "dfdx", "dfdy", "fwidth", ".sample(",
+        "discard_fragment", "return", "break;", "continue;", "goto ", "pc =", "active =",
+    ];
+
+    internal static bool IsLaneLocalRun(string text)
+    {
+        foreach (var token in NotLaneLocal)
+        {
+            if (text.Contains(token, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        // A scalar register written inside the run ("s[12] = ..." before renaming).
+        for (var index = text.IndexOf("s[", StringComparison.Ordinal); index >= 0;
+             index = text.IndexOf("s[", index + 2, StringComparison.Ordinal))
+        {
+            if (index > 0 && (char.IsLetterOrDigit(text[index - 1]) || text[index - 1] == '_'))
+            {
+                continue;
+            }
+
+            var close = text.IndexOf(']', index);
+            if (close > 0 && close + 3 < text.Length && text.AsSpan(close + 1).TrimStart(' ').StartsWith("= "))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal static string? ExactRegisterViolation(string text, Ir.VectorRegisterSet reads, Ir.VectorRegisterSet replaced)
+    {
+        var written = default(Ir.VectorRegisterSet);
+        for (var index = text.IndexOf("v[", StringComparison.Ordinal); index >= 0; index = text.IndexOf("v[", index + 2, StringComparison.Ordinal))
+        {
+            if (index > 0 && (char.IsLetterOrDigit(text[index - 1]) || text[index - 1] == '_'))
+            {
+                continue;
+            }
+
+            var close = text.IndexOf(']', index);
+            if (close < 0 || !uint.TryParse(text.AsSpan(index + 2, close - index - 2), out var register))
+            {
+                return "reads a register by number";
+            }
+
+            if (text.AsSpan(close + 1).StartsWith(" = "))
+            {
+                written = written.With(register);
+            }
+            else if (!reads.Contains(register))
+            {
+                return $"reads v{register}";
+            }
+        }
+
+        return replaced.Except(written).IsEmpty ? null : "leaves a destination register";
+    }
+
     private sealed partial class CompilationContext
     {
         private bool _execRunOpen;
@@ -54,6 +128,10 @@ public static partial class Gen5MslTranslator
         /// <summary>A run's text held a construct that is not lane-local; the program is
         /// not used and is translated again without runs.</summary>
         internal bool ExecRunRefused { get; private set; }
+
+        /// <summary>What an instruction read or wrote is not what the exact analysis was told; the program is not
+        /// used and is translated again without it.</summary>
+        internal string? ExactLanesRefusal { get; private set; }
 
         /// <summary>Pcs the analysis proved run with every EXEC lane set, computed on
         /// first use because most programs never ask.</summary>
@@ -76,6 +154,14 @@ public static partial class Gen5MslTranslator
             if (IsUnobservedAluInstruction(instruction))
             {
                 _unobservedAluWrites = _laneObservationPlan!.UnobservedWrites(instruction.Pc);
+                return;
+            }
+
+            // Any other result goes through StoreVector register by register: a load's, a sample's or a DPP
+            // operation's drops its guard where no lane that is off reads the old value.
+            if (!_execKnownFull && ExactLanesApply)
+            {
+                _unobservedAluWrites = LaneObservationPlan()?.UnobservedWrites(instruction.Pc) ?? default;
                 return;
             }
 
@@ -144,6 +230,29 @@ public static partial class Gen5MslTranslator
 
         private bool ExecRunsApply => _options.ExecRuns && _options.ExecGuardElision && _request.EnableExecGuardElision;
 
+        private bool LaneObservationApplies =>
+            _options.LaneExactUnobservedWrites && _options.ExecGuardElision && _request.EnableExecGuardElision &&
+            !PixelExecExcludesHelpers && !LaunchesWithExecMask &&
+            (_stage is Gen5MslStage.Compute or Gen5MslStage.Pixel or Gen5MslStage.Vertex ||
+                (_stage == Gen5MslStage.Mesh && _waveLaneCount == 32 && Mesh.ThreadsPerThreadgroup <= 32));
+
+        private bool ExactLanesApply =>
+            _options.ExactLaneUnobservedWrites && _options.NestedMaskUnobservedWrites && LaneObservationApplies;
+
+        private Ir.Gen5VectorObservationPlan? LaneObservationPlan()
+        {
+            if (!_laneObservationPlanBuilt)
+            {
+                _laneObservationPlan = Ir.Gen5LaneObservationAnalysis.Analyze(
+                    _request.Program, wave32: _waveLaneCount == 32, trackLaneSpills: _options.ExecLaneSpills,
+                    trackWholeWave: _options.ExecWholeWave, nestedMasks: _options.NestedMaskUnobservedWrites,
+                    exactLanes: ExactLanesApply);
+                _laneObservationPlanBuilt = true;
+            }
+
+            return _laneObservationPlan;
+        }
+
         /// <summary>
         /// Whether a lane-local ALU instruction writes only registers no masked-off lane reads
         /// back (<see cref="Ir.Gen5LaneObservationAnalysis"/>): it is emitted unguarded, outside
@@ -152,24 +261,12 @@ public static partial class Gen5MslTranslator
         /// </summary>
         private bool IsUnobservedAluInstruction(Gen5ShaderInstruction instruction)
         {
-            if (!_options.LaneExactUnobservedWrites || !_options.ExecGuardElision || !_request.EnableExecGuardElision ||
-                PixelExecExcludesHelpers || LaunchesWithExecMask ||
-                !(_stage is Gen5MslStage.Compute or Gen5MslStage.Pixel or Gen5MslStage.Vertex ||
-                    (_stage == Gen5MslStage.Mesh && _waveLaneCount == 32 && Mesh.ThreadsPerThreadgroup <= 32)) ||
-                IsExecKnownFull(instruction.Pc) || !IsLaneLocalAlu(instruction))
+            if (!LaneObservationApplies || IsExecKnownFull(instruction.Pc) || !IsLaneLocalAlu(instruction))
             {
                 return false;
             }
 
-            if (!_laneObservationPlanBuilt)
-            {
-                _laneObservationPlan = Ir.Gen5LaneObservationAnalysis.Analyze(
-                    _request.Program, wave32: _waveLaneCount == 32, trackLaneSpills: _options.ExecLaneSpills,
-                    trackWholeWave: _options.ExecWholeWave, nestedMasks: _options.NestedMaskUnobservedWrites);
-                _laneObservationPlanBuilt = true;
-            }
-
-            var dead = _laneObservationPlan?.UnobservedWrites(instruction.Pc) ?? default;
+            var dead = LaneObservationPlan()?.UnobservedWrites(instruction.Pc) ?? default;
             if (dead.IsEmpty)
             {
                 return false;
@@ -265,47 +362,24 @@ public static partial class Gen5MslTranslator
             _execRunOpen = false;
         }
 
-        // What must never run in only some lanes: a cross-lane read, a wave-uniform result,
-        // a derivative, a barrier or control flow out of the run.
-        private static readonly string[] NotLaneLocal =
-        [
-            "sharpemu_ballot", "simd_", "quad_", "threadgroup_barrier", "sharpemu_wave", "sharpemu_lane <",
-            "vcc =", "exec =", "scc =", "atomic_", "sharpemu_lds", "dfdx", "dfdy", "fwidth", ".sample(",
-            "discard_fragment", "return", "break;", "continue;", "goto ", "pc =", "active =",
-        ];
+        private void CheckExecRun(int start) =>
+            ExecRunRefused |= !IsLaneLocalRun(_body.ToString(start, _body.Length - start));
 
-        private void CheckExecRun(int start)
+        // The unobserved writes rest on the registers an image or buffer instruction reads and replaces
+        // (Gen5VectorObservationAnalysis.TryGetExactRegisters). A lowering that reads another one - the slice of an array
+        // view behind a 2D DIM, say - would see what an unguarded write left in a lane that was off, so its text is
+        // held against that description: every register it reads is named there, and every one it replaces is written.
+        private void CheckExactRegisters(Gen5ShaderInstruction instruction, int start)
         {
-            if (ExecRunRefused)
+            if (ExactLanesRefusal is not null || !ExactLanesApply || LaneObservationPlan() is null ||
+                !Ir.Gen5VectorObservationAnalysis.TryGetExactRegisters(instruction, out var reads, out var replaced))
             {
                 return;
             }
 
-            var text = _body.ToString(start, _body.Length - start);
-            foreach (var token in NotLaneLocal)
+            if (ExactRegisterViolation(_body.ToString(start, _body.Length - start), reads, replaced) is { } violation)
             {
-                if (text.Contains(token, StringComparison.Ordinal))
-                {
-                    ExecRunRefused = true;
-                    return;
-                }
-            }
-
-            // A scalar register written inside the run ("s[12] = ..." before renaming).
-            for (var index = text.IndexOf("s[", StringComparison.Ordinal); index >= 0;
-                 index = text.IndexOf("s[", index + 2, StringComparison.Ordinal))
-            {
-                if (index > 0 && (char.IsLetterOrDigit(text[index - 1]) || text[index - 1] == '_'))
-                {
-                    continue;
-                }
-
-                var close = text.IndexOf(']', index);
-                if (close > 0 && close + 3 < text.Length && text.AsSpan(close + 1).TrimStart(' ').StartsWith("= "))
-                {
-                    ExecRunRefused = true;
-                    return;
-                }
+                ExactLanesRefusal = $"{instruction.Opcode} at 0x{instruction.Pc:X} {violation}";
             }
         }
 
