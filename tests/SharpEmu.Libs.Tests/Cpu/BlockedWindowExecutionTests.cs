@@ -927,7 +927,64 @@ public sealed class BlockedWindowExecutionTests
             unsafe int Run(int index) => ((delegate* unmanaged<int>)(code + index * FunctionBytes))();
         });
 
-    /// <summary>The same, made to happen: the page is closed while its recorded protection says it is open.</summary>
+    /// <summary>The same for trampolines: a new one is written into a page whose others are running.</summary>
+    [Fact]
+    public Task SitesAreRewrittenWhileThreadsRunTheTrampolinesBesideTheirs() =>
+        InWorker(nameof(SitesAreRewrittenWhileThreadsRunTheTrampolinesBesideTheirs), guest =>
+        {
+            const int Threads = 4, Sites = 6000, SiteBytes = 16, Near = 32;
+            const ulong Code = 0xA_0000_0000;
+            var window = guest.MapFixed(0x12_0000_0000, 0x10000);
+            var image = new byte[Sites * SiteBytes];
+            for (var site = 0; site < Sites; site++)
+            {
+                // mov [rdi+disp32], rsi; ret
+                byte[] function = [0x48, 0x89, 0xB7, .. BitConverter.GetBytes(site * 8), 0xC3];
+                function.CopyTo(image, site * SiteBytes);
+            }
+
+            guest.Memory.Map(Code, (ulong)image.Length, 0, image, ProgramHeaderFlags.Execute);
+            var rewritten = 0;
+            var done = false;
+            var runs = 0L;
+            var runners = Enumerable.Range(1, Threads).Select(seed => new Thread(() =>
+            {
+                var random = new System.Random(seed);
+                while (!Volatile.Read(ref done))
+                {
+                    GcSafePoint.Poll();
+                    var count = Volatile.Read(ref rewritten);
+                    if (count == 0)
+                    {
+                        continue;
+                    }
+
+                    // Those written last are in the page the next one goes to. None of these faults any more.
+                    var site = count - 1 - random.Next(Math.Min(count, Near));
+                    unsafe
+                    {
+                        ((delegate* unmanaged<ulong, ulong, void>)(Code + (ulong)(site * SiteBytes)))(window, (ulong)site);
+                    }
+
+                    Interlocked.Increment(ref runs);
+                }
+            })).ToArray();
+            Array.ForEach(runners, static runner => runner.Start());
+            for (var site = 0; site < Sites; site++)
+            {
+                guest.Call(Code + (ulong)(site * SiteBytes), window, (ulong)site);
+                Assert.Equal((ulong)site, guest.Read(window + (ulong)site * 8));
+                Volatile.Write(ref rewritten, site + 1);
+            }
+
+            Volatile.Write(ref done, true);
+            Array.ForEach(runners, static runner => runner.Join());
+            Assert.True(runs > Sites, $"{runs} runs");
+            Assert.Equal(Sites, guest.Backend.WindowAccessCounters.Patched);
+            Assert.Equal(0, guest.Backend.WindowAccessCounters.SlowFaults);
+        });
+
+    /// <summary>The first again, made to happen: the page is closed while its recorded protection says it is open.</summary>
     [Fact]
     public Task CodeIsWrittenToAPageThatIsClosedBehindItsRecordedProtection() =>
         InWorker(nameof(CodeIsWrittenToAPageThatIsClosedBehindItsRecordedProtection), _ =>

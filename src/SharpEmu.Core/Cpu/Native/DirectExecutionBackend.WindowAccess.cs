@@ -6,6 +6,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Threading;
 using Iced.Intel;
+using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
 
 namespace SharpEmu.Core.Cpu.Native;
@@ -921,26 +922,18 @@ public sealed partial class DirectExecutionBackend
             return 0;
         }
 
+        // Only TryWriteWindowCode writes to it from here: threads run what is in it.
         new Span<byte>((void*)added.Address, added.Size).Fill(0xCC);
+        uint previousProtection = 0;
+        VirtualProtect((void*)added.Address, (nuint)added.Size, PAGE_EXECUTE_READ, &previousProtection);
         _windowCodeBlocks.Insert(FirstAbove(_windowCodeBlocks, static block => block.Address, added.Address), added);
         _windowCodeBytes += added.Size;
         return added.Take(low, high, size);
     }
 
-    // Trampolines next to this one may be running: the page stays executable while it is written.
-    private static unsafe bool TryWriteWindowCode(ulong address, ReadOnlySpan<byte> code)
-    {
-        uint previous = 0;
-        if (!VirtualProtect((void*)address, (nuint)code.Length, PAGE_EXECUTE_READWRITE, &previous))
-        {
-            return false;
-        }
-
-        code.CopyTo(new Span<byte>((void*)address, code.Length));
-        VirtualProtect((void*)address, (nuint)code.Length, 32u, &previous);
-        FlushInstructionCache(GetCurrentProcess(), (void*)address, (nuint)code.Length);
-        return true;
-    }
+    // Trampolines next to this one may be running.
+    private static unsafe bool TryWriteWindowCode(ulong address, ReadOnlySpan<byte> code) =>
+        HostMemory.WriteCode((void*)address, code);
 
     private void NoteWindowSite(WindowSite site, ulong address, in Instruction instruction)
     {

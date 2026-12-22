@@ -4,6 +4,7 @@
 using System.Collections.Concurrent;
 using System.Threading;
 using Iced.Intel;
+using SharpEmu.HLE;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -89,8 +90,8 @@ public sealed partial class DirectExecutionBackend
     private const int HotSiteStubPageBytes = 0x4000;
     private readonly List<(nint Base, int Used)> _hotSiteStubPages = [];
 
-    /// <summary>Room for one stub within rel32 reach of <paramref name="site"/>, writable;
-    /// 0 when none can be placed. Called under ImportStubPatchGate.</summary>
+    /// <summary>Room for one stub within rel32 reach of <paramref name="site"/>, for HostMemory.WriteCode: other
+    /// stubs of its page may be running. 0 when none can be placed. Called under ImportStubPatchGate.</summary>
     private unsafe nint AllocateHotSiteStub(ulong site)
     {
         nint stub = 0;
@@ -113,12 +114,12 @@ public sealed partial class DirectExecutionBackend
                 return 0;
             }
 
+            uint previousProtection = 0;
+            VirtualProtect((void*)stub, HotSiteStubPageBytes, PAGE_EXECUTE_READ, &previousProtection);
             _hotSiteStubPages.Add((stub, HotSiteStubBytes));
         }
 
-        // An earlier stub sealed the page execute-read.
-        uint previousProtection = 0;
-        return VirtualProtect((void*)stub, HotSiteStubBytes, 64u, &previousProtection) ? stub : 0;
+        return stub;
     }
 
     private unsafe bool TryPatchHotSite(ulong rip, in Instruction instruction)
@@ -161,16 +162,13 @@ public sealed partial class DirectExecutionBackend
                 return false;
             }
 
-            var code = new Span<byte>((void*)stub, HotSiteStubBytes);
-            code.Fill(0xCC);
-            for (var index = 0; index < writer.Bytes.Count; index++)
+            var code = new byte[HotSiteStubBytes];
+            code.AsSpan().Fill(0xCC);
+            writer.Bytes.CopyTo(code, 0);
+            if (!HostMemory.WriteCode((void*)stub, code))
             {
-                code[index] = writer.Bytes[index];
+                return false;
             }
-
-            uint previousProtection = 0;
-            VirtualProtect((void*)stub, HotSiteStubBytes, 32u, &previousProtection);
-            FlushInstructionCache(GetCurrentProcess(), (void*)stub, HotSiteStubBytes);
 
             // From here a fault at the site resumes in the stub.
             _patchedHotSites[rip] = stub;

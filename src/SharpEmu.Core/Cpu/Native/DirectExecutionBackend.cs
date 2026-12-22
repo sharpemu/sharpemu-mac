@@ -2555,30 +2555,6 @@ public sealed unsafe partial class DirectExecutionBackend :
 		*(ulong*)(tlsBase + 96) = num;
 	}
 
-	private unsafe void UpdateTlsHandlerBase(nint tlsBase)
-	{
-		if (_tlsHandlerAddress == 0)
-		{
-			return;
-		}
-
-		uint oldProtect = default;
-		if (!VirtualProtect((void*)_tlsHandlerAddress, 16u, 64u, &oldProtect))
-		{
-			return;
-		}
-
-		try
-		{
-			*(long*)((byte*)_tlsHandlerAddress + 2) = tlsBase;
-		}
-		finally
-		{
-			VirtualProtect((void*)_tlsHandlerAddress, 16u, oldProtect, &oldProtect);
-			FlushInstructionCache(GetCurrentProcess(), (void*)_tlsHandlerAddress, 16u);
-		}
-	}
-
 	private unsafe bool TryPrepareGuestContextTransfer(
 		GuestCpuContinuation target,
 		out nint frameAddress,
@@ -3849,14 +3825,14 @@ public sealed unsafe partial class DirectExecutionBackend :
             var inlineStubSize = inlineJumpOffset + 5;
             nint inlineStub = AllocateTlsLoadStub(address, inlineStubSize);
             if (inlineStub == 0) return false;
-            Span<byte> inlineCode = new((void*)inlineStub, inlineStubSize);
+            Span<byte> inlineCode = stackalloc byte[inlineStubSize];
             load.CopyTo(inlineCode);
             fieldLoad[..fieldLoadLength].CopyTo(inlineCode[instructionLength..]);
             inlineCode[inlineJumpOffset] = 0xe9;
             System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
                 inlineCode[(inlineJumpOffset + 1)..],
                 checked((int)(address + instructionLength - (inlineStub + inlineStubSize))));
-            return FinishTlsLoadStub(address, instructionLength, inlineStub, inlineStubSize);
+            return FinishTlsLoadStub(address, instructionLength, inlineStub, inlineCode);
         }
 
         var handler = _tlsHandlerAddress;
@@ -3871,7 +3847,8 @@ public sealed unsafe partial class DirectExecutionBackend :
         var stubSize = (32 + fieldLoadLength + 7) & ~7;
         nint stub = AllocateTlsLoadStub(address, stubSize);
         if (stub == 0) return false;
-        Span<byte> code = new((void*)stub, stubSize);
+        Span<byte> code = stackalloc byte[stubSize];
+        code.Clear();
         ReadOnlySpan<byte> template = [
             0x48, 0x8d, 0x64, 0x24, 0x80,                         // lea rsp,[rsp-128]
             0xff, 0x15, 13, 0, 0, 0,                               // call [rip+13] -> handler
@@ -3887,7 +3864,7 @@ public sealed unsafe partial class DirectExecutionBackend :
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code[7..], handlerOffset - 11);
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code[(jumpOffset + 1)..], checked((int)(address + instructionLength - (stub + handlerOffset))));
         System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(code[handlerOffset..], (long)handler);
-        return FinishTlsLoadStub(address, instructionLength, stub, stubSize);
+        return FinishTlsLoadStub(address, instructionLength, stub, code);
     }
 
     private static int EncodeTlsFieldLoad(Span<byte> code, int register, int displacement)
@@ -3906,11 +3883,9 @@ public sealed unsafe partial class DirectExecutionBackend :
         return length + sizeof(int);
     }
 
-    private unsafe bool FinishTlsLoadStub(nint address, int instructionLength, nint stub, int stubSize)
+    private unsafe bool FinishTlsLoadStub(nint address, int instructionLength, nint stub, ReadOnlySpan<byte> code)
     {
-        uint old = 0;
-        if (!VirtualProtect((void*)stub, (nuint)stubSize, 32u, &old)) return false;
-        FlushInstructionCache(GetCurrentProcess(), (void*)stub, (nuint)stubSize);
+        if (!HostMemory.WriteCode((void*)stub, code)) return false;
 
         Span<byte> patch = stackalloc byte[instructionLength];
         patch.Fill(0x90);
@@ -3924,6 +3899,7 @@ public sealed unsafe partial class DirectExecutionBackend :
     private readonly List<nint> _tlsLoadSlabs = [];
     private int _tlsLoadSlabUsed;
 
+    // Room for one stub, for HostMemory.WriteCode: other stubs of its page may be running.
     private unsafe nint AllocateTlsLoadStub(nint site, int size)
     {
         const int slabSize = 0x10000;
@@ -3939,12 +3915,12 @@ public sealed unsafe partial class DirectExecutionBackend :
                 Interlocked.Increment(ref _tlsOutOfRangeSites);
                 return 0;
             }
+            uint old = 0;
+            VirtualProtect((void*)slab, slabSize, PAGE_EXECUTE_READ, &old);
             _tlsLoadSlabs.Add(slab);
             _tlsLoadSlabUsed = 0;
         }
         var address = slab + _tlsLoadSlabUsed;
-        uint old = 0;
-        if (!VirtualProtect((void*)address, (nuint)size, 64u, &old)) return 0;
         _tlsLoadSlabUsed += size;
         return address;
     }
@@ -3969,12 +3945,11 @@ public sealed unsafe partial class DirectExecutionBackend :
             (byte)(0xC0 | (destinationRegister & 7)), 0x58, 0xC3];
         var displacement = (long)_tlsHandlerAddress - ((long)address + 6);
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(instructions[2..], checked((int)displacement));
-        var code = new Span<byte>((void*)address, 32);
+        Span<byte> code = stackalloc byte[32];
         code.Fill(0x90);
         instructions.CopyTo(code);
-        uint previousProtection = 0;
-        VirtualProtect((void*)address, 32u, 32u, &previousProtection);
-        FlushInstructionCache(GetCurrentProcess(), (void*)address, 32u);
+        if (!HostMemory.WriteCode((void*)address, code))
+            return 0;
         _tlsRegisterLoadHelpers[destinationRegister] = address;
         return address;
     }
@@ -4002,7 +3977,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		{
 			return 0;
 		}
-		byte* ptr = (byte*)num;
+		byte* ptr = stackalloc byte[32];
 		int num2 = 0;
 		ptr[num2++] = 80;
 		ptr[num2++] = 232;
@@ -4027,13 +4002,11 @@ public sealed unsafe partial class DirectExecutionBackend :
 		{
 			ptr[num2++] = 144;
 		}
-		uint flNewProtect = default(uint);
-		VirtualProtect((void*)num, 32u, 32u, &flNewProtect);
-		FlushInstructionCache(GetCurrentProcess(), (void*)num, 32u);
-		return num;
+		return HostMemory.WriteCode((void*)num, new ReadOnlySpan<byte>(ptr, 32)) ? num : 0;
 	}
 
-	private unsafe nint AllocateTlsPatchStub(int size)
+	// Room for one stub, for HostMemory.WriteCode: the handler and other stubs of its page may be running.
+	private nint AllocateTlsPatchStub(int size)
 	{
 		if (_tlsHandlerAddress == 0 || size <= 0)
 		{
@@ -4047,11 +4020,6 @@ public sealed unsafe partial class DirectExecutionBackend :
 		}
 		nint result = _tlsHandlerAddress + _tlsPatchStubOffset;
 		_tlsPatchStubOffset += num;
-		uint flNewProtect = default(uint);
-		if (!VirtualProtect((void*)result, (nuint)num, 64u, &flNewProtect))
-		{
-			return 0;
-		}
 		return result;
 	}
 
