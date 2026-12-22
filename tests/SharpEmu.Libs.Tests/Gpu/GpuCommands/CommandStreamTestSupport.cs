@@ -216,7 +216,14 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost, ICommandS
         return RefusesBlock?.Invoke(address, block.Length) != true && GuestMemory.TryRead(address, block);
     }
 
-    public bool IsCommandBlockCurrent(in CommandReadToken token) => token.First == BlockVersion;
+    // Called before each check of a block's token, where another thread of a real host may move one of its counters.
+    public Action? OnBlockCheck { get; set; }
+
+    public bool IsCommandBlockCurrent(in CommandReadToken token)
+    {
+        OnBlockCheck?.Invoke();
+        return token.First == BlockVersion;
+    }
 
     // Polls that asked the host to commit the recording buffer so a pending write can land.
     public List<ulong> PollCommits { get; } = new();
