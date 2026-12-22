@@ -36,7 +36,7 @@ public sealed class Gen5VectorObservationPlan(IReadOnlyDictionary<uint, VectorRe
     public int WriteCount => unobserved.Values.Sum(static set => set.Count);
 }
 
-public static class Gen5VectorObservationAnalysis
+public static partial class Gen5VectorObservationAnalysis
 {
     private const uint ExecLow = 126;
     private const uint ExecHigh = 127;
@@ -297,17 +297,7 @@ public static class Gen5VectorObservationAnalysis
 
         // DPP row/bank masks and inactive-source rules can retain the old
         // destination even under a full EXEC. Such a write cannot kill its value.
-        var partial =
-            instruction.Control is Gen5DppControl or Gen5Dpp8Control ||
-            opcode.Contains("Mac", StringComparison.Ordinal) ||
-            opcode.StartsWith("VDot", StringComparison.Ordinal) ||
-            opcode is "VWritelaneB32" ||
-            opcode.Contains("16", StringComparison.Ordinal) ||
-            opcode.Contains("Pk", StringComparison.Ordinal) ||
-            instruction.Encoding is Gen5ShaderEncoding.Vintrp ||
-            instruction.Control is Gen5SdwaControl { DestinationSelect: not 6 } or Gen5SdwaControl { DestinationUnused: not 0 } ||
-            instruction.Control is Gen5Vop3Control { OperandSelect: not 0 };
-        if (partial)
+        if (instruction.Control is Gen5DppControl or Gen5Dpp8Control || KeepsPartOfDestination(instruction))
         {
             reads = reads.With(destination);
             if (wideName)
@@ -319,6 +309,20 @@ public static class Gen5VectorObservationAnalysis
         }
 
         full = full.With(destination);
+    }
+
+    // Whether a vector write reads its destination (an accumulator) or leaves some of its bits, DPP aside.
+    private static bool KeepsPartOfDestination(Gen5ShaderInstruction instruction)
+    {
+        var opcode = instruction.Opcode;
+        return opcode.Contains("Mac", StringComparison.Ordinal) ||
+            opcode.StartsWith("VDot", StringComparison.Ordinal) ||
+            opcode is "VWritelaneB32" ||
+            opcode.Contains("16", StringComparison.Ordinal) ||
+            opcode.Contains("Pk", StringComparison.Ordinal) ||
+            instruction.Encoding is Gen5ShaderEncoding.Vintrp ||
+            instruction.Control is Gen5SdwaControl { DestinationSelect: not 6 } or Gen5SdwaControl { DestinationUnused: not 0 } ||
+            instruction.Control is Gen5Vop3Control { OperandSelect: not 0 };
     }
 
     private static void DescribeBuffer(Gen5ShaderInstruction instruction, ref VectorRegisterSet reads, ref VectorRegisterSet writes)
