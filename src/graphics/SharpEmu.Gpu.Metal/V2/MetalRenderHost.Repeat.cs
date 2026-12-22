@@ -1,0 +1,296 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Metal;
+using SharpEmu.ShaderCompiler.Resources;
+
+namespace SharpEmu.Gpu.Metal.V2;
+
+/// <summary>
+/// Draw repeat on the Metal host (DrawRepeat, RenderRecorder.Repeat.cs). An indexed draw recorded through the plain
+/// drawIndexedPrimitives branch arms. Once its item has ended the engine seals it: what the state it left on the encoder
+/// stands on (item count, command buffer, encoder, pass, image cache epochs, acquisitions). The next draw may be one more
+/// drawIndexedPrimitives on that encoder, with no other state sent, only while all of it stands: no other item and no
+/// relay command ran on the worker since, the same command buffer, encoder and pass, the binding epoch and image set
+/// unchanged with no refresh waiting, no completion stores owed, the same pipeline on the encoder, and no acquisition or
+/// binding reset since the seal.
+/// </summary>
+internal sealed partial class MetalRenderHost
+{
+    private bool _repeatArmed;
+    private bool _repeatSealed;
+    private long _repeatItem;
+    private ulong _repeatSerial;
+    private nint _repeatCommandBuffer;
+    private nint _repeatEncoder;
+    private long _repeatPassSerial;
+    private long _repeatBindingEpoch;
+    private long _repeatImageSet;
+    private long _repeatAcquisition;
+    private MetalPipelineEntry? _repeatEntry;
+    private IReadOnlyList<(string Name, object? Value)> _repeatState = [];
+    private BufferBinding _repeatIndexBinding;
+
+    /// <summary>Tests: runs at each check of the sealed draw, before anything is compared, as work between two items would.</summary>
+    internal Action? DrawRepeatProbe { get; set; }
+
+    long IRenderHost.DrawRepeatItem => DrawRepeatItem;
+
+    // Items the command thread handed over that ended, plus relay commands the worker ran (as CurrentItemSequence, but
+    // not gated on the replay switches); 0 without a command thread, whose host calls are not counted as items.
+    private long DrawRepeatItem =>
+        UsesCommandThread && _commandThread is not null ? 1 + _replayItemSequence + _relay.CommandsRun : 0;
+
+    bool IRenderHost.ArmDrawRepeat()
+    {
+        _repeatArmed = _repeatSealed = false;
+        var entry = _boundGraphicsPipeline;
+        // The plain branch of IRenderHost.DrawIndexed, drawn once (no face passes, no pass-profile repeats).
+        if (DrawRepeatItem == 0 || _commandBuffer == 0 || _renderEncoder == 0 || !_renderingActive || entry is null ||
+            !ReferenceEquals(_pendingGraphicsPipeline, entry) || entry.Mesh is not null || entry.RectangleStates is not null ||
+            RewritesDraw(entry) || FacePassCount(entry) != 1 || _tinyPass || _indexBuffer == 0)
+        {
+            return false;
+        }
+
+        _repeatEntry = entry;
+        _repeatIndexBinding = new BufferBinding((ulong)_indexBuffer, _indexOffset);
+        if (DrawRepeat.Mode == DrawRepeat.RepeatMode.Verify)
+        {
+            _repeatState = DescribeEncodedState();
+        }
+
+        _repeatArmed = true;
+        return true;
+    }
+
+    void IRenderHost.SealDrawRepeat() => SealDrawRepeat();
+
+    private void SealDrawRepeat()
+    {
+        _repeatSealed = false;
+        if (!_repeatArmed)
+        {
+            return;
+        }
+
+        _repeatItem = DrawRepeatItem;
+        _repeatSerial = _submissionSerial;
+        _repeatCommandBuffer = _commandBuffer;
+        _repeatEncoder = _renderEncoder;
+        _repeatPassSerial = _renderPassSerial;
+        _repeatBindingEpoch = _imageCache.Epochs.Binding;
+        _repeatImageSet = _imageCache.ImageSetVersion;
+        _repeatAcquisition = _acquisitionSequence;
+        _repeatSealed = true;
+    }
+
+    DrawRepeat.Refusal IRenderHost.CheckDrawRepeat()
+    {
+        DrawRepeatProbe?.Invoke();
+        var refusal = DrawRepeatStands();
+        if (refusal != DrawRepeat.Refusal.Count)
+        {
+            _repeatArmed = _repeatSealed = false;
+        }
+
+        return refusal;
+    }
+
+    private DrawRepeat.Refusal DrawRepeatStands()
+    {
+        if (!_repeatArmed || !_repeatSealed)
+        {
+            return DrawRepeat.Refusal.HostOff;
+        }
+
+        // The item right after the sealed one (the check runs before the item ends), with nothing another thread
+        // posted run between them or waiting to run first (RunPendingOperations would run it at the draw).
+        if (DrawRepeatItem != _repeatItem + 1)
+        {
+            return DrawRepeat.Refusal.HostSequence;
+        }
+
+        if (_relay.HasPendingCommands)
+        {
+            return DrawRepeat.Refusal.HostRelay;
+        }
+
+        if (_commandBuffer != _repeatCommandBuffer || _submissionSerial != _repeatSerial)
+        {
+            return DrawRepeat.Refusal.HostSerial;
+        }
+
+        if (_renderEncoder != _repeatEncoder || _renderPassSerial != _repeatPassSerial || !_renderingActive)
+        {
+            return DrawRepeat.Refusal.HostPass;
+        }
+
+        if (_imageCache.Epochs.Binding != _repeatBindingEpoch || _imageCache.ImageSetVersion != _repeatImageSet ||
+            _imageCache.HasDeferredRefreshes)
+        {
+            return DrawRepeat.Refusal.HostImages;
+        }
+
+        // The record's binding reset left the pending pipeline empty; the encoder still has the sealed one.
+        if (!ReferenceEquals(_boundGraphicsPipeline, _repeatEntry) ||
+            (_pendingGraphicsPipeline is { } pending && !ReferenceEquals(pending, _repeatEntry)))
+        {
+            return DrawRepeat.Refusal.HostPipeline;
+        }
+
+        if (_acquisitionSequence != _repeatAcquisition)
+        {
+            return DrawRepeat.Refusal.HostBindings;
+        }
+
+        if (Volatile.Read(ref _imageCache.PendingCompletionStores) != 0)
+        {
+            return DrawRepeat.Refusal.HostOwedStores;
+        }
+
+        return DrawRepeat.Refusal.Count;
+    }
+
+    // The plain branch of IRenderHost.DrawIndexed without ApplyGraphicsState: the encoder has the sealed draw's state.
+    void IRenderHost.RepeatDrawIndexed(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount,
+        uint firstIndex, int vertexOffset, uint firstInstance)
+    {
+        if (!_repeatArmed || !_repeatSealed || index.Handle == 0)
+        {
+            throw Fatal("A draw repeat has no sealed draw or no index buffer.");
+        }
+
+        using var overlapOp = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Op(dispatch: false);
+        _overlapProbe?.NoteDraw();
+        _drawsInBuffer++;
+        var started = DrawTimingStart();
+        var entry = _repeatEntry!;
+        OcclusionAuditPrepareDraw();
+        var indexType = MetalV2Formats.IndexType(type);
+        MetalV2Native.SendDrawIndexedBaseVertex(
+            _renderEncoder,
+            SelDrawIndexedPrimitives,
+            entry.PrimitiveType,
+            indexCount,
+            indexType,
+            (nint)index.Handle,
+            (nuint)(index.Offset + (firstIndex * (indexType == Mtl.IndexTypeUInt32 ? 4UL : 2UL))),
+            Math.Max(instanceCount, 1),
+            vertexOffset,
+            firstInstance);
+        CountDraw(started);
+        ProfileWork(entry, "draw-indexed", WorkShape.Indices(indexCount, instanceCount));
+        _repeatIndexBinding = index;
+        SealDrawRepeat();
+    }
+
+    BufferBinding IRenderHost.BoundIndexBuffer => _repeatIndexBinding;
+
+    bool IRenderHost.SameBufferBytes(BufferBinding left, BufferBinding right, ulong size)
+    {
+        if (left == right)
+        {
+            return true;
+        }
+
+        var first = _guestMemory.RingSpan(new MetalGuestRange((nint)left.Handle, left.Offset, size, 0));
+        var second = _guestMemory.RingSpan(new MetalGuestRange((nint)right.Handle, right.Offset, size, 0));
+        return !first.IsEmpty && !second.IsEmpty && first.SequenceEqual(second);
+    }
+
+    IReadOnlyList<(string Name, object? Value)> IRenderHost.DescribeDrawRepeatState() => _repeatState;
+
+    // What the armed draw was encoded with besides its index buffer and arguments: the pending state ApplyGraphicsState
+    // sent and what the encoder holds after it (SHARPEMU_DRAW_REPEAT=verify).
+    private List<(string Name, object? Value)> DescribeEncodedState()
+    {
+        var state = new List<(string Name, object? Value)>
+        {
+            (DrawRepeat.PlacePrefix + "command_buffer", _commandBuffer),
+            (DrawRepeat.SubmissionEntry, _submissionSerial),
+            (DrawRepeat.PlacePrefix + "encoder", _renderEncoder),
+            (DrawRepeat.PlacePrefix + "pass", _renderPassSerial),
+            ("rendering", _renderingActive),
+            ("pending_pipeline", _pendingGraphicsPipeline?.Id),
+            ("bound_pipeline", _boundGraphicsPipeline?.Id),
+            // Which of the pipeline's equal states is on the encoder is timing: the variant made for the draw's buffer words
+            // replaces the generic one once its background compile is done (GraphicsStateOf).
+            ("render_state", _boundGraphicsPipeline?.BufferWordVariants is null ? _boundRenderState : "a state of the pipeline"),
+            ("depth_stencil", _boundDepthStencilState),
+            ("dynamic", _dynamicState),
+            ("viewport", _boundViewport),
+            ("scissor", _boundScissor),
+            ("stencil", (_boundStencilFront, _boundStencilBack)),
+            ("blend", (_boundBlendRed, _boundBlendGreen, _boundBlendBlue, _boundBlendAlpha)),
+            ("index_type", _indexType),
+            ("buffer_word_stages", (_bufferWordVertexStage?.Program.Hash, _bufferWordPixelStage?.Program.Hash)),
+            ("vertex_buffers", _vertexBufferCount),
+            ("prepared_stages", _preparedStageMask),
+            ("push", DescribePush()),
+        };
+        for (var index = 0; index < _vertexBufferCount; index++)
+        {
+            state.Add(($"vertex[{index}]", (_vertexBuffers[index], _vertexOffsets[index])));
+        }
+
+        DescribeArguments(state, StageVertex, _bufferWordVertexStage);
+        DescribeArguments(state, StageFragment, _bufferWordPixelStage);
+        return state;
+    }
+
+    // A stage's argument buffer field by field: the ring range it sits in is timing. A pointer to words uploaded for the
+    // stage (its flattened table, shader data, call records) is compared by those words, and one to a staged copy of guest
+    // memory by the copy's bytes: every full path stages its own.
+    private void DescribeArguments(List<(string Name, object? Value)> state, int stageIndex, MetalStageBindings? stage)
+    {
+        state.Add(($"arguments[{stageIndex}]", _stageArgumentValid[stageIndex]));
+        if (!_stageArgumentValid[stageIndex] || stage?.Program.Bindings is not { } layout)
+        {
+            return;
+        }
+
+        var plan = ArgumentPlanOf(layout);
+        var bytes = _guestMemory.RingSpan(new MetalGuestRange(
+            _stageArgumentBuffers[stageIndex], _stageArgumentOffsets[stageIndex], Math.Max(plan.Layout.ByteSize, 16u), 0));
+        foreach (var field in plan.Fields)
+        {
+            ReadOnlySpan<byte> value = (field.FieldKind, field.Kind) switch
+            {
+                (MslArgumentFieldKind.Pointer, DescriptorBindingKind.FlattenedResourceTable) =>
+                    System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(stage.StageResources.Resources.FlattenedResourceTable),
+                (MslArgumentFieldKind.Pointer, DescriptorBindingKind.ShaderData) =>
+                    System.Runtime.InteropServices.MemoryMarshal.AsBytes(stage.ShaderData.AsSpan(0, (int)layout.ShaderDataDwordCount)),
+                (MslArgumentFieldKind.Pointer, DescriptorBindingKind.CallRecords) =>
+                    System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(stage.CallRecordWords),
+                _ => bytes.Slice((int)field.ByteOffset, (int)field.ByteSize),
+            };
+            state.Add(($"arguments[{stageIndex}].{field.Name}({field.FieldKind},{field.Kind})",
+                field.FieldKind == MslArgumentFieldKind.BufferPointers ? DescribePointers(value, stage) : Convert.ToHexString(value)));
+        }
+    }
+
+    private string DescribePointers(ReadOnlySpan<byte> value, MetalStageBindings stage)
+    {
+        var addresses = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(value);
+        var text = new System.Text.StringBuilder();
+        for (var index = 0; index < addresses.Length; index++)
+        {
+            var length = index < stage.BufferLengths.Length ? stage.BufferLengths[index] : 0;
+            var staged = length == 0 || addresses[index] == 0 ? default : _guestMemory.RingSpanAt(addresses[index], length);
+            text.Append(index == 0 ? "" : " ").Append(staged.IsEmpty
+                ? addresses[index].ToString("X", System.Globalization.CultureInfo.InvariantCulture)
+                : $"staged:{length:X}:{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(staged), 0, 8)}");
+        }
+
+        return text.ToString();
+    }
+
+    private string DescribePush() =>
+        _hasPushData
+            ? Convert.ToHexString(_guestMemory.RingSpan(new MetalGuestRange(_pushBuffer, _pushOffset, PushData.ByteSize, 0)))
+            : "none";
+}

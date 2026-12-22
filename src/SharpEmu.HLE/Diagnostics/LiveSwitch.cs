@@ -209,6 +209,22 @@ public static class LiveSwitches
     // An indexed indirect draw whose record is final is issued with its counts (RenderRecorder.TakeFinalRecord).
     public static readonly LiveSwitch DirectFinalRecords = Add(Flag("SHARPEMU_DIRECT_FINAL_RECORDS"));
 
+    // A draw under the previous draw's register snapshot repeats its bound state (DrawRepeat.RepeatMode order).
+    public static readonly LiveSwitch DrawRepeat = Add(new LiveSwitch("SHARPEMU_DRAW_REPEAT", LiveOwner.Worker, "0|1|verify|census",
+        ParseDrawRepeatEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_DRAW_REPEAT")),
+        static text => text.ToLowerInvariant() switch
+        {
+            "0" or "off" => 0,
+            "1" or "on" => 1,
+            "verify" => 2,
+            "census" => 3,
+            _ => null,
+        },
+        static value => value switch { 1 => "1", 2 => "verify", 3 => "census", _ => "0" }));
+
+    // The command thread submits no resolution for a draw it expects to repeat (AgcExports.DeferWholeDraw).
+    public static readonly LiveSwitch DrawRepeatWithoutJobs = Add(Flag("SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS"));
+
     // The idle nap of guest job workers (IdleNapExports): its length, and how long a worker that has started to nap goes
     // on spinning first. 0 = what the title patch asked for.
     public static readonly LiveSwitch IdleNapLength = Add(Microseconds("SHARPEMU_IDLE_NAP_LENGTH_US"));
@@ -248,6 +264,15 @@ public static class LiveSwitches
             ? $"{name} must not change while the game runs: {why}."
             : $"{name} is not a live switch (a switch the code reads once at start, or a misspelling). " +
               $"Live switches: {string.Join(", ", _all.Select(entry => entry.Name))}.";
+
+    public static int ParseDrawRepeatEnvironment(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "0" or "off" => 0,
+        null or "" or "1" or "on" => 1,
+        "verify" => 2,
+        "census" => 3,
+        _ => throw new InvalidOperationException($"SHARPEMU_DRAW_REPEAT={value} is not 0, 1, verify or census."),
+    };
 
     /// <summary>The start value of a switch in whole microseconds: 0 when unset, refused when not a value the switch takes.</summary>
     internal static int ParseMicrosecondsEnvironment(string name, string? value) =>

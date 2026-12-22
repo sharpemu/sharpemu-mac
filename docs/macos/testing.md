@@ -211,10 +211,10 @@ SHARPEMU_GAME_ENTRY_RUN=1 scripts/macos/run-game.sh ds wdraw-slope 330 '0:rep:en
 # Negative control for the same run length: the same spin per frame on an idle thread (14000 us = 2 us x ~7000 draws).
 SHARPEMU_GAME_ENTRY_RUN=1 scripts/macos/run-game.sh ds idle-slope 330 '0:rep:enter:8:2' \
   'SHARPEMU_LIVE_AB=150:20:2:delay.idle=0/7000/0/14000'
-# Encoders ordered by events against fences: three A B B A rounds of 20 s, 12 windows from 150 s to 390 s.
-SHARPEMU_GAME_ENTRY_RUN=1 scripts/macos/run-game.sh ds barrier-ab 410 '0:rep:enter:8:2' \
-  'SHARPEMU_LIVE_AB=150:20:3:SHARPEMU_METAL_V2_ENCODER_BARRIER=event|fence'
-python3 scripts/macos/live-ab-report.py artifacts/runs/*-ds-barrier-ab
+# Draw repeat off against on: three A B B A rounds of 20 s, 12 windows from 150 s to 390 s.
+SHARPEMU_GAME_ENTRY_RUN=1 scripts/macos/run-game.sh ds repeat-ab 410 '0:rep:enter:8:2' \
+  'SHARPEMU_LIVE_AB=150:20:3:SHARPEMU_DRAW_REPEAT=0|1'
+python3 scripts/macos/live-ab-report.py artifacts/runs/*-ds-repeat-ab
 ```
 
 The report prints, per process (`guest`: guest flip requests, what `frame-times.txt` holds; `gpuhost`: the worker's
@@ -227,7 +227,7 @@ wrong setting. Still look at the screenshots: a window spent in a menu or a load
 match between A and B windows (the same view).
 
 By hand, while a game runs: start it with `SHARPEMU_LIVE_CONTROL=<logs folder>/live.txt` (create the file first) and
-append `set SHARPEMU_METAL_V2_ENCODER_BARRIER=event` or `measure 20 events` lines to it.
+append `set SHARPEMU_DRAW_REPEAT=0` or `measure 20 no-repeat` lines to it.
 
 The hand-rolled time-sliced alternators (`SHARPEMU_RESOURCE_SLOT_REFRESH_AB_S`, `SHARPEMU_SPIN_NAP_AB_S`,
 `SHARPEMU_DS_IDLE_NAP_AB_S`, `SHARPEMU_DS_JOB_WAKE_AB_S`) still work on their own and are not live switches yet.

@@ -1844,6 +1844,23 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         return default;
     }
 
+    /// <summary>
+    /// The host span of the ring bytes at a GPU address (an upload's pointer as an argument buffer names it), or empty
+    /// when no ring holds all of [gpuAddress, gpuAddress + size). For checks that read back what a pointer names.
+    /// </summary>
+    public unsafe ReadOnlySpan<byte> RingSpanAt(ulong gpuAddress, ulong size)
+    {
+        foreach (var ring in _rings)
+        {
+            if (gpuAddress >= ring.GpuAddress && gpuAddress - ring.GpuAddress <= ring.Size && size <= ring.Size - (gpuAddress - ring.GpuAddress))
+            {
+                return new ReadOnlySpan<byte>((void*)(ring.Contents + (nint)(gpuAddress - ring.GpuAddress)), checked((int)size));
+            }
+        }
+
+        return default;
+    }
+
     public unsafe Span<byte> GdsWords()
     {
         var contents = MetalNative.Send(_gdsBuffer, SelContents);
