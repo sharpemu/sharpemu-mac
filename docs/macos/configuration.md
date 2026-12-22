@@ -151,7 +151,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_SHADER_PRECOMPILE_ONLY` | off | `1` holds the guest, compiles everything, then exits. CLI: `--precompile-only`. |
 | `SHARPEMU_SHADER_PRECOMPILE_JOBS` | `2` | Threads of the background compile, 1 to 16. |
 | `SHARPEMU_SHADER_PRECOMPILE_BUDGET` | `3000` | New libraries one session may store. |
-| `SHARPEMU_SHADER_PRECOMPILE_QOS` | `background` | Class of the background compile's threads (and of the compiler-service requests they make): `background` keeps them on the efficiency cores; `utility` (or `0`) is the class before; `pause` does no background compile at all. A live switch (below). A compile the guest is held for runs at user-initiated either way. |
+| `SHARPEMU_SHADER_PRECOMPILE_YIELD` | on | The background compile's planned units wait while the game's frames leave no room: the GPU worker's and the GPU's busy time together fill the frame (from 95% on, until below 85%, measured over a second). Programs the game has just created are compiled in any case. `0` compiles all the time (Demon's Souls at 1080p: about 4 ms per frame). A live switch (below). |
 | `SHARPEMU_SHADER_PRECOMPILE_CARRY` | on | Units an earlier build finished (its kept done lists) are planned last; 256 of them are translated, and when at most 1 in 100 stores a library the archive lacked, the rest are listed as done without translating. `0` translates every unit again after each build. |
 | `SHARPEMU_SHADER_SCAN` | `shaders` | Which game files the background compile scans: `shaders`, `all` or `off`. |
 | `SHARPEMU_SHADER_PRECOMPILE_COMPUTE` | off | `1` includes compute programs in the background compile. |
@@ -369,7 +369,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_IDLE_NAP_LENGTH_US` | microseconds | None needed: read at each nap of a guest job worker (`IdleNapExports`). `0` (default) keeps the length the title's patch asks for. |
 | `SHARPEMU_IDLE_NAP_SPIN_US` | microseconds | None needed: how long a worker whose patch asks for a nap goes on spinning first, read at each nap. `0` (default) naps at once. |
 | `SHARPEMU_FRAME_THREAD_POLICY` | `realtime` (the default), `timeshare` (`qos` at start only) | Set on the GPU worker and the program resolver at once (`HostFrameThreads`). A thread that has left its QoS class cannot return to it, so a schedule compares `realtime` with `timeshare` at the same priority. |
-| `SHARPEMU_SHADER_PRECOMPILE_QOS` | `utility`, `background`, `pause` | Each thread of the background shader precompile takes the class, or stops while it says `pause`, before its next unit. |
+| `SHARPEMU_SHADER_PRECOMPILE_YIELD` | `0`, `1` | None needed: read before each planned unit of the background shader precompile. |
 | `delay.<site>` | microseconds | Applied at once (no state). |
 
 Never live (a schedule naming them is fatal): `SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS` (the MSL and its cache keys),

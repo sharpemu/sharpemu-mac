@@ -2,16 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Gpu.Metal.V2;
-using SharpEmu.HLE.Diagnostics;
-using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.ShaderCache;
 using Xunit;
 
 namespace SharpEmu.Gpu.Metal.Tests;
 
 // The static precompile after a new build: the units an earlier build finished go last, a
-// sample of them first among them, and the sample decides whether the rest are trusted; the
-// background threads' class comes from the environment.
+// sample of them first among them, and the sample decides whether the rest are trusted.
 public sealed class MetalStaticPrecompileCarryTests
 {
     private static StaticShaderJob Job(ulong id) => new(id, StaticShaderKind.Graphics, id, 0, 0, 1, false);
@@ -74,49 +71,4 @@ public sealed class MetalStaticPrecompileCarryTests
     [InlineData(0, 0, false)]
     public void AtMostOneInAHundredChangedTrustsTheRest(int sampled, int changed, bool trusted) =>
         Assert.Equal(trusted, MetalStaticPrecompile.TrustCarried(sampled, changed));
-
-    [Theory]
-    [InlineData(null, HostThreadQos.Background)]
-    [InlineData("", HostThreadQos.Background)]
-    [InlineData("background", HostThreadQos.Background)]
-    [InlineData("1", HostThreadQos.Background)]
-    [InlineData("Utility", HostThreadQos.Utility)]
-    [InlineData("0", HostThreadQos.Utility)]
-    public void TheThreadsClassComesFromTheEnvironment(string? value, HostThreadQos expected) =>
-        Assert.Equal(expected, MetalStaticPrecompile.QosOf(LiveSwitches.ParsePrecompileQosEnvironment(value)));
-
-    [Fact]
-    public void AnUnknownClassIsRefused() =>
-        Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParsePrecompileQosEnvironment("turbo"));
-
-    [Fact]
-    public void AWorkerTakesALiveClassOnceAndKeepsItWhilePaused()
-    {
-        var live = LiveSwitches.PrecompileQos;
-        var before = live.Value;
-        var applied = new List<HostThreadQos>();
-        bool Apply(HostThreadQos qos)
-        {
-            applied.Add(qos);
-            return true;
-        }
-
-        try
-        {
-            var current = LiveSwitches.PrecompileQosUtility;
-            foreach (var value in new[] { "background", "background", "pause", "utility" })
-            {
-                live.SetNow(live.Parse(value)!.Value);
-                MetalStaticPrecompile.TakeQos(ref current, Apply);
-                MetalStaticPrecompile.TakeQos(ref current, Apply);
-                Assert.Equal(live.Value, current);
-            }
-        }
-        finally
-        {
-            live.SetNow(before);
-        }
-
-        Assert.Equal([HostThreadQos.Background, HostThreadQos.Utility], applied);
-    }
 }

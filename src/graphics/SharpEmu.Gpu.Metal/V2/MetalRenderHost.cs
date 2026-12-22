@@ -3213,10 +3213,7 @@ internal sealed partial class MetalRenderHost :
         var partial = Interlocked.Exchange(ref _partialWaits, 0);
         var waitTicks = Interlocked.Exchange(ref _gpuWaitTicks, 0);
         var idleTicks = Interlocked.Exchange(ref _idleTicks, 0);
-        if (SharpEmu.HLE.Diagnostics.LiveAb.Enabled)
-        {
-            NoteLiveCounters(draws, idleTicks, gpuBusyMs);
-        }
+        NoteLiveCounters(draws, idleTicks, gpuBusyMs);
 
         var pipelines = Interlocked.Exchange(ref _pipelineCreations, 0);
         var pipelineMs = Interlocked.Exchange(ref _pipelineTicks, 0) * 1000.0 /

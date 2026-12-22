@@ -1,0 +1,84 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.Gpu.Metal.V2;
+using Xunit;
+
+namespace SharpEmu.Gpu.Metal.Tests;
+
+// When the background shader precompile waits for the game: one tick is a microsecond here.
+public sealed class PrecompileHeadroomTests
+{
+    private const long Second = 1_000_000;
+
+    private readonly PrecompileHeadroom _headroom = new(Second);
+    private long _now = 5 * Second;
+    private long _idle;
+    private double _gpuMs;
+
+    // Presents frames of the given length for about the given time.
+    private bool Play(double seconds, double frameMs, double workerMs, double gpuMs)
+    {
+        for (var played = 0.0; played < seconds * 1000; played += frameMs)
+        {
+            _now += (long)(frameMs * 1000);
+            _idle += (long)((frameMs - workerMs) * 1000);
+            _gpuMs += gpuMs;
+            _headroom.NoteFrame(_now, _idle, _gpuMs);
+        }
+
+        return _headroom.IsShort(_now);
+    }
+
+    [Theory]
+    // Measured per frame, 2026-12-23: Demon's Souls at 1080p, a GPU-bound title below its rate, two titles at 60 fps.
+    [InlineData(84, 57, 50, true)]
+    [InlineData(22, 12, 14, true)]
+    [InlineData(16.7, 3.1, 9.3, false)]
+    [InlineData(16.7, 4.1, 7.6, false)]
+    // A light title locked to 30 fps has room, slow as its frames are.
+    [InlineData(33.3, 8, 12, false)]
+    public void AFrameTheWorkerAndTheGpuFillLeavesNoRoom(double frameMs, double workerMs, double gpuMs, bool isShort) =>
+        Assert.Equal(isShort, Play(3, frameMs, workerMs, gpuMs));
+
+    [Fact]
+    public void OneSlowFrameDecidesNothing()
+    {
+        Play(3, 16.7, 3, 8);
+        Assert.False(Play(0.01, 120, 110, 100));
+        Assert.False(Play(3, 16.7, 3, 8));
+    }
+
+    [Fact]
+    public void ALoadBetweenTheLimitsKeepsWhatWas()
+    {
+        Assert.False(Play(3, 20, 8, 10));
+        Assert.True(Play(3, 20, 10, 11));
+        Assert.True(Play(3, 20, 8, 10));
+        Assert.False(Play(3, 20, 6, 10));
+    }
+
+    [Fact]
+    public void ThereIsRoomWhenNothingIsPresented()
+    {
+        Assert.True(Play(3, 84, 57, 50));
+        Assert.True(_headroom.IsShort(_now + Second));
+        Assert.False(_headroom.IsShort(_now + 3 * Second));
+
+        // The first frame after the gap measures nothing: the gap is not the frames' load.
+        _now += 10 * Second;
+        _gpuMs += 9000;
+        Assert.False(Play(0.05, 84, 57, 50));
+        Assert.True(Play(3, 84, 57, 50));
+    }
+
+    [Fact]
+    public void ANewRenderHostStartsAgain()
+    {
+        Assert.True(Play(3, 84, 57, 50));
+        _idle = 0;
+        _gpuMs = 0;
+        Assert.False(Play(0.05, 84, 57, 50));
+        Assert.True(Play(3, 84, 57, 50));
+    }
+}

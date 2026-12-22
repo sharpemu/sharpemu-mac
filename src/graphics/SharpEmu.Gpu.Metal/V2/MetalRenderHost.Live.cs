@@ -15,7 +15,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// takes the new mode; a fence wait with no update before it in the buffer orders nothing, as for the first buffer.</item>
 /// </list>
 /// The host also hands the live controller its cumulative counters for the per-window line (draws, worker idle, GPU
-/// busy), read on the worker at each of its frames; they cost nothing unless a schedule or command file is set.
+/// busy), read on the worker at each of its frames while a schedule or command file is set or the static precompile
+/// watches the frames (PrecompileHeadroom).
 /// </summary>
 internal sealed partial class MetalRenderHost
 {
