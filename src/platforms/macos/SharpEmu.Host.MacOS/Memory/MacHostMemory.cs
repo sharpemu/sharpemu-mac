@@ -112,6 +112,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
             out rawOldProtection);
     }
 
+    public bool WriteCode(ulong address, ReadOnlySpan<byte> code) => Darwin.WriteCode(address, code);
+
     public string? DescribeNativeRegion(ulong address, ulong size) =>
         MacHostViews.DescribeNativeRegion(address, size);
 
@@ -421,6 +423,63 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                     return true;
                 }
                 finally { ledger?.CompleteProtectionChange(prepared, complete); }
+            }
+        }
+
+        /// <summary>
+        /// Every protection change of these regions takes the gates held here, so no page that was opened for the write
+        /// is closed by another thread before it is done.
+        /// </summary>
+        public static bool WriteCode(ulong address, ReadOnlySpan<byte> code)
+        {
+            if (code.IsEmpty || (ulong)code.Length > PageSize || address > ulong.MaxValue - 2 * PageSize)
+            {
+                return false;
+            }
+
+            var start = AlignDown(address, PageSize);
+            var pages = (int)((AlignUp(address + (ulong)code.Length, PageSize) - start) / PageSize);
+            Span<uint> before = stackalloc uint[pages];
+            lock (Gate)
+            lock (HostViewRegions.Gate)
+            {
+                if (OverlapsOwnedEffectLocked(start, (ulong)pages * PageSize))
+                {
+                    return false;
+                }
+
+                var open = 0;
+                try
+                {
+                    for (; open < pages; open++)
+                    {
+                        var page = start + (ulong)open * PageSize;
+                        if (!TryFindRegionLocked(page, out var region))
+                        {
+                            return false;
+                        }
+
+                        before[open] = region.ProtectAt(page);
+                        if (before[open] is not (PAGE_READWRITE or PAGE_EXECUTE_READWRITE) &&
+                            !Protect((void*)page, (nuint)PageSize, PAGE_EXECUTE_READWRITE, out _))
+                        {
+                            return false;
+                        }
+                    }
+
+                    code.CopyTo(new Span<byte>((void*)address, code.Length));
+                    return true;
+                }
+                finally
+                {
+                    while (--open >= 0)
+                    {
+                        if (before[open] is not (PAGE_READWRITE or PAGE_EXECUTE_READWRITE))
+                        {
+                            Protect((void*)(start + (ulong)open * PageSize), (nuint)PageSize, before[open], out _);
+                        }
+                    }
+                }
             }
         }
 

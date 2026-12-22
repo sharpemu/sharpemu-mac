@@ -396,9 +396,6 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 	private readonly HashSet<TlsPatchScanRange> _scannedTlsPatchRanges = [];
 
-	[ThreadStatic]
-	private static TlsPatchScanRange? _tlsWriteBatchRange;
-
 	private nint _tlsHandlerAddress;
 
 	private nint _tlsBaseAddress;
@@ -3022,7 +3019,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 	// Patches unprotect and re-protect whole pages: two threads patching code that shares a page
 	// (runtime module loads, lazy TLS site patches on guest threads) would restore the other's page
-	// to read-execute while it is still writing, so every patch runs under one gate.
+	// to read-execute while it is still writing, so every patch runs under one gate. Those who only
+	// open a code page to read it do not know this gate: HostMemory.WriteCode keeps them out.
 	private static readonly object ImportStubPatchGate = new();
 
 	private unsafe bool PatchImportStub(nint address, nint trampoline)
@@ -3049,30 +3047,13 @@ public sealed unsafe partial class DirectExecutionBackend :
 			return true;
 		}
 
-		uint flNewProtect = default(uint);
-		if (!VirtualProtect((void*)address, 16u, 64u, &flNewProtect))
+		if (!HostMemory.WriteCode((void*)address, patch))
 		{
-			Console.Error.WriteLine($"[LOADER][ERROR] VirtualProtect failed for import stub at 0x{address:X16}");
+			Console.Error.WriteLine($"[LOADER][ERROR] The import stub at 0x{address:X16} cannot be written.");
 			return false;
 		}
-		try
-		{
-			*(sbyte*)address = 72;
-			*(sbyte*)(address + 1) = -72;
-			*(long*)(address + 2) = trampoline;
-			*(sbyte*)(address + 10) = -1;
-			*(sbyte*)(address + 11) = -32;
-			*(sbyte*)(address + 12) = -112;
-			*(sbyte*)(address + 13) = -112;
-			*(sbyte*)(address + 14) = -112;
-			*(sbyte*)(address + 15) = -112;
-			return true;
-		}
-		finally
-		{
-			VirtualProtect((void*)address, 16u, flNewProtect, &flNewProtect);
-			FlushInstructionCache(GetCurrentProcess(), (void*)address, 16u);
-		}
+
+		return true;
 	}
 
 	private unsafe void ClearImportHandlerTrampolines()
@@ -3653,11 +3634,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 		lock (ImportStubPatchGate)
 		{
 			var protections = new List<(ulong Start, ulong Size, uint Protection)>();
-			var previousBatch = _tlsWriteBatchRange;
 			TlsPatchCounts counts;
 			try
 			{
-				var allWritable = true;
+				// Open for the whole scan: a write to an open page changes no protection.
 				var cursor = rangeStart;
 				while (cursor < rangeEnd)
 				{
@@ -3666,18 +3646,14 @@ public sealed unsafe partial class DirectExecutionBackend :
 						uint previousProtection = 0;
 						if (VirtualProtect((void*)cursor, (nuint)(regionEnd - cursor), PAGE_EXECUTE_READWRITE, &previousProtection))
 							protections.Add((cursor, regionEnd - cursor, previousProtection));
-						else
-							allWritable = false;
 					}
 					cursor = regionEnd;
 				}
 
-				_tlsWriteBatchRange = allWritable ? new TlsPatchScanRange(rangeStart, rangeEnd) : null;
 				counts = ScanTlsPatternsInRange(rangeStart, rangeEnd);
 			}
 			finally
 			{
-				_tlsWriteBatchRange = previousBatch;
 				foreach (var (start, size, protection) in protections)
 				{
 					uint ignoredProtection = 0;
@@ -4103,57 +4079,12 @@ public sealed unsafe partial class DirectExecutionBackend :
 		// otherwise race the unprotect/restore pair exactly like the import stubs.
 		lock (ImportStubPatchGate)
 		{
-			// The scan has already checked and unprotected every executable region it visits.
-			if (_tlsWriteBatchRange is { } batch && replacement.Length is >= 1 and <= 15 &&
-				(ulong)address >= batch.Start && (ulong)address < batch.End &&
-				(ulong)replacement.Length <= batch.End - (ulong)address)
-			{
-				replacement.CopyTo(new Span<byte>((void*)address, replacement.Length));
-				return true;
-			}
 			return WriteTlsInstructionLocked(address, replacement);
 		}
 	}
 
-	private static unsafe bool WriteTlsInstructionLocked(nint address, ReadOnlySpan<byte> replacement)
-	{
-		if (replacement.Length is < 1 or > 15 ||
-			VirtualQuery((void*)address, out var information, (nuint)sizeof(MEMORY_BASIC_INFORMATION64)) == 0 ||
-			information.RegionSize > ulong.MaxValue - information.BaseAddress)
-			return false;
-		var regionEnd = information.BaseAddress + information.RegionSize;
-		if (information.BaseAddress > (ulong)address || regionEnd <= (ulong)address)
-			return false;
-
-		// An instruction can cross two pages with different protection settings.
-		var firstLength = (nuint)Math.Min((ulong)replacement.Length, regionEnd - (ulong)address);
-		var secondLength = (nuint)replacement.Length - firstLength;
-		var secondAddress = (byte*)address + firstLength;
-		uint firstProtection = 0;
-		uint secondProtection = 0;
-		if (!VirtualProtect((void*)address, firstLength, PAGE_EXECUTE_READWRITE, &firstProtection))
-			return false;
-		var secondWritable = false;
-		try
-		{
-			if (secondLength != 0)
-			{
-				secondWritable = VirtualProtect(secondAddress, secondLength, PAGE_EXECUTE_READWRITE, &secondProtection);
-				if (!secondWritable)
-					return false;
-			}
-			replacement.CopyTo(new Span<byte>((void*)address, replacement.Length));
-			return true;
-		}
-		finally
-		{
-			uint ignoredProtection = 0;
-			if (secondWritable)
-				VirtualProtect(secondAddress, secondLength, secondProtection, &ignoredProtection);
-			VirtualProtect((void*)address, firstLength, firstProtection, &ignoredProtection);
-			FlushInstructionCache(GetCurrentProcess(), (void*)address, (nuint)replacement.Length);
-		}
-	}
+	private static unsafe bool WriteTlsInstructionLocked(nint address, ReadOnlySpan<byte> replacement) =>
+		replacement.Length is >= 1 and <= 15 && HostMemory.WriteCode((void*)address, replacement);
 
 	private unsafe void TryPreReservePrtAperture(ulong baseAddress, ulong size)
 	{

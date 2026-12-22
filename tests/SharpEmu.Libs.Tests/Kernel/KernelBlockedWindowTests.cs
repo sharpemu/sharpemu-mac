@@ -97,7 +97,8 @@ public sealed class KernelBlockedWindowTests : IDisposable
             test.Context[CpuRegister.Rdx] = test.Output + 0x100;
             test.Context[CpuRegister.Rcx] = 0x48;
             var found = KernelMemoryCompatExports.KernelVirtualQuery(test.Context);
-            Assert.True(found == NotMapped || test.Query(address).Start >= address + size, "something lies in the way already");
+            // Other tests of this process may have left mappings further up: the search then answers with the next one.
+            Assert.True(found == NotMapped || (test.Context.TryReadUInt64(test.Output + 0x100, out var next) && next >= address + size), "something lies in the way already");
 
             test.Allocate(0, size);
             Assert.Equal(address, test.Map(0, size, address));

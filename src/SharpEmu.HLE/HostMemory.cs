@@ -67,6 +67,10 @@ public static unsafe class HostMemory
     public static nuint Query(void* address, out BasicInfo info) =>
         QueryCore(Host.HostMemoryAuthority.Current, address, out info);
 
+    /// <inheritdoc cref="Host.IHostMemoryRaw.WriteCode"/>
+    public static bool WriteCode(void* address, ReadOnlySpan<byte> code) =>
+        WriteCodeCore(Host.HostMemoryAuthority.Current, address, code);
+
     public static void FlushInstructionCache(void* address, nuint size) =>
         FlushCore(Host.HostMemoryAuthority.Current, address, size);
 
@@ -84,6 +88,9 @@ public static unsafe class HostMemory
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static nuint QueryCore(Host.IHostMemoryRaw provider, void* address, out BasicInfo info) =>
         provider.QueryRaw((ulong)address, out info);
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool WriteCodeCore(Host.IHostMemoryRaw provider, void* address, ReadOnlySpan<byte> code) =>
+        provider.WriteCode((ulong)address, code);
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void FlushCore(Host.IHostMemoryRaw provider, void* address, nuint size) =>
         provider.FlushInstructionCache((ulong)address, (ulong)size);
@@ -114,8 +121,11 @@ public static unsafe class HostMemory
                 !ProtectCore(provider, page, pageSize, PAGE_READWRITE, out old) || old != PAGE_READONLY ||
                 QueryCore(provider, page, out var after) != (nuint)sizeof(BasicInfo) || after.Protect != PAGE_READWRITE)
                 throw new InvalidOperationException("Host-memory positive startup probes failed; provider was not published.");
+            // Not on a closed page: only code pages are opened to be executable too, which some hosts refuse.
+            if (WriteCodeCore(provider, page, default) || !WriteCodeCore(provider, page, [0xC3]) || *(byte*)page != 0xC3 ||
+                QueryCore(provider, page, out after) != (nuint)sizeof(BasicInfo) || after.Protect != PAGE_READWRITE)
+                throw new InvalidOperationException("Host-memory code write probes failed; provider was not published.");
             FlushCore(provider, page, pageSize);
-
         }
         catch (Exception failure) { probeFailure = failure; throw; }
         finally

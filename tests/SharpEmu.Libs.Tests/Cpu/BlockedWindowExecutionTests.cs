@@ -805,6 +805,56 @@ public sealed class BlockedWindowExecutionTests
             Assert.True(guest.Backend.WindowAccessCounters.Moved - moved >= Rounds / 2, guest.Backend.WindowAccessCounters.ToString());
         });
 
+    /// <summary>
+    /// A title's code is execute-only, so whoever reads it through guest memory opens the page for that and closes it
+    /// again. A site of the same page that is rewritten meanwhile must not find the page closed between the two steps of
+    /// its own: the write is managed code on a guest thread, where a fault ends the process.
+    /// </summary>
+    [Fact]
+    public Task CodeIsRewrittenWhileItIsReadThroughGuestMemory() =>
+        InWorker(nameof(CodeIsRewrittenWhileItIsReadThroughGuestMemory), guest =>
+        {
+            // Each site lies across two pages, which are opened one after the other: time for a reader to close the first.
+            const int Pages = 2000, PageBytes = 0x1000, Before = 4;
+            const ulong Code = 0xA_0000_0000;
+            var window = guest.MapFixed(0x12_0000_0000, 0x10000);
+            var image = new byte[(Pages + 1) * PageBytes];
+            for (var page = 1; page <= Pages; page++)
+            {
+                // mov [rdi+disp32], rsi; ret
+                byte[] function = [0x48, 0x89, 0xB7, .. BitConverter.GetBytes(page * 8), 0xC3];
+                function.CopyTo(image, page * PageBytes - Before);
+            }
+
+            guest.Memory.Map(Code, (ulong)image.Length, 0, image, ProgramHeaderFlags.Execute);
+            var current = Code;
+            var done = false;
+            var reads = 0L;
+            var readers = Enumerable.Range(0, 2).Select(_ => new Thread(() =>
+            {
+                var bytes = new byte[64];
+                while (!Volatile.Read(ref done))
+                {
+                    Assert.True(guest.Memory.TryRead(Volatile.Read(ref current), bytes));
+                    Interlocked.Increment(ref reads);
+                    GcSafePoint.Poll();
+                }
+            })).ToArray();
+            Array.ForEach(readers, static reader => reader.Start());
+            for (var page = 1; page <= Pages; page++)
+            {
+                Volatile.Write(ref current, Code + (ulong)((page - 1) * PageBytes));
+                guest.Call(Code + (ulong)(page * PageBytes - Before), window, (ulong)page);
+                Assert.Equal((ulong)page, guest.Read(window + (ulong)page * 8));
+            }
+
+            Volatile.Write(ref done, true);
+            Array.ForEach(readers, static reader => reader.Join());
+            Assert.True(reads > Pages, $"{reads} reads");
+            Assert.Equal(Pages, guest.Backend.WindowAccessCounters.Patched);
+            Assert.Equal(0, guest.Backend.WindowAccessCounters.SlowFaults);
+        });
+
     [Fact]
     public Task NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn() =>
         InWorker(nameof(NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn), guest =>
