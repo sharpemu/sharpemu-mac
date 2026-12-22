@@ -331,7 +331,7 @@ public static partial class Gen5MslTranslator
                     var live = LiveOutOf(index, count, liveIn);
                     for (var at = lines[index].Count - 1; at >= 0; at--)
                     {
-                        StepBackward(lines[index][at], live, null, decide: false);
+                        StepBackward(lines[index][at], live, null);
                     }
 
                     for (var slot = 0; slot < MaskSlotCount; slot++)
@@ -354,7 +354,7 @@ public static partial class Gen5MslTranslator
                     // A plain line stays as written: only the liveness step runs for it.
                     var plain = lines[index][at].Kind == MaskLineKind.Plain;
                     resolved[at] = plain ? null : [];
-                    StepBackward(lines[index][at], live, resolved[at], decide: true);
+                    StepBackward(lines[index][at], live, resolved[at]);
                 }
 
                 var blockText = _blockText[index];
@@ -444,7 +444,7 @@ public static partial class Gen5MslTranslator
         /// condition leaves the other path reading what was there, so it keeps the ballot
         /// that produced it alive. Ballot, SCC and mask-op markers are statement-level, so
         /// they always run.</summary>
-        private void StepBackward(MaskLine line, bool[] live, List<string?>? resolved, bool decide)
+        private void StepBackward(MaskLine line, bool[] live, List<string?>? resolved)
         {
             switch (line.Kind)
             {
@@ -484,13 +484,13 @@ public static partial class Gen5MslTranslator
 
                 case MaskLineKind.MaskOp:
                 {
-                    var pair = decide && PrefersPairForm(line.Op!, live);
+                    var pair = PrefersPairForm(line.Op!, live);
                     var sub = pair ? line.PairLines : line.LaneLines;
                     var parts = new List<string?>[sub.Length];
                     for (var at = sub.Length - 1; at >= 0; at--)
                     {
                         parts[at] = [];
-                        StepBackward(sub[at], live, resolved is null ? null : parts[at], decide);
+                        StepBackward(sub[at], live, resolved is null ? null : parts[at]);
                     }
 
                     if (resolved is not null)
@@ -536,7 +536,11 @@ public static partial class Gen5MslTranslator
         /// have taken from a per-lane value is already materialized for another reader: it
         /// computes its result from those pairs with no exchange at all. Otherwise the lane
         /// form drops the producers' exchanges and pays one for its result, and only if
-        /// that result is read as a pair.</summary>
+        /// that result is read as a pair. A S_*_SAVEEXEC also reads the EXEC pair, without
+        /// naming it, so its pair form is only worth that read when a result is read as one.
+        /// The liveness passes ask the same question as the final one: a pair form they took
+        /// for a lane form would read an EXEC pair whose exchange they had dropped. Live
+        /// slots only grow, and with them the ops in pair form, so the passes still settle.</summary>
         private bool PrefersPairForm(MaskOp op, bool[] live)
         {
             if (_maskScalarDynamic)
@@ -552,7 +556,20 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            return true;
+            if (!op.ReadsExecUnnamed || live[SccSlot])
+            {
+                return true;
+            }
+
+            foreach (var register in op.Dests)
+            {
+                if (live[register])
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>The cross-simdgroup exchange, at the marker's own indentation.</summary>

@@ -52,6 +52,9 @@ public static partial class Gen5MslTranslator
 
             public required HashSet<uint> Dests { get; init; }
 
+            /// <summary>A S_*_SAVEEXEC: the pair form reads the EXEC pair, which is no named source.</summary>
+            public required bool ReadsExecUnnamed { get; init; }
+
             /// <summary>The pair whose lane variable the op sets, or -1.</summary>
             public required int LaneVariable { get; init; }
 
@@ -358,6 +361,7 @@ public static partial class Gen5MslTranslator
                 SourceRegisters = [.. sources],
                 FixedLazy = [.. fixedLazy],
                 Dests = dests,
+                ReadsExecUnnamed = saveexec,
                 LaneVariable = variable,
             });
             Line($"{MaskOpMarker}({_maskOps.Count - 1})");
