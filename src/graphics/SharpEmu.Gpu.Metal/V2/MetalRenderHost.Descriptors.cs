@@ -244,6 +244,7 @@ internal sealed partial class MetalRenderHost
         _preparation ??= SharpEmu.ShaderCompiler.WorkerScratch.Enabled
             ? _preparationHandle ??= new MetalResourcePreparation(this)
             : new MetalResourcePreparation(this);
+        _preparationSerial = _submissionSerial;
         _preparedStageMask = 0;
         ResetUsedResources();
         _bindlessDeclarations.Clear();
@@ -1901,6 +1902,7 @@ internal sealed partial class MetalRenderHost
 
     public void CommitBindings(GpuBindPoint bindPoint, in PipelineHandle pipeline, ReadOnlySpan<IPreparedBindings> stages)
     {
+        ResourcesPreparedForTest?.Invoke();
         var committed = RequirePipelineEntry(in pipeline);
         if (bindPoint == GpuBindPoint.Graphics)
         {
@@ -2634,6 +2636,7 @@ internal sealed partial class MetalRenderHost
     // the draw touches. The guest windows live in the residency set instead.
     private void ApplyStageBindings(bool graphics)
     {
+        CheckPreparationSubmission(graphics);
         if (!graphics && _labelStagedPending.Count != 0)
         {
             // Every compute dispatch path fills them first (EncodeStagedLabelReads); one that does not would read the ring.
