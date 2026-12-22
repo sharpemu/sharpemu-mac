@@ -53,7 +53,7 @@ public sealed class Gen5MslDeviceBufferTests
         Assert.Contains("sharpemu_fault_words, sharpemu_range_cache, ", source, StringComparison.Ordinal);
         for (var component = 0; component < 4; component++)
         {
-            Assert.Matches($@"uint t\d+ = t\d+ \? t\d+\[{component}\] : sharpemu_load_device_dword\(sharpemu_ranges", source);
+            Assert.Matches($@"uint t\d+ = t\d+ \? t\d+\[{component}\] : sharpemu_load_device_dword_fallback\(sharpemu_ranges", source);
         }
     }
 

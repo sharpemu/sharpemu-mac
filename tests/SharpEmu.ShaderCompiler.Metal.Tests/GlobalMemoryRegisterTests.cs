@@ -37,7 +37,7 @@ public sealed class GlobalMemoryRegisterTests
     {
         var source = Compile(opcode);
         for (var component = 0; component < componentCount; component++)
-            Assert.Matches($@"sharpemu_store_device_dword\([^\r\n]*, v{3 + component}\);", source);
+            Assert.Matches($@"sharpemu_store_device_dword(_fallback)?\([^\r\n]*, v{3 + component}\);", source);
         Assert.DoesNotContain(", v8,", source);
     }
 

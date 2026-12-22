@@ -74,6 +74,19 @@ public sealed class Gen5ManualInterpolationPlan
 /// </summary>
 public static class Gen5ManualInterpolation
 {
+    /// <summary>
+    /// SHARPEMU_MANUAL_INTERP_PRECISE (on unless "0"): a partial write (an SDWA byte or word, a
+    /// 16-bit result) leaves the other bytes of a vertex value, and a read of only bytes it
+    /// overwrote (an SDWA source select) reads no vertex value; an image instruction reads only
+    /// the address registers it uses. Off: per 16-bit half, every listed source read, as before.
+    /// Process-wide; a translation records it in its cache key (<see cref="CacheIdentity"/>).
+    /// </summary>
+    public static bool Precise { get; set; } = PerfSwitches.Enabled("SHARPEMU_MANUAL_INTERP_PRECISE");
+
+    /// <summary>Added to the static key of a pixel translation with host interpolants when
+    /// <see cref="Precise"/> is off.</summary>
+    public const uint CacheIdentity = 0x4D495031u;
+
     private const int VectorCount = 256;
     private const int ScalarCount = 128;
     private const uint ProvokingVertexParameter = 2;
@@ -240,9 +253,10 @@ public static class Gen5ManualInterpolation
         public uint Bits { get; private init; }
         public double Number { get; private init; }
         public int Vertex { get; private init; }
-        // The 16-bit halves of a raw value still in the register (bit 0 low, bit 1 high): a
-        // partial write (SDWA, a 16-bit result) replaces the other.
-        public uint Halves { get; private init; } = 3;
+        // The bytes of a raw value, or of a lane mixture, still in the register (bit n: byte n):
+        // a partial write (an SDWA byte or word, a 16-bit result) replaces the others with a
+        // value that is the same whether or not the program reads per-vertex values.
+        public uint Bytes { get; private init; } = 0xF;
         public uint Location { get; private init; }
         public uint Channel { get; private init; }
         public (Basis Basis, Poly Coefficient)[] Terms { get; private init; } = [];
@@ -255,17 +269,35 @@ public static class Gen5ManualInterpolation
         public static Value OfRaw(int vertex, uint location, uint channel) =>
             new(Tag.Raw) { Vertex = vertex, Location = location, Channel = channel };
 
-        // What is left after a write of one half (0 low, 1 high).
-        public Value WithoutHalf(int half)
+        // What is left after a write of the bytes in the mask: the raw value's other bytes, or
+        // any other vertex value's other bytes as a lane mixture (no arithmetic reads part of one).
+        public Value WithoutBytes(uint written)
         {
-            var halves = Halves & (half == 0 ? 2u : 1u);
-            if (Tag != Tag.Raw || halves == 0)
+            if (!Dependent && Tag != Tag.Raw)
             {
-                return Dependent ? Poison : Opaque;
+                return Opaque;
             }
 
-            return new Value(Tag.Raw) { Vertex = Vertex, Location = Location, Channel = Channel, Halves = halves };
+            if (!Precise && Tag != Tag.Raw)
+            {
+                return Poison;
+            }
+
+            var bytes = (Tag is Tag.Raw or Tag.Poison ? Bytes : 0xFu) & ~written;
+            if (bytes == 0)
+            {
+                return Precise || !Dependent ? Opaque : Poison;
+            }
+
+            return Tag == Tag.Raw
+                ? new Value(Tag.Raw) { Vertex = Vertex, Location = Location, Channel = Channel, Bytes = bytes }
+                : new Value(Tag.Poison) { Bytes = bytes };
         }
+
+        // Whether reading the bytes in the mask reads a vertex value: of a raw value or a lane
+        // mixture, only its bytes still in the register do.
+        public bool DependentIn(uint read) =>
+            Dependent && (!Precise || Tag is not (Tag.Raw or Tag.Poison) || (Bytes & read) != 0);
 
         public static Value Constant(double number) => OfTerms([(Basis.One, new Poly(number, 0, 0))], -1);
 
@@ -313,7 +345,7 @@ public static class Gen5ManualInterpolation
 
         public bool Equals(Value? other) =>
             other is not null && Tag == other.Tag && Bits == other.Bits && Number.Equals(other.Number) &&
-            Vertex == other.Vertex && Location == other.Location && Channel == other.Channel && Halves == other.Halves &&
+            Vertex == other.Vertex && Location == other.Location && Channel == other.Channel && Bytes == other.Bytes &&
             Barycentric == other.Barycentric && Terms.AsSpan().SequenceEqual(other.Terms);
 
         public override bool Equals(object? obj) => Equals(obj as Value);
@@ -676,6 +708,13 @@ public static class Gen5ManualInterpolation
                 value = old.Dependent || oldShadow ? Value.Poison : Value.Opaque;
             }
 
+            // A lane mixture is one for every lane: a part of one written under a narrowed EXEC
+            // leaves the other lanes' bytes as they were, all of them.
+            if (value.Tag == Tag.Poison && state.Epoch != 0)
+            {
+                value = Value.Poison;
+            }
+
             if (value.Tag == Tag.Poison || state.Epoch == 0)
             {
                 state.Vectors[register] = value;
@@ -724,18 +763,22 @@ public static class Gen5ManualInterpolation
             _ => value,
         };
 
-        // A raw value read as one kind, which needs the halves the kind reads.
+        // A raw value read as one kind, which needs the bytes the kind reads.
         private static Value RawTerm(Value value, Gen5InterpolantKind kind)
         {
             var needed = kind switch
             {
-                Gen5InterpolantKind.HalfLow or Gen5InterpolantKind.Byte0 or Gen5InterpolantKind.Byte1 => 1u,
-                Gen5InterpolantKind.HalfHigh or Gen5InterpolantKind.Byte2 or Gen5InterpolantKind.Byte3 => 2u,
-                _ => 3u,
+                Gen5InterpolantKind.HalfLow => 0x3u,
+                Gen5InterpolantKind.HalfHigh => 0xCu,
+                Gen5InterpolantKind.Byte0 => 0x1u,
+                Gen5InterpolantKind.Byte1 => 0x2u,
+                Gen5InterpolantKind.Byte2 => 0x4u,
+                Gen5InterpolantKind.Byte3 => 0x8u,
+                _ => 0xFu,
             };
-            if ((value.Halves & needed) != needed)
+            if ((value.Bytes & needed) != needed)
             {
-                if (value.Dependent)
+                if (value.DependentIn(needed))
                 {
                     throw new PlanFailure("partly overwritten vertex value");
                 }
@@ -1195,7 +1238,15 @@ public static class Gen5ManualInterpolation
                     continue;
                 }
 
-                if (source.Kind == Gen5OperandKind.VectorRegister && ReadVector(state, source.Value).Dependent)
+                // An image instruction's VGPR operands are its address registers, which
+                // ControlSourceRegisters counts by what the instruction reads: an NSA encoding
+                // lists every address byte of its dwords, the unused ones as v0.
+                if (Precise && instruction.Control is Gen5ImageControl && source.Kind == Gen5OperandKind.VectorRegister)
+                {
+                    continue;
+                }
+
+                if (source.Kind == Gen5OperandKind.VectorRegister && ReadVector(state, source.Value).DependentIn(ReadBytes(instruction, index)))
                 {
                     throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X} reads a vertex value");
                 }
@@ -1215,11 +1266,21 @@ public static class Gen5ManualInterpolation
                 return;
             }
 
-            // A 16-bit write keeps the other half of its register.
-            var half = WrittenHalf(instruction);
-            if (half >= 0 && count == 1 && maybe == 0)
+            // A byte or 16-bit write keeps the rest of its register.
+            var written = WrittenBytes(instruction);
+            if (written != 0xFu && count == 1 && maybe == 0)
             {
-                WriteVector(state, (uint)start, ReadVector(state, (uint)start).WithoutHalf(half));
+                // An accumulating op (V_FMAC_F16, V_MAC_F16) also reads the bytes it writes: a vertex value there
+                // reaches the result, which the byte bookkeeping below would treat as a fresh value. Under SDWA the
+                // written bytes are the destination select's, not the operation's width: V_MAC_F32 into WORD_1 still
+                // reads all 32 bits.
+                var accumulated = instruction.Control is Gen5SdwaControl ? 0xFu : written;
+                if (Precise && AccumulatesIntoDestination(instruction) && ReadVector(state, (uint)start).DependentIn(accumulated))
+                {
+                    throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X} accumulates into a vertex value");
+                }
+
+                WriteVector(state, (uint)start, ReadVector(state, (uint)start).WithoutBytes(written));
                 return;
             }
 
@@ -1305,48 +1366,87 @@ public static class Gen5ManualInterpolation
         private static readonly string[] DestinationReadingParts =
             ["Mac", "Fmac", "Dot", "Writelane", "Permlane", "Swap", "Qsad", "Interp", "Mix"];
 
-        // The half of its VGPR a 16-bit result goes to (0 low, 1 high; the other is kept), or -1
-        // for a 32-bit write: SDWA byte/word destinations that preserve the rest, the f16 mix
-        // forms, and 16-bit results (op_sel[3] picks the high half).
-        private static int WrittenHalf(Gen5ShaderInstruction instruction)
+        // The ops that read their destination as an operand (an accumulator), not only to keep its other bytes
+        // (a Mix form writes one half and keeps the other).
+        private static bool AccumulatesIntoDestination(Gen5ShaderInstruction instruction) =>
+            DestinationReadingParts.Any(part => part != "Mix" && instruction.Opcode.Contains(part, StringComparison.Ordinal));
+
+        // The bytes of an SDWA operand select (BYTE_0..3, WORD_0, WORD_1, DWORD).
+        private static uint SelectBytes(uint select) => select switch
+        {
+            <= 3 => 1u << (int)select,
+            4 => 0x3u,
+            5 => 0xCu,
+            _ => 0xFu,
+        };
+
+        // The bytes of source operand index a VGPR read takes: an SDWA source select reads only
+        // its byte or word.
+        private static uint ReadBytes(Gen5ShaderInstruction instruction, int index) => instruction.Control switch
+        {
+            Gen5SdwaControl sdwa when Precise && index == 0 => SelectBytes(sdwa.Source0Select),
+            Gen5SdwaControl sdwa when Precise && index == 1 => SelectBytes(sdwa.Source1Select),
+            _ => 0xFu,
+        };
+
+        // The bytes of its VGPR a partial result goes to (the others are kept), or 0xF for a
+        // 32-bit write: SDWA byte/word destinations that preserve the rest, the f16 mix forms,
+        // and 16-bit results (op_sel[3] picks the high half).
+        private static uint WrittenBytes(Gen5ShaderInstruction instruction)
         {
             var opcode = instruction.Opcode;
             if (instruction.Control is Gen5SdwaControl { DestinationSelect: not 6 } sdwa)
             {
-                return sdwa.DestinationUnused == 2 ? (sdwa.DestinationSelect is 2 or 3 or 5 ? 1 : 0) : -1;
+                if (sdwa.DestinationUnused != 2)
+                {
+                    return 0xFu;
+                }
+
+                // Off: the whole half of the selected byte or word.
+                return Precise ? SelectBytes(sdwa.DestinationSelect) : sdwa.DestinationSelect is 2 or 3 or 5 ? 0xCu : 0x3u;
             }
 
             if (opcode.Contains("Mixlo", StringComparison.Ordinal))
             {
-                return 0;
+                return 0x3u;
             }
 
             if (opcode.Contains("Mixhi", StringComparison.Ordinal))
             {
-                return 1;
+                return 0xCu;
             }
 
             if (!opcode.StartsWith('V') || opcode.Contains("Pk", StringComparison.Ordinal) ||
                 instruction.Encoding == Gen5ShaderEncoding.Vop3p || opcode.StartsWith("VCmp", StringComparison.Ordinal) ||
                 opcode.StartsWith("VInterp", StringComparison.Ordinal))
             {
-                return -1;
+                return 0xFu;
             }
 
             var type = System.Text.RegularExpressions.Regex.Match(opcode, "[FIUB](16|32|64)");
             if (!type.Success || type.Groups[1].Value != "16")
             {
-                return -1;
+                return 0xFu;
             }
 
-            return instruction.Control is Gen5Vop3Control { OperandSelect: var select } && (select & 8u) != 0 ? 1 : 0;
+            return instruction.Control is Gen5Vop3Control { OperandSelect: var select } && (select & 8u) != 0 ? 0xCu : 0x3u;
         }
 
         private static bool ReadsDestination(Gen5ShaderInstruction instruction) =>
             DestinationReadingParts.Any(part => instruction.Opcode.Contains(part, StringComparison.Ordinal)) ||
             instruction.Control is Gen5SdwaControl { DestinationSelect: not 6 } ||
             instruction.Control is Gen5Vop3Control { OperandSelect: not 0 } ||
-            instruction.Control is Gen5ImageControl { D16: true } or Gen5ImageControl { Tfe: true } or Gen5ImageControl { Lwe: true };
+            instruction.Control is Gen5ImageControl { D16: true } or Gen5ImageControl { Tfe: true } or Gen5ImageControl { Lwe: true } ||
+            KeepsHalfOfALoadedRegister(instruction.Opcode);
+
+        // A buffer D16 load that fills only half of a register keeps the other half (BUFFER_LOAD_SHORT_D16[_HI], the
+        // byte forms, FORMAT_D16_X/HI_X, and FORMAT_D16_XYZ's last register). The MUBUF/MTBUF decoders do not list
+        // the destination as a source, as the DS and FLAT D16 loads do, so it is read here.
+        private static bool KeepsHalfOfALoadedRegister(string opcode) =>
+            opcode.StartsWith("BufferLoad", StringComparison.Ordinal) || opcode.StartsWith("TBufferLoad", StringComparison.Ordinal)
+                ? opcode.Contains("D16", StringComparison.Ordinal) &&
+                  !opcode.EndsWith("D16Xy", StringComparison.Ordinal) && !opcode.EndsWith("D16Xyzw", StringComparison.Ordinal)
+                : false;
 
         // ---- SGPRs (constants only) and EXEC ----
 

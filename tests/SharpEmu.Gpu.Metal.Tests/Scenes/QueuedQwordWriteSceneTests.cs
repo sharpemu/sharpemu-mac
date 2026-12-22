@@ -174,7 +174,11 @@ public sealed class QueuedQwordWriteSceneTests(ITestOutputHelper output) : Scene
             _rig = rig;
             Assert.Null(CommandThread.GetValue(rig.Host));
             Thread = new DeferredCommandThread(rig.Host.CommandStream, rig.Memory,
-                _ => throw new InvalidOperationException("This test must not enqueue draws."), null, static () => { });
+                _ => throw new InvalidOperationException("This test must not enqueue draws."), null, static () => { })
+            {
+                // As the host wires its own command thread: a slice's beginning runs on the worker.
+                SlicePrologue = (Action<int, ulong>)Delegate.CreateDelegate(typeof(Action<int, ulong>), rig.Host, "BeginSliceOnWorker"),
+            };
             CommandThread.SetValue(rig.Host, Thread);
         }
 

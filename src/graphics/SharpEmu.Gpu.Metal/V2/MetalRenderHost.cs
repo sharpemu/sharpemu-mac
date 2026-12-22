@@ -920,7 +920,7 @@ internal sealed partial class MetalRenderHost :
         // Whatever cause committed it, a deferred Stream flush is now satisfied.
         _encodersInBuffer = 0;
         _commitWantedSince = 0;
-        _coalescedSubmissions = 0;
+        ResetSubmissionCount();
         // Every label this submission carried is now on its way to the guest window.
         _pendingLabelWrites = 0;
         _lazyLabelRanges.Clear();
@@ -3248,7 +3248,7 @@ internal sealed partial class MetalRenderHost :
                 ? $"dcbhash_checks={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashChecks} dcbhash_mismatches={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashMismatches} "
                 : string.Empty) +
             SharpEmu.HLE.Diagnostics.DiagDelay.FormatCounters(_delayReport) +
-            $"draws={draws} passes={passes} mixed_depth_passes={TakeMixedDepthPasses()} flushes={flushes} flush_by=[{flushBy}] flush_deferred={TakeDeferredStreamFlushes()} " +
+            $"draws={draws} passes={passes} mixed_depth_passes={TakeMixedDepthPasses()} flushes={flushes} flush_by=[{flushBy}] flush_deferred={TakeDeferredStreamFlushes()} stream_by=[{TakeStreamCommitReasons()}] slice_flushes_uncounted={TakeSliceFlushesNotCounted()} empty_slice_flushes={Interlocked.Exchange(ref _emptySliceFlushes, 0)} label_events={FormatLabelEventCounts()} " +
             // Page-guard write watches held, and the most one page reached (the guard fails past 127).
             $"page_watches={pageWatches} page_watch_peak={pageWatchPeak} " +
             $"draw_ms={(drawTicks * 1000.0 / frequency).ToString("F1", culture)} " +
@@ -3729,12 +3729,13 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
-        foreach (var (retired, _) in _retiredLabelBarrierEvents)
+        foreach (var retired in _retiredLabelBarrierEvents)
         {
-            MetalNative.SendVoid(retired, SelRelease);
+            MetalNative.SendVoid(retired.Event, SelRelease);
         }
 
         _retiredLabelBarrierEvents.Clear();
+        ReleaseLabelEventPool();
         if (_labelBarrierEvent != 0)
         {
             MetalNative.SendVoid(_labelBarrierEvent, SelRelease);

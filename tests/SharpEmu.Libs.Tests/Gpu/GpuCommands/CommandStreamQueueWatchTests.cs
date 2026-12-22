@@ -75,6 +75,50 @@ public sealed class CommandStreamQueueWatchTests
         Assert.Equal(SliceResult.Completed, queue.ProcessOne());
     }
 
+    // The graphics head parks on a label the CPU writes while compute queues always have work, with or without
+    // releases that yield: the stream never idles, so the idle watch never runs. The head must still re-read the label
+    // within the watch interval and run. The slices sleep past the interval, so the bound is a slice count, not a
+    // wall-clock limit that a loaded runner could miss.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWatchedHeadResumesWhileOtherQueuesStayRunnable(bool yieldWakesOlderOnly)
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host) { YieldWakesOlderOnly = yieldWakesOlderOnly };
+        host.WriteDword(Label, 0);
+        Enqueue(host, queue, 1, WaitEqual(Label, 1), Instances(7));
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+
+        var computeWords = Instances(3);
+        host.WriteWords(StreamRunner.DataAddress, computeWords);
+        var submission = 100UL;
+        void KeepComputeRunnable()
+        {
+            for (var compute = 1u; compute <= 2; compute++)
+            {
+                queue.EnqueueCompute(GpuCommandInterpreter.ComputeQueueBase + compute - 1, StreamRunner.DataAddress, (uint)computeWords.Length, submission++, null);
+            }
+        }
+
+        KeepComputeRunnable();
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        host.WriteDword(Label, 1);
+        var slices = 0;
+        while (queue.GetInterpreter(0).InstanceCount != 7 && slices < 8)
+        {
+            Thread.Sleep(Math.Max(2, CommandStreamQueue.WatchIntervalMilliseconds * 2));
+            KeepComputeRunnable();
+            Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+            slices++;
+        }
+
+        Assert.Equal(7u, queue.GetInterpreter(0).InstanceCount);
+        Assert.InRange(slices, 1, 4);
+        Assert.Equal(1UL, queue.WatchWakes);
+        Assert.True(queue.BusyWatchRechecks >= 1);
+    }
+
     [Fact]
     public void ASemaphoreSignalFromTheCpuWakesTheWaiter()
     {

@@ -289,8 +289,8 @@ public static class LiveSwitches
 
     public static int ParseFrameThreadPolicyEnvironment(string? value) => value?.Trim().ToLowerInvariant() switch
     {
-        null or "" or "0" or "qos" => 0,
-        "1" or "realtime" => 1,
+        "0" or "qos" => 0,
+        null or "" or "1" or "realtime" => 1,
         "timeshare" => 2,
         _ => throw new InvalidOperationException($"SHARPEMU_FRAME_THREAD_POLICY={value} is not qos, realtime or timeshare."),
     };

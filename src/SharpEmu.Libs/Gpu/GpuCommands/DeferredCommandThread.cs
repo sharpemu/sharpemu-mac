@@ -41,6 +41,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         Deferred,
         Call,
         Write,
+        // A slice's prologue (BeginSlice), posted in front of the slice's first item.
+        SlicePrologue,
     }
 
     private sealed class Item
@@ -77,6 +79,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         // What kind of item this is, for the draws its gate holds (ParallelProgramPrefetch.NoteGateItem).
         public ParallelProgramPrefetch.GateItemKind GateKind;
         public bool Sync;
+        // A SlicePrologue's queue (its submission id is in Address).
+        public int SliceQueue;
         // The item's place in the queue among the indexed ones (DeferredCommandThread.PageIndex).
         public long PostOrder;
         public volatile bool Done;
@@ -220,6 +224,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             {
                 Kind.Deferred => item.Work?.GetType().Name ?? "deferred",
                 Kind.Write => "write",
+                Kind.SlicePrologue => $"slice prologue queue={item.SliceQueue}",
                 _ => $"call {item.Action?.Method.DeclaringType?.Name}.{item.Action?.Method.Name}",
             }
             : "none";
@@ -261,6 +266,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             Kind.Deferred => item.Work?.GetType().Name ?? "deferred",
             Kind.Write => "write",
+            Kind.SlicePrologue => "slice_prologue",
             _ => (item.Sync ? "run:" : item.RangeSize != 0 ? "range:" : item.Ungated ? "ordering:" : "post:") + (item.Action?.Method.Name ?? "?"),
         };
         lock (_itemSites)
@@ -929,6 +935,12 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     private void Enqueue(Item item)
     {
         ThrowIfFailed();
+        if (_slicePrologueOwed && IsProducerThread)
+        {
+            EnqueueSlicePrologue();
+        }
+
+        _postSequence++;
         if (!item.IsDraw && !item.Ungated)
         {
             item.JobsBefore = (_prefetch?.Submitted ?? 0) - (item.OwnsLastJob ? 1 : 0);
@@ -1134,8 +1146,13 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     // What the stall watchdog counts as the GPU side getting on (GuestGpuProgress): the guest's draws, dispatches, writes,
     // copies and labels. A plain call is not one: a stream blocked on a label that never comes posts them for ever (the
-    // commit before each wait, the submission it re-enters every retry interval).
-    private static bool IsGuestWork(Item item) => item.Kind != Kind.Call || item.RangeSize != 0;
+    // commit before each wait, the submission it re-enters every retry interval), each with its slice's prologue in front.
+    private static bool IsGuestWork(Item item) => item.Kind switch
+    {
+        Kind.Call => item.RangeSize != 0,
+        Kind.SlicePrologue => false,
+        _ => true,
+    };
 
     private void Execute(Item item)
     {
@@ -1168,6 +1185,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
                     break;
                 case Kind.Write:
                     ApplyWrite(item);
+                    break;
+                case Kind.SlicePrologue:
+                    _slicePrologue!(item.SliceQueue, item.Address);
                     break;
             }
         }

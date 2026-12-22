@@ -41,6 +41,7 @@ public sealed class HostFrameThreadsTests
         var live = LiveSwitches.FrameThreadPolicy;
         Assert.True(RunOnQosThread(() =>
         {
+            live.SetNow((int)FrameThreadPolicy.Timeshare);
             using (HostFrameThreads.Enter("frame thread test"))
             {
                 Assert.False(HostFrameThreads.IsCurrentThreadRealTime());
@@ -90,4 +91,14 @@ public sealed class HostFrameThreadsTests
         Assert.Equal((int)FrameThreadPolicy.Timeshare, LiveSwitches.FrameThreadPolicy.Parse("timeshare"));
         Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseFrameThreadPolicyEnvironment("fast"));
     }
+
+    [Theory]
+    [InlineData(null, FrameThreadPolicy.RealTime)]
+    [InlineData("", FrameThreadPolicy.RealTime)]
+    [InlineData("realtime", FrameThreadPolicy.RealTime)]
+    [InlineData("qos", FrameThreadPolicy.Qos)]
+    [InlineData("0", FrameThreadPolicy.Qos)]
+    [InlineData("timeshare", FrameThreadPolicy.Timeshare)]
+    public void RealTimeIsThePolicyUnlessAnotherIsAskedFor(string? value, FrameThreadPolicy expected) =>
+        Assert.Equal((int)expected, LiveSwitches.ParseFrameThreadPolicyEnvironment(value));
 }
