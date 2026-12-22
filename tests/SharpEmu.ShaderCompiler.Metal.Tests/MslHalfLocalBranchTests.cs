@@ -184,6 +184,25 @@ public sealed class MslHalfLocalBranchTests
         { "dpp-quad-perm", IfProgram([], [0x7E0A02FA, 0xFF00B100], []), true },
         // The same DPP, then v_readlane_b32 s5, v5, 40: a lane of the other half.
         { "dpp-then-readlane", IfProgram([], [0x7E0A02FA, 0xFF00B100, 0xD7600005, 0x00015105], []), false },
+        // v_cndmask_b32 v5, v5, s4, s[2:3] reads one register of s4 and two of its mask.
+        { "beside-a-selected-value", IfProgram([], [0xBE850387, AddFiveToV5], [0xD5010005, 0x00080905]), true },
+        // v_cndmask_b32 v5, v5, s4, s[14:15]: the body writes s15.
+        { "inside-a-select-mask", IfProgram([], [0xBE8F0387, AddFiveToV5], [0xD5010005, 0x00380905]), false },
+        // v_mul_lo_u32 v5, v5, s4 has two sources; the third field's 0 is not a read of s0.
+        { "s0-in-an-absent-field", IfProgram([], [0xBE800387, AddFiveToV5], [0xD5690005, 0x00000905]), true },
+        // v_add3_u32 v5, v5, s4, s0 has three.
+        { "s0-as-the-third-source", IfProgram([], [0xBE800387, AddFiveToV5], [0xD76D0005, 0x00000905]), false },
+        // The body sets VCC to every lane, v_cos_f32 v6, v0 follows the join (it writes no VCC), then
+        // v_cndmask_b32 v5, v5, v0, vcc reads it.
+        { "vcc-across-a-cosine", IfProgram([], [0xBEEA04C1, AddFiveToV5], [0x7E0C6D00, 0x020A0105]), false },
+        // The body writes s5; s_cmpk_eq_i32 s5, 7 only compares it: s_cselect_b32 s6, 9, 0 and v5 = s6 differ.
+        { "s_cmpk-reads-its-destination", IfProgram([0xBE850380], [0xBE850387, AddFiveToV5], [0xB1850007, 0x85068089, 0x7E0A0206]), false },
+        // Inside a nested if over lanes 0..9, s_and_saveexec_b64 s[6:7], s[14:15] with every lane in
+        // s[14:15] leaves lanes 0..9 on, not the lanes of an EXEC pair nothing keeps up to date.
+        { "saveexec-of-a-plain-mask", IfProgram([0xBE8E04C1],
+            [0x7D88008A, 0xBE84246A, 0xBF880003, 0xBE86240E, AddFiveToV5, 0xBEFE0406, 0xBEFE0404], []), true },
+        // s_cmpk_eq_i32 s4, 3 in the body writes no s4, which the join reads.
+        { "s_cmpk-in-the-body", IfProgram([], [0xB1840003, AddFiveToV5], [0x4A0A0A04]), true },
     };
 
     [Theory]

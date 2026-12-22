@@ -1,0 +1,275 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Globalization;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace SharpEmu.ShaderCompiler.Metal.Tests;
+
+/// <summary>
+/// Random programs of nested ifs whose bodies write scalar registers, VCC, SCC and vector registers, and whose code after each
+/// join reads some of them back. Each runs with the branches a half takes alone and with every branch testing the whole
+/// wave, and both have to store the same words. SHARPEMU_TEST_HALF_BRANCH_FUZZ=first:count runs other seeds, or more.
+/// As everywhere in this project, nothing executes without SHARPEMU_TEST_REQUIRE_DEVICE=1.
+/// </summary>
+public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
+{
+    private const string HalfLocalTest = "sharpemu_ballot(exec) == 0u";
+    private const uint Vcc = 106, Exec = 126;
+
+    private sealed class Asm(Random rng)
+    {
+        private static readonly uint[] Pairs = [0, 4, 6, 12, 14, 16, 18, Vcc];
+        private readonly List<uint> _words = [];
+
+        /// <summary>The random part of the program: where each instruction the reducer may take out begins.</summary>
+        public List<int> Removable { get; } = [];
+
+        private uint Pair() => Pairs[rng.Next(Pairs.Length)];
+
+        private uint Scalar() => Pair() + (uint)rng.Next(2);
+
+        /// <summary>v5, v6 or v7, the registers the program stores.</summary>
+        private uint Vector() => 5u + (uint)rng.Next(3);
+
+        /// <summary>A scalar register, a small constant, or (for a vector operation) a vector register.</summary>
+        private uint Source(bool vector = false) => rng.Next(vector ? 4 : 3) switch
+        {
+            0 => 128u + (uint)rng.Next(64),
+            3 => 256u + Vector(),
+            _ => Scalar(),
+        };
+
+        private void Sop1(uint op, uint destination, uint source) => _words.Add(0xBE800000u | (destination << 16) | (op << 8) | source);
+
+        private void Sop2(uint op, uint destination, uint first, uint second) =>
+            _words.Add(0x80000000u | (op << 23) | (destination << 16) | (second << 8) | first);
+
+        private void Sopk(uint op, uint register, uint immediate) => _words.Add(0xB0000000u | (op << 23) | (register << 16) | immediate);
+
+        private void Vop2(uint op, uint destination, uint first, uint second) =>
+            _words.Add((op << 25) | (destination << 17) | (second << 9) | first);
+
+        private void Vop3(uint op, uint destination, uint first, uint second, uint third = 0, uint scalarDestination = 0) =>
+            _words.AddRange([0xD4000000u | (op << 16) | (scalarDestination << 8) | destination, first | (second << 9) | (third << 18)]);
+
+        private void Alu()
+        {
+            Removable.Add(_words.Count);
+            switch (rng.Next(34))
+            {
+                case 0 or 1: Sop1(0x03, Scalar(), Source()); break;                         // s_mov_b32
+                case 2: Sop1(0x04, Pair(), Pair()); break;                                  // s_mov_b64
+                case 3: Sop1(0x05, Scalar(), Source()); break;                              // s_cmov_b32
+                case 4: Sop1(0x06, Pair(), Pair()); break;                                  // s_cmov_b64
+                case 5: Sop1(0x10, Scalar(), Pair()); break;                                // s_bcnt1_i32_b64
+                case 6: Sop1(rng.Next(2) == 0 ? 0x1Bu : 0x1Du, Scalar(), Source()); break;  // s_bitset0/1_b32
+                case 7: Sop1(rng.Next(2) == 0 ? 0x1Cu : 0x1Eu, Pair(), Source()); break;    // s_bitset0/1_b64
+                case 8 or 9: Sop2(0x00, Scalar(), Source(), Source()); break;               // s_add_u32
+                case 10: Sop2(0x04, Scalar(), Source(), Source()); break;                   // s_addc_u32
+                case 11: Sop2(0x0A, Scalar(), Source(), Source()); break;                   // s_cselect_b32
+                case 12: Sop2(0x0F, Pair(), Pair(), rng.Next(2) == 0 ? Exec : Pair()); break; // s_and_b64
+                case 13: Sop2(0x1F, Pair(), Pair(), Source()); break;                       // s_lshl_b64
+                case 14: Sop2(0x25, Pair(), Source(), Source()); break;                     // s_bfm_b64
+                case 15: _words.Add(0xBF070000u | (Source() << 8) | Source()); break;       // s_cmp_lg_u32
+                case 16: _words.Add(0xBF120000u | (Pair() << 8) | Pair()); break;           // s_cmp_eq_u64
+                case 17 or 18: Sopk(0x03, Scalar(), (uint)rng.Next(64)); break;             // s_cmpk_eq_i32
+                case 19: Sopk(0x02, Scalar(), (uint)rng.Next(64)); break;                   // s_cmovk_i32
+                case 20: Sopk(0x0F, Scalar(), (uint)rng.Next(64)); break;                   // s_addk_i32
+                case 21: Sopk(0x10, Scalar(), (uint)rng.Next(64)); break;                   // s_mulk_i32
+                case 22: Vop2(0x25, Vector(), Source(true), Vector()); break;               // v_add_nc_u32
+                case 23: Vop2(0x01, Vector(), Source(true), Vector()); break;               // v_cndmask_b32, by VCC
+                case 24: Vop3(0x101, Vector(), Source(true), 256u + Vector(), Pair()); break; // v_cndmask_b32, by a pair
+                case 25: Vop2(0x28, Vector(), Source(true), Vector()); break;               // v_add_co_ci_u32, VCC in and out
+                case 26: Vop3(0x30F, Vector(), Source(true), 256u + Vector(), 0, Pair()); break; // v_add_co_u32
+                case 27: Vop3(0x128, Vector(), Source(true), 256u + Vector(), Pair(), Pair()); break; // v_add_co_ci_u32
+                case 28: _words.Add(0x7D880000u | (Vector() << 9) | Source(true)); break;    // v_cmp_gt_u32 vcc
+                case 29: Vop3(0xC4, Pair(), Source(true), 256u + Vector()); break;           // v_cmp_gt_u32 pair
+                case 30: Vop3(0x169, Vector(), 256u + Vector(), Source(true)); break;        // v_mul_lo_u32
+                case 31: Vop3(0x36D, Vector(), 256u + Vector(), Source(true), Source()); break; // v_add3_u32
+                case 32: _words.Add(0x7E106D00u); break;                                    // v_cos_f32 v8, v0: writes no VCC
+                default:
+                    if (rng.Next(3) == 0)
+                    {
+                        _words.Add(0x7E000500u | (Scalar() << 17) | Vector());               // v_readfirstlane_b32
+                    }
+                    else
+                    {
+                        _words.AddRange([0xF4240004u | (Pair() << 6), 0xFA000000u | (uint)(rng.Next(16) * 4)]); // s_buffer_load_dwordx2
+                    }
+
+                    break;
+            }
+        }
+
+        private void Body(int depth)
+        {
+            for (var count = rng.Next(1, 5); count > 0; count--)
+            {
+                if (depth < 3 && rng.Next(4) == 0)
+                {
+                    If(depth + 1);
+                }
+                else
+                {
+                    Alu();
+                }
+            }
+        }
+
+        private void If(int depth)
+        {
+            // Lanes under a bound (often only one half's, or none), or an earlier mask.
+            var saved = 20u + (2u * (uint)depth);
+            if (rng.Next(4) == 0)
+            {
+                Sop1(0x24, saved, Pair());                                                  // s_and_saveexec_b64 saved, pair
+            }
+            else
+            {
+                _words.Add(0x7D880080u | (uint)rng.Next(0, 65));                            // v_cmp_gt_u32 vcc, bound, v0
+                Sop1(0x24, saved, Vcc);
+            }
+
+            var branch = _words.Count;
+            _words.Add(0);
+            Body(depth);
+            _words[branch] = 0xBF880000u | (uint)(_words.Count - branch - 1);                // s_cbranch_execz
+            if (rng.Next(2) == 0)
+            {
+                Sop1(0x04, Exec, saved);                                                    // s_mov_b64 exec, saved
+            }
+            else
+            {
+                Sop2(0x11, Exec, Exec, saved);                                              // s_or_b64 exec, exec, saved
+            }
+        }
+
+        public uint[] Program()
+        {
+            _words.AddRange([0xD7650000, 0x000100C1, 0xD7660000, 0x000200C1]);              // v0 = lane
+            _words.Add(0x34080082);                                                         // v4 = lane * 4
+            for (var vector = 5u; vector < 8; vector++)
+            {
+                Vop2(0x25, vector, 128u + (uint)rng.Next(64), 0);
+            }
+
+            foreach (var pair in Pairs)
+            {
+                _words.AddRange([0xBE8003FFu | (pair << 16), (uint)rng.Next(), 0xBE8003FFu | ((pair + 1) << 16), (uint)rng.Next()]);
+            }
+
+            for (var ifs = rng.Next(1, 4); ifs > 0; ifs--)
+            {
+                If(1);
+                for (var count = rng.Next(0, 4); count > 0; count--)
+                {
+                    Alu();
+                }
+            }
+
+            _words.AddRange([0xE0701000, 0x80020504, 0xE0701100, 0x80020604, 0xE0701200, 0x80020704]); // store v5, v6, v7
+            _words.Add(0xBF810000);
+            return [.. _words];
+        }
+    }
+
+    [Fact]
+    public void AHalfThatSkipsAlone_LeavesWhatTheWholeWaveWould()
+    {
+        var (first, count) = (1, 96);
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_HALF_BRANCH_FUZZ") is { Length: > 0 } range)
+        {
+            var parts = range.Split(':');
+            (first, count) = (int.Parse(parts[0], CultureInfo.InvariantCulture), int.Parse(parts[1], CultureInfo.InvariantCulture));
+        }
+
+        var executes = Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1";
+        if (executes)
+        {
+            Assert.True(MetalNative.IsAvailable, "A Metal device is required.");
+        }
+
+        var (alone, wrong) = (0, new List<string>());
+        for (var seed = first; seed < first + count; seed++)
+        {
+            var asm = new Asm(new Random(seed));
+            var words = asm.Program();
+            var fixture = new Gen5ComputeFixture($"half-branch-fuzz-{seed}", words, 8, 3 * 64 * 4);
+            var half = Compile(fixture, new Gen5MslCodegenOptions());
+            if (!half.Source.Contains(HalfLocalTest, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            alone++;
+            if (!executes)
+            {
+                continue;
+            }
+
+            if (Difference(words) is not null)
+            {
+                wrong.Add($"seed {seed}: {Reduce(words, asm.Removable)}");
+            }
+        }
+
+        output.WriteLine($"{alone} of {count} programs have a branch a half takes alone");
+        Assert.True(wrong.Count == 0, $"{wrong.Count} of {alone} differ\n{string.Join('\n', wrong.Take(5))}");
+        Assert.True(alone * 5 >= count, $"only {alone} of {count} programs have a branch a half takes alone");
+    }
+
+    /// <summary>The first stored word the two forms disagree on, or null.</summary>
+    private static string? Difference(uint[] words)
+    {
+        var fixture = new Gen5ComputeFixture("half-branch-fuzz", words, 8, 3 * 64 * 4);
+        var half = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions()));
+        var whole = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions { HalfLocalExecBranches = false }));
+        if (whole.AsSpan().SequenceEqual(half))
+        {
+            return null;
+        }
+
+        var guarded = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions(ExecGuardElision: false) { HalfLocalExecBranches = false }));
+        var at = whole.AsSpan().CommonPrefixLength(half) / 4;
+        uint Word(byte[] bytes) => BitConverter.ToUInt32(bytes, at * 4);
+        return $"v{5 + (at / 64)} of lane {at % 64}: alone {Word(half):X}, whole wave {Word(whole):X}, every write guarded {Word(guarded):X}";
+    }
+
+    /// <summary>The program with every instruction gone that the difference does not need, as words for a disassembler.</summary>
+    private static string Reduce(uint[] words, List<int> removable)
+    {
+        var reduced = (uint[])words.Clone();
+        for (var index = removable.Count - 1; index >= 0; index--)
+        {
+            var end = removable[index] + InstructionLength(words[removable[index]]);
+            var saved = reduced[removable[index]..end];
+            reduced.AsSpan(removable[index]..end).Fill(0xBF800000); // s_nop
+            if (Difference(reduced) is null)
+            {
+                saved.CopyTo(reduced, removable[index]);
+            }
+        }
+
+        return $"{Difference(reduced)}\n{string.Join(' ', reduced.Select(word => word.ToString("X8", CultureInfo.InvariantCulture)))}";
+    }
+
+    private static int InstructionLength(uint word) => (word >> 26) is 0x35 or 0x3D ? 2 : 1;
+
+    private static Gen5MslShader Compile(Gen5ComputeFixture fixture, Gen5MslCodegenOptions options)
+    {
+        var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
+        return shader;
+    }
+
+    private static byte[] Execute(Gen5ComputeFixture fixture, Gen5MslShader shader)
+    {
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
+        Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint,
+            Enumerable.Repeat((byte)0xCD, fixture.StoreBackingBytes).ToArray(), new byte[Resources.PushData.ByteSize],
+            shader.ArgumentLayout!, 64, out var result, out var runError), runError);
+        return result;
+    }
+}

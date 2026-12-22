@@ -558,10 +558,9 @@ public static partial class Gen5MslTranslator
             };
         }
 
-        /// <summary>Scalar registers (and SCC) live into each block. Reads are over-approximated
-        /// (a memory instruction's scalar operand reads the eight registers from it, any other the
-        /// pair), writes kill only what an instruction certainly writes, so a register is never
-        /// missed as live.</summary>
+        /// <summary>Scalar registers (and SCC) live into each block. An ALU instruction reads
+        /// what its operands cover, any other at least that; writes kill only what an instruction
+        /// certainly writes, so a register is never missed as live.</summary>
         private (UInt128[] LiveIn, bool[] SccLiveIn) ScalarLiveness(IReadOnlyList<ShaderBlock> blocks, int[][] successors)
         {
             var instructions = _request.Program.Instructions;
@@ -641,27 +640,11 @@ public static partial class Gen5MslTranslator
                 _ => null,
             };
 
-        private static bool WritesVccImplicitly(Gen5ShaderInstruction instruction)
-        {
-            var opcode = instruction.Opcode;
-            if (!opcode.StartsWith('V') || VectorScalarDestination(instruction) is not null)
-            {
-                return false;
-            }
-
-            return (opcode.StartsWith("VCmp", StringComparison.Ordinal) && !opcode.StartsWith("VCmpx", StringComparison.Ordinal)) ||
-                opcode.Contains("Co", StringComparison.Ordinal) ||
-                opcode is "VAddcU32" or "VSubbU32" or "VSubbrevU32" ||
-                opcode.StartsWith("VDivScale", StringComparison.Ordinal);
-        }
-
         /// <summary>What an instruction may read and write among the scalar registers and SCC,
         /// over-approximated both ways.</summary>
         private static (UInt128 Reads, bool ReadsScc, UInt128 Writes, bool WritesScc) ScalarEffects(Gen5ShaderInstruction instruction)
         {
             var opcode = instruction.Opcode;
-            var memory = instruction.Encoding is Gen5ShaderEncoding.Smrd or Gen5ShaderEncoding.Smem or Gen5ShaderEncoding.Mubuf or
-                Gen5ShaderEncoding.Mtbuf or Gen5ShaderEncoding.Mimg or Gen5ShaderEncoding.Flat or Gen5ShaderEncoding.Ds;
             UInt128 reads = 0;
             var readsScc = false;
             for (var sourceIndex = 0; sourceIndex < instruction.Sources.Count; sourceIndex++)
@@ -669,7 +652,7 @@ public static partial class Gen5MslTranslator
                 var source = instruction.Sources[sourceIndex];
                 if (source.Kind == Gen5OperandKind.ScalarRegister)
                 {
-                    reads |= Bits(source.Value, ScalarSourceWidth(instruction, sourceIndex, memory));
+                    reads |= Bits(source.Value, Ir.Gen5SourceOperands.Width(instruction, sourceIndex));
                 }
                 else if (source.Kind == Gen5OperandKind.EncodedConstant)
                 {
@@ -701,11 +684,10 @@ public static partial class Gen5MslTranslator
                 opcode.StartsWith("SCbranchScc", StringComparison.Ordinal);
 
             // S_ADDK, S_MULK, S_CMOVK and S_BITSET0/1 name their destination once, and it is also the
-            // operand they update (or keep, when a conditional move is not taken): a read, not only
-            // a write. Without it the destination looks dead before them.
-            if (opcode.StartsWith("SAddk", StringComparison.Ordinal) || opcode.StartsWith("SMulk", StringComparison.Ordinal) ||
-                opcode.StartsWith("SCmovk", StringComparison.Ordinal) || opcode.StartsWith("SBitset0", StringComparison.Ordinal) ||
-                opcode.StartsWith("SBitset1", StringComparison.Ordinal))
+            // operand they update (or keep, when a conditional move is not taken); S_CMPK, S_SETREG and
+            // the other SOPK forms only read the register their destination field names. Without the read
+            // that register looks dead before them.
+            if (UpdatesOrReadsDestination(instruction))
             {
                 foreach (var destination in instruction.Destinations)
                 {
@@ -724,7 +706,7 @@ public static partial class Gen5MslTranslator
                 // those and no more: the width already counts them.
                 writes |= Bits(firstDestination, width);
             }
-            else
+            else if (!IsSopkCompare(instruction))
             {
                 foreach (var destination in instruction.Destinations)
                 {
@@ -740,57 +722,15 @@ public static partial class Gen5MslTranslator
             return (reads, readsScc, writes, writesScc);
         }
 
-        /// <summary>How many registers from a scalar source operand an instruction may read, at most.
-        /// A 32-bit ALU operand reads one register, a 64-bit one (an opcode naming 64 anywhere, a
-        /// lane mask, a carry, the SAD family's packed operands) two. A memory operand reads its
-        /// descriptor or address in full: an S_LOAD base pair, an S_BUFFER_LOAD or MUBUF/MTBUF
-        /// buffer resource (4), an image resource (8) and sampler (4), and one register for a
-        /// scalar offset or M0. Anything else reads eight. Under-reading would let a body's write
-        /// go unseen, so every shape not named here keeps the wider count.</summary>
-        private static uint ScalarSourceWidth(Gen5ShaderInstruction instruction, int sourceIndex, bool memory)
-        {
-            var opcode = instruction.Opcode;
-            if (memory)
-            {
-                switch (instruction.Encoding)
-                {
-                    case Gen5ShaderEncoding.Smrd or Gen5ShaderEncoding.Smem
-                        when opcode.StartsWith("SLoad", StringComparison.Ordinal):
-                        return sourceIndex == 0 ? 2u : 1u;
-                    case Gen5ShaderEncoding.Smrd or Gen5ShaderEncoding.Smem
-                        when opcode.StartsWith("SBufferLoad", StringComparison.Ordinal):
-                        return sourceIndex == 0 ? 4u : 1u;
-                    case Gen5ShaderEncoding.Mubuf or Gen5ShaderEncoding.Mtbuf when sourceIndex >= 1:
-                        // Vector address, buffer resource, scalar offset, then M0 for an LDS load.
-                        return sourceIndex == 1 ? 4u : 1u;
-                    case Gen5ShaderEncoding.Mimg when instruction.Control is Gen5ImageControl &&
-                        sourceIndex >= instruction.Sources.Count - 2 &&
-                        instruction.Sources[^2].Kind == Gen5OperandKind.ScalarRegister &&
-                        instruction.Sources[^1].Kind == Gen5OperandKind.ScalarRegister:
-                        // The vector addresses, then the image resource and the sampler.
-                        return sourceIndex == instruction.Sources.Count - 2 ? 8u : 4u;
-                    default:
-                        return 8u;
-                }
-            }
+        /// <summary>S_CMPK compares the register in its destination field with an immediate and writes SCC only.</summary>
+        private static bool IsSopkCompare(Gen5ShaderInstruction instruction) =>
+            instruction.Encoding == Gen5ShaderEncoding.Sopk && instruction.Opcode.StartsWith("SCmpk", StringComparison.Ordinal);
 
-            if (opcode.Contains("64", StringComparison.Ordinal) ||
-                opcode.StartsWith("VCndmask", StringComparison.Ordinal) ||
-                opcode.Contains("Co", StringComparison.Ordinal) ||
-                opcode.Contains("Addc", StringComparison.Ordinal) ||
-                opcode.Contains("Subb", StringComparison.Ordinal) ||
-                opcode.Contains("DivFmas", StringComparison.Ordinal) ||
-                opcode.Contains("sad", StringComparison.OrdinalIgnoreCase))
-            {
-                return 2u;
-            }
-
-            return instruction.Encoding is Gen5ShaderEncoding.Sop1 or Gen5ShaderEncoding.Sop2 or Gen5ShaderEncoding.Sopc or
-                Gen5ShaderEncoding.Sopk or Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
-                Gen5ShaderEncoding.Vop3p or Gen5ShaderEncoding.Vopc
-                ? 1u
-                : 2u;
-        }
+        /// <summary>Whether the value the destination register held before is an operand too.</summary>
+        private static bool UpdatesOrReadsDestination(Gen5ShaderInstruction instruction) =>
+            instruction.Encoding == Gen5ShaderEncoding.Sopk
+                ? instruction.Opcode is not ("SMovkI32" or "SGetregB32" or "SCallB64")
+                : instruction.Opcode.StartsWith("SBitset", StringComparison.Ordinal);
 
         /// <summary>Whether the destinations are exactly <paramref name="width"/> consecutive scalar
         /// registers, the whole write the opcode makes, listed one by one.</summary>
@@ -826,7 +766,7 @@ public static partial class Gen5MslTranslator
             UInt128 writes = 0;
             foreach (var destination in instruction.Destinations)
             {
-                if (destination.Kind == Gen5OperandKind.ScalarRegister)
+                if (destination.Kind == Gen5OperandKind.ScalarRegister && !IsSopkCompare(instruction))
                 {
                     writes |= Bits(destination.Value, wide ? 2u : 1u);
                 }
@@ -837,7 +777,7 @@ public static partial class Gen5MslTranslator
                 writes |= Bits(scalarDestination, 2);
             }
 
-            if (WritesVccImplicitly(instruction))
+            if (Ir.Gen5SourceOperands.WritesVccUnnamed(instruction))
             {
                 writes |= Bits(VccLoRegister, 2);
             }
