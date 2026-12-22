@@ -231,6 +231,19 @@ public static class LiveSwitches
 
     public static readonly LiveSwitch IdleNapSpin = Add(Microseconds("SHARPEMU_IDLE_NAP_SPIN_US"));
 
+    // Scheduling of the threads a frame waits on (HostFrameThreads; FrameThreadPolicy order).
+    public static readonly LiveSwitch FrameThreadPolicy = Add(new LiveSwitch("SHARPEMU_FRAME_THREAD_POLICY", LiveOwner.Immediate,
+        "realtime|timeshare",
+        ParseFrameThreadPolicyEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_FRAME_THREAD_POLICY")),
+        // A thread that left its QoS class cannot return to it, so qos is a value at start only.
+        static text => text.ToLowerInvariant() switch
+        {
+            "realtime" => 1,
+            "timeshare" => 2,
+            _ => null,
+        },
+        static value => value switch { 1 => "realtime", 2 => "timeshare", _ => "qos" }));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 
@@ -272,6 +285,14 @@ public static class LiveSwitches
         "verify" => 2,
         "census" => 3,
         _ => throw new InvalidOperationException($"SHARPEMU_DRAW_REPEAT={value} is not 0, 1, verify or census."),
+    };
+
+    public static int ParseFrameThreadPolicyEnvironment(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "0" or "qos" => 0,
+        "1" or "realtime" => 1,
+        "timeshare" => 2,
+        _ => throw new InvalidOperationException($"SHARPEMU_FRAME_THREAD_POLICY={value} is not qos, realtime or timeshare."),
     };
 
     /// <summary>The start value of a switch in whole microseconds: 0 when unset, refused when not a value the switch takes.</summary>

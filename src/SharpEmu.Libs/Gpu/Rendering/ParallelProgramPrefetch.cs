@@ -322,7 +322,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         foreach (var shard in _shards)
         {
             shard.Thread = SharpEmu.HLE.Host.HostHelperThread.Start(count == 1 ? ThreadName : $"{ThreadName} {shard.Index}",
-                16 * 1024 * 1024, () => Run(shard));
+                16 * 1024 * 1024, () =>
+                {
+                    using var frameThread = SharpEmu.HLE.Host.HostFrameThreads.Enter(ThreadName);
+                    Run(shard);
+                });
         }
     }
 

@@ -521,6 +521,7 @@ internal static partial class MetalV2Presenter
             DsTrace.RegisterThread(2, 0, Thread.CurrentThread.Name ?? "MetalV2Worker", qosApplied ? 1 : 0);
         }
         _relay!.BindCurrentThread();
+        using var frameThread = SharpEmu.HLE.Host.HostFrameThreads.Enter("SharpEmu Metal v2 GPU worker");
         try
         {
             while (!Volatile.Read(ref _closeRequested) && !HostSessionControl.IsShutdownRequested)
