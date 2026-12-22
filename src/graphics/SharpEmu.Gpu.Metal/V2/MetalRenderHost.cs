@@ -2497,8 +2497,10 @@ internal sealed partial class MetalRenderHost :
             $"A read ahead of the stream would wait for the GPU: address=0x{address:X16} size=0x{size:X}.");
     }
 
-    // Lands every recorded write into the range: an image's writeback, or a store or copy.
-    private void WaitForGuestBytes(ulong address, ulong size)
+    // Lands every recorded write into the range: an image's writeback, or a store or copy. A read may stop at a write
+    // fence inside the submission. wholeSubmission waits it out: a store the CPU makes over the bytes next must also stay
+    // behind what a failed submission's completion writes again (MetalRenderHost.LabelReplay.cs).
+    private void WaitForGuestBytes(ulong address, ulong size, bool wholeSubmission = false)
     {
         _lastReadAddress = address;
         _lastReadSize = size;
@@ -2531,7 +2533,7 @@ internal sealed partial class MetalRenderHost :
 
             NoteObservedRead(address, size);
             NoteHostReadWait(address, size, image: false);
-            if (TryWaitForWriteFence(address, size, pending))
+            if (!wholeSubmission && TryWaitForWriteFence(address, size, pending))
             {
                 return;
             }

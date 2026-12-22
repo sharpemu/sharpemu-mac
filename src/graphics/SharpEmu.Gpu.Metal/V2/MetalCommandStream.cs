@@ -2500,6 +2500,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         _ = kind;
         // A completion-landed store owed over these bytes is older: it lands first, not over this write later.
         OrderAfterCompletionStores(address, (ulong)source.Length);
+        // So is a store or copy of these bytes still in a command buffer.
+        if (source.Length != 0 && _gpuWrites.MayCover(address, (ulong)source.Length) &&
+            PendingSerialHinted(address, (ulong)source.Length) != 0)
+        {
+            WaitForGuestBytes(address, (ulong)source.Length, wholeSubmission: true);
+        }
 
         SupersedeKernelCopyChecks(address, (ulong)source.Length);
         _cpOverlay.Forget(address, (ulong)source.Length);
@@ -2530,7 +2536,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         OrderAfterCompletionStores(address, size);
         if (_gpuWrites.MayCover(address, size) || _imageCache.MayOwn(address, size) || _imageCache.HasStaleHtile(address, size))
         {
-            WaitForGuestBytes(address, size);
+            WaitForGuestBytes(address, size, wholeSubmission: true);
         }
 
         SupersedeKernelCopyChecks(address, size);

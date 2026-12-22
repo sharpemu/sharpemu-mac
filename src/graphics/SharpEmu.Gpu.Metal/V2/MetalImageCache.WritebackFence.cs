@@ -314,12 +314,14 @@ internal sealed partial class MetalImageCache
     /// <summary>
     /// A guest store faulted in this range. When a recorded writeback still stores into its
     /// page, waits for that writeback's submission so the store lands after it, then drops the
-    /// watch. True when a fence covered the page (the store can be retried). Called without the
-    /// cache lock.
+    /// watch. True when a fence covered the page (the store can be retried). The completion thread
+    /// drops the watches of completed writebacks like any other and waits for none
+    /// (<see cref="LandsAheadOfFences"/>). Called without the cache lock.
     /// </summary>
     private bool WaitForFencedWritebacks(ulong address, ulong size)
     {
-        if (!MayOverlapFence(address, size) || LandsAheadOfFences()) return false;
+        if (!MayOverlapFence(address, size)) return false;
+        var landsAhead = LandsAheadOfFences();
         ulong pending = 0;
         MetalWritebackCause cause = default;
         var covered = false;
@@ -347,10 +349,10 @@ internal sealed partial class MetalImageCache
                 return false;
             }
 
-            if (pending == 0)
+            if (pending == 0 || landsAhead)
             {
                 ReleaseFencesOverLocked(address, size, completed);
-                return true;
+                return pending == 0;
             }
         }
 

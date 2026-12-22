@@ -966,9 +966,10 @@ internal sealed class MetalGpuWriteRanges
     /// <summary>
     /// A write fence with this value is encoded after every write recorded so far in
     /// <paramref name="serial"/>: each of its records without a fence takes this one. Labels and
-    /// unbounded writes keep waiting for the serial.
+    /// unbounded writes keep waiting for the serial, and so does a record over bytes a write the caller still
+    /// holds back stores into (<paramref name="held"/>): recorded, but encoded only after the fence.
     /// </summary>
-    public void StampFence(ulong serial, ulong fence)
+    public void StampFence(ulong serial, ulong fence, Func<ulong, ulong, bool>? held = null)
     {
         BeginMutation();
         try
@@ -976,7 +977,7 @@ internal sealed class MetalGpuWriteRanges
             for (var index = 0; index < _count; index++)
             {
                 ref var record = ref _records[index];
-                if (record.Serial == serial && record.Fence == 0)
+                if (record.Serial == serial && record.Fence == 0 && held?.Invoke(record.Start, record.End - record.Start) != true)
                 {
                     record.Fence = fence;
                 }

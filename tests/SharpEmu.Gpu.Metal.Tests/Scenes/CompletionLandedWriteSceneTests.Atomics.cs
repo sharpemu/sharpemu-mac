@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using Xunit;
 
@@ -103,7 +104,12 @@ public sealed partial class CompletionLandedWriteSceneTests
         using (var watchdog = new StuckWait(rig))
         {
             rig.Host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.AtomicAdd32, 1, word, Addend));
-            Assert.Equal(1, Volatile.Read(ref rig.Host.ImageCache.PendingCompletionStores));
+            if (hold)
+            {
+                // Unheld, the add may have landed by now; that row runs the race as it comes.
+                Assert.Equal(1, Volatile.Read(ref rig.Host.ImageCache.PendingCompletionStores));
+            }
+
             try
             {
                 rig.Enqueue(WordPacketOf(kind, word));
@@ -171,6 +177,115 @@ public sealed partial class CompletionLandedWriteSceneTests
 
         rig.Drain();
         Assert.Equal(expected, MemoryMarshal.Cast<byte, uint>(rig.Memory.ReadRaw(word, 4))[0]);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // Holds the GPU at an event from the next planted write fence on; the event is signalled when a worker wait has gone on
+    // for a while, or at the end.
+    private sealed class HeldBehindFence : IDisposable
+    {
+        private readonly SceneRig _rig;
+        private readonly nint _gate;
+        private readonly ManualResetEventSlim _stop = new();
+        private readonly Thread _release;
+
+        public HeldBehindFence(SceneRig rig)
+        {
+            _rig = rig;
+            var host = rig.Host;
+            // The open buffer goes on past the end of a submission, as with the next one queued behind it.
+            host.AssumeStreamBusy = true;
+            _gate = MetalNative.Send(((IMetalImageCacheOwner)host).Device, MetalNative.Selector("newSharedEvent"));
+            Assert.NotEqual(0, _gate);
+            host.WriteFencePlantedHook = buffer =>
+            {
+                Planted++;
+                MetalV2Native.SendEventValue(buffer, MetalNative.Selector("encodeWaitForEvent:value:"), _gate, 1);
+            };
+            _release = new Thread(() =>
+            {
+                _stop.Wait(400);
+                MetalNative.SendVoid(_gate, MetalNative.Selector("setSignaledValue:"), (nint)1);
+            }) { IsBackground = true };
+        }
+
+        public int Planted { get; private set; }
+
+        /// <summary>Ends the guest submission, which plants the fence, and starts the clock of the release.</summary>
+        public void EndSubmission()
+        {
+            ((ICommandStreamHost)_rig.Host).Flush();
+            Assert.Equal(1, Planted);
+            _release.Start();
+        }
+
+        public void Dispose()
+        {
+            _rig.Host.WriteFencePlantedHook = null;
+            _stop.Set();
+            MetalNative.SendVoid(_gate, MetalNative.Selector("setSignaledValue:"), (nint)1);
+            if (_release.IsAlive) _release.Join();
+            _rig.Drain();
+            MetalNative.SendVoid(_gate, MetalNative.Selector("release"));
+        }
+    }
+
+    /// <summary>
+    /// The copied write ends one submission and the packet is in the next, with a write fence planted between them. A copy
+    /// held to the commit is encoded behind the fence, so the fence reached does not say it landed: the packet read the
+    /// value from before the write, and the copy then landed over its store.
+    /// </summary>
+    [Theory]
+    [InlineData(WordPacket.AtomicAdd, 41u)]
+    [InlineData(WordPacket.SemaphoreSignal, 41u)]
+    [InlineData(WordPacket.SemaphoreWait, 39u)]
+    public void AFencePlantedAheadOfAHeldCopyDoesNotAnswerForIt(WordPacket kind, uint expected)
+    {
+        using var rig = CreateRig(gpuLabels: true);
+        if (rig is null) return;
+        var word = rig.Memory.Upload<uint>([10u, 0u, 0u, 0u]);
+        LeaveWorkUncommitted(rig);
+        using (var gpu = new HeldBehindFence(rig))
+        using (var watchdog = new StuckWait(rig))
+        {
+            rig.Host.RecordCommandProcessorWrite(word, BitConverter.GetBytes(40u), "WRITE_DATA");
+            Assert.True(rig.Host.DeferredLabelCopyCount != 0, "the write was not held to the commit");
+            gpu.EndSubmission();
+            rig.Enqueue(WordPacketOf(kind, word));
+            rig.RecordPending();
+            Assert.False(watchdog.Ended(), "the packet's wait did not end");
+        }
+
+        rig.Drain();
+        Assert.Equal(expected, MemoryMarshal.Cast<byte, uint>(rig.Memory.ReadRaw(word, 4))[0]);
+        Assert.Empty(rig.Fatals);
+    }
+
+    /// <summary>A store the stream makes as it parses (DUMP_CONST_RAM) lands over an older copied write, not under it.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AParsedStoreIsNotLostUnderAnOlderCopy(bool fenceBetween)
+    {
+        using var rig = CreateRig(gpuLabels: true);
+        if (rig is null) return;
+        var word = rig.Memory.Upload<uint>([10u, 0u, 0u, 0u]);
+        LeaveWorkUncommitted(rig);
+        using (var gpu = new HeldBehindFence(rig))
+        using (var watchdog = new StuckWait(rig))
+        {
+            rig.Host.RecordCommandProcessorWrite(word, BitConverter.GetBytes(40u), "WRITE_DATA");
+            if (fenceBetween)
+            {
+                gpu.EndSubmission();
+            }
+
+            Assert.True(rig.Host.TryWriteGuest(word, BitConverter.GetBytes(7u)));
+            Assert.False(watchdog.Ended(), "the store's wait did not end");
+        }
+
+        rig.Drain();
+        Assert.Equal(7u, MemoryMarshal.Cast<byte, uint>(rig.Memory.ReadRaw(word, 4))[0]);
         Assert.Empty(rig.Fatals);
     }
 
