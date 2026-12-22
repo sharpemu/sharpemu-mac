@@ -202,7 +202,7 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
             public ulong Base;
             public ulong Size;
             public uint DefaultProtect;
-            public Dictionary<ulong, uint>? PageProtects;
+            public PageProtectionRuns? PageProtects;
             public bool UsesMachAllocation;
             public OwnedAnonymousAllocation? ExclusiveOwner;
 
@@ -210,12 +210,7 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
 
             public uint ProtectAt(ulong pageAddress)
             {
-                if (PageProtects is not null && PageProtects.TryGetValue(pageAddress, out var overriden))
-                {
-                    return overriden;
-                }
-
-                return DefaultProtect;
+                return PageProtects is not null && PageProtects.TryFind(pageAddress, out _, out var overriden) ? overriden : DefaultProtect;
             }
         }
 
@@ -442,8 +437,6 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 {
                     // Win32 VirtualQuery reports a run of pages sharing the
                     // same protection, so stop the run where it changes.
-                    // Preserve the legacy sparse run query: huge guest apertures
-                    // must not scan every logical page when overrides are sparse.
                     if (region.ExclusiveOwner is { } uncertain && uncertain.IsUnknownAt(pageAddress)) return 0;
                     if (region.ExclusiveOwner is { } owner && !owner.IsMappedAt(pageAddress))
                     {
@@ -454,36 +447,31 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                         info.Protect = PAGE_NOACCESS;
                         return (nuint)sizeof(HostMemory.BasicInfo);
                     }
-                    var pageProtects = region.PageProtects;
                     uint protect;
                     ulong runEnd;
-                    if (pageProtects is null || pageProtects.Count == 0)
+                    if (region.PageProtects is not { } pageProtects)
                     {
                         protect = region.DefaultProtect;
                         runEnd = region.End;
                     }
-                    else if (pageProtects.TryGetValue(pageAddress, out protect))
+                    else if (pageProtects.TryFind(pageAddress, out runEnd, out protect))
                     {
-                        runEnd = pageAddress + PageSize;
-                        while (runEnd < region.End &&
-                            pageProtects.TryGetValue(runEnd, out var nextProtect) &&
-                            nextProtect == protect &&
-                            (region.ExclusiveOwner is null || region.ExclusiveOwner.IsMappedAt(runEnd) && !region.ExclusiveOwner.IsUnknownAt(runEnd)))
+                        // The few pages of an owned allocation can go away one by one.
+                        if (region.ExclusiveOwner is { } holder)
                         {
-                            runEnd += PageSize;
+                            var next = pageAddress + PageSize;
+                            while (next < runEnd && holder.IsMappedAt(next) && !holder.IsUnknownAt(next))
+                            {
+                                next += PageSize;
+                            }
+
+                            runEnd = next;
                         }
                     }
                     else
                     {
                         protect = region.DefaultProtect;
-                        runEnd = region.End;
-                        foreach (var overrideAddress in pageProtects.Keys)
-                        {
-                            if (overrideAddress > pageAddress && overrideAddress < runEnd)
-                            {
-                                runEnd = overrideAddress;
-                            }
-                        }
+                        runEnd = Math.Min(pageProtects.NextStart(pageAddress), region.End);
                     }
 
                     info.BaseAddress = pageAddress;
@@ -575,19 +563,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 return;
             }
 
-            region.PageProtects ??= new Dictionary<ulong, uint>();
-            var end = start + size;
-            for (var pageAddress = start; pageAddress < end; pageAddress += PageSize)
-            {
-                if (protect == region.DefaultProtect)
-                {
-                    region.PageProtects.Remove(pageAddress);
-                }
-                else
-                {
-                    region.PageProtects[pageAddress] = protect;
-                }
-            }
+            region.PageProtects ??= new PageProtectionRuns();
+            region.PageProtects.Set(start, start + size, protect == region.DefaultProtect ? null : protect);
         }
 
         private static int ToPosixProtect(uint win32Protect)
