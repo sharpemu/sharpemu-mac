@@ -3,6 +3,7 @@
 
 using System.Globalization;
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using Xunit;
 using Xunit.Abstractions;
@@ -118,6 +119,33 @@ public sealed class MetalGpuDryCommitTests(ITestOutputHelper output)
         Assert.Equal(0L, outcome.Commits);
         Assert.Equal(bar == "commands" ? 1L : 0L, outcome.RefusedCommands);
         Assert.Equal(bar == "split" ? 1L : 0L, outcome.RefusedSplit);
+    }
+
+    [Fact]
+    public void ItIsOnUnlessTurnedOffAndFollowsTheLiveSwitch()
+    {
+        var live = LiveSwitches.CommitWhenGpuDry;
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(live.Name)))
+        {
+            Assert.Equal(1, live.Initial);
+        }
+
+        if (!RequireDevice()) return;
+        var previous = live.Value;
+        try
+        {
+            live.SetNow(1);
+            using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+            Assert.True(rig.Host.CommitWhenGpuDry);
+            live.SetNow(0);
+            Assert.False(rig.Host.CommitWhenGpuDry);
+            live.SetNow(1);
+            Assert.True(rig.Host.CommitWhenGpuDry);
+        }
+        finally
+        {
+            live.SetNow(previous);
+        }
     }
 
     private sealed record Outcome(

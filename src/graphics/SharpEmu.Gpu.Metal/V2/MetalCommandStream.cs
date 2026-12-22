@@ -817,7 +817,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     /// <summary>Whether the worker commits the open buffer for a GPU that has run dry.</summary>
-    internal bool CommitWhenGpuDry { get; set; } = MetalV2Diagnostics.CommitWhenGpuDry;
+    internal bool CommitWhenGpuDry { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.CommitWhenGpuDry.Value != 0;
 
     internal long GpuDryMinCommands { get; set; } = MetalV2Diagnostics.GpuDryMinCommands;
 
