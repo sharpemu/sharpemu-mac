@@ -224,6 +224,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             {
                 Kind.Deferred => item.Work?.GetType().Name ?? "deferred",
                 Kind.Write => "write",
+                Kind.SlicePrologue => $"slice prologue queue={item.SliceQueue}",
                 _ => $"call {item.Action?.Method.DeclaringType?.Name}.{item.Action?.Method.Name}",
             }
             : "none";
@@ -265,6 +266,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             Kind.Deferred => item.Work?.GetType().Name ?? "deferred",
             Kind.Write => "write",
+            Kind.SlicePrologue => "slice_prologue",
             _ => (item.Sync ? "run:" : item.RangeSize != 0 ? "range:" : item.Ungated ? "ordering:" : "post:") + (item.Action?.Method.Name ?? "?"),
         };
         lock (_itemSites)
@@ -1144,8 +1146,13 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     // What the stall watchdog counts as the GPU side getting on (GuestGpuProgress): the guest's draws, dispatches, writes,
     // copies and labels. A plain call is not one: a stream blocked on a label that never comes posts them for ever (the
-    // commit before each wait, the submission it re-enters every retry interval).
-    private static bool IsGuestWork(Item item) => item.Kind != Kind.Call || item.RangeSize != 0;
+    // commit before each wait, the submission it re-enters every retry interval), each with its slice's prologue in front.
+    private static bool IsGuestWork(Item item) => item.Kind switch
+    {
+        Kind.Call => item.RangeSize != 0,
+        Kind.SlicePrologue => false,
+        _ => true,
+    };
 
     private void Execute(Item item)
     {

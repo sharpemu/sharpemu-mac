@@ -1759,21 +1759,21 @@ public sealed class CommandStreamQueue
         }
     }
 
-    // SHARPEMU_CP_YIELD_WAKES_OLDER=0 retries every blocked head at a release's first yield, as before. Otherwise only
-    // the heads the release yields to: the older compute heads. The rest re-read their waits on the wakes that concern
-    // them (completions, labels, publications, the watch poll and the retry interval), as they would had no release
-    // yielded; waking them here only ran a slice each that found its wait unmet and parked again.
+    // SHARPEMU_CP_YIELD_WAKES_OLDER=0 retries every blocked head at a release's first yield, as before. Otherwise a head
+    // the release does not yield to (graphics, a younger compute head) stays parked if its wait is one the busy poll
+    // re-reads (RecheckWatchedWhileBusyLocked); waking it here only ran a slice that found the wait unmet and parked
+    // again. Any other wait has no poll behind it and is retried as before.
     internal static readonly bool DefaultYieldWakesOlderOnly =
         Environment.GetEnvironmentVariable("SHARPEMU_CP_YIELD_WAKES_OLDER") != "0";
 
     internal bool YieldWakesOlderOnly { get; set; } = DefaultYieldWakesOlderOnly;
 
-    /// <summary>Blocked heads a yielding release retried, and those it left blocked (younger, or the graphics queue).</summary>
+    /// <summary>Blocked heads a yielding release retried, and those it left to the busy poll.</summary>
     public ulong YieldRetries { get; private set; }
 
     public ulong YieldRetriesSkipped { get; private set; }
 
-    // Caller holds the gate. RetryBlocked for the older compute heads only (YieldToOlderWork).
+    // Caller holds the gate. RetryBlocked without the heads the busy poll covers (YieldToOlderWork).
     private void RetryOlderBlockedLocked(int queueId, ulong admissionOrdinal)
     {
         // A wake like any other: a slice running now has not parked yet and stays runnable (WakesRacedWithSlice).
@@ -1786,7 +1786,7 @@ public sealed class CommandStreamQueue
                 continue;
             }
 
-            if (other != 0 && head.Value.AdmissionOrdinal < admissionOrdinal)
+            if ((other != 0 && head.Value.AdmissionOrdinal < admissionOrdinal) || !head.Value.Wait.Watched || WatchIntervalMilliseconds == 0)
             {
                 head.Value.Blocked = false;
                 YieldRetries++;

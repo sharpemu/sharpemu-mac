@@ -1271,8 +1271,11 @@ public static class Gen5ManualInterpolation
             if (written != 0xFu && count == 1 && maybe == 0)
             {
                 // An accumulating op (V_FMAC_F16, V_MAC_F16) also reads the bytes it writes: a vertex value there
-                // reaches the result, which the byte bookkeeping below would treat as a fresh value.
-                if (Precise && AccumulatesIntoDestination(instruction) && ReadVector(state, (uint)start).DependentIn(written))
+                // reaches the result, which the byte bookkeeping below would treat as a fresh value. Under SDWA the
+                // written bytes are the destination select's, not the operation's width: V_MAC_F32 into WORD_1 still
+                // reads all 32 bits.
+                var accumulated = instruction.Control is Gen5SdwaControl ? 0xFu : written;
+                if (Precise && AccumulatesIntoDestination(instruction) && ReadVector(state, (uint)start).DependentIn(accumulated))
                 {
                     throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X} accumulates into a vertex value");
                 }

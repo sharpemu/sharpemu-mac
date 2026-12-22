@@ -226,6 +226,20 @@ public sealed class Gen5ManualInterpolationTests
             out reason));
     }
 
+    // v_mac_f32 v11, 1.0, v40 dst_sel:WORD_1 dst_unused:PRESERVE reads all of v11, whose low half is still P1.
+    [Theory]
+    [InlineData("VMacF32")]
+    [InlineData("VFmacF32")]
+    public void AnSdwaAccumulateReadsTheWholeRegister(string opcode)
+    {
+        var mac = new Gen5ShaderInstruction(0x34, Gen5ShaderEncoding.Vop2, opcode, [0], [Inline(242), V(40)], [V(11)],
+            new Gen5SdwaControl(5, 2, 6, 6, false, false, 0, 0, 0, false, null));
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20), SdwaByteWrite(0x30, 11, 5), mac, SdwaShift(0x38, 21, 11, 5), Export(21), Export(20)],
+            out var reason);
+        Assert.True(plan is null, $"plan found, reason={reason}");
+    }
+
     [Theory]
     [InlineData(0x24u, "BufferLoadShortD16")]
     [InlineData(0x25u, "BufferLoadShortD16Hi")]
