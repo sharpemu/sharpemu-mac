@@ -188,6 +188,10 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_EXEC_RUNS=0 guards each write again.</summary>
     public bool ExecRuns { get; init; } = true;
 
+    /// <summary>Tests only: every EXEC run fails the check of its text. No instruction a run holds does, and what
+    /// follows a refusal has to work all the same.</summary>
+    internal bool RefuseExecRuns { get; init; }
+
     /// <summary>EXEC guard elision follows a saved full EXEC that the guest parks in a VGPR
     /// lane (V_WRITELANE_B32) and reloads (V_READLANE_B32) before restoring it, so the code
     /// after such an if counts as running with every lane set again
@@ -229,6 +233,12 @@ public sealed record Gen5MslCodegenOptions(
     /// reads its address registers in its own lane only (Gen5LaneObservationAnalysis.NestedMasks).
     /// SHARPEMU_MSL_UNOBSERVED_NESTED=0 keeps the previous analysis.</summary>
     public bool NestedMaskUnobservedWrites { get; init; } = true;
+
+    /// <summary>The lane-exact unobserved writes use exact register sets for image, buffer and DPP instructions,
+    /// know which saved masks EXEC covers and follow a mask through mask operations, and the results of loads,
+    /// samples and DPP operations drop their guard as well, not only those of lane-local ALU writes
+    /// (Gen5LaneObservationAnalysis exactLanes). SHARPEMU_MSL_UNOBSERVED_EXACT=0 keeps the previous analysis.</summary>
+    public bool ExactLaneUnobservedWrites { get; init; } = true;
 
     /// <summary>The unobserved-write elision for every stage but multi-wave mesh shaders.
     /// The analysis follows lanes, not simdgroups: a value an inactive lane never reads
@@ -363,6 +373,22 @@ public sealed record Gen5MslCodegenOptions(
     /// structured loop of an invocation against one shared counter again.</summary>
     public bool PerLoopStepCounters { get; init; } = true;
 
+    /// <summary>The per-dword path of a multi-dword device-address access whose span did not resolve whole (it
+    /// crosses a 16 KB page or is unmapped; <see cref="DeviceAddressSpans"/>) calls out-of-line copies of the dword load
+    /// and store (sharpemu_load_device_dword_fallback, Gen5MslTranslator.Resources.cs) instead of inlining the page-table
+    /// walk once per dword: a 16-byte load inlined it four times beside its span. The span's own resolve stays inline,
+    /// so the common path is unchanged; words, fault feedback and the range cache are the same functions'.
+    /// SHARPEMU_MSL_DEVICE_FALLBACK_CALLS=0 inlines every dword's walk again.</summary>
+    public bool DeviceFallbackCalls { get; init; } = true;
+
+    /// <summary>A program that reads through one scalar base address many times (GLOBAL_LOAD_DWORDxN with SADDR), and
+    /// loads that base from memory or gets it as user data, walks the page table once, where the base is written, and
+    /// indexes the host range behind it at each load after one compare (Gen5MslTranslator.AddressRegions.cs). A load
+    /// outside the range takes the walk in an out-of-line call; words and faults are the same. A range that reports its
+    /// lookups may report more of them.
+    /// SHARPEMU_MSL_ADDRESS_REGIONS=0 walks the table for every load again.</summary>
+    public bool AddressRegions { get; init; } = true;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -402,6 +428,7 @@ public sealed record Gen5MslCodegenOptions(
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
+        ExactLaneUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_EXACT") != "0",
         GeometryOutputCapacity = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GEOMETRY_CAPACITY") == "1",
         PackedFormatLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACKED_FORMAT_LOADS") != "0",
         FormatLoadComponentBounds = Environment.GetEnvironmentVariable("SHARPEMU_METAL_FORMAT_LOAD_COMPONENT_BOUNDS") != "0",
@@ -418,6 +445,8 @@ public sealed record Gen5MslCodegenOptions(
         BranchlessDwordLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRANCHLESS_LOADS") != "0",
         StaticScratchSlots = Environment.GetEnvironmentVariable("SHARPEMU_MSL_STATIC_SCRATCH") != "0",
         MeshExitJoin = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_EXIT_JOIN") == "1",
+        DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
+        AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",
         MultiWaveCompute64 = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64") != "0",
         MultiWaveComputeByNeed = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64_BY_NEED") != "0",

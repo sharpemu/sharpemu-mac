@@ -19,7 +19,7 @@ internal readonly record struct DrawCall(string Name, RecordedOperation Operatio
 // host's tessellator, whatever the guest primitive type (RenderExecutor.Tessellation.cs).
 internal readonly record struct DrawEmission(bool Indexed, int VertexOffset, uint FirstVertex, uint FirstInstance,
     ulong IndirectArgumentsAddress = 0, uint IndirectIndexLimit = uint.MaxValue, uint TriangleListIndices = 0,
-    uint PatchControlPoints = 0);
+    uint PatchControlPoints = 0, uint FirstIndex = 0);
 
 internal readonly record struct IndexSource(bool Enabled, ulong Address, byte[]? HostData, ulong Size, GpuIndexType Type);
 
@@ -126,6 +126,8 @@ internal sealed class ResolvedDraw
     public DynamicDrawState Dynamic;
     public bool WritesMemory;
     public bool WritesGuestMemory;
+    // Another draw under the same registers may be a metadata clear quad, by its count and positions alone.
+    public bool MayBeMetadataClear;
     public GpuPipelineStage WriteStages;
     public bool SetBindDebug;
     public bool SetAutoDebug;
@@ -180,6 +182,7 @@ internal sealed class ResolvedDraw
         Dynamic = source.Dynamic;
         WritesMemory = source.WritesMemory;
         WritesGuestMemory = source.WritesGuestMemory;
+        MayBeMetadataClear = source.MayBeMetadataClear;
         WriteStages = source.WriteStages;
         SetBindDebug = source.SetBindDebug;
         SetAutoDebug = source.SetAutoDebug;
@@ -233,6 +236,7 @@ internal sealed class ResolvedDraw
         Dynamic = default;
         WritesMemory = false;
         WritesGuestMemory = false;
+        MayBeMetadataClear = false;
         WriteStages = default;
         SetBindDebug = false;
         SetAutoDebug = false;

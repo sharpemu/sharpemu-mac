@@ -111,6 +111,35 @@ public sealed partial class MetalImageTransferTests
         output.WriteLine($"{sourceTile}/{sourceBytes} -> {targetTile}/{targetBytes}, {width}x{target.Extent.Height}: {guest.Length} bytes exact, no staging");
     }
 
+    // The dense alias copy opens its compute encoder through the context, so the host makes it
+    // wait on the encoder fence; it has to end it through the context too, or the fence is never
+    // updated and the next encoder of the command buffer can start while the alias still writes.
+    [Fact]
+    public void ADenseAliasCopyEndsItsComputeEncoderThroughTheContext()
+    {
+        if (!RequireDevice()) return;
+        using var harness = new MetalTransferHarness(Device.Value);
+        var source = AliasDescription(GuestTileMode.RenderTarget, 512, 512, 8);
+        var target = AliasDescription(GuestTileMode.Standard64KB, 512, 512, 8);
+        target.PixelFormat = GpuFormat.R32G32Uint;
+        var guest = BuildGuest(source, 131);
+        var sourceTexture = harness.Texture(harness.Transfer.ShapeFor(source));
+        var targetTexture = harness.Texture(harness.Transfer.ShapeFor(target));
+        harness.Begin();
+        Assert.True(harness.Transfer.EncodeGuestToTexture(harness, source, SubresourceRange.First,
+            new MetalGuestRange(harness.Buffer(guest), 0, source.Data.Size, 0), default, sourceTexture, 0, source.Data.Size));
+        harness.Submit();
+        var started = harness.EncodersStarted;
+        var ended = harness.EncodersEnded;
+        harness.Begin();
+        Assert.True(harness.Transfer.TryEncodeFusedAlias(harness, source, sourceTexture,
+            target, targetTexture, out var refusal), refusal);
+        harness.Submit();
+        Assert.Equal(1, harness.EncodersStarted - started);
+        Assert.Equal(1, harness.EncodersEnded - ended);
+        Assert.Equal(guest, WriteBack(harness, target, targetTexture));
+    }
+
     [Fact]
     public void AFusedColorArrayAliasPreservesEverySlice()
     {

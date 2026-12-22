@@ -209,16 +209,20 @@ public sealed class CommandMemoryOperation
                 else host.CopyBuffer(Address, SourceAddress, ByteCount, DestinationIsGds, SourceIsGds);
                 break;
             case OperationKind.Atomic:
-                if (!atomic.TryApply(host.TryReadGuestOperand, host.Memory, out var prior, out _, out var compared))
+                // Outside the word's gate: what this waits for may need the gate to land.
+                if (atomic.IsSupported) host.SettleGuestBytes(Address, ByteCount);
+                if (!atomic.TryApply(host.TryReadSettledGuest, host.Memory, out var prior, out _, out var compared))
                     throw host.Fatal($"The atomic address cannot be accessed: address=0x{Address:X16} size={ByteCount}.");
                 PriorValue = prior; ComparePassed = compared;
                 break;
             case OperationKind.SemaphoreSignal:
-                if (!semaphore.IsSupported || !MemorySemaphorePacket.TrySignal(host.TryReadGuestOperand, host.Memory, Address, semaphore.WriteSignal, out _))
+                if (semaphore.IsAligned) host.SettleGuestBytes(Address, ByteCount);
+                if (!semaphore.IsSupported || !MemorySemaphorePacket.TrySignal(host.TryReadSettledGuest, host.Memory, Address, semaphore.WriteSignal, out _))
                     throw host.Fatal($"The semaphore cannot be signaled: address=0x{Address:X16}.");
                 break;
             case OperationKind.SemaphoreConsume:
-                if (!semaphore.IsSupported || !MemorySemaphorePacket.TryConsume(host.TryReadGuestOperand, host.Memory, Address, out var previous))
+                if (semaphore.IsAligned) host.SettleGuestBytes(Address, ByteCount);
+                if (!semaphore.IsSupported || !MemorySemaphorePacket.TryConsume(host.TryReadSettledGuest, host.Memory, Address, out var previous))
                     throw host.Fatal($"The semaphore cannot be read: address=0x{Address:X16}.");
                 PriorValue = previous;
                 break;

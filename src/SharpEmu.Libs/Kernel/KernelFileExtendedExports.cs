@@ -127,6 +127,7 @@ public static partial class KernelMemoryCompatExports
             int read;
             try
             {
+                using var origin = SharpEmu.HLE.GpuMemory.GuestWriteOrigin.Enter(SharpEmu.HLE.GpuMemory.GuestWriteKind.FileRead);
                 if (!ctx.Memory.TryFillInPlace(bufferAddress, requested, (Stream: stream, Offset: offset),
                         static (state, destination) => ReadOpenFileAt(state.Stream, destination, state.Offset), out read))
                 {

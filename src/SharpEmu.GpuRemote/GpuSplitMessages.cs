@@ -158,6 +158,9 @@ public enum GpuSplitQuery : uint
 
     /// <summary>A = 1 when the device builds mesh pipelines.</summary>
     MeshPipelines = 3,
+
+    /// <summary>B writes what its command stream, worker and compiles are doing to the log; A = 1 when it did.</summary>
+    StallReport = 4,
 }
 
 /// <summary>The texts B asks A for (<see cref="GpuRemoteReverseOpcode.QueryString"/>).</summary>
@@ -286,7 +289,12 @@ public struct SubmitCommandStreamMessage
     /// this one: the whole buffer, or zero when no copy was sent (B then walks guest memory).
     /// </summary>
     public uint CopiedBytes;
-    public uint Reserved;
+
+    /// <summary>
+    /// The low 32 bits of A's monotonic clock in nanoseconds when it wrote the record, only with
+    /// <c>SHARPEMU_TRANSPORT_STATS=1</c> (zero otherwise): B's ring latency (<see cref="TransportStats"/>).
+    /// </summary>
+    public uint SentClockLow;
 }
 
 /// <summary>One piece of a submission's root buffer, copied at submit; the piece's bytes follow.</summary>
@@ -774,7 +782,13 @@ public struct FaultRequest
 public struct HandledResponse
 {
     public uint Handled;
-    public uint Reserved;
+
+    /// <summary>
+    /// A managed write whose wait for the GPU ended at the call's bound, before what it waited for: it must not land
+    /// yet, and the guest makes the call again. A guest store needs no such answer: its page is still watched, so the
+    /// store it retries faults again.
+    /// </summary>
+    public uint Again;
 
     /// <summary>
     /// A fault no store handled: the GPU process's write-restoration version of the page (its watch
@@ -790,6 +804,10 @@ public struct CpuWriteRequest
     public ulong Barrier;
     public ulong Address;
     public ulong Size;
+
+    // Diagnostics: the writer's GuestWriteKind and managed thread id in the guest process.
+    public uint Origin;
+    public uint ThreadId;
 }
 
 [StructLayout(LayoutKind.Sequential)]

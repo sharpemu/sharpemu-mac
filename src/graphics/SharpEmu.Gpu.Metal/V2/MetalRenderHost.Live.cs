@@ -1,0 +1,51 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.HLE.Diagnostics;
+
+namespace SharpEmu.Gpu.Metal.V2;
+
+/// <summary>
+/// Live switches the render host owns (LiveSwitches; docs/macos/configuration.md, "Live switches, in-run A/B and the delay probe"). Each
+/// is a plain property the hot path reads as before (one load); a live change is committed on the worker at its frame
+/// boundary (MetalCommandStream's flip, LiveAb.WorkerFrame), after the frame's command buffer went out and before the
+/// next item, so no encoder, pass or command buffer straddles two values:
+/// <list type="bullet">
+/// <item>SHARPEMU_METAL_V2_ENCODER_BARRIER: how the next encoders are ordered. Every encoder of the new command buffer
+/// takes the new mode; a fence wait with no update before it in the buffer orders nothing, as for the first buffer.</item>
+/// </list>
+/// The host also hands the live controller its cumulative counters for the per-window line (draws, worker idle, GPU
+/// busy), read on the worker at each of its frames; they cost nothing unless a schedule or command file is set.
+/// </summary>
+internal sealed partial class MetalRenderHost
+{
+    private readonly long[] _delayReport = DiagDelay.NewReport();
+    private long _liveDraws;
+    // Draws the performance overlay took out of the counter (ReadAndResetPerfCounters), on its thread.
+    private long _liveDrawsReadElsewhere;
+    private long _liveIdleTicks;
+    private double _liveGpuMs;
+
+    private void InitializeLive()
+    {
+        LiveSwitches.EncoderBarrier.Subscribe(this, static (host, value) => host.EncoderOrdering = (EncoderOrderingMode)value);
+        if (LiveAb.Enabled)
+        {
+            var self = new WeakReference<MetalRenderHost>(this);
+            LiveAb.HostCounters = () => self.TryGetTarget(out var host) ? host.LiveCounters() : default;
+        }
+    }
+
+    // ReportCounters took these out of the periodic counters; the live totals keep them.
+    private void NoteLiveCounters(long draws, long idleTicks, double gpuBusyMs)
+    {
+        _liveDraws += draws;
+        _liveIdleTicks += idleTicks;
+        _liveGpuMs += gpuBusyMs;
+    }
+
+    // On the worker, as ReportCounters: the totals since the start, the periodic counters not yet taken included.
+    internal (long Draws, long IdleTicks, double GpuMs) LiveCounters() =>
+        (_liveDraws + Interlocked.Read(ref _liveDrawsReadElsewhere) + Interlocked.Read(ref _drawCount),
+            _liveIdleTicks + Interlocked.Read(ref _idleTicks), _liveGpuMs + _gpuBusySeconds * 1000.0);
+}

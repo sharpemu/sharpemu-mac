@@ -64,6 +64,9 @@ internal sealed class HeadlessCommandStreamBackend : IGuestGpuBackend
 
     public void HideSplashScreen() => _host.Value.HideSplashScreen();
 
+    // Asking the host backend would create it.
+    public bool ReportStall() => !_host.IsValueCreated || _host.Value.ReportStall();
+
     public void Submit(byte[] bgraFrame, uint width, uint height) => _host.Value.Submit(bgraFrame, width, height);
 
     public void SubmitGuestDraw(GuestDrawKind drawKind, uint width, uint height) =>

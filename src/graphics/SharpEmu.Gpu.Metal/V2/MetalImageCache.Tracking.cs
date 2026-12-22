@@ -376,8 +376,10 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        // A writeback still in flight over the page lands first; the store waits for it.
-        var fenced = Volatile.Read(ref _fencedWritebackCount) != 0 && WaitForFencedWritebacks(address, size);
+        // A writeback still in flight over the page lands first; the store waits for it. Not a write that is in
+        // memory already (publish false): waiting could not put it over the writeback any more, and the thread that
+        // reports it is often the one that reads the guest's records, whose stop would never be read behind the wait.
+        var fenced = publish && Volatile.Read(ref _fencedWritebackCount) != 0 && WaitForFencedWritebacks(address, size);
 
         // A cached staged copy over the page is stale from here; the store may land once its watch is gone.
         var stagedHit = StagedRanges?.OnCpuWrite(address, size) ?? false;
@@ -390,6 +392,7 @@ internal sealed partial class MetalImageCache
         }
 
         CountLockedCpuWrite(mayOwn);
+        var told = !publish && IsToldStoreLanding(address, size);
         StoreFallback? fallback = null;
         bool hit;
         using (_lock.Hold())
@@ -407,7 +410,7 @@ internal sealed partial class MetalImageCache
             }
 
             var metadataHit = OnMetadataCpuWriteLocked(address, size);
-            var imageHit = mayOwn && InvalidateAliases(address, size);
+            var imageHit = mayOwn && !told && InvalidateAliases(address, size);
             CountOwnerCpuWriteOutcome(mayOwn, imageHit);
             hit = imageHit | metadataHit;
         }
@@ -470,11 +473,13 @@ internal sealed partial class MetalImageCache
 
         CountLockedCpuWrite(mayOwn);
         var backed = mayOwn && _guestMemory.IsBacked(address, size);
+        // A store the cache was told of at its packet has nothing left to publish or to mark (LandToldStore).
+        var told = IsToldStoreLanding(address, size);
         StoreFallback? fallback = null;
         bool hit;
         using (_lock.Hold())
         {
-            if (mayOwn || planes)
+            if ((mayOwn || planes) && !told)
             {
                 // The write has not landed yet: the GPU's bytes go under it first, for the
                 // images it invalidates (every one on its pages, unless it is backed), and for a
@@ -488,7 +493,7 @@ internal sealed partial class MetalImageCache
             }
 
             var metadataHit = OnMetadataCpuWriteLocked(address, size);
-            var imageHit = mayOwn && InvalidatePreciseWrite(address, size, backed);
+            var imageHit = mayOwn && !told && InvalidatePreciseWrite(address, size, backed);
             CountOwnerCpuWriteOutcome(mayOwn, imageHit);
             hit = imageHit | metadataHit;
         }
@@ -543,11 +548,11 @@ internal sealed partial class MetalImageCache
     }
 
     /// <summary>
-    /// A command-processor store the CPU made when its submission completed, whose images were already told of it when
-    /// it was recorded (<see cref="InvalidateMemoryFromGpu"/>): staged copies and HTile words over the bytes are dropped
+    /// A store the CPU made when its submission completed, whose images were already told of it when it was recorded
+    /// (<see cref="PublishUnderCompletionStore"/>, or as a GPU-copied store for a replay): staged copies and HTile words over the bytes are dropped
     /// and stencil planes under them go stale, as for any host store, but no image is refreshed from guest memory again.
-    /// The record-time note left each image as a GPU-copied store does (the written bytes dirty, the texture's other
-    /// bytes kept), and a refresh now would drop what the GPU rendered into the rest of it and never published. No upload
+    /// The record-time note left the written bytes dirty in each image, and a refresh of the whole image now would drop
+    /// what the GPU rendered into the rest of it since and never published. No upload
     /// read the bytes before the store landed: every reader is ordered after it (MetalRenderHost.NoteUploadOverCompletionStores
     /// counts one that was not).
     /// </summary>

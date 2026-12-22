@@ -577,6 +577,9 @@ internal sealed class MetalCompletionQueue : IDisposable
     // Zero outside a teardown; otherwise the timestamp past which every wait returns.
     private long _teardownDeadline;
 
+    /// <summary>The completion worker is stopping: no wait for a serial blocks any more.</summary>
+    public bool IsStopping => _stopping;
+
     /// <summary>
     /// True when a wait has to return before the GPU got there: the presenter cancelled the
     /// waits to make the worker notice the stop, or the worker's teardown ran out of time.
@@ -649,6 +652,9 @@ internal sealed class MetalCompletionQueue : IDisposable
             return (reached, raw);
         }
     }
+
+    /// <summary>Whether the calling thread is this queue's, which runs the completion work.</summary>
+    public bool IsCompletionThread => _thread.IsCurrentThread;
 
     /// <summary>
     /// True on the completion thread while it runs the work of a serial the event has not passed: a failed submission

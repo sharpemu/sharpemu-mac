@@ -41,6 +41,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         Deferred,
         Call,
         Write,
+        // A slice's prologue (BeginSlice), posted in front of the slice's first item.
+        SlicePrologue,
     }
 
     private sealed class Item
@@ -77,6 +79,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         // What kind of item this is, for the draws its gate holds (ParallelProgramPrefetch.NoteGateItem).
         public ParallelProgramPrefetch.GateItemKind GateKind;
         public bool Sync;
+        // A SlicePrologue's queue (its submission id is in Address).
+        public int SliceQueue;
         // The item's place in the queue among the indexed ones (DeferredCommandThread.PageIndex).
         public long PostOrder;
         public volatile bool Done;
@@ -97,6 +101,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     private int _producerThreadId;
     private int _started;
+    // The item the consumer runs, for a stall report (DescribeState). Written by the consumer alone; an item is recycled
+    // after it ran, so a report may name the next one.
+    private Item? _executing;
     private readonly object _lock = new();
     private List<Item> _incoming = new();
     private List<Item> _draining = new();
@@ -200,6 +207,31 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     /// </summary>
     public bool Producing => _producerState is ProducerBusy or ProducerSpaceWait or ProducerRunWait;
 
+    /// <summary>For a stall report, from any thread and without a lock: what the stream and its consumer are doing.</summary>
+    public string DescribeState()
+    {
+        var stream = _producerState switch
+        {
+            ProducerBusy => "interpreting",
+            ProducerIdleState => "idle",
+            ProducerBlockedState => "blocked",
+            ProducerSpaceWait => "waiting for queue room",
+            ProducerRunWait => "waiting for a call to the worker",
+            var other => $"state {other}",
+        };
+        var executing = _executing is { } item
+            ? item.Kind switch
+            {
+                Kind.Deferred => item.Work?.GetType().Name ?? "deferred",
+                Kind.Write => "write",
+                Kind.SlicePrologue => $"slice prologue queue={item.SliceQueue}",
+                _ => $"call {item.Action?.Method.DeclaringType?.Name}.{item.Action?.Method.Name}",
+            }
+            : "none";
+        return $"stream=[{stream}] queued_items={Volatile.Read(ref _outstanding)} executing=[{executing}]" +
+            (_failure is { } failure ? $" failed=[{failure.GetType().Name}: {failure.Message}]" : string.Empty);
+    }
+
     /// <summary>Every queue waits on a label (the GPU's work, if any, is what the stream waits for).</summary>
     public bool Blocked => _producerState == ProducerBlockedState;
 
@@ -234,6 +266,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             Kind.Deferred => item.Work?.GetType().Name ?? "deferred",
             Kind.Write => "write",
+            Kind.SlicePrologue => "slice_prologue",
             _ => (item.Sync ? "run:" : item.RangeSize != 0 ? "range:" : item.Ungated ? "ordering:" : "post:") + (item.Action?.Method.Name ?? "?"),
         };
         lock (_itemSites)
@@ -260,11 +293,64 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     public bool HasWork => Volatile.Read(ref _outstanding) != 0 || _failure is not null;
 
-    // Read by the render loop before it waits, so a queued item wakes it.
+    // Read by the render loop before it waits, so a queued item wakes it. ParkConsumer sets it with the fence a park
+    // needs; a consumer that sets it by hand must order its own check after the store.
     public bool ConsumerIdle
     {
         set => _consumerIdle = value;
     }
+
+    // ---- the consumer's park ----
+    //
+    // The consumer announces it is about to sleep (_consumerIdle), then checks for work; the producer counts its item,
+    // then reads the flag and wakes it (Enqueue). That is a store-then-load on each side, which only a full fence
+    // orders: without one the consumer's check can be satisfied before its flag is visible, the producer reads the flag
+    // as clear and skips the wake, and the consumer sleeps through a queued item until its timeout (100 ms for the GPU
+    // worker). The producer's fence is the Interlocked increment of _outstanding; this is the consumer's.
+
+    private long _parks;
+    private long _parkTimeoutsWithWork;
+
+    /// <summary>
+    /// Parks the consumer until an item is queued, <paramref name="wake"/> is set by someone else, or the timeout.
+    /// Returns whether work was there (or the wake came) before the timeout.
+    /// </summary>
+    public bool ParkConsumer(WaitHandle wake, int milliseconds)
+    {
+        Interlocked.Increment(ref _parks);
+        _consumerIdle = true;
+        // The store above must be visible before the load in HasWork (see above).
+        Interlocked.MemoryBarrier();
+        try
+        {
+            if (HasWork)
+            {
+                return true;
+            }
+
+            if (wake.WaitOne(milliseconds))
+            {
+                return true;
+            }
+
+            // A timeout with an item queued is a wake that was lost (or one that came at the deadline): counted, so a
+            // run shows whether it happens.
+            if (HasWork)
+            {
+                Interlocked.Increment(ref _parkTimeoutsWithWork);
+            }
+
+            return false;
+        }
+        finally
+        {
+            _consumerIdle = false;
+        }
+    }
+
+    /// <summary>Parks, and timeouts that found an item queued, since the last take.</summary>
+    public (long Parks, long TimeoutsWithWork) TakeParkCounters() =>
+        (Interlocked.Exchange(ref _parks, 0), Interlocked.Exchange(ref _parkTimeoutsWithWork, 0));
 
     public bool IsAlive => _helperThread is { } helper ? !helper.Join(TimeSpan.Zero) : _thread.IsAlive;
 
@@ -849,6 +935,12 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     private void Enqueue(Item item)
     {
         ThrowIfFailed();
+        if (_slicePrologueOwed && IsProducerThread)
+        {
+            EnqueueSlicePrologue();
+        }
+
+        _postSequence++;
         if (!item.IsDraw && !item.Ungated)
         {
             item.JobsBefore = (_prefetch?.Submitted ?? 0) - (item.OwnsLastJob ? 1 : 0);
@@ -920,7 +1012,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     {
         // The frame waits for the render thread to catch up, as it waits for a pipeline compile (upstream's
         // Vulkan CommandThread.WaitForSpace scope): a scene that creates and uploads thousands of images keeps it.
-        using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
+        using var stall = SharpEmu.HLE.HostCompileStall.Shared.BeginWorkerWait();
         lock (_lock)
         {
             // The flag is set before the check: the render thread reads it after it changes what is checked.
@@ -1006,7 +1098,14 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             var item = _draining[_drainIndex];
             _draining[_drainIndex++] = null!;
+            _executing = item;
             Execute(item);
+            _executing = null;
+            if (IsGuestWork(item))
+            {
+                _queue.Progress.Advance();
+            }
+
             ran++;
             var outstanding = Interlocked.Decrement(ref _outstanding);
             // One pulse per wait: the producer sets its flag again if it keeps waiting.
@@ -1045,12 +1144,27 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         return ran;
     }
 
+    // What the stall watchdog counts as the GPU side getting on (GuestGpuProgress): the guest's draws, dispatches, writes,
+    // copies and labels. A plain call is not one: a stream blocked on a label that never comes posts them for ever (the
+    // commit before each wait, the submission it re-enters every retry interval), each with its slice's prologue in front.
+    private static bool IsGuestWork(Item item) => item.Kind switch
+    {
+        Kind.Call => item.RangeSize != 0,
+        Kind.SlicePrologue => false,
+        _ => true,
+    };
+
     private void Execute(Item item)
     {
         if (item.IsDraw)
         {
             _runDeferred(item.Work!);
             return;
+        }
+
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.WorkerItem)
+        {
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.WorkerItem);
         }
 
         // A write still waits for the resolutions before it: they read the bytes as they were.
@@ -1071,6 +1185,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
                     break;
                 case Kind.Write:
                     ApplyWrite(item);
+                    break;
+                case Kind.SlicePrologue:
+                    _slicePrologue!(item.SliceQueue, item.Address);
                     break;
             }
         }
@@ -1225,6 +1342,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             while (!_stopping)
             {
                 _producerState = ProducerBusy;
+                if (SharpEmu.HLE.Diagnostics.DiagDelay.Pm4)
+                {
+                    SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.Pm4);
+                }
+
                 var result = _queue.ProcessOne();
                 switch (result)
                 {

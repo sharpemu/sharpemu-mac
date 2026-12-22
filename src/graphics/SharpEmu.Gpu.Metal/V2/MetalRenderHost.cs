@@ -169,6 +169,7 @@ internal sealed partial class MetalRenderHost :
         _labelBaselineReader = memory.TryRead;
         _backing = backing;
         _relay = relay;
+        InitializeLive();
         PerVertexPixelInputsSupported = SupportsApple10Features(device);
         DepthBoundsTestSupported = SupportsApple10Features(device);
         PixelSubgroupArithmetic = PixelSubgroupArithmeticRequested && GraphicsSubgroupOperationsEnabled &&
@@ -518,6 +519,9 @@ internal sealed partial class MetalRenderHost :
     }
 
     void IMetalImageCacheOwner.NoteUploadFromGuest(ulong address, ulong size) => NoteUploadOverCompletionStores(address, size);
+
+    void IMetalImageCacheOwner.NoteWritebackRecorded(ulong address, ulong size, ulong serial) =>
+        NoteWritebackOverCompletionStores(address, size, serial);
 
     IMetalSubmissionContext IMetalImageCacheOwner.BeginTransfer(MetalTransferCause cause) =>
         BeginTransferTouching(cause, 0, 0);
@@ -916,7 +920,7 @@ internal sealed partial class MetalRenderHost :
         // Whatever cause committed it, a deferred Stream flush is now satisfied.
         _encodersInBuffer = 0;
         _commitWantedSince = 0;
-        _coalescedSubmissions = 0;
+        ResetSubmissionCount();
         // Every label this submission carried is now on its way to the guest window.
         _pendingLabelWrites = 0;
         _lazyLabelRanges.Clear();
@@ -1843,6 +1847,10 @@ internal sealed partial class MetalRenderHost :
 
     bool IMetalImageCacheOwner.IsWorkerThread => _relay.IsGpuQueueThread;
 
+    bool IMetalImageCacheOwner.IsCompletionThread => _completions.IsCompletionThread;
+
+    bool IMetalImageCacheOwner.CompletionWaitsEnded => _completions.WaitsCancelled || _completions.IsStopping;
+
     void IMetalImageCacheOwner.CommitRecorded()
     {
         if (_commandBuffer != 0)
@@ -1853,22 +1861,35 @@ internal sealed partial class MetalRenderHost :
 
     private ulong _commitRequestedSerial;
 
-    // One relay command per serial however many stores wait for it.
+    // One relay command per serial however many stores wait for it. A request that lost the exchange to one for an
+    // older serial asks again: that one's commit does not cover it.
     private void RequestCommitThrough(ulong serial)
     {
         var requested = Volatile.Read(ref _commitRequestedSerial);
-        if (requested >= serial || Interlocked.CompareExchange(ref _commitRequestedSerial, serial, requested) != requested)
+        while (requested < serial)
         {
-            return;
-        }
-
-        _ = _relay.TryPost(() =>
-        {
-            if (_commandBuffer != 0 && _submissionSerial <= serial)
+            var seen = Interlocked.CompareExchange(ref _commitRequestedSerial, serial, requested);
+            if (seen == requested)
             {
-                FlushCommandBuffer(MetalFlushCause.WaitUncommitted);
+                _ = _relay.TryPost(_serviceCommitRequest ??= ServiceCommitRequest);
+                return;
             }
-        });
+
+            requested = seen;
+        }
+    }
+
+    private Action? _serviceCommitRequest;
+
+    // On the worker where it may commit: as a relay command between packets, and while it waits for a compile
+    // (AwaitServingStores), which takes no relay command and can last seconds. The open buffer goes out when a thread
+    // waits for its serial.
+    private void ServiceCommitRequest()
+    {
+        if (_commandBuffer != 0 && _submissionSerial <= Volatile.Read(ref _commitRequestedSerial))
+        {
+            FlushCommandBuffer(MetalFlushCause.WaitUncommitted);
+        }
     }
 
     void IMetalImageCacheOwner.FillGuestRange(ulong address, ulong size, uint value) =>
@@ -2477,8 +2498,10 @@ internal sealed partial class MetalRenderHost :
             $"A read ahead of the stream would wait for the GPU: address=0x{address:X16} size=0x{size:X}.");
     }
 
-    // Lands every recorded write into the range: an image's writeback, or a store or copy.
-    private void WaitForGuestBytes(ulong address, ulong size)
+    // Lands every recorded write into the range: an image's writeback, or a store or copy. A read may stop at a write
+    // fence inside the submission. wholeSubmission waits it out: a store the CPU makes over the bytes next must also stay
+    // behind what a failed submission's completion writes again (MetalRenderHost.LabelReplay.cs).
+    private void WaitForGuestBytes(ulong address, ulong size, bool wholeSubmission = false)
     {
         _lastReadAddress = address;
         _lastReadSize = size;
@@ -2511,7 +2534,7 @@ internal sealed partial class MetalRenderHost :
 
             NoteObservedRead(address, size);
             NoteHostReadWait(address, size, image: false);
-            if (TryWaitForWriteFence(address, size, pending))
+            if (!wholeSubmission && TryWaitForWriteFence(address, size, pending))
             {
                 return;
             }
@@ -3136,6 +3159,8 @@ internal sealed partial class MetalRenderHost :
     public (long Draws, double DrawMs, long Pipelines, long ShaderCompilations) ReadAndResetPerfCounters()
     {
         var draws = Interlocked.Exchange(ref _drawCount, 0);
+        // The live totals (LiveCounters) count these draws too: the periodic line no longer sees them.
+        Interlocked.Add(ref _liveDrawsReadElsewhere, draws);
         var ticks = Interlocked.Exchange(ref _drawTicks, 0);
         var pipelines = Interlocked.Exchange(ref _pipelineCreations, 0);
         var compilations = Interlocked.Exchange(ref _shaderCompilations, 0);
@@ -3188,6 +3213,11 @@ internal sealed partial class MetalRenderHost :
         var partial = Interlocked.Exchange(ref _partialWaits, 0);
         var waitTicks = Interlocked.Exchange(ref _gpuWaitTicks, 0);
         var idleTicks = Interlocked.Exchange(ref _idleTicks, 0);
+        if (SharpEmu.HLE.Diagnostics.LiveAb.Enabled)
+        {
+            NoteLiveCounters(draws, idleTicks, gpuBusyMs);
+        }
+
         var pipelines = Interlocked.Exchange(ref _pipelineCreations, 0);
         var pipelineMs = Interlocked.Exchange(ref _pipelineTicks, 0) * 1000.0 /
             System.Diagnostics.Stopwatch.Frequency;
@@ -3217,7 +3247,8 @@ internal sealed partial class MetalRenderHost :
             (SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.DcbHashEnabled
                 ? $"dcbhash_checks={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashChecks} dcbhash_mismatches={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashMismatches} "
                 : string.Empty) +
-            $"draws={draws} passes={passes} mixed_depth_passes={TakeMixedDepthPasses()} flushes={flushes} flush_by=[{flushBy}] flush_deferred={TakeDeferredStreamFlushes()} " +
+            SharpEmu.HLE.Diagnostics.DiagDelay.FormatCounters(_delayReport) +
+            $"draws={draws} passes={passes} mixed_depth_passes={TakeMixedDepthPasses()} flushes={flushes} flush_by=[{flushBy}] flush_deferred={TakeDeferredStreamFlushes()} stream_by=[{TakeStreamCommitReasons()}] slice_flushes_uncounted={TakeSliceFlushesNotCounted()} empty_slice_flushes={Interlocked.Exchange(ref _emptySliceFlushes, 0)} label_events={FormatLabelEventCounts()} " +
             // Page-guard write watches held, and the most one page reached (the guard fails past 127).
             $"page_watches={pageWatches} page_watch_peak={pageWatchPeak} " +
             $"draw_ms={(drawTicks * 1000.0 / frequency).ToString("F1", culture)} " +
@@ -3373,6 +3404,7 @@ internal sealed partial class MetalRenderHost :
             .Append(" gpu_cp_writes=").Append(cpWrites.GpuTimed)
             .Append(" host_cp_writes=").Append(cpWrites.Host)
             .Append(" cp_overlay_reads=").Append(TakeOverlayReads())
+            .Append(CompletionStoreCounterText())
             .Append(" label_overlay_hits=").Append(TakeLabelOverlayHits())
             .Append(TakeLabelReaderCounters())
             .Append(SharpEmu.ShaderCompiler.WorkerScratch.TakeCounters())
@@ -3436,7 +3468,7 @@ internal sealed partial class MetalRenderHost :
             $"usage_promotions={_imageCache.TakeUsagePromotions()} " +
             $"views_past_container={_imageCache.TakeViewsPastContainer()} views_below_placement={_imageCache.TakeViewsBelowPlacement()} " +
             $"alias_on_device={_imageCache.TakeDeviceAliasPublishes()} " +
-            $"stencil_planes={_imageCache.TakeStencilPlanePublishes()} stencil_device={_imageCache.TakeStencilDeviceHandOvers()} stencil_to_color={_imageCache.TakeStencilColorCopies()}{_imageCache.TakeStencilAloneCounters()} " +
+            $"stencil_planes={_imageCache.TakeStencilPlanePublishes()} stencil_device={_imageCache.TakeStencilDeviceHandOvers()} stencil_to_color={_imageCache.TakeStencilColorCopies()} stencil_twin={_imageCache.TakeStencilTwinText()}{_imageCache.TakeStencilAloneCounters()} " +
             $"alias_reused={_imageCache.TakeDeviceAliasReuses()} alias_syncs_skipped={_imageCache.TakeAliasSyncsSkipped()} untested_depth_writes={TakeUntestedDepthWrites()} " +
             $"part_up={subRange.Uploads} part_up_mb={subRange.UploadBytes / (1024 * 1024)} " +
             $"part_wb={subRange.Writebacks} part_wb_mb={subRange.WritebackBytes / (1024 * 1024)} " +
@@ -3697,12 +3729,13 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
-        foreach (var (retired, _) in _retiredLabelBarrierEvents)
+        foreach (var retired in _retiredLabelBarrierEvents)
         {
-            MetalNative.SendVoid(retired, SelRelease);
+            MetalNative.SendVoid(retired.Event, SelRelease);
         }
 
         _retiredLabelBarrierEvents.Clear();
+        ReleaseLabelEventPool();
         if (_labelBarrierEvent != 0)
         {
             MetalNative.SendVoid(_labelBarrierEvent, SelRelease);

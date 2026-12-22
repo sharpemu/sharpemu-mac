@@ -130,13 +130,10 @@ internal sealed partial class MetalRenderHost
     }
 
     // SHARPEMU_METAL_V2_ENCODER_BARRIER=0 leaves the encoders unordered, =event orders them with events.
+    // A live switch (LiveSwitches.EncoderBarrier, values in this enum's order): the worker sets it at its frame boundary
+    // (MetalRenderHost.Live.cs).
     internal EncoderOrderingMode EncoderOrdering { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ENCODER_BARRIER") switch
-        {
-            "0" => EncoderOrderingMode.None,
-            "event" => EncoderOrderingMode.Event,
-            _ => EncoderOrderingMode.Fence,
-        };
+        (EncoderOrderingMode)SharpEmu.HLE.Diagnostics.LiveSwitches.EncoderBarrier.Value;
 
     private static readonly nint SelComputeWaitForFence = MetalNative.Selector("waitForFence:");
     private static readonly nint SelComputeUpdateFence = MetalNative.Selector("updateFence:");

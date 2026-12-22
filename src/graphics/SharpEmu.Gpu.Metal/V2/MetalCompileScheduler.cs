@@ -48,9 +48,15 @@ internal sealed class MetalCompileScheduler
     private long _heldTicks;
     private long _trickled;
     private long _runtimeCompiles;
+    // Told of the runtime compiles: the stall watchdog must not end a guest whose GPU work waits for one (a dispatch
+    // suspended on its pipeline waits in no HostCompileStall scope). The variants' are nobody's wait, and the prewarm's only
+    // while it holds the game, which its gate tells (MetalShaderPrewarmGate.Wait).
+    private readonly SharpEmu.HLE.GuestGpuProgress? _progress;
 
-    public MetalCompileScheduler(int prewarmSlots, TimeSpan quiet, TimeSpan starvationLimit, int variantSlots = DefaultVariantSlots)
+    public MetalCompileScheduler(int prewarmSlots, TimeSpan quiet, TimeSpan starvationLimit, int variantSlots = DefaultVariantSlots,
+        SharpEmu.HLE.GuestGpuProgress? progress = null)
     {
+        _progress = progress;
         _prewarmSlots = Math.Max(1, prewarmSlots);
         _variantSlots = Math.Max(1, variantSlots);
         _quietTicks = (long)(quiet.TotalSeconds * Stopwatch.Frequency);
@@ -64,7 +70,8 @@ internal sealed class MetalCompileScheduler
     /// as one prewarm's threads did, where the front end ran fastest (MetalShaderPrewarm.WorkerCount).
     /// </summary>
     public static MetalCompileScheduler Shared { get; } = new(
-        MetalShaderPrewarm.WorkerCount, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1));
+        MetalShaderPrewarm.WorkerCount, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1),
+        progress: SharpEmu.HLE.GuestGpuProgress.Shared);
 
     /// <summary>
     /// Variant compiles in the driver at once: the two the variant builders compiled with when
@@ -88,11 +95,13 @@ internal sealed class MetalCompileScheduler
     {
         Interlocked.Increment(ref _runtimePending);
         Interlocked.Increment(ref _runtimeCompiles);
+        _progress?.CompileStarted();
     }
 
     /// <summary>A compile <see cref="RuntimeStarted"/> announced is done (or failed).</summary>
     public void RuntimeDone()
     {
+        _progress?.CompileEnded();
         Volatile.Write(ref _lastRuntimeDoneTicks, Stopwatch.GetTimestamp());
         if (Interlocked.Decrement(ref _runtimePending) == 0 && Volatile.Read(ref _waiters) > 0)
         {

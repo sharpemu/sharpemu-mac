@@ -43,6 +43,10 @@ the game):
   crash                     non-zero exit, death by signal, a [FATAL]/[CRASH] log line, or the
                             harness killing the run (memory limit). A run still alive at its time
                             limit is not a crash.
+  writeback_fence_gave_up   game.log lines "... did not wait for it": a CPU write went ahead of a GPU
+                            writeback over the same bytes (MetalImageCache.WritebackFence.cs), so the
+                            writeback may have landed over it. Also a write whose call to the GPU process
+                            timed out ("did not complete CpuWrite: TimedOut"). Count and the first line.
   hangs                     no guest flip for >= 30 s while the process was alive, from the first
                             flip on, not counting gaps that begin inside a segment whose name starts
                             with `load.` (known loading screens) or that start before the first flip.
@@ -56,6 +60,7 @@ import sys
 
 HANG_SECONDS = 30.0
 FATAL = re.compile(r"\]\[FATAL\]|\[CRASH\]|Unhandled exception|Fatal error")
+FENCE_GAVE_UP = re.compile(r"did not wait for it|did not complete CpuWrite: TimedOut")
 PRESENT = re.compile(r"\[METAL-PRESENT\].*?gpu_alloc_mb=(\d+) gpu_images=(\d+) gpu_image_cache_mb=(\d+)")
 
 
@@ -214,6 +219,11 @@ def detect_crash(result_lines, tlog):
     return reasons
 
 
+def writeback_fence_gave_up(tlog):
+    lines = [text for _, text in tlog if FENCE_GAVE_UP.search(text)]
+    return {"count": len(lines), "first": lines[0][:200] if lines else None}
+
+
 def resolution_evidence(tlog):
     info = {"display_patch": None, "video_out": None, "first_flip": None, "render_passes": {}}
     for _, text in tlog:
@@ -335,6 +345,7 @@ def summarise(run, gameplay_regex):
         "memory": memory_summary(memstat_glue, memstat, sysmem, gameplay, run_end),
         "crash": {"crashed": bool(crash), "reasons": crash},
         "hangs": {"threshold_s": HANG_SECONDS, "events": find_hangs(flips, segments, run_end, alive_until)},
+        "writeback_fence_gave_up": writeback_fence_gave_up(tlog),
         "resolution": resolution_evidence(tlog),
         "screenshots": shots,
         "markers": [{"at_s": round(t, 2), "name": n} for t, n in markers],
@@ -375,7 +386,10 @@ def markdown(m):
               f"| peak GPU (Metal allocated) | {fmt(p['gpu_alloc_mb'], ' MB')} |",
               f"| crash | {'YES: ' + '; '.join(m['crash']['reasons']) if m['crash']['crashed'] else 'no'} |",
               f"| hangs (>= {m['hangs']['threshold_s']:.0f} s without a flip) | "
-              + (", ".join(f"{h['from_s']}-{h['to_s']} s ({h['seconds']} s)" for h in m['hangs']['events']) or "none") + " |", ""]
+              + (", ".join(f"{h['from_s']}-{h['to_s']} s ({h['seconds']} s)" for h in m['hangs']['events']) or "none") + " |"]
+    fence = m.get("writeback_fence_gave_up") or {"count": 0, "first": None}
+    lines += [f"| writes a GPU writeback may have overwritten ('did not wait for it') | "
+              + (f"YES: {fence['count']}, first: {fence['first']}" if fence["count"] else "none") + " |", ""]
     lines += memory_markdown(m["memory"])
     r = m["resolution"]
     lines += ["## Resolution", f"- display patch: {r['display_patch'] or 'n/a'}", f"- video out: {r['video_out'] or 'n/a'}",

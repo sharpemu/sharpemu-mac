@@ -21,7 +21,8 @@ internal static partial class MetalNative
     /// shared buffer holding <paramref name="guestBytes"/>, as the v2 host builds them
     /// (Gen5AddressRange: first page, page count, host pointer; 16 KB pages).
     /// <paramref name="trailingRanges"/> one-page entries on the pages after the guest
-    /// range follow it, so the guest range is the first of that many more entries.</summary>
+    /// range follow it, so the guest range is the first of that many more entries. The buffer
+    /// goes on past the guest range with words no walk returns, for a load that strays there.</summary>
     public static (IReadOnlyList<DeviceTable> Tables, nint Faults) CreateGuestMapping(
         ulong guestBase, byte[] guestBytes, uint faultWords, uint trailingRanges = 0, bool indexed = false)
     {
@@ -29,7 +30,10 @@ internal static partial class MetalNative
         if (guestBase % pageBytes != 0 || (ulong)guestBytes.Length % pageBytes != 0)
             throw new ArgumentException("the guest range has to cover whole pages");
 
-        var memory = SharedBuffer(guestBytes);
+        var padded = new byte[guestBytes.Length + (8 * (int)pageBytes)];
+        padded.AsSpan(guestBytes.Length).Fill(0xBA);
+        guestBytes.CopyTo(padded, 0);
+        var memory = SharedBuffer(padded);
         var gpuAddress = SendULong(memory, Selector("gpuAddress"));
         var firstPage = guestBase >> DeviceAddressPaging.PageBits;
         var pageCount = (ulong)guestBytes.Length / pageBytes;
@@ -74,6 +78,9 @@ internal static partial class MetalNative
     /// (the global data share, say) with <paramref name="count"/> in its word field.</summary>
     public static DeviceTable CreateTable(DescriptorBindingKind kind, byte[] contents, uint count) =>
         new(kind, SharedBuffer(contents), count, []);
+
+    public static void WriteWord(nint buffer, int index, uint value) =>
+        Marshal.WriteInt32(Send(buffer, Selector("contents")), index * sizeof(uint), unchecked((int)value));
 
     public static uint[] ReadWords(nint buffer, int count)
     {

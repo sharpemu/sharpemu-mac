@@ -130,13 +130,19 @@ internal sealed partial class MetalRenderHost
     }
 
     // A replay is the host landing a GPU copy the submission recorded and the GPU discarded: when the copy was recorded the
-    // cache was told as for any GPU-copied store (InvalidateMemoryFromGpu: the bytes dirty in the images over them, the
-    // rest of a GPU-written texture kept; an end-of-pipe label lies in no image). So it notes the store as a
+    // cache was told as for any GPU-copied store (InvalidateMemoryFromGpu, InvalidateImagesUnderGpuLabel: the bytes dirty in
+    // the images over them, the rest of a GPU-written texture kept). So it notes the store as a
     // completion-landed one does (NoteCompletionLandedStore); a full host write (InvalidateMemory) would refresh such an
     // image from guest memory and drop what the GPU rendered into the rest of it and never published.
     private void WriteReplay(LabelReplay replay)
     {
-        if (_memory.TryWrite(replay.GuestAddress, replay.Bytes))
+        bool written;
+        using (MetalImageCache.LandToldStore())
+        {
+            written = _memory.TryWrite(replay.GuestAddress, replay.Bytes);
+        }
+
+        if (written)
         {
             _imageCache.NoteCompletionLandedStore(replay.GuestAddress, (ulong)replay.Bytes.Length);
             Interlocked.Increment(ref _replayedLabels);

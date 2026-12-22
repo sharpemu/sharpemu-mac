@@ -322,7 +322,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         foreach (var shard in _shards)
         {
             shard.Thread = SharpEmu.HLE.Host.HostHelperThread.Start(count == 1 ? ThreadName : $"{ThreadName} {shard.Index}",
-                16 * 1024 * 1024, () => Run(shard));
+                16 * 1024 * 1024, () =>
+                {
+                    using var frameThread = SharpEmu.HLE.Host.HostFrameThreads.Enter(ThreadName);
+                    Run(shard);
+                });
         }
     }
 
@@ -391,6 +395,32 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     // The job of the draw the render thread runs now; set around each deferred draw.
     public Job? Current { get; set; }
+
+    // A draw that took no resolution (DrawRepeat: it repeated the draw before it) gives its job up where it runs, in
+    // stream order: a resolved job's assumptions go back to the pool; one still queued resolves and is never read.
+    public void Drop(Job? job)
+    {
+        if (job is null)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(Current, job))
+        {
+            Current = null;
+        }
+
+        Interlocked.Increment(ref _droppedCount);
+        if (job.State == 1)
+        {
+            ReleaseAssumptions(job);
+        }
+    }
+
+    private long _droppedCount;
+
+    // Jobs given up by draws that took no resolution (Drop), since the last call.
+    public long TakeDroppedCount() => Interlocked.Exchange(ref _droppedCount, 0);
 
     public long Submitted { get; private set; }
 
@@ -1723,6 +1753,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     private void Resolve(Job job, ResolverShard shard)
     {
         // resolve_ms only: sampled like the materialization timings (MaterializationTally.StartTiming).
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.ResolverJob)
+        {
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.ResolverJob);
+        }
+
         var started = SharpEmu.ShaderCompiler.Resources.MaterializationTally.StartTiming();
         try
         {

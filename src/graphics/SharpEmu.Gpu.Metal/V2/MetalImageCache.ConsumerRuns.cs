@@ -146,20 +146,27 @@ internal sealed partial class MetalImageCache
     // but bytes guest memory holds for the image.
     private bool TryKeepGpuOwnershipOverGpuWriteLocked(MetalCachedImage image, ulong address, ulong size)
     {
+        if (!KeepsGpuOwnershipOverGpuWrite(image, address, size))
+        {
+            return false;
+        }
+
+        var (start, end) = image.OverlapWithin(address, size);
+        image.MarkCpuDirty(MetalImageDirtyCause.GpuWrite, start, end);
+        _gpuWritesKeptOwned++;
+        return true;
+    }
+
+    // What TryKeepGpuOwnershipOverGpuWriteLocked will answer; changes nothing.
+    private bool KeepsGpuOwnershipOverGpuWrite(MetalCachedImage image, ulong address, ulong size)
+    {
         if (!SubRangeConsumers || !SubRangeTransfersEnabled || !image.IsGpuModified)
         {
             return false;
         }
 
         var (start, end) = image.OverlapWithin(address, size);
-        if (!CanKeepGpuOwnership(image, start, end))
-        {
-            return false;
-        }
-
-        image.MarkCpuDirty(MetalImageDirtyCause.GpuWrite, start, end);
-        _gpuWritesKeptOwned++;
-        return true;
+        return CanKeepGpuOwnership(image, start, end);
     }
 
     // Whether a GPU write of [start, end) may leave the image GPU-modified and stale over

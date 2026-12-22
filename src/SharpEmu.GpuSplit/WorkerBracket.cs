@@ -131,8 +131,47 @@ internal sealed class WorkerBracket
         return WaitWhileAlive(_finished, timeout);
     }
 
+    private static long _parks;
+    private static long _parkedTicks;
+    private static long _parksReported;
+    private static long _parkedTicksReported;
+
+    /// <summary>
+    /// SHARPEMU_TRANSPORT_STATS=1: how often the worker parked for a bracket and for how long, since the last call.
+    /// </summary>
+    internal static string TakeParkSummary()
+    {
+        var parks = Interlocked.Read(ref _parks);
+        var ticks = Interlocked.Read(ref _parkedTicks);
+        var count = parks - _parksReported;
+        var parked = ticks - _parkedTicksReported;
+        _parksReported = parks;
+        _parkedTicksReported = ticks;
+        return count == 0
+            ? string.Empty
+            : string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"worker_parks=[n={count} ms={parked * 1e3 / System.Diagnostics.Stopwatch.Frequency:F1}]");
+    }
+
     // On the GPU worker.
     private void Park()
+    {
+        var parkStarted = GpuRemote.TransportStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        try
+        {
+            ParkUntilEnded();
+        }
+        finally
+        {
+            if (parkStarted != 0)
+            {
+                Interlocked.Increment(ref _parks);
+                Interlocked.Add(ref _parkedTicks, System.Diagnostics.Stopwatch.GetTimestamp() - parkStarted);
+            }
+        }
+    }
+
+    private void ParkUntilEnded()
     {
         _parked.Set();
         var parkedAt = Environment.TickCount64;

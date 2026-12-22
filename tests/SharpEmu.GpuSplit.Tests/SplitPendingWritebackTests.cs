@@ -110,7 +110,17 @@ internal sealed unsafe class WritebackImageStore : IGuestImageStore
         Interlocked.Increment(ref _precise);
         while (true)
         {
-            _landed.Wait();
+            // As the Metal cache waits (MetalImageCache.WritebackFence.cs): no longer than the calling thread may.
+            if (!_landed.Wait(GuestWriteWait.Limit(int.MaxValue)))
+            {
+                if (GuestWriteWait.EndsNow())
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
             lock (_gate)
             {
                 if (_inFlight)
@@ -184,6 +194,77 @@ public sealed unsafe class SplitPendingWritebackTests
         Assert.True(split.GuestMemory.MarkCpuWrite(address, 8));
         *(ulong*)address = value;
         split.GuestMemory.MarkCpuWriteLanded(address, 8);
+    }
+
+    /// <summary>
+    /// As many writes as the GPU process has call threads wait for a writeback that is not even committed: its worker
+    /// may be parked in a bracket, and the call that ends the bracket needs one of those threads. The waits give their
+    /// threads back after a bounded time, so another call is answered; the guest announces each write again, and none
+    /// lands before the writeback has.
+    /// </summary>
+    [MacOSFact]
+    public void WritesWaitingForAWritebackDoNotKeepTheCallThreads()
+    {
+        var store = new WritebackImageStore();
+        using var split = Start(store, out var image);
+        store.Render(0x6B);
+        var snapshot = store.RecordWriteback()!;
+        var slots = image + (ulong)WritebackImageStore.GpuBytes;
+        var writers = Enumerable.Range(0, split.CallThreads).Select(index => Task.Factory.StartNew(
+            () => ManagedWrite(split, slots + ((ulong)index * 8), (ulong)index + 1), TaskCreationOptions.LongRunning)).ToArray();
+        Wait.Until(() => store.PreciseCalls >= writers.Length, "every write's first call");
+
+        var other = Task.Factory.StartNew(() => split.Session.Backend.SubmitDone(null!), TaskCreationOptions.LongRunning);
+        Assert.True(other.Wait(20_000), "another call was not answered while the writes waited");
+        Wait.Until(() => store.PreciseCalls >= 2 * writers.Length, "the writes' second calls");
+        Assert.DoesNotContain(writers, static writer => writer.IsCompleted);
+
+        store.LandWriteback(snapshot);
+        Assert.True(Task.WaitAll(writers, 20_000));
+        for (var index = 0; index < writers.Length; index++)
+        {
+            Assert.Equal((ulong)index + 1, *(ulong*)(slots + ((ulong)index * 8)));
+        }
+
+        Assert.True(new ReadOnlySpan<byte>((void*)image, WritebackImageStore.GpuBytes).IndexOfAnyExcept((byte)0x6B) < 0);
+        Assert.Equal(0, store.LostGpuBytes);
+    }
+
+    /// <summary>
+    /// The GPU process sees a new, short wait each time the guest announces a write again, so no stall report there ever
+    /// covers the whole one. The guest reports it, once however long it goes on.
+    /// </summary>
+    [MacOSFact]
+    public void AWriteThatWaitsLongForAWritebackIsReportedOnceByTheGuest()
+    {
+        var store = new WritebackImageStore();
+        using var split = Start(store, out var image);
+        var savedBound = RemoteImageStore.WriteWaitReportMilliseconds;
+        // Out of reach, then passed at once: which call is the reported one does not depend on how fast the calls come.
+        RemoteImageStore.WriteWaitReportMilliseconds = int.MaxValue;
+        try
+        {
+            store.Render(0x6B);
+            var snapshot = store.RecordWriteback()!;
+            var slot = image + (ulong)WritebackImageStore.GpuBytes;
+            var reported = RemoteImageStore.WriteWaitsReported;
+            var writer = Task.Factory.StartNew(() => ManagedWrite(split, slot, 7), TaskCreationOptions.LongRunning);
+            Wait.Until(() => store.PreciseCalls >= 2, "the write's second call");
+            Assert.Equal(reported, RemoteImageStore.WriteWaitsReported);
+            RemoteImageStore.WriteWaitReportMilliseconds = 1;
+            Wait.Until(() => store.PreciseCalls >= 5, "the write's fifth call");
+            Assert.Equal(reported + 1, RemoteImageStore.WriteWaitsReported);
+            Assert.False(writer.IsCompleted);
+
+            store.LandWriteback(snapshot);
+            Assert.True(writer.Wait(10_000));
+            Assert.Equal(7UL, *(ulong*)slot);
+            Assert.Equal(reported + 1, RemoteImageStore.WriteWaitsReported);
+        }
+        finally
+        {
+            RemoteImageStore.WriteWaitReportMilliseconds = savedBound;
+        }
     }
 
     [MacOSFact]

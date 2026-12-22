@@ -690,6 +690,15 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
         // What a guest thread waiting for a recorded writeback does; a test supplies it.
         public Func<ulong, int, bool>? WaitOffWorker { get; set; }
 
+        // The stores of the completion thread the cache reported as lying under a writeback in flight.
+        public List<(ulong Address, ulong Size, ulong Serial)> StoresUnderWritebacks { get; } = [];
+
+        public void NoteStoreUnderWriteback(ulong address, ulong size, ulong serial) =>
+            StoresUnderWritebacks.Add((address, size, serial));
+
+        // The calling thread stands for the one that runs completion work.
+        public bool IsCompletionThread { get; set; }
+
         public bool WaitForSubmissionOffWorker(ulong serial, int timeoutMilliseconds) =>
             WaitOffWorker?.Invoke(serial, timeoutMilliseconds) ?? CompletedSerial >= serial;
 
@@ -702,6 +711,11 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
         public bool OnWorker { get; set; }
 
         public bool IsWorkerThread => OnWorker;
+
+        // Whether waits for a submission end before it completes (the host is stopping); a test sets it.
+        public bool WaitsEnded { get; set; }
+
+        public bool CompletionWaitsEnded => WaitsEnded;
 
         public void CommitRecorded()
         {

@@ -184,8 +184,9 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        // The signal goes between encoders, after the staged stores and label copies the
-        // encoders owe, which ending them encodes.
+        // The signal goes between encoders, after the staged stores the encoders owe, which ending them encodes. Copies
+        // held to the commit (LabelsAtCommit) and deferred fills are recorded but not encoded yet: they land behind the
+        // signal, so their ranges take no fence.
         EndEncoders(PassEndCause.Other);
         if (_renderEncoder != 0 || _computeEncoder != 0)
         {
@@ -194,11 +195,17 @@ internal sealed partial class MetalRenderHost
 
         var value = ++_writeFencePlanted;
         MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _writeFenceEvent, value);
-        _gpuWrites.StampFence(_submissionSerial, value);
+        _gpuWrites.StampFence(_submissionSerial, value,
+            _deferredLabelCopies.Count != 0 || _deferredFills.Count != 0 ? _heldWriteTouches ??= HeldWriteTouches : null);
         _writeFenceWanted = false;
         Interlocked.Increment(ref _writeFencesPlanted);
         WriteFencePlantedHook?.Invoke(_commandBuffer);
     }
+
+    private Func<ulong, ulong, bool>? _heldWriteTouches;
+
+    private bool HeldWriteTouches(ulong address, ulong size) =>
+        (_deferredLabelCopies.Count != 0 && DeferredLabelCopiesTouch(address, size)) || DeferredFillsOver(address, size);
 
     private bool EnsureWriteFenceEvent()
     {

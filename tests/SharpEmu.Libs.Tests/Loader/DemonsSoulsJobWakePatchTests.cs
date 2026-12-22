@@ -137,7 +137,9 @@ public sealed class DemonsSoulsJobWakePatchTests
 
         Assert.Equal([IdleNapExports.Nid, JobWakeExports.WaitNid, JobWakeExports.WakeNid], requested);
         var applied = layout with { WaitStub = 0x7FF008000, WakeStub = 0x7FF00C000, StateAddress = JobWakeRuntime.StateAddress };
-        var expected = DemonsSoulsIdleNapPatch.BuildWakeCode(applied, DemonsSoulsIdleNapPatch.ThresholdTicks(500, KernelRuntimeCompatExports.TscFrequency), 250, out var entries);
+        var expected = DemonsSoulsIdleNapPatch.BuildWakeCode(applied,
+            DemonsSoulsIdleNapPatch.ThresholdTicks(DemonsSoulsIdleNapPatch.DefaultIdleMicroseconds, KernelRuntimeCompatExports.TscFrequency),
+            DemonsSoulsIdleNapPatch.DefaultNapMicroseconds, out var entries);
         var written = new byte[expected.Length];
         Assert.True(memory.TryRead(codeBlock, written));
         Assert.Equal(expected, written);

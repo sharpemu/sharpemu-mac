@@ -147,6 +147,59 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         }
     }
 
+    // SHARPEMU_METAL_V2_DEVICE_ADDRESS_TABLE_MEMO: the next submission's table is the last one's bytes while the entries
+    // and the named windows are the same, and is written again as soon as either moves.
+    [Fact]
+    public void TheMemoCopiesTheTableOnlyWhileItsEntriesAndNamedWindowsStand()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        var table = fixture.Table;
+        var memo = new MetalDeviceAddressTableMemo();
+        byte[] Direct(MetalWindowSet? named)
+        {
+            var bytes = new byte[table.ByteSize];
+            table.Write(bytes, named);
+            return bytes;
+        }
+
+        byte[] Memo(MetalWindowSet? named)
+        {
+            // Not cleared: a copy must overwrite every byte the ring held before.
+            var bytes = Enumerable.Repeat((byte)0xA5, table.ByteSize).ToArray();
+            memo.Write(table, bytes, named);
+            return bytes;
+        }
+
+        var named = new MetalWindowSet();
+        named.Add(fixture.Table.EntryWindows[0]);
+        Assert.Equal(Direct(named), Memo(named));
+        Assert.Equal((1L, 0L), (memo.Writes, memo.Copies));
+        Assert.Equal(Direct(named), Memo(named));
+        Assert.Equal((1L, 1L), (memo.Writes, memo.Copies));
+
+        // Another named set flags other entries: written again.
+        var all = new MetalWindowSet();
+        all.CopyFrom(table.Windows);
+        Assert.NotEqual(Direct(named), Direct(all));
+        Assert.Equal(Direct(all), Memo(all));
+        Assert.Equal((2L, 1L), (memo.Writes, memo.Copies));
+        // No flags at all (reach off) is a table of its own.
+        Assert.Equal(Direct(null), Memo(null));
+        Assert.Equal((3L, 1L), (memo.Writes, memo.Copies));
+        Assert.Equal(Direct(null), Memo(null));
+        Assert.Equal((3L, 2L), (memo.Writes, memo.Copies));
+
+        // The entries cut again (a window layout or trap change): written again, even with the same named windows.
+        table.Recut(fixture.Memory);
+        Assert.Equal(Direct(null), Memo(null));
+        Assert.Equal((4L, 2L), (memo.Writes, memo.Copies));
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly MetalGuestWindowGranuleTests.Backing _backing = new();

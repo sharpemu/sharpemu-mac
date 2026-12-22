@@ -134,6 +134,7 @@ public static partial class VideoOutExports
             StringComparison.Ordinal);
     // SHARPEMU_FRAME_TIMES=<path>: one timestamped line per guest flip request, for frame-time percentiles.
     private static readonly FrameTimeLog? _frameTimes = FrameTimeLog.FromEnvironment();
+    private static readonly long[] _delayReport = SharpEmu.HLE.Diagnostics.DiagDelay.NewReport();
     private static long _frameRateWindowStart = Stopwatch.GetTimestamp();
     private static long _submittedFrameCount;
     private static int _diagnosticFlipCount;
@@ -904,6 +905,7 @@ public static partial class VideoOutExports
             ? long.MaxValue
             : started + (long)Math.Ceiling(timeoutUsec * (double)Stopwatch.Frequency / 1_000_000d);
 
+        var timedOut = false;
         lock (_stateGate)
         {
             while (true)
@@ -922,12 +924,8 @@ public static partial class VideoOutExports
                 var remainingUsec = RemainingMicroseconds(deadline);
                 if (remainingUsec <= 0)
                 {
-                    if (timeoutAddress != 0)
-                    {
-                        _ = ctx.TryWriteUInt32(timeoutAddress, 0);
-                    }
-
-                    return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT;
+                    timedOut = true;
+                    break;
                 }
 
                 Monitor.Wait(
@@ -936,6 +934,17 @@ public static partial class VideoOutExports
                         ? Timeout.Infinite
                         : Math.Max(1, (int)Math.Min(int.MaxValue, (remainingUsec + 999) / 1000)));
             }
+        }
+
+        if (timedOut)
+        {
+            // Outside the gate: a guest write can wait for the GPU, whose flip completion takes the gate.
+            if (timeoutAddress != 0)
+            {
+                _ = ctx.TryWriteUInt32(timeoutAddress, 0);
+            }
+
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT;
         }
 
         if (extraUsec != 0)
@@ -2022,7 +2031,8 @@ public static partial class VideoOutExports
             $"[LOADER][PERF] videoout submitted_fps={submitted / elapsedSeconds:F1} " +
             $"presented_fps={presentedCount / elapsedSeconds:F1} " +
             $"draws={draws} draw_ms={drawMs:F0} pipelines={pipelines} spirv={spirvCompiles} " +
-            $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeRelaxedWaits()}");
+            $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeRelaxedWaits()}" +
+            $"{(SharpEmu.HLE.Diagnostics.DiagDelay.Any ? " " + SharpEmu.HLE.Diagnostics.DiagDelay.FormatCounters(_delayReport).TrimEnd() : string.Empty)}");
     }
 
     private static readonly List<long> _presentIntervals = new();

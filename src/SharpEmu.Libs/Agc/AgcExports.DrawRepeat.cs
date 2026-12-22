@@ -1,0 +1,357 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Diagnostics;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.VideoOut;
+
+namespace SharpEmu.Libs.Agc;
+
+public static partial class AgcExports
+{
+    // Draw repeat (DrawRepeat): where the worker receives a whole deferred draw, before the executor runs. An indexed
+    // draw that shares the previous draw's register snapshot (no register written between them: the banks hand out the
+    // same snapshot object only then), its kind (direct or indirect), arguments other than its index range and indirect
+    // record, queue and submission, and that runs in the item right after it with nothing recorded between, is drawn by
+    // the recorder from the template the previous draw armed, when the recorder's and the host's conditions hold.
+    //
+    // The command thread sees the same snapshot, so it submits no resolution for a draw it expects to repeat
+    // (ExpectsRepeat). One that does not repeat after all takes the full path with the programs the previous draw
+    // resolved, when that draw ran right before it and stored nothing: nothing ran between the two that could have changed
+    // what a resolution reads. Otherwise it resolves its own on the worker, as any draw whose resolution was refused.
+    public sealed partial class CommandStreamTranslation
+    {
+        // Records the executor handed the recorder on this thread (ExecutorSink): a draw item that added exactly one is a
+        // template candidate, and one recorded between two draws keeps them apart.
+        private long _sinkRecords;
+        // One of them stored to guest memory; reset before each whole draw.
+        private bool _sinkStores;
+
+        // The last whole draw the worker ran (full path or repeated).
+        private RegisterBanks? _repeatBanks;
+        private SubmittedDcbState? _repeatState;
+        private ulong _repeatSubmitId;
+        private bool _repeatIndexed;
+        private DrawKind _repeatKind;
+        private DrawIndexedArguments _repeatArguments;
+        private (IndirectArgumentWindow? Window, long Generation) _repeatWindow;
+        // The previous draw, or the one it repeats, recorded no store.
+        private bool _repeatStoreless;
+        // The draw now running runs right after the previous one, under its registers; reset before each whole draw.
+        private bool _followsRepeatable;
+        private long _repeatItem;
+        private long _repeatRecords;
+        // It armed the recorder's template (one record, recorded as a plain draw).
+        private bool _repeatTemplate;
+
+        private long _repeatReportAt = Stopwatch.GetTimestamp();
+        private uint _repeatReportDraws;
+
+        // SHARPEMU_DRAW_REPEAT=verify: what the fast path would have done for the draw now taking the full path.
+        private sealed record RepeatVerification(
+            IReadOnlyList<(string Name, object? Value)> Before,
+            RenderRecorder.RepeatedDraw Repeated,
+            GuestPrimitiveType PrimitiveType);
+
+        private enum DrawKind : byte
+        {
+            Direct,
+            Indirect,
+            // Several indirect draws in one item (TryDrawIndexedRun).
+            Run,
+        }
+
+        private static DrawKind KindOf(PendingDraw draw) =>
+            draw.IndirectOffsets is not null ? DrawKind.Run
+            : (draw.Indexed ? draw.IndexedArguments.IndirectArgumentsAddress : draw.AutoArguments.IndirectArgumentsAddress) == 0 ? DrawKind.Direct
+            : DrawKind.Indirect;
+
+        // The command thread's view of the last whole draw it deferred (ExpectsRepeat).
+        private RegisterBanks? _deferredBanks;
+        private SubmittedDcbState? _deferredState;
+        private ulong _deferredSubmitId;
+        private long _deferredGate;
+        private DrawKind _deferredKind;
+        private int _deferredStartInstance;
+        private int _deferredBaseVertex;
+
+        // Whether the draw now deferred will find the previous one's template: an indexed draw of the same kind, under the
+        // same snapshot, queue and submission, with no gated item queued between the two. Only a guess: the worker decides.
+        private bool ExpectsRepeat(ulong submitId, SubmittedDcbState state, RegisterBanks snapshot, bool indexed,
+            in DrawIndexedArguments arguments, uint[]? offsets, long gate)
+        {
+            if (!DrawRepeat.SkipsJobs)
+            {
+                _deferredBanks = null;
+                return false;
+            }
+
+            var kind = offsets is not null ? DrawKind.Run : arguments.IndirectArgumentsAddress != 0 ? DrawKind.Indirect : DrawKind.Direct;
+            if (!indexed || kind == DrawKind.Run || state.CurrentVertexSnapshot is not null || state.CurrentIndexSnapshot is not null)
+            {
+                _deferredBanks = null;
+                return false;
+            }
+
+            var expected = ReferenceEquals(snapshot, _deferredBanks) && ReferenceEquals(state, _deferredState) &&
+                submitId == _deferredSubmitId && gate == _deferredGate && kind == _deferredKind &&
+                arguments.StartInstanceUserData == _deferredStartInstance && arguments.BaseVertexUserData == _deferredBaseVertex;
+            _deferredBanks = snapshot;
+            _deferredState = state;
+            _deferredSubmitId = submitId;
+            _deferredGate = gate;
+            _deferredKind = kind;
+            _deferredStartInstance = arguments.StartInstanceUserData;
+            _deferredBaseVertex = arguments.BaseVertexUserData;
+            if (expected)
+            {
+                DrawRepeat.NoteJobSkipped();
+            }
+
+            return expected;
+        }
+
+        // Before the full path of a draw deferred without a resolution: the previous draw's programs are offered to it when
+        // that draw ran right before it under the same registers and stored nothing.
+        private void OfferPreviousPrograms(PendingDraw draw)
+        {
+            if (draw.Job is not null || _parallel is null)
+            {
+                return;
+            }
+
+            DrawRepeat.NoteSkippedJobTaken(_followsRepeatable && _repeatStoreless && _executor!.CarryProgramsIntoNextDraw(draw.Banks));
+        }
+
+        // True when the draw was repeated and nothing else is left to do for it. Under verify, the draw takes the full path
+        // with what the fast path would have done in verification; under census it takes the full path.
+        private bool TryRepeatPendingDraw(PendingDraw draw, out RepeatVerification? verification)
+        {
+            verification = null;
+            DrawRepeat.NoteDraw();
+            ReportDrawRepeat();
+            var renderHost = _host.RenderHost;
+            var item = renderHost?.DrawRepeatItem ?? 0;
+            var kind = KindOf(draw);
+            if (item == 0 || item != _repeatItem + 1 || _repeatBanks is null || _sinkRecords != _repeatRecords || _recorder is null)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.NotAdjacent);
+            }
+
+            if (!ReferenceEquals(draw.Banks, _repeatBanks))
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.OtherBanks);
+            }
+
+            _followsRepeatable = true;
+            if (draw.Indexed != _repeatIndexed)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.OtherKind);
+            }
+
+            if (kind != _repeatKind || kind == DrawKind.Run)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.Indirect);
+            }
+
+            DrawRepeat.NoteCandidate();
+            if (!draw.Indexed)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.Automatic);
+            }
+
+            if (draw.VertexSnapshot is not null || draw.IndexSnapshot is not null)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.Snapshots);
+            }
+
+            if (!ReferenceEquals(draw.State, _repeatState) || draw.SubmitId != _repeatSubmitId)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.Queue);
+            }
+
+            ref readonly var arguments = ref draw.IndexedArguments;
+            var previous = _repeatArguments;
+            if ((arguments with
+                {
+                    IndexAddress = previous.IndexAddress,
+                    IndexCount = previous.IndexCount,
+                    PacketAddress = previous.PacketAddress,
+                    MustExecute = previous.MustExecute,
+                    IndirectArgumentsAddress = previous.IndirectArgumentsAddress,
+                }) != previous)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.Arguments);
+            }
+
+            // The writes the previous draw noted end the held records of its own window generation (BeforeDeferredWrite).
+            if (_repeatWindow != (draw.Arguments.Window, draw.Arguments.Generation))
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.ArgumentWindow);
+            }
+
+            if (arguments.IndexCount == 0 || arguments.InstanceCount == 0)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.ZeroCount);
+            }
+
+            // An indirect draw whose record the executor read on the CPU armed as a direct one.
+            if (!_repeatTemplate || _recorder.RepeatIndirect != (kind == DrawKind.Indirect))
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.NoTemplate);
+            }
+
+            var refusal = _recorder.CheckRepeat();
+            if (refusal != DrawRepeat.Refusal.Count)
+            {
+                _repeatTemplate = false;
+                return DrawRepeat.Refuse(refusal);
+            }
+
+            if (!_recorder.TryDescribeRepeat(in arguments, out var repeated))
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.RecordPending);
+            }
+
+            switch (DrawRepeat.Mode)
+            {
+                case DrawRepeat.RepeatMode.Census:
+                    DrawRepeat.NoteRepeated();
+                    return false;
+                case DrawRepeat.RepeatMode.Verify:
+                    // The full path of a draw that draws nothing encodes nothing to compare with.
+                    if (!repeated.DrawsNothing)
+                    {
+                        verification = new RepeatVerification(renderHost!.DescribeDrawRepeatState(), repeated,
+                            _recorder.RepeatTemplate.PrimitiveType);
+                    }
+
+                    return false;
+            }
+
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRepeat);
+            RecordKnownColorTargets(draw.State, draw.Banks);
+            var executing = _executing;
+            _executing = draw.State;
+            try
+            {
+                if (!_recorder.TryRepeat(draw.SubmitId, in repeated))
+                {
+                    _repeatTemplate = false;
+                    return false;
+                }
+            }
+            finally
+            {
+                _executing = executing;
+            }
+
+            if (repeated.DrawsNothing)
+            {
+                DrawRepeat.NoteEmpty();
+            }
+
+            // The draw took no resolution: its job is given up in stream order, and its argument window's keeper released.
+            _parallel?.Drop(draw.Job);
+            if (draw.Arguments.Keeper is { } keeper)
+            {
+                IndirectArgumentWindow.ReleaseKeeper(keeper);
+            }
+
+            DrawRepeat.NoteRepeated();
+            _repeatArguments = arguments;
+            _repeatItem = item;
+            return true;
+        }
+
+        // After the full path ran the draw: it is the previous draw for the next one, and a template when it recorded
+        // exactly one record that armed one.
+        private void NoteRepeatedDrawRan(PendingDraw draw, long recordsBefore, long armsBefore, RepeatVerification? verification)
+        {
+            var recorder = _recorder!;
+            var records = _sinkRecords - recordsBefore;
+            var armed = records == 1 && recorder.RepeatArms == armsBefore + 1 && recorder.RepeatArmed;
+            if (verification is not null)
+            {
+                VerifyRepeat(draw, verification, records, armed);
+            }
+
+            _repeatBanks = draw.Banks;
+            _repeatState = draw.State;
+            _repeatSubmitId = draw.SubmitId;
+            _repeatIndexed = draw.Indexed;
+            _repeatKind = KindOf(draw);
+            _repeatArguments = draw.IndexedArguments;
+            _repeatWindow = (draw.Arguments.Window, draw.Arguments.Generation);
+            _repeatStoreless = !_sinkStores;
+            _repeatItem = _host.RenderHost?.DrawRepeatItem ?? 0;
+            _repeatRecords = _sinkRecords;
+            _repeatTemplate = armed && _repeatKind != DrawKind.Run && draw.Indexed;
+            if (_repeatTemplate)
+            {
+                _host.RenderHost!.SealDrawRepeat();
+            }
+            else
+            {
+                recorder.DisarmRepeat();
+            }
+        }
+
+        private void VerifyRepeat(PendingDraw draw, RepeatVerification expected, long records, bool armed)
+        {
+            var renderHost = _host.RenderHost!;
+            var differences = new List<string>();
+            if (records != 1)
+            {
+                differences.Add($"records={records}");
+            }
+
+            if (!armed)
+            {
+                differences.Add("the full path did not record a plain draw");
+            }
+            else
+            {
+                var actual = _recorder!.RepeatTemplate;
+                var (repeatedDraw, emission, index) = expected.Repeated;
+                if (actual.Draw != repeatedDraw) differences.Add($"draw: {actual.Draw} != {repeatedDraw}");
+                if (actual.Emission != emission) differences.Add($"emission: {actual.Emission} != {emission}");
+                if (actual.Index != index) differences.Add($"index: {actual.Index} != {index}");
+                if (actual.PrimitiveType != expected.PrimitiveType) differences.Add($"primitive: {actual.PrimitiveType} != {expected.PrimitiveType}");
+                var bound = renderHost.BoundIndexBuffer;
+                var obtained = renderHost.ObtainBuffer(index.Address, index.Size, isWritten: false);
+                if (!renderHost.SameBufferBytes(bound, obtained, index.Size)) differences.Add($"index buffer: {bound} != {obtained}");
+            }
+
+            differences.AddRange(DrawRepeat.StateDifferences(expected.Before, renderHost.DescribeDrawRepeatState(), out var apart));
+            if (differences.Count != 0)
+            {
+                throw _host.Fatal(
+                    $"SHARPEMU_DRAW_REPEAT=verify: the full path of a repeatable draw differs from its repeat: submit={draw.SubmitId} " +
+                    $"index=0x{draw.IndexedArguments.IndexAddress:X16} count={draw.IndexedArguments.IndexCount}: {string.Join("; ", differences)}.");
+            }
+
+            DrawRepeat.NoteVerified(apart);
+        }
+
+        private void ReportDrawRepeat()
+        {
+            // Asked for every draw: the clock is read for one in 1,024.
+            if ((++_repeatReportDraws & 1023) != 0)
+            {
+                return;
+            }
+
+            var now = Stopwatch.GetTimestamp();
+            if (now - _repeatReportAt < Stopwatch.Frequency * 5)
+            {
+                return;
+            }
+
+            _repeatReportAt = now;
+            Console.Error.WriteLine($"[GPU][DRAW-REPEAT] {DrawRepeat.TakeReport()} jobs_dropped={_parallel?.TakeDroppedCount() ?? 0}");
+        }
+    }
+}

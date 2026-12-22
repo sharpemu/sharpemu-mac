@@ -629,7 +629,7 @@ public sealed class CommandStreamQueue
             Console.Error.WriteLine(
                 $"[GPU][QTRACE] admit q={submission.QueueId} sub={submission.SubmissionId} kind={submission.Kind} " +
                 $"addr=0x{submission.Address:X16} dwords={submission.DwordCount} pending={_queues[submission.QueueId].Count}");
-        if (GpuClobberDiagnostics.Enabled || SliceProfileEnabled)
+        if (GpuClobberDiagnostics.Enabled || SliceProfileEnabled || TransportPathStats.Enabled)
         {
             submission.EnqueuedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         }
@@ -729,6 +729,10 @@ public sealed class CommandStreamQueue
             return IdleOutcome.Completed;
         }
     }
+
+    // Told of every slice that walked packets, and by the command thread of what the worker ran for them
+    // (DeferredCommandThread); tests give a queue one of its own.
+    internal SharpEmu.HLE.GuestGpuProgress Progress { get; init; } = SharpEmu.HLE.GuestGpuProgress.Shared;
 
     // SHARPEMU_TRACE_BOUNDARY_WAITS=1 (diagnostic): a frame boundary wait that lasts past 5 s says, every 5 s, which
     // ticket it waits for, how far the worker has retired them and what heads the queues.
@@ -830,8 +834,15 @@ public sealed class CommandStreamQueue
                 return HasRunnableWorkLocked();
             }
 
+            var waitStarted = TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             WaitWatchingLocked(timeoutMilliseconds);
-            return HasRunnableWorkLocked();
+            var runnable = HasRunnableWorkLocked();
+            if (TransportPathStats.Enabled)
+            {
+                TransportPathStats.NoteStreamIdle(System.Diagnostics.Stopwatch.GetTimestamp() - waitStarted, runnable);
+            }
+
+            return runnable;
         }
     }
 
@@ -1011,6 +1022,40 @@ public sealed class CommandStreamQueue
         }
 
         return woke;
+    }
+
+    /// <summary>Watched waits re-read between slices because other queues stayed runnable.</summary>
+    public ulong BusyWatchRechecks { get; private set; }
+
+    private long _lastBusyWatchRecheckTicks;
+
+    private static readonly long WatchIntervalTicks =
+        WatchIntervalMilliseconds * System.Diagnostics.Stopwatch.Frequency / 1000;
+
+    // Caller holds the gate; at every slice. The idle waits above re-read watched heads only while nothing is runnable,
+    // so a head parked on a label the guest CPU writes stayed parked as long as other queues kept work: no notification
+    // reaches it, and since a yielding release wakes only the older compute heads (SHARPEMU_CP_YIELD_WAKES_OLDER),
+    // releases no longer re-ran it either. Re-read at most once per watch interval while busy, so such a head resumes
+    // within the interval plus a slice, as it does when the stream is idle.
+    private void RecheckWatchedWhileBusyLocked()
+    {
+        if (WatchIntervalMilliseconds == 0)
+        {
+            return;
+        }
+
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (now - _lastBusyWatchRecheckTicks < WatchIntervalTicks)
+        {
+            return;
+        }
+
+        _lastBusyWatchRecheckTicks = now;
+        if (HasWatchedHeadLocked())
+        {
+            BusyWatchRechecks++;
+            _ = RecheckWatchedLocked();
+        }
     }
 
     // Waits the whole interval unless a submission becomes runnable; stopping does not cut it short.
@@ -1700,11 +1745,65 @@ public sealed class CommandStreamQueue
 
             if (!runnableOnly)
             {
-                RetryBlocked();
+                if (YieldWakesOlderOnly)
+                {
+                    RetryOlderBlockedLocked(queueId, admissionOrdinal);
+                }
+                else
+                {
+                    RetryBlocked();
+                }
             }
 
             return true;
         }
+    }
+
+    // SHARPEMU_CP_YIELD_WAKES_OLDER=0 retries every blocked head at a release's first yield, as before. Otherwise a head
+    // the release does not yield to (graphics, a younger compute head) stays parked if its wait is one the busy poll
+    // re-reads (RecheckWatchedWhileBusyLocked); waking it here only ran a slice that found the wait unmet and parked
+    // again. Any other wait has no poll behind it and is retried as before.
+    internal static readonly bool DefaultYieldWakesOlderOnly =
+        Environment.GetEnvironmentVariable("SHARPEMU_CP_YIELD_WAKES_OLDER") != "0";
+
+    internal bool YieldWakesOlderOnly { get; set; } = DefaultYieldWakesOlderOnly;
+
+    /// <summary>Blocked heads a yielding release retried, and those it left to the busy poll.</summary>
+    public ulong YieldRetries { get; private set; }
+
+    public ulong YieldRetriesSkipped { get; private set; }
+
+    // Caller holds the gate. RetryBlocked without the heads the busy poll covers (YieldToOlderWork).
+    private void RetryOlderBlockedLocked(int queueId, ulong admissionOrdinal)
+    {
+        // A wake like any other: a slice running now has not parked yet and stays runnable (WakesRacedWithSlice).
+        _wakeGeneration++;
+        var retried = false;
+        for (var other = 0; other < QueueCount; other++)
+        {
+            if (other == queueId || _queues[other].First is not { Value.Blocked: true } head)
+            {
+                continue;
+            }
+
+            if ((other != 0 && head.Value.AdmissionOrdinal < admissionOrdinal) || !head.Value.Wait.Watched || WatchIntervalMilliseconds == 0)
+            {
+                head.Value.Blocked = false;
+                YieldRetries++;
+                retried = true;
+            }
+            else
+            {
+                YieldRetriesSkipped++;
+            }
+        }
+
+        if (retried)
+        {
+            BlockedRetries++;
+        }
+
+        PulseWaitersLocked();
     }
 
     // A younger release waits for this submission (YieldToOlderWork).
@@ -1743,6 +1842,7 @@ public sealed class CommandStreamQueue
                 throw _host.Fatal("The command stream queue is already processing a slice.");
             }
 
+            RecheckWatchedWhileBusyLocked();
             if (IsControlBarrierReadyLocked())
             {
                 control = _controlBarriers.Dequeue();
@@ -2001,6 +2101,11 @@ public sealed class CommandStreamQueue
             PulseWaitersLocked();
         }
 
+        if (result is SliceResult.Progressed or SliceResult.Completed)
+        {
+            Progress.Advance();
+        }
+
         if (submission!.QueueId == TraceQueueId)
             Console.Error.WriteLine(
                 $"[GPU][QTRACE] end q={submission.QueueId} sub={submission.SubmissionId} result={result} " +
@@ -2188,6 +2293,10 @@ public sealed class CommandStreamQueue
             processor.ResetCounters();
             processor.SetFlip(default);
             SubmissionsStarted++;
+            if (TransportPathStats.Enabled && submission.EnqueuedTicks != 0)
+            {
+                TransportPathStats.NoteFirstSlice(System.Diagnostics.Stopwatch.GetTimestamp() - submission.EnqueuedTicks);
+            }
         }
 
         SlicesRun++;
@@ -2282,6 +2391,7 @@ public sealed class CommandStreamQueue
             submission.ReleaseCommandBytes();
         }
 
+        _host.EndSlice();
         return complete;
     }
 

@@ -72,11 +72,12 @@ public readonly record struct AtomicMemoryPacket(
     public static AtomicMemoryPacket Add32(ulong address, uint addend) =>
         Decode(0x4Fu | (2u << 8), (uint)address, (uint)(address >> 32), addend, 0, 0, 0, 0);
 
-    /// <summary>Adds to a guest dword under the shared atomic gate, as an end-of-pipe completion does.</summary>
+    /// <summary>Adds to a guest dword under its word's gate, as an end-of-pipe completion does.</summary>
     public static bool TryAdd32(ICpuMemory memory, ulong address, uint addend) =>
         Add32(address, addend).TryApply(memory.TryRead, memory, out _, out _, out _);
 
-    // Applies the operation once, read-modify-write, under the shared atomic gate.
+    // Applies the operation once, read-modify-write, under its word's gate. The reader may not wait for a store to these
+    // bytes that takes the gate to land: settle them first (ICommandStreamHost.SettleGuestBytes).
     public bool TryApply(
         GuestReader read,
         ICpuMemory memory,
@@ -92,7 +93,7 @@ public readonly record struct AtomicMemoryPacket(
             return false;
         }
 
-        lock (GuestAtomicGate.Lock)
+        using (GuestAtomicGate.Enter(Address))
         {
             Span<byte> bytes = stackalloc byte[sizeof(ulong)];
             var valueBytes = bytes[..ByteCount];
@@ -164,8 +165,64 @@ public readonly record struct AtomicMemoryPacket(
     }
 }
 
-// One gate for every guest atomic and semaphore update, so concurrent producers serialize.
+// Serializes the host's read-modify-writes of one guest word: the atomic and semaphore packets of a stream, and the
+// end-of-pipe atomic adds a completion lands. One gate per 8-byte word, not one for all of them, because the store inside
+// it may wait for submissions to complete (a writeback over the same bytes), and an add the completion thread owes to
+// another word comes before those completions: with one gate for every word the two waited for each other. An add owed to
+// the same word has landed before the gate is taken (ICommandStreamHost.SettleGuestBytes).
 public static class GuestAtomicGate
 {
-    public static readonly object Lock = new();
+    private sealed class Word
+    {
+        public int Users;
+    }
+
+    private static readonly Dictionary<ulong, Word> Words = [];
+
+    public static Hold Enter(ulong address)
+    {
+        var key = address & ~7UL;
+        Word? word;
+        lock (Words)
+        {
+            if (!Words.TryGetValue(key, out word))
+            {
+                Words[key] = word = new Word();
+            }
+
+            word.Users++;
+        }
+
+        Monitor.Enter(word);
+        return new Hold(key, word);
+    }
+
+    /// <summary>Whether some thread holds or waits for the word's gate.</summary>
+    internal static bool InUse(ulong address)
+    {
+        lock (Words)
+        {
+            return Words.ContainsKey(address & ~7UL);
+        }
+    }
+
+    public readonly ref struct Hold
+    {
+        private readonly ulong _key;
+        private readonly object _word;
+
+        internal Hold(ulong key, object word) => (_key, _word) = (key, word);
+
+        public void Dispose()
+        {
+            Monitor.Exit(_word);
+            lock (Words)
+            {
+                if (--((Word)_word).Users == 0)
+                {
+                    Words.Remove(_key);
+                }
+            }
+        }
+    }
 }

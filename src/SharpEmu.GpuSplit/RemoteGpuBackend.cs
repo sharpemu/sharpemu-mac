@@ -140,6 +140,7 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
             Address = address,
             SubmissionId = submissionId,
             ViewLogSequence = _session.ViewLogSequence,
+            SentClockLow = TransportStats.Enabled ? TransportStats.ClockLow | 1 : 0,
         };
         var writer = _session.Writer;
         lock (writer.Gate)
@@ -262,6 +263,10 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
             out QueryResponse response, SplitGpuSession.CallNanoseconds)
             ? (response.A, response.D, response.B, response.C)
             : (0, 0, 0, 0);
+
+    // The GPU process writes its own lines (it shares this one's console). It answers on a thread of its own, so an answer
+    // that does not come within the seconds a report may take says its threads hang on a lock the answer needs.
+    public bool ReportStall() => _session.AskStallReport();
 
     public void RequestClose()
     {

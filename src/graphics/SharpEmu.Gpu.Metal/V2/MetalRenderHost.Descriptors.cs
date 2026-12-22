@@ -207,11 +207,13 @@ internal sealed partial class MetalRenderHost
 
     public IResourcePreparation BeginPreparation()
     {
+        using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawPreparationBegin);
         if (_preparation is not null)
         {
             throw Fatal("A Metal resource preparation is already open.");
         }
 
+        PreparationProbe?.Invoke();
         // Acquire the decoded frame before any stage selects its movie planes.
         PumpHostMovieFrame();
 
@@ -260,6 +262,7 @@ internal sealed partial class MetalRenderHost
 
     private void EndPreparation()
     {
+        using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawPreparationEnd);
         // A draw that acquired its attachments and then never began its pass leaves no
         // upload waiting past its own preparation.
         _imageCache.DrainDeferredRefreshes();
@@ -791,9 +794,10 @@ internal sealed partial class MetalRenderHost
             _imageCache.TraceStencilTwin(in request, storage: true);
         }
 
-        if (!storage && _imageCache.TryFindStencilTwin(in request, out var stencilTwin))
+        if (!storage && _imageCache.TryFindStencilTwin(
+                in request, compute: prepared.Program.Stage == ShaderStageKind.Compute, out var stencilTwin))
         {
-            // A multisampled depth image's stencil read as 8-bit integers: its own stencil view.
+            // A depth image's stencil read as 8-bit integers: its own stencil view (MetalImageCache.StencilTwin.cs).
             prepared.Images[index] = stencilTwin;
             prepared.Requests[index] = request;
             prepared.IsStorage[index] = false;
@@ -1117,11 +1121,13 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private static void LandBeforePreparation(IMetalImageCacheOwner owner, ulong address, ulong size)
+    private void LandBeforePreparation(IMetalImageCacheOwner owner, ulong address, ulong size)
     {
         if (address != 0 && size != 0 && size <= ulong.MaxValue - address)
         {
             owner.LandCompletionStores(address, size);
+            // An acquire of an image lands the stores under the whole image, which can reach past the request.
+            _imageCache.LandCompletionStoresUnderImagesOver(address, size);
         }
     }
 
@@ -2340,17 +2346,22 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private ulong UploadDeviceAddressTable()
     {
-        if (_deviceAddressTable != 0 && _deviceAddressTableSerial == _submissionSerial)
-        {
-            return _deviceAddressTable;
-        }
-
         // The table is the registry's mapped spans. Without a registry it would be empty,
         // and every load through a raw guest pointer would read zero and every store and
         // atomic would be dropped without a word.
         var gpuMemory = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current ??
             throw Fatal("A device-address program needs the guest GPU memory registry to build its page table.");
         var spanVersion = gpuMemory.SpanVersion;
+        // One table per command buffer, unless the mapped spans moved since it was built: a mapping added while the
+        // buffer is open (a new mapping does not drain the GPU) must reach the dispatches recorded after it, or their
+        // lookups find no entry, loads read zero and stores are dropped. The new table is a new allocation, so the
+        // dispatches already recorded keep reading the one they were given.
+        if (_deviceAddressTable != 0 && _deviceAddressTableSerial == _submissionSerial &&
+            spanVersion == _deviceAddressSpanVersion)
+        {
+            return _deviceAddressTable;
+        }
+
         if (spanVersion != _deviceAddressSpanVersion)
         {
             RebuildDeviceAddressEntries(gpuMemory);
@@ -2375,12 +2386,24 @@ internal sealed partial class MetalRenderHost
             }
         }
         var range = _guestMemory.Allocate((ulong)table.ByteSize, 256, out var span);
-        table.Write(span, DeviceAddressReachEnabled ? _deviceAddressNamedWindows : null);
+        WriteDeviceAddressTable(table, span, DeviceAddressReachEnabled ? _deviceAddressNamedWindows : null);
         _deviceAddressTable = range.GpuAddress;
         _deviceAddressEntryCount = (uint)table.Count;
         _deviceAddressTableSerial = _submissionSerial;
         return _deviceAddressTable;
     }
+
+    // SHARPEMU_METAL_V2_DEVICE_ADDRESS_TABLE_MEMO (on unless "0"): the table a submission uploads is the bytes the last
+    // one wrote, copied, while the table's entries (MetalDeviceAddressTable.Generation) and the named windows that flag
+    // them are the same; Write runs again only when one of them moved. Demon's Souls writes it ~25 times a frame,
+    // almost always unchanged.
+    internal bool DeviceAddressTableMemo { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DEVICE_ADDRESS_TABLE_MEMO") != "0";
+
+    private readonly MetalDeviceAddressTableMemo _deviceAddressTableMemo = new();
+
+    private void WriteDeviceAddressTable(MetalDeviceAddressTable table, Span<byte> span, MetalWindowSet? namedWindows) =>
+        _deviceAddressTableMemo.Write(table, span, namedWindows, DeviceAddressTableMemo);
 
     private int _deviceAddressGranulesLogged = -1;
 

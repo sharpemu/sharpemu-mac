@@ -189,6 +189,21 @@ public interface ICommandStreamHost
     // write, unlike the packets themselves. A host that defers work completes it first.
     bool TryReadGuestOperand(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
 
+    /// <summary>
+    /// Before the stream reads, changes and stores a guest word itself (an atomic or semaphore packet): returns once every
+    /// earlier write of the stream to these bytes is in guest memory and none can land over the store that follows. It may
+    /// wait, so the caller holds no <see cref="Packets.GuestAtomicGate"/>: a completion takes it to land an atomic add.
+    /// </summary>
+    void SettleGuestBytes(ulong address, ulong size)
+    {
+    }
+
+    /// <summary>
+    /// Reads bytes <see cref="SettleGuestBytes"/> settled, under the word's gate. A host whose settle does nothing has no
+    /// store that needs the gate to land, and reads them as any operand.
+    /// </summary>
+    bool TryReadSettledGuest(ulong address, Span<byte> destination) => TryReadGuestOperand(address, destination);
+
     // What the host knows about a guest range a read of the stream could not read (mapped, unmapped since, private),
     // for the fatal that ends the stream. Diagnostics only.
     string DescribeGuestRead(ulong address, ulong size) => string.Empty;
@@ -318,6 +333,11 @@ public interface ICommandStreamHost
 
     void FlushSlice() => Flush();
 
+    // The slice BeginSubmission started has ended (after its FlushSlice, its completion and its garbage collection).
+    void EndSlice()
+    {
+    }
+
     // A frame boundary: submits what the frame recorded. The submitter resumes once it returns, so a
     // host that runs the stream ahead of its recording returns only after the frame is recorded.
     void FlushFrame() => Flush();
@@ -335,6 +355,22 @@ public interface ICommandStreamHost
     void RunGarbageCollector();
 
     void EmitGlobalBarrier();
+
+    // An acquire, release or cache event orders earlier shader stores before later work: with barrier, the global
+    // barrier; with release, ReleaseShaderWrites after it. One call, so a host that queues host work for another thread
+    // queues one item for both (and may leave out a repeat with nothing queued since).
+    void OrderShaderWrites(bool barrier, bool release)
+    {
+        if (barrier)
+        {
+            EmitGlobalBarrier();
+        }
+
+        if (release)
+        {
+            ReleaseShaderWrites();
+        }
+    }
 
     // The guest waited for or invalidated earlier shader stores (a pixel-shader partial flush,
     // a cache flush, an acquire), so a consumer of them can follow. A host whose executor keeps

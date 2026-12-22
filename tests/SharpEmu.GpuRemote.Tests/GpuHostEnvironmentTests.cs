@@ -35,24 +35,48 @@ public sealed class GpuHostEnvironmentTests
     }
 
     // Upstream 7a25bbea34 caps the gen0 budget of its game processes (GcFootprint); the GPU host is started by
-    // GpuProcessLauncher instead, which sets the same cap beside the gen0 size and keeps one the user set.
+    // GpuProcessLauncher instead, which sets the same cap beside the gen0 size and keeps one the user set. The runtime
+    // reads the cap as GCGen0MaxBudget, case-sensitively on macOS; a cap under the old GCgen0MaxBudget spelling, which
+    // it ignores, is passed on under the one it reads.
     [Fact]
     public void TheGpuHostIsStartedWithTheGen0BudgetCapUnlessTheUserSetOne()
     {
-        const string name = "DOTNET_GCgen0MaxBudget";
-        var saved = Environment.GetEnvironmentVariable(name);
-        try
+        const string name = "DOTNET_GCGen0MaxBudget";
+        const string legacy = "DOTNET_GCgen0MaxBudget";
+        var block = GpuProcessLauncher.EnvironmentBlock(new System.Collections.Hashtable());
+        Assert.Contains($"{name}=0x4000000", block);
+
+        block = GpuProcessLauncher.EnvironmentBlock(new System.Collections.Hashtable { [name] = "0" });
+        Assert.Single(block, entry => entry.StartsWith($"{name}=", StringComparison.Ordinal));
+        Assert.Contains($"{name}=0", block);
+
+        block = GpuProcessLauncher.EnvironmentBlock(new System.Collections.Hashtable { [legacy] = "0x8000000" });
+        Assert.Single(block, entry => entry.StartsWith($"{name}=", StringComparison.Ordinal));
+        Assert.Contains($"{name}=0x8000000", block);
+    }
+
+    // SHARPEMU_GPU_HOST_DOTNET_<name> sets DOTNET_<name> for the GPU host alone: it replaces the value this process
+    // inherited (the bundle sets the GC budgets for the emulator), and an empty one drops it so the host default applies.
+    [Fact]
+    public void AHostOverrideReplacesTheInheritedRuntimeVariable()
+    {
+        const string prefix = GpuProcessLauncher.HostOverridePrefix;
+        var environment = new System.Collections.Hashtable
         {
-            Environment.SetEnvironmentVariable(name, null);
-            Assert.Contains($"{name}=0x4000000", GpuProcessLauncher.EnvironmentBlock());
-            Environment.SetEnvironmentVariable(name, "0");
-            var block = GpuProcessLauncher.EnvironmentBlock();
-            Assert.Contains($"{name}=0", block);
-            Assert.Single(block, entry => entry.StartsWith($"{name}=", StringComparison.Ordinal));
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(name, saved);
-        }
+            ["DOTNET_GCgen0size"] = "0x1000000",
+            [prefix + "GCgen0size"] = "0x2000000",
+            [prefix + "GCgen1size"] = "0x3000000",
+        };
+        var block = GpuProcessLauncher.EnvironmentBlock(environment);
+        Assert.Single(block, entry => entry.StartsWith("DOTNET_GCgen0size=", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("DOTNET_GCgen0size=0x2000000", block);
+        Assert.Contains("DOTNET_GCgen1size=0x3000000", block);
+
+        environment[prefix + "GCgen0size"] = "";
+        environment.Remove(prefix + "GCgen1size");
+        block = GpuProcessLauncher.EnvironmentBlock(environment);
+        Assert.Single(block, entry => entry.StartsWith("DOTNET_GCgen0size=", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("DOTNET_GCgen0size=0x4000000", block);
+        Assert.DoesNotContain(block, entry => entry.StartsWith("DOTNET_GCgen1size=", StringComparison.OrdinalIgnoreCase));
     }
 }

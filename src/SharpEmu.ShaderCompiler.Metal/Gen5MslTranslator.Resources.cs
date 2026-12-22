@@ -127,6 +127,16 @@ public static partial class Gen5MslTranslator
             compiled = context.TryCompile(out shader, out error);
         }
 
+        if (!compiled && context.ExactLanesRefusal is { } refusal)
+        {
+            // Not a guess: the previous analysis bounds every register an instruction may read.
+            Interlocked.Increment(ref _exactLanesRefused);
+            Console.Error.WriteLine($"[MSL][EXACT-LANES] 0x{request.Hash:X16} retranslated with the previous analysis: {refusal}");
+            options = options with { ExactLaneUnobservedWrites = false };
+            context = new CompilationContext(request, options, sharedCalls);
+            compiled = context.TryCompile(out shader, out error);
+        }
+
         if (!compiled)
         {
             // A run of VALU writes emitted something that is not lane-local; the program is
@@ -137,6 +147,7 @@ public static partial class Gen5MslTranslator
             }
 
             Interlocked.Increment(ref _execRunsRefused);
+            Console.Error.WriteLine($"[MSL][EXEC-RUNS] 0x{request.Hash:X16} retranslated with a guard per write");
             if (!new CompilationContext(request, options with { ExecRuns = false }, sharedCalls).TryCompile(out shader, out error))
             {
                 return false;
@@ -495,15 +506,65 @@ public static partial class Gen5MslTranslator
         // sharpemu_resolve_device_address, which a multi-dword record resolves once, stays inline,
         // and only the programs CompactMemoryAccessPolicy selects take this form. Below its threshold
         // both stay static inline and the module text is unchanged.
-        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false) =>
+        private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false,
+            bool deviceFallbackCalls = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
                 ("device_address_linkage", outOfLineDeviceAddresses ? "__attribute__((noinline)) static" : "static inline"),
+                ("device_fallbacks", deviceFallbackCalls ? DeviceFallbackHelpers : string.Empty),
                 ("missing_device_word", MissingDeviceWord(walksBvh)),
                 ("address_mask", FormatULong(DeviceAddressPaging.AddressMask)),
                 ("page_bits", DeviceAddressPaging.PageBits.ToString(CultureInfo.InvariantCulture)),
                 ("page_offset_mask", FormatULong(DeviceAddressPaging.PageOffsetMask)),
                 ("search_steps", AddressRangeSearchSteps.ToString(CultureInfo.InvariantCulture))));
+
+        // The per-dword path of a multi-dword device-address access whose span did not resolve whole
+        // (Gen5MslCodegenOptions.DeviceFallbackCalls): out of line, so each dword of the rare path is a call
+        // instead of another inlined copy of the page-table walk. The same functions, so the same words,
+        // faults and range cache.
+        private const string DeviceAddressParameters =
+            "device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache";
+
+        private const string DeviceAddressArgumentNames = "ranges, range_count, faults, fault_words, cache";
+
+        internal const string DeviceFallbackHelpers =
+            "// The per-dword path of a multi-dword access whose span did not resolve whole (it crosses a page or is\n" +
+            "// unmapped): out of line, one call where each dword inlined the page-table walk.\n" +
+            "__attribute__((noinline)) static uint sharpemu_load_device_dword_fallback(" + DeviceAddressParameters + ", ulong address)\n" +
+            "{\n" +
+            "    return sharpemu_load_device_dword(" + DeviceAddressArgumentNames + ", address);\n" +
+            "}\n\n" +
+            "__attribute__((noinline)) static void sharpemu_store_device_dword_fallback(" + DeviceAddressParameters + ", ulong address, uint value)\n" +
+            "{\n" +
+            "    sharpemu_store_device_dword(" + DeviceAddressArgumentNames + ", address, value);\n" +
+            "}\n\n";
+
+        internal const string CoherentDeviceFallbackHelpers =
+            "__attribute__((noinline)) static uint sharpemu_load_device_dword_coherent_fallback(" + DeviceAddressParameters + ", ulong address)\n" +
+            "{\n" +
+            "    return sharpemu_load_device_dword_coherent(" + DeviceAddressArgumentNames + ", address);\n" +
+            "}\n\n";
+
+        // The dword load or store a span's fallback calls. Records which out-of-line copies the program needs, so
+        // the preludes hold only those (a program with no multi-dword device access is unchanged).
+        private string DeviceFallback(string function)
+        {
+            if (!_options.DeviceFallbackCalls || _outOfLineDeviceAddresses)
+            {
+                return function;
+            }
+
+            if (function.EndsWith("_coherent", StringComparison.Ordinal))
+            {
+                _usesCoherentDeviceFallbackCalls = true;
+            }
+            else
+            {
+                _usesDeviceFallbackCalls = true;
+            }
+
+            return function + "_fallback";
+        }
 
         // What a dword of a page the dispatch has not mapped reads (resource_prelude.msl and
         // coherent_load_prelude.msl): all ones in a program with a BVH intersection (upstream
@@ -842,12 +903,11 @@ public static partial class Gen5MslTranslator
 
         // ---- scalar memory ----
 
-        // One dword of a buffer whose V# lives in scalar registers rather than in a host
-        // binding. The descriptor's first two dwords are its base address, its stride and
-        // record count say how far it reaches, and a read past that is zero - the bound
-        // the hardware applies - rather than whatever guest bytes follow the buffer.
-        private string DeviceDescriptorWord(uint descriptorRegister, string byteOffset) =>
-            DeviceDescriptorWord(DeviceDescriptorBounds(descriptorRegister), byteOffset);
+        // A device-address read whose result each lane keeps to itself, in the lanes EXEC has on only. The guard of
+        // the store it feeds does not say so: that one goes where no other lane reads the register, and a value held
+        // in a temporary is read before it. A lane that is off holds an address the program never uses, and the page
+        // table reports what it is asked for: a miss, a granule no submission named, a released page.
+        private string LaneDeviceLoad(string load) => _execKnownFull ? load : $"exec ? {load} : 0u";
 
         // The reach of a V# held in scalar registers: its base address, byte size and stride.
         private (string Base, string Size, string Stride) DeviceDescriptorBounds(uint descriptorRegister)
@@ -861,15 +921,21 @@ public static partial class Gen5MslTranslator
             return (baseAddress, size, stride);
         }
 
-        // The byte offset may differ per lane; a read past the descriptor's size is zero. A
-        // GLC read takes the device-coherent value (coherent_load_prelude).
-        private string DeviceDescriptorWord((string Base, string Size, string Stride) descriptor, string byteOffset, bool glc = false)
+        // One dword of a buffer whose V# lives in scalar registers rather than in a host
+        // binding. The descriptor's first two dwords are its base address, its stride and
+        // record count say how far it reaches, and a read past that is zero - the bound
+        // the hardware applies - rather than whatever guest bytes follow the buffer. A GLC
+        // read takes the device-coherent value (coherent_load_prelude). perLane: a vector load,
+        // whose offset is a lane's own and which a lane EXEC has off does not perform
+        // (LaneDeviceLoad); a scalar load runs whatever EXEC is.
+        private string DeviceDescriptorWord((string Base, string Size, string Stride) descriptor, string byteOffset, bool glc, bool perLane)
         {
             var address = DeviceDescriptorWordAddress(descriptor, byteOffset);
+            var inRange = DeviceDescriptorWordInRange(descriptor, byteOffset);
             _usesCoherentLoads |= glc;
             return Temp(
                 "uint",
-                $"({DeviceDescriptorWordInRange(descriptor, byteOffset)} ? " +
+                $"({(perLane ? ExecCondition(inRange) : inRange)} ? " +
                 $"sharpemu_load_device_dword{(glc ? "_coherent" : string.Empty)}({DeviceArguments}, {address}) : 0u)");
         }
 
@@ -1011,7 +1077,8 @@ public static partial class Gen5MslTranslator
         // A formatted load from a V# held in scalar registers: the element's bytes are read
         // through the device-address page table at an offset from the descriptor's base, and
         // a component whose bytes reach past the descriptor's size is out of range. A read
-        // runs only when it is in range, so it never touches the guest bytes that follow.
+        // runs only when it is in range, so it never touches the guest bytes that follow,
+        // and only in the lanes EXEC has on (LaneDeviceLoad).
         private FormatMemory DeviceFormatMemory((string Base, string Size, string Stride) descriptor, bool glc = false)
         {
             _usesCoherentLoads |= glc;
@@ -1019,7 +1086,7 @@ public static partial class Gen5MslTranslator
                 (byteOffset, bytes) => Temp("bool", DeviceBufferFits(descriptor, byteOffset, bytes)),
                 (byteOffset, bytes, inBounds) => Temp(
                     "uint",
-                    $"({bytes} != 0u && {inBounds}) ? sharpemu_load_device_unaligned{(glc ? "_coherent" : string.Empty)}({DeviceArguments}, " +
+                    $"({ExecCondition($"{bytes} != 0u && {inBounds}")}) ? sharpemu_load_device_unaligned{(glc ? "_coherent" : string.Empty)}({DeviceArguments}, " +
                     $"({descriptor.Base} + (ulong){byteOffset}) & {FormatULong(DeviceAddressPaging.AddressMask)}, {bytes}) : 0u"),
                 LoadWords: null,
                 ZeroInvalidFormat: true);
@@ -1413,7 +1480,7 @@ public static partial class Gen5MslTranslator
                 _usesCoherentLoads |= control.Glc;
                 StoreSubdwordLoad(
                     control.VectorData,
-                    $"{inRange} ? (sharpemu_load_device_unaligned{(control.Glc ? "_coherent" : string.Empty)}({DeviceArguments}, {address}, {loadBytes}u) & {FormatUInt(loadBytes == 1 ? 0xFFu : 0xFFFFu)}) : 0u",
+                    $"{ExecCondition(inRange)} ? (sharpemu_load_device_unaligned{(control.Glc ? "_coherent" : string.Empty)}({DeviceArguments}, {address}, {loadBytes}u) & {FormatUInt(loadBytes == 1 ? 0xFFu : 0xFFFFu)}) : 0u",
                     loadBytes,
                     signExtend,
                     subwordD16,
@@ -1439,7 +1506,7 @@ public static partial class Gen5MslTranslator
 
                 for (uint index = 0; index < control.DwordCount; index++)
                 {
-                    StoreVector(control.VectorData + index, DeviceDescriptorWord(descriptor, byteOffset.At(index * sizeof(uint)), control.Glc));
+                    StoreVector(control.VectorData + index, DeviceDescriptorWord(descriptor, byteOffset.At(index * sizeof(uint)), control.Glc, perLane: true));
                 }
 
                 return true;
@@ -1691,7 +1758,7 @@ public static partial class Gen5MslTranslator
                         $"({dynamicOffset} + {FormatUInt(unchecked((uint)control.ImmediateOffsetBytes + ((uint)component * sizeof(uint))))})");
                     // Snapshot the V# before the first destination store: SDATA may overlap SBASE.
                     deviceDescriptor ??= DeviceDescriptorBounds(instruction.Sources[0].Value);
-                    value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc);
+                    value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc, perLane: false);
                 }
                 else if (entry.Kind == MemoryResourceKind.ScalarBuffer &&
                          TryScalarBufferRun(component, out var run))
@@ -1764,7 +1831,8 @@ public static partial class Gen5MslTranslator
                         var spanWord = control.Glc
                             ? $"atomic_load_explicit((device atomic_uint*)({deviceSpan} + {component}), memory_order_relaxed)"
                             : $"{deviceSpan}[{component}]";
-                        value = Temp("uint", $"{deviceSpanValid} ? {spanWord} : {componentLoad}");
+                        var fallbackLoad = $"{DeviceFallback($"sharpemu_load_device_dword{(control.Glc ? "_coherent" : string.Empty)}")}({DeviceArguments}, {componentAddress})";
+                        value = Temp("uint", $"{deviceSpanValid} ? {spanWord} : {fallbackLoad}");
                     }
                     else
                     {
@@ -1926,7 +1994,7 @@ public static partial class Gen5MslTranslator
                     _indent++;
                     for (uint index = 0; index < control.DwordCount; index++)
                     {
-                        Line($"sharpemu_store_device_dword({DeviceArguments}, {address} + {index * sizeof(uint)}ul, v[{control.SourceVectorRegister + index}]);");
+                        Line($"{DeviceFallback("sharpemu_store_device_dword")}({DeviceArguments}, {address} + {index * sizeof(uint)}ul, v[{control.SourceVectorRegister + index}]);");
                     }
 
                     _indent--;
@@ -1953,7 +2021,7 @@ public static partial class Gen5MslTranslator
             {
                 StoreSubdwordLoad(
                     control.DestinationVectorRegister,
-                    $"sharpemu_load_device_unaligned{coherent}({DeviceArguments}, {address}, {loadBytes}u) & {FormatUInt(loadBytes == 1 ? 0xFFu : 0xFFFFu)}",
+                    LaneDeviceLoad($"sharpemu_load_device_unaligned{coherent}({DeviceArguments}, {address}, {loadBytes}u) & {FormatUInt(loadBytes == 1 ? 0xFFu : 0xFFFFu)}"),
                     loadBytes,
                     signExtend,
                     d16,
@@ -1968,6 +2036,11 @@ public static partial class Gen5MslTranslator
             }
 
             var aligned = Temp("ulong", $"{address} & ~3ul");
+            if (TryEmitAddressRegionLoad(instruction, aligned))
+            {
+                return true;
+            }
+
             if (control.Glc && control.DwordCount == 2)
             {
                 StorePairLoad(
@@ -1998,7 +2071,7 @@ public static partial class Gen5MslTranslator
                         : $"{span}[{index}]";
                     StoreVector(
                         control.DestinationVectorRegister + index,
-                        $"{spanValid} ? {spanWord} : sharpemu_load_device_dword{coherent}({DeviceArguments}, {componentAddress})",
+                        $"{spanValid} ? {spanWord} : {DeviceFallback($"sharpemu_load_device_dword{coherent}")}({DeviceArguments}, {componentAddress})",
                         guardWithExec: false);
                 }
 
@@ -2014,9 +2087,9 @@ public static partial class Gen5MslTranslator
             for (uint index = 0; index < control.DwordCount; index++)
             {
                 var componentAddress = index == 0 ? aligned : $"{aligned} + {index * sizeof(uint)}ul";
-                StoreVector(
-                    control.DestinationVectorRegister + index,
-                    $"sharpemu_load_device_dword{coherent}({DeviceArguments}, {componentAddress})");
+                var register = control.DestinationVectorRegister + index;
+                var loaded = $"sharpemu_load_device_dword{coherent}({DeviceArguments}, {componentAddress})";
+                StoreVector(register, _unobservedAluWrites.Contains(register) ? LaneDeviceLoad(loaded) : loaded);
             }
 
             return true;

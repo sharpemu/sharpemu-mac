@@ -1,0 +1,347 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Globalization;
+
+namespace SharpEmu.HLE.Diagnostics;
+
+/// <summary>Where a live switch's new value takes effect (<see cref="LiveSwitch"/>).</summary>
+public enum LiveOwner
+{
+    /// <summary>
+    /// The GPU worker, at its frame boundary: a flip published (<see cref="LiveAb.WorkerFrame"/>), after the frame's
+    /// command buffer went out and before the next item. The process whose worker commits the value acknowledges it.
+    /// </summary>
+    Worker,
+
+    /// <summary>At once, on the controller's thread: a value no cache or state depends on (the delay probe).</summary>
+    Immediate,
+}
+
+/// <summary>
+/// A switch whose value can change while the game runs (docs/macos/configuration.md, "Live switches"). Its initial
+/// value is read from the environment as the static switch was. A new value is requested by the live controller
+/// (<see cref="LiveAb"/>) and committed by the owner (<see cref="LiveOwner"/>) at a safe point; on commit the owner's
+/// subscribers run on that thread and reset whatever depends on the switch. Code reads either <see cref="Value"/>
+/// (one volatile load) or a field of its own that a subscriber writes at the safe point (one load).
+/// </summary>
+public sealed class LiveSwitch
+{
+    private readonly Func<string, int?> _parseLive;
+    private readonly Func<int, string> _format;
+    private readonly object _gate = new();
+    private readonly List<(WeakReference? Target, Action<object?, int> Apply)> _subscribers = [];
+    private volatile int _value;
+    private int _pending;
+    private int _hasPending;
+    private long _pendingWindow;
+    private long _pendingSince;
+
+    internal LiveSwitch(string name, LiveOwner owner, string allowed, int initial, Func<string, int?> parseLive,
+        Func<int, string> format)
+    {
+        Name = name;
+        Owner = owner;
+        Allowed = allowed;
+        Initial = initial;
+        _value = initial;
+        _parseLive = parseLive;
+        _format = format;
+    }
+
+    public string Name { get; }
+
+    public LiveOwner Owner { get; }
+
+    /// <summary>The values a schedule or a <c>set</c> command may give, for messages.</summary>
+    public string Allowed { get; }
+
+    /// <summary>The value at start (the environment's).</summary>
+    public int Initial { get; }
+
+    /// <summary>The committed value: one volatile load.</summary>
+    public int Value => _value;
+
+    public string Text => _format(_value);
+
+    public string Format(int value) => _format(value);
+
+    /// <summary>The value <paramref name="text"/> names, or null when it is not one of <see cref="Allowed"/>.</summary>
+    public int? Parse(string text) => _parseLive(text.Trim());
+
+    internal bool HasPending => Volatile.Read(ref _hasPending) != 0;
+
+    /// <summary>
+    /// Runs <paramref name="apply"/> with the new value on the owner's thread at every commit, while
+    /// <paramref name="target"/> lives (held weakly: render hosts come and go in tests).
+    /// </summary>
+    public void Subscribe<T>(T target, Action<T, int> apply) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(apply);
+        lock (_gate)
+        {
+            _subscribers.RemoveAll(entry => entry.Target is { IsAlive: false });
+            _subscribers.Add((new WeakReference(target), (held, value) => apply((T)held!, value)));
+        }
+    }
+
+    /// <summary>Runs <paramref name="apply"/> with the new value on the owner's thread at every commit.</summary>
+    public void Subscribe(Action<int> apply)
+    {
+        ArgumentNullException.ThrowIfNull(apply);
+        lock (_gate)
+        {
+            _subscribers.Add((null, (_, value) => apply(value)));
+        }
+    }
+
+    /// <summary>Asks the owner to take <paramref name="value"/> at its next safe point (for window <paramref name="window"/>).</summary>
+    internal void Request(int value, long window, long now)
+    {
+        lock (_gate)
+        {
+            _pending = value;
+            _pendingWindow = window;
+            _pendingSince = now;
+            Volatile.Write(ref _hasPending, 1);
+        }
+    }
+
+    /// <summary>The owner's safe point: commits a requested value and runs the subscribers on this thread.</summary>
+    internal bool TryCommit(out int previous, out int value, out long window, out long requestedAt)
+    {
+        previous = value = 0;
+        window = requestedAt = 0;
+        if (Volatile.Read(ref _hasPending) == 0)
+        {
+            return false;
+        }
+
+        (WeakReference? Target, Action<object?, int> Apply)[] subscribers;
+        lock (_gate)
+        {
+            if (_hasPending == 0)
+            {
+                return false;
+            }
+
+            _hasPending = 0;
+            previous = _value;
+            value = _pending;
+            window = _pendingWindow;
+            requestedAt = _pendingSince;
+            _value = value;
+            subscribers = [.. _subscribers];
+        }
+
+        // The same value again (B then B in A B B A) resets nothing: only a change can leave state behind.
+        if (previous != value)
+        {
+            Notify(subscribers, value);
+        }
+
+        return true;
+    }
+
+    /// <summary>Sets the value at once on the calling thread, which must be the owner's (tests, and Immediate switches).</summary>
+    public void SetNow(int value)
+    {
+        (WeakReference? Target, Action<object?, int> Apply)[] subscribers;
+        int previous;
+        lock (_gate)
+        {
+            _hasPending = 0;
+            previous = _value;
+            _value = value;
+            subscribers = [.. _subscribers];
+        }
+
+        if (previous != value)
+        {
+            Notify(subscribers, value);
+        }
+    }
+
+    private static void Notify((WeakReference? Target, Action<object?, int> Apply)[] subscribers, int value)
+    {
+        foreach (var (target, apply) in subscribers)
+        {
+            if (target is null)
+            {
+                apply(null, value);
+            }
+            else if (target.Target is { } held)
+            {
+                apply(held, value);
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Every live switch (<see cref="LiveSwitch"/>), so a schedule can be checked at start in a process that never loads
+/// the code that reads the switch. Switches that change shader translation or a disk cache key are never live
+/// (<see cref="NeverLive"/>).
+/// </summary>
+public static class LiveSwitches
+{
+    private static readonly List<LiveSwitch> _all = [];
+
+    // SHARPEMU_METAL_V2_ENCODER_BARRIER: 0 = none, fence (default, 1), event (MetalRenderHost.EncoderOrderingMode order).
+    public static readonly LiveSwitch EncoderBarrier = Add(new LiveSwitch("SHARPEMU_METAL_V2_ENCODER_BARRIER", LiveOwner.Worker,
+        "0|1|fence|event",
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ENCODER_BARRIER") switch
+        {
+            "0" => 0,
+            "event" => 2,
+            _ => 1,
+        },
+        static text => text.ToLowerInvariant() switch
+        {
+            "0" or "none" => 0,
+            "1" or "fence" => 1,
+            "event" => 2,
+            _ => null,
+        },
+        static value => value switch { 0 => "0", 2 => "event", _ => "fence" }));
+
+    // An indexed indirect draw whose record is final is issued with its counts (RenderRecorder.TakeFinalRecord).
+    public static readonly LiveSwitch DirectFinalRecords = Add(Flag("SHARPEMU_DIRECT_FINAL_RECORDS"));
+
+    // A draw under the previous draw's register snapshot repeats its bound state (DrawRepeat.RepeatMode order).
+    public static readonly LiveSwitch DrawRepeat = Add(new LiveSwitch("SHARPEMU_DRAW_REPEAT", LiveOwner.Worker, "0|1|verify|census",
+        ParseDrawRepeatEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_DRAW_REPEAT")),
+        static text => text.ToLowerInvariant() switch
+        {
+            "0" or "off" => 0,
+            "1" or "on" => 1,
+            "verify" => 2,
+            "census" => 3,
+            _ => null,
+        },
+        static value => value switch { 1 => "1", 2 => "verify", 3 => "census", _ => "0" }));
+
+    // The command thread submits no resolution for a draw it expects to repeat (AgcExports.DeferWholeDraw).
+    public static readonly LiveSwitch DrawRepeatWithoutJobs = Add(Flag("SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS"));
+
+    // The idle nap of guest job workers (IdleNapExports): its length, and how long a worker that has started to nap goes
+    // on spinning first. 0 = what the title patch asked for.
+    public static readonly LiveSwitch IdleNapLength = Add(Microseconds("SHARPEMU_IDLE_NAP_LENGTH_US"));
+
+    public static readonly LiveSwitch IdleNapSpin = Add(Microseconds("SHARPEMU_IDLE_NAP_SPIN_US"));
+
+    // Scheduling of the threads a frame waits on (HostFrameThreads; FrameThreadPolicy order).
+    public static readonly LiveSwitch FrameThreadPolicy = Add(new LiveSwitch("SHARPEMU_FRAME_THREAD_POLICY", LiveOwner.Immediate,
+        "realtime|timeshare",
+        ParseFrameThreadPolicyEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_FRAME_THREAD_POLICY")),
+        // A thread that left its QoS class cannot return to it, so qos is a value at start only.
+        static text => text.ToLowerInvariant() switch
+        {
+            "realtime" => 1,
+            "timeshare" => 2,
+            _ => null,
+        },
+        static value => value switch { 1 => "realtime", 2 => "timeshare", _ => "qos" }));
+
+    /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
+    public static readonly LiveSwitch[] Delays = CreateDelays();
+
+    /// <summary>Switches a schedule must never flip, and why.</summary>
+    public static readonly IReadOnlyDictionary<string, string> NeverLive = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS"] = "it changes the MSL and the shader and pipeline cache keys",
+        ["SHARPEMU_METAL_V2_BUFFER_WORD_MESH"] = "it selects pipeline variants by buffer words (a pipeline cache key)",
+        ["SHARPEMU_METAL_V2_BUFFER_WORD_COMPUTE"] = "it selects pipeline variants by buffer words (a pipeline cache key)",
+    };
+
+    public static IReadOnlyList<LiveSwitch> All => _all;
+
+    /// <summary>The live switch named <paramref name="name"/>, or null.</summary>
+    public static LiveSwitch? Find(string name)
+    {
+        foreach (var candidate in _all)
+        {
+            if (string.Equals(candidate.Name, name, StringComparison.Ordinal))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Why <paramref name="name"/> cannot be scheduled: unknown, or not live.</summary>
+    public static string Refusal(string name) =>
+        NeverLive.TryGetValue(name, out var why)
+            ? $"{name} must not change while the game runs: {why}."
+            : $"{name} is not a live switch (a switch the code reads once at start, or a misspelling). " +
+              $"Live switches: {string.Join(", ", _all.Select(entry => entry.Name))}.";
+
+    public static int ParseDrawRepeatEnvironment(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "0" or "off" => 0,
+        null or "" or "1" or "on" => 1,
+        "verify" => 2,
+        "census" => 3,
+        _ => throw new InvalidOperationException($"SHARPEMU_DRAW_REPEAT={value} is not 0, 1, verify or census."),
+    };
+
+    public static int ParseFrameThreadPolicyEnvironment(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "0" or "qos" => 0,
+        null or "" or "1" or "realtime" => 1,
+        "timeshare" => 2,
+        _ => throw new InvalidOperationException($"SHARPEMU_FRAME_THREAD_POLICY={value} is not qos, realtime or timeshare."),
+    };
+
+    /// <summary>The start value of a switch in whole microseconds: 0 when unset, refused when not a value the switch takes.</summary>
+    internal static int ParseMicrosecondsEnvironment(string name, string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 0
+        : ParseMicroseconds(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0 to 100000 microseconds.");
+
+    private static int? ParseMicroseconds(string text) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= 100_000 ? value : null;
+
+    private static LiveSwitch Microseconds(string name) => new(name, LiveOwner.Immediate, "0..100000",
+        ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
+        ParseMicroseconds, static value => value.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>The start value of a switch that is on unless turned off: refused when neither.</summary>
+    internal static int ParseFlagEnvironment(string name, string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 1
+        : ParseFlag(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0 or 1.");
+
+    private static int? ParseFlag(string text) => text.ToLowerInvariant() switch
+    {
+        "0" or "off" => 0,
+        "1" or "on" => 1,
+        _ => null,
+    };
+
+    private static LiveSwitch Flag(string name) => new(name, LiveOwner.Worker, "0|1",
+        ParseFlagEnvironment(name, Environment.GetEnvironmentVariable(name)),
+        ParseFlag,
+        static value => value != 0 ? "1" : "0");
+
+    private static LiveSwitch Add(LiveSwitch entry)
+    {
+        _all.Add(entry);
+        return entry;
+    }
+
+    private static LiveSwitch[] CreateDelays()
+    {
+        var delays = new LiveSwitch[(int)DelaySite.Count];
+        for (var site = 0; site < delays.Length; site++)
+        {
+            delays[site] = Add(new LiveSwitch("delay." + DiagDelay.SiteName((DelaySite)site), LiveOwner.Immediate,
+                "microseconds, 0 to 100000 (fractions allowed)",
+                DiagDelay.InitialNanoseconds((DelaySite)site),
+                static text => DiagDelay.TryParseMicroseconds(text, out var nanoseconds) ? nanoseconds : null,
+                static value => DiagDelay.FormatMicroseconds(value)));
+        }
+
+        return delays;
+    }
+}

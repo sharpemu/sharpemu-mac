@@ -45,15 +45,18 @@ public readonly unsafe struct Doorbell
         _state = state;
     }
 
-    /// <summary>Publishes a signal: wakes every registered sleeper, if any.</summary>
+    /// <summary>Publishes a signal: wakes every registered sleeper, if any. True when it made the wake system call.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public void Ring()
+    public bool Ring()
     {
         Interlocked.Increment(ref _state->Sequence);
         if (Volatile.Read(ref _state->Sleepers) != 0)
         {
             RemoteWait.WakeAll(&_state->Sequence);
+            return true;
         }
+
+        return false;
     }
 
     /// <summary>
@@ -64,13 +67,16 @@ public readonly unsafe struct Doorbell
     /// sleeps again, so an item posted while the only sleeper is on its way up is still found.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public void RingOne()
+    public bool RingOne()
     {
         Interlocked.Increment(ref _state->Sequence);
         if (Volatile.Read(ref _state->Sleepers) != 0)
         {
             RemoteWait.WakeOne(&_state->Sequence);
+            return true;
         }
+
+        return false;
     }
 
     /// <summary>

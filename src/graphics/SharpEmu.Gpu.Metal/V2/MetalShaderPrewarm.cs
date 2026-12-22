@@ -31,7 +31,9 @@ internal enum MetalWarmupPhase
     Static,
 }
 
-internal sealed class MetalShaderPrewarmGate(bool disabled)
+// While it holds the game, what it compiles is what the game waits for: gpuProgress is told, so that the guest stall
+// watchdog does not end a run whose cold prewarm takes minutes.
+internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGpuProgress? gpuProgress = null)
 {
     private readonly object _sync = new();
     private bool _started;
@@ -40,6 +42,7 @@ internal sealed class MetalShaderPrewarmGate(bool disabled)
     private bool _cancelled;
     private volatile bool _released;
     private int _holdReported;
+    private int _holders;
     private int _progress;
     private int _total;
     private int _banked;
@@ -145,7 +148,11 @@ internal sealed class MetalShaderPrewarmGate(bool disabled)
         return Interlocked.Increment(ref _graphicsDone);
     }
 
-    public int Advance() => Interlocked.Increment(ref _progress);
+    public int Advance()
+    {
+        if (Volatile.Read(ref _holders) > 0) gpuProgress?.Advance();
+        return Interlocked.Increment(ref _progress);
+    }
 
     /// <summary>Whether a holder would wait right now.</summary>
     public bool IsHolding
@@ -171,25 +178,44 @@ internal sealed class MetalShaderPrewarmGate(bool disabled)
         var started = Stopwatch.GetTimestamp();
         var reported = started;
         var reporter = false;
+        var held = false;
         lock (_sync)
         {
-            while (HoldingLocked(shutdownRequested))
+            try
             {
-                if (!reporter && _running && Interlocked.Exchange(ref _holdReported, 1) == 0)
+                while (HoldingLocked(shutdownRequested))
                 {
-                    reporter = true;
-                    Console.Error.WriteLine(
-                        $"[LOADER][INFO] Shader prewarm: holding the game at its {holder} until it finishes.");
-                }
+                    if (!held)
+                    {
+                        held = true;
+                        Interlocked.Increment(ref _holders);
+                        gpuProgress?.CompileStarted();
+                    }
 
-                Monitor.Wait(_sync, 1000);
-                if (reporter && Stopwatch.GetElapsedTime(reported) >= TimeSpan.FromSeconds(5))
+                    if (!reporter && _running && Interlocked.Exchange(ref _holdReported, 1) == 0)
+                    {
+                        reporter = true;
+                        Console.Error.WriteLine(
+                            $"[LOADER][INFO] Shader prewarm: holding the game at its {holder} until it finishes.");
+                    }
+
+                    Monitor.Wait(_sync, 1000);
+                    if (reporter && Stopwatch.GetElapsedTime(reported) >= TimeSpan.FromSeconds(5))
+                    {
+                        reported = Stopwatch.GetTimestamp();
+                        var total = Volatile.Read(ref _total);
+                        var done = Volatile.Read(ref _progress);
+                        Console.Error.WriteLine(
+                            $"[LOADER][INFO] Shader prewarm: {done}/{total} ({(total == 0 ? 0 : done * 100 / total)}%)");
+                    }
+                }
+            }
+            finally
+            {
+                if (held)
                 {
-                    reported = Stopwatch.GetTimestamp();
-                    var total = Volatile.Read(ref _total);
-                    var done = Volatile.Read(ref _progress);
-                    Console.Error.WriteLine(
-                        $"[LOADER][INFO] Shader prewarm: {done}/{total} ({(total == 0 ? 0 : done * 100 / total)}%)");
+                    Interlocked.Decrement(ref _holders);
+                    gpuProgress?.CompileEnded();
                 }
             }
         }
@@ -227,7 +253,7 @@ internal static class MetalShaderPrewarm
     private static readonly nint SelName = MetalNative.Selector("name");
 
     public static readonly MetalShaderPrewarmGate Gate =
-        new(Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT") == "0");
+        new(Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT") == "0", SharpEmu.HLE.GuestGpuProgress.Shared);
 
     private static readonly object _startGate = new();
     private static bool _startRequested;

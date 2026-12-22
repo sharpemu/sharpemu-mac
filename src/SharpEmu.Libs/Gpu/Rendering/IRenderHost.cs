@@ -350,6 +350,43 @@ public interface IRenderHost
 
     bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData) => false;
 
+    // Whether a draw whose vertex or pixel program reads a flattened resource table may seal a replay basis: the host
+    // replays such a draw by binding the sealed draw's upload of the table, which is only sound while that upload stands
+    // (the engine replays only with the same table words). A host that does not keep that rule answers false.
+    bool ReplaysTableDraws => false;
+
+    // Draw repeat (DrawRepeat, RenderRecorder.Repeat.cs). The stream items the worker has finished plus the commands other
+    // threads ran on it, so two items are adjacent only when it moved by one between them; 0 when the host does not count
+    // its items, which refuses every repeat.
+    long DrawRepeatItem => 0;
+
+    // After a draw recorded as one plain native draw call: whether the host can draw it again with only another index
+    // range (the draw branch, the face passes), keeping the bindings it was encoded with. False disarms.
+    bool ArmDrawRepeat() => false;
+
+    // Once the armed draw's item has ended (its binding reset included): what its bindings stand on.
+    void SealDrawRepeat()
+    {
+    }
+
+    // Whether everything the sealed draw bound still stands (Count) or which part moved; disarms on a refusal.
+    DrawRepeat.Refusal CheckDrawRepeat() => DrawRepeat.Refusal.HostOff;
+
+    // Encodes the sealed draw again from this index range with these counts and offsets (CheckDrawRepeat passed: the
+    // encoder still holds everything else it was drawn with), and seals it for the item after this one.
+    void RepeatDrawIndexed(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount, uint firstIndex,
+        int vertexOffset, uint firstInstance) => throw Fatal("This host repeats no draw.");
+
+    // SHARPEMU_DRAW_REPEAT=verify: the state the last armed draw was encoded with besides its index buffer, as named
+    // values.
+    IReadOnlyList<(string Name, object? Value)> DescribeDrawRepeatState() => [];
+
+    // The index buffer the armed draw was last drawn from.
+    BufferBinding BoundIndexBuffer => default;
+
+    // SHARPEMU_DRAW_REPEAT=verify: the same range, or two staged copies with the same bytes.
+    bool SameBufferBytes(BufferBinding left, BufferBinding right, ulong size) => left == right;
+
     void SealDispatchReplay()
     {
     }
@@ -465,6 +502,10 @@ public interface IRenderHost
     // grid on the GPU in PrepareIndirectDraw, it answers false and the executor resolves such
     // a draw from guest memory before the pass begins. No draw is dropped either way.
     bool TakesIndirectDrawArguments(ShaderProgram vertexProgram, ulong argumentsAddress, ulong argumentsSize) => true;
+
+    // Reads an indirect draw's record when no recorded GPU work can still write it, so the draw can be issued with its
+    // counts (RenderRecorder.TakeFinalRecord). False keeps the draw indirect.
+    bool TryReadFinalIndirectRecord(ulong address, Span<byte> record) => false;
 
     // True when a targetless indirect draw that cannot be retained for replay may keep its
     // counts on the GPU; otherwise every targetless indirect draw is resolved first.

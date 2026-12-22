@@ -2363,6 +2363,7 @@ internal sealed partial class ShaderProgramCache
                 if (options.ManualInterpolation)
                 {
                     state.Add(options.PixelInputAddress);
+                    if (!Gen5ManualInterpolation.Precise) state.Add(Gen5ManualInterpolation.CacheIdentity);
                 }
                 for (var index = 0; index < options.PixelOutputs.Count; index++)
                 {

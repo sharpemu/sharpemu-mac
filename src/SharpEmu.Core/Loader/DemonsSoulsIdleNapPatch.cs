@@ -44,8 +44,12 @@ internal static class DemonsSoulsIdleNapPatch
     public const string WakeEnvironmentVariable = "SHARPEMU_DS_JOB_WAKE";
     public const string TitleId = "PPSA01342";
 
-    internal const uint DefaultIdleMicroseconds = 500;
-    internal const uint DefaultNapMicroseconds = 250;
+    // The chip shares one power budget between its cores and the GPU: twelve idle workers that spin 500 us after each job
+    // and poll between 250 us naps kept about 1.5 cores busy and held every performance core at 3.5 GHz. With a 50 us
+    // spin and 1 ms naps the cores run at 3.8 GHz and a frame in the tutorial tunnel is 3.2 ms shorter (measured in one
+    // run; either change alone gains nothing, and naps past 1 ms gain nothing more).
+    internal const uint DefaultIdleMicroseconds = 50;
+    internal const uint DefaultNapMicroseconds = 1000;
 
     // Callees, as image offsets.
     private const ulong ReadTsc = 0x863A20;

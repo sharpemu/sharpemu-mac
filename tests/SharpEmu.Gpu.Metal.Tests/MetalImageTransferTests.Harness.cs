@@ -50,6 +50,11 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
 
     void IMetalSubmissionContext.EncoderStarted(nint encoder, bool render) => EncodersStarted++;
 
+    /// <summary>The encoders ended through this context, where the host updates its encoder fence.</summary>
+    public int EncodersEnded { get; private set; }
+
+    void IMetalSubmissionContext.EncoderEnding(nint encoder, bool render) => EncodersEnded++;
+
     public void Begin() => CommandBuffer = MetalNative.Send(MetalNative.Send(_queue, SelCommandBuffer), SelRetain);
 
     public void Submit()
@@ -60,6 +65,22 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
         CommandBuffer = 0;
         CompletedSerial = SubmissionSerial;
         SubmissionSerial++;
+    }
+
+    /// <summary>
+    /// A CPU write's wait for a submission, for a cache owner: the host commits a submission it is
+    /// still recording and waits for the GPU, so this submits the open command buffer and opens the
+    /// next. An owner that only compared the serials would never complete it, and the wait has no end.
+    /// </summary>
+    public bool CompleteThrough(ulong serial)
+    {
+        if (CompletedSerial < serial && CommandBuffer != 0)
+        {
+            Submit();
+            Begin();
+        }
+
+        return CompletedSerial >= serial;
     }
 
     public nint Buffer(ReadOnlySpan<byte> bytes)

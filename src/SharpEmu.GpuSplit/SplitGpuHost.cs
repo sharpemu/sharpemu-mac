@@ -107,6 +107,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     // Under the guest process's 10-minute call timeout, so B answers (or gives up) first and a
     // bracket or unregistration is never left behind a call the guest abandoned.
     private static readonly TimeSpan LongWait = TimeSpan.FromMinutes(9);
+
+    // How long a CPU write announced by the guest holds a call thread while a writeback under it is in flight; the guest
+    // announces it again after that. Bounded because the worker may be parked in a bracket, where it commits nothing,
+    // until another call ends the bracket: writes waiting without a bound could hold every call thread by then.
+    private const int CpuWriteWaitMilliseconds = 1000;
     private static readonly TimeSpan BracketWorkWait = TimeSpan.FromMinutes(9);
     private const int MaxReports = 16;
 
@@ -142,6 +147,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     private long _nextBracket;
     private int _reports;
     private Thread? _inputThread;
+    private Thread? _progressThread;
+    private readonly ManualResetEventSlim _progressStop = new();
     private byte[]? _frame;
 
     // The root buffer of the submission whose SubmitCommandBytes pieces are arriving (rented; the submission returns it).
@@ -160,6 +167,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         ArgumentNullException.ThrowIfNull(options);
         _channel = channel;
         _writer = new SplitWriter(channel, channel.Outbound, outboundLock);
+        TransportStats.Role = "B";
+        TransportStats.Extra = static () => (TransportPathStats.TakeSummary() + " " + WorkerBracket.TakeParkSummary()).Trim();
+        TransportStats.Start();
         _options = options;
         GuestOverlayLayers = new RemoteOverlayLayers(Report);
         SystemUiWindowSink = new SplitSystemUiWindow(_writer, Report);
@@ -252,6 +262,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             case GpuRemoteMessage.SubmitCommandStream:
             {
                 var message = GpuSplitWire.Read<SubmitCommandStreamMessage>(payload);
+                TransportStats.NoteSubmissionArrived(message.SentClockLow);
                 Interlocked.Increment(ref _submissions);
                 _ = _guestMemory!.Replica.Sync(message.ViewLogSequence);
                 backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId,
@@ -445,6 +456,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             }
 
             StartInputPoll();
+            StartProgressPublisher();
             StartReplicaFollower();
             Console.Error.WriteLine(
                 $"[GPU-SPLIT][INFO] GPU process ready: {_backend.BackendName}, title {titleId}, guest memory {serviceName}, " +
@@ -708,9 +720,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                     var overlapBlocked = false;
                     var overlap = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled &&
                         SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.TryHandleFault((FaultKind)call.Kind, call.Address, out overlapBlocked);
-                    var handled = (overlap && !overlapBlocked) || (call.Kind == (uint)FaultKind.Write
-                        ? memory.Images?.MarkCpuWrite(call.Address, call.Size) ?? false
-                        : memory.Buffers?.DownloadToCpu(call.Address, call.Size) ?? false) || overlap;
+                    bool handled;
+                    using (SharpEmu.HLE.GpuMemory.GuestWriteWait.Enter(CpuWriteWaitMilliseconds))
+                    {
+                        handled = (overlap && !overlapBlocked) || (call.Kind == (uint)FaultKind.Write
+                            ? memory.Images?.MarkCpuWrite(call.Address, call.Size) ?? false
+                            : memory.Buffers?.DownloadToCpu(call.Address, call.Size) ?? false) || overlap;
+                    }
+
                     // The store may have dropped watches: the guest retries the access as soon as
                     // this answers, so their protections must be in place first.
                     _ = WaitApplied(LastRequested);
@@ -732,8 +749,18 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                         return 0;
                     }
 
-                    var handled = _memory!.MarkCpuWrite(call.Address, call.Size);
-                    return GpuSplitWire.Write(response, new HandledResponse { Handled = handled ? 1u : 0u });
+                    // A fence wait this write meets names the guest's writer, not this thread.
+                    bool handled;
+                    bool again;
+                    using (SharpEmu.HLE.GpuMemory.GuestWriteOrigin.Enter(
+                               (SharpEmu.HLE.GpuMemory.GuestWriteKind)call.Origin, (int)Math.Max(call.ThreadId, 1)))
+                    using (SharpEmu.HLE.GpuMemory.GuestWriteWait.Enter(CpuWriteWaitMilliseconds))
+                    {
+                        handled = _memory!.MarkCpuWrite(call.Address, call.Size);
+                        again = SharpEmu.HLE.GpuMemory.GuestWriteWait.CutShort;
+                    }
+
+                    return GpuSplitWire.Write(response, new HandledResponse { Handled = handled ? 1u : 0u, Again = again ? 1u : 0u });
                 }
 
                 case GpuRemoteSyncOpcode.SpanRegister:
@@ -879,6 +906,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 break;
             case GpuSplitQuery.MeshPipelines:
                 answer.A = _backend!.SupportsPrimitiveShaderMeshPipelines ? 1 : 0;
+                break;
+            case GpuSplitQuery.StallReport:
+                answer.A = _backend!.ReportStall() ? 1 : 0;
                 break;
         }
 
@@ -1168,6 +1198,33 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         _inputThread.Start();
     }
 
+    /// <summary>
+    /// How often this process's GPU progress is dated and published. The guest process's watchdog counts seconds (20 by
+    /// default, 1 at the least), so a date a quarter of a second late decides nothing.
+    /// </summary>
+    internal const int ProgressPublishMilliseconds = 250;
+
+    // The guest process's stall watchdog asks whether the GPU side it may be waiting for gets on (GuestGpuProgress). A
+    // thread of its own, which waits for nothing else, so that only a process that is gone or stopped stops publishing: the
+    // state's own time then stands still, and the watchdog no longer counts the compiles in it.
+    private void StartProgressPublisher()
+    {
+        var state = _state!;
+        _progressThread = new Thread(() =>
+        {
+            while (!_stopping && _channel.IsPeerAlive)
+            {
+                state.PublishGpuProgress(GuestGpuProgress.Shared.SampleLocal());
+                _ = _progressStop.Wait(ProgressPublishMilliseconds);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "SharpEmu GPU split progress",
+        };
+        _progressThread.Start();
+    }
+
     // The window lives here; the guest process's pad and keyboard exports read its state there.
     private unsafe void PollInput()
     {
@@ -1259,6 +1316,10 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         {
             _ = input.Join(TimeSpan.FromSeconds(2));
         }
+
+        // Only the publisher waits on the event and it never sleeps longer than its interval: it is not disposed.
+        _progressStop.Set();
+        _ = _progressThread?.Join(TimeSpan.FromSeconds(2));
     }
 
     /// <summary>

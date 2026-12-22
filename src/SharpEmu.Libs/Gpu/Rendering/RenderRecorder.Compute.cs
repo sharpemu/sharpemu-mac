@@ -264,22 +264,26 @@ internal sealed partial class RenderRecorder
                     }
                     else
                     {
-                        while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
+                        if (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
                         {
                             using var waitScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ComputePipelineWait);
                             // The stream waits for a pipeline build: the guest clock stands still (GuestClockHold), and
-                            // the draw waits for a host compile (HostCompileStall).
+                            // the draw waits for a host compile (HostCompileStall). One wait, however often it polls.
                             using var clockHold = SharpEmu.HLE.GuestClockHold.Scope.Begin();
                             using var stall = HostCompileStall.Shared.Begin();
-                            var completion = _pipelines.GetComputePipelineCompletion(computeProgram.Program);
-                            if (completion is null)
+                            do
                             {
-                                Thread.Sleep(1);
+                                var completion = _pipelines.GetComputePipelineCompletion(computeProgram.Program);
+                                if (completion is null)
+                                {
+                                    Thread.Sleep(1);
+                                }
+                                else
+                                {
+                                    completion.GetAwaiter().GetResult();
+                                }
                             }
-                            else
-                            {
-                                completion.GetAwaiter().GetResult();
-                            }
+                            while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline));
                         }
                     }
                 }

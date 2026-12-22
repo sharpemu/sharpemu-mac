@@ -84,6 +84,23 @@ public static unsafe class GuestClockHold
 
     public static bool Paused => Volatile.Read(ref _paused) != 0;
 
+    // How long the pause that is on has lasted; zero when none is.
+    public static TimeSpan PausedFor
+    {
+        get
+        {
+            for (;;)
+            {
+                var sequence = Volatile.Read(ref _sequence);
+                if ((sequence & 1) != 0) continue;
+                var paused = Volatile.Read(ref _paused) != 0;
+                var since = Volatile.Read(ref _pausedAtStopwatch);
+                if (Volatile.Read(ref _sequence) != sequence) continue;
+                return paused ? Stopwatch.GetElapsedTime(since) : TimeSpan.Zero;
+            }
+        }
+    }
+
     // Counts the pauses that began and the holds that ended: a sleeper compares it before and after its host sleep, so a
     // sleep that a hold began or ended in checks the guest time that passed (one that began held and outlasted the hold
     // would otherwise return as soon as it is no longer paused).

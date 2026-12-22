@@ -28,6 +28,9 @@ public sealed partial class MetalPassProfileTests(ITestOutputHelper output)
     [GeneratedRegex(@"\[METAL-V2\]\[PASS-PROF\] f=\d+ s=\d+ i=\d+ k=(\S+) us=(\S+) .* a=\[(.*?)\] sh=")]
     private static partial Regex RecordLine();
 
+    [GeneratedRegex(@"\[METAL-V2\]\[PASS-PROF\] f=\d+ s=\d+ i=\d+ k=\S+ us=(\d+) .* t0_us=(\d+)$")]
+    private static partial Regex StartLine();
+
     private sealed record Record(string Kind, string Microseconds, string Label);
 
     [Fact]
@@ -83,6 +86,16 @@ public sealed partial class MetalPassProfileTests(ITestOutputHelper output)
             AssertTimed(records, "Upload");
             AssertTimed(records, "GuestFill fill bytes=0xC000");
             AssertTimed(records, "Writeback");
+            // Each timed record carries its GPU start on the device clock, so records of different command buffers
+            // and queues share one timeline: all of this test's records start within a second of each other.
+            var starts = printed.SelectMany(text => text.Split('\n'))
+                .Select(line => StartLine().Match(line))
+                .Where(match => match.Success && match.Groups[1].Value != "0")
+                .Select(match => double.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture))
+                .ToList();
+            Assert.NotEmpty(starts);
+            Assert.All(starts, start => Assert.True(start > 0, $"t0_us={start}"));
+            Assert.True(starts.Max() - starts.Min() < 1_000_000, $"t0_us spans {starts.Min()}..{starts.Max()}");
         }
         finally
         {
