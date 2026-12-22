@@ -855,6 +855,104 @@ public sealed class BlockedWindowExecutionTests
             Assert.Equal(0, guest.Backend.WindowAccessCounters.SlowFaults);
         });
 
+    /// <summary>
+    /// Rosetta closes a page to writes when a thread runs code of it that is not translated yet, whatever this process
+    /// asked for a moment before, and passes some of the faults that follow on. Without anyone here changing a
+    /// protection, a write to a page other threads run must still be made, and be seen by all of them.
+    /// </summary>
+    [Fact]
+    public Task CodeIsRewrittenWhileOtherThreadsRunItsPage() =>
+        InWorker(nameof(CodeIsRewrittenWhileOtherThreadsRunItsPage), _ =>
+        {
+            const int Threads = 4, Writes = 3000, Functions = 256, FunctionBytes = 16;
+            nint code;
+            unsafe
+            {
+                code = (nint)HostMemory.Alloc(null, Functions * FunctionBytes, HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_READWRITE);
+                Assert.NotEqual(0, code);
+                for (var index = 0; index < Functions; index++)
+                {
+                    // mov eax, 0x11223300; ret
+                    ((ReadOnlySpan<byte>)[0xB8, 0x00, 0x33, 0x22, 0x11, 0xC3]).CopyTo(new Span<byte>((void*)(code + index * FunctionBytes), FunctionBytes));
+                }
+
+                Assert.True(HostMemory.Protect((void*)code, Functions * FunctionBytes, HostMemory.PAGE_EXECUTE, out var _));
+            }
+
+            // The version of a function is odd while it is being rewritten.
+            var versions = new int[Functions];
+            var values = new int[Functions];
+            var done = false;
+            long checkedRuns = 0, wrong = 0;
+            var runners = Enumerable.Range(1, Threads).Select(seed => new Thread(() =>
+            {
+                var random = new System.Random(seed);
+                while (!Volatile.Read(ref done))
+                {
+                    var index = random.Next(Functions);
+                    var version = Volatile.Read(ref versions[index]);
+                    var value = Volatile.Read(ref values[index]);
+                    var result = Run(index);
+                    if ((version & 1) == 0 && Volatile.Read(ref versions[index]) == version)
+                    {
+                        Interlocked.Increment(ref checkedRuns);
+                        Interlocked.Add(ref wrong, result == (0x11223300 | value) ? 0 : 1);
+                    }
+
+                    GcSafePoint.Poll();
+                }
+            })).ToArray();
+            Array.ForEach(runners, static runner => runner.Start());
+            var choices = new System.Random(99);
+            for (var write = 0; write < Writes; write++)
+            {
+                var index = choices.Next(Functions);
+                var value = choices.Next(256);
+                Interlocked.Increment(ref versions[index]);
+                unsafe
+                {
+                    Assert.True(HostMemory.WriteCode((void*)(code + index * FunctionBytes + 1), [(byte)value]), $"write {write}");
+                }
+
+                Assert.Equal(0x11223300 | value, Run(index));
+                Volatile.Write(ref values[index], value);
+                Interlocked.Increment(ref versions[index]);
+            }
+
+            Volatile.Write(ref done, true);
+            Array.ForEach(runners, static runner => runner.Join());
+            Assert.True(checkedRuns > Writes, $"{checkedRuns} runs");
+            Assert.Equal(0, wrong);
+
+            unsafe int Run(int index) => ((delegate* unmanaged<int>)(code + index * FunctionBytes))();
+        });
+
+    /// <summary>The same, made to happen: the page is closed while its recorded protection says it is open.</summary>
+    [Fact]
+    public Task CodeIsWrittenToAPageThatIsClosedBehindItsRecordedProtection() =>
+        InWorker(nameof(CodeIsWrittenToAPageThatIsClosedBehindItsRecordedProtection), _ =>
+        {
+            unsafe
+            {
+                const int PageBytes = 0x1000, ReadAndExecute = 5;
+                var code = (byte*)HostMemory.Alloc(null, 2 * PageBytes, HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_EXECUTE_READWRITE);
+                Assert.True(code != null);
+                Assert.Equal(0, ChangeNativeProtection((nint)code, 2 * PageBytes, ReadAndExecute));
+
+                // mov eax, 0x11223344; ret, across both pages
+                var function = code + PageBytes - 3;
+                byte[] bytes = [0xB8, 0x44, 0x33, 0x22, 0x11, 0xC3];
+                Assert.True(HostMemory.WriteCode(function, bytes));
+                Assert.Equal(bytes, new ReadOnlySpan<byte>(function, bytes.Length).ToArray());
+                Assert.Equal(0x11223344, ((delegate* unmanaged<int>)function)());
+                Assert.NotEqual((nuint)0, HostMemory.Query(code, out var information));
+                Assert.Equal(HostMemory.PAGE_EXECUTE_READWRITE, information.Protect);
+            }
+        });
+
+    [DllImport("libc", EntryPoint = "mprotect")]
+    private static extern int ChangeNativeProtection(nint address, nuint bytes, int protection);
+
     [Fact]
     public Task NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn() =>
         InWorker(nameof(NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn), guest =>

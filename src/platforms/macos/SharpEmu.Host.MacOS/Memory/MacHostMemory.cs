@@ -189,6 +189,9 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
 
         private const int KERN_SUCCESS = 0;
 
+        // Eight threads that do nothing but run the page's code had a write refused 40 times in a row at most.
+        private const int MaximumCodeWriteRefusals = 10_000;
+
         // On Darwin fixed placement is represented by the absence of
         // VM_FLAGS_ANYWHERE. Do not add VM_FLAGS_OVERWRITE: overlap must fail.
         private const int VM_FLAGS_FIXED = 0;
@@ -427,8 +430,12 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
         }
 
         /// <summary>
-        /// Every protection change of these regions takes the gates held here, so no page that was opened for the write
-        /// is closed by another thread before it is done.
+        /// Every protection change this process asks for takes the gates held here. Rosetta makes its own: it closes a page
+        /// to writes when a thread runs code of it that is not translated yet, between the opening of the page and the
+        /// write as well. It opens the page again when a store faults, but passes some of those faults on, and one in
+        /// managed code on a guest thread ends the process. So the kernel does the write: it refuses a closed page
+        /// instead of faulting, and the page is opened again. What is written to an open page is seen by every thread
+        /// that runs it afterwards, since no page is open while a translation of it is in use.
         /// </summary>
         public static bool WriteCode(ulong address, ReadOnlySpan<byte> code)
         {
@@ -467,7 +474,26 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                         }
                     }
 
-                    code.CopyTo(new Span<byte>((void*)address, code.Length));
+                    fixed (byte* source = code)
+                    {
+                        for (var refusals = 0; mach_vm_write(mach_task_self(), address, (nuint)source, (uint)code.Length) != KERN_SUCCESS; refusals++)
+                        {
+                            if (refusals == MaximumCodeWriteRefusals)
+                            {
+                                return false;
+                            }
+
+                            for (var index = 0; index < pages; index++)
+                            {
+                                var protection = before[index] == PAGE_READWRITE ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
+                                if (!Protect((void*)(start + (ulong)index * PageSize), (nuint)PageSize, protection, out _))
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+
                     return true;
                 }
                 finally
@@ -703,5 +729,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
 
         [DllImport("libSystem.B.dylib")]
         private static extern int mach_vm_deallocate(uint target, ulong address, ulong size);
+
+        [DllImport("libSystem.B.dylib")]
+        private static extern int mach_vm_write(uint target, ulong address, nuint data, uint dataCount);
     }
 }
