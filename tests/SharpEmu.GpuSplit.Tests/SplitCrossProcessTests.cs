@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using SharpEmu.GpuRemote;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
@@ -65,6 +66,7 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
 
             // The probe: a watch, every video-out question, a flip, an interrupt, a key, a read.
             var backend = session.Backend;
+            var probed = Stopwatch.GetTimestamp();
             backend.SubmitCommandStream(null!, ProbeQueue, address, dwordCount: 9, submissionId: 11, null);
             Wait.Until(() => side.Notices.Any(notice => notice.Kind == GpuSplitNotice.SelectedGpuName), "the probe's report", 30_000);
             var report = side.Notices.First(notice => notice.Kind == GpuSplitNotice.SelectedGpuName).Text;
@@ -77,8 +79,15 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
             // rate came back as a notice, and the probe's compile wait is in the shared block until it ends.
             Assert.Contains("pro=True capture=True", report);
             Assert.True(session.SharedState.Read().Active > 0, "the probe's compile wait is published while it lasts");
+            // Protocol 23: the same compile is the native process's progress, on this process's clock, for the stall
+            // watchdog here; once it is over, the date of its end stands.
+            Wait.Until(() => session.SharedState.ReadGpuProgress().Compiles > 0, "the probe's compile as GPU progress");
+            Assert.InRange(session.SharedState.ReadGpuProgress().CompilingSince, probed, Stopwatch.GetTimestamp());
             Wait.Until(() => side.Notices.Contains((GpuSplitNotice.DisplayRefreshRate, "120")), "the refresh-rate notice");
             Wait.Until(() => session.SharedState.Read() is { Active: 0, LastEnd: not 0 }, "the end of the probe's compile wait");
+            Wait.Until(() => session.SharedState.ReadGpuProgress() is { Compiles: 0 } done && done.LastWork > probed, "the end of it as GPU progress");
+            Assert.True(session.SharedState.ReadGpuProgress().LastWork <= Stopwatch.GetTimestamp());
+            Assert.True(session.Backend.ReportStall());
 
             // The guest's PSSR capture calls are answered by the GPU process, which keeps the capture.
             Assert.Equal(0, PssrCapture(session, GpuSplitPssrCapture.Request, contextId: 7, frames: 4));

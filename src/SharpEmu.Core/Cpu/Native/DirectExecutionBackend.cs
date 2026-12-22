@@ -8162,9 +8162,14 @@ public sealed unsafe partial class DirectExecutionBackend :
 	}
 
 
-	private void StartStallWatchdog()
+	private void StartStallWatchdog() => RunStallWatchdog(GetStallWatchdogSeconds(), Environment.Exit);
+
+	// What the watchdog asks whether the GPU side is getting on; a test gives the backend one of its own.
+	internal GuestGpuProgress GpuProgress { get; init; } = GuestGpuProgress.Shared;
+
+	// endRun ends the process with an exit code; a test counts the calls instead.
+	internal void RunStallWatchdog(int stallWatchdogSeconds, Action<int> endRun)
 	{
-		int stallWatchdogSeconds = GetStallWatchdogSeconds();
 		if (stallWatchdogSeconds <= 0 || _stallWatchdogThread != null)
 		{
 			return;
@@ -8187,6 +8192,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 				: 0;
 		long periodicSnapshotTicks = (long)((double)periodicSnapshotSeconds * Stopwatch.Frequency);
 		long lastPeriodicSnapshot = Stopwatch.GetTimestamp();
+		// The guest's last progress of its own, and what the count was last moved on to for the GPU side's: the report
+		// says how long the guest was silent, not how long since either side did something.
+		long silentSince = 0;
+		long countedFrom = 0;
 		_stallWatchdogThread = new Thread(new ThreadStart(delegate
 		{
 			while (!_stallWatchdogStop)
@@ -8207,9 +8216,18 @@ public sealed unsafe partial class DirectExecutionBackend :
 					lastPeriodicSnapshot = Stopwatch.GetTimestamp();
 					Console.Error.WriteLine("[LOADER][ERROR] --- periodic snapshot ---");
 					LogStallWatchdogSnapshot("ERROR");
+					LogStallWaits("ERROR");
 					Console.Error.Flush();
 				}
-				long num2 = Stopwatch.GetTimestamp() - Volatile.Read(ref _lastProgressTimestamp);
+				// Sampled on every pass, as the sample dates the work it finds done.
+				var gpu = GpuProgress.Sample();
+				var progress = Volatile.Read(ref _lastProgressTimestamp);
+				var now = Stopwatch.GetTimestamp();
+				if (progress != countedFrom)
+				{
+					silentSince = progress;
+				}
+				long num2 = now - progress;
 				if (num2 < num)
 				{
 					continue;
@@ -8241,6 +8259,21 @@ public sealed unsafe partial class DirectExecutionBackend :
 					MarkExecutionProgress();
 					continue;
 				}
+				// The guest waits for its frame without a call, and the clock hold keeps its other threads' sleeps and
+				// audio pushes from returning, for as long as the GPU side takes. That is a stall only once the GPU side
+				// has done nothing for the period either: the count goes on from its last progress.
+				var gpuProgress = gpu.LastProgress;
+				if (gpuProgress != 0 && now - gpuProgress < num)
+				{
+					Console.Error.WriteLine(
+						$"[LOADER][WARN] No import progress for {StallSeconds(silentSince, now)}s, but the GPU side is still working ({gpu.Describe(now)}); continuing.");
+					Console.Error.Flush();
+					if (Interlocked.CompareExchange(ref _lastProgressTimestamp, gpuProgress, progress) == progress)
+					{
+						countedFrom = gpuProgress;
+					}
+					continue;
+				}
 				var loadFactor = GetStallWatchdogLoadFactor();
 				if (num2 < (long)(num * loadFactor))
 				{
@@ -8250,12 +8283,19 @@ public sealed unsafe partial class DirectExecutionBackend :
 				{
 					continue;
 				}
-				LastError = $"Execution stalled with no import progress for {num2 / (double)Stopwatch.Frequency:F0}s " +
-					$"(period={stallWatchdogSeconds}s load_factor={loadFactor:F1} imports={Volatile.Read(ref _importDispatchCount)}).";
+				LastError = $"Execution stalled with no import progress for {StallSeconds(silentSince, now)}s " +
+					$"(period={stallWatchdogSeconds}s load_factor={loadFactor:F1} imports={Volatile.Read(ref _importDispatchCount)}); " +
+					$"the GPU side did nothing for the period either ({gpu.Describe(now)}).";
 				Console.Error.WriteLine("[LOADER][ERROR] " + LastError);
 				LogStallWatchdogSnapshot("ERROR");
+				LogStallWaits("ERROR");
 				Console.Error.Flush();
-				Environment.Exit(4);
+				// The GPU side may have taken seconds to describe itself, and the run may have been closed meanwhile.
+				if (_stallWatchdogStop)
+				{
+					return;
+				}
+				endRun(4);
 			}
 		}))
 		{
@@ -8264,6 +8304,9 @@ public sealed unsafe partial class DirectExecutionBackend :
 		};
 		_stallWatchdogThread.Start();
 	}
+
+	private static string StallSeconds(long since, long now) =>
+		((now - since) / (double)Stopwatch.Frequency).ToString("F0", System.Globalization.CultureInfo.InvariantCulture);
 
 	private bool HasReadyGuestThread()
 	{

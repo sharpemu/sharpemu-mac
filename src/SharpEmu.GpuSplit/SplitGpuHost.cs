@@ -142,6 +142,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     private long _nextBracket;
     private int _reports;
     private Thread? _inputThread;
+    private Thread? _progressThread;
+    private readonly ManualResetEventSlim _progressStop = new();
     private byte[]? _frame;
 
     // The root buffer of the submission whose SubmitCommandBytes pieces are arriving (rented; the submission returns it).
@@ -449,6 +451,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             }
 
             StartInputPoll();
+            StartProgressPublisher();
             StartReplicaFollower();
             Console.Error.WriteLine(
                 $"[GPU-SPLIT][INFO] GPU process ready: {_backend.BackendName}, title {titleId}, guest memory {serviceName}, " +
@@ -884,6 +887,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             case GpuSplitQuery.MeshPipelines:
                 answer.A = _backend!.SupportsPrimitiveShaderMeshPipelines ? 1 : 0;
                 break;
+            case GpuSplitQuery.StallReport:
+                answer.A = _backend!.ReportStall() ? 1 : 0;
+                break;
         }
 
         return GpuSplitWire.Write(response, answer);
@@ -1172,6 +1178,33 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         _inputThread.Start();
     }
 
+    /// <summary>
+    /// How often this process's GPU progress is dated and published. The guest process's watchdog counts seconds (20 by
+    /// default, 1 at the least), so a date a quarter of a second late decides nothing.
+    /// </summary>
+    internal const int ProgressPublishMilliseconds = 250;
+
+    // The guest process's stall watchdog asks whether the GPU side it may be waiting for gets on (GuestGpuProgress). A
+    // thread of its own, which waits for nothing else, so that only a process that is gone or stopped stops publishing: the
+    // state's own time then stands still, and the watchdog no longer counts the compiles in it.
+    private void StartProgressPublisher()
+    {
+        var state = _state!;
+        _progressThread = new Thread(() =>
+        {
+            while (!_stopping && _channel.IsPeerAlive)
+            {
+                state.PublishGpuProgress(GuestGpuProgress.Shared.SampleLocal());
+                _ = _progressStop.Wait(ProgressPublishMilliseconds);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "SharpEmu GPU split progress",
+        };
+        _progressThread.Start();
+    }
+
     // The window lives here; the guest process's pad and keyboard exports read its state there.
     private unsafe void PollInput()
     {
@@ -1263,6 +1296,10 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         {
             _ = input.Join(TimeSpan.FromSeconds(2));
         }
+
+        // Only the publisher waits on the event and it never sleeps longer than its interval: it is not disposed.
+        _progressStop.Set();
+        _ = _progressThread?.Join(TimeSpan.FromSeconds(2));
     }
 
     /// <summary>

@@ -31,7 +31,7 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 21; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 23; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
@@ -104,6 +104,10 @@ piece (Unreal asks for `0xC0_0000_0000`) is placed at `0x70_0000_0000` and its f
 `[0, 0x200_0000_0000)` and the two page bitmaps of the application block double (64 MiB of address space each, the block
 128 MiB, touched only where pages are watched or pending). No message changes; a revision-21 peer is refused because
 the block's layout differs.
+
+Revision 23 adds B's GPU progress in the application block (below), which A's stall watchdog reads before it ends a
+silent guest, and the `StallReport` query. A revision-22 peer is refused on attach and in the hello exchange; both
+processes must use revision 23.
 
 ### Start
 
@@ -249,6 +253,15 @@ bridge refuses (and reports) a call from the ring thread.
   The held and released `[KERNEL][INFO][COMPILE_HOLD]` lines and `HostCompileStall.Shared.IsHolding` are A's, so the
   launcher's banner follows A's log unchanged. `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES=0` (inherited by B) turns both
   halves off.
+- **GPU progress** (offset 384, four 64-bit words: last work, compiles running, compiling since, sampled at; protocol 23). A's
+  stall watchdog must not end a guest that waits for a frame B is still working on. B's command stream and worker count
+  what they finish (`GuestGpuProgress`: slices that walked packets, draws, dispatches, writes, copies, labels; compiles
+  the game waits for count while they run), and a thread of B's dates and publishes it every 250 ms, so no thread that
+  does the work writes here. Waiting is never progress: not the retries and commits of a blocked stream, nor a B thread
+  that waits for another. The dates are Stopwatch timestamps, one clock for both processes. Compiles count up
+  to the time of the sample, so a B that is stopped leaves its last state and A's watchdog ends the run a period later,
+  and at most 5 minutes after the last thing that finished, so a compile that hangs does not keep it alive either. Before it does, the call `Query(StallReport)`
+  has B write what its stream, worker, compiles and queues are doing; A gives up on an answer after 3 seconds.
 - **AGC display buffers** (offset 512, `AgcBufferStateTable`, 1072 bytes; protocol 17): a sequence word, the last
   release order a recorded flip took, then four port slots (the video-out handle, then per display buffer the smallest
   release order of a pending recorded flip the stream released and the smallest id of a pending unrecorded or

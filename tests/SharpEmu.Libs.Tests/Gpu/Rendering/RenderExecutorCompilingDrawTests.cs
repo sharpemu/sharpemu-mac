@@ -244,6 +244,27 @@ public sealed class RenderExecutorCompilingDrawTests : IDisposable
         Assert.Equal(2, _executor.ComputeRetriesReused);
     }
 
+    // A dispatch that may not suspend asks again and again, every millisecond when the host hands out no completion. That
+    // is one wait: a scope for each ask would date the end of something finished each time, and the guest's stall watchdog
+    // would never take a hung compile for one (GuestGpuProgressState.CompileLimit).
+    [Fact]
+    public void ADispatchThatPollsForItsPipelineIsOneCompileWait()
+    {
+        var compiles = new List<long>();
+        _host.SupportsPipelineSuspend = false;
+        _pipelines.PendingComputeCompletion = Task.CompletedTask;
+        _pipelines.ComputePipelineAsked = ask =>
+        {
+            if (ask > 1) compiles.Add(SharpEmu.HLE.GuestGpuProgress.Shared.SampleLocal().Compiles);
+        };
+
+        _executor.Dispatch(5, Banks(), 4, 1, 1, 0x41);
+
+        Assert.Contains("dispatch 4 1 1", _host.Calls);
+        Assert.NotEmpty(compiles);
+        Assert.All(compiles, static running => Assert.True(running > 0, "the wait was over while it still asked"));
+    }
+
     [Fact]
     public void AnotherSubmissionDoesNotTakeASuspendedDispatchsProgram()
     {

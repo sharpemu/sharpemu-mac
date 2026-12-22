@@ -632,7 +632,9 @@ internal sealed partial class MetalRenderHost
             return prewarmed;
         }
 
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var library = TryCompileLibrary(_device, source, usesPerVertexInputs, out var error, out archiveKey, out var fromArchive);
+        NoteSlowCompile($"library of {source.Length} characters", hash, started);
         if (library == 0)
         {
             throw Fatal($"An MSL library failed to compile: hash=0x{hash:X16} {error}");
@@ -1443,6 +1445,11 @@ internal sealed partial class MetalRenderHost
             }
 
             Interlocked.Add(ref _pipelineTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+            if (bufferWords is null)
+            {
+                NoteSlowCompile($"graphics pipeline (pixel=0x{description.PixelStage?.Hash ?? 0:X16})", description.VertexStage.Hash, started);
+            }
+
             if (state != 0 && archive is not null)
             {
                 archive.NoteRenderPipeline(
@@ -1956,6 +1963,11 @@ internal sealed partial class MetalRenderHost
             state = RecoverComputePipelineState(function, archiveKey, hash, ref error, emptyKernel: variant is null);
         }
 
+        if (variant is null)
+        {
+            NoteSlowCompile("compute pipeline", hash, started);
+        }
+
         Interlocked.Add(ref _pipelineTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
         if (state == 0)
         {
@@ -2045,6 +2057,7 @@ internal sealed partial class MetalRenderHost
             state = RecoverComputePipelineState(module.Function, module.ArchiveKey, description.Stage.Hash, ref error);
         }
 
+        NoteSlowCompile("compute pipeline", description.Stage.Hash, started);
         Interlocked.Add(ref _pipelineTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
         if (state == 0)
         {

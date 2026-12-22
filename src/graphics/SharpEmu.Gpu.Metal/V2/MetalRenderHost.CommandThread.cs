@@ -361,7 +361,7 @@ internal sealed partial class MetalRenderHost
         _syncSites.AddOrUpdate($"{member}:{line}", 1, static (_, count) => count + 1);
         // The frame waits for everything queued before the call, as it waits for a pipeline compile (upstream's
         // Vulkan CommandThread.Run scope): a scene that creates and uploads thousands of images keeps it for seconds.
-        using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
+        using var stall = SharpEmu.HLE.HostCompileStall.Shared.BeginWorkerWait();
         _commandThread!.Run(action);
     }
 

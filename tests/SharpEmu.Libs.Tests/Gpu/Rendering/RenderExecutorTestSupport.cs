@@ -892,6 +892,9 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
     public Action? CompletionRequested { get; set; }
     public int ComputePipelineAttempts { get; private set; }
 
+    // Called with the number of each ask for a compute pipeline, as it is asked.
+    public Action<int>? ComputePipelineAsked { get; set; }
+
     public Task? GetComputePipelineCompletion(ShaderProgram program)
     {
         CompletionRequested?.Invoke();
@@ -917,6 +920,7 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
     public bool TryCreateComputePipeline(ComputeInputInfo input, ShaderProgram program, out PipelineHandle handle)
     {
         ComputePipelineAttempts++;
+        ComputePipelineAsked?.Invoke(ComputePipelineAttempts);
         if (PendingComputeCompletion is { } completion &&
             (ComputePipelineAttempts == 1 || !completion.IsCompletedSuccessfully))
         {

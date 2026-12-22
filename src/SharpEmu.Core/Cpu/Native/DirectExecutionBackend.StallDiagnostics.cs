@@ -4,7 +4,9 @@
 using System.Diagnostics;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Gpu;
 using Microsoft.Win32.SafeHandles;
 
 using SharpEmu.Core.Cpu.Native.Platform;
@@ -207,6 +209,63 @@ public sealed unsafe partial class DirectExecutionBackend
             if (value != 0)
                 Console.Error.WriteLine($"[LOADER][{level}]     [rsp+0x{offset:X2}] = 0x{value:X16} ({DescribeAddress(value)})");
         }
+    }
+
+    // How long the GPU side may take to describe itself: longer than the guest process waits for the GPU process's answer.
+    private static readonly TimeSpan GpuStallReportLimit = TimeSpan.FromSeconds(5);
+
+    // What the guest's threads may be waiting for outside the guest, which their registers do not show: the import the
+    // executing thread is in, the guest clock while a hold keeps it, and the GPU side.
+    internal void LogStallWaits(string level)
+    {
+        if (_cpuContext is { } context && DescribeImportAt(context.Rip) is { } import)
+            Console.Error.WriteLine($"[LOADER][{level}] Stall entry import: {import}");
+
+        var held = GuestClockHold.PausedFor;
+        Console.Error.WriteLine($"[LOADER][{level}] Stall guest clock: " + (held > TimeSpan.Zero
+            ? FormattableString.Invariant($"held for {held.TotalSeconds:F1}s (until it runs again no guest sleep, timed wait or audio push returns)")
+            : "running"));
+        Console.Error.WriteLine($"[LOADER][{level}] Stall GPU side: {GpuProgress.Sample().Describe(Stopwatch.GetTimestamp())}");
+        if (GuestGpu.Existing is { } backend && !AskGpuSide(backend.ReportStall, GpuStallReportLimit))
+            Console.Error.WriteLine($"[LOADER][{level}] Stall GPU side: it did not describe itself; the process is gone or a thread hangs with a lock the answer needs.");
+    }
+
+    // Asks on a thread of its own: a hung GPU side must not keep the watchdog from ending the run.
+    internal static bool AskGpuSide(Func<bool> report, TimeSpan limit)
+    {
+        var answered = false;
+        var asking = new Thread(() =>
+        {
+            try
+            {
+                Volatile.Write(ref answered, report());
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine($"[LOADER][WARN] The GPU side's stall report failed: {exception.Message}");
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "SharpEmu-StallReport",
+        };
+        asking.Start();
+        return asking.Join(limit) && Volatile.Read(ref answered);
+    }
+
+    // The import a thread's entry address (its import stub) names, or null when it is no stub's.
+    private string? DescribeImportAt(ulong rip)
+    {
+        var address = rip & ~0xFUL;
+        foreach (var entry in _importEntries)
+        {
+            if (entry.Address == address)
+                return _moduleManager.TryGetExport(entry.Nid, out var export)
+                    ? $"{export.LibraryName}:{export.Name} nid={entry.Nid}"
+                    : $"nid={entry.Nid}";
+        }
+
+        return null;
     }
 
     // SHARPEMU_SNAPSHOT_PEEK=<base>[+<offset>]:<length>[,...]: guest memory each stall snapshot
