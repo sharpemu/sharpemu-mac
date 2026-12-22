@@ -26,9 +26,8 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // A 64-bit mask op is emitted as a MASKOP marker with two spellings: the lane form (per-lane bool
 // math plus ballot markers) and the pair form (the original ulong math over the pairs). Pair form
 // is free when the pairs it reads are materialized for another reader anyway, so the resolver
-// picks it then and the lane form otherwise (see PrefersPairForm); either way no barrier is added
-// where the old code had none. SCC (= the result is non-zero) is a marker too: it needs the whole
-// wave, so it reads the result pair, but only if SCC is read.
+// picks it then and the lane form otherwise (see PrefersPairForm). SCC (= the result is non-zero)
+// is a marker too: it needs the whole wave, so it reads the result pair, but only if SCC is read.
 //
 // Uniform control flow is untouched: every exchange stays at statement level where the producer
 // or the consumer already was, and scalar branches only read pairs that are materialized, which
@@ -54,6 +53,12 @@ public static partial class Gen5MslTranslator
 
             /// <summary>A S_*_SAVEEXEC: the pair form reads the EXEC pair, which is no named source.</summary>
             public required bool ReadsExecUnnamed { get; init; }
+
+            /// <summary>Whether SCC becomes "the result is not zero" (not for a move or a select).</summary>
+            public required bool SetsScc { get; init; }
+
+            /// <summary>S_CSELECT_B64, which only one of its two sources reaches.</summary>
+            public required bool Selects { get; init; }
 
             /// <summary>The pair whose lane variable the op sets, or -1.</summary>
             public required int LaneVariable { get; init; }
@@ -251,6 +256,7 @@ public static partial class Gen5MslTranslator
             }
 
             var twoSources = !saveexec && kind is not ("Mov" or "Not");
+            var setsScc = kind is not ("Mov" or "Cselect");
             if (CombineLaneBits(kind, "a", "b").Length == 0 ||
                 instruction.Sources.Count < (twoSources ? 2 : 1))
             {
@@ -340,7 +346,7 @@ public static partial class Gen5MslTranslator
                 }
 
                 laneLines.Add($"{MaskBallotMarker}({destination}, {result});");
-                if (kind is not ("Mov" or "Cselect"))
+                if (setsScc)
                 {
                     laneLines.Add($"{SccAnyMarker}({destination})");
                 }
@@ -364,6 +370,8 @@ public static partial class Gen5MslTranslator
                 FixedLazy = [.. fixedLazy],
                 Dests = dests,
                 ReadsExecUnnamed = saveexec,
+                SetsScc = setsScc,
+                Selects = kind == "Cselect",
                 LaneVariable = variable,
             });
             Line($"{MaskOpMarker}({_maskOps.Count - 1})");

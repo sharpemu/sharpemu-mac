@@ -322,6 +322,7 @@ public static partial class Gen5MslTranslator
                 liveIn[index] = new bool[MaskSlotCount];
             }
 
+            _maskLiveIn = liveIn;
             var changed = true;
             while (changed)
             {
@@ -538,12 +539,27 @@ public static partial class Gen5MslTranslator
         /// form drops the producers' exchanges and pays one for its result, and only if
         /// that result is read as a pair. A S_*_SAVEEXEC also reads the EXEC pair, without
         /// naming it, so its pair form is only worth that read when a result is read as one.
+        /// Two results read as a pair always come from the pair form: a select's, whose sources
+        /// often are pairs that need no exchange (EXEC at entry, a loaded mask), and any result
+        /// in a group whose dispatch can end inside it: the lanes outside have left, so an
+        /// exchange has no bit for them, while data or an inverted mask has.
         /// The liveness passes ask the same question as the final one: a pair form they took
         /// for a lane form would read an EXEC pair whose exchange they had dropped. Live
         /// slots only grow, and with them the ops in pair form, so the passes still settle.</summary>
         private bool PrefersPairForm(MaskOp op, bool[] live)
         {
             if (_maskScalarDynamic)
+            {
+                return true;
+            }
+
+            var resultRead = op.SetsScc && live[SccSlot];
+            foreach (var register in op.Dests)
+            {
+                resultRead |= live[register];
+            }
+
+            if (resultRead && (op.Selects || LanesLeaveAtEntry))
             {
                 return true;
             }
@@ -556,20 +572,63 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            if (!op.ReadsExecUnnamed || live[SccSlot])
+            return !op.ReadsExecUnnamed || resultRead;
+        }
+
+        /// <summary>The scalar slots (SCC last) live where each block begins, as the emitted text
+        /// reads them. Null before the ballots are resolved and when there were none.</summary>
+        private bool[][]? _maskLiveIn;
+
+        private bool[]?[]? _scalarSlotsWritten;
+
+        /// <summary>Whether a block writes a scalar that is still read where <paramref name="target"/>
+        /// begins. One half of a wave may skip such a block only if not: the halves would go on
+        /// with different values. This asks the emitted text, where the EXEC and VCC pairs, SCC and
+        /// every operand no instruction names are plain variables.</summary>
+        private bool LeavesScalarLiveAt(int block, int target)
+        {
+            if (target < 0 || target >= _blockText.Count)
             {
-                return true;
+                return false;
             }
 
-            foreach (var register in op.Dests)
+            _scalarSlotsWritten ??= new bool[_blockText.Count][];
+            var written = _scalarSlotsWritten[block] ??= ScalarSlotsWritten(_blockText[block]);
+            for (var slot = 0; slot < MaskSlotCount; slot++)
             {
-                if (live[register])
+                if (written[slot] && (_maskLiveIn is { } live
+                        ? live[target][slot] || !IsTrackedSlot(slot)
+                        : slot is (int)ExecLoRegister or (int)ExecHiRegister))
                 {
                     return true;
                 }
             }
 
             return false;
+        }
+
+        private static bool[] ScalarSlotsWritten(string text)
+        {
+            var written = new bool[MaskSlotCount];
+            written[SccSlot] = text.Contains("scc = ", StringComparison.Ordinal);
+            foreach (var reference in ScanRegisterReferences(text))
+            {
+                if (reference.File != 's' || !IsWriteReference(text, reference))
+                {
+                    continue;
+                }
+
+                if (reference.Index < 0)
+                {
+                    Array.Fill(written, true);
+                }
+                else if (reference.Index < SccSlot)
+                {
+                    written[reference.Index] = true;
+                }
+            }
+
+            return written;
         }
 
         /// <summary>The cross-simdgroup exchange, at the marker's own indentation.</summary>

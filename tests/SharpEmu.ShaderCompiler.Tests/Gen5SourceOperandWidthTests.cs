@@ -165,6 +165,24 @@ public sealed class Gen5SourceOperandWidthTests
     }
 
     [Theory]
+    [InlineData(0xDC308000u, 0x01140002u, 2u, 0u)]   // global_load_dword v1, v2, s[20:21]
+    [InlineData(0xDC708000u, 0x00140102u, 2u, 0u)]   // global_store_dword v2, v1, s[20:21]
+    [InlineData(0xE0301000u, 0x28050102u, 4u, 1u)]   // buffer_load_dword v1, v2, s[20:23], s40 offen
+    [InlineData(0xE0741000u, 0x28050103u, 4u, 1u)]   // buffer_store_dwordx2 v[1:2], v3, s[20:23], s40 offen
+    [InlineData(0xE8B01000u, 0x28050102u, 4u, 1u)]   // tbuffer_load_format_x v1, v2, s[20:23], s40 format:22 offen
+    [InlineData(0xF404020Au, 0x50000000u, 2u, 1u)]   // s_load_dwordx2 s[8:9], s[20:21], s40
+    [InlineData(0xF428010Au, 0x50000000u, 4u, 1u)]   // s_buffer_load_dwordx4 s[4:7], s[20:23], s40
+    public void AMemoryOperandReadsItsAddressOrResourceAndOffset(uint word, uint second, uint atS20, uint atS40)
+    {
+        var instruction = DecodeHarness.Decode(word, second, 0xBF810000).Instructions[0];
+        uint WidthOf(uint register) => (uint)Enumerable.Range(0, instruction.Sources.Count)
+            .Where(source => instruction.Sources[source] == Gen5Operand.Scalar(register))
+            .Sum(source => Gen5SourceOperands.Width(instruction, source));
+        Assert.Equal(atS20, WidthOf(20));
+        Assert.Equal(atS40, WidthOf(40));
+    }
+
+    [Theory]
     [InlineData(0xF0001F00u, 0u)]   // image_load has no sampler: the field's 0 is not s0
     [InlineData(0xF0201F00u, 0u)]   // image_store
     [InlineData(0xF0801F00u, 4u)]   // image_sample

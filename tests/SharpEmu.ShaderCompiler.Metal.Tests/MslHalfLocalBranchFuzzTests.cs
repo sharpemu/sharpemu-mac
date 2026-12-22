@@ -8,9 +8,10 @@ using Xunit.Abstractions;
 namespace SharpEmu.ShaderCompiler.Metal.Tests;
 
 /// <summary>
-/// Random programs of nested ifs whose bodies write scalar registers, VCC, SCC and vector registers, and whose code after each
-/// join reads some of them back. Each runs with the branches a half takes alone and with every branch testing the whole
-/// wave, and both have to store the words of a translation that keeps every mask as a pair. SHARPEMU_TEST_HALF_BRANCH_FUZZ=first:count runs other seeds, or more.
+/// Random programs of nested ifs, loops and skips whose bodies write scalar registers, VCC, EXEC, SCC and vector registers, and
+/// whose code after each join reads some of them back. Each runs with the branches a half takes alone and with every branch
+/// testing the whole wave, and both have to store the words of a translation that keeps every mask as a pair.
+/// SHARPEMU_TEST_HALF_BRANCH_FUZZ=first:count runs other seeds, or more.
 /// As everywhere in this project, nothing executes without SHARPEMU_TEST_REQUIRE_DEVICE=1.
 /// </summary>
 public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
@@ -57,7 +58,7 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         private void Alu()
         {
             Removable.Add(_words.Count);
-            switch (rng.Next(35))
+            switch (rng.Next(37))
             {
                 case 0 or 1: Sop1(0x03, Scalar(), Source()); break;                         // s_mov_b32
                 case 2: Sop1(0x04, Pair(), Pair()); break;                                  // s_mov_b64
@@ -89,6 +90,10 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
                 case 30: Vop3(0x169, Vector(), 256u + Vector(), Source(true)); break;        // v_mul_lo_u32
                 case 31: Vop3(0x36D, Vector(), 256u + Vector(), Source(true), Source()); break; // v_add3_u32
                 case 33: Sop2(0x0B, Pair(), rng.Next(3) == 0 ? Exec : Pair(), rng.Next(3) == 0 ? 128u : Pair()); break; // s_cselect_b64
+                case 34: Sop1(0x10, Scalar(), Exec); break;                                 // s_bcnt1_i32_b64 of EXEC
+                case 35 when rng.Next(3) == 0:
+                    Sop1(rng.Next(2) == 0 ? 0x39u : 0x3Au, Pair(), Pair());                  // s_andn1/andn2_wrexec_b64
+                    break;
                 case 32: _words.Add(0x7E106D00u); break;                                    // v_cos_f32 v8, v0: writes no VCC
                 default:
                     if (rng.Next(3) == 0)
@@ -111,6 +116,14 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
                 if (depth < 3 && rng.Next(4) == 0)
                 {
                     If(depth + 1);
+                }
+                else if (depth < 3 && rng.Next(8) == 0)
+                {
+                    Skip(depth + 1);
+                }
+                else if (depth < 3 && rng.Next(12) == 0)
+                {
+                    Loop(depth + 1);
                 }
                 else
                 {
@@ -137,6 +150,11 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
             _words.Add(0);
             Body(depth);
             _words[branch] = 0xBF880000u | (uint)(_words.Count - branch - 1);                // s_cbranch_execz
+            if (rng.Next(5) == 0)
+            {
+                Sop1(0x10, Scalar(), Exec);                                                 // s_bcnt1_i32_b64 of the narrowed EXEC
+            }
+
             if (rng.Next(2) == 0)
             {
                 Sop1(0x04, Exec, saved);                                                    // s_mov_b64 exec, saved
@@ -145,6 +163,37 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
             {
                 Sop2(0x11, Exec, Exec, saved);                                              // s_or_b64 exec, exec, saved
             }
+        }
+
+        /// <summary>A body the wave skips as a whole, by SCC, VCCZ or EXECNZ.</summary>
+        private void Skip(int depth)
+        {
+            uint[] branches = [0xBF840000, 0xBF850000, 0xBF860000, 0xBF870000, 0xBF890000];
+            var branch = _words.Count;
+            _words.Add(0);
+            Body(depth);
+            _words[branch] = branches[rng.Next(branches.Length)] | (uint)(_words.Count - branch - 1);
+        }
+
+        /// <summary>A body the wave runs one to three times, or until no lane is left.</summary>
+        private void Loop(int depth)
+        {
+            var (counter, saved) = (28u + (uint)depth, 32u + (2u * (uint)depth));
+            var narrows = rng.Next(2) == 0;
+            Sop1(0x04, saved, Exec);                                                        // s_mov_b64 saved, exec
+            Sop1(0x03, counter, 129u + (uint)rng.Next(3));                                  // s_mov_b32 counter, trips
+            var top = _words.Count;
+            Body(depth);
+            if (narrows)
+            {
+                _words.Add(0x7DA80080u | (uint)rng.Next(0, 65));                            // v_cmpx_gt_u32 bound, v0
+                _words.Add(0xBF880003);                                                     // s_cbranch_execz past the loop
+            }
+
+            Sop2(0x00, counter, counter, 193);                                              // s_add_u32 counter, counter, -1
+            _words.Add(0xBF078000u | counter);                                              // s_cmp_lg_u32 counter, 0
+            _words.Add(0xBF850000u | (uint)((top - _words.Count - 1) & 0xFFFF));            // s_cbranch_scc1 top
+            Sop1(0x04, Exec, saved);                                                        // s_mov_b64 exec, saved
         }
 
         public uint[] Program()
@@ -197,8 +246,10 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         {
             var asm = new Asm(new Random(seed));
             var words = asm.Program();
+            // One group in four is cut off by the end of its dispatch.
+            var threads = seed % 4 == 3 ? 20u + (uint)(seed % 40) : ShaderCompileRequest.UnboundedThreadCount;
             var fixture = new Gen5ComputeFixture($"half-branch-fuzz-{seed}", words, 8, 3 * 64 * 4);
-            var half = Compile(fixture, new Gen5MslCodegenOptions());
+            var half = Compile(fixture, new Gen5MslCodegenOptions(), threads);
             if (!half.Source.Contains(HalfLocalTest, StringComparison.Ordinal))
             {
                 continue;
@@ -210,9 +261,9 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
                 continue;
             }
 
-            if (Difference(words) is not null)
+            if (Difference(words, threads) is not null)
             {
-                wrong.Add($"seed {seed}: {Reduce(words, asm.Removable)}");
+                wrong.Add($"seed {seed}: {Reduce(words, asm.Removable, threads)}");
             }
         }
 
@@ -222,13 +273,13 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
     }
 
     /// <summary>The first stored word the two forms disagree on, or null.</summary>
-    private static string? Difference(uint[] words)
+    private static string? Difference(uint[] words, uint threads)
     {
         var fixture = new Gen5ComputeFixture("half-branch-fuzz", words, 8, 3 * 64 * 4);
-        var half = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions()));
-        var whole = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions { HalfLocalExecBranches = false }));
+        var half = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions(), threads));
+        var whole = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions { HalfLocalExecBranches = false }, threads));
         var pairs = Execute(fixture, Compile(fixture,
-            new Gen5MslCodegenOptions(ExecGuardElision: false, DeadMaskBallotElision: false) { HalfLocalExecBranches = false }));
+            new Gen5MslCodegenOptions(ExecGuardElision: false, DeadMaskBallotElision: false) { HalfLocalExecBranches = false }, threads));
         if (pairs.AsSpan().SequenceEqual(half) && pairs.AsSpan().SequenceEqual(whole))
         {
             return null;
@@ -240,7 +291,7 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
     }
 
     /// <summary>The program with every instruction gone that the difference does not need, as words for a disassembler.</summary>
-    private static string Reduce(uint[] words, List<int> removable)
+    private static string Reduce(uint[] words, List<int> removable, uint threads)
     {
         var reduced = (uint[])words.Clone();
         for (var index = removable.Count - 1; index >= 0; index--)
@@ -248,20 +299,20 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
             var end = removable[index] + InstructionLength(words[removable[index]]);
             var saved = reduced[removable[index]..end];
             reduced.AsSpan(removable[index]..end).Fill(0xBF800000); // s_nop
-            if (Difference(reduced) is null)
+            if (Difference(reduced, threads) is null)
             {
                 saved.CopyTo(reduced, removable[index]);
             }
         }
 
-        return $"{Difference(reduced)}\n{string.Join(' ', reduced.Select(word => word.ToString("X8", CultureInfo.InvariantCulture)))}";
+        return $"{Difference(reduced, threads)}\n{string.Join(' ', reduced.Select(word => word.ToString("X8", CultureInfo.InvariantCulture)))}";
     }
 
     private static int InstructionLength(uint word) => (word >> 26) is 0x35 or 0x3D ? 2 : 1;
 
-    private static Gen5MslShader Compile(Gen5ComputeFixture fixture, Gen5MslCodegenOptions options)
+    private static Gen5MslShader Compile(Gen5ComputeFixture fixture, Gen5MslCodegenOptions options, uint threads)
     {
-        var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
+        var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64, threadCountX: threads);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
         return shader;
     }

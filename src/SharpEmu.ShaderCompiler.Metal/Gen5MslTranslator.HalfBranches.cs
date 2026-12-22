@@ -453,7 +453,8 @@ public static partial class Gen5MslTranslator
         private static bool WritesExec(Gen5ShaderInstruction instruction)
         {
             var opcode = instruction.Opcode;
-            if (opcode.StartsWith("VCmpx", StringComparison.Ordinal) || opcode.Contains("Saveexec", StringComparison.Ordinal))
+            if (opcode.StartsWith("VCmpx", StringComparison.Ordinal) || opcode.Contains("Saveexec", StringComparison.Ordinal) ||
+                opcode.Contains("Wrexec", StringComparison.Ordinal))
             {
                 return true;
             }
@@ -668,6 +669,15 @@ public static partial class Gen5MslTranslator
                 reads |= Bits(VccLoRegister, 2);
             }
 
+            // The registers a linked call's test, entry and fault read are in their control.
+            reads |= instruction.Control switch
+            {
+                ShaderCallMatchControl match => Bits(match.AddressRegister, 2) | Bits(match.ArgumentRegister, 2),
+                ShaderCallEntryControl entry => Bits(entry.ArgumentRegister, 2),
+                ShaderCallFaultControl fault => Bits(fault.AddressRegister, 2),
+                _ => 0,
+            };
+
             if (instruction.Encoding is Gen5ShaderEncoding.Ds or Gen5ShaderEncoding.Vintrp ||
                 instruction.Control is Gen5BufferMemoryControl { Lds: true } ||
                 opcode.StartsWith("SMovrel", StringComparison.Ordinal) || opcode.StartsWith("VMovrel", StringComparison.Ordinal) ||
@@ -696,6 +706,11 @@ public static partial class Gen5MslTranslator
             }
 
             var (writes, _) = DefiniteScalarWrites(instruction);
+            if (instruction.Control is ShaderCallEntryControl { ReturnRegister: var returnRegister })
+            {
+                writes |= Bits(returnRegister, 2);
+            }
+
             var width = MayScalarDestinationWidth(opcode);
             if (IsEnumeratedScalarDestination(instruction, width, out var firstDestination))
             {
@@ -801,7 +816,8 @@ public static partial class Gen5MslTranslator
             return (writes, writesScc);
         }
 
-        /// <summary>After the mask ballots are resolved: a body a half may skip must hold no exchange.</summary>
+        /// <summary>After the mask ballots are resolved: a body a half may skip must hold no exchange,
+        /// and must leave no scalar behind that the code at the join reads.</summary>
         private bool HalfLocalBranchesHoldNoExchange(IReadOnlyList<ShaderBlock> blocks)
         {
             if (_halfLocalBranchJoins is not { } joins)
@@ -814,10 +830,11 @@ public static partial class Gen5MslTranslator
             {
                 for (var block = branch + 1; block < joins[branch]; block++)
                 {
-                    if (HoldsExchange(_blockText[block]))
+                    var exchanges = HoldsExchange(_blockText[block]);
+                    if (exchanges || LeavesScalarLiveAt(block, joins[branch]))
                     {
                         var last = _request.Program.Instructions[blocks[branch].EndIndex - 1];
-                        ReportHalfBranch(last, $"body block {block} still exchanges");
+                        ReportHalfBranch(last, exchanges ? $"body block {block} still exchanges" : $"body block {block} writes a scalar the join reads");
                         exchanging.Add(last.Pc);
                         break;
                     }

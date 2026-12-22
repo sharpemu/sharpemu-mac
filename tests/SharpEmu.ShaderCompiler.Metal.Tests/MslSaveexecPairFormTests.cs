@@ -36,14 +36,14 @@ public sealed class MslSaveexecPairFormTests
 
     [Fact]
     public void ALaneAnEarlierBlockTurnedOff_StaysOff() =>
-        AssertStores("lanes", Program(LanesBelow40,
+        AssertStores("lanes", exchanges: 0, Program(LanesBelow40,
             0x4A0A0085,           // v_add_nc_u32 v5, 5, v0
             0xBEFE04C1),          // s_mov_b64 exec, -1
             lane => lane < 40 ? lane + 5 : 0);
 
     [Fact]
     public void ThePairReadAfterwards_CountsTheLanesLeftOn() =>
-        AssertStores("pair", Program(LanesBelow40,
+        AssertStores("pair", exchanges: 1, Program(LanesBelow40,
             0xBE85107E,           // s_bcnt1_i32_b64 s5, exec
             0xBEFE04C1,           // s_mov_b64 exec, -1
             0x7E0A0205),          // v_mov_b32 v5, s5
@@ -51,7 +51,7 @@ public sealed class MslSaveexecPairFormTests
 
     [Fact]
     public void TheSavedExec_HoldsTheLanesTheEarlierBlockLeftOn() =>
-        AssertStores("saved", Program(LanesBelow40,
+        AssertStores("saved", exchanges: 1, Program(LanesBelow40,
             0xBE851002,           // s_bcnt1_i32_b64 s5, s[2:3]
             0xBEFE04C1,           // s_mov_b64 exec, -1
             0x7E0A0205),          // v_mov_b32 v5, s5
@@ -61,17 +61,20 @@ public sealed class MslSaveexecPairFormTests
     [InlineData(LanesBelow40, 9)]
     [InlineData(NoLane, 0)]
     public void Scc_SaysWhetherALaneIsLeft(uint narrowsExec, int expected) =>
-        AssertStores($"scc-{expected}", Program(narrowsExec,
+        AssertStores($"scc-{expected}", exchanges: 1, Program(narrowsExec,
             0x85058089,           // s_cselect_b32 s5, 9, 0
             0xBEFE04C1,           // s_mov_b64 exec, -1
             0x7E0A0205),          // v_mov_b32 v5, s5
             _ => expected);
 
-    private static void AssertStores(string name, uint[] program, Func<int, int> expected)
+    private static void AssertStores(string name, int exchanges, uint[] program, Func<int, int> expected)
     {
         var fixture = new Gen5ComputeFixture($"saveexec-pair-form-{name}", program, 8, 64 * 4);
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions()), error);
+        // Without a device: the pair is exchanged when a result is read as one, and not read at all when none is.
+        Assert.Equal(exchanges, shader.Source.Split("threadgroup_barrier(").Length - 1);
+        Assert.Equal(exchanges != 0, shader.Source.Contains("(ulong)s126", StringComparison.Ordinal));
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
         {
             return;

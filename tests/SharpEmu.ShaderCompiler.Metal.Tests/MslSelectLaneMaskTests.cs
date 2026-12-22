@@ -89,11 +89,71 @@ public sealed class MslSelectLaneMaskTests
         AssertStores(shader, _ => expected);
     }
 
+    [Theory]
+    [InlineData(true, 9)]
+    [InlineData(false, 3)]
+    public void ASelectOfAPairThatNeedsNoExchange_AddsNone(bool scc, int expected)
+    {
+        // VCC = SCC ? EXEC : 0, whose pair S_CBRANCH_VCCZ reads: EXEC's pair is known from the wave's entry.
+        var shader = Compile(Program(scc, Exec, Zero, 106, [
+            0x7E0A0283,               // v_mov_b32 v5, 3
+            0xBF860001,               // s_cbranch_vccz +1
+            0x4A0A0A86,               // v_add_nc_u32 v5, 6, v5
+        ]));
+        Assert.DoesNotContain("threadgroup_barrier", shader.Source, StringComparison.Ordinal);
+        AssertStores(shader, _ => expected);
+    }
+
+    private const int DispatchedLanes = 40;
+
+    /// <summary>Data that passes through 64-bit moves and selects keeps the bits whose lanes the dispatch leaves out of the
+    /// group: those lanes have left, so an exchange of lane bits would zero them.</summary>
+    [Theory]
+    [InlineData(new[] { 0xBF078080u, 0x85861604u }, 0x44444444)]   // s_cmp_lg_u32 0, 0; s_cselect_b64 s[6:7], s[4:5], s[22:23]
+    [InlineData(new[] { 0xBF068080u, 0x85861604u }, 0x22222222)]   // s_cmp_eq_u32 0, 0; the same
+    [InlineData(new[] { 0xBE860404u }, 0x22222222)]                // s_mov_b64 s[6:7], s[4:5]
+    [InlineData(new[] { 0xBE860804u }, unchecked((int)0xDDDDDDDD))] // s_not_b64 s[6:7], s[4:5]
+    public void InAPartialGroup_DataKeepsTheBitsOfLanesThatNeverRan(uint[] operation, int expected)
+    {
+        var shader = Compile([
+            0xD7650000, 0x000100C1,   // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0xD7660000, 0x000200C1,   // v_mbcnt_hi_u32_b32 v0, -1, v0
+            0x34080082,               // v_lshlrev_b32 v4, 2, v0
+            0xBE9403FF, 0x11111111,   // s_mov_b32 s20..s23
+            0xBE9503FF, 0x22222222,
+            0xBE9603FF, 0x33333333,
+            0xBE9703FF, 0x44444444,
+            0xBE840414,               // s_mov_b64 s[4:5], s[20:21]
+            .. operation,
+            0x7E0A0207,               // v_mov_b32 v5, s7
+            0xE0701000, 0x80020504,   // buffer_store_dword v5, v4, s[8:11], 0 offen
+            0xBF810000,               // s_endpgm
+        ], DispatchedLanes);
+        AssertStores(shader, lane => lane < DispatchedLanes ? expected : unchecked((int)0xCDCDCDCD));
+    }
+
+    [Fact]
+    public void InAPartialGroup_AnInvertedMaskHasTheLanesThatNeverRan()
+    {
+        var shader = Compile([
+            0xD7650000, 0x000100C1,   // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0xD7660000, 0x000200C1,   // v_mbcnt_hi_u32_b32 v0, -1, v0
+            0x34080082,               // v_lshlrev_b32 v4, 2, v0
+            0xD4C4000C, 0x00020088,   // v_cmp_gt_u32 s[12:13], 8, v0
+            0xBE86080C,               // s_not_b64 s[6:7], s[12:13]
+            0xBE851006,               // s_bcnt1_i32_b64 s5, s[6:7]
+            0x7E0A0205,               // v_mov_b32 v5, s5
+            0xE0701000, 0x80020504,   // buffer_store_dword v5, v4, s[8:11], 0 offen
+            0xBF810000,               // s_endpgm
+        ], DispatchedLanes);
+        AssertStores(shader, lane => lane < DispatchedLanes ? 56 : unchecked((int)0xCDCDCDCD));
+    }
+
     private static Gen5ComputeFixture Fixture(uint[] program) => new("select-lane-mask", program, 8, 64 * 4);
 
-    private static Gen5MslShader Compile(uint[] program)
+    private static Gen5MslShader Compile(uint[] program, uint threads = ShaderCompileRequest.UnboundedThreadCount)
     {
-        var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(program), 64, 64);
+        var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(program), 64, 64, threadCountX: threads);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions()), error);
         return shader;
     }

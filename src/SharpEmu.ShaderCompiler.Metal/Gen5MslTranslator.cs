@@ -479,6 +479,11 @@ public static partial class Gen5MslTranslator
             (_stage == Gen5MslStage.Compute && _waveLaneCount == 64 && _request.Tessellation is null &&
                 ComputeThreads == 64 && ComputeGroupCanBePartial);
 
+        /// <summary>A 64-thread group a dispatch by thread count can end inside, whose lanes outside
+        /// the dispatch leave at entry (<see cref="EntryExecIsLaunchMask"/>'s second case): an exchange
+        /// of lane bools gives them no bit.</summary>
+        private bool LanesLeaveAtEntry => EntryExecIsLaunchMask && !LaunchesWithExecMask;
+
         /// <summary>A wave64 compute workgroup of several whole waves, each bridged across its
         /// two simdgroups. Run as 32-wide simdgroup waves, a program that needs its whole wave
         /// computes something else: GTA V's BVH-build radix sort scans its 256-thread digit
