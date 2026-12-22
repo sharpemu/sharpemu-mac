@@ -44,8 +44,10 @@ public static class GpuRemoteProtocol
     /// 22: the guest address space both processes track is 2 TiB (<c>TrackerLayout.SpaceBytes</c>): the application
     /// block's page bitmaps double and the GPU process's replica covers guest [0, 0x200_0000_0000).
     /// 23: the GPU process's progress in the application block (read by the guest process's stall watchdog) and
-    /// <see cref="GpuSplitQuery.StallReport"/>.</remarks>
-    public const uint Version = 23;
+    /// <see cref="GpuSplitQuery.StallReport"/>.
+    /// 24: <see cref="CpuWriteRequest.Origin"/> and <see cref="CpuWriteRequest.ThreadId"/> (who writes), and
+    /// <see cref="HandledResponse.Again"/> (a managed write that must be announced again before it lands).</remarks>
+    public const uint Version = 24;
 
 }
 

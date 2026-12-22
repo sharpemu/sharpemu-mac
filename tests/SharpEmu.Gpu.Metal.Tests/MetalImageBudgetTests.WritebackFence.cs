@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using System.Reflection;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE;
@@ -279,6 +280,235 @@ public sealed partial class MetalImageBudgetTests
         rig.Harness.Begin();
     }
 
+    // The completion thread never waits for a writeback: the worker that commits it may be waiting for this very landing.
+    // So a write it makes over bytes a writeback in flight still stores into is lost, whatever the writeback holds, and
+    // that is an order failure it counts and reports. The stores that thread lands do not get here
+    // (AStoreOwedToACompletionLandsOverWhatWasRenderedBeforeIt).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACompletionThreadWriteUnderAWritebackDoesNotWaitAndIsReported(bool guestStorePath)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        _ = ReleaseAGpuWrittenImage(rig);
+        var waits = 0;
+        // Would never end: the writeback's submission is still open.
+        rig.CacheOwner.WaitOffWorker = (_, _) => ++waits > 3 && (rig.CacheOwner.WaitsEnded = true);
+        rig.CacheOwner.IsCompletionThread = true;
+
+        IGuestImageStore store = rig.Cache;
+        _ = guestStorePath ? store.MarkCpuWrite(GuestBase + 0x40, 8) : store.MarkPreciseCpuWrite(GuestBase + 0x40, 8);
+
+        Assert.Equal(0, waits);
+        Assert.Equal((0L, 0L), rig.Cache.FenceWaitCounts);
+        Assert.True(rig.Cache.FenceCompletionWrites >= 1);
+        // Asked before and after the cache is read; a fault names a page, not the bytes it stores.
+        Assert.Equal(guestStorePath ? 0L : 2L, rig.Cache.FenceStoresUnderWritebacks);
+        Assert.Equal(rig.Cache.FenceStoresUnderWritebacks, rig.CacheOwner.StoresUnderWritebacks.Count);
+        // A guest store still waits for it.
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        Assert.False(rig.Pages.Allows(GuestBase, FaultKind.Write));
+        // Past the writeback's bytes nothing is lost.
+        if (!guestStorePath)
+        {
+            _ = store.MarkPreciseCpuWrite(GuestBase + ImageSize, 8);
+            Assert.Equal(2L, rig.Cache.FenceStoresUnderWritebacks);
+        }
+
+        rig.CacheOwner.IsCompletionThread = false;
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+    }
+
+    // A store a completion will land, told to the cache at its packet: what was rendered before it goes out ahead of it and
+    // the image gives its bytes up, so the release after the store has landed records no writeback, and the store stays on
+    // top of the older pixels. (The release used to write them back over it.)
+    [Fact]
+    public void AStoreOwedToACompletionLandsOverWhatWasRenderedBeforeIt()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Configure(retireFrames: 2, retireSeconds: 1);
+        var rendered = MetalTileOracle.Pattern((int)ImageSize, 0x5A);
+        rig.WriteGuest(GuestBase, rendered);
+        var identifier = rig.Acquire(GuestBase, ImageRole.ColorTarget);
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        rig.WriteGuest(GuestBase, MetalTileOracle.Pattern((int)ImageSize, 0xC3));
+
+        rig.Cache.PublishUnderCompletionStore(GuestBase + 0x40, 8);
+        Assert.False(rig.Cache.GetImage(identifier).IsGpuModified);
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+
+        byte[] stored = [1, 2, 3, 4, 5, 6, 7, 8];
+        var asked = 0;
+        rig.CacheOwner.RunOnWorker = _ => { asked++; return true; };
+        rig.CacheOwner.IsCompletionThread = true;
+        IGuestImageStore store = rig.Cache;
+        using (MetalImageCache.LandToldStore())
+        {
+            _ = store.MarkPreciseCpuWrite(GuestBase + 0x40, 8);
+            rig.WriteGuest(GuestBase + 0x40, stored);
+            _ = store.MarkCpuWriteLanded(GuestBase + 0x40, 8);
+        }
+
+        rig.Cache.NoteCompletionLandedStore(GuestBase + 0x40, 8);
+        rig.CacheOwner.IsCompletionThread = false;
+        for (var frame = 0; frame < 4 && rig.Cache.TryGetImage(identifier, out _); frame++)
+        {
+            rig.Frame(seconds: 1, submit: false);
+        }
+
+        Assert.False(rig.Cache.TryGetImage(identifier, out _));
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        stored.CopyTo(rendered, 0x40);
+        Assert.Equal(rendered, rig.ReadGuest(GuestBase, ImageSize));
+        Assert.Equal(0, asked);
+        Assert.Equal(0L, rig.Cache.FenceStoresUnderWritebacks);
+        Assert.Equal(0L, rig.Cache.StorePublishCounts.Fallbacks);
+    }
+
+    // An image that begins past such a store on the same page: the landing's announcement names a page, and used to
+    // take the ownership of every image on it, dropping what the GPU rendered there since.
+    [Fact]
+    public void AStoreOwedToACompletionLeavesAnImageBesideItItsPixels()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        const ulong word = GuestBase + 0x7F0;
+        var identifier = rig.Acquire(GuestBase + 0x800, ImageRole.ColorTarget);
+        Assert.True(rig.Cache.GetImage(identifier).IsGpuModified);
+
+        rig.Cache.PublishUnderCompletionStore(word, 8);
+        rig.CacheOwner.IsCompletionThread = true;
+        IGuestImageStore store = rig.Cache;
+        using (MetalImageCache.LandToldStore())
+        {
+            _ = store.MarkPreciseCpuWrite(word, 8);
+            rig.WriteGuest(word, [1, 2, 3, 4, 5, 6, 7, 8]);
+            _ = store.MarkCpuWriteLanded(word, 8);
+        }
+
+        rig.Cache.NoteCompletionLandedStore(word, 8);
+        rig.CacheOwner.IsCompletionThread = false;
+        Assert.True(rig.Cache.GetImage(identifier).IsGpuModified);
+    }
+
+    // A label makes the image under it stale over its bytes and nowhere else, so the image keeps its page watch: a guest
+    // store into the rest of it before its next use still faults and is seen.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALabelInsideAnImageKeepsItsPageWatch(bool gpuLabel)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var identifier = rig.Acquire(GuestBase, ImageRole.Texture);
+        Assert.False(rig.Pages.Allows(GuestBase, FaultKind.Write));
+        if (gpuLabel)
+        {
+            rig.Cache.InvalidateImagesUnderGpuLabel(GuestBase + 0x40, 8);
+        }
+        else
+        {
+            rig.Cache.PublishUnderCompletionStore(GuestBase + 0x40, 8);
+        }
+
+        var image = rig.Cache.GetImage(identifier);
+        Assert.True(image.IsCpuDirty);
+        Assert.Equal((0x40UL, 0x48UL), (image.DirtyStart, image.DirtyEnd));
+        Assert.False(rig.Pages.Allows(GuestBase, FaultKind.Write));
+    }
+
+    // A write of the completion thread over an image the GPU still owns cannot ask the worker for the writeback: the worker
+    // may be waiting for this thread, and would take the request only when the wait gave up ("Hung", ten seconds). It takes
+    // the fallback at once, counted as a loss.
+    [Fact]
+    public void ACompletionThreadWriteDoesNotWaitForTheWorkerToPublishAnImage()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        _ = rig.Acquire(GuestBase, ImageRole.ColorTarget);
+        var asked = 0;
+        rig.CacheOwner.RunOnWorker = _ => { asked++; return true; };
+        rig.Cache.StorePublishTakeTimeoutMilliseconds = 5_000;
+        rig.CacheOwner.IsCompletionThread = true;
+
+        var started = Stopwatch.GetTimestamp();
+        _ = ((IGuestImageStore)rig.Cache).MarkPreciseCpuWrite(GuestBase + 0x40, 8);
+        var took = Stopwatch.GetElapsedTime(started);
+
+        Assert.Equal(0, asked);
+        Assert.True(took < TimeSpan.FromSeconds(2), $"the write waited {took.TotalMilliseconds:F0} ms");
+        Assert.Equal(1L, rig.Cache.StorePublishCounts.Fallbacks);
+        rig.CacheOwner.IsCompletionThread = false;
+    }
+
+    // A write reported after it landed cannot be put over the writeback by waiting, and the thread that reports it is the
+    // one that reads the guest's records in the GPU process: it does not wait, and the fence stays for the next store.
+    [Fact]
+    public void AWriteThatHasLandedDoesNotWaitForAWriteback()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        _ = ReleaseAGpuWrittenImage(rig);
+        var waits = 0;
+        rig.CacheOwner.WaitOffWorker = (_, _) => ++waits > 3 && (rig.CacheOwner.WaitsEnded = true);
+
+        _ = ((IGuestImageStore)rig.Cache).MarkCpuWriteLanded(GuestBase + 0x40, 8);
+
+        Assert.Equal(0, waits);
+        Assert.Equal((0L, 0L), rig.Cache.FenceWaitCounts);
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        Assert.False(rig.Pages.Allows(GuestBase, FaultKind.Write));
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+    }
+
+    // The GPU process answers a guest's write on one of a few call threads, under a bound (GuestWriteWait): the wait ends
+    // there with the writeback still owed, says so, and keeps the fence, so the write that is announced again (a retried
+    // guest store faults again) waits for the same writeback. It is not a wait that gave up.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWaitAtItsThreadsBoundKeepsTheFenceAndIsAskedAgain(bool guestStore)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        _ = ReleaseAGpuWrittenImage(rig);
+        rig.Cache.WritebackFenceTimeoutMilliseconds = 10_000;
+        using var gpuDone = new ManualResetEventSlim();
+        rig.CacheOwner.WaitOffWorker = (serial, timeout) => gpuDone.Wait(timeout) && rig.Harness.CompletedSerial >= serial;
+        IGuestImageStore store = rig.Cache;
+        bool Announce(int bound)
+        {
+            using (GuestWriteWait.Enter(bound))
+            {
+                _ = guestStore ? store.MarkCpuWrite(GuestBase + 0x40, 8) : store.MarkPreciseCpuWrite(GuestBase + 0x40, 8);
+                return GuestWriteWait.CutShort;
+            }
+        }
+
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        Assert.True(Announce(50));
+        Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5));
+        Assert.True(Announce(50));
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        Assert.False(rig.Pages.Allows(GuestBase, FaultKind.Write));
+        Assert.Equal(0L, rig.Cache.FenceWaitCounts.Timeouts);
+
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        gpuDone.Set();
+        Assert.False(Announce(5000));
+        Assert.Equal(0L, rig.Cache.FenceWaitCounts.Timeouts);
+        Assert.False(GuestWriteWait.CutShort);
+    }
+
     // A managed write past the fenced bytes does not wait.
     [Fact]
     public void AManagedWritePastAFencedWritebacksBytesDoesNotWait()
@@ -326,20 +556,126 @@ public sealed partial class MetalImageBudgetTests
         Assert.Equal(1, rig.Cache.FencedWritebackCount);
     }
 
-    // A store that cannot wait - the timeout, or the GPU worker itself - drops the fence and
-    // proceeds as it did before, counted.
+    // Only a stopping host ends a store's wait before the writeback completes: the store then drops
+    // the fence and goes ahead, counted as a wait that gave up (and warned).
     [Fact]
-    public void AStoreThatCannotWaitDropsTheFenceAndIsCounted()
+    public void AStoreWhoseWaitTheStopEndsDropsTheFenceAndIsCounted()
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
         _ = ReleaseAGpuWrittenImage(rig);
-        rig.CacheOwner.WaitOffWorker = (_, _) => false;
+        rig.Cache.WritebackFenceTimeoutMilliseconds = 1;
+        var attempts = 0;
+        rig.CacheOwner.WaitOffWorker = (_, _) =>
+        {
+            // The GPU never gets there; the host starts stopping while the store waits.
+            if (++attempts == 3)
+            {
+                rig.CacheOwner.WaitsEnded = true;
+            }
+
+            return false;
+        };
 
         Assert.True(((IGuestImageStore)rig.Cache).MarkCpuWrite(GuestBase, 8));
+        Assert.Equal(3, attempts);
         Assert.Equal((1L, 1L), rig.Cache.FenceWaitCounts);
+        Assert.Equal(1L, rig.Cache.FenceWaitStalls);
         Assert.Equal(0, rig.Cache.FencedWritebackCount);
         Assert.True(rig.Pages.Allows(GuestBase, FaultKind.Write));
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+    }
+
+    // Demon's Souls under load: the GPU reached a fenced writeback 244-327 ms after it was recorded,
+    // later than the fence's old 250 ms timeout. The wait gave up, the write landed, and the late
+    // writeback replaced the file data the game had just read with a render target's texels; the
+    // load never finished. A write now waits for the writeback however late the GPU is (the timeout
+    // only reports the stall), so the CPU's bytes are the ones left in guest memory. Without the
+    // fix both of these fail: guest memory holds the writeback's bytes where the write was.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWriteIntoAWritebackTheGpuReachesAfterTheTimeoutStillLandsAfterIt(bool guestStore)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var (_, written) = ReleaseAGpuWrittenImage(rig);
+        Assert.Equal(1, rig.Cache.FencedWritebackCount);
+        rig.Cache.WritebackFenceTimeoutMilliseconds = 20;
+        using var gpuDone = new ManualResetEventSlim();
+        var waits = 0;
+        rig.CacheOwner.WaitOffWorker = (serial, timeout) =>
+        {
+            Interlocked.Increment(ref waits);
+            return gpuDone.Wait(timeout) && rig.Harness.CompletedSerial >= serial;
+        };
+
+        // The GPU reaches the writeback 15 timeouts later.
+        var gpu = Task.Run(() =>
+        {
+            Thread.Sleep(300);
+            rig.Harness.Submit();
+            rig.Harness.Begin();
+            gpuDone.Set();
+        });
+
+        IGuestImageStore store = rig.Cache;
+        var bytes = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (guestStore)
+        {
+            // The store faulted on the fenced page; it is retried once this returns.
+            Assert.True(store.MarkCpuWrite(GuestBase + 0x40, (ulong)bytes.Length));
+            rig.WriteGuest(GuestBase + 0x40, bytes);
+        }
+        else
+        {
+            _ = store.MarkPreciseCpuWrite(GuestBase + 0x40, (ulong)bytes.Length);
+            rig.WriteGuest(GuestBase + 0x40, bytes);
+            _ = store.MarkCpuWriteLanded(GuestBase + 0x40, (ulong)bytes.Length);
+        }
+
+        var returnedAfter = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        Assert.True(gpu.Wait(TimeSpan.FromSeconds(10)));
+        rig.Cache.Collect();
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+
+        var expected = (byte[])written.Clone();
+        bytes.CopyTo(expected, 0x40);
+        Assert.Equal(expected, rig.ReadGuest(GuestBase, ImageSize));
+        Assert.True(gpuDone.IsSet);
+        Assert.True(returnedAfter >= TimeSpan.FromMilliseconds(250), $"the write returned after {returnedAfter.TotalMilliseconds:F0} ms");
+        Assert.True(Volatile.Read(ref waits) >= 2, $"waits={waits}");
+        Assert.Equal(0L, rig.Cache.FenceWaitCounts.Timeouts);
+        Assert.Equal(1L, rig.Cache.FenceWaitStalls);
+    }
+
+    // A guest store on the GPU worker cannot wait for a submission off itself (that wait returns
+    // at once there): it commits and waits for the GPU, as a managed write there does.
+    [Fact]
+    public void AGuestStoreOnTheWorkerCommitsAndWaitsForTheWriteback()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var (_, written) = ReleaseAGpuWrittenImage(rig);
+        var offWorker = 0;
+        var gpuWaits = 0;
+        rig.CacheOwner.WaitOffWorker = (_, _) => { offWorker++; return false; };
+        rig.CacheOwner.OnWaitForGpu = () =>
+        {
+            gpuWaits++;
+            rig.Harness.Submit();
+            rig.Harness.Begin();
+        };
+        rig.CacheOwner.OnWorker = true;
+
+        Assert.True(((IGuestImageStore)rig.Cache).MarkCpuWrite(GuestBase + 0x40, 8));
+        Assert.Equal((1, 0), (gpuWaits, offWorker));
+        Assert.Equal((1L, 0L), rig.Cache.FenceWaitCounts);
+        Assert.Equal(0, rig.Cache.FencedWritebackCount);
+        Assert.Equal(written, rig.ReadGuest(GuestBase, ImageSize));
     }
 
     // Silent Hill flushed a target for a storage binding on draw after draw while the GPU ran

@@ -67,6 +67,22 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
         SubmissionSerial++;
     }
 
+    /// <summary>
+    /// A CPU write's wait for a submission, for a cache owner: the host commits a submission it is
+    /// still recording and waits for the GPU, so this submits the open command buffer and opens the
+    /// next. An owner that only compared the serials would never complete it, and the wait has no end.
+    /// </summary>
+    public bool CompleteThrough(ulong serial)
+    {
+        if (CompletedSerial < serial && CommandBuffer != 0)
+        {
+            Submit();
+            Begin();
+        }
+
+        return CompletedSerial >= serial;
+    }
+
     public nint Buffer(ReadOnlySpan<byte> bytes)
     {
         nint buffer;

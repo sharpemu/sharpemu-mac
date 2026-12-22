@@ -936,19 +936,16 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         // A label the GPU could not write is owed until its completion publishes it, and
         // while one is owed every later label waits behind it (see OrderedEndOfPipe).
-        var owed = !encoded && EndOfPipeLabelBytes(write.Kind) != 0 && DefersEndOfPipeLabel(write.Kind);
+        CompletionStore? owed = null;
         var lazy = false;
-        if (owed)
+        if (!encoded && EndOfPipeLabelBytes(write.Kind) is var owedBytes and not 0 && DefersEndOfPipeLabel(write.Kind))
         {
             // A clock owed here is sampled again by its completion (ClockSampling).
             label = write with { ReferenceClock = SamplesClockAtCompletion(in write) };
             lazy = RidesNextCommit(label.ReferenceClock);
-            if (label.ReferenceClock)
-            {
-                Interlocked.Increment(ref _owedClockLabels);
-            }
-
-            Interlocked.Increment(ref _owedHostLabels);
+            owed = OweCompletionStore(write.Destination, (ulong)owedBytes, label.ReferenceClock);
+            // As for a label the GPU writes: a DCC claim standing over it is read again.
+            _imageCache.ForgetStandingDccClaims(write.Destination, (ulong)owedBytes);
         }
         else
         {
@@ -968,32 +965,32 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             case EndOfPipeWriteKind.Interrupt64:
             case EndOfPipeWriteKind.InterruptWriteBack32:
             case EndOfPipeWriteKind.InterruptWriteBack64:
-                QueueCompletion(() =>
+                ListCompletionStore(owed, QueueCompletion(() =>
                 {
-                    if (!encoded) PublishHostLabel(in label, owed);
+                    if (owed is not null) PublishHostLabel(in label, owed);
                     TriggerInterrupt(eventId, contextId);
-                });
+                }));
                 break;
             case EndOfPipeWriteKind.Flip:
             case EndOfPipeWriteKind.FlipWithWrite32:
                 NoteFlipSerialForEarlyLabels();
-                QueueCompletion(() =>
+                ListCompletionStore(owed, QueueCompletion(() =>
                 {
-                    if (!encoded) PublishHostLabel(in label, owed);
+                    if (owed is not null) PublishHostLabel(in label, owed);
                     VideoOutBackendServices.CompleteFlipOnGpu(requestId);
                     MetalV2Presenter.SignalFlipPacer();
-                });
+                }));
                 NoteFlipRecordedIfEligible(requestId);
                 break;
             case EndOfPipeWriteKind.FlipWithInterruptWriteBack32:
                 NoteFlipSerialForEarlyLabels();
-                QueueCompletion(() =>
+                ListCompletionStore(owed, QueueCompletion(() =>
                 {
-                    if (!encoded) PublishHostLabel(in label, owed);
+                    if (owed is not null) PublishHostLabel(in label, owed);
                     VideoOutBackendServices.CompleteFlipOnGpu(requestId);
                     MetalV2Presenter.SignalFlipPacer();
                     TriggerInterrupt(eventId, 0);
-                });
+                }));
                 NoteFlipRecordedIfEligible(requestId);
                 break;
             case EndOfPipeWriteKind.GdsWrite32:
@@ -1008,11 +1005,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
                 // recorded before it has finished, and reuses what that work reads once
                 // it sees it. The GPU writing it needs nothing further; a label outside
                 // every window has to be published by a completion, which costs a flush.
-                if (!encoded)
+                if (owed is not null)
                 {
-                    QueueCompletion(() => PublishHostLabel(in label, owed),
+                    ListCompletionStore(owed, QueueCompletion(() => PublishHostLabel(in label, owed),
                         lazy ? (label.Destination, EndOfPipeLabelBytes(label.Kind)) : null,
-                        probeRange: (label.Destination, EndOfPipeLabelBytes(label.Kind)));
+                        probeRange: (label.Destination, EndOfPipeLabelBytes(label.Kind))));
                 }
 
                 break;
@@ -1023,7 +1020,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // end-of-pipe write the probe cannot publish before the GPU finishes it, and records a flip with
     // its label and interrupt published by the probe while the flip's own GPU completion stays at the
     // real completion (flip ahead tells video-out about the flip). True when the flip was recorded here.
-    private bool RecordEndOfPipeForOverlapProbe(in EndOfPipeWrite write, in EndOfPipeWrite label, bool encoded, bool owed)
+    private bool RecordEndOfPipeForOverlapProbe(in EndOfPipeWrite write, in EndOfPipeWrite label, bool encoded, CompletionStore? owed)
     {
         var probe = _overlapProbe!;
         if (write.Kind == EndOfPipeWriteKind.GdsWrite32)
@@ -1048,15 +1045,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var requestId = write.FlipRequestId;
         var eventId = write.EventId;
         var interrupt = write.Kind == EndOfPipeWriteKind.FlipWithInterruptWriteBack32;
-        QueueCompletion(() =>
+        ListCompletionStore(owed, QueueCompletion(() =>
         {
-            if (!encoded) PublishHostLabel(in published, owed);
+            if (owed is not null) PublishHostLabel(in published, owed);
             if (interrupt) TriggerInterrupt(eventId, 0);
         }, atRealCompletion: () =>
         {
             VideoOutBackendServices.CompleteFlipOnGpu(requestId);
             MetalV2Presenter.SignalFlipPacer();
-        }, probeRange: (published.Destination, EndOfPipeLabelBytes(published.Kind)));
+        }, probeRange: (published.Destination, EndOfPipeLabelBytes(published.Kind))));
         NoteFlipRecordedIfEligible(requestId);
         return true;
     }
@@ -1103,26 +1100,19 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var destinationAddress = write.Destination;
         var wordOffset = write.GdsWordOffset;
         var wordCount = write.GdsWordCount;
-        Interlocked.Increment(ref _owedHostLabels);
-        QueueCompletion(() =>
+        var store = OweCompletionStore(destinationAddress, bytes);
+        _imageCache.ForgetStandingDccClaims(destinationAddress, bytes);
+        ListCompletionStore(store, QueueCompletion(() => LandOwedStore(store, () =>
         {
-            try
+            var words = new uint[wordCount];
+            GlobalDataShare.ReadWords(_guestMemory.GdsWords(), words, wordOffset, wordCount);
+            if (!_memory.TryWrite(destinationAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(words)))
             {
-                var words = new uint[wordCount];
-                GlobalDataShare.ReadWords(_guestMemory.GdsWords(), words, wordOffset, wordCount);
-                if (!_memory.TryWrite(destinationAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(words)))
-                {
-                    throw Fatal(
-                        $"An end-of-pipe GDS store cannot write guest memory: address=0x{destinationAddress:X16} bytes={bytes}.");
-                }
-
-                _commandStream?.NotifyGuestMemoryWritten(destinationAddress, bytes);
+                throw Fatal(
+                    $"An end-of-pipe GDS store cannot write guest memory: address=0x{destinationAddress:X16} bytes={bytes}.");
             }
-            finally
-            {
-                Interlocked.Decrement(ref _owedHostLabels);
-            }
-        }, probeRange: (destinationAddress, (int)bytes));
+        }, () => _commandStream?.NotifyGuestMemoryWritten(destinationAddress, bytes)),
+            probeRange: (destinationAddress, (int)bytes)));
     }
 
     /// <summary>
@@ -1179,23 +1169,17 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             _overlapProbe.Refuse(SharpEmu.Libs.Gpu.GpuCommands.FrameOverlapRefusal.AtomicIntoWriteSet, address);
         }
 
-        Interlocked.Increment(ref _owedHostLabels);
-        QueueCompletion(() =>
+        // The add reads the word where it lands: what an image over it holds goes out ahead (PublishUnderCompletionStore).
+        var store = OweCompletionStore(address, sizeof(uint));
+        _imageCache.ForgetStandingDccClaims(address, sizeof(uint));
+        ListCompletionStore(store, QueueCompletion(() => LandOwedStore(store, () =>
         {
-            try
+            if (!SharpEmu.Libs.Gpu.GpuCommands.Packets.AtomicMemoryPacket.TryAdd32(_memory, address, addend))
             {
-                if (!SharpEmu.Libs.Gpu.GpuCommands.Packets.AtomicMemoryPacket.TryAdd32(_memory, address, addend))
-                {
-                    throw Fatal($"An end-of-pipe atomic add cannot update guest memory: address=0x{address:X16}.");
-                }
-
-                _commandStream?.NotifyGuestMemoryWritten(address, sizeof(uint));
+                throw Fatal($"An end-of-pipe atomic add cannot update guest memory: address=0x{address:X16}.");
             }
-            finally
-            {
-                Interlocked.Decrement(ref _owedHostLabels);
-            }
-        }, probeRange: (address, sizeof(uint)));
+        }, () => _commandStream?.NotifyGuestMemoryWritten(address, sizeof(uint))),
+            probeRange: (address, sizeof(uint))));
     }
 
     /// <summary>
@@ -1367,6 +1351,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             // encoders), held to a boundary or the commit, or in a transfer of its own. A generation reads the depth
             // texture, so a pass still rendering it ends first, as it does for a read (FlushGpuWrites). Off a stale HTile
             // and a plane this is two lock-free span tests.
+            // An image over the store that cannot keep the rest of its texture once these bytes go stale in it (below) is
+            // written back too, or it would lose what it had not published; one more lock-free test off every image's pages.
             _imageCache.PublishUnderGpuWrite(copy.GuestAddress, (ulong)copy.Bytes);
         }
 
@@ -1512,6 +1498,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
             else
             {
+                _imageCache.InvalidateImagesUnderGpuLabel(low, high - low);
                 _imageCache.ForgetStandingDccClaims(low, high - low);
             }
 
@@ -1529,13 +1516,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             if (origin != MetalGpuWriteOrigin.EndOfPipeLabel)
             {
-                // A command-processor store can land in bytes an image was made from; a label
-                // never has, and checking for one per label is not free.
                 _imageCache.InvalidateMemoryFromGpu(copy.GuestAddress, (ulong)copy.Bytes);
             }
             else
             {
-                // Nor does it re-arm a DCC claim; one standing over the label is read again.
+                // A label re-arms no DCC claim, and one standing over it is read again. An image over it goes stale there.
+                _imageCache.InvalidateImagesUnderGpuLabel(copy.GuestAddress, (ulong)copy.Bytes);
                 _imageCache.ForgetStandingDccClaims(copy.GuestAddress, (ulong)copy.Bytes);
             }
 
@@ -1626,20 +1612,18 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         Interlocked.Increment(ref _hostCommandProcessorWrites);
         // The store lands on the CPU when this submission completes, but the PS5 makes it before any later packet of the
-        // stream reads its bytes (upstream stores it at the packet, GpuCommandInterpreter.WriteBytes). So it is recorded
-        // for the cache as a GPU-copied store is (EncodeOrderedCopies): a stencil plane over the bytes publishes the
-        // stencil its depth image still owes and the stale HTile words under them (PublishUnderGpuWrite, recorded in this
-        // submission, so they are in memory before the store lands at its completion), and every image over them goes stale
-        // over the written bytes (InvalidateMemoryFromGpu: a GPU-written image keeps the texture's other bytes where it
-        // can, TryKeepGpuOwnershipOverGpuWriteLocked, and otherwise gives up what it had not published, as for a
-        // GPU-copied store; a window view's memos stop holding). No colour image is written back here. Every later
-        // reader of the bytes - an image reload, a buffer binding, a copy source, indirect arguments - waits for the
-        // store to land first (OrderAfterCompletionStores), outside the cache lock the completion takes.
+        // stream reads its bytes (upstream stores it at the packet, GpuCommandInterpreter.WriteBytes). So the cache is told
+        // here (OweCompletionStore): what the images over the bytes hold goes out ahead of the store and none owns them
+        // while it is owed, and as for a GPU-copied store the images go stale over them, a DCC claim is re-armed and a
+        // window view's memos stop holding (InvalidateMemoryFromGpu). Every later reader of the bytes - an image reload, a
+        // buffer binding, a copy source, indirect arguments - waits for the store to land first
+        // (OrderAfterCompletionStores), outside the cache lock the completion takes.
         var size = (ulong)source.Length;
-        _imageCache.PublishUnderGpuWrite(address, size);
+        var lazy = RidesNextCommit(clock: false);
+        var store = OweCompletionStore(address, size);
         _imageCache.InvalidateMemoryFromGpu(address, size);
         var bytes = owned is not null && owned.Length == source.Length ? owned : source.ToArray();
-        var store = new CompletionStore(address, size, bytes, CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null);
+        var landedKind = CommandProcessorWriteHistory.Enabled ? "landed:" + kind : null;
         // Readers of guest bytes on the CPU (a parse-time read, a wait packet's poll, a look-ahead resolution on another
         // thread) see the bytes as written from this packet on, as a GPU-copied store's readers do, without waiting for
         // the store to land: the entry holds until the landing has written memory (MetalPendingWriteOverlay.AddHeld).
@@ -1649,74 +1633,129 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         store.Overlay = _cpOverlay.AddHeld(address, bytes);
         _gpuWrites.Note(address, size, serial: 0, MetalGpuWriteOrigin.Copy);
 
-        var lazy = RidesNextCommit(clock: false);
+        ListCompletionStore(store, QueueCompletion(
+            () => LandCompletionStore(store, bytes, landedKind), lazy ? (address, bytes.Length) : null,
+            probeRange: (address, bytes.Length)));
+    }
+
+    // The packet of a store a completion lands on the CPU (a WRITE_DATA, an end-of-pipe label, clock, GDS store or atomic
+    // add), before its completion is queued: the images over the bytes write back what they hold ahead of it and none owns
+    // them until it has landed (MetalImageCache.CompletionStores.cs), and later labels wait behind it (OrderedEndOfPipe).
+    // ListCompletionStore follows with the serial the completion is on, SettleCompletionStore ends it. On the worker.
+    private CompletionStore OweCompletionStore(ulong address, ulong size, bool clock = false)
+    {
+        _imageCache.PublishUnderCompletionStore(address, size);
+        if (clock)
+        {
+            Interlocked.Increment(ref _owedClockLabels);
+        }
+
         Interlocked.Increment(ref _owedHostLabels);
         Interlocked.Increment(ref _imageCache.PendingCompletionStores);
-        var storeSerial = QueueCompletion(() => LandCompletionStore(store), lazy ? (address, bytes.Length) : null,
-            probeRange: (address, bytes.Length));
-        if (!store.Landed)
+        return new CompletionStore(address, size, clock, _guestMemory.IsBacked(address, size));
+    }
+
+    // The store's completion is queued on this serial: later readers of the bytes, and acquires of the images over them,
+    // find it here (LandCompletionStores).
+    private void ListCompletionStore(CompletionStore? store, ulong serial)
+    {
+        if (store is null || store.Landed)
         {
-            store.Serial = storeSerial;
-            lock (_completionStores)
-            {
-                // Landed ones go here too, so stores no reader waits for do not pile up.
-                _completionStores.Add(store);
-                PruneCompletionStoresLocked();
-            }
+            return;
+        }
+
+        store.Serial = serial;
+        lock (_completionStores)
+        {
+            // Landed ones go here too, so stores no reader waits for do not pile up.
+            _completionStores.Add(store);
+            PruneCompletionStoresLocked();
         }
     }
 
-    // Writes a completion-landed store into guest memory: from its submission's completion work only, which the completion
-    // queue runs in serial order on its one thread, a failed submission's included (ReleaseFailedThrough). So two
-    // stores, or a store and a host label or interrupt of another submission, land in the order the guest made them, and
-    // no other thread writes one while this one is still writing an older one.
-    private void LandCompletionStore(CompletionStore store)
+    // The store is in guest memory, or its landing threw: nothing is owed any more.
+    private void SettleCompletionStore(CompletionStore store)
     {
-        CompletionStoreLandingForTest?.Invoke();
-        if (_completions.NoteStoreLandingOfFailedSubmission())
+        // After the bytes are in memory: a reader between the two sees the same bytes either way.
+        if (store.Overlay is { } overlay)
         {
-            NoteFailedSubmissionStore(store.Serial, store.Address, store.Bytes.Length, 1);
+            _cpOverlay.Release(overlay);
         }
 
-        var address = store.Address;
-        var bytes = store.Bytes;
+        store.Landed = true;
+        Interlocked.Decrement(ref _imageCache.PendingCompletionStores);
+        if (store.Clock)
+        {
+            Interlocked.Decrement(ref _owedClockLabels);
+        }
+
+        Interlocked.Decrement(ref _owedHostLabels);
+        RemeasureCompletionStoreHull();
+    }
+
+    // Writes an owed store into guest memory: from its submission's completion work only, which the completion queue runs in
+    // serial order on its one thread, a failed submission's included (ReleaseFailedThrough). So two stores, or a store and
+    // an interrupt of another submission, land in the order the guest made them, and no other thread writes one while this
+    // one is still writing an older one.
+    private void LandOwedStore(CompletionStore store, Action write, Action? landed = null)
+    {
+        CompletionStoreLandingForTest?.Invoke();
         try
         {
-            if (!_memory.TryWrite(address, bytes))
+            using (MetalImageCache.LandToldStore())
             {
-                throw Fatal(
-                    $"A command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
+                write();
             }
 
-            _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length);
-            if (store.LandedKind is { } landedKind && CommandProcessorWriteHistory.Enabled)
-            {
-                CommandProcessorWriteHistory.Record(-1, address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
-            }
+            _imageCache.NoteCompletionLandedStore(store.Address, store.Size);
+            landed?.Invoke();
         }
         finally
         {
-            // After the bytes are in memory: a reader between the two sees the same bytes either way.
-            if (store.Overlay is { } overlay)
-            {
-                _cpOverlay.Release(overlay);
-            }
-
-            store.Landed = true;
-            Interlocked.Decrement(ref _imageCache.PendingCompletionStores);
-            Interlocked.Decrement(ref _owedHostLabels);
-            RemeasureCompletionStoreHull();
+            SettleCompletionStore(store);
         }
     }
 
-    // A command-processor store that a completion lands on the CPU. Serial is the submission whose completion lands it;
-    // Landed is set by the landing (LandCompletionStore). Overlay is its MetalPendingWriteOverlay.AddHeld entry.
-    private sealed class CompletionStore(ulong address, ulong size, byte[] bytes, string? landedKind)
+    private void LandCompletionStore(CompletionStore store, byte[] bytes, string? landedKind)
     {
+        if (_completions.NoteStoreLandingOfFailedSubmission())
+        {
+            NoteFailedSubmissionStore(store.Serial, store.Address, bytes.Length, 1);
+        }
+
+        LandOwedStore(store, () =>
+        {
+            if (!_memory.TryWrite(store.Address, bytes))
+            {
+                throw Fatal(
+                    $"A command-processor write cannot be written to guest memory: address=0x{store.Address:X16} bytes={bytes.Length}.");
+            }
+        }, () =>
+        {
+            if (landedKind is not null && CommandProcessorWriteHistory.Enabled)
+            {
+                CommandProcessorWriteHistory.Record(-1, store.Address, bytes.Length, FirstValue(bytes), landedKind, deferred: true);
+            }
+        });
+    }
+
+    // A store that a completion lands on the CPU (OweCompletionStore). Serial is the submission whose completion lands it;
+    // Landed is set once it did (SettleCompletionStore). Overlay is a WRITE_DATA's MetalPendingWriteOverlay.AddHeld entry:
+    // an end-of-pipe store has none, a CPU reader sees it only once it has landed.
+    // Readers and image acquires are ordered against Low to High: the store's bytes, or their whole pages in memory with no
+    // backing alias, where the store lands through the guest mapping and takes every image on those pages.
+    private sealed class CompletionStore(ulong address, ulong size, bool clock, bool backed)
+    {
+        private const ulong PageBytes = SharpEmu.HLE.GpuMemory.TrackerLayout.PageBytes;
+
         public readonly ulong Address = address;
         public readonly ulong Size = size;
-        public readonly byte[] Bytes = bytes;
-        public readonly string? LandedKind = landedKind;
+        public readonly ulong Low = backed ? address : address / PageBytes * PageBytes;
+        public readonly ulong High = backed ? address + size : ((address + size - 1) / PageBytes + 1) * PageBytes;
+
+        public bool OrdersBefore(ulong address, ulong size) => GuestRangeOverlap.Bytes(Low, High - Low, address, size);
+
+        public readonly bool Clock = clock;
         public ulong Serial;
         public object? Overlay;
         public volatile bool Landed;
@@ -1762,8 +1801,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         ulong high = 0;
         foreach (var store in _completionStores)
         {
-            low = Math.Min(low, store.Address);
-            high = Math.Max(high, store.Address + store.Size);
+            low = Math.Min(low, store.Low);
+            high = Math.Max(high, store.High);
         }
 
         Volatile.Write(ref _completionStoreLow, low);
@@ -1805,7 +1844,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
     }
 
-    /// <summary>Test seam: runs on the completion thread before a completion-landed command-processor store lands.</summary>
+    /// <summary>Test seam: runs on the completion thread before a completion-landed store lands (WRITE_DATA, label, GDS, atomic).</summary>
     internal Action? CompletionStoreLandingForTest { get; set; }
 
     /// <summary>Test seam: runs on the worker before a reader waits for a completion-landed command-processor store.</summary>
@@ -1851,7 +1890,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             PruneCompletionStoresLocked();
             foreach (var store in _completionStores)
             {
-                if (store.Serial > serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                if (store.Serial > serial && store.OrdersBefore(address, size))
                 {
                     serial = store.Serial;
                 }
@@ -2070,8 +2109,74 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
     }
 
+    // A writeback was recorded over these bytes, under the cache lock. While a store a completion lands is owed there, the
+    // writeback is in a submission that completes after the store's, so its older pixels would end on top. Every store is
+    // told to the cache at its packet and every acquire lands the stores first (MetalImageCache.CompletionStores.cs), so
+    // this is an order failure: counted, and the first per host is an error line.
+    private void NoteWritebackOverCompletionStores(ulong address, ulong size, ulong serial)
+    {
+        if (!CompletionStoresMayOverlap(address, size))
+        {
+            return;
+        }
+
+        CompletionStore? first = null;
+        lock (_completionStores)
+        {
+            foreach (var store in _completionStores)
+            {
+                if (!store.Landed && store.OrdersBefore(address, size))
+                {
+                    first = store;
+                    break;
+                }
+            }
+        }
+
+        if (first is null)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _completionStoreWritebacks);
+        if (Interlocked.Exchange(ref _completionStoreWritebackLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] An image writeback was recorded over a store that a completion still has to land, so it " +
+                $"may put older pixels over the store: writeback=0x{address:X16}+0x{size:X} serial={serial} " +
+                $"store=0x{first.Address:X16}+0x{first.Size:X} store_serial={first.Serial} completed={CompletedSerial}. " +
+                $"Later ones are counted only (TakeCompletionStoreWritebacks).");
+        }
+    }
+
+    void IMetalImageCacheOwner.NoteStoreUnderWriteback(ulong address, ulong size, ulong serial)
+    {
+        if (Interlocked.Exchange(ref _storeUnderWritebackLogged, 1) == 0)
+        {
+            ErrorLines.WriteLine(
+                $"[METAL-V2][ERROR] A store that a completion lands found an image writeback of its bytes in flight, which " +
+                $"will complete over it: store=0x{address:X16}+0x{size:X} writeback_serial={serial} " +
+                $"completed={CompletedSerial}. Later ones are counted only (wb_fence_stores_under_total).");
+        }
+    }
+
+    private long _completionStoreWritebacks;
+    private int _completionStoreWritebackLogged;
+    private int _storeUnderWritebackLogged;
+
+    /// <summary>Image writebacks recorded over the bytes of a store a completion still owed (an order failure).</summary>
+    public long TakeCompletionStoreWritebacks() => Interlocked.Exchange(ref _completionStoreWritebacks, 0);
+
     private long _completionStoreEarlyUploads;
     private int _completionStoreEarlyUploadLogged;
+
+    // The PERF line: how often a reader waited for an owed store, and the order failures, which stay 0.
+    private string CompletionStoreCounterText() =>
+        $" owed_stores=(waits_total={Interlocked.Read(ref _completionStoreWaits)} " +
+        $"writebacks_over_total={Interlocked.Read(ref _completionStoreWritebacks)} " +
+        $"early_uploads_total={Interlocked.Read(ref _completionStoreEarlyUploads)} " +
+        $"unlanded_total={Interlocked.Read(ref _completionStoreOrderFailures)} " +
+        $"commits_in_preparation_total={Interlocked.Read(ref _completionStoreCommitsInPreparation)})";
 
     /// <summary>Image uploads that read the bytes of a completion-landed store before it landed (an order failure).</summary>
     public long TakeCompletionStoreEarlyUploads() => Interlocked.Exchange(ref _completionStoreEarlyUploads, 0);
@@ -2082,7 +2187,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             foreach (var store in _completionStores)
             {
-                if (!store.Landed && store.Serial <= serial && GuestRangeOverlap.Bytes(store.Address, store.Size, address, size))
+                if (!store.Landed && store.Serial <= serial && store.OrdersBefore(address, size))
                 {
                     return store;
                 }
@@ -2395,12 +2500,51 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         _ = kind;
         // A completion-landed store owed over these bytes is older: it lands first, not over this write later.
         OrderAfterCompletionStores(address, (ulong)source.Length);
+        // So is a store or copy of these bytes still in a command buffer.
+        if (source.Length != 0 && _gpuWrites.MayCover(address, (ulong)source.Length) &&
+            PendingSerialHinted(address, (ulong)source.Length) != 0)
+        {
+            WaitForGuestBytes(address, (ulong)source.Length, wholeSubmission: true);
+        }
 
         SupersedeKernelCopyChecks(address, (ulong)source.Length);
         _cpOverlay.Forget(address, (ulong)source.Length);
         _labelOverlay.Forget(address, (ulong)source.Length);
         return _memory.TryWrite(address, source);
     }
+
+    /// <inheritdoc cref="ICommandStreamHost.SettleGuestBytes"/>
+    /// <remarks>
+    /// An atomic or semaphore packet stores on the CPU as it is parsed. A command-processor write of the same bytes that
+    /// is still in a command buffer would answer its read (the overlay) and then land over its store, so here the read
+    /// does not go through the overlay: every owed store and recorded write lands first.
+    /// </remarks>
+    void ICommandStreamHost.SettleGuestBytes(ulong address, ulong size)
+    {
+        if (size == 0)
+        {
+            return;
+        }
+
+        if (OnCommandThread)
+        {
+            RunTagged(() => ((ICommandStreamHost)this).SettleGuestBytes(address, size));
+            return;
+        }
+
+        DrainDraws();
+        OrderAfterCompletionStores(address, size);
+        if (_gpuWrites.MayCover(address, size) || _imageCache.MayOwn(address, size) || _imageCache.HasStaleHtile(address, size))
+        {
+            WaitForGuestBytes(address, size, wholeSubmission: true);
+        }
+
+        SupersedeKernelCopyChecks(address, size);
+        _cpOverlay.Forget(address, size);
+        _labelOverlay.Forget(address, size);
+    }
+
+    bool ICommandStreamHost.TryReadSettledGuest(ulong address, Span<byte> destination) => _memory.TryRead(address, destination);
 
     private static ulong FirstValue(ReadOnlySpan<byte> bytes) => bytes.Length switch
     {
@@ -3280,9 +3424,6 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
                 $"address=0x{write.Destination:X16} bytes={bytes}.");
         }
 
-        // The label is in guest memory now: a stencil plane under it reloads at its next bind.
-        _imageCache.NoteStencilPlaneStore(write.Destination, (ulong)bytes);
-
         if (CommandProcessorWriteHistory.Enabled)
         {
             CommandProcessorWriteHistory.Record(-1, write.Destination, bytes,
@@ -3294,31 +3435,20 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// Publishes a label the GPU did not write, from the completion that reports its work,
     /// and stops owing it.
     /// </summary>
-    private void PublishHostLabel(in EndOfPipeWrite label, bool owed)
+    private void PublishHostLabel(in EndOfPipeWrite label, CompletionStore owed)
     {
-        try
+        var published = label;
+        LandOwedStore(owed, () =>
         {
-            if (label.ReferenceClock)
+            if (published.ReferenceClock)
             {
-                PublishClockAtCompletion(in label);
+                PublishClockAtCompletion(in published);
             }
             else
             {
-                PublishEndOfPipeLabel(in label);
+                PublishEndOfPipeLabel(in published);
             }
-        }
-        finally
-        {
-            if (owed)
-            {
-                if (label.ReferenceClock)
-                {
-                    Interlocked.Decrement(ref _owedClockLabels);
-                }
-
-                Interlocked.Decrement(ref _owedHostLabels);
-            }
-        }
+        });
     }
 
     /// <summary>

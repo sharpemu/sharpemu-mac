@@ -189,6 +189,21 @@ public interface ICommandStreamHost
     // write, unlike the packets themselves. A host that defers work completes it first.
     bool TryReadGuestOperand(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
 
+    /// <summary>
+    /// Before the stream reads, changes and stores a guest word itself (an atomic or semaphore packet): returns once every
+    /// earlier write of the stream to these bytes is in guest memory and none can land over the store that follows. It may
+    /// wait, so the caller holds no <see cref="Packets.GuestAtomicGate"/>: a completion takes it to land an atomic add.
+    /// </summary>
+    void SettleGuestBytes(ulong address, ulong size)
+    {
+    }
+
+    /// <summary>
+    /// Reads bytes <see cref="SettleGuestBytes"/> settled, under the word's gate. A host whose settle does nothing has no
+    /// store that needs the gate to land, and reads them as any operand.
+    /// </summary>
+    bool TryReadSettledGuest(ulong address, Span<byte> destination) => TryReadGuestOperand(address, destination);
+
     // What the host knows about a guest range a read of the stream could not read (mapped, unmapped since, private),
     // for the fatal that ends the stream. Diagnostics only.
     string DescribeGuestRead(ulong address, ulong size) => string.Empty;

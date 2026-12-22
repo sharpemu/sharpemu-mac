@@ -504,6 +504,24 @@ public sealed class MetalGpuWriteRangesTests
         Assert.Equal(0UL, ranges.WriteFence(0x20_0000, 4, serial: 5));
     }
 
+    // A write recorded but not encoded yet is behind the fence in the command buffer: its record takes the first fence
+    // planted after it is encoded, and until then a read of any of its bytes waits for the serial.
+    [Fact]
+    public void AWriteHeldBackTakesNoFence()
+    {
+        var ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x10_0000, 0x100, serial: 5);
+        ranges.Note(0x20_0000, 0x100, serial: 5);
+        ranges.StampFence(serial: 5, fence: 1, held: (address, size) => address < 0x20_0084 && 0x20_0080 < address + size);
+        Assert.Equal(1UL, ranges.WriteFence(0x10_0000, 4, serial: 5));
+        Assert.Equal(0UL, ranges.WriteFence(0x20_0000, 4, serial: 5));
+        Assert.Equal(0UL, ranges.WriteFence(0x10_0000, 0x10_0100, serial: 5));
+
+        ranges.StampFence(serial: 5, fence: 2);
+        Assert.Equal(2UL, ranges.WriteFence(0x20_0080, 4, serial: 5));
+        Assert.Equal(1UL, ranges.WriteFence(0x10_0000, 4, serial: 5));
+    }
+
     // The indexes over the records and labels (the bucket dictionary PendingSerial uses, the hashed
     // counts the snapshot another thread reads) only let a query skip what cannot reach it: both
     // answer what the unindexed walk of every record and label answers, over narrow and wide writes,

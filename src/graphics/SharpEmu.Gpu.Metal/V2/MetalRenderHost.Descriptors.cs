@@ -1121,11 +1121,13 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private static void LandBeforePreparation(IMetalImageCacheOwner owner, ulong address, ulong size)
+    private void LandBeforePreparation(IMetalImageCacheOwner owner, ulong address, ulong size)
     {
         if (address != 0 && size != 0 && size <= ulong.MaxValue - address)
         {
             owner.LandCompletionStores(address, size);
+            // An acquire of an image lands the stores under the whole image, which can reach past the request.
+            _imageCache.LandCompletionStoresUnderImagesOver(address, size);
         }
     }
 

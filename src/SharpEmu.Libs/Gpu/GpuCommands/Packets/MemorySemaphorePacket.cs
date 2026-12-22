@@ -36,7 +36,7 @@ public readonly record struct MemorySemaphorePacket(
             return false;
         }
 
-        lock (GuestAtomicGate.Lock)
+        using (GuestAtomicGate.Enter(address))
         {
             Span<byte> bytes = stackalloc byte[sizeof(ulong)];
             if (!read(address, bytes))
@@ -63,7 +63,7 @@ public readonly record struct MemorySemaphorePacket(
             return false;
         }
 
-        lock (GuestAtomicGate.Lock)
+        using (GuestAtomicGate.Enter(address))
         {
             Span<byte> bytes = stackalloc byte[sizeof(ulong)];
             if (!read(address, bytes))

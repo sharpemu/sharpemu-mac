@@ -782,7 +782,13 @@ public struct FaultRequest
 public struct HandledResponse
 {
     public uint Handled;
-    public uint Reserved;
+
+    /// <summary>
+    /// A managed write whose wait for the GPU ended at the call's bound, before what it waited for: it must not land
+    /// yet, and the guest makes the call again. A guest store needs no such answer: its page is still watched, so the
+    /// store it retries faults again.
+    /// </summary>
+    public uint Again;
 
     /// <summary>
     /// A fault no store handled: the GPU process's write-restoration version of the page (its watch
@@ -798,6 +804,10 @@ public struct CpuWriteRequest
     public ulong Barrier;
     public ulong Address;
     public ulong Size;
+
+    // Diagnostics: the writer's GuestWriteKind and managed thread id in the guest process.
+    public uint Origin;
+    public uint ThreadId;
 }
 
 [StructLayout(LayoutKind.Sequential)]

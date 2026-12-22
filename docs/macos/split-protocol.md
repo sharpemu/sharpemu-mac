@@ -31,7 +31,7 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 23; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 24; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
@@ -108,6 +108,10 @@ the block's layout differs.
 Revision 23 adds B's GPU progress in the application block (below), which A's stall watchdog reads before it ends a
 silent guest, and the `StallReport` query. A revision-22 peer is refused on attach and in the hello exchange; both
 processes must use revision 23.
+
+Revision 24 names who makes a guest write in `CpuWriteRequest` (the kind of writer and its thread, for the warning when a
+write waits long for a GPU write-back) and lets B answer `Again`: the write must be announced once more before it lands. A
+revision-23 peer is refused; both processes must use revision 24.
 
 ### Start
 

@@ -107,6 +107,11 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     // Under the guest process's 10-minute call timeout, so B answers (or gives up) first and a
     // bracket or unregistration is never left behind a call the guest abandoned.
     private static readonly TimeSpan LongWait = TimeSpan.FromMinutes(9);
+
+    // How long a CPU write announced by the guest holds a call thread while a writeback under it is in flight; the guest
+    // announces it again after that. Bounded because the worker may be parked in a bracket, where it commits nothing,
+    // until another call ends the bracket: writes waiting without a bound could hold every call thread by then.
+    private const int CpuWriteWaitMilliseconds = 1000;
     private static readonly TimeSpan BracketWorkWait = TimeSpan.FromMinutes(9);
     private const int MaxReports = 16;
 
@@ -715,9 +720,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                     var overlapBlocked = false;
                     var overlap = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled &&
                         SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.TryHandleFault((FaultKind)call.Kind, call.Address, out overlapBlocked);
-                    var handled = (overlap && !overlapBlocked) || (call.Kind == (uint)FaultKind.Write
-                        ? memory.Images?.MarkCpuWrite(call.Address, call.Size) ?? false
-                        : memory.Buffers?.DownloadToCpu(call.Address, call.Size) ?? false) || overlap;
+                    bool handled;
+                    using (SharpEmu.HLE.GpuMemory.GuestWriteWait.Enter(CpuWriteWaitMilliseconds))
+                    {
+                        handled = (overlap && !overlapBlocked) || (call.Kind == (uint)FaultKind.Write
+                            ? memory.Images?.MarkCpuWrite(call.Address, call.Size) ?? false
+                            : memory.Buffers?.DownloadToCpu(call.Address, call.Size) ?? false) || overlap;
+                    }
+
                     // The store may have dropped watches: the guest retries the access as soon as
                     // this answers, so their protections must be in place first.
                     _ = WaitApplied(LastRequested);
@@ -739,8 +749,18 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                         return 0;
                     }
 
-                    var handled = _memory!.MarkCpuWrite(call.Address, call.Size);
-                    return GpuSplitWire.Write(response, new HandledResponse { Handled = handled ? 1u : 0u });
+                    // A fence wait this write meets names the guest's writer, not this thread.
+                    bool handled;
+                    bool again;
+                    using (SharpEmu.HLE.GpuMemory.GuestWriteOrigin.Enter(
+                               (SharpEmu.HLE.GpuMemory.GuestWriteKind)call.Origin, (int)Math.Max(call.ThreadId, 1)))
+                    using (SharpEmu.HLE.GpuMemory.GuestWriteWait.Enter(CpuWriteWaitMilliseconds))
+                    {
+                        handled = _memory!.MarkCpuWrite(call.Address, call.Size);
+                        again = SharpEmu.HLE.GpuMemory.GuestWriteWait.CutShort;
+                    }
+
+                    return GpuSplitWire.Write(response, new HandledResponse { Handled = handled ? 1u : 0u, Again = again ? 1u : 0u });
                 }
 
                 case GpuRemoteSyncOpcode.SpanRegister:

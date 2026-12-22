@@ -519,6 +519,9 @@ internal sealed partial class MetalRenderHost :
 
     void IMetalImageCacheOwner.NoteUploadFromGuest(ulong address, ulong size) => NoteUploadOverCompletionStores(address, size);
 
+    void IMetalImageCacheOwner.NoteWritebackRecorded(ulong address, ulong size, ulong serial) =>
+        NoteWritebackOverCompletionStores(address, size, serial);
+
     IMetalSubmissionContext IMetalImageCacheOwner.BeginTransfer(MetalTransferCause cause) =>
         BeginTransferTouching(cause, 0, 0);
 
@@ -1843,6 +1846,10 @@ internal sealed partial class MetalRenderHost :
 
     bool IMetalImageCacheOwner.IsWorkerThread => _relay.IsGpuQueueThread;
 
+    bool IMetalImageCacheOwner.IsCompletionThread => _completions.IsCompletionThread;
+
+    bool IMetalImageCacheOwner.CompletionWaitsEnded => _completions.WaitsCancelled || _completions.IsStopping;
+
     void IMetalImageCacheOwner.CommitRecorded()
     {
         if (_commandBuffer != 0)
@@ -1853,22 +1860,35 @@ internal sealed partial class MetalRenderHost :
 
     private ulong _commitRequestedSerial;
 
-    // One relay command per serial however many stores wait for it.
+    // One relay command per serial however many stores wait for it. A request that lost the exchange to one for an
+    // older serial asks again: that one's commit does not cover it.
     private void RequestCommitThrough(ulong serial)
     {
         var requested = Volatile.Read(ref _commitRequestedSerial);
-        if (requested >= serial || Interlocked.CompareExchange(ref _commitRequestedSerial, serial, requested) != requested)
+        while (requested < serial)
         {
-            return;
-        }
-
-        _ = _relay.TryPost(() =>
-        {
-            if (_commandBuffer != 0 && _submissionSerial <= serial)
+            var seen = Interlocked.CompareExchange(ref _commitRequestedSerial, serial, requested);
+            if (seen == requested)
             {
-                FlushCommandBuffer(MetalFlushCause.WaitUncommitted);
+                _ = _relay.TryPost(_serviceCommitRequest ??= ServiceCommitRequest);
+                return;
             }
-        });
+
+            requested = seen;
+        }
+    }
+
+    private Action? _serviceCommitRequest;
+
+    // On the worker where it may commit: as a relay command between packets, and while it waits for a compile
+    // (AwaitServingStores), which takes no relay command and can last seconds. The open buffer goes out when a thread
+    // waits for its serial.
+    private void ServiceCommitRequest()
+    {
+        if (_commandBuffer != 0 && _submissionSerial <= Volatile.Read(ref _commitRequestedSerial))
+        {
+            FlushCommandBuffer(MetalFlushCause.WaitUncommitted);
+        }
     }
 
     void IMetalImageCacheOwner.FillGuestRange(ulong address, ulong size, uint value) =>
@@ -2477,8 +2497,10 @@ internal sealed partial class MetalRenderHost :
             $"A read ahead of the stream would wait for the GPU: address=0x{address:X16} size=0x{size:X}.");
     }
 
-    // Lands every recorded write into the range: an image's writeback, or a store or copy.
-    private void WaitForGuestBytes(ulong address, ulong size)
+    // Lands every recorded write into the range: an image's writeback, or a store or copy. A read may stop at a write
+    // fence inside the submission. wholeSubmission waits it out: a store the CPU makes over the bytes next must also stay
+    // behind what a failed submission's completion writes again (MetalRenderHost.LabelReplay.cs).
+    private void WaitForGuestBytes(ulong address, ulong size, bool wholeSubmission = false)
     {
         _lastReadAddress = address;
         _lastReadSize = size;
@@ -2511,7 +2533,7 @@ internal sealed partial class MetalRenderHost :
 
             NoteObservedRead(address, size);
             NoteHostReadWait(address, size, image: false);
-            if (TryWaitForWriteFence(address, size, pending))
+            if (!wholeSubmission && TryWaitForWriteFence(address, size, pending))
             {
                 return;
             }
@@ -3373,6 +3395,7 @@ internal sealed partial class MetalRenderHost :
             .Append(" gpu_cp_writes=").Append(cpWrites.GpuTimed)
             .Append(" host_cp_writes=").Append(cpWrites.Host)
             .Append(" cp_overlay_reads=").Append(TakeOverlayReads())
+            .Append(CompletionStoreCounterText())
             .Append(" label_overlay_hits=").Append(TakeLabelOverlayHits())
             .Append(TakeLabelReaderCounters())
             .Append(SharpEmu.ShaderCompiler.WorkerScratch.TakeCounters())

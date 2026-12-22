@@ -31,6 +31,10 @@ internal sealed class InProcessSplit : IDisposable
     private readonly IDisposable _server;
     private readonly GpuRemoteChannel _hostChannel;
     private readonly GpuProcessClient _client;
+
+    /// <summary>How many threads of the GPU side answer the guest's calls.</summary>
+    public int CallThreads => _client.SyncThreadCount;
+
     private readonly Thread _loop;
 
     public InProcessSplit(Action<GuestGpuMemory>? beforeStart = null, TimeSpan? inputPoll = null, IGuestImageStore? gpuStore = null)
