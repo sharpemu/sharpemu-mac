@@ -97,6 +97,73 @@ public sealed class WindowAccessTrampolineTests
         Assert.Equal(original.NextIP, body.Code[^1].NearBranchTarget);
     }
 
+    [Theory]
+    [InlineData("mov edx, 4", new byte[] { 0xBA, 4, 0, 0, 0 }, 2)]
+    [InlineData("mov rdi, rbx", new byte[] { 0x48, 0x89, 0xDF }, 2)]
+    [InlineData("lea rdx, [rax+8]", new byte[] { 0x48, 0x8D, 0x50, 8 }, 2)]
+    [InlineData("mov rdx, [rsp+8]", new byte[] { 0x48, 0x8B, 0x54, 0x24, 8 }, 2)]
+    [InlineData("mov rdx, [rip+16]", new byte[] { 0x48, 0x8B, 0x15, 16, 0, 0, 0 }, 2)]
+    [InlineData("push rax", new byte[] { 0x50 }, 2)]
+    [InlineData("je +16", new byte[] { 0x74, 16 }, 2)]
+    [InlineData("jmp +16", new byte[] { 0xEB, 16 }, 1)]
+    [InlineData("ret", new byte[] { 0xC3 }, 1)]
+    [InlineData("jmp rax", new byte[] { 0xFF, 0xE0 }, 1)]
+    [InlineData("call +0x1000", new byte[] { 0xE8, 0, 0x10, 0, 0 }, 3)]
+    [InlineData("call rax", new byte[] { 0xFF, 0xD0 }, 3)]
+    [InlineData("vaddps ymm0, ymm1, ymm2", new byte[] { 0xC5, 0xF4, 0x58, 0xC2 }, 2)]
+    [InlineData("mov rdx, [rbx]", new byte[] { 0x48, 0x8B, 0x13 }, 0)]
+    [InlineData("call [rax+8]", new byte[] { 0xFF, 0x50, 8 }, 0)]
+    [InlineData("leave", new byte[] { 0xC9 }, 0)]
+    [InlineData("rep movsb", new byte[] { 0xF3, 0xA4 }, 0)]
+    [InlineData("mov rax, fs:[0]", new byte[] { 0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0 }, 0)]
+    [InlineData("rdtsc", new byte[] { 0x0F, 0x31 }, 0)]
+    [InlineData("cpuid", new byte[] { 0x0F, 0xA2 }, 0)]
+    [InlineData("syscall", new byte[] { 0x0F, 0x05 }, 0)]
+    [InlineData("int3", new byte[] { 0xCC }, 0)]
+    [InlineData("int 0x41", new byte[] { 0xCD, 0x41 }, 0)]
+    [InlineData("ud2", new byte[] { 0x0F, 0x0B }, 0)]
+    [InlineData("pause", new byte[] { 0xF3, 0x90 }, 0)]
+    [InlineData("extrq xmm0, 8, 8", new byte[] { 0x66, 0x0F, 0x78, 0xC0, 8, 8 }, 0)]
+    [InlineData("adcx rax, rcx", new byte[] { 0x66, 0x48, 0x0F, 0x38, 0xF6, 0xC1 }, 0)]
+    [InlineData("loop -2", new byte[] { 0xE2, 0xFE }, 0)]
+    [InlineData("jmp fword ptr [rax]", new byte[] { 0xFF, 0x28 }, 0)]
+    public void OnlyAnInstructionThatDoesTheSameElsewhereIsMoved(string name, byte[] code, int instructions)
+    {
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), Site);
+        decoder.Decode(out var guest);
+        Assert.Equal(code.Length, guest.Length);
+        Assert.True(WindowAccessTrampoline.TryBuildCopy(in guest, out var body) == (instructions != 0), name);
+        if (instructions == 0)
+        {
+            return;
+        }
+
+        Assert.Equal(instructions, body.Code.Count);
+        using var stream = new MemoryStream();
+        const ulong Elsewhere = Site - 0x12_3450;
+        Assert.True(BlockEncoder.TryEncode(64, new InstructionBlock(new StreamCodeWriter(stream), body.Code, Elsewhere), out var error, out _), $"{name}: {error}");
+        var copy = Decoder.Create(64, new ByteArrayCodeReader(stream.ToArray()), Elsewhere);
+        copy.Decode(out var first);
+        if (guest.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+        {
+            // It pushes the address it always pushed and goes where it always went.
+            Assert.Equal(Code.Push_rm64, first.Code);
+            var pushed = (int)(first.IPRelativeMemoryAddress - Elsewhere);
+            Assert.Equal(guest.NextIP, BitConverter.ToUInt64(stream.ToArray(), pushed));
+            copy.Decode(out var jump);
+            Assert.Equal(guest.FlowControl == FlowControl.Call ? guest.NearBranchTarget : 0, jump.NearBranchTarget);
+            Assert.True(copy.IP <= Elsewhere + (ulong)pushed);
+            return;
+        }
+
+        Assert.Equal((guest.Mnemonic, guest.MemoryBase, guest.MemoryDisplacement64, guest.NearBranchTarget), (first.Mnemonic, first.MemoryBase, first.MemoryDisplacement64, first.NearBranchTarget));
+        if (instructions == 2)
+        {
+            copy.Decode(out var back);
+            Assert.Equal(guest.NextIP, back.NearBranchTarget);
+        }
+    }
+
     [Fact]
     public void WhateverRegistersAnInstructionNamesAndWhicheverAreFreeItFindsItsOperandsAndLeavesTheRest()
     {

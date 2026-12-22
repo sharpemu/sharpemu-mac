@@ -214,6 +214,8 @@ public sealed class BlockedWindowExecutionTests
         yield return M("vpmaskmovq [rbx+rcx*8], ymm1, ymm2", c => c.vpmaskmovq(__ymmword_ptr[rbx + rcx * 8], ymm1, ymm2));
         yield return M("vmaskmovps [rbx+0x20], ymm3, ymm0", c => c.vmaskmovps(__ymmword_ptr[rbx + 0x20], ymm3, ymm0));
         yield return M("vmaskmovps ymm1, ymm2, [rbx]", c => c.vmaskmovps(ymm1, ymm2, __ymmword_ptr[rbx]));
+        yield return M("vcvtps2ph [rbx+8], xmm1, 8", c => c.vcvtps2ph(__qword_ptr[rbx + 8], xmm1, 8));
+        yield return M("vcvtps2ph [rbx+0x10], ymm2, 0", c => c.vcvtps2ph(__xmmword_ptr[rbx + 0x10], ymm2, 0));
         yield return M("vpmaskmovd xmm1, xmm2, [rbx+4]", c => c.vpmaskmovd(xmm1, xmm2, __xmmword_ptr[rbx + 4]));
         // Gathers: an address for every element, some of them switched off by the mask (xmm3, from the pattern).
         foreach (var (code, destination, index, mask, quads) in new[]
@@ -600,8 +602,8 @@ public sealed class BlockedWindowExecutionTests
         });
 
     [Fact]
-    public Task ASiteTooShortForAJumpIsRewrittenThroughTheBytesBehindItOrKeepsFaulting() =>
-        InWorker(nameof(ASiteTooShortForAJumpIsRewrittenThroughTheBytesBehindItOrKeepsFaulting), guest =>
+    public Task ASiteTooShortForAJumpIsRewrittenThroughTheBytesBehindItOrWhatStandsThereIsMoved() =>
+        InWorker(nameof(ASiteTooShortForAJumpIsRewrittenThroughTheBytesBehindItOrWhatStandsThereIsMoved), guest =>
         {
             var window = guest.MapFixed(0x12_0000_0000, 0x10000);
             (byte[] Site, ulong Offset, Func<ulong, ulong> Stored)[] stores =
@@ -617,7 +619,8 @@ public sealed class BlockedWindowExecutionTests
             {
                 // How many forms of the jump (without a prefix, with one, ...) find what they reach taken.
                 var forms = site.Length >= 5 ? 1 : site.Length;
-                foreach (var blocked in site.Length >= 5 ? new[] { 0 } : new[] { 0, 1, forms }.Distinct())
+                // The last round has all of them taken and something behind the site that stays where it is.
+                foreach (var (blocked, stays) in site.Length >= 5 ? [(0, false)] : new[] { (0, false), (1, false), (forms, false), (forms, true) })
                 {
                     // The bytes behind a short site become part of its jump: they must keep their meaning, and a jump
                     // to them must still find them. Different ones each time, so every case has targets of its own.
@@ -626,6 +629,8 @@ public sealed class BlockedWindowExecutionTests
                     byte opcode = blocked == 0 ? (byte)0x05 : blocked == 1 ? (byte)0x0D : (byte)0x35;
                     byte[] behind = [opcode, (byte)(0x10 + serial), (byte)(0x20 + serial), (byte)(0x30 + serial), 0x00];
                     var added = (ulong)BitConverter.ToUInt32(behind, 1);
+                    // rdtsc; mov eax, imm32
+                    behind = stays ? [0x0F, 0x31, 0xB8, .. behind.AsSpan(1)] : behind;
                     var function = guest.Emit(c =>
                     {
                         var skip = c.CreateLabel();
@@ -640,10 +645,11 @@ public sealed class BlockedWindowExecutionTests
                     });
                     byte[] whole = [.. site, .. behind];
                     var at = function + (ulong)guest.ReadCode(function, 0x40).AsSpan().IndexOf(whole);
-                    var label = $"{site.Length} bytes, {blocked} of {forms} forms blocked";
+                    var label = $"{site.Length} bytes, {blocked} of {forms} forms blocked, stays {stays}";
                     for (var form = 0; form < blocked; form++)
                     {
-                        Assert.True(guest.BlockJumpTarget(at, site.Length, form), $"{label}: form {form}");
+                        // What stays has the same bytes every time: an earlier round may have taken what they reach.
+                        Assert.True(guest.BlockJumpTarget(at, site.Length, form) || stays, $"{label}: form {form}");
                     }
 
                     var before = guest.Backend.WindowAccessCounters;
@@ -658,15 +664,145 @@ public sealed class BlockedWindowExecutionTests
                     }
 
                     var after = guest.Backend.WindowAccessCounters;
-                    var rewritten = blocked < forms;
+                    var rewritten = !stays;
+                    var moved = blocked == forms && !stays;
+                    Assert.True(after.Moved - before.Moved == (moved ? 1 : 0), label);
                     Assert.True(after.Patched - before.Patched == (rewritten ? 1 : 0), label);
                     Assert.True(after.Unpatched - before.Unpatched == (rewritten ? 0 : 1), label);
                     // One that stays as it is works all the same: every access faults and is done in the trampoline.
                     Assert.True(after.SlowFaults - before.SlowFaults == (rewritten ? 0 : (long)calls - 1), label);
                     Assert.True(!guest.ReadCode(at, site.Length).AsSpan().SequenceEqual(site) == rewritten, label);
-                    Assert.Equal(behind, guest.ReadCode(at + (ulong)site.Length, behind.Length));
+                    Assert.True(guest.ReadCode(at + (ulong)site.Length, behind.Length).AsSpan().SequenceEqual(behind) == !moved, label);
                 }
             }
+        });
+
+    [Fact]
+    public Task WhatIsMovedToMakeRoomDoesWhatItDidWhereItStood() =>
+        InWorker(nameof(WhatIsMovedToMakeRoomDoesWhatItDidWhereItStood), guest =>
+        {
+            var window = guest.MapFixed(0x12_0000_0000, 0x10000);
+            var ordinary = guest.Map(0x10000);
+            var returnsTwelve = guest.Emit(c => { c.mov(rax, 12); c.ret(); });
+            // rax = what the return address points at: the bytes behind the call, whatever they are by now, tell its place.
+            var returnAddress = guest.Emit(c => { c.mov(rax, __qword_ptr[rsp]); c.ret(); });
+            foreach (var pointer in new[] { window, ordinary })
+            {
+                guest.Memory.TryWrite(pointer + 0x20, BitConverter.GetBytes(returnsTwelve));
+                guest.Memory.TryWrite(pointer + 0x28, BitConverter.GetBytes(returnAddress));
+            }
+
+            // rdi and r8 are the pointer, rsi the value; what comes out in rax must not depend on any rewriting.
+            (string Name, byte[] Site, Action<Assembler> Behind)[] cases =
+            [
+                // First, as what it reaches is close by, where trampolines go.
+                ("a return", [0x48, 0x8B, 0x07], c => { c.ret(0); c.ud2(); }),
+                ("mov edx, 4", [0x48, 0x8B, 0x07], c => c.mov(edx, 4)),
+                ("a short register move", [0x48, 0x8B, 0x07], c => c.mov(rdx, rsi)),
+                ("a taken branch", [0x48, 0x8B, 0x07], c => { var skip = c.CreateLabel(); c.jmp(skip); c.mov(rax, 0xBAD); c.Label(ref skip); c.nop(); }),
+                ("a conditional branch", [0x48, 0x39, 0x37], c => { var skip = c.CreateLabel(); c.je(skip); c.mov(rsi, 0x700); c.Label(ref skip); c.mov(rax, rsi); }),
+                ("a loop back to it", [0x48, 0x8B, 0x07], c => { var top = c.CreateLabel(); c.mov(ecx, 5); c.Label(ref top); c.add(rax, 0x12345678); c.dec(ecx); c.jnz(top); }),
+                ("push and pop", [0x48, 0x8B, 0x07], c => { c.push(rax); c.push(rsi); c.pop(rdx); c.pop(rax); c.add(rax, rdx); }),
+                ("its own stack slot", [0x48, 0x89, 0x37], c => { c.mov(__qword_ptr[rsp - 16], rsi); c.mov(rax, __qword_ptr[rsp - 16]); }),
+                ("another access of the window", [0x48, 0x8B, 0x07], c => { c.mov(__qword_ptr[r8 + 0x40], rsi); c.add(rax, __qword_ptr[r8 + 0x40]); }),
+                ("an address relative to it", [0x48, 0x8B, 0x07], c => { var here = c.CreateLabel(); c.lea(rdx, __[here]); c.Label(ref here); c.xor(rax, rdx); }),
+                ("a load relative to it", [0x48, 0x8B, 0x07], c => { var here = c.CreateLabel(); c.mov(edx, __dword_ptr[here]); c.nop(); c.Label(ref here); c.nop(); c.mov(edx, 0x1234567); c.xor(rax, rdx); }),
+                ("a call", [0x48, 0x8B, 0x07], c => { c.call(returnAddress); c.nop(); }),
+                ("a call through a register", [0x4D, 0x8B, 0x08], c => { c.call(r10); c.nop(); }),
+                ("behind a call through the window", [0xFF, 0x57, 0x20], c => { c.mov(edx, 4); c.add(rax, rdx); }),
+                ("behind a call that looks where it came from", [0xFF, 0x57, 0x28], c => { c.mov(rdx, rsi); c.add(rax, rdx); }),
+                ("two bytes", [0x8B, 0x07], c => { c.mov(edx, 0x01020304); c.add(rax, rdx); }),
+                ("four bytes", [0x48, 0x8B, 0x47, 0x08], c => { c.cwde(); c.lea(edx, __[rsi + 4]); c.add(rax, rdx); }), // one byte is moved, and its jump reaches one address
+            ];
+            foreach (var (name, site, behind) in cases)
+            {
+                Console.Error.WriteLine($"[BLOCKED-WINDOW] {name}");
+                var function = guest.Emit(c =>
+                {
+                    c.mov(r8, rdi);
+                    c.mov(r10, returnAddress);
+                    c.xor(eax, eax);
+                    c.push(rax); // the stack is aligned for the call
+                    c.pop(rcx);
+                    c.db(site);
+                    behind(c);
+                    c.ret();
+                });
+                var at = function + (ulong)guest.ReadCode(function, 0x40).AsSpan().IndexOf(site);
+                guest.Memory.TryWrite(ordinary, BitConverter.GetBytes(0x1111_2222_3333UL));
+                guest.Memory.TryWrite(ordinary + 8, BitConverter.GetBytes(0x4444UL));
+                var expected = guest.Call(function, ordinary, 0x55);
+                for (var form = 0; form < site.Length; form++)
+                {
+                    // What one form reaches may be what an earlier case took.
+                    guest.BlockJumpTarget(at, site.Length, form);
+                }
+
+                var before = guest.Backend.WindowAccessCounters;
+                for (var call = 0; call < 4; call++)
+                {
+                    foreach (var pointer in new[] { window, ordinary })
+                    {
+                        guest.Memory.TryWrite(pointer, BitConverter.GetBytes(0x1111_2222_3333UL));
+                        guest.Memory.TryWrite(pointer + 8, BitConverter.GetBytes(0x4444UL));
+                        Assert.True(expected == guest.Call(function, pointer, 0x55), $"{name}: call {call} at 0x{pointer:X}");
+                    }
+                }
+
+                var after = guest.Backend.WindowAccessCounters;
+                Assert.True(after.Moved > before.Moved, $"{name}: nothing was moved, {after}");
+                Assert.True((before.Unpatched, before.SlowFaults) == (after.Unpatched, after.SlowFaults), $"{name}: {after}");
+            }
+        });
+
+    [Fact]
+    public Task ThreadsRunThroughCodeWhileWhatStandsBesideASiteIsMoved() =>
+        InWorker(nameof(ThreadsRunThroughCodeWhileWhatStandsBesideASiteIsMoved), guest =>
+        {
+            const int Threads = 6, Rounds = 60, Loops = 2000;
+            var window = guest.MapFixed(0x12_0000_0000, 0x10000);
+            var ordinary = guest.Map(0x10000);
+            var moved = guest.Backend.WindowAccessCounters.Moved;
+            for (var round = 0; round < Rounds; round++)
+            {
+                // The site is rewritten once rdi changes to the window, late in a loop all threads are in. The moved
+                // instruction is entered from the site and by a branch.
+                var function = guest.Emit(c =>
+                {
+                    var top = c.CreateLabel();
+                    var beside = c.CreateLabel();
+                    c.mov(rax, rdi);
+                    c.mov(ecx, Loops);
+                    c.Label(ref top);
+                    c.cmp(ecx, Loops / 2);
+                    c.cmove(rax, rsi);
+                    c.test(ecx, 1);
+                    c.jne(beside);
+                    c.db(0xF0, 0xFF, 0x00); // lock inc dword [rax]
+                    c.Label(ref beside);
+                    c.mov(edx, 4);
+                    c.db(0xF0, 0x01, 0x90, 0x00, 0x01, 0x00, 0x00); // lock add [rax+0x100], edx
+                    c.dec(ecx);
+                    c.jnz(top);
+                    c.ret();
+                });
+                var at = function + (ulong)guest.ReadCode(function, 0x40).AsSpan().IndexOf((ReadOnlySpan<byte>)[0xF0, 0xFF, 0x00]);
+                for (var form = 0; form < 3; form++)
+                {
+                    guest.BlockJumpTarget(at, 3, form);
+                }
+
+                foreach (var pointer in new[] { ordinary, window })
+                {
+                    guest.Memory.TryWrite(pointer, new byte[0x200]);
+                }
+
+                guest.RunThreads(Threads, function, ordinary, window);
+                Assert.Equal((ulong)(Threads * Loops / 2), (guest.Read(ordinary) & uint.MaxValue) + (guest.Read(window) & uint.MaxValue));
+                Assert.Equal((ulong)(Threads * Loops * 4), (guest.Read(ordinary + 0x100) & uint.MaxValue) + (guest.Read(window + 0x100) & uint.MaxValue));
+            }
+
+            Assert.True(guest.Backend.WindowAccessCounters.Moved - moved >= Rounds / 2, guest.Backend.WindowAccessCounters.ToString());
         });
 
     [Fact]
@@ -725,15 +861,19 @@ public sealed class BlockedWindowExecutionTests
                         }
 
                         var now = guest.Backend.WindowAccessCounters;
-                        Assert.Equal(step, now.Patched + now.Unpatched - before.Patched - before.Unpatched);
+                        // One may have been moved for its neighbour before its own turn.
+                        Assert.InRange(now.Patched + now.Unpatched + now.Moved - before.Patched - before.Unpatched - before.Moved, step, order.Length + 1);
                     }
+
+                    // One whose jump leaned on a site rewritten after it may have lost it, until its next fault.
+                    var after = guest.Backend.WindowAccessCounters;
+                    Assert.True(after.Unpatched == before.Unpatched, $"[{string.Join(' ', row.Select(Convert.ToHexString))}] in order {string.Join(' ', order)}: {before} {after}");
+                    Assert.True(after.SlowFaults - before.SlowFaults <= 2, $"{before} {after}");
                 }
             }
 
             var counters = guest.Backend.WindowAccessCounters;
             Assert.True(counters.AimedAnew > 0, "no jump leaned on a neighbour");
-            // Among so many, a few may find nothing in reach; most must not.
-            Assert.True(counters.Unpatched * 10 < counters.Patched, counters.ToString());
         });
 
     [Fact]
@@ -761,34 +901,165 @@ public sealed class BlockedWindowExecutionTests
         });
 
     [Fact]
-    public Task MaskedAccessesAreRewrittenBeforeOneOfThemMeetsTheWindow() =>
-        InWorker(nameof(MaskedAccessesAreRewrittenBeforeOneOfThemMeetsTheWindow), guest =>
+    public Task SteppedAccessesAreRewrittenBeforeOneOfThemMeetsTheWindow() =>
+        InWorker(nameof(SteppedAccessesAreRewrittenBeforeOneOfThemMeetsTheWindow), guest =>
         {
             var window = guest.MapFixed(0x16_0000_0000, 0x10000);
             var ordinary = guest.Map(0x10000);
-            var masked = guest.Emit(c =>
+            var stepped = guest.Emit(c =>
             {
                 c.vpcmpeqd(xmm0, xmm0, xmm0);
                 c.vmovq(xmm1, rsi);
                 c.vmaskmovps(__xmmword_ptr[rdi], xmm0, xmm1);
                 c.vpmaskmovq(xmm2, xmm0, __xmmword_ptr[rdi]);
                 c.vmovq(rax, xmm2);
+                c.vxorps(xmm3, xmm3, xmm3);
+                c.vcvtps2ph(__qword_ptr[rdi + 0x10], xmm3, 0);
+                c.vcvtps2ph(__xmmword_ptr[rdi + 0x10], ymm3, 0);
                 c.ret();
             });
             var plain = guest.Emit(c => { c.mov(__qword_ptr[rdi], rsi); c.ret(); });
-            guest.Scan(masked, plain);
+            guest.Scan(stepped, plain);
             // A title that stays out of the window runs its code as it is.
-            var code = guest.ReadCode(masked, 0x20);
-            Assert.Equal(7UL, guest.Call(masked, ordinary, 7));
-            Assert.Equal(code, guest.ReadCode(masked, 0x20));
+            var code = guest.ReadCode(stepped, 0x30);
+            Assert.Equal(7UL, guest.Call(stepped, ordinary, 7));
+            Assert.Equal(code, guest.ReadCode(stepped, 0x30));
             Assert.Equal(0, guest.Backend.WindowAccessCounters.Patched);
             // The first access of any kind in there takes them along.
             guest.Call(plain, window, 1);
-            Assert.Equal(3, guest.Backend.WindowAccessCounters.Patched);
-            Assert.Equal(8UL, guest.Call(masked, window + 0x20, 8));
+            Assert.Equal(5, guest.Backend.WindowAccessCounters.Patched);
+            Assert.Equal(8UL, guest.Call(stepped, window + 0x20, 8));
             Assert.Equal(8UL, guest.Read(window + 0x20));
-            Assert.Equal(9UL, guest.Call(masked, ordinary, 9));
+            Assert.Equal(9UL, guest.Call(stepped, ordinary, 9));
         });
+
+    /// <summary>
+    /// Rosetta does some instructions in steps, and where a fault meets it between two it ends the process before any
+    /// handler runs. Each form a title for the console can contain faults here once, with two sets of vector registers:
+    /// all ones, and ones above a clear lower half, for which a masked access starts in the middle.
+    /// </summary>
+    [Fact]
+    public async Task EveryFormThatEndsTheProcessWhenItFaultsIsFoundAtLoad()
+    {
+        if (!IsSupportedHost)
+        {
+            return;
+        }
+
+        var forms = FaultingForms().ToArray();
+        if (IsWorker)
+        {
+            GuestAddressWindow.EnabledOverride = true;
+            using var guest = new Guest();
+            guest.FaultInEachForm(forms, Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.FaultWorkerReportVariable)!);
+            return;
+        }
+
+        Assert.True(forms.Length > 700, $"{forms.Length} forms");
+        var report = Path.GetTempFileName();
+        var ended = new List<string>();
+        try
+        {
+            // The worker writes down what it is about to run. When it ends early the next one goes on behind that.
+            while (true)
+            {
+                var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(typeof(BlockedWindowExecutionTests), nameof(EveryFormThatEndsTheProcessWhenItFaultsIsFoundAtLoad), report);
+                var last = File.ReadAllLines(report)[^1];
+                if (last == Completed)
+                {
+                    Assert.True(result.ExitCode == 0, result.Output);
+                    break;
+                }
+
+                var why = result.Output.Split('\n').FirstOrDefault(static line => line.Contains("rosetta error") || line.Contains("[FATAL]")) ?? result.Output;
+                ended.Add($"{forms[int.Parse(last) / 2].Code} ({(int.Parse(last) % 2 == 0 ? "ones" : "upper half")}): {why.Trim()}");
+                Assert.True(ended.Count < 200, string.Join('\n', ended));
+            }
+        }
+        finally
+        {
+            File.Delete(report);
+        }
+
+        Assert.True(ended.Count == 0, $"{ended.Count} ended the process:\n{string.Join('\n', ended)}");
+    }
+
+    // Every form with a memory operand of the instruction sets the console's CPU has, on [rdi], less those the scan at load finds.
+    private static IEnumerable<Instruction> FaultingForms()
+    {
+        CpuidFeature[] features =
+        [
+            CpuidFeature.INTEL8086, CpuidFeature.INTEL186, CpuidFeature.INTEL286, CpuidFeature.INTEL386, CpuidFeature.INTEL486, CpuidFeature.X64, CpuidFeature.CMOV,
+            CpuidFeature.CX8, CpuidFeature.CMPXCHG16B, CpuidFeature.FPU, CpuidFeature.FPU287, CpuidFeature.FPU387, CpuidFeature.MMX, CpuidFeature.SSE, CpuidFeature.SSE2, CpuidFeature.SSE3,
+            CpuidFeature.SSSE3, CpuidFeature.SSE4_1, CpuidFeature.SSE4_2, CpuidFeature.POPCNT, CpuidFeature.LZCNT, CpuidFeature.BMI1, CpuidFeature.BMI2, CpuidFeature.MOVBE,
+            CpuidFeature.AVX, CpuidFeature.AVX2, CpuidFeature.FMA, CpuidFeature.F16C, CpuidFeature.AES, CpuidFeature.PCLMULQDQ,
+        ];
+        foreach (var code in Enum.GetValues<Code>())
+        {
+            var info = code.ToOpCode();
+            if (!info.IsInstruction || !info.Mode64 || info.IsPrivileged || info.Encoding is not (EncodingKind.Legacy or EncodingKind.VEX) || info.OpCount == 0 ||
+                !code.CpuidFeatures().All(features.Contains) || code.FlowControl() != FlowControl.Next || code.IsStackInstruction() ||
+                info.Mnemonic is Mnemonic.Lea or Mnemonic.Prefetchnta or Mnemonic.Prefetcht0 or Mnemonic.Prefetcht1 or Mnemonic.Prefetcht2 or Mnemonic.Prefetch or Mnemonic.Prefetchw or
+                    Mnemonic.Nop or Mnemonic.Reservednop or Mnemonic.Bound or Mnemonic.Les or Mnemonic.Lds ||
+                // They load what the CPU works by: control words, whole states, segments and descriptor tables.
+                info.Mnemonic is Mnemonic.Fldcw or Mnemonic.Fldenv or Mnemonic.Frstor or Mnemonic.Ldmxcsr or Mnemonic.Vldmxcsr or Mnemonic.Lss or Mnemonic.Lfs or Mnemonic.Lgs or
+                    Mnemonic.Sgdt or Mnemonic.Sidt or Mnemonic.Sldt or Mnemonic.Str or Mnemonic.Smsw or Mnemonic.Lar or Mnemonic.Lsl or Mnemonic.Verr or Mnemonic.Verw ||
+                code.ToString().Contains("Sreg", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var instruction = new Instruction { Code = code };
+            var memory = false;
+            var known = true;
+            for (var operand = 0; operand < info.OpCount; operand++)
+            {
+                var kind = info.GetOpKind(operand).ToString();
+                if (kind.StartsWith("seg_r", StringComparison.Ordinal) && info.Mnemonic is Mnemonic.Maskmovq or Mnemonic.Maskmovdqu or Mnemonic.Vmaskmovdqu)
+                {
+                    memory = true;
+                    instruction.SetOpKind(operand, OpKind.MemorySegRDI);
+                }
+                else if (kind.StartsWith("mem", StringComparison.Ordinal) && !kind.StartsWith("mem_offs", StringComparison.Ordinal) || kind.Contains("_or_mem", StringComparison.Ordinal))
+                {
+                    memory = true;
+                    instruction.SetOpKind(operand, OpKind.Memory);
+                    instruction.MemoryBase = Register.RDI;
+                    instruction.MemoryIndex = kind.Contains("vsib", StringComparison.Ordinal) ? kind.EndsWith('y') ? Register.YMM3 : Register.XMM3 : Register.None;
+                }
+                else if (kind.StartsWith("imm", StringComparison.Ordinal))
+                {
+                    instruction.SetOpKind(operand, kind switch
+                    {
+                        "imm8" or "imm8_const_1" => OpKind.Immediate8, "imm8sex16" => OpKind.Immediate8to16, "imm8sex32" => OpKind.Immediate8to32, "imm8sex64" => OpKind.Immediate8to64,
+                        "imm16" => OpKind.Immediate16, "imm32" => OpKind.Immediate32, "imm32sex64" => OpKind.Immediate32to64, _ => OpKind.Immediate8,
+                    });
+                    instruction.SetImmediate(operand, 1);
+                }
+                else
+                {
+                    var number = operand + 1; // rcx, rdx and rax among others: none is rdi, and every operand has its own
+                    var register = kind.StartsWith("r8", StringComparison.Ordinal) ? Register.AL + number
+                        : kind.StartsWith("r16", StringComparison.Ordinal) ? Register.AX + number
+                        : kind.StartsWith("r32", StringComparison.Ordinal) ? Register.EAX + number
+                        : kind.StartsWith("r64", StringComparison.Ordinal) ? Register.RAX + number
+                        : kind.StartsWith("mm", StringComparison.Ordinal) ? Register.MM0 + number
+                        : kind.StartsWith("xmm", StringComparison.Ordinal) ? Register.XMM0 + (kind == "xmm0" ? 0 : number + 3)
+                        : kind.StartsWith("ymm", StringComparison.Ordinal) ? Register.YMM0 + number + 3
+                        : Enum.TryParse<Register>(kind, ignoreCase: true, out var named) ? named
+                        : Register.None;
+                    known &= register != Register.None;
+                    instruction.SetOpKind(operand, OpKind.Register);
+                    instruction.SetOpRegister(operand, register);
+                }
+            }
+
+            if (memory && known && !DirectExecutionBackend.IsSteppedAccess(in instruction))
+            {
+                yield return instruction;
+            }
+        }
+    }
 
     [Fact]
     public Task AGatherTakesElementsFromBothSidesOfTheWindowsEdges() =>
@@ -1236,6 +1507,50 @@ public sealed class BlockedWindowExecutionTests
             Assert.All(errors, Assert.Null);
         }
 
+        /// <summary>Runs each form on memory in the window: twice, as sites of their own. Goes on behind the last line of the report.</summary>
+        public void FaultInEachForm(Instruction[] forms, string report)
+        {
+            var first = File.ReadAllLines(report) is { Length: > 0 } lines ? int.Parse(lines[^1]) + 1 : 0;
+            for (var index = first; index < 2 * forms.Length; index++)
+            {
+                var form = forms[index / 2];
+                var function = Emit(c =>
+                {
+                    c.push(rbx);
+                    c.xor(eax, eax);
+                    c.mov(ecx, 1);
+                    c.xor(edx, edx);
+                    c.xor(ebx, ebx);
+                    c.vpcmpeqd(ymm0, ymm0, ymm0);
+                    if (index % 2 != 0)
+                    {
+                        c.vpslldq(ymm0, ymm0, 8);
+                    }
+
+                    c.vpxor(ymm3, ymm3, ymm3);
+                    foreach (var register in new[] { ymm4, ymm5, ymm6, ymm7 })
+                    {
+                        c.vmovdqa(register, ymm0);
+                    }
+
+                    c.movdq2q(mm1, xmm0);
+                    c.movdq2q(mm2, xmm0);
+                    c.AddInstruction(form);
+                    c.fninit();
+                    c.pop(rbx);
+                    c.ret();
+                });
+                // Any divisor but zero, and as a control or a mask nothing special.
+                Assert.True(Memory.TryWrite(_window, Enumerable.Repeat((byte)0x01, 0x400).ToArray()));
+                File.AppendAllText(report, $"{index}\n");
+                var before = Backend.WindowAccessCounters;
+                Call(function, _window + 0x100);
+                Assert.True(Backend.WindowAccessCounters.Patched + Backend.WindowAccessCounters.Unpatched > before.Patched + before.Unpatched, $"{form} never met the window");
+            }
+
+            File.AppendAllText(report, Completed);
+        }
+
         /// <summary>Takes the pages that one form of the jump at a short site can reach.</summary>
         public bool BlockJumpTarget(ulong site, int length, int prefixes)
         {
@@ -1249,7 +1564,14 @@ public sealed class BlockedWindowExecutionTests
             var target = unchecked(site + (ulong)(prefixes + 5) + (ulong)(long)(int)high);
             var page = target & ~0x3FFFUL;
             var end = (target + (1UL << (8 * free)) + 5 + 0x3FFF) & ~0x3FFFUL;
-            return HostMemory.Alloc((void*)page, (nuint)(end - page), HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_READWRITE) == (void*)page;
+            var all = true;
+            for (; page < end; page += 0x4000)
+            {
+                // Part of it may be taken already.
+                all &= HostMemory.Alloc((void*)page, 0x4000, HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_READWRITE) == (void*)page;
+            }
+
+            return all;
         }
 
         private sealed record Snapshot(ulong[] Registers, ulong Flags, byte[] Vectors, byte[] Scratch, byte[] Data, byte[] Stack);

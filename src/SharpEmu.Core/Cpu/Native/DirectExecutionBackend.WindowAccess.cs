@@ -26,6 +26,11 @@ namespace SharpEmu.Core.Cpu.Native;
 // its bytes, so every rewrite of guest code first stops the jumps that lean on it (#UD again) and aims them anew
 // when it is done (ChangeGuestCode). Where a jump went before stays valid for threads that are already on the way.
 //
+// The bytes behind a short site can point where memory is taken, the guest's own code more often than not. Then the
+// instruction there is moved into a trampoline too (TryMakeRoom): its jump begins with a known byte, and the next ones
+// are chosen so that the short site finds free memory. Whoever branches or returns to the moved instruction finds a
+// jump there as well.
+//
 // The faulting thread resumes in the trampoline whether or not the site could be rewritten. One that could not
 // faults every time: correct, slow, and counted.
 public sealed partial class DirectExecutionBackend
@@ -64,6 +69,22 @@ public sealed partial class DirectExecutionBackend
 
         // How often it faulted without a jump.
         public long SlowFaults { get; set; }
+
+        // No access that met the window, but the instruction behind one, moved to make room for its jump.
+        public bool IsMoved { get; init; }
+
+        // Set when the jump of the short site right below ends in this one's: it has to begin with the opcode, and its
+        // displacement with these bytes.
+        public byte[]? Wanted { get; set; }
+
+        public int RoomAttempts { get; set; }
+
+        public bool HasWanted(ulong entry)
+        {
+            Span<byte> displacement = stackalloc byte[8];
+            BinaryPrimitives.WriteUInt64LittleEndian(displacement, unchecked(entry - Address - EntryJumpBytes));
+            return displacement.StartsWith(Wanted);
+        }
 
         public int LongestJump => Original.Length < EntryJumpBytes ? Original.Length - 1 + EntryJumpBytes : EntryJumpBytes;
     }
@@ -124,19 +145,23 @@ public sealed partial class DirectExecutionBackend
     private readonly List<WindowTrampoline> _windowTrampolines = [];
     private readonly Dictionary<ulong, WindowSite> _windowSites = [];
     private int _windowSitesFaulting;
+    private int _windowSitesMoved;
     private long _windowCodeBytes;
     private long _windowSiteSlowFaults;
     private long _windowJumpsAimedAnew;
     private long _windowSitesForgotten;
 
-    /// <summary>Sites rewritten, sites that keep faulting, how often those did, and how often a jump was aimed anew.</summary>
-    internal (long Patched, long Unpatched, long SlowFaults, long AimedAnew) WindowAccessCounters
+    /// <summary>
+    /// Sites rewritten, sites that keep faulting, how often those did, how often a jump was aimed anew, and how many
+    /// instructions beside a site were moved to make room.
+    /// </summary>
+    internal (long Patched, long Unpatched, long SlowFaults, long AimedAnew, long Moved) WindowAccessCounters
     {
         get
         {
             lock (ImportStubPatchGate)
             {
-                return (_windowSites.Count - _windowSitesFaulting, _windowSitesFaulting, _windowSiteSlowFaults, _windowJumpsAimedAnew);
+                return (_windowSites.Count - _windowSitesFaulting - _windowSitesMoved, _windowSitesFaulting, _windowSiteSlowFaults, _windowJumpsAimedAnew, _windowSitesMoved);
             }
         }
     }
@@ -205,6 +230,7 @@ public sealed partial class DirectExecutionBackend
                 if (site.Jump is null)
                 {
                     NoteSlowWindowFault(site);
+                    TryMakeRoom(site);
                 }
             }
             else
@@ -214,7 +240,7 @@ public sealed partial class DirectExecutionBackend
                     return RefuseWindowAccess(rip, address, refusal);
                 }
 
-                TranslateMaskedAccesses();
+                TranslateSteppedAccesses();
             }
 
             WriteCtxU64(context, CTX_RIP, site.Trampoline);
@@ -242,44 +268,47 @@ public sealed partial class DirectExecutionBackend
         _windowSitesFaulting++;
         _patchedHotSites[rip] = (nint)site.Trampoline;
         ChangeGuestCode(rip, null);
+        TryMakeRoom(site);
         NoteWindowSite(site, address, in instruction);
         return true;
     }
 
-    // Rosetta does a masked access element by element. Where the first element it touches is not the first of the
-    // vector, a fault ends the process ("unexpectedly need to EmulateForward on a synchronous exception") before any
-    // handler runs. So these sites cannot wait for a fault of their own: the scan of the guest's code at load notes
-    // them, and the first access of any kind inside the window has all of them rewritten.
-    private readonly List<ulong> _maskedAccesses = [];
+    // Rosetta does some instructions in steps: masked accesses and gathers element by element, a store of half floats
+    // after the conversion. Where a fault meets one behind its first step, it ends the process ("unexpectedly need to
+    // EmulateForward on a synchronous exception") before any handler runs. So these sites cannot wait for a fault of
+    // their own: the scan of the guest's code at load notes them, and the first access of any kind inside the window
+    // has all of them rewritten. A test lets every other form a title can contain fault once.
+    private readonly List<ulong> _steppedAccesses = [];
 
-    private static bool IsMaskedAccess(in Instruction instruction) =>
-        (instruction.Mnemonic is Mnemonic.Vmaskmovps or Mnemonic.Vmaskmovpd or Mnemonic.Vpmaskmovd or Mnemonic.Vpmaskmovq &&
+    internal static bool IsSteppedAccess(in Instruction instruction) =>
+        (instruction.Mnemonic is Mnemonic.Vmaskmovps or Mnemonic.Vmaskmovpd or Mnemonic.Vpmaskmovd or Mnemonic.Vpmaskmovq or Mnemonic.Vcvtps2ph &&
+            (instruction.Op0Kind == OpKind.Memory || instruction.Mnemonic != Mnemonic.Vcvtps2ph) &&
             instruction.MemoryBase is not (Register.RSP or Register.RIP)) ||
         instruction.MemoryIndex.IsVectorRegister();
 
-    private void NoteMaskedAccess(in Instruction instruction)
+    private void NoteSteppedAccess(in Instruction instruction)
     {
-        if (IsMaskedAccess(in instruction) && GuestAddressWindow.Enabled)
+        if (IsSteppedAccess(in instruction) && GuestAddressWindow.Enabled)
         {
-            _maskedAccesses.Add(instruction.IP);
+            _steppedAccesses.Add(instruction.IP);
         }
     }
 
     // Under ImportStubPatchGate.
-    private void TranslateMaskedAccesses()
+    private void TranslateSteppedAccesses()
     {
-        if (_maskedAccesses.Count == 0)
+        if (_steppedAccesses.Count == 0)
         {
             return;
         }
 
-        ulong[] sites = [.. _maskedAccesses];
-        _maskedAccesses.Clear();
+        ulong[] sites = [.. _steppedAccesses];
+        _steppedAccesses.Clear();
         var (rewritten, refused, reason) = (0, 0, "");
         foreach (var rip in sites)
         {
             // Code may have come and gone since the scan.
-            if (_patchedHotSites.ContainsKey(rip) || !TryReadFaultingInstruction(rip, out var instruction) || !IsMaskedAccess(in instruction))
+            if (_patchedHotSites.ContainsKey(rip) || !TryReadFaultingInstruction(rip, out var instruction) || !IsSteppedAccess(in instruction))
             {
                 continue;
             }
@@ -296,7 +325,7 @@ public sealed partial class DirectExecutionBackend
         }
 
         Console.Error.WriteLine(
-            $"[LOADER][INFO] Blocked window: {rewritten} masked loads, masked stores and gathers rewritten ahead of their first use." +
+            $"[LOADER][INFO] Blocked window: {rewritten} masked accesses, gathers and half-float stores rewritten ahead of their first use." +
             (refused == 0 ? "" : $" {refused} could not be, and one that meets the window ends the process: {reason}."));
     }
 
@@ -352,36 +381,12 @@ public sealed partial class DirectExecutionBackend
     private void AimWindowJump(WindowSite site)
     {
         var before = (site.Jump, site.Entry);
-        var entry = 0UL;
-        var prefixes = 0;
-        var windows = JumpWindows(site.Address, site.Original.Length);
-        foreach (var known in (ReadOnlySpan<ulong>)[site.Trampoline, site.Entry])
+        var entry = FindWindowEntry(site, out var prefixes);
+        if (entry == 0 && site.Wanted is not null && !site.IsMoved)
         {
-            foreach (var (low, high, prefixCount) in windows)
-            {
-                if (entry == 0 && known >= low && known < high)
-                {
-                    (entry, prefixes) = (known, prefixCount);
-                }
-            }
-        }
-
-        foreach (var (low, high, prefixCount) in windows)
-        {
-            if (entry != 0)
-            {
-                break;
-            }
-
-            var size = Distance(low, site.Trampoline) <= JumpReach && Distance(high, site.Trampoline) <= JumpReach
-                ? EntryJumpBytes
-                : FarJumpBytes;
-            entry = TakeWindowCode(low, high, size, site.Address);
-            prefixes = prefixCount;
-            if (entry != 0 && !TryWriteWindowCode(entry, JumpBytes(entry, site.Trampoline, size)))
-            {
-                entry = 0;
-            }
+            // Its own jump comes before that of the site below.
+            site.Wanted = null;
+            entry = FindWindowEntry(site, out prefixes);
         }
 
         var bytes = entry != 0 ? SiteJump(site.Address, site.Original.Length, entry, prefixes) : site.Original;
@@ -400,6 +405,191 @@ public sealed partial class DirectExecutionBackend
         _windowSitesFaulting += before.Jump is null ? 0 : 1;
     }
 
+    // Where the jump of a site can go: the trampoline, or a jump to it in the site's reach, the one it has if that will do.
+    private ulong FindWindowEntry(WindowSite site, out int prefixes)
+    {
+        var entry = 0UL;
+        prefixes = 0;
+        var windows = JumpWindows(site.Address, site.Original.Length);
+        if (site.Wanted is not null)
+        {
+            // The site below counts on the opcode in the first byte.
+            windows.RemoveAll(static window => window.Prefixes != 0);
+        }
+
+        foreach (var known in (ReadOnlySpan<ulong>)[site.Trampoline, site.Entry])
+        {
+            foreach (var (low, high, prefixCount) in windows)
+            {
+                if (entry == 0 && known >= low && known < high && site.HasWanted(known))
+                {
+                    (entry, prefixes) = (known, prefixCount);
+                }
+            }
+        }
+
+        foreach (var (low, high, prefixCount) in windows)
+        {
+            if (entry != 0)
+            {
+                break;
+            }
+
+            entry = TakeWindowEntry(site, low, high);
+            prefixes = prefixCount;
+        }
+
+        return entry;
+    }
+
+    // A jump to the site's trampoline somewhere in [low, high), where the site's own jump can go.
+    private ulong TakeWindowEntry(WindowSite site, ulong low, ulong high)
+    {
+        var size = Distance(low, site.Trampoline) <= JumpReach && Distance(high, site.Trampoline) <= JumpReach
+            ? EntryJumpBytes
+            : FarJumpBytes;
+        var entry = 0UL;
+        if (site.Wanted is not { Length: > 0 } chosen)
+        {
+            entry = TakeWindowCode(low, high, size, site.Address);
+        }
+        else
+        {
+            // One address in every step has the wanted bytes. From the trampoline on, where there may be room already.
+            var step = 1UL << (8 * chosen.Length);
+            Span<byte> wanted = stackalloc byte[8];
+            wanted.Clear();
+            chosen.CopyTo(wanted);
+            var first = unchecked(site.Address + EntryJumpBytes + BinaryPrimitives.ReadUInt64LittleEndian(wanted)) & (step - 1);
+            var start = Math.Clamp(site.Trampoline, low, high - 1) & ~(step - 1) | first;
+            for (var index = 0UL; index < WantedEntryAttempts && entry == 0; index++)
+            {
+                var candidate = unchecked(index % 2 == 0 ? start + index / 2 * step : start - (index + 1) / 2 * step);
+                entry = candidate >= low && candidate < high ? TakeWindowCode(candidate, candidate + 1, size, site.Address) : 0;
+            }
+        }
+
+        return entry != 0 && TryWriteWindowCode(entry, JumpBytes(entry, site.Trampoline, size)) ? entry : 0;
+    }
+
+    private const ulong WantedEntryAttempts = 512;
+
+    /// <summary>
+    /// Gives a short site whose jump finds nothing free in its reach something to reach: the instruction behind it is
+    /// moved into a trampoline, and the jump that takes its place has the bytes the site's jump needs. Under
+    /// ImportStubPatchGate, outside ChangeGuestCode.
+    /// </summary>
+    private void TryMakeRoom(WindowSite site, int depth = 2)
+    {
+        var length = site.Original.Length;
+        if (site.Jump is not null || length is < 2 or >= EntryJumpBytes || site.RoomAttempts++ >= 2)
+        {
+            return;
+        }
+
+        // The site's displacement: its own bytes, the opcode of the jump behind it, the low bytes of that one's, and
+        // where the instruction there is too short for those, what stands behind it.
+        var next = site.Address + (ulong)length;
+        if (!TryGetNeighbour(site, next, out var neighbour, out var isNew))
+        {
+            return;
+        }
+
+        var tail = new byte[4 - length];
+        var chosen = Math.Min(tail.Length, neighbour.Original.Length - 1);
+        var fixedTail = new byte[tail.Length - chosen];
+        if (fixedTail.Length != 0 && !TryReadExecutableBytes(next + 1 + (ulong)chosen, fixedTail))
+        {
+            return;
+        }
+
+        fixedTail.CopyTo(tail, chosen);
+
+        // Best is a choice that gives both somewhere to go: the first round. One for the site alone will do where the
+        // neighbour can have room made for it in turn.
+        var before = (neighbour.Wanted, neighbour.Entry);
+        var choices = chosen == 0 ? 1 : 256;
+        var found = false;
+        neighbour.Wanted = [];
+        // What the neighbour can reach whatever the choice. It may be all there is: the choice below has to find it again.
+        var reach = FindWindowEntry(neighbour, out _);
+        for (var choice = reach != 0 ? 0 : choices; choice < choices * depth && !found; choice++)
+        {
+            // The highest byte decides where it goes: first below the site, near to far, then above it. A byte between
+            // that and the opcode is as good as any other.
+            tail.AsSpan(0, chosen).Fill(0x40);
+            if (chosen != 0)
+            {
+                tail[chosen - 1] = (byte)~choice;
+            }
+
+            neighbour.Wanted = tail[..chosen];
+            neighbour.Entry = choice < choices ? reach : before.Entry;
+            if (choice < choices && (neighbour.Entry = FindWindowEntry(neighbour, out _)) == 0)
+            {
+                continue;
+            }
+
+            uint displacement = 0xE9u << (8 * (length - 1));
+            for (var index = 0; index < tail.Length; index++)
+            {
+                displacement |= (uint)tail[index] << (8 * (length + index));
+            }
+
+            var low = unchecked(site.Address + EntryJumpBytes + (ulong)(long)(int)displacement);
+            site.Entry = TakeWindowEntry(site, low, unchecked(low + (1UL << (8 * (length - 1)))));
+            found = site.Entry != 0;
+        }
+
+        if (!found)
+        {
+            (neighbour.Wanted, neighbour.Entry) = before;
+            return;
+        }
+
+        _windowJumpsAimedAnew += neighbour.Jump is not null && neighbour.Entry != before.Entry ? 1 : 0;
+        if (isNew)
+        {
+            // From here a fault at the instruction resumes in its trampoline.
+            _windowSites[next] = neighbour;
+            _windowSitesFaulting++;
+            _windowSitesMoved++;
+            _patchedHotSites[next] = (nint)neighbour.Trampoline;
+        }
+
+        ChangeGuestCode(next, null);
+        if (neighbour.Jump is null && depth > 1)
+        {
+            TryMakeRoom(neighbour, depth - 1);
+        }
+
+        if (neighbour.Jump is null && neighbour.IsMoved)
+        {
+            // It stands as it was and never faults by itself.
+            ForgetWindowSite(neighbour);
+        }
+    }
+
+    // The instruction behind a site as a site: the one it is, or a new one that is not known to anybody yet.
+    private bool TryGetNeighbour(WindowSite site, ulong next, [NotNullWhen(true)] out WindowSite? neighbour, out bool isNew)
+    {
+        isNew = false;
+        if (_windowSites.TryGetValue(next, out neighbour))
+        {
+            return StandsAsWritten(neighbour);
+        }
+
+        // Behind a jump may be anything, and what was rewritten for another reason stays as that left it.
+        if (_patchedHotSites.ContainsKey(next) || !TryReadFaultingInstruction(site.Address, out var instruction) || instruction.Length != site.Original.Length ||
+            instruction.FlowControl is not (FlowControl.Next or FlowControl.IndirectCall) || !TryReadFaultingInstruction(next, out var behind))
+        {
+            return false;
+        }
+
+        isNew = true;
+        return TryBuildWindowSite(in behind, next, out neighbour, out _, moved: true);
+    }
+
     private static bool StandsAsWritten(WindowSite site)
     {
         var bytes = new byte[site.Original.Length];
@@ -412,7 +602,8 @@ public sealed partial class DirectExecutionBackend
         _windowSites.Remove(site.Address);
         _patchedHotSites.TryRemove(site.Address, out _);
         _windowSitesFaulting -= site.Jump is null ? 1 : 0;
-        if (_windowSitesForgotten++ == 0)
+        _windowSitesMoved -= site.IsMoved ? 1 : 0;
+        if (!site.IsMoved && _windowSitesForgotten++ == 0)
         {
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Blocked window: the code at 0x{site.Address:X16} was replaced since its access was rewritten; it is translated again.");
@@ -518,7 +709,7 @@ public sealed partial class DirectExecutionBackend
     }
 
     // Builds and places the trampoline of a site, where the site's jump can go if there is room.
-    private bool TryBuildWindowSite(in Instruction instruction, ulong rip, [NotNullWhen(true)] out WindowSite? site, out string refusal)
+    private bool TryBuildWindowSite(in Instruction instruction, ulong rip, [NotNullWhen(true)] out WindowSite? site, out string refusal, bool moved = false)
     {
         site = null;
         var original = new byte[instruction.Length];
@@ -532,7 +723,9 @@ public sealed partial class DirectExecutionBackend
         var dead = TryReadGuestCode(instruction.NextIP, following)
             ? WindowAccessTrampoline.FindDeadRegisters(following, instruction.NextIP)
             : (ushort)0;
-        if (!WindowAccessTrampoline.TryBuild(in instruction, WindowAccessTrampoline.Table, dead, out var body, out refusal))
+        refusal = string.Empty;
+        if (!(moved && WindowAccessTrampoline.TryBuildCopy(in instruction, out var body)) &&
+            !WindowAccessTrampoline.TryBuild(in instruction, WindowAccessTrampoline.Table, dead, out body, out refusal))
         {
             return false;
         }
@@ -577,7 +770,7 @@ public sealed partial class DirectExecutionBackend
             Access = strings ? place + offsets[body.AccessIndex] : 0,
             Pointers = [.. body.Pointers],
         });
-        site = new WindowSite { Address = rip, Original = original, Trampoline = place };
+        site = new WindowSite { Address = rip, Original = original, Trampoline = place, IsMoved = moved };
         return true;
     }
 
@@ -762,7 +955,7 @@ public sealed partial class DirectExecutionBackend
             return;
         }
 
-        var count = _windowSites.Count - _windowSitesFaulting;
+        var count = _windowSites.Count - _windowSitesFaulting - _windowSitesMoved;
         if (count == 1)
         {
             Console.Error.WriteLine(
@@ -772,7 +965,7 @@ public sealed partial class DirectExecutionBackend
         else if (BitOperations.IsPow2(count) && count >= 16)
         {
             Console.Error.WriteLine(
-                $"[LOADER][INFO] Blocked window: {count} access sites rewritten, {_windowSitesFaulting} keep faulting ({_windowSiteSlowFaults} faults), {_windowJumpsAimedAnew} jumps aimed anew, " +
+                $"[LOADER][INFO] Blocked window: {count} access sites rewritten, {_windowSitesFaulting} keep faulting ({_windowSiteSlowFaults} faults), {_windowJumpsAimedAnew} jumps aimed anew, {_windowSitesMoved} instructions beside them moved, " +
                 $"{_windowCodeBytes / 1024} KiB of trampolines in {_windowCodeBlocks.Count} blocks.");
         }
     }

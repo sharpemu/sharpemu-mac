@@ -186,6 +186,90 @@ internal static class WindowAccessTrampoline
     }
 
     /// <summary>
+    /// An instruction that is no access of the window itself, to run elsewhere: what stands there afterwards is the jump
+    /// of an access beside it. A call leaves the return address it always left. Refuses what depends on where it stands
+    /// or what the host or the emulator may have to handle by its address.
+    /// </summary>
+    internal static bool TryBuildCopy(in Instruction instruction, out Body body)
+    {
+        body = new Body();
+        if (instruction.IsInvalid || instruction.SegmentPrefix is Register.FS or Register.GS || instruction.IsPrivileged || instruction.Mnemonic == Mnemonic.Pause)
+        {
+            return false;
+        }
+
+        foreach (var feature in instruction.CpuidFeatures)
+        {
+            if (Array.IndexOf(CopiedFeatures, feature) < 0)
+            {
+                return false;
+            }
+        }
+
+        switch (instruction.FlowControl)
+        {
+            case FlowControl.Next:
+                // A pointer other than RSP may point into the window: such an access gets a trampoline that looks.
+                if (AccessesMemory(in instruction) && !instruction.IsIPRelativeMemoryOperand && instruction.MemoryBase != Register.RSP)
+                {
+                    return false;
+                }
+
+                body.Code.Add(instruction);
+                body.Code.Add(Instruction.CreateBranch(Code.Jmp_rel32_64, instruction.NextIP));
+                return true;
+            case FlowControl.ConditionalBranch when instruction.IsJccShortOrNear:
+                body.Code.Add(instruction);
+                body.Code.Add(Instruction.CreateBranch(Code.Jmp_rel32_64, instruction.NextIP));
+                return true;
+            case FlowControl.UnconditionalBranch when instruction.IsJmpShortOrNear:
+            case FlowControl.Return when instruction.Code is Code.Retnq or Code.Retnq_imm16:
+            case FlowControl.IndirectBranch when instruction.Code == Code.Jmp_rm64 && instruction.Op0Kind == OpKind.Register:
+                body.Code.Add(instruction);
+                return true;
+            case FlowControl.Call when instruction.IsCallNear:
+            case FlowControl.IndirectCall when instruction.Code == Code.Call_rm64 && instruction.Op0Kind == OpKind.Register && instruction.Op0Register != Register.RSP:
+                // The return address stands behind the jump; an instruction's address in the list is only its name there.
+                const ulong ReturnAddress = 1;
+                body.Code.Add(Instruction.Create(Code.Push_rm64, new MemoryOperand(Register.RIP, (long)ReturnAddress)));
+                body.Code.Add(instruction.FlowControl == FlowControl.Call
+                    ? Instruction.CreateBranch(Code.Jmp_rel32_64, instruction.NearBranchTarget)
+                    : Instruction.Create(Code.Jmp_rm64, instruction.Op0Register));
+                var data = Instruction.CreateDeclareQword(instruction.NextIP);
+                data.IP = ReturnAddress;
+                body.Code.Add(data);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // What Rosetta runs natively and nothing here rewrites by its address: no TSC, CPUID, SSE4a, ADX or system instructions.
+    private static readonly CpuidFeature[] CopiedFeatures =
+    [
+        CpuidFeature.INTEL8086, CpuidFeature.INTEL186, CpuidFeature.INTEL286, CpuidFeature.INTEL386, CpuidFeature.INTEL486, CpuidFeature.X64,
+        CpuidFeature.CMOV, CpuidFeature.MULTIBYTENOP, CpuidFeature.SSE, CpuidFeature.SSE2, CpuidFeature.SSE3, CpuidFeature.SSSE3, CpuidFeature.SSE4_1,
+        CpuidFeature.SSE4_2, CpuidFeature.POPCNT, CpuidFeature.LZCNT, CpuidFeature.BMI1, CpuidFeature.BMI2, CpuidFeature.AVX, CpuidFeature.AVX2,
+        CpuidFeature.FMA, CpuidFeature.F16C,
+    ];
+
+    /// <summary>Whether it reads or writes memory through an operand: LEA, NOP and the prefetches only name an address.</summary>
+    internal static bool AccessesMemory(in Instruction instruction)
+    {
+        foreach (var used in new InstructionInfoFactory().GetInfo(instruction).GetUsedMemory())
+        {
+            // PUSH, POP and their kin use the stack without an operand that says so.
+            var isOperand = instruction.MemoryBase != Register.None || instruction.MemoryIndex != Register.None || used.Base != Register.RSP;
+            if (isOperand && used.Access != OpAccess.NoMemAccess)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// The registers whose values the code at <paramref name="ip"/> overwrites before it reads them, as far as straight
     /// line code shows it. A branch, a call or an undecodable byte ends the scan; what is not known dead is live.
     /// </summary>

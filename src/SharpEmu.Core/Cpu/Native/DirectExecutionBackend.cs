@@ -3687,7 +3687,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			}
 
 			if (_windowSites.Count != 0)
-				TranslateMaskedAccesses();
+				TranslateSteppedAccesses();
 			return counts;
 		}
 	}
@@ -3720,7 +3720,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				if (instruction.Code != Code.INVALID)
 				{
 					counts += PatchDecodedTlsInstruction(in instruction);
-					NoteMaskedAccess(in instruction);
+					NoteSteppedAccess(in instruction);
 				}
 			}
 		}
