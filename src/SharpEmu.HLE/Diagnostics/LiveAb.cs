@@ -422,6 +422,8 @@ public sealed class LiveAbController
         }
     }
 
+    private const string LateNote = " late=1 (committed after the settle time: the window is not valid)";
+
     private void BeginLocked(Window window, long now)
     {
         Log($"[LIVE-AB] begin proc={_process} w={window.Id} label={window.Label} round={window.Round} slot={window.Slot} " +
@@ -430,21 +432,27 @@ public sealed class LiveAbController
         LiveAb.MarkSink?.Invoke($"live-ab w={window.Id} label={window.Label} begin");
         foreach (var (live, value) in window.Values)
         {
-            RequestLocked(live, value, window.Id, now);
+            RequestLocked(live, value, window.Id, now, window.MeasureFrom);
         }
 
         _open.Add(window);
     }
 
-    private void RequestLocked(LiveSwitch live, int value, string window, long now)
+    private void RequestLocked(LiveSwitch live, int value, string window, long now, long measureFrom = long.MaxValue)
     {
         if (live.Owner == LiveOwner.Immediate)
         {
             var previous = live.Value;
             live.SetNow(value);
-            _acked.Add((window, live));
-            Log($"[LIVE-AB] ack proc={_process} w={window} set {live.Name}={live.Format(value)} ok=1 from={live.Format(previous)} " +
-                "frame=- lag_ms=0");
+            // A stalled poll begins a window after its settle time: part of what it measures ran under the previous value.
+            var late = now > measureFrom;
+            Log($"[LIVE-AB] ack proc={_process} w={window} set {live.Name}={live.Format(value)} ok={(late ? 0 : 1)} " +
+                $"from={live.Format(previous)} frame=- lag_ms=0" + (late ? LateNote : string.Empty));
+            if (!late)
+            {
+                _acked.Add((window, live));
+            }
+
             return;
         }
 
@@ -481,7 +489,7 @@ public sealed class LiveAbController
                 var late = _open.FirstOrDefault(entry => entry.Id == window) is { } open && now > open.MeasureFrom;
                 Log($"[LIVE-AB] ack proc={_process} w={window} set {live.Name}={live.Format(value)} ok={(late ? 0 : 1)} " +
                     $"from={live.Format(previous)} frame={_workerFrameCount} lag_ms={lag.ToString("F1", CultureInfo.InvariantCulture)}" +
-                    (late ? " late=1 (committed after the settle time: the window is not valid)" : string.Empty));
+                    (late ? LateNote : string.Empty));
                 if (late)
                 {
                     _acked.Remove((window, live));

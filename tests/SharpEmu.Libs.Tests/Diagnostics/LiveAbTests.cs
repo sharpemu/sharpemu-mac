@@ -321,4 +321,53 @@ public sealed class LiveAbTests
             File.Delete(path);
         }
     }
+
+    // The poll stalls from 3.5 s to 7 s: window 1 (4 s to 8 s, measured from 5 s) begins at 7 s, so two of its three seconds
+    // ran under window 0's value.
+    [Fact]
+    public void AnImmediateSwitchSetAfterTheSettleTimeMakesTheWindowInvalid()
+    {
+        var live = LiveSwitches.Delays[(int)DelaySite.Present];
+        var log = new StringWriter();
+        try
+        {
+            var controller = Controller("gpuhost", "0:4:1:delay.present=0|20", log);
+            for (var half = 0; half <= 16; half++)
+            {
+                _now = At(half / 2.0);
+                if (half is < 8 or >= 14)
+                {
+                    controller.Tick();
+                }
+
+                controller.OnWorkerFrame();
+            }
+
+            var windows = Lines(log, "window");
+            Assert.Contains(" acked=1", Assert.Single(windows, line => line.Contains(" w=0 ")));
+            Assert.Contains(" acked=0", Assert.Single(windows, line => line.Contains(" w=1 ")));
+            Assert.Contains(Lines(log, "ack"), line => line.Contains(" w=1 ") && line.Contains(" ok=0 ") && line.Contains(" late=1 "));
+        }
+        finally
+        {
+            live.SetNow(0);
+        }
+    }
+
+    [Theory]
+    [InlineData(null, 1)]
+    [InlineData("", 1)]
+    [InlineData("1", 1)]
+    [InlineData("ON", 1)]
+    [InlineData("0", 0)]
+    [InlineData(" off ", 0)]
+    public void AFlagIsOnUnlessTurnedOff(string? value, int expected) =>
+        Assert.Equal(expected, LiveSwitches.ParseFlagEnvironment("SHARPEMU_DIRECT_FINAL_RECORDS", value));
+
+    [Theory]
+    [InlineData("2")]
+    [InlineData("no")]
+    public void AFlagRefusesAValueItDoesNotKnow(string value) =>
+        Assert.Contains($"SHARPEMU_DIRECT_FINAL_RECORDS={value} is not 0 or 1",
+            Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseFlagEnvironment("SHARPEMU_DIRECT_FINAL_RECORDS", value)).Message);
 }

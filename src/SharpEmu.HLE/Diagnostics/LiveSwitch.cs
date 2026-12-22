@@ -307,9 +307,21 @@ public static class LiveSwitches
         ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
         ParseMicroseconds, static value => value.ToString(CultureInfo.InvariantCulture));
 
+    /// <summary>The start value of a switch that is on unless turned off: refused when neither.</summary>
+    internal static int ParseFlagEnvironment(string name, string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 1
+        : ParseFlag(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0 or 1.");
+
+    private static int? ParseFlag(string text) => text.ToLowerInvariant() switch
+    {
+        "0" or "off" => 0,
+        "1" or "on" => 1,
+        _ => null,
+    };
+
     private static LiveSwitch Flag(string name) => new(name, LiveOwner.Worker, "0|1",
-        Environment.GetEnvironmentVariable(name) != "0" ? 1 : 0,
-        static text => text switch { "0" => 0, "1" => 1, _ => null },
+        ParseFlagEnvironment(name, Environment.GetEnvironmentVariable(name)),
+        ParseFlag,
         static value => value != 0 ? "1" : "0");
 
     private static LiveSwitch Add(LiveSwitch entry)
