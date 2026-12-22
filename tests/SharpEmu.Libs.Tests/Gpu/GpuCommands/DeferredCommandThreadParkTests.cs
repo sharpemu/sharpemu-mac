@@ -15,8 +15,9 @@ public sealed class DeferredCommandThreadParkTests
     // timeout. It shows as two things in one round: a timeout that found work, and an item that ran long after Post had
     // returned. Either alone also comes from a descheduled thread under a loaded test run: a producer stopped inside Post,
     // between counting its item and the wake, gives the first (seen once in a full run beside three builds), a consumer
-    // that is not scheduled the second. Without the fence in ParkConsumer this lost wake-ups on an arm64 host; the rounds
-    // stop at a count or a time budget, whichever comes first, to keep the test short.
+    // that is not scheduled the second. Without the fence in ParkConsumer this lost wake-ups on an arm64 host. The rounds
+    // stop at a count or a time budget, whichever comes first, to keep the test short, but not before MinRounds: on a CI
+    // machine whose cores all run other tests a round takes about 8 ms, and the budget alone ended after 664 and 749 rounds.
     [Fact]
     public void TheConsumerParkNeverSleepsThroughAQueuedItem()
     {
@@ -24,9 +25,11 @@ public sealed class DeferredCommandThreadParkTests
         var queue = new CommandStreamQueue(host);
         using var wake = new AutoResetEvent(false);
         var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => wake.Set(), false);
+        const int MinRounds = 1_000;
         const int MaxRounds = 200_000;
         const int ParkMilliseconds = 250;
         var budget = 6 * Stopwatch.Frequency;
+        var limit = 60 * Stopwatch.Frequency;
         var ran = 0;
         var ranAt = 0L;
         var stop = 0;
@@ -48,7 +51,7 @@ public sealed class DeferredCommandThreadParkTests
         var begun = Stopwatch.GetTimestamp();
         try
         {
-            for (; rounds < MaxRounds && Stopwatch.GetTimestamp() - begun < budget; rounds++)
+            for (; rounds < MaxRounds && Stopwatch.GetTimestamp() - begun < (rounds < MinRounds ? limit : budget); rounds++)
             {
                 var started = Stopwatch.GetTimestamp();
                 producer.Post(() =>
@@ -87,7 +90,7 @@ public sealed class DeferredCommandThreadParkTests
         Assert.True(lost == 0,
             $"{lost} wake-ups lost over {rounds} rounds ({parks} parks, {timeoutsWithWork} timed out with an item queued, worst round trip {worstMs:F1} ms, slowest post {postMs:F1} ms, {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture})");
         Assert.True(parks > 0);
-        Assert.True(rounds > 1000, $"only {rounds} rounds ran");
+        Assert.True(rounds >= MinRounds, $"only {rounds} rounds ran");
     }
 
     [Fact]

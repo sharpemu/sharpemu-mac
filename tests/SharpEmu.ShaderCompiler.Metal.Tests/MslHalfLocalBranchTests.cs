@@ -184,6 +184,27 @@ public sealed class MslHalfLocalBranchTests
         { "dpp-quad-perm", IfProgram([], [0x7E0A02FA, 0xFF00B100], []), true },
         // The same DPP, then v_readlane_b32 s5, v5, 40: a lane of the other half.
         { "dpp-then-readlane", IfProgram([], [0x7E0A02FA, 0xFF00B100, 0xD7600005, 0x00015105], []), false },
+        // v_cndmask_b32 v5, v5, s4, s[2:3] reads one register of s4 and two of its mask.
+        { "beside-a-selected-value", IfProgram([], [0xBE850387, AddFiveToV5], [0xD5010005, 0x00080905]), true },
+        // v_cndmask_b32 v5, v5, s4, s[14:15]: the body writes s15.
+        { "inside-a-select-mask", IfProgram([], [0xBE8F0387, AddFiveToV5], [0xD5010005, 0x00380905]), false },
+        // v_mul_lo_u32 v5, v5, s4 has two sources; the third field's 0 is not a read of s0.
+        { "s0-in-an-absent-field", IfProgram([], [0xBE800387, AddFiveToV5], [0xD5690005, 0x00000905]), true },
+        // v_add3_u32 v5, v5, s4, s0 has three.
+        { "s0-as-the-third-source", IfProgram([], [0xBE800387, AddFiveToV5], [0xD76D0005, 0x00000905]), false },
+        // The body sets VCC to every lane, v_cos_f32 v6, v0 follows the join (it writes no VCC), then
+        // v_cndmask_b32 v5, v5, v0, vcc reads it.
+        { "vcc-across-a-cosine", IfProgram([], [0xBEEA04C1, AddFiveToV5], [0x7E0C6D00, 0x020A0105]), false },
+        // The body writes s5; s_cmpk_eq_i32 s5, 7 only compares it: s_cselect_b32 s6, 9, 0 and v5 = s6 differ.
+        { "s_cmpk-reads-its-destination", IfProgram([0xBE850380], [0xBE850387, AddFiveToV5], [0xB1850007, 0x85068089, 0x7E0A0206]), false },
+        // Inside a nested if over lanes 0..9, s_and_saveexec_b64 s[6:7], s[14:15] with every lane in
+        // s[14:15] leaves lanes 0..9 on, not the lanes of an EXEC pair nothing keeps up to date.
+        { "saveexec-of-a-plain-mask", IfProgram([0xBE8E04C1],
+            [0x7D88008A, 0xBE84246A, 0xBF880003, 0xBE86240E, AddFiveToV5, 0xBEFE0406, 0xBEFE0404], []), true },
+        // s_andn2_wrexec_b64 s[6:7], s[14:15] in the body turns on the lanes that were off: a half that skipped it would not.
+        { "wrexec-turns-lanes-on", IfProgram([0xBE8E04C1], [0xBE863A0E, AddFiveToV5], []), false },
+        // s_cmpk_eq_i32 s4, 3 in the body writes no s4, which the join reads.
+        { "s_cmpk-in-the-body", IfProgram([], [0xB1840003, AddFiveToV5], [0x4A0A0A04]), true },
     };
 
     [Theory]
@@ -212,6 +233,130 @@ public sealed class MslHalfLocalBranchTests
         var expected = Execute(fixture, guarded);
         Assert.Equal(expected, Execute(fixture, before));
         Assert.Equal(expected, Execute(fixture, half));
+    }
+
+    // The body narrows EXEC by plain data, so it writes the EXEC pair with no exchange, and the join counts that pair before
+    // it restores EXEC. The high half, with no lane in the body, must not go on with the pair the branch saw.
+    [Fact]
+    public void AnExecPairTheJoinReads_KeepsTheWholeWaveTest()
+    {
+        uint[] program =
+        [
+            0xD7650000, 0x000100C1,   // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0xD7660000, 0x000200C1,   // v_mbcnt_hi_u32_b32 v0, -1, v0
+            0x34080082,               // v_lshlrev_b32 v4, 2, v0
+            0x7E0A0280,               // v_mov_b32 v5, 0
+            0xBE8E03FF, 0x000000FF,   // s_mov_b32 s14, 0xff
+            0xBE8F0380,               // s_mov_b32 s15, 0
+            0x7D880094,               // v_cmp_gt_u32 vcc, 20, v0
+            0xBE82246A,               // s_and_saveexec_b64 s[2:3], vcc
+            0xBF880002,               // s_cbranch_execz join
+            0xBE86240E,               // s_and_saveexec_b64 s[6:7], s[14:15]
+            AddFiveToV5,
+            0xBE85107E,               // join: s_bcnt1_i32_b64 s5, exec
+            0xBEFE04C1,               // s_mov_b64 exec, -1
+            0x7E0A0205,               // v_mov_b32 v5, s5
+            0xE0701000, 0x80020504,   // buffer_store_dword v5, v4, s[8:11], 0 offen
+            0xBF810000,               // s_endpgm
+        ];
+        var fixture = new Gen5ComputeFixture("half-branch-exec-pair", program, 8, 64 * 4);
+        var shader = Compile(fixture, new Gen5MslCodegenOptions());
+        Assert.DoesNotContain(HalfLocalTest, shader.Source);
+        AssertStores(fixture, shader, _ => 8);
+    }
+
+    // After the join a linked call's test reads the caller's address pair s[20:21], which no operand of it names; the body
+    // writes s20, so the halves would take different ways out of that test.
+    [Fact]
+    public void ARegisterALinkedCallsTestReads_IsLiveAtTheJoin()
+    {
+        const uint nop = 0xBF800000;
+        var fixture = new Gen5ComputeFixture("half-branch-linked-call", IfProgram(
+            [0xBE940380, 0xBE950380, 0xBE960380, 0xBE970380], [0xBE940387, AddFiveToV5], [nop, 0x4A0A0A81]), 8, 64 * 4);
+        var program = Gen5ComputeFixtures.DecodeOrThrow(fixture);
+        var test = program.Instructions.Single(static instruction => instruction.Opcode == "SNop");
+        var linked = program with
+        {
+            Instructions = [.. program.Instructions.Select(instruction => instruction == test
+                ? instruction with { Opcode = "SCbranchCallMismatch", Control = new ShaderCallMatchControl(test.Pc + 8, 20, 22, 0, 0) }
+                : instruction)],
+        };
+        var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64, program: linked);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.DoesNotContain(HalfLocalTest, shader.Source);
+    }
+
+    // The branch into the second body exchanges once that body is refused, and then reads the EXEC pair the first body
+    // narrows: the first is refused a round later, and the third, which neither touches, stays half-local.
+    [Fact]
+    public void ARefusedBranch_CanRefuseTheOneBeforeIt()
+    {
+        uint[] program =
+        [
+            0xD7650000, 0x000100C1,   // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0xD7660000, 0x000200C1,   // v_mbcnt_hi_u32_b32 v0, -1, v0
+            0x34080082,               // v_lshlrev_b32 v4, 2, v0
+            0x7E0A0280,               // v_mov_b32 v5, 0
+            0x7D880094,               // v_cmp_gt_u32 vcc, 20, v0
+            0xBE82246A,               // s_and_saveexec_b64 s[2:3], vcc
+            0xBF880002,               // s_cbranch_execz +2
+            0x7DA8008A,               // v_cmpx_gt_u32 10, v0
+            AddFiveToV5,
+            0xBF880006,               // s_cbranch_execz +6
+            0xD4C40006, 0x00020088,   // v_cmp_gt_u32 s[6:7], 8, v0
+            0xBF068080,               // s_cmp_eq_u32 0, 0
+            0x858C8506,               // s_cselect_b64 s[12:13], s[6:7], 5
+            0xD5010005, 0x00311283,   // v_cndmask_b32 v5, 3, 9, s[12:13]
+            0xBEFE0402,               // s_mov_b64 exec, s[2:3]
+            0x7D880084,               // v_cmp_gt_u32 vcc, 4, v0
+            0xBE82246A,               // s_and_saveexec_b64 s[2:3], vcc
+            0xBF880001,               // s_cbranch_execz +1
+            AddFiveToV5,
+            0xBEFE0402,               // s_mov_b64 exec, s[2:3]
+            0xE0701000, 0x80020504,   // buffer_store_dword v5, v4, s[8:11], 0 offen
+            0xBF810000,               // s_endpgm
+        ];
+        var fixture = new Gen5ComputeFixture("half-branch-two-rounds", program, 8, 64 * 4);
+        var shader = Compile(fixture, new Gen5MslCodegenOptions());
+        Assert.Equal(1, Count(shader.Source, HalfLocalTest));
+        AssertStores(fixture, shader, static lane => lane < 4 ? lane + 5 : lane < 8 ? 9 : lane < 10 ? 3 : 0);
+    }
+
+    // Two ifs a half could skip alone, but the first body reads a lane mask as a pair (S_CSELECT_B64 with
+    // the constant 5 has no per-lane form), which exchanges it: only that if goes back to the whole wave.
+    [Fact]
+    public void ABodyThatExchanges_KeepsTheOtherBranchesHalfLocal()
+    {
+        var program = IfProgram([], [
+            0xD4C40006, 0x00020088,   // v_cmp_gt_u32 s[6:7], 8, v0
+            0xBF068080,               // s_cmp_eq_u32 0, 0
+            0x858C8506,               // s_cselect_b64 s[12:13], s[6:7], 5
+            0xD5010005, 0x00311283,   // v_cndmask_b32 v5, 3, 9, s[12:13]
+        ], [
+            0x7D88008A,               // v_cmp_gt_u32 vcc, 10, v0
+            0xBE82246A,               // s_and_saveexec_b64 s[2:3], vcc
+            0xBF880001,               // s_cbranch_execz +1
+            AddFiveToV5,
+            0xBEFE0402,               // s_mov_b64 exec, s[2:3]
+        ]);
+        var fixture = new Gen5ComputeFixture("half-branch-one-exchanges", program, 8, 64 * 4);
+        var half = Compile(fixture, new Gen5MslCodegenOptions());
+        Assert.Equal(1, Count(half.Source, HalfLocalTest));
+        AssertStores(fixture, half, static lane => lane < 10 ? lane + 5 : lane < 20 ? 3 : 0);
+    }
+
+    private static void AssertStores(Gen5ComputeFixture fixture, Gen5MslShader shader, Func<int, int> expected)
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            return;
+        }
+
+        Assert.True(MetalNative.IsAvailable, "A Metal device is required.");
+        var stored = Execute(fixture, shader);
+        Assert.Equal(
+            Enumerable.Range(0, 64).Select(expected),
+            Enumerable.Range(0, 64).Select(lane => BinaryPrimitives.ReadInt32LittleEndian(stored.AsSpan(lane * 4, 4))));
     }
 
     private static byte[] Execute(Gen5ComputeFixture fixture, Gen5MslShader shader)

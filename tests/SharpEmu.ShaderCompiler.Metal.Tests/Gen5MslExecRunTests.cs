@@ -67,6 +67,17 @@ public sealed class Gen5MslExecRunTests(ITestOutputHelper output)
         Assert.True(openRun < 0 || closeRun < compare, "the compare landed inside a run:\n" + source);
     }
 
+    // Nothing a run may hold emits a construct that is not lane-local, so the check is told to refuse.
+    [Fact]
+    public void ARefusedRunIsTranslatedAgainWithAGuardPerWrite()
+    {
+        var refusals = Gen5MslTranslator.ExecRunsRefused;
+        var source = Compile(new Gen5MslCodegenOptions { RefuseExecRuns = true }).Source;
+        Assert.Equal(Compile(new Gen5MslCodegenOptions { ExecRuns = false }).Source, source);
+        Assert.NotEqual(Compile(new Gen5MslCodegenOptions()).Source, source);
+        Assert.True(Gen5MslTranslator.ExecRunsRefused > refusals);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

@@ -191,7 +191,7 @@ public static partial class Gen5MslTranslator
                 MarkHeapElement(slot, index);
             }
 
-            var element = Temp("uint", $"{HeapLiteral((uint)slot * BindlessHeap.Capacity)} + {index}");
+            var element = Temp("uint", $"{HeapLiteral((uint)slot * Gen5MslArgumentLayout.HeapElementsPerArray)} + {index}");
             var elements = $"{ResourcesName}.{Gen5MslArgumentLayout.HeapElementsName}";
             _heapImageValid = Temp("bool", $"{elements}[{element}] != 0ul");
             _heapTextureTypes.Add(textureType);
@@ -206,7 +206,7 @@ public static partial class Gen5MslTranslator
             _usesHeapSamplers = true;
             var elements = $"{ResourcesName}.{Gen5MslArgumentLayout.HeapElementsName}";
             return Temp("sampler",
-                $"((device const {HeapSamplerStruct}*){elements})[{HeapLiteral((uint)slot * BindlessHeap.Capacity)} + {index}].state");
+                $"((device const {HeapSamplerStruct}*){elements})[{HeapLiteral((uint)slot * Gen5MslArgumentLayout.HeapElementsPerArray)} + {index}].state");
         }
 
         // The sampler of a call record's field (Gen5MslTranslator.ShaderCalls.cs): the element the host resolved for the
@@ -217,7 +217,7 @@ public static partial class Gen5MslTranslator
             _usesHeapSamplers = true;
             var elements = $"{ResourcesName}.{Gen5MslArgumentLayout.HeapElementsName}";
             return Temp("sampler",
-                $"((device const {HeapSamplerStruct}*){elements})[{HeapLiteral((uint)use.Slot * BindlessHeap.Capacity)} + {index}].state");
+                $"((device const {HeapSamplerStruct}*){elements})[{HeapLiteral((uint)use.Slot * Gen5MslArgumentLayout.HeapElementsPerArray)} + {index}].state");
         }
 
         // The float 2D-array class a 3D heap read takes for a record that holds a 2D texture.
