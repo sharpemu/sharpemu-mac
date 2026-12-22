@@ -188,6 +188,10 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_EXEC_RUNS=0 guards each write again.</summary>
     public bool ExecRuns { get; init; } = true;
 
+    /// <summary>Tests only: every EXEC run fails the check of its text. No instruction a run holds does, and what
+    /// follows a refusal has to work all the same.</summary>
+    internal bool RefuseExecRuns { get; init; }
+
     /// <summary>EXEC guard elision follows a saved full EXEC that the guest parks in a VGPR
     /// lane (V_WRITELANE_B32) and reloads (V_READLANE_B32) before restoring it, so the code
     /// after such an if counts as running with every lane set again

@@ -60,10 +60,15 @@ public sealed class Gen5ExactLaneObservationTests
             [Gen5Operand.Vector(address), Gen5Operand.Scalar(40)], [Gen5Operand.Vector(data)],
             new Gen5BufferMemoryControl(count, address, data, 40, 0, IndexEnabled: true, OffsetEnabled: false, Glc: false, Slc: false)));
 
-    private uint Dpp(uint destination, uint source, bool fetchInactive = false, bool boundControl = true, uint rows = 0xF) =>
+    private uint Dpp(uint destination, uint source, bool fetchInactive = false, bool boundControl = true, uint rows = 0xF, uint banks = 0xF) =>
         Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vop1, "VMovB32", [0u, 0u],
             [Gen5Operand.Vector(source)], [Gen5Operand.Vector(destination)],
-            new Gen5DppControl(RowRor1, fetchInactive, boundControl, 0, 0, 0xF, rows)));
+            new Gen5DppControl(RowRor1, fetchInactive, boundControl, 0, 0, banks, rows)));
+
+    private uint Dpp8(uint destination, uint source, bool fetchInactive) =>
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vop1, "VMovB32", [0u, 0u],
+            [Gen5Operand.Vector(source)], [Gen5Operand.Vector(destination)],
+            new Gen5Dpp8Control(7 | (6 << 3) | (5 << 6) | (4 << 9) | (3 << 12) | (2 << 15) | (1 << 18), fetchInactive)));
 
     // ---- Exact register sets ----
 
@@ -153,28 +158,58 @@ public sealed class Gen5ExactLaneObservationTests
 
     // A DPP operand without FI comes from a lane EXEC has on; with FI from any lane.
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    public void ADppOperand_IsReadFromRunningLanesOnly_WithoutFetchInactive(bool fetchInactive, bool free)
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public void ADppOperand_IsReadFromRunningLanesOnly_WithoutFetchInactive(bool dpp8, bool fetchInactive, bool free)
     {
         Narrow();
         var write = Write(6);
-        Dpp(7, 6, fetchInactive);
+        if (dpp8)
+        {
+            Dpp8(7, 6, fetchInactive);
+        }
+        else
+        {
+            Dpp(7, 6, fetchInactive);
+        }
 
         Assert.Equal(free, Unobserved(write, 6));
     }
 
     [Theory]
-    [InlineData(true, 0xFu, true)]
-    [InlineData(false, 0xFu, false)]   // a source that is off leaves the destination
-    [InlineData(true, 0x3u, false)]    // two rows leave it
-    public void ADppWrite_ReplacesItsDestination_WhenEveryLaneWrites(bool boundControl, uint rows, bool free)
+    [InlineData(true, 0xFu, 0xFu, true)]
+    [InlineData(false, 0xFu, 0xFu, false)]   // a source that is off leaves the destination
+    [InlineData(true, 0x3u, 0xFu, false)]    // two rows leave it
+    [InlineData(true, 0xFu, 0x7u, false)]    // a bank leaves it
+    public void ADppWrite_ReplacesItsDestination_WhenEveryLaneWrites(bool boundControl, uint rows, uint banks, bool free)
     {
         Save(20);
         Narrow();
         var write = Write(7);
         Restore(20);
-        Dpp(7, 6, boundControl: boundControl, rows: rows);
+        Dpp(7, 6, boundControl: boundControl, rows: rows, banks: banks);
+        Read(7);
+
+        Assert.Equal(free, Unobserved(write, 7));
+    }
+
+    // Under DPP too an accumulator reads its destination and a 16-bit operation keeps the other half.
+    [Theory]
+    [InlineData("VAddF32", true)]
+    [InlineData("VMacF32", false)]
+    [InlineData("VAddF16", false)]
+    public void ADppWriteOfPartOfItsDestination_DoesNotReplaceIt(string opcode, bool free)
+    {
+        Save(20);
+        Narrow();
+        var write = Write(7);
+        Restore(20);
+        Add(Vop2(0, opcode, 7, Gen5Operand.Vector(6), Gen5Operand.Vector(5)) with
+        {
+            Control = new Gen5DppControl(RowRor1, false, true, 0, 0, 0xF, 0xF),
+        });
         Read(7);
 
         Assert.Equal(free, Unobserved(write, 7));
@@ -280,6 +315,74 @@ public sealed class Gen5ExactLaneObservationTests
 
         Assert.Equal(free, Unobserved(write, 6));
         Assert.False(Unobserved(write, 6, exact: false));
+    }
+
+    // A constant may hold any lane, but 0 holds none.
+    [Theory]
+    [InlineData("SMovB64", 193u, false)]      // -1
+    [InlineData("SMovB64", 128u, true)]
+    [InlineData("SOrB64", 193u, false)]
+    [InlineData("SOrB64", 128u, true)]
+    [InlineData("SCselectB64", 193u, false)]
+    [InlineData("SCselectB64", 128u, true)]
+    public void AMaskMadeOfAConstant_MayWakeAnyLane_UnlessItIsZero(string opcode, uint constant, bool free)
+    {
+        Narrow();
+        Save(20);
+        var write = Write(6);
+        var value = new Gen5Operand(Gen5OperandKind.EncodedConstant, constant);
+        Add(opcode == "SMovB64" ? Sop1(0, opcode, 22, value) : Sop2(0, opcode, 22, Gen5Operand.Scalar(20), value));
+        Narrow(3);
+        Write(5);
+        Restore(22);
+        Read(6);
+
+        Assert.Equal(free, Unobserved(write, 6));
+    }
+
+    // EXEC covers the mask s[20:21] held before the instruction. One that also writes that pair, as a carry-out does,
+    // puts another mask there, and the rule says nothing about its lanes.
+    [Theory]
+    [InlineData(24u, true)]
+    [InlineData(20u, false)]
+    public void AWriteThatReplacesTheCoveredMask_StaysGuarded(uint carry, bool free)
+    {
+        Narrow();
+        Save(20);
+        var write = Add(Vop3(0, "VAddCoU32", 6, Operand(1), Gen5Operand.Vector(2)) with
+        {
+            Control = new Gen5Vop3Control(0, 0, 0, false, 0, ScalarDestination: carry),
+        });
+        Narrow(3);
+        Write(5);
+        Restore(20);
+        Read(6);
+
+        Assert.Equal(free, Unobserved(write, 6));
+    }
+
+    // A compare that names its destination leaves VCC as it was.
+    [Theory]
+    [InlineData(false, 24u, true)]
+    [InlineData(false, Vcc, false)]
+    [InlineData(true, 24u, true)]
+    [InlineData(true, Vcc, false)]
+    public void ACompareIntoANamedPair_BoundsThatPairOnly(bool sdwa, uint restored, bool free)
+    {
+        Narrow();
+        var write = Write(6);
+        Add(Vopc(0, "VCmpLeU32", Operand(3), 2) with
+        {
+            Control = sdwa
+                ? new Gen5SdwaControl(6, 0, 6, 6, false, false, 0, 0, 0, false, ScalarDestination: 24)
+                : new Gen5Vop3Control(0, 0, 0, false, 0, ScalarDestination: 24),
+        });
+        Narrow(3);
+        Write(5);
+        Restore(restored);
+        Read(6);
+
+        Assert.Equal(free, Unobserved(write, 6));
     }
 
     // A compare writes 0 for a lane EXEC has off, so its mask wakes only lanes that ran it; the nested rules did

@@ -363,7 +363,7 @@ public static partial class Gen5MslTranslator
         }
 
         private void CheckExecRun(int start) =>
-            ExecRunRefused |= !IsLaneLocalRun(_body.ToString(start, _body.Length - start));
+            ExecRunRefused |= _options.RefuseExecRuns || !IsLaneLocalRun(_body.ToString(start, _body.Length - start));
 
         // The unobserved writes rest on the registers an image or buffer instruction reads and replaces
         // (Gen5VectorObservationAnalysis.TryGetExactRegisters). A lowering that reads another one - the slice of an array

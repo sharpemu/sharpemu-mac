@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Text.RegularExpressions;
 using SharpEmu.ShaderCompiler.Ir;
+using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
 
 namespace SharpEmu.ShaderCompiler.Metal.Tests;
@@ -101,6 +102,40 @@ public sealed class MslExactLaneObservationTests
         Assert.Equal(laneLocal, Gen5MslTranslator.IsLaneLocalRun(text));
     }
 
+    // A 2D DIM names two coordinates, and a 3D T# behind it makes the lowering read a third register for the slice.
+    // v2 is written by lanes 0..3 alone, so the exact analysis would take its guard; the text gives the read away and
+    // the program is translated with the previous analysis. Behind a 2D T# nothing reads v2 and the guard goes.
+    [Theory]
+    [InlineData(Gen5ImageFixtures.ImageType3D, true)]
+    [InlineData(Gen5ImageFixtures.ImageType2D, false)]
+    public void ALoweringThatReadsAnUnnamedRegister_IsTranslatedWithThePreviousAnalysis(uint descriptorType, bool refused)
+    {
+        const uint exec = 126;
+        ShaderCompileRequest? request = null;
+        Assert.True(Gen5ImageFixtures.TryCompile("ImageStore", descriptorType, out _, out var error,
+            instructionDimension: Gen5ImageFixtures.Dim2D, inspect: (built, _) => request = built,
+            prologue:
+            [
+                new(0, Gen5ShaderEncoding.Sop1, "SMovB64", [0u], [Gen5Operand.Scalar(exec)], [Gen5Operand.Scalar(20)], null),
+                new(0, Gen5ShaderEncoding.Vopc, "VCmpxGtU32", [0u], [Gen5Operand.Source(132), Gen5Operand.Vector(0)], [], null),
+                new(0, Gen5ShaderEncoding.Vop1, "VMovB32", [0u], [Gen5Operand.Source(129)], [Gen5Operand.Vector(2)], null),
+                new(0, Gen5ShaderEncoding.Sop1, "SMovB64", [0u], [Gen5Operand.Scalar(20)], [Gen5Operand.Scalar(exec)], null),
+            ]), error);
+
+        var refusals = Gen5MslTranslator.ExactLanesRefused;
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request!, out var exact, out error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request!, out var before, out error,
+            new Gen5MslCodegenOptions { ExactLaneUnobservedWrites = false }), error);
+
+        Assert.True(IsGuarded(before.Source, "v2"), before.Source);
+        Assert.Equal(refused, exact.Source == before.Source);
+        Assert.Equal(refused, IsGuarded(exact.Source, "v2"));
+        if (refused)
+        {
+            Assert.True(Gen5MslTranslator.ExactLanesRefused > refusals);
+        }
+    }
+
     private static Gen5MslShader Compile(Gen5ComputeFixture fixture, Gen5MslCodegenOptions options)
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
@@ -113,7 +148,7 @@ public sealed class MslExactLaneObservationTests
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
         var bytes = Enumerable.Repeat((byte)0xCD, fixture.StoreBackingBytes).ToArray();
         Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, bytes,
-            new byte[Resources.PushData.ByteSize], shader.ArgumentLayout!, 64,
+            new byte[PushData.ByteSize], shader.ArgumentLayout!, 64,
             out var result, out var runError), runError);
         return result;
     }

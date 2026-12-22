@@ -493,16 +493,35 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
         return trace;
     }
 
+    // Each seed is a program of its own, so the seeds share out over the processors.
+    private static (int Checked, long Planned, long Baseline) OverSeeds(int first, int last, Func<int, (int Checked, long Planned, long Baseline)> check)
+    {
+        var gate = new object();
+        var total = (Checked: 0, Planned: 0L, Baseline: 0L);
+        Parallel.For(first, last + 1, () => (Checked: 0, Planned: 0L, Baseline: 0L),
+            (seed, _, sum) =>
+            {
+                var one = check(seed);
+                return (sum.Checked + one.Checked, sum.Planned + one.Planned, sum.Baseline + one.Baseline);
+            },
+            sum =>
+            {
+                lock (gate)
+                {
+                    total = (total.Checked + sum.Checked, total.Planned + sum.Planned, total.Baseline + sum.Baseline);
+                }
+            });
+        return total;
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void RandomProgramsNeverReadAClobberedValue(bool wave32)
     {
-        var checkedPrograms = 0;
-        var planned = 0L;
-        var baselinePlanned = 0L;
-        for (var seed = 1; seed <= 40000; seed++)
+        var (checkedPrograms, planned, baselinePlanned) = OverSeeds(1, 40000, seed =>
         {
+            var checkedPrograms = 0;
             var random = new Random(seed);
             var gen = new Gen(random);
             if (random.Next(3) != 0)
@@ -516,12 +535,11 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
                 trackWholeWave: true, nestedMasks: true);
             if (plan is null)
             {
-                continue;
+                return default;
             }
 
             var baseline = Gen5LaneObservationAnalysis.Analyze(Program(code), wave32, trackLaneSpills: true,
                 trackWholeWave: true, nestedMasks: false);
-            baselinePlanned += baseline?.WriteCount ?? 0;
             for (var input = 0; input < 6; input++)
             {
                 var reference = Run(gen.Ops, null, pcs, seed * 31 + input, wave32);
@@ -546,8 +564,8 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
                 checkedPrograms++;
             }
 
-            planned += plan.WriteCount;
-        }
+            return (checkedPrograms, plan.WriteCount, baseline?.WriteCount ?? 0);
+        });
 
         output.WriteLine($"wave32={wave32}: checked {checkedPrograms} program/input pairs, {planned} planned unobserved writes (nested off: {baselinePlanned})");
         Assert.True(checkedPrograms > 10000);
@@ -557,17 +575,15 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
     // The same for exactLanes: exact register sets, masks EXEC covers and masks followed through mask operations,
     // with the results of loads, samples and DPP operations unguarded too.
     [Theory]
-    [InlineData(false, 1)]
-    [InlineData(false, 20001)]
-    [InlineData(true, 1)]
-    [InlineData(true, 20001)]
-    public void RandomProgramsNeverReadAClobberedValue_WithExactLanes(bool wave32, int firstSeed)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RandomProgramsNeverReadAClobberedValue_WithExactLanes(bool wave32)
     {
-        var checkedPrograms = 0;
-        var planned = 0L;
-        var nestedPlanned = 0L;
-        for (var seed = firstSeed; seed < firstSeed + 20000; seed++)
+        var (checkedPrograms, planned, nestedPlanned) = OverSeeds(1, 40000, seed =>
         {
+            var checkedPrograms = 0;
+            var planned = 0L;
+            var nestedPlanned = 0L;
             var random = new Random(seed ^ 0x5EED0000);
             var gen = new Gen(random, exact: true);
             if (random.Next(3) != 0)
@@ -581,7 +597,7 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
                 trackWholeWave: true, nestedMasks: true, exactLanes: true);
             if (plan is null)
             {
-                continue;
+                return default;
             }
 
             var nested = Gen5LaneObservationAnalysis.Analyze(Program(code), wave32, trackLaneSpills: true,
@@ -621,10 +637,12 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
 
                 checkedPrograms++;
             }
-        }
+
+            return (checkedPrograms, planned, nestedPlanned);
+        });
 
         output.WriteLine($"wave32={wave32}: checked {checkedPrograms} program/input pairs, {planned} planned unobserved writes (nested rules: {nestedPlanned})");
-        Assert.True(checkedPrograms > 5000);
+        Assert.True(checkedPrograms > 10000);
         Assert.True(planned > nestedPlanned, "the fuzz must reach writes only the exact rules elide");
     }
 
