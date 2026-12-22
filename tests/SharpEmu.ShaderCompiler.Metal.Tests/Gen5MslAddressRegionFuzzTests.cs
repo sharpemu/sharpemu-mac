@@ -14,12 +14,24 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// loops, partial EXEC, and bases and offsets on every side of the mapped range. Each runs with the address regions and
 /// with the page-table walk at every load, and both have to store the same words and report the same faults.
 /// SHARPEMU_TEST_REGION_FUZZ=first:count runs other seeds, or more of them.
+/// Then one small program for each way a region could go wrong unseen (<see cref="Shape"/>), each with the wrong code
+/// beside it, which has to show. As everywhere in this project, nothing executes without SHARPEMU_TEST_REQUIRE_DEVICE=1.
 /// </summary>
 public sealed class Gen5MslAddressRegionFuzzTests(ITestOutputHelper output)
 {
-    private const int BoundBytes = 16384, OffsetA = 0, OffsetB = 0x100, BaseTable = 0x200, Results = 0x1000;
+    private const int BoundBytes = 16384, OffsetA = 0, OffsetB = 0x100, BaseTable = 0x200, Results = 0x400;
     private const uint FaultWords = 0x4000, BoundAddress = 0x200000;
     private const ulong PageBytes = 1ul << DeviceAddressPaging.PageBits, GuestBase = 0x4000_0000, GuestBytes = 4 * PageBytes;
+
+    private static bool Executes
+    {
+        get
+        {
+            if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1") return false;
+            Assert.True(MetalNative.IsAvailable, "The required execution gate needs a Metal device.");
+            return true;
+        }
+    }
 
     private static readonly ulong[] BaseChoices =
     [
@@ -212,7 +224,7 @@ public sealed class Gen5MslAddressRegionFuzzTests(ITestOutputHelper output)
         public bool TakesRegions => Region.Source.Contains("Gen5AddressRegion sharpemu_region", StringComparison.Ordinal);
     }
 
-    private static Case Build(int seed, int lanes, string mode)
+    private static Case Build(int seed, int lanes, string mode, uint[]? program = null, ulong[]? fixedBases = null, Func<int, uint>? offsets = null)
     {
         var options = mode switch
         {
@@ -220,18 +232,18 @@ public sealed class Gen5MslAddressRegionFuzzTests(ITestOutputHelper output)
             "plain" => new Gen5MslCodegenOptions { StructuredControlFlow = false, RegisterAllocation = false },
             _ => new Gen5MslCodegenOptions(),
         };
-        var words = Program(seed, lanes == 64, mode == "bvh");
+        var words = program ?? Program(seed, lanes == 64, mode == "bvh");
         var rng = new Random(seed * 7919);
-        var bases = Enumerable.Range(0, 16).Select(_ => rng.Next(3) == 0 ? GuestBase + (ulong)rng.Next(0, 0x800) * 4 : BaseChoices[rng.Next(BaseChoices.Length)]).ToArray();
-        ulong[] user = [bases[rng.Next(16)], bases[rng.Next(16)]];
+        var bases = fixedBases ?? Enumerable.Range(0, 16).Select(_ => rng.Next(3) == 0 ? GuestBase + (ulong)rng.Next(0, 0x800) * 4 : BaseChoices[rng.Next(BaseChoices.Length)]).ToArray();
+        ulong[] user = fixedBases is null ? [bases[rng.Next(16)], bases[rng.Next(16)]] : [bases[0], bases[1]];
         var bound = new byte[BoundBytes];
         for (var lane = 0; lane < 64; lane++)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(bound.AsSpan(OffsetA + (lane * 4)), Offset(rng));
+            BinaryPrimitives.WriteUInt32LittleEndian(bound.AsSpan(OffsetA + (lane * 4)), offsets?.Invoke(lane) ?? Offset(rng));
             BinaryPrimitives.WriteUInt32LittleEndian(bound.AsSpan(OffsetB + (lane * 4)), Offset(rng));
         }
 
-        for (var i = 0; i < 16; i++) BinaryPrimitives.WriteUInt64LittleEndian(bound.AsSpan(BaseTable + (i * 8)), bases[i]);
+        for (var i = 0; i < bases.Length; i++) BinaryPrimitives.WriteUInt64LittleEndian(bound.AsSpan(BaseTable + (i * 8)), bases[i]);
         var userData = new uint[16];
         for (var i = 0; i < 4; i++) userData[4 + i] = (uint)(user[i / 2] >> ((i & 1) * 32));
         userData[8] = BoundAddress;
@@ -282,14 +294,14 @@ public sealed class Gen5MslAddressRegionFuzzTests(ITestOutputHelper output)
         var first = 1;
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REGION_FUZZ")?.Split(':') is { Length: 2 } range)
             (first, count) = (int.Parse(range[0]), int.Parse(range[1]));
-        var taken = 0;
+        var (taken, executes) = (0, Executes);
         var differences = new List<string>();
         for (var seed = first; seed < first + count; seed++)
         {
             var it = Build(seed, lanes, mode);
             if (!it.TakesRegions) continue;
             taken++;
-            if (Difference(it, it.Region.Source) is { } what) differences.Add($"seed {seed}: {what} differ, flag {it.Flag}");
+            if (executes && Difference(it, it.Region.Source) is { } what) differences.Add($"seed {seed}: {what} differ, flag {it.Flag}");
         }
 
         output.WriteLine($"{mode} wave{lanes}: {taken} of {count} programs take the regions, {differences.Count} differ");
@@ -303,6 +315,7 @@ public sealed class Gen5MslAddressRegionFuzzTests(ITestOutputHelper output)
     [InlineData(64)]
     public void AMissedUpdateShows(int lanes)
     {
+        if (!Executes) return;
         var caught = 0;
         for (var seed = 1; seed <= 24 && caught == 0; seed++)
         {
@@ -335,7 +348,129 @@ public sealed class Gen5MslAddressRegionFuzzTests(ITestOutputHelper output)
             : Gen5ComputeFixtures.RequestOrThrow(program, stage);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions()), error);
         Assert.Contains("Gen5AddressRegion sharpemu_region4 = sharpemu_address_region", shader!.Source);
+        if (!Executes) return;
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out error), error);
         MetalNative.ReleaseCollisionLibrary(library);
+    }
+
+    public enum Shape
+    {
+        HalfReload,             // a scalar load of the high half alone
+        ReloadAtTheEndOfABlock, // the base's write is the last instruction before a branch target
+        BothBasesAtOnce,        // one scalar load writes two bases
+        EightDwords,            // a scalar load of s[0:7], both bases in its second half
+        PageBehindTheRange,     // a base in the unmapped page right behind the range
+        LastDwordOfTheRange,    // loads that take the walk and end at the last mapped dword
+        NegativeOffset,         // loads below the base, which keep the walk
+        MaskMove,               // wave64: s_mov_b64 of the base between its loads, code only after the program is emitted
+        MaskMoveInALoop,        // the same at the end of a loop, read at its next trip
+        ScratchMask,            // the same into a base that is loaded again before its next read
+    }
+
+    private static uint[] Program(Shape shape, int lanes)
+    {
+        List<uint> w = lanes == 64 ? [0xBEFE03C1, 0xBEFF03C1] : [0xBEFE03C1];
+        w.AddRange([0xBE940380, 0x34040082, 0xE0301000 | OffsetA, 0x80020102, 0xBF8C3F70]); // s20 = 0, v2 = v0 << 2, v1 = offset
+        for (var i = 0u; i < 16; i++) w.AddRange([0x7E0002FFu | ((10 + i) << 17), i * 12]);
+        switch (shape)
+        {
+            case Shape.HalfReload: Loads(4, 10); Reload(8, 5, 2, half: 1); Loads(4, 14); break;
+            case Shape.ReloadAtTheEndOfABlock:
+                Loads(4, 10);
+                w.AddRange([0xBF068080, 0xBF840002]); // s_cmp_eq_u32 0, 0; s_cbranch_scc0 past the reload
+                Reload(9, 4, 1);
+                Loads(4, 14);
+                break;
+            case Shape.BothBasesAtOnce: Loads(4, 10); Loads(6, 14); Reload(10, 4, 2); Loads(4, 18); Loads(6, 22); break;
+            case Shape.EightDwords: Loads(4, 10); Loads(6, 14); Reload(11, 0, 1); Loads(4, 18); Loads(6, 22); break;
+            case Shape.PageBehindTheRange: Reload(9, 4, 5); Loads(4, 10); break;
+            case Shape.LastDwordOfTheRange: Loads(4, 10); break;
+            case Shape.NegativeOffset: Loads(4, 10); Loads(4, 14, -16); break;
+            case Shape.MaskMove: Reload(9, 12, 1); Loads(4, 10); w.Add(0xBE84040C); Loads(4, 14); break; // s_mov_b64 s[4:5], s[12:13]
+            case Shape.ScratchMask: Reload(9, 12, 1); Loads(4, 10); w.Add(0xBE84040C); Reload(9, 4, 3); Loads(4, 14); break;
+            case Shape.MaskMoveInALoop:
+                Reload(9, 12, 1);
+                var top = w.Count;
+                Loads(4, 10);
+                w.AddRange([0xBE84040C, 0x80148114, 0xBF0A8214]); // the move; s_add_u32 s20, s20, 1; s_cmp_lt_u32 s20, 2
+                w.Add(0xBF850000u | (ushort)(top - w.Count - 1)); // s_cbranch_scc1 top
+                break;
+        }
+
+        w.Add(0x34060086); // v3 = v0 << 6
+        for (var first = 0u; first < 16; first += 4) w.AddRange([0xE0781000u | (Results + (first * 4)), 0x80020003u | ((10 + first) << 8)]);
+        w.Add(0xBF810000);
+        return [.. w];
+
+        // Four global_load_dword v[first + i], s[pair:pair+1], v1 at offset + 4 * i.
+        void Loads(uint pair, uint first, int offset = 0)
+        {
+            for (var i = 0; i < 4; i++) w.AddRange([0xDC308000u | ((uint)(offset + (i * 4)) & 0xFFF), ((first + (uint)i) << 24) | (pair << 16) | 1u]);
+        }
+
+        // s_buffer_load_dword / x2 / x4 / x8 (8 to 11) into s[destination...] from the base table.
+        void Reload(uint opcode, uint destination, uint index, uint half = 0) =>
+            w.AddRange([0xF4000000u | (opcode << 18) | (destination << 6) | 4u, 0xFA000000u | (BaseTable + (index * 8) + (half * 4))]);
+    }
+
+    private static readonly Regex Refresh = new(@"\n\s+sharpemu_region\d = sharpemu_address_region\([^\n]*", RegexOptions.Compiled);
+
+    // The same program with one thing wrong. Every one of these reads other words or reports other faults.
+    private static List<string> Wrong(Shape shape, string source)
+    {
+        List<string> wrong = shape switch
+        {
+            Shape.PageBehindTheRange => [source.Replace("page - range.first_page < page_count", "page - range.first_page <= page_count", StringComparison.Ordinal)],
+            Shape.LastDwordOfTheRange => [Regex.Replace(source, @"(= sharpemu_load_outside_region\(.*), 1u\);", "$1, 4u);")],
+            Shape.HalfReload or Shape.ReloadAtTheEndOfABlock or Shape.BothBasesAtOnce or Shape.EightDwords =>
+                [.. Refresh.Matches(source).Select(match => source.Remove(match.Index, match.Length))],
+            _ => [],
+        };
+        if (shape == Shape.BothBasesAtOnce)
+        {
+            // Each base's region at entry under the other's name.
+            wrong.Add(Regex.Replace(source, @"Gen5AddressRegion sharpemu_region([46]) =", match => $"Gen5AddressRegion sharpemu_region{(match.Groups[1].Value == "4" ? 6 : 4)} ="));
+        }
+
+        return wrong;
+    }
+
+    [Theory]
+    [InlineData(Shape.HalfReload, 32, 1)]
+    [InlineData(Shape.HalfReload, 64, 1)]
+    [InlineData(Shape.ReloadAtTheEndOfABlock, 32, 1)]
+    [InlineData(Shape.ReloadAtTheEndOfABlock, 64, 1)]
+    [InlineData(Shape.BothBasesAtOnce, 32, 3)]
+    [InlineData(Shape.BothBasesAtOnce, 64, 3)]
+    [InlineData(Shape.EightDwords, 32, 2)]
+    [InlineData(Shape.EightDwords, 64, 2)]
+    [InlineData(Shape.PageBehindTheRange, 32, 1)]
+    [InlineData(Shape.LastDwordOfTheRange, 32, 1)]
+    [InlineData(Shape.NegativeOffset, 32, 0)]
+    [InlineData(Shape.MaskMove, 64, 0)]
+    [InlineData(Shape.MaskMoveInALoop, 64, 0)]
+    [InlineData(Shape.ScratchMask, 64, 0)]
+    public void ARegionThatWouldGoWrongShows(Shape shape, int lanes, int wrongPrograms)
+    {
+        const ulong end = GuestBase + GuestBytes;
+        ulong[] bases =
+        [
+            shape == Shape.LastDwordOfTheRange ? GuestBase + 0x42 : GuestBase + 0x40, GuestBase + 0x1040, 0x1_4000_0040, GuestBase + 0x2080,
+            GuestBase + 0x3000, end + 0x20, GuestBase + 0x80, GuestBase + 0x500,
+        ];
+        var it = Build(1, lanes, "structured", Program(shape, lanes), bases,
+            lane => shape == Shape.LastDwordOfTheRange ? (uint)GuestBytes - 0x50 : (uint)lane * 64);
+        var source = it.Region.Source;
+        // A base an instruction computes keeps the walk, in a wave64 program too, where the write is not in the text yet.
+        Assert.Equal(shape is not (Shape.MaskMove or Shape.MaskMoveInALoop), it.TakesRegions);
+        if (shape == Shape.NegativeOffset) Assert.Equal(4, Regex.Count(source, @"= sharpemu_load_outside_region\("));
+        if (shape == Shape.ScratchMask) Assert.Equal(1, Regex.Count(source, @"\n\s+sharpemu_region4 = Gen5AddressRegion\{ nullptr, 0u \};"));
+        var wrong = Wrong(shape, source);
+        Assert.Equal(wrongPrograms, wrong.Count);
+        Assert.DoesNotContain(source, wrong);
+        if (!Executes) return;
+
+        Assert.Null(Difference(it, source));
+        Assert.All(wrong, program => Assert.NotNull(Difference(it, program)));
     }
 }

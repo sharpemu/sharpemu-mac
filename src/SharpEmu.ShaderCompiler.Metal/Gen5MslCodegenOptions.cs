@@ -374,7 +374,8 @@ public sealed record Gen5MslCodegenOptions(
     /// <summary>A program that reads through one scalar base address many times (GLOBAL_LOAD_DWORDxN with SADDR), and
     /// loads that base from memory or gets it as user data, walks the page table once, where the base is written, and
     /// indexes the host range behind it at each load after one compare (Gen5MslTranslator.AddressRegions.cs). A load
-    /// outside the range takes the walk in an out-of-line call; words, fault feedback and lookup counts are the same.
+    /// outside the range takes the walk in an out-of-line call; words and faults are the same. A range that reports its
+    /// lookups may report more of them.
     /// SHARPEMU_MSL_ADDRESS_REGIONS=0 walks the table for every load again.</summary>
     public bool AddressRegions { get; init; } = true;
 

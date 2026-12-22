@@ -12,12 +12,14 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // data and then reads through it many times. Every such load walked the page table for its own lane's address, although
 // all of them lie in the one range the base names. Here the walk runs once, where the base is written, and leaves a region
 // (address_region_prelude.msl): the host pointer of the base and the bytes mapped behind it. A load inside the region is
-// one compare and an indexed load; any other takes the walk as before, in one out-of-line call, so the words read, the
-// faults reported and the lookups the host counts are the same.
+// one compare and an indexed load; any other takes the walk as before, in one out-of-line call, so the words read and the
+// faults reported are the same. A range that reports its lookups to the host (page_count bits 62 and 63) is reported as
+// before, but its bit 63 count may be higher: the out-of-line call looks up every dword.
 //
-// The region always belongs to the value the pair holds: after every instruction whose emitted code writes either half
-// (RefreshAddressRegions looks at the code, not at the decoder's destinations) it is worked out again, or emptied where no
-// load reads the new value, and an empty region sends a load to the walk.
+// The region always belongs to the value the pair holds: after every instruction that writes either half it is worked out
+// again, or emptied where no load reads the new value, and an empty region sends a load to the walk. RefreshAddressRegions
+// takes the writes from the emitted code and from the decoder: the code has writes the decoder does not list, and a wave64
+// mask write is still a marker there, which turns into code after the program is emitted.
 //
 // SHARPEMU_MSL_ADDRESS_REGIONS=0 (Gen5MslCodegenOptions.AddressRegions) walks the table at every load again.
 public static partial class Gen5MslTranslator
@@ -152,8 +154,8 @@ public static partial class Gen5MslTranslator
                 : EmptyAddressRegion;
         }
 
-        /// <summary>Brings every region up to date with the code emitted since <paramref name="start"/> for the program's
-        /// instruction <paramref name="index"/>.</summary>
+        /// <summary>Brings every region up to date with the program's instruction <paramref name="index"/>, whose code
+        /// starts at <paramref name="start"/>.</summary>
         private void RefreshAddressRegions(int start, int index)
         {
             if (!UsesAddressRegions || start >= _body.Length)
@@ -162,9 +164,10 @@ public static partial class Gen5MslTranslator
             }
 
             var text = _body.ToString(start, _body.Length - start);
+            var decoded = Gen5ScalarUseAnalysis.Writes(_request.Program.Instructions[index]);
             foreach (var register in AddressRegions.Bases)
             {
-                if (WritesScalar(text, register) || WritesScalar(text, register + 1))
+                if ((decoded & Gen5ScalarUseAnalysis.Pair(register)) != 0 || WritesScalar(text, register) || WritesScalar(text, register + 1))
                 {
                     Line($"{AddressRegionName(register)} = {AddressRegionOf(register, AddressRegions.LiveAfter[index])};");
                 }
