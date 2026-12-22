@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
@@ -107,8 +108,10 @@ public sealed unsafe class GuestAddressWindowTests : IDisposable
         Assert.True(views.SplitHole(outside, size));
         Assert.True(views.TryMapView(backing!, outside, 0, size, HostPageProtection.ReadWrite, out _));
 
-        // In the window, and across its end: both name the same backing bytes as the view outside.
-        foreach (var address in new[] { 0x22_0000_0000UL, End - size / 2 })
+        // In the window, and across its end: both name the same backing bytes as the view outside. What is above the
+        // end is free in the emulator's own process, an x64 one; in an arm64 one anything may be there.
+        ulong[] addresses = RuntimeInformation.ProcessArchitecture == Architecture.X64 ? [0x22_0000_0000UL, End - size / 2] : [0x22_0000_0000UL];
+        foreach (var address in addresses)
         {
             Assert.Equal(address, views.ReserveHole(address, size));
             // Exact or nothing: a second reservation there fails and leaves the first.
@@ -142,7 +145,7 @@ public sealed unsafe class GuestAddressWindowTests : IDisposable
         Assert.True(views.FreeHole(outside, size));
     }
 
-    [Fact]
+    [NativeX64Fact] // what is above the window is free only in an x64 process
     public void AReservationAcrossTheEndIsAllOrNothing()
     {
         if (!OperatingSystem.IsMacOS()) return;

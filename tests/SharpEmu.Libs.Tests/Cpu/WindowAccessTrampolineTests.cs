@@ -98,6 +98,124 @@ public sealed class WindowAccessTrampolineTests
     }
 
     [Fact]
+    public void WhateverRegistersAnInstructionNamesAndWhicheverAreFreeItFindsItsOperandsAndLeavesTheRest()
+    {
+        // A title's `mov [rcx+rdx], ah` could not be encoded: only R15 was free, and AH has no encoding beside it.
+        var random = new System.Random(20261222);
+        Code[] codes =
+        [
+            Code.Mov_rm8_r8, Code.Mov_r8_rm8, Code.Add_rm8_r8, Code.Xchg_rm8_r8, Code.Cmpxchg_rm8_r8, Code.Mov_rm16_r16, Code.Cmp_r16_rm16, Code.Mov_rm32_r32,
+            Code.Mov_r32_rm32, Code.Mov_rm64_r64, Code.Mov_r64_rm64, Code.Adc_r64_rm64, Code.Xadd_rm64_r64, Code.Xchg_rm64_r64, Code.Cmpxchg_rm64_r64,
+            Code.Movzx_r32_rm8, Code.Movsxd_r64_rm32, Code.Cmovb_r64_rm64, Code.Bsf_r64_rm64, Code.Imul_r64_rm64, Code.Mov_rm32_imm32, Code.Mul_rm64, Code.Div_rm64,
+            Code.Inc_rm8, Code.Shl_rm64_CL, Code.Cmpxchg16b_m128, Code.Push_rm64, Code.Pop_rm64, Code.Call_rm64, Code.Jmp_rm64, Code.Movups_xmm_xmmm128,
+            Code.Movups_xmmm128_xmm, Code.Cvttsd2si_r64_xmmm64, Code.Pextrd_rm32_xmm_imm8, Code.VEX_Vmovdqu_ymmm256_ymm, Code.VEX_Vaddps_ymm_ymm_ymmm256,
+            Code.VEX_Vmaskmovps_m256_ymm_ymm, Code.VEX_Shlx_r64_rm64_r64, Code.VEX_Andn_r64_r64_rm64, Code.VEX_Mulx_r64_r64_rm64, Code.VEX_Vgatherdps_ymm_vm32y_ymm, Code.VEX_Vpgatherqq_xmm_vm64x_xmm,
+            Code.VEX_Vgatherqps_xmm_vm64y_xmm, Code.Stosb_m8_AL, Code.Stosq_m64_RAX, Code.Lodsb_AL_m8, Code.Lodsd_EAX_m32, Code.Lodsq_RAX_m64, Code.Movsb_m8_m8, Code.Movsq_m64_m64,
+            Code.Scasb_AL_m8, Code.Cmpsb_m8_m8, Code.Maskmovdqu_rDI_xmm_xmm,
+        ];
+        var checkedForms = new Dictionary<Code, int>();
+        var problems = new Dictionary<Code, string>();
+        for (var round = 0; round < 40_000; round++)
+        {
+            var code = codes[round % codes.Length];
+            if (RandomInstruction(code, random) is not { } guest)
+            {
+                continue;
+            }
+
+            var dead = (round / codes.Length % 4) switch { 0 => (ushort)0, 1 => ushort.MaxValue, 2 => (ushort)(1 << random.Next(16)), _ => (ushort)random.Next(0x10000) };
+            dead &= 0xFFEF; // never RSP
+            var label = $"{guest} with 0x{dead:X4} free";
+            var problem = !WindowAccessTrampoline.TryBuild(in guest, Table, dead, out var body, out var refusal) ? $"refused: {refusal}"
+                : WindowAccessTrampolineChecker.Check(in guest, body, Table, dead)
+                    ?? (BlockEncoder.TryEncode(64, new InstructionBlock(new StreamCodeWriter(new MemoryStream()), body.Code, Site + 0x100_0000), out var error, out _) ? null : error);
+            checkedForms[code] = checkedForms.GetValueOrDefault(code) + 1;
+            if (problem is not null && problems.Count < 20)
+            {
+                problems.TryAdd(code, $"{label}: {problem}");
+            }
+        }
+
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems.Values));
+        Assert.All(codes, code => Assert.True(checkedForms.GetValueOrDefault(code) > 50, $"{code}: {checkedForms.GetValueOrDefault(code)}"));
+    }
+
+    // An instruction of that form with random registers and a random address, as the decoder gives it; null where they exclude each other.
+    private static Instruction? RandomInstruction(Code code, System.Random random)
+    {
+        var instruction = new Instruction { Code = code };
+        var info = code.ToOpCode();
+        for (var operand = 0; operand < info.OpCount; operand++)
+        {
+            var kind = info.GetOpKind(operand).ToString();
+            if (kind.StartsWith("imm", StringComparison.Ordinal))
+            {
+                instruction.SetOpKind(operand, code == Code.Mov_rm32_imm32 ? OpKind.Immediate32 : OpKind.Immediate8);
+                instruction.SetImmediate(operand, 5);
+            }
+            else if (kind.Contains("mem", StringComparison.Ordinal) && !kind.StartsWith("seg_", StringComparison.Ordinal) && !kind.StartsWith("es_", StringComparison.Ordinal))
+            {
+                instruction.SetOpKind(operand, OpKind.Memory);
+                var vectorIndex = kind.Contains("vsib", StringComparison.Ordinal);
+                instruction.MemoryBase = Register.RAX + random.Next(16);
+                instruction.MemoryIndex = vectorIndex ? (kind.Contains("y", StringComparison.Ordinal) ? Register.YMM0 : Register.XMM0) + random.Next(16)
+                    : random.Next(2) == 0 ? Register.None : Register.RAX + random.Next(16);
+                instruction.MemoryIndexScale = instruction.MemoryIndex == Register.None ? 1 : 1 << random.Next(4);
+                var displacement = random.Next(3) switch { 0 => 0L, 1 => random.Next(-128, 128), _ => random.Next(-0x10_0000, 0x10_0000) };
+                instruction.MemoryDisplacement64 = unchecked((ulong)displacement);
+                instruction.MemoryDisplSize = displacement == 0 ? 0 : displacement is >= -128 and < 128 ? 1 : 8;
+                if (instruction.MemoryIndex == Register.RSP) return null;
+            }
+            else
+            {
+                var register = kind.StartsWith("r8", StringComparison.Ordinal) ? Register.AL + random.Next(20)
+                    : kind.StartsWith("r16", StringComparison.Ordinal) ? Register.AX + random.Next(16)
+                    : kind.StartsWith("r32", StringComparison.Ordinal) ? Register.EAX + random.Next(16)
+                    : kind.StartsWith("r64", StringComparison.Ordinal) ? Register.RAX + random.Next(16)
+                    : kind.StartsWith("xmm", StringComparison.Ordinal) ? Register.XMM0 + random.Next(code.ToString().StartsWith("VEX", StringComparison.Ordinal) ? 16 : 8)
+                    : kind.StartsWith("ymm", StringComparison.Ordinal) ? Register.YMM0 + random.Next(16)
+                    : kind == "cl" ? Register.CL
+                    : Register.None;
+                if (register is Register.ESP or Register.SP or Register.SPL) return null;
+                if (register == Register.None) continue; // a string instruction's own, encoded by hand below
+                instruction.SetOpKind(operand, OpKind.Register);
+                instruction.SetOpRegister(operand, register);
+            }
+        }
+
+        using var stream = new MemoryStream();
+        var encoder = Encoder.Create(64, new StreamCodeWriter(stream));
+        var known = info.Mnemonic is Mnemonic.Stosb or Mnemonic.Stosq or Mnemonic.Lodsb or Mnemonic.Lodsd or Mnemonic.Lodsq or Mnemonic.Movsb or Mnemonic.Movsq or Mnemonic.Scasb or Mnemonic.Cmpsb;
+        byte[] bytes;
+        if (known)
+        {
+            byte[] opcode = info.Mnemonic switch
+            {
+                Mnemonic.Stosb => [0xAA], Mnemonic.Stosq => [0x48, 0xAB], Mnemonic.Lodsb => [0xAC], Mnemonic.Lodsd => [0xAD], Mnemonic.Lodsq => [0x48, 0xAD],
+                Mnemonic.Movsb => [0xA4], Mnemonic.Movsq => [0x48, 0xA5], Mnemonic.Scasb => [0xAE], _ => [0xA6],
+            };
+            bytes = random.Next(2) == 0 ? opcode : [0xF3, .. opcode];
+        }
+        else if (code == Code.Maskmovdqu_rDI_xmm_xmm)
+        {
+            bytes = [0x66, 0x0F, 0xF7, (byte)(0xC0 | random.Next(64))];
+        }
+        else if (!encoder.TryEncode(instruction, Site, out _, out _))
+        {
+            return null; // AH beside R8, for one
+        }
+        else
+        {
+            bytes = stream.ToArray();
+        }
+
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes), Site);
+        decoder.Decode(out var decoded);
+        // A gather whose destination, index and mask are not three registers raises #UD.
+        return decoded.IsInvalid || decoded.Code != code ? null : decoded;
+    }
+
+    [Fact]
     public void RegistersTheGuestNoLongerNeedsAreUsedWithoutSavingThem()
     {
         // mov rax, [rbx]: RAX is the instruction's own to overwrite, and RCX is known dead behind it.

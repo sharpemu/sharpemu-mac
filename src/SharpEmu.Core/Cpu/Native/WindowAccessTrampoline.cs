@@ -47,7 +47,7 @@ internal static class WindowAccessTrampoline
         /// <summary>For string instructions: the index in <see cref="Code"/> of the first lookup.</summary>
         public int RestartIndex { get; set; } = -1;
 
-        /// <summary>For string instructions: the index in <see cref="Code"/> of the instruction itself.</summary>
+        /// <summary>The index in <see cref="Code"/> of the guest's instruction itself; of the last part where it takes several.</summary>
         public int AccessIndex { get; set; } = -1;
 
         public List<TranslatedPointer> Pointers { get; } = [];
@@ -287,7 +287,7 @@ internal static class WindowAccessTrampoline
     private static int DisplacementSize(long displacement) =>
         displacement == 0 ? 0 : displacement is >= sbyte.MinValue and <= sbyte.MaxValue ? 1 : 8;
 
-    // Registers that need no REX prefix first: an access of AH, BH, CH or DH cannot have one.
+    // Registers that need no REX prefix first. An access of AH, BH, CH or DH cannot have one: it gets no others.
     private static readonly Register[] ScratchOrder =
     [
         Register.RCX, Register.RDX, Register.RAX, Register.RSI, Register.RDI, Register.RBX, Register.RBP, Register.R8,
@@ -330,6 +330,7 @@ internal static class WindowAccessTrampoline
         private readonly ushort _reads;
         private readonly ushort _writes;
         private readonly ushort _free;
+        private readonly bool _withoutRex;
         private readonly List<Register> _saved = [];
         private ushort _taken;
         private int _frame;
@@ -345,6 +346,11 @@ internal static class WindowAccessTrampoline
             var dead = instruction.FlowControl == FlowControl.Next ? deadRegisters : (ushort)0;
             // A register the instruction itself overwrites is free until it does.
             _free = (ushort)((dead | _writes) & ~_reads & ~Bit(Register.RSP));
+            for (var operand = 0; operand < instruction.OpCount; operand++)
+            {
+                _withoutRex |= instruction.GetOpKind(operand) == OpKind.Register &&
+                    instruction.GetOpRegister(operand) is Register.AH or Register.BH or Register.CH or Register.DH;
+            }
         }
 
         private void Emit(Instruction instruction) => _body.Code.Add(instruction);
@@ -357,7 +363,7 @@ internal static class WindowAccessTrampoline
                 foreach (var candidate in ScratchOrder)
                 {
                     var bit = Bit(candidate);
-                    if ((_taken & bit) != 0 || (_reads & bit) != 0 || ((_free & bit) != 0) != free)
+                    if ((_taken & bit) != 0 || (_reads & bit) != 0 || ((_free & bit) != 0) != free || (_withoutRex && candidate >= Register.R8))
                     {
                         continue;
                     }
@@ -496,34 +502,46 @@ internal static class WindowAccessTrampoline
             _ => code,
         };
 
+        private bool IsStackOperand(int operand) =>
+            _instruction.GetOpKind(operand) == OpKind.Register && _instruction.GetOpRegister(operand) == Register.RSP;
+
         public void Access()
         {
             var first = Take();
             var second = Take();
-            var stackOperand = -1;
+            var namesStack = false;
             for (var operand = 0; operand < _instruction.OpCount; operand++)
             {
-                if (_instruction.GetOpKind(operand) == OpKind.Register && _instruction.GetOpRegister(operand) == Register.RSP)
-                {
-                    stackOperand = operand;
-                }
+                namesStack |= IsStackOperand(operand);
             }
 
-            if (stackOperand < 0)
+            if (!namesStack)
             {
                 Enter();
-                Emit(At(Translate(first, second)));
+                var plain = At(Translate(first, second));
+                _body.AccessIndex = _body.Code.Count;
+                Emit(plain);
                 Leave();
                 Return();
                 return;
             }
 
-            // A context switch storing or loading RSP: it goes through a register that holds the guest's value.
+            // A context switch storing or loading RSP: it goes through a register that holds the guest's value, and not
+            // through one the instruction has another result for.
+            _taken |= _writes;
             var stack = Take();
             Enter(valueSlots: 1);
             Emit(Instruction.Create(Code.Lea_r64_m, stack, Stack(_frame)));
             var access = At(Translate(first, second));
-            access.SetOpRegister(stackOperand, stack);
+            for (var operand = 0; operand < _instruction.OpCount; operand++)
+            {
+                if (IsStackOperand(operand))
+                {
+                    access.SetOpRegister(operand, stack);
+                }
+            }
+
+            _body.AccessIndex = _body.Code.Count;
             Emit(access);
             Emit(Instruction.Create(Code.Mov_rm64_r64, Stack(ValueSlot), stack));
             RestoreSaved();
@@ -536,7 +554,9 @@ internal static class WindowAccessTrampoline
             var first = Take();
             var second = Take();
             Enter(valueSlots: 1);
-            Emit(Instruction.Create(Code.Mov_r64_rm64, first, Translate(first, second)));
+            var source = Translate(first, second);
+            _body.AccessIndex = _body.Code.Count;
+            Emit(Instruction.Create(Code.Mov_r64_rm64, first, source));
             Emit(Instruction.Create(Code.Mov_rm64_r64, Stack(_frame - 8), first));
             Leave(-8);
             Return();
@@ -550,7 +570,9 @@ internal static class WindowAccessTrampoline
             Enter(valueSlots: 1);
             Emit(Instruction.Create(Code.Mov_r64_rm64, value, Stack(_frame)));
             // POP computes an address from RSP after it has moved it.
-            Emit(Instruction.Create(Code.Mov_rm64_r64, Translate(first, second, extra: 8), value));
+            var target = Translate(first, second, extra: 8);
+            _body.AccessIndex = _body.Code.Count;
+            Emit(Instruction.Create(Code.Mov_rm64_r64, target, value));
             Leave(8);
             Return();
         }
@@ -560,7 +582,9 @@ internal static class WindowAccessTrampoline
             var first = Take();
             var second = Take();
             Enter(valueSlots: 1);
-            Emit(Instruction.Create(Code.Mov_r64_rm64, first, Translate(first, second)));
+            var source = Translate(first, second);
+            _body.AccessIndex = _body.Code.Count;
+            Emit(Instruction.Create(Code.Mov_r64_rm64, first, source));
             // The callee's frame starts at the return address; what is below it was the caller's red zone, which
             // no caller keeps across a call.
             Emit(Instruction.Create(Code.Mov_rm64_r64, Stack(_frame - 16), first));
@@ -575,7 +599,9 @@ internal static class WindowAccessTrampoline
             var first = Take();
             var second = Take();
             Enter(valueSlots: 1);
-            Emit(Instruction.Create(Code.Mov_r64_rm64, first, Translate(first, second)));
+            var source = Translate(first, second);
+            _body.AccessIndex = _body.Code.Count;
+            Emit(Instruction.Create(Code.Mov_r64_rm64, first, source));
             // The red zone may be live across a jump, so the target goes below it and RET steps back over both.
             Emit(Instruction.Create(Code.Mov_rm64_r64, Stack(ValueSlot), first));
             Leave(-(RedZone + 8));
@@ -623,12 +649,14 @@ internal static class WindowAccessTrampoline
                 Emit(Instruction.Create(Code.VEX_Vextracti128_xmmm128_ymm_imm8, upperMask, Wide(mask), 1));
                 Emit(GatherAt(form.Wide, upper, scratch[0], upperMask));
                 ElementAddresses(form, upperHalf: false, address, constant, scratch);
+                _body.AccessIndex = _body.Code.Count;
                 Emit(GatherAt(form.Wide, Narrow(destination), scratch[0], Narrow(mask)));
                 Emit(Instruction.Create(Code.VEX_Vinserti128_ymm_ymm_xmmm128_imm8, Wide(destination), Wide(destination), upper, 1));
             }
             else
             {
                 ElementAddresses(form, upperHalf: false, address, constant, scratch);
+                _body.AccessIndex = _body.Code.Count;
                 Emit(form.Elements == 4 ? GatherAt(form.Wide, destination, scratch[0], mask) : GatherAt(form.Narrow, destination, Narrow(scratch[0]), mask));
             }
 
