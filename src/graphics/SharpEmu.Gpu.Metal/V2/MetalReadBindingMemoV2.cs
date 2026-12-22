@@ -76,7 +76,7 @@ internal sealed class MetalReadBindingMemoV2
 
     // One per miss, the first check that failed (they add up to Misses).
     public long MissEmpty, MissOtherKey, MissAlias, MissWindowRetired, MissWindowBuffer, MissTrap;
-    public long MissImagePages, MissImageSet, MissImageGpuModified;
+    public long MissImagePages, MissImageSet, MissImageGpuModified, MissStencilPlane;
     public long RefusedTrace, RefusedUnmapped, RefusedWindow, RefusedFill, RefusedLabel, RefusedStaged;
 
     // What hits did: re-checked a moved trap or image-set version for the range, took the window lock to pin and
@@ -86,7 +86,7 @@ internal sealed class MetalReadBindingMemoV2
 
     // Chains whose answer was not kept: an image flushed, not a window, the window left the partition while the
     // chain ran, a range of 4 GiB or more, more than two images over the range.
-    public long StoreSkipFlushed, StoreSkipNotInPlace, StoreSkipRetiredAfter, StoreSkipLarge, StoreSkipImageMany;
+    public long StoreSkipFlushed, StoreSkipNotInPlace, StoreSkipRetiredAfter, StoreSkipLarge, StoreSkipImageMany, StoreSkipStencilPlane;
 
     private static byte FlagsOf(bool compute) => (byte)(FlagValid | (compute ? FlagCompute : 0));
 
@@ -212,19 +212,19 @@ internal sealed class MetalReadBindingMemoV2
         var text = $"ranges=1 hits={Hits} misses={Misses} stores={Stores} verified={Verified} evictions={Evictions} released={Released} " +
             $"miss_by=(empty={MissEmpty},other_key={MissOtherKey},alias={MissAlias},window_retired={MissWindowRetired}," +
             $"window_buffer={MissWindowBuffer},trap={MissTrap},image_pages={MissImagePages},image_set={MissImageSet}," +
-            $"image_gpu_modified={MissImageGpuModified}) " +
+            $"image_gpu_modified={MissImageGpuModified},stencil_plane={MissStencilPlane}) " +
             $"refused_by=(trace={RefusedTrace},unmapped={RefusedUnmapped},window={RefusedWindow},fill={RefusedFill}," +
             $"label={RefusedLabel},staged={RefusedStaged}) " +
             $"revalidated=(trap={RevalidatedTrap},image_set={RevalidatedImageSet}) window_touches={WindowTouches} " +
             $"hits_new_cb={HitsNewCommandBuffer} hits_with_pending={HitsWithPending} " +
             $"store_skip=(flushed={StoreSkipFlushed},image_many={StoreSkipImageMany},not_in_place={StoreSkipNotInPlace}," +
-            $"retired_after={StoreSkipRetiredAfter},large={StoreSkipLarge})";
+            $"retired_after={StoreSkipRetiredAfter},large={StoreSkipLarge},stencil_plane={StoreSkipStencilPlane})";
         Hits = Misses = Stores = Verified = Evictions = Released = 0;
         MissEmpty = MissOtherKey = MissAlias = MissWindowRetired = MissWindowBuffer = MissTrap = 0;
-        MissImagePages = MissImageSet = MissImageGpuModified = 0;
+        MissImagePages = MissImageSet = MissImageGpuModified = MissStencilPlane = 0;
         RefusedTrace = RefusedUnmapped = RefusedWindow = RefusedFill = RefusedLabel = RefusedStaged = 0;
         RevalidatedTrap = RevalidatedImageSet = WindowTouches = HitsNewCommandBuffer = HitsWithPending = 0;
-        StoreSkipFlushed = StoreSkipNotInPlace = StoreSkipRetiredAfter = StoreSkipLarge = StoreSkipImageMany = 0;
+        StoreSkipFlushed = StoreSkipNotInPlace = StoreSkipRetiredAfter = StoreSkipLarge = StoreSkipImageMany = StoreSkipStencilPlane = 0;
         return text;
     }
 }
