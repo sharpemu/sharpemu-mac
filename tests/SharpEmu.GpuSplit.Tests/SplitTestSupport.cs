@@ -436,6 +436,19 @@ internal sealed class RecordingBackend : IGuestGpuBackend
 
     public (long Draws, double DrawMs, long Pipelines, long ShaderCompilations) ReadAndResetPerfCounters() => (11, 2.5, 3, 4);
 
+    // Holds a stall report as a hung GPU thread with a lock would, until set.
+    public ManualResetEventSlim StallReportRelease { get; } = new(true);
+
+    public volatile bool StallReportAsked;
+
+    public bool ReportStall()
+    {
+        StallReportAsked = true;
+        StallReportRelease.Wait();
+        Calls.Enqueue("report-stall");
+        return true;
+    }
+
     public void RequestClose() => Calls.Enqueue("close");
 }
 

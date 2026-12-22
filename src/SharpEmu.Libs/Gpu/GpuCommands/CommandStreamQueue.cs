@@ -730,6 +730,10 @@ public sealed class CommandStreamQueue
         }
     }
 
+    // Told of every slice that walked packets, and by the command thread of what the worker ran for them
+    // (DeferredCommandThread); tests give a queue one of its own.
+    internal SharpEmu.HLE.GuestGpuProgress Progress { get; init; } = SharpEmu.HLE.GuestGpuProgress.Shared;
+
     // SHARPEMU_TRACE_BOUNDARY_WAITS=1 (diagnostic): a frame boundary wait that lasts past 5 s says, every 5 s, which
     // ticket it waits for, how far the worker has retired them and what heads the queues.
     internal static readonly bool TraceBoundaryWaits = Environment.GetEnvironmentVariable("SHARPEMU_TRACE_BOUNDARY_WAITS") == "1";
@@ -2006,6 +2010,11 @@ public sealed class CommandStreamQueue
 
             _processing = false;
             PulseWaitersLocked();
+        }
+
+        if (result is SliceResult.Progressed or SliceResult.Completed)
+        {
+            Progress.Advance();
         }
 
         if (submission!.QueueId == TraceQueueId)

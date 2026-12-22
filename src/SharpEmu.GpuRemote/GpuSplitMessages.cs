@@ -158,6 +158,9 @@ public enum GpuSplitQuery : uint
 
     /// <summary>A = 1 when the device builds mesh pipelines.</summary>
     MeshPipelines = 3,
+
+    /// <summary>B writes what its command stream, worker and compiles are doing to the log; A = 1 when it did.</summary>
+    StallReport = 4,
 }
 
 /// <summary>The texts B asks A for (<see cref="GpuRemoteReverseOpcode.QueryString"/>).</summary>

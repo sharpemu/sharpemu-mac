@@ -142,6 +142,28 @@ public sealed class GuestFramePacerTests
         Assert.True(int.Parse(gpuHeld.Groups[1].Value) >= 30, report);
     }
 
+    // ASTRO BOT's first frame held the clock for twenty seconds and every report after the one the hold began in said
+    // holds:0,held_ms:0: the held time was only counted when the hold ended.
+    [Fact]
+    public void AHoldThatHasNotEndedIsInEveryReport()
+    {
+        using var pacer = new GuestFramePacer(() => true, minGuestFps: 50);
+        WaitFor(() => pacer.Holding);
+        Assert.True(pacer.Holding);
+        _ = GuestFramePacer.TakeReport();
+        for (var report = 0; report < 2; report++)
+        {
+            Thread.Sleep(60);
+            pacer.Poll();
+            var text = GuestFramePacer.TakeReport();
+            var held = System.Text.RegularExpressions.Regex.Match(text, @",held_ms:(\d+)");
+            Assert.True(held.Success, text);
+            Assert.True(int.Parse(held.Groups[1].Value) >= 50, text);
+        }
+
+        Assert.True(pacer.Holding);
+    }
+
     private static readonly Func<TickTimeline, bool> GpuWorkOutstanding = PresenterUnderTest.PresenterType
         .GetMethod("GpuWorkOutstanding", BindingFlags.NonPublic | BindingFlags.Static)!.CreateDelegate<Func<TickTimeline, bool>>();
 

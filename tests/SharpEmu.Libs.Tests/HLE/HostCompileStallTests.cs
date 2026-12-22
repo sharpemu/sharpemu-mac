@@ -47,6 +47,40 @@ public sealed class HostCompileStallTests
         Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
     }
 
+    // The guest stall watchdog counts a compile as the GPU side working (GuestGpuProgress), whether or not it holds sleeps.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWaitForACompileCountsAsGpuProgress(bool enabled)
+    {
+        var progress = new GuestGpuProgress();
+        var stall = new HostCompileStall(LongSleep, Grace, enabled, progress: progress);
+        using (stall.Begin())
+        {
+            Assert.Equal(1, progress.Sample().Compiles);
+        }
+
+        Assert.Equal(0, progress.Sample().Compiles);
+        Assert.NotEqual(0, progress.Sample().LastWork);
+    }
+
+    // A thread that waits for the GPU worker holds sleeps as a compile does, but says nothing about the worker, which may
+    // be stuck: counted as progress it would keep the watchdog from ever ending a hung run.
+    [Fact]
+    public void AWaitForTheWorkerHoldsSleepsAndIsNoProgress()
+    {
+        var progress = new GuestGpuProgress();
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, progress: progress);
+        var wait = stall.BeginWorkerWait();
+        var (sleeper, _) = StartSleeper(stall);
+
+        Assert.True(SpinWait.SpinUntil(() => stall.IsHolding, Patience));
+        Assert.Equal(default, progress.Sample() with { SampledAt = 0 });
+        wait.Dispose();
+        Assert.Equal(default, progress.Sample() with { SampledAt = 0 });
+        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
+    }
+
     [Fact]
     public void ALongSleepReturnsOnlyAfterTheStallAndItsGrace()
     {

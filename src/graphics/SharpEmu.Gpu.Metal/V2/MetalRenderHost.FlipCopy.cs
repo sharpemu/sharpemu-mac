@@ -310,7 +310,7 @@ internal sealed partial class MetalRenderHost
             }
 
             // The frame waits for the worker as it waits for a compile (MetalRenderHost.CommandThread.cs RunTagged).
-            using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
+            using var stall = SharpEmu.HLE.HostCompileStall.Shared.BeginWorkerWait();
             while (_capturedFlipSequence < target)
             {
                 _commandThread!.ThrowIfFailed();

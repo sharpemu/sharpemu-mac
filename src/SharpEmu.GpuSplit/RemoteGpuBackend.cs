@@ -264,6 +264,10 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
             ? (response.A, response.D, response.B, response.C)
             : (0, 0, 0, 0);
 
+    // The GPU process writes its own lines (it shares this one's console). It answers on a thread of its own, so an answer
+    // that does not come within the seconds a report may take says its threads hang on a lock the answer needs.
+    public bool ReportStall() => _session.AskStallReport();
+
     public void RequestClose()
     {
         if (Interlocked.Exchange(ref _closeSent, 1) == 0)

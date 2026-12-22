@@ -123,6 +123,13 @@ public interface IGuestGpuBackend
 
     (long Draws, double DrawMs, long Pipelines, long ShaderCompilations) ReadAndResetPerfCounters();
 
+    /// <summary>
+    /// The guest stall watchdog is about to end the run: writes what the backend's command stream, worker and compiles are
+    /// doing to the log. False when they could not be asked. It is called off the guest's and the backend's own threads,
+    /// and may block when one of them hangs with a lock held, so the caller must not wait for it without a limit.
+    /// </summary>
+    bool ReportStall() => true;
+
     /// <summary>Asks a running presenter to close its window.</summary>
     void RequestClose();
 }

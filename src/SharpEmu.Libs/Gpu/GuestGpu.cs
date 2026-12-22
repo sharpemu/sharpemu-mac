@@ -98,6 +98,9 @@ public static class GuestGpu
         }
     }
 
+    /// <summary>The backend if something already asked for it, else null: for diagnostics, which must not create one.</summary>
+    public static IGuestGpuBackend? Existing => Volatile.Read(ref _instance);
+
     /// <summary>The backend this application was composed with.</summary>
     public static string HostBackendName
     {

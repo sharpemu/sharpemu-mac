@@ -47,6 +47,12 @@ namespace SharpEmu.GpuSplit;
 /// with a sequence word around each write, odd while it writes; A retries a read that saw it
 /// change. The timestamps are Stopwatch timestamps, which both processes read from one clock.</para>
 ///
+/// <para><b>GPU progress.</b> What A's stall watchdog asks of B (<see cref="GuestGpuProgress"/>): when B's command stream
+/// or worker last finished a piece of work, and the shader compiles they wait for. One writer, a thread of B's that
+/// samples it every <see cref="SplitGpuHost.ProgressPublishMilliseconds"/>, so the threads that do the work never write
+/// here. The sample's own time comes with it: a compile counts up to there, so a B that is stopped or dead, which leaves
+/// its last state behind, does not compile for ever in A's eyes.</para>
+///
 /// <para><b>AGC display buffers.</b> A publishes, under its video-out lock, what every AGC display wait asks
 /// (<see cref="Libs.VideoOut.AgcBufferStateTable"/> at <see cref="AgcBufferStateOffset"/>): B's command stream polls
 /// the wait, and a round trip per poll is what this avoids. A changes it before the call that changed it returns, so
@@ -55,7 +61,8 @@ namespace SharpEmu.GpuSplit;
 /// <para>Layout: the counter at 0 (<see cref="SharedCounter.BlockSize"/> bytes), the pending
 /// summary's live word at <see cref="PendingLiveOffset"/>, the compile-stall state at
 /// <see cref="CompileStallOffset"/> (sequence, waits in progress, joined start, last end: four
-/// 64-bit words), the interest summary at
+/// 64-bit words), the GPU progress at <see cref="GpuProgressOffset"/> (last work, compiles running,
+/// compiling since, sampled at: four 64-bit words), the interest summary at
 /// <see cref="SummaryOffset"/> and the pending summary at <see cref="PendingOffset"/>,
 /// <see cref="SummaryWords"/> words each (64 MiB of address space in the region apiece, touched only
 /// where watches and GPU-written images are).</para>
@@ -65,6 +72,7 @@ public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStal
     public const int PageShift = 12;
     public const int PendingLiveOffset = SharedCounter.BlockSize;
     public const int CompileStallOffset = 256;
+    public const int GpuProgressOffset = 384;
     public const int AgcBufferStateOffset = 512;
     private const int MaxCompileStallReadSpins = 10_000;
     public const int SummaryOffset = 4096;
@@ -78,6 +86,7 @@ public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStal
     private readonly ulong* _pending;
     private readonly long* _pendingLive;
     private readonly long* _compileStall;
+    private readonly long* _gpuProgress;
 
     public SplitSharedState(GpuRemoteChannel channel)
     {
@@ -93,6 +102,7 @@ public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStal
         _pending = (ulong*)(channel.Application + PendingOffset);
         _pendingLive = (long*)(channel.Application + PendingLiveOffset);
         _compileStall = (long*)(channel.Application + CompileStallOffset);
+        _gpuProgress = (long*)(channel.Application + GpuProgressOffset);
         AgcBuffers = new Libs.VideoOut.AgcBufferStateTable(channel.Application + AgcBufferStateOffset);
     }
 
@@ -167,6 +177,28 @@ public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStal
 
             spinner.SpinOnce(sleep1Threshold: -1);
         }
+    }
+
+    /// <summary>
+    /// B: how its command stream and worker get on (one writer, the publisher thread). <see cref="ReadGpuProgress"/> reads
+    /// in the opposite order, so a reader that finds a compile over also finds the work dated at its end, and the sample's
+    /// time is never newer than what it vouches for.
+    /// </summary>
+    public void PublishGpuProgress(in GuestGpuProgressState state)
+    {
+        Volatile.Write(ref _gpuProgress[0], state.LastWork);
+        Volatile.Write(ref _gpuProgress[2], state.CompilingSince);
+        Volatile.Write(ref _gpuProgress[1], state.Compiles);
+        Volatile.Write(ref _gpuProgress[3], state.SampledAt);
+    }
+
+    /// <summary>A: what B last published (<see cref="GuestGpuProgress.Remote"/>); nothing done and nothing compiling before that.</summary>
+    public GuestGpuProgressState ReadGpuProgress()
+    {
+        var sampledAt = Volatile.Read(ref _gpuProgress[3]);
+        var compiles = Volatile.Read(ref _gpuProgress[1]);
+        var compilingSince = Volatile.Read(ref _gpuProgress[2]);
+        return new GuestGpuProgressState(sampledAt, Volatile.Read(ref _gpuProgress[0]), compiles, compiles == 0 ? 0 : compilingSince);
     }
 
     private static bool AnyPage(ulong* bitmap, ulong address, ulong size)

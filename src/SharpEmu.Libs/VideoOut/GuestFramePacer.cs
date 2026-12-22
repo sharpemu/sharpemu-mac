@@ -23,6 +23,8 @@ public sealed class GuestFramePacer : IDisposable
         Environment.GetEnvironmentVariable("SHARPEMU_MIN_GUEST_FPS") == "0" ? 0 : 4;
 
     public static long Holds;
+    // Counted while a hold lasts, not when it ends: a hold that never ended showed as holds:0,held_ms:0 in every report
+    // after the first (ASTRO BOT's first frame, twenty seconds of it).
     public static long HeldTicks;
     // Held time in which only the GPU was producing (the stream blocked on a label).
     public static long GpuHeldTicks;
@@ -33,7 +35,6 @@ public sealed class GuestFramePacer : IDisposable
     private readonly object _gate = new();
     private readonly Thread _thread;
     private long _lastFlip;
-    private long _heldSince;
     private long _lastPoll;
     private bool _held;
     private bool _gpuOnly;
@@ -76,14 +77,13 @@ public sealed class GuestFramePacer : IDisposable
             if (_stopping) return;
             var now = Stopwatch.GetTimestamp();
             if (_held && _gpuOnly) Interlocked.Add(ref GpuHeldTicks, now - _lastPoll);
-            _lastPoll = now;
+            CountHeld(now);
             var producing = _producing();
             _gpuOnly = !producing && _gpuProducing?.Invoke() == true;
             producing |= _gpuOnly;
             if (!_held && producing && now - _lastFlip > _budget)
             {
                 _held = true;
-                _heldSince = now;
                 Interlocked.Increment(ref Holds);
                 GuestClockHold.Pause();
             }
@@ -103,11 +103,18 @@ public sealed class GuestFramePacer : IDisposable
         }
     }
 
+    // The hold's time since the last poll (or the poll that began it).
+    private void CountHeld(long now)
+    {
+        if (_held) Interlocked.Add(ref HeldTicks, now - _lastPoll);
+        _lastPoll = now;
+    }
+
     private void Release()
     {
         if (!_held) return;
+        CountHeld(Stopwatch.GetTimestamp());
         _held = false;
-        Interlocked.Add(ref HeldTicks, Stopwatch.GetTimestamp() - _heldSince);
         GuestClockHold.Resume();
     }
 

@@ -52,6 +52,28 @@ public sealed class MetalCompileSchedulerTests
         Assert.True(prewarm.Wait(Released));
     }
 
+    // A dispatch suspended on its pipeline waits in no scope of its own: the compile itself tells the guest's stall
+    // watchdog that the GPU side works. The prewarm's count only while it
+    // holds the game, which its gate tells (MetalShaderPrewarmGateTests).
+    [Fact]
+    public void ARuntimeCompileIsGpuProgressAndAPrewarmCompileIsNot()
+    {
+        var progress = new SharpEmu.HLE.GuestGpuProgress();
+        var scheduler = new MetalCompileScheduler(4, TimeSpan.Zero, Forever, progress: progress);
+        using (scheduler.EnterPrewarm(static () => false))
+        {
+            Assert.Equal(default, progress.Sample() with { SampledAt = 0 });
+        }
+
+        using (scheduler.Runtime())
+        {
+            Assert.Equal(1, progress.Sample().Compiles);
+        }
+
+        Assert.Equal(0, progress.Sample().Compiles);
+        Assert.NotEqual(0, progress.Sample().LastWork);
+    }
+
     // The worker's misses come in bursts: the gap between two of them must not let the
     // prewarm refill the driver.
     [Fact]
