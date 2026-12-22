@@ -306,6 +306,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		var stubAllocationSize = 256u;
 		if (code.Count > stubAllocationSize)
 		{
+			ReportOversizedStub(nid, code.Count, stubAllocationSize);
 			return false;
 		}
 

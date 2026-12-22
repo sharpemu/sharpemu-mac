@@ -42,6 +42,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		var code = AsInstalled(emitted);
 		if (code.Count > GuestStubAllocationSize)
 		{
+			ReportOversizedStub(nid, code.Count, GuestStubAllocationSize);
 			return false;
 		}
 
@@ -105,6 +106,18 @@ public sealed unsafe partial class DirectExecutionBackend
 		}
 
 		return null;
+	}
+
+	private int _oversizedStubs;
+
+	/// <summary>Stubs that were built and then left out because they do not fit into their allocation.</summary>
+	internal int OversizedStubCount => Volatile.Read(ref _oversizedStubs);
+
+	private void ReportOversizedStub(string nid, int size, nuint room)
+	{
+		Interlocked.Increment(ref _oversizedStubs);
+		Console.Error.WriteLine(
+			$"[LOADER][ERROR] The native stub of import {nid} takes {size} bytes and has room for {room}: it is left out, and every call goes through the emulator.");
 	}
 
 	// Where guest addresses can be ones the host blocks, a stub's accesses are rewritten like the guest's own.
