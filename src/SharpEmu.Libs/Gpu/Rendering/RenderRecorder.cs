@@ -852,13 +852,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         issuedRun = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawResourcePreparation);
         var submitId = record.SubmitId;
-        ref readonly var draw = ref record.Draw;
+        var draw = record.Draw;
         var context = record.Context;
         var vertexInput = state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
         var meshInput = state.Programs.MeshInput;
         var topology = record.Topology;
-        ref readonly var emission = ref record.Emission;
+        var emission = record.Emission;
         ref readonly var indexSource = ref record.Index;
         if (emission.IndirectArgumentsAddress != 0 &&
             FragmentWritesMayCover(
@@ -870,6 +870,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             // GPU-driven draws whose fragment stages store (a material or tile pass) would
             // otherwise end one pass per draw.
             ReleaseFragmentWrites();
+        }
+
+        if (emission.IndirectArgumentsAddress != 0 && emission.Indexed && meshInput is null)
+        {
+            TakeFinalRecord(record, ref draw, ref emission);
         }
 
         // The draw samples or loads an image a deferred fragment store of the open pass wrote.
@@ -1359,6 +1364,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             if (meshInput is null && indirectMesh is null && imageSnapshot == 0)
             {
                 SealReplay(record, in state, vertexInput, pixelInput);
+                ArmRepeat(record, in state, vertexInput, pixelInput, in draw, in emission);
             }
         }
 
@@ -1746,6 +1752,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _drawTableReplays.Increment();
         }
 
+        ArmRepeat(record, in state, vertexInput, pixelInput, in draw, in emission);
         return true;
     }
 

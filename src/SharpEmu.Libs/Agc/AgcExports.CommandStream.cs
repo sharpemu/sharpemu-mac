@@ -452,6 +452,10 @@ public static partial class AgcExports
                 }
                 else
                 {
+                    owner._sinkRecords++;
+                    // Read before Record, which returns the record to its pool. A hull kernel writes the tessellation rings.
+                    owner._sinkStores |= record.WritesMemory || record.WritesGuestMemory ||
+                        record.WriteStages != Gpu.Abstractions.GpuPipelineStage.None || record.TessellationHull is not null;
                     owner._recorder!.Record(record);
                 }
             }
@@ -460,6 +464,7 @@ public static partial class AgcExports
             {
                 if (!owner.Producing)
                 {
+                    owner._sinkRecords++;
                     owner._recorder!.Record(record);
                     return;
                 }
@@ -521,6 +526,17 @@ public static partial class AgcExports
                     return;
                 case PendingDraw draw:
                 {
+                    RepeatVerification? repeatVerification = null;
+                    _followsRepeatable = false;
+                    if (DrawRepeat.Mode != DrawRepeat.RepeatMode.Off && _recorder is not null &&
+                        TryRepeatPendingDraw(draw, out repeatVerification))
+                    {
+                        return;
+                    }
+
+                    var recordsBefore = _sinkRecords;
+                    _sinkStores = false;
+                    var armsBefore = _recorder?.RepeatArms ?? 0;
                     using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DeferredDrawTranslation);
                     var executing = _executing;
                     _executing = draw.State;
@@ -531,6 +547,7 @@ public static partial class AgcExports
                     }
 
                     var arguments = EnterArgumentWindow(draw.Arguments);
+                    OfferPreviousPrograms(draw);
                     try
                     {
                         RunExecutorDraw(draw.SubmitId, draw.State, draw.Banks, draw.Indexed, draw.IndexedArguments, draw.AutoArguments,
@@ -540,10 +557,16 @@ public static partial class AgcExports
                     {
                         LeaveArgumentWindow(arguments, draw.Arguments);
                         _executing = executing;
+                        _executor!.EndProgramCarry();
                         if (_parallel is not null)
                         {
                             _parallel.Current = null;
                         }
+                    }
+
+                    if (DrawRepeat.Mode != DrawRepeat.RepeatMode.Off && _recorder is not null)
+                    {
+                        NoteRepeatedDrawRan(draw, recordsBefore, armsBefore, repeatVerification);
                     }
 
                     return;
@@ -907,10 +930,12 @@ public static partial class AgcExports
             in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments, uint[]? offsets)
         {
             var snapshot = banks.Snapshot();
-            var pending = TakePendingDraw(producing, submitId, state, snapshot, indexed, in indexedArguments, in autoArguments,
-                _parallel?.SubmitDrawAhead(snapshot, producing ? (_drawsCrossDispatches ? Sink!.DispatchGate : Sink!.Gate) : 0,
-                    producing ? Sink!.Gate : 0, indexed,
-                    indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData));
+            var gate = producing ? Sink!.Gate : 0;
+            var job = producing && ExpectsRepeat(submitId, state, snapshot, indexed, in indexedArguments, offsets, gate)
+                ? null
+                : _parallel?.SubmitDrawAhead(snapshot, producing && _drawsCrossDispatches ? Sink!.DispatchGate : gate, gate, indexed,
+                    indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData);
+            var pending = TakePendingDraw(producing, submitId, state, snapshot, indexed, in indexedArguments, in autoArguments, job);
             pending.IndirectOffsets = offsets;
             // An indirect draw's packet fetched its record for itself (IndirectArgumentWindow.Executing): the draw's own
             // writes over it keep the operand that packet fetched, as an indirect dispatch's do.

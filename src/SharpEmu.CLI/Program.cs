@@ -404,6 +404,9 @@ internal static partial class Program
     private static int RunEmulator(string[] args, bool isMitigatedChild)
     {
         Log.Debug($"SharpEmu starting with {args.Length} args");
+        // The delay probe and live A/B (SHARPEMU_DIAG_DELAY, SHARPEMU_LIVE_AB, SHARPEMU_LIVE_CONTROL): checked here, fatal
+        // when refused, and started before the GPU host is launched so it inherits the schedule's clock.
+        SharpEmu.HLE.Diagnostics.LiveAb.Start("guest");
         // The sandboxed launcher hands the child its launch report: the profile, SID and every granted folder go
         // into this run's log, with proof that this process really runs in the AppContainer.
         if (isMitigatedChild && OperatingSystem.IsWindows() &&

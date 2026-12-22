@@ -521,6 +521,7 @@ internal static partial class MetalV2Presenter
             DsTrace.RegisterThread(2, 0, Thread.CurrentThread.Name ?? "MetalV2Worker", qosApplied ? 1 : 0);
         }
         _relay!.BindCurrentThread();
+        using var frameThread = SharpEmu.HLE.Host.HostFrameThreads.Enter("SharpEmu Metal v2 GPU worker");
         try
         {
             while (!Volatile.Read(ref _closeRequested) && !HostSessionControl.IsShutdownRequested)
@@ -744,6 +745,8 @@ internal static partial class MetalV2Presenter
     internal static int ReusedFrameSleepMilliseconds(int displayRefreshRate) =>
         displayRefreshRate <= 0 ? 8 : Math.Clamp(500 / displayRefreshRate, 1, 8);
 
+    private static long _delayedPresentSequence = -1;
+
     private static void PresentFrame()
     {
         if (Volatile.Read(ref _closeRequested))
@@ -804,6 +807,13 @@ internal static partial class MetalV2Presenter
                         _encodingTexture = presented;
                     }
                 }
+            }
+
+            if (SharpEmu.HLE.Diagnostics.DiagDelay.Present && presented != 0 && presentedSequence != _delayedPresentSequence)
+            {
+                // Once per newly presented guest frame, not per refresh of the same one.
+                _delayedPresentSequence = presentedSequence;
+                SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.Present);
             }
 
             try

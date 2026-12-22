@@ -4198,6 +4198,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // same breakdown here without any Metal-specific instrumentation.
         SharpEmu.Libs.VideoOut.RenderPhaseProfile.RecordFrame();
         SharpEmu.Libs.VideoOut.PresentTimeLog.Record();
+        // The worker's frame boundary: live switches it owns change here, between this frame's items and the next's.
+        if (SharpEmu.HLE.Diagnostics.LiveAb.Enabled || SharpEmu.HLE.Diagnostics.DiagDelay.WorkerFrame ||
+            SharpEmu.HLE.Diagnostics.DiagDelay.Idle)
+        {
+            SharpEmu.HLE.Diagnostics.LiveAb.WorkerFrame();
+        }
     }
 
     // What the flip actually resolved to. A title whose frames come out black has either

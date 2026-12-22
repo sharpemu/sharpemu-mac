@@ -39,7 +39,8 @@ public sealed partial class RenderExecutor
             return false;
         }
 
-        if (IsMetadataClearQuad(banks, in draw, ref state))
+        record.MayBeMetadataClear = MayBeMetadataClearQuad(banks, ref state);
+        if (record.MayBeMetadataClear && IsMetadataClearQuad(in draw, ref state))
         {
             TraceDrawDisposition(banks, in draw, "metadata-clear-quad");
             return false;
@@ -166,10 +167,9 @@ public sealed partial class RenderExecutor
     private static bool IsPremultipliedFillBlend(in BlendRegisters blend) =>
         blend.Enable && blend.ColorSourceFactor == BlendFactorOne && blend.ColorDestinationFactor == BlendFactorOneMinusSourceAlpha && blend.ColorFunction == BlendFunctionAdd;
 
-    // A covering quad that only programs the DCC clear codes; its shaded output is discarded.
-    private bool IsMetadataClearQuad(RegisterBanks banks, in DrawCall draw, ref DrawState state) =>
-        draw.Count == DccFastClearVertexCount && MayBeMetadataClearQuad(banks, ref state) &&
-        CoversClipSpace(state.Programs.PositionStream, draw.Count);
+    // A covering quad that only programs the DCC clear codes; its shaded output is discarded. For a draw that may be one.
+    private bool IsMetadataClearQuad(in DrawCall draw, ref DrawState state) =>
+        draw.Count == DccFastClearVertexCount && CoversClipSpace(state.Programs.PositionStream, draw.Count);
 
     // Everything of a metadata clear quad but its count and positions.
     private bool MayBeMetadataClearQuad(RegisterBanks banks, ref DrawState state)

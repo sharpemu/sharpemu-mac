@@ -150,13 +150,20 @@ internal sealed unsafe class SceneRig : IDisposable
 
     /// <summary>
     /// Places a program in guest memory and registers its AGC shader header, as
-    /// sceAgcCreateShader leaves it: code size, user-data block and input semantics.
+    /// sceAgcCreateShader leaves it: code size, user-data block and input semantics. The user-data block names no direct
+    /// resources (offset table null, count 0 at +0x2C) unless their user-data words are given, 0xFFFF for none.
     /// </summary>
-    public ulong RegisterShader(uint[] code, uint[]? inputSemantics = null)
+    public ulong RegisterShader(uint[] code, uint[]? inputSemantics = null, ushort[]? directResources = null)
     {
         var codeAddress = Memory.Upload<uint>(code, 256);
-        // The user-data block: no direct resources (offset table null, count 0 at +0x2C).
-        var userData = Memory.Upload(new byte[0x40], 16);
+        var userDataBlock = new byte[0x40];
+        if (directResources is not null)
+        {
+            BitConverter.TryWriteBytes(userDataBlock.AsSpan(0x00), Memory.Upload<ushort>(directResources, 16));
+            BitConverter.TryWriteBytes(userDataBlock.AsSpan(0x2C), (ushort)directResources.Length);
+        }
+
+        var userData = Memory.Upload(userDataBlock, 16);
         var semantics = inputSemantics is { Length: > 0 } ? Memory.Upload<uint>(inputSemantics, 16) : 0UL;
         var header = new byte[0x60];
         var words = MemoryMarshal.Cast<byte, uint>(header.AsSpan());

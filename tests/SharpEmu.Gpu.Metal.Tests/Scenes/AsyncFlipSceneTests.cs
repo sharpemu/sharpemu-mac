@@ -20,7 +20,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// flip copy) against a recorded video-out (the backend bridge, as the GPU process of the split sees video-out)
 /// and a flip target that reads each published frame back once the GPU finished it.
 /// </summary>
-public sealed class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBase(output)
+public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
     private const int Handle = 1;
     private const uint Side = 128; // one 64 KiB render-target block of 32-bit texels

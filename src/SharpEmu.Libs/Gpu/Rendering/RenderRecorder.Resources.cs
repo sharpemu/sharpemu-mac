@@ -323,7 +323,11 @@ internal sealed partial class RenderRecorder
             case GuestPrimitiveType.RectangleListLegacy:
                 if (emission.Indexed)
                 {
-                    _host.DrawIndexed(draw.Count, draw.InstanceCount, 0, emission.VertexOffset, emission.FirstInstance);
+                    // Only a record read here (TakeFinalRecord) can say nothing: the GPU draws nothing from it either.
+                    if (draw.Count != 0 && draw.InstanceCount != 0)
+                    {
+                        _host.DrawIndexed(draw.Count, draw.InstanceCount, emission.FirstIndex, emission.VertexOffset, emission.FirstInstance);
+                    }
                 }
                 else
                 {

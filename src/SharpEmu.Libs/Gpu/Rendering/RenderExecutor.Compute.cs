@@ -67,6 +67,11 @@ public sealed partial class RenderExecutor
 
     public void Dispatch(ulong submitId, RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
     {
+        if (SharpEmu.HLE.Diagnostics.DiagDelay.WorkerDispatch)
+        {
+            SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.WorkerDispatch);
+        }
+
         var mayOverlap = (dispatchInitiator & DispatchMayOverlapBit) != 0;
         dispatchInitiator &= ~DispatchMayOverlapBit;
         var compute = banks.Shader.Compute;

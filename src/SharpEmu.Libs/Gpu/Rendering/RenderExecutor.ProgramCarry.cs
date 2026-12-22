@@ -84,6 +84,15 @@ public sealed partial class RenderExecutor
         return new ProgramCarryScope(this);
     }
 
+    // The same for the draw right after the one resolved last, when no resolution was made for it (a draw the command
+    // thread expected to repeat, AgcExports.DrawRepeat): under the same register banks, with nothing run between the two
+    // and no store by the draw before it, a resolution would read what that one read. The caller vouches for both and ends
+    // the carry with the draw. False when the last programs were resolved for other banks.
+    internal bool CarryProgramsIntoNextDraw(RegisterBanks banks) =>
+        _carryArmed = CarryDrawPrograms && _lastResolvedPrograms is not null && ReferenceEquals(banks, _lastResolvedBanks);
+
+    internal void EndProgramCarry() => _carryArmed = false;
+
     private bool TryTakeCarriedPrograms(RegisterBanks banks, in GraphicsProgramInputs inputs, ref DrawState state)
     {
         if (!_carryArmed)
