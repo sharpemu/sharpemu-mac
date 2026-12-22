@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using SharpEmu.Core.Cpu.Disasm;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.Logging;
 
 namespace SharpEmu.Core.Cpu.Native;
@@ -611,7 +612,7 @@ public sealed partial class DirectExecutionBackend
 		return true;
 	}
 
-	private unsafe static bool TryReadStackU64(ulong address, out ulong value)
+	internal unsafe static bool TryReadStackU64(ulong address, out ulong value)
 	{
 		value = 0uL;
 		if (address <= 65536 || address >= 140737488355328L)
@@ -633,7 +634,7 @@ public sealed partial class DirectExecutionBackend
 		}
 		try
 		{
-			value = *(ulong*)address;
+			value = *(ulong*)GuestAddressWindow.ToHost(address);
 			return true;
 		}
 		catch

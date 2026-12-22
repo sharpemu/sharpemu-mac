@@ -11,6 +11,7 @@ using System.Threading;
 using SharpEmu.Core.Cpu.Disasm;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
 
 using SharpEmu.Core.Cpu.Native.Platform;
 
@@ -1543,7 +1544,7 @@ public sealed partial class DirectExecutionBackend
 
 		try
 		{
-			value = (ulong)Marshal.ReadInt64((nint)address);
+			value = (ulong)Marshal.ReadInt64((nint)GuestAddressWindow.ToHost(address));
 			return true;
 		}
 		catch

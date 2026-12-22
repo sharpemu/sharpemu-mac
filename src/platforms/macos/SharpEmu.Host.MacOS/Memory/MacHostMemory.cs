@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Host.MacOS;
@@ -50,8 +51,27 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
         lock (HostViewRegions.Gate)
             if (MacMappedCopyState.Ledger?.IsInternalAliasAddress(address) == true)
             { info = default; return 0; }
-        if (HostViewRegions.TryQuery(address, out info)) return (nuint)sizeof(HostMemory.BasicInfo);
+        if (HostViewRegions.TryQuery(address, out info) || TryQueryTwin(address, out info)) return (nuint)sizeof(HostMemory.BasicInfo);
         return Darwin.Query((void*)address, out info);
+    }
+
+    // The view table names memory by the guest's address. Code on a stack in the blocked window runs with RSP at the
+    // twin, so whoever asks by an address taken from a register asks by the twin and gets its answer in twins.
+    private static bool TryQueryTwin(ulong address, out HostMemory.BasicInfo info)
+    {
+        var guest = GuestAddressWindow.ToGuest(address);
+        if (guest == address || !HostViewRegions.TryQuery(guest, out info))
+        {
+            info = default;
+            return false;
+        }
+
+        // What a mapping has beyond the window's edges is not beside the twins.
+        var end = Math.Min(info.BaseAddress + info.RegionSize, GuestAddressWindow.End);
+        info.RegionSize = end - info.BaseAddress;
+        info.BaseAddress += GuestAddressWindow.TwinOffset;
+        info.AllocationBase = Math.Max(info.AllocationBase, GuestAddressWindow.Start) + GuestAddressWindow.TwinOffset;
+        return true;
     }
 
     public ulong Allocate(ulong desiredAddress, ulong size, HostPageProtection protection)

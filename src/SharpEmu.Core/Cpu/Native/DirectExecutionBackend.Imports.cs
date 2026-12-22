@@ -1791,8 +1791,27 @@ public sealed partial class DirectExecutionBackend
 			return *(ulong*)address;
 		}
 
-		return TryReadImportStackU64(address, out var value) ? value : 0;
+		if (TryReadImportStackU64(address, out var value))
+		{
+			return value;
+		}
+
+		// How many arguments an import takes is not known here, so the slots of a call close to the end of its
+		// stack are asked for too. An import that does take them gets a wrong answer.
+		if (Interlocked.Increment(ref _unreadableImportStackArguments) == 1)
+		{
+			Console.Error.WriteLine(
+				$"[LOADER][WARN] Stack argument {index} at 0x{address:X} of the import called from 0x{*(ulong*)returnSlot:X} cannot be read; " +
+				"the import sees 0. Harmless if it takes no such argument. Further ones are only counted.");
+		}
+
+		return 0;
 	}
+
+	private static long _unreadableImportStackArguments;
+
+	/// <summary>Stack arguments of imports that were passed on as 0 because their memory could not be read.</summary>
+	internal static long UnreadableImportStackArguments => Interlocked.Read(ref _unreadableImportStackArguments);
 
 	private static GuestCpuContinuation CaptureImportBoundaryContinuation(
 		CpuContext context,
