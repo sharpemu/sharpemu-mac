@@ -210,7 +210,9 @@ internal sealed partial class MetalRenderHost
 
     public bool TryReadFinalIndirectRecord(ulong address, Span<byte> record)
     {
-        if ((address & 0x3) != 0 || HasPendingGpuWrite(address, (ulong)record.Length) || !TryReadGuest(address, record))
+        // Reading HTile bytes of rendered depth would commit the command buffer to generate them (WaitForGuestBytes).
+        if ((address & 0x3) != 0 || HasPendingGpuWrite(address, (ulong)record.Length) ||
+            _imageCache.HasStaleHtile(address, (ulong)record.Length) || !TryReadGuest(address, record))
         {
             return false;
         }

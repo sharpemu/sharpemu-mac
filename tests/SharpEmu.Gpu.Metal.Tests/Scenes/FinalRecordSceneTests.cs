@@ -108,4 +108,32 @@ public sealed class FinalRecordSceneTests(ITestOutputHelper output) : SceneTestB
         Assert.Equal(0, issued);
         AssertHalves(pixels, left: false, right: true);
     }
+
+    // Reading HTile words a depth pass left stale commits the command buffer to generate them, under a draw that may be about
+    // to repeat the open encoder's state: a record there is not final, and asking changes nothing.
+    [Fact]
+    public void ARecordInStaleHtileWordsIsNotFinal()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const uint side = 64;
+        var depth = new DepthRig(rig, side, side, zFormat: 3);
+        var sliceSize = SharpEmu.Libs.Gpu.Images.HtileAddressing.SliceSize(side, side);
+        var htile = rig.Memory.Allocate(sliceSize, 0x8000);
+        var state = depth.State();
+        state.Context[Cx.DbZInfo] |= 1u << 29;
+        state.Context[Cx.DbHtileDataBase] = (uint)(htile >> 8);
+        state.Context[0x01E] = (uint)(htile >> 40);
+        state.Context[Cx.DbDepthClear] = SceneState.F(0.25f);
+        depth.Draw(state.DepthControl(true, true, CompareFunc.Always), depth.Rect(0.5f, 1, 0, 0, 0, 0, 32, 32));
+        rig.Submit(depth.Pm4);
+        Assert.True(rig.Host.ImageCache.HasStaleHtile(htile, 20));
+        var record = new byte[20];
+        Assert.False(rig.Host.TryReadFinalIndirectRecord(htile, record));
+        Assert.True(rig.Host.ImageCache.HasStaleHtile(htile, 20), "asking for the record generated the words");
+        var plain = rig.Memory.Upload<uint>([6, 1, 0, 0, 0], 256);
+        Assert.True(rig.Host.TryReadFinalIndirectRecord(plain, record));
+        Assert.Equal(6u, BitConverter.ToUInt32(record));
+        Assert.Empty(rig.Fatals);
+    }
 }

@@ -86,7 +86,7 @@ internal sealed partial class RenderRecorder
         RepeatArms++;
     }
 
-    private static DrawRepeat.ArmRefusal? RefuseArm(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput,
+    internal static DrawRepeat.ArmRefusal? RefuseArm(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput,
         PixelInputInfo pixelInput, in DrawCall draw, in DrawEmission emission)
     {
         ref readonly var index = ref record.Index;
@@ -95,9 +95,15 @@ internal sealed partial class RenderRecorder
             return DrawRepeat.ArmRefusal.Kind;
         }
 
-        if (record.WritesMemory || record.WriteStages != GpuPipelineStage.None)
+        if (record.WritesMemory || record.WritesGuestMemory || record.WriteStages != GpuPipelineStage.None)
         {
             return DrawRepeat.ArmRefusal.Stores;
+        }
+
+        // The full path drops a metadata clear quad, which it knows by its count and positions: each draw takes it.
+        if (record.MayBeMetadataClear)
+        {
+            return DrawRepeat.ArmRefusal.MetadataClear;
         }
 
         if (record.IndirectOffsets is not null)

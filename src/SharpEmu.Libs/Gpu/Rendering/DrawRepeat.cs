@@ -94,6 +94,7 @@ public static class DrawRepeat
         Mesh,
         Topology,
         DeviceAddresses,
+        MetadataClear,
         Host,
         Count,
     }
@@ -108,7 +109,7 @@ public static class DrawRepeat
 
     private static readonly string[] ArmRefusalNames =
     [
-        "kind", "stores", "run", "traced", "emission", "zero_count", "index", "mesh", "topology", "device_addresses", "host",
+        "kind", "stores", "run", "traced", "emission", "zero_count", "index", "mesh", "topology", "device_addresses", "metadata_clear", "host",
     ];
 
     public const int FirstCandidateRefusal = (int)Refusal.Automatic;

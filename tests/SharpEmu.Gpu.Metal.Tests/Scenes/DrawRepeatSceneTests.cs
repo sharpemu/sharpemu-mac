@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using SharpEmu.Gpu.Metal.V2;
@@ -327,7 +328,7 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
     // One per host condition: between the first draw and the second, the probe moves what that condition watches.
     public static TheoryData<string> HostRefusals => new()
     {
-        "host_relay", "host_serial", "host_bindings",
+        "host_relay", "host_serial", "host_pass", "host_images", "host_pipeline", "host_bindings", "host_owed_stores",
     };
 
     [Theory]
@@ -355,6 +356,23 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
                 case "host_serial":
                     rig.Host.FlushCommandBuffer();
                     break;
+                case "host_pass":
+                    // The pass ends with its command buffer still open.
+                    rig.Host.EndRendering();
+                    break;
+                case "host_images":
+                    // An image a binding of the draw resolves to changed.
+                    rig.Host.ImageCache.Epochs.NoteBindingChanged();
+                    break;
+                case "host_pipeline":
+                    // The encoder no longer holds the sealed pipeline as far as the host knows.
+                    typeof(MetalRenderHost).GetField("_boundGraphicsPipeline", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(rig.Host, null);
+                    break;
+                case "host_owed_stores":
+                    // A command-processor store that lands at a completion is still owed; its count drops after the submission.
+                    Interlocked.Increment(ref rig.Host.ImageCache.PendingCompletionStores);
+                    break;
                 case "host_bindings":
                     // A binding reset moves the acquisitions the sealed bindings stood on.
                     ((IRenderHost)rig.Host).ResetBindings();
@@ -365,13 +383,80 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
         mesh.Registers(pm4, 0, 0, 1);
         mesh.Stripe(pm4, 0);
         mesh.Stripe(pm4, 1);
-        rig.Submit(pm4);
+        try
+        {
+            rig.Submit(pm4);
+        }
+        finally
+        {
+            if (probed && refusal == "host_owed_stores")
+            {
+                Interlocked.Decrement(ref rig.Host.ImageCache.PendingCompletionStores);
+            }
+        }
+
         var counters = TakeCounters(refusal);
         Assert.True(probed, "the second draw never checked the armed draw");
         Assert.Empty(rig.Fatals);
         Assert.True(counters.GetValueOrDefault(refusal) >= 1, $"no draw was refused for {refusal}");
         Assert.Equal(0, counters.GetValueOrDefault("repeated"));
         // The refused draw took the full path: both stripes are drawn.
+        Assert.True(mesh.Pixel(0)[2] > 0.99f && mesh.Pixel(2)[2] > 0.99f, "a stripe was not drawn");
+    }
+
+    // A fragment store of the open pass whose pass end is deferred: the draws after it take the full path, which checks what
+    // they read against it.
+    [Fact]
+    public void ADeferredFragmentStoreOfTheOpenPassRefusesTheRepeat()
+    {
+        using var repeat = new RepeatMode(DrawRepeat.RepeatMode.On);
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var mesh = new StripeMesh(rig);
+        var output = rig.Memory.Allocate(0x1000, 0x1000);
+        var pm4 = new ScenePm4();
+        mesh.StoringRegisters(pm4, output);
+        mesh.Stripe(pm4, 0);
+        mesh.Registers(pm4, 0, 0, 1);
+        mesh.Stripe(pm4, 1);
+        mesh.Stripe(pm4, 2);
+        rig.Submit(pm4);
+        var counters = TakeCounters("a deferred fragment store");
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(1, counters.GetValueOrDefault("pending_stores"));
+        Assert.Equal(0, counters.GetValueOrDefault("repeated"));
+        Assert.Equal(7u, rig.Read<uint>(output, 1)[0]);
+        Assert.True(mesh.Pixel(0)[1] > 0.99f && mesh.Pixel(2)[2] > 0.99f && mesh.Pixel(4)[2] > 0.99f, "a stripe was not drawn");
+    }
+
+    // Obtaining the second draw's index range may move the host's state (a staged copy, an upload): the draw is checked again
+    // after it.
+    [Fact]
+    public void AnIndexRangeThatMovesTheHostsStateRefusesTheRepeat()
+    {
+        using var repeat = new RepeatMode(DrawRepeat.RepeatMode.On);
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var mesh = new StripeMesh(rig);
+        var checks = 0;
+        rig.Host.DrawRepeatProbe = () =>
+        {
+            // The first check is the one before the index range, the second the one after it.
+            if (++checks == 2)
+            {
+                ((IRenderHost)rig.Host).ResetBindings();
+            }
+        };
+        var pm4 = new ScenePm4();
+        mesh.Registers(pm4, 0, 0, 1);
+        mesh.Stripe(pm4, 0);
+        mesh.Stripe(pm4, 1);
+        rig.Submit(pm4);
+        var counters = TakeCounters("a moved index range");
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(2, checks);
+        Assert.Equal(1, counters.GetValueOrDefault("index_moved"));
+        Assert.Equal(0, counters.GetValueOrDefault("repeated"));
         Assert.True(mesh.Pixel(0)[2] > 0.99f && mesh.Pixel(2)[2] > 0.99f, "a stripe was not drawn");
     }
 }

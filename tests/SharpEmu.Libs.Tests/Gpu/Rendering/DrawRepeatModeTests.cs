@@ -56,4 +56,21 @@ public sealed class DrawRepeatModeTests
         Assert.Single(DrawRepeat.StateDifferences(State(7, 1, "a"), State(7, 1, "a")[..2], out _));
         Assert.NotEmpty(DrawRepeat.StateDifferences([("viewport", 1)], [("scissor", 1)], out _));
     }
+
+    private static DrawRepeat.ArmRefusal? RefuseArm(ResolvedDraw record) =>
+        RenderRecorder.RefuseArm(record, in record.State, new VertexInputInfo(), new PixelInputInfo(), in record.Draw, in record.Emission);
+
+    // A record's call-record callees may store where no binding says so (ResolvedDraw.WritesGuestMemory alone names them).
+    [Fact]
+    public void ADrawThatMayStoreAnywhereArmsNoRepeat()
+    {
+        Assert.Equal(DrawRepeat.ArmRefusal.Stores, RefuseArm(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesGuestMemory = true }));
+        Assert.Equal(DrawRepeat.ArmRefusal.Stores, RefuseArm(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesMemory = true }));
+        Assert.NotEqual(DrawRepeat.ArmRefusal.Stores, RefuseArm(new ResolvedDraw { Kind = ResolvedDrawKind.Draw }));
+    }
+
+    [Fact]
+    public void ADrawThatMayBeAMetadataClearArmsNoRepeat() =>
+        Assert.Equal(DrawRepeat.ArmRefusal.MetadataClear,
+            RefuseArm(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, MayBeMetadataClear = true }));
 }

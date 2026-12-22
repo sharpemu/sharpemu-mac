@@ -126,6 +126,8 @@ internal sealed class ResolvedDraw
     public DynamicDrawState Dynamic;
     public bool WritesMemory;
     public bool WritesGuestMemory;
+    // Another draw under the same registers may be a metadata clear quad, by its count and positions alone.
+    public bool MayBeMetadataClear;
     public GpuPipelineStage WriteStages;
     public bool SetBindDebug;
     public bool SetAutoDebug;
@@ -180,6 +182,7 @@ internal sealed class ResolvedDraw
         Dynamic = source.Dynamic;
         WritesMemory = source.WritesMemory;
         WritesGuestMemory = source.WritesGuestMemory;
+        MayBeMetadataClear = source.MayBeMetadataClear;
         WriteStages = source.WriteStages;
         SetBindDebug = source.SetBindDebug;
         SetAutoDebug = source.SetAutoDebug;
@@ -233,6 +236,7 @@ internal sealed class ResolvedDraw
         Dynamic = default;
         WritesMemory = false;
         WritesGuestMemory = false;
+        MayBeMetadataClear = false;
         WriteStages = default;
         SetBindDebug = false;
         SetAutoDebug = false;

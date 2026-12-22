@@ -454,8 +454,8 @@ public static partial class AgcExports
                 {
                     owner._sinkRecords++;
                     // Read before Record, which returns the record to its pool. A hull kernel writes the tessellation rings.
-                    owner._sinkStores |= record.WritesMemory || record.WriteStages != Gpu.Abstractions.GpuPipelineStage.None ||
-                        record.TessellationHull is not null;
+                    owner._sinkStores |= record.WritesMemory || record.WritesGuestMemory ||
+                        record.WriteStages != Gpu.Abstractions.GpuPipelineStage.None || record.TessellationHull is not null;
                     owner._recorder!.Record(record);
                 }
             }
