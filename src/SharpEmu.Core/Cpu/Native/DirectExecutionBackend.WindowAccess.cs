@@ -1,0 +1,785 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
+using System.Numerics;
+using System.Threading;
+using Iced.Intel;
+using SharpEmu.HLE.GuestMemory;
+
+namespace SharpEmu.Core.Cpu.Native;
+
+// The guest's own accesses inside the window the host blocks (GuestAddressWindow). Such an address is mapped at its
+// twin, so the first access of a site faults; the site is then rewritten once into a jump to a trampoline that looks
+// the address up on every pass (WindowAccessTrampoline). The emulator's own stubs, memset and memcpy among them,
+// take guest pointers and do their accesses themselves, so they are sites like any other. A title that never uses
+// the window never gets here.
+//
+// The rewrite changes the bytes of the faulting instruction only. A jump needs five; where the instruction is
+// shorter, the bytes behind it serve, as they are, as the high bytes of the jump's displacement, and the trampoline
+// is put where that points. So no neighbour moves, a branch to one still finds it, and no other thread can stand
+// inside the changed bytes. They change in the order of the hot sites (DirectExecutionBackend.HotSitePatch): first
+// byte #UD, the rest, then the jump's first byte; a thread that arrives in between is sent to the trampoline.
+//
+// Such a short jump leans on the instruction behind it. When that one is rewritten too, the jump's target moves with
+// its bytes, so every rewrite of guest code first stops the jumps that lean on it (#UD again) and aims them anew
+// when it is done (ChangeGuestCode). Where a jump went before stays valid for threads that are already on the way.
+//
+// The faulting thread resumes in the trampoline whether or not the site could be rewritten. One that could not
+// faults every time: correct, slow, and counted.
+public sealed partial class DirectExecutionBackend
+{
+    private enum WindowFault
+    {
+        NotOurs,
+        Resumed,
+        Refused,
+    }
+
+    private sealed class WindowTrampoline
+    {
+        public required ulong Site { get; init; }
+        public required ulong Start { get; init; }
+        public required ulong End { get; init; }
+
+        // String instructions only: where the lookup starts, where the instruction is, and which registers hold what.
+        public ulong Restart { get; init; }
+        public ulong Access { get; init; }
+        public required WindowAccessTrampoline.TranslatedPointer[] Pointers { get; init; }
+    }
+
+    private sealed class WindowSite
+    {
+        public required ulong Address { get; init; }
+        public required byte[] Original { get; init; }
+        public required ulong Trampoline { get; init; }
+
+        // What stands over the instruction: the jump, or null while the instruction keeps faulting.
+        public byte[]? Jump { get; set; }
+
+        // Where the jump goes, and how many bytes it has: those past the instruction are the code behind it.
+        public ulong Entry { get; set; }
+        public int JumpLength { get; set; }
+
+        public int LongestJump => Original.Length < EntryJumpBytes ? Original.Length - 1 + EntryJumpBytes : EntryJumpBytes;
+    }
+
+    // Executable memory trampolines and their entry jumps are placed in, at addresses the sites dictate.
+    private sealed class WindowCodeBlock(ulong address, int size)
+    {
+        public ulong Address { get; } = address;
+        public int Size { get; } = size;
+
+        // Used spans, in address order.
+        private readonly List<(int Start, int End)> _used = [];
+
+        // The smallest size the whole block had no room for: spans are never given back.
+        private int _noRoomFor = int.MaxValue;
+
+        /// <summary>Takes size bytes that start in [low, high).</summary>
+        public ulong Take(ulong low, ulong high, int size)
+        {
+            if (size >= _noRoomFor)
+            {
+                return 0;
+            }
+
+            var cursor = low > Address ? low - Address : 0;
+            for (var index = 0; index <= _used.Count; index++)
+            {
+                var gapEnd = index < _used.Count ? _used[index].Start : Size;
+                if (cursor + (ulong)size <= (ulong)gapEnd)
+                {
+                    if (Address + cursor >= high)
+                    {
+                        return 0;
+                    }
+
+                    _used.Insert(index, ((int)cursor, (int)cursor + size));
+                    return Address + cursor;
+                }
+
+                if (index < _used.Count)
+                {
+                    cursor = Math.Max(cursor, (ulong)_used[index].End);
+                }
+            }
+
+            if (low <= Address)
+            {
+                _noRoomFor = size;
+            }
+
+            return 0;
+        }
+    }
+
+    // All under ImportStubPatchGate, which every rewrite of guest code holds.
+    // Blocks and trampolines are in address order.
+    private readonly List<WindowCodeBlock> _windowCodeBlocks = [];
+    private readonly List<WindowTrampoline> _windowTrampolines = [];
+    private readonly Dictionary<ulong, WindowSite> _windowSites = [];
+    private int _windowSitesFaulting;
+    private long _windowCodeBytes;
+    private long _windowSiteSlowFaults;
+    private long _windowJumpsAimedAnew;
+    private long _windowSitesForgotten;
+
+    /// <summary>Sites rewritten, sites that keep faulting, how often those did, and how often a jump was aimed anew.</summary>
+    internal (long Patched, long Unpatched, long SlowFaults, long AimedAnew) WindowAccessCounters
+    {
+        get
+        {
+            lock (ImportStubPatchGate)
+            {
+                return (_windowSites.Count - _windowSitesFaulting, _windowSitesFaulting, _windowSiteSlowFaults, _windowJumpsAimedAnew);
+            }
+        }
+    }
+
+    private const int WindowBlockBytes = 0x10000;
+    private const int WindowNarrowBlockBytes = 0x4000;
+    private const int EntryJumpBytes = 5;
+
+    // How much code behind a site is searched for registers it no longer needs.
+    private const int DeadRegisterScanBytes = 48;
+
+    private unsafe WindowFault HandleWindowAccessFault(EXCEPTION_RECORD* record, void* context, ulong rip)
+    {
+        // The third value is where the CPU looked; bridges without it have no window.
+        if (record->NumberParameters < 3 || !GuestAddressWindow.Enabled)
+        {
+            return WindowFault.NotOurs;
+        }
+
+        var native = record->ExceptionInformation[2];
+        var access = record->ExceptionInformation[0];
+        if (GuestAddressWindow.Contains(native))
+        {
+            return access == 8 || native == rip
+                ? RefuseWindowAccess(rip, native, "the guest runs code inside the window")
+                : FindWindowTrampoline(rip) is { } inside
+                    ? RestartWindowString(inside, context, rip, native)
+                    : TranslateWindowSite(context, rip, native);
+        }
+
+        // Past the last twin there is nothing: an access that runs over the window's end stops here.
+        const ulong TwinEnd = GuestAddressWindow.End + GuestAddressWindow.TwinOffset;
+        return native - TwinEnd < 64 && FindWindowTrampoline(rip) is { } trampoline
+            ? RestartWindowString(trampoline, context, rip, native)
+            : WindowFault.NotOurs;
+    }
+
+    private unsafe WindowFault TranslateWindowSite(void* context, ulong rip, ulong address)
+    {
+        // Only code this process tracks as its own memory: guest images and the emulator's stubs. Anything else is
+        // managed or library code that was handed a guest address without translating it.
+        if (VirtualQuery((void*)rip, out var region, (nuint)sizeof(MEMORY_BASIC_INFORMATION64)) == 0 || region.State != 4096)
+        {
+            return RefuseWindowAccess(rip, address, "host code was handed the guest's address");
+        }
+
+        lock (ImportStubPatchGate)
+        {
+            if (_windowSites.TryGetValue(rip, out var site) && !StandsAsWritten(site))
+            {
+                // The guest put other code here.
+                ForgetWindowSite(site);
+                site = null;
+            }
+
+            if (site is null && _patchedHotSites.TryGetValue(rip, out var stub))
+            {
+                // Rewritten for another reason since this thread read it.
+                WriteCtxU64(context, CTX_RIP, (ulong)stub);
+                return WindowFault.Resumed;
+            }
+
+            if (site is not null)
+            {
+                // Another thread was faster, or the site could not be rewritten.
+                if (site.Jump is null)
+                {
+                    NoteSlowWindowFault();
+                }
+            }
+            else
+            {
+                if (!TryAddWindowSite(rip, address, out site, out var refusal))
+                {
+                    return RefuseWindowAccess(rip, address, refusal);
+                }
+
+                TranslateMaskedAccesses();
+            }
+
+            WriteCtxU64(context, CTX_RIP, site.Trampoline);
+            return WindowFault.Resumed;
+        }
+    }
+
+    private bool TryAddWindowSite(ulong rip, ulong address, [NotNullWhen(true)] out WindowSite? site, out string refusal)
+    {
+        site = null;
+        if (!TryReadFaultingInstruction(rip, out var instruction))
+        {
+            refusal = "the instruction cannot be read";
+            return false;
+        }
+
+        if (!TryBuildWindowSite(in instruction, rip, out site, out refusal))
+        {
+            refusal = $"{instruction.Mnemonic} ({instruction.Code}): {refusal}";
+            return false;
+        }
+
+        // From here a fault at the site resumes in the trampoline, whatever state its bytes are in.
+        _windowSites[rip] = site;
+        _windowSitesFaulting++;
+        _patchedHotSites[rip] = (nint)site.Trampoline;
+        ChangeGuestCode(rip, null);
+        NoteWindowSite(site, address, in instruction);
+        return true;
+    }
+
+    // Rosetta does a masked access element by element. Where the first element it touches is not the first of the
+    // vector, a fault ends the process ("unexpectedly need to EmulateForward on a synchronous exception") before any
+    // handler runs. So these sites cannot wait for a fault of their own: the scan of the guest's code at load notes
+    // them, and the first access of any kind inside the window has all of them rewritten.
+    private readonly List<ulong> _maskedAccesses = [];
+
+    private static bool IsMaskedAccess(in Instruction instruction) =>
+        (instruction.Mnemonic is Mnemonic.Vmaskmovps or Mnemonic.Vmaskmovpd or Mnemonic.Vpmaskmovd or Mnemonic.Vpmaskmovq &&
+            instruction.MemoryBase is not (Register.RSP or Register.RIP)) ||
+        instruction.MemoryIndex.IsVectorRegister();
+
+    private void NoteMaskedAccess(in Instruction instruction)
+    {
+        if (IsMaskedAccess(in instruction) && GuestAddressWindow.Enabled)
+        {
+            _maskedAccesses.Add(instruction.IP);
+        }
+    }
+
+    // Under ImportStubPatchGate.
+    private void TranslateMaskedAccesses()
+    {
+        if (_maskedAccesses.Count == 0)
+        {
+            return;
+        }
+
+        ulong[] sites = [.. _maskedAccesses];
+        _maskedAccesses.Clear();
+        var (rewritten, refused, reason) = (0, 0, "");
+        foreach (var rip in sites)
+        {
+            // Code may have come and gone since the scan.
+            if (_patchedHotSites.ContainsKey(rip) || !TryReadFaultingInstruction(rip, out var instruction) || !IsMaskedAccess(in instruction))
+            {
+                continue;
+            }
+
+            if (TryAddWindowSite(rip, 0, out _, out var refusal))
+            {
+                rewritten++;
+            }
+            else
+            {
+                refused++;
+                reason = refusal;
+            }
+        }
+
+        Console.Error.WriteLine(
+            $"[LOADER][INFO] Blocked window: {rewritten} masked loads and stores rewritten ahead of their first use." +
+            (refused == 0 ? "" : $" {refused} could not be, and one that meets the window ends the process: {reason}."));
+    }
+
+    // The longest jump: over four bytes, the opcode in the last of them.
+    private const int MaxJumpBytes = 8;
+
+    /// <summary>
+    /// Runs a change of the guest code at address, under ImportStubPatchGate. The window jumps that lean on those
+    /// bytes stand still meanwhile and are aimed by the new ones afterwards, as is the site at address if it is one.
+    /// </summary>
+    private void ChangeGuestCode(ulong address, Action? change)
+    {
+        // Highest first. A jump that is aimed anew changes bytes too, so what leans on it follows; the bytes a jump
+        // leans on begin right behind it, so the lowest changed address tells.
+        var affected = new List<WindowSite>();
+        if (_windowSites.TryGetValue(address, out var own))
+        {
+            affected.Add(own);
+        }
+
+        var lowest = address;
+        for (var below = address - 1; _windowSites.Count != 0 && lowest - below < MaxJumpBytes; below--)
+        {
+            // A short site that keeps faulting may find something in its reach with the new bytes.
+            if (_windowSites.TryGetValue(below, out var site) &&
+                below + (ulong)(site.Jump is null ? site.LongestJump : site.JumpLength) > lowest && StandsAsWritten(site))
+            {
+                affected.Add(site);
+                lowest = below;
+            }
+        }
+
+        // From the lowest up: the byte that stops a jump may be one that the jump below leans on.
+        for (var index = affected.Count - 1; index >= 0; index--)
+        {
+            if (affected[index].Jump is not null)
+            {
+                WriteTlsInstructionLocked((nint)affected[index].Address, [InvalidOpcodeByte]);
+            }
+        }
+
+        change?.Invoke();
+
+        // From the highest down: each is aimed by bytes that stay.
+        foreach (var site in affected)
+        {
+            AimWindowJump(site);
+        }
+    }
+
+    // Writes the jump of a site, whose first byte is the instruction's own or #UD. Without anything in its reach the
+    // instruction is put back and faults.
+    private void AimWindowJump(WindowSite site)
+    {
+        var before = (site.Jump, site.Entry);
+        var entry = 0UL;
+        var prefixes = 0;
+        var windows = JumpWindows(site.Address, site.Original.Length);
+        foreach (var known in (ReadOnlySpan<ulong>)[site.Trampoline, site.Entry])
+        {
+            foreach (var (low, high, prefixCount) in windows)
+            {
+                if (entry == 0 && known >= low && known < high)
+                {
+                    (entry, prefixes) = (known, prefixCount);
+                }
+            }
+        }
+
+        foreach (var (low, high, prefixCount) in windows)
+        {
+            if (entry != 0)
+            {
+                break;
+            }
+
+            var size = Distance(low, site.Trampoline) <= JumpReach && Distance(high, site.Trampoline) <= JumpReach
+                ? EntryJumpBytes
+                : FarJumpBytes;
+            entry = TakeWindowCode(low, high, size, site.Address);
+            prefixes = prefixCount;
+            if (entry != 0 && !TryWriteWindowCode(entry, JumpBytes(entry, site.Trampoline, size)))
+            {
+                entry = 0;
+            }
+        }
+
+        var bytes = entry != 0 ? SiteJump(site.Address, site.Original.Length, entry, prefixes) : site.Original;
+        site.Jump = entry != 0 ? bytes : null;
+        site.Entry = entry;
+        site.JumpLength = prefixes + EntryJumpBytes;
+        if ((before.Jump is null && site.Jump is null) || TryWriteSite(site.Address, bytes))
+        {
+            _windowSitesFaulting += (site.Jump is null ? 1 : 0) - (before.Jump is null ? 1 : 0);
+            _windowJumpsAimedAnew += before.Jump is not null && before.Entry != entry ? 1 : 0;
+            return;
+        }
+
+        // Its first byte is #UD, or its page cannot be written: it faults either way and resumes in the trampoline.
+        site.Jump = null;
+        _windowSitesFaulting += before.Jump is null ? 0 : 1;
+    }
+
+    private static bool StandsAsWritten(WindowSite site)
+    {
+        var bytes = new byte[site.Original.Length];
+        return TryReadExecutableBytes(site.Address, bytes) && bytes.AsSpan().SequenceEqual(site.Jump ?? site.Original);
+    }
+
+    // Its trampoline stays: a thread may be in it.
+    private void ForgetWindowSite(WindowSite site)
+    {
+        _windowSites.Remove(site.Address);
+        _patchedHotSites.TryRemove(site.Address, out _);
+        _windowSitesFaulting -= site.Jump is null ? 1 : 0;
+        if (_windowSitesForgotten++ == 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Blocked window: the code at 0x{site.Address:X16} was replaced since its access was rewritten; it is translated again.");
+        }
+    }
+
+    // Guest code as the guest wrote it, without the jumps of sites. Called under ImportStubPatchGate.
+    private bool TryReadGuestCode(ulong address, byte[] buffer)
+    {
+        if (!TryReadExecutableBytes(address, buffer))
+        {
+            return false;
+        }
+
+        for (var offset = 0; offset < buffer.Length; offset++)
+        {
+            if (_windowSites.TryGetValue(address + (ulong)offset, out var site) && site.Jump is { } jump)
+            {
+                var length = Math.Min(jump.Length, buffer.Length - offset);
+                if (buffer.AsSpan(offset, length).SequenceEqual(jump.AsSpan(0, length)))
+                {
+                    site.Original.AsSpan(0, length).CopyTo(buffer.AsSpan(offset));
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// A string instruction walked over an edge of the window. The registers say how far it got, so its pointers get
+    /// their guest values back and the lookup starts again from there.
+    /// </summary>
+    private unsafe WindowFault RestartWindowString(WindowTrampoline trampoline, void* context, ulong rip, ulong native)
+    {
+        if (trampoline.Restart == 0 || rip != trampoline.Access)
+        {
+            return RefuseWindowAccess(trampoline.Site, native, "one access crosses an edge of the window");
+        }
+
+        var moved = false;
+        foreach (var (pointer, complement) in trampoline.Pointers)
+        {
+            var pointerOffset = GprContextOffset(pointer);
+            var value = ReadCtxU64(context, pointerOffset);
+            var guest = unchecked(value + ReadCtxU64(context, GprContextOffset(complement)) + 1);
+            // It has to stand on the other side now; a pointer that does not means one element crosses the edge.
+            moved |= GuestAddressWindow.Contains(guest) != (guest != value);
+            WriteCtxU64(context, pointerOffset, guest);
+        }
+
+        if (!moved)
+        {
+            return RefuseWindowAccess(trampoline.Site, native, "one element of a string crosses an edge of the window");
+        }
+
+        WriteCtxU64(context, CTX_RIP, trampoline.Restart);
+        return WindowFault.Resumed;
+    }
+
+    private static int GprContextOffset(Register register) => CTX_RAX + 8 * (register - Register.RAX);
+
+    private int _windowRefusals;
+
+    private WindowFault RefuseWindowAccess(ulong rip, ulong address, string reason)
+    {
+        if (Interlocked.Increment(ref _windowRefusals) <= 8)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][FATAL] Guest access to 0x{address:X} in the host's blocked window cannot be translated at 0x{rip:X16}: {reason}.");
+        }
+
+        return WindowFault.Refused;
+    }
+
+    // Trampolines are looked up only by faults inside them that no page watch explains.
+    private WindowTrampoline? FindWindowTrampoline(ulong rip)
+    {
+        lock (ImportStubPatchGate)
+        {
+            var next = FirstAbove(_windowTrampolines, static trampoline => trampoline.Start, rip);
+            return next > 0 && rip < _windowTrampolines[next - 1].End ? _windowTrampolines[next - 1] : null;
+        }
+    }
+
+    // The first index whose address lies above the given one.
+    private static int FirstAbove<T>(List<T> ordered, Func<T, ulong> addressOf, ulong address)
+    {
+        var (low, high) = (0, ordered.Count);
+        while (low < high)
+        {
+            var middle = (low + high) / 2;
+            (low, high) = addressOf(ordered[middle]) > address ? (low, middle) : (middle + 1, high);
+        }
+
+        return low;
+    }
+
+    private bool TryFindWindowTrampoline(ulong rip, out ulong site)
+    {
+        site = FindWindowTrampoline(rip)?.Site ?? 0;
+        return site != 0;
+    }
+
+    // Builds and places the trampoline of a site, where the site's jump can go if there is room.
+    private bool TryBuildWindowSite(in Instruction instruction, ulong rip, [NotNullWhen(true)] out WindowSite? site, out string refusal)
+    {
+        site = null;
+        var original = new byte[instruction.Length];
+        if (!TryReadExecutableBytes(rip, original))
+        {
+            refusal = "the instruction cannot be read";
+            return false;
+        }
+
+        var following = new byte[DeadRegisterScanBytes];
+        var dead = TryReadGuestCode(instruction.NextIP, following)
+            ? WindowAccessTrampoline.FindDeadRegisters(following, instruction.NextIP)
+            : (ushort)0;
+        if (!WindowAccessTrampoline.TryBuild(in instruction, WindowAccessTrampoline.Table, dead, out var body, out refusal))
+        {
+            return false;
+        }
+
+        // The size does not depend on the address as long as the jump back is a rel32 one, which the placement sees
+        // to. Encoded away from the site: next to it the encoder would shorten that jump.
+        if (!TryEncodeWindowBody(body, rip ^ 0x1000_0000, out var code, out _))
+        {
+            refusal = "the trampoline cannot be encoded";
+            return false;
+        }
+
+        var place = 0UL;
+        foreach (var (low, high, _) in JumpWindows(rip, instruction.Length))
+        {
+            // At the far end of a jump's reach the trampoline itself could not jump back.
+            if (place == 0 && Distance(low, rip) <= JumpReach && Distance(high, rip) <= JumpReach)
+            {
+                place = TakeWindowCode(low, high, code.Length, rip);
+            }
+        }
+
+        if (place == 0)
+        {
+            place = TakeWindowCode(Below(rip), rip + JumpReach, code.Length, rip);
+        }
+
+        if (place == 0 || !TryEncodeWindowBody(body, place, out var placed, out var offsets) || placed.Length != code.Length ||
+            !TryWriteWindowCode(place, placed))
+        {
+            refusal = "no memory for the trampoline within reach";
+            return false;
+        }
+
+        var strings = body.RestartIndex >= 0;
+        _windowTrampolines.Insert(FirstAbove(_windowTrampolines, static trampoline => trampoline.Start, place), new WindowTrampoline
+        {
+            Site = rip,
+            Start = place,
+            End = place + (ulong)placed.Length,
+            Restart = strings ? place + offsets[body.RestartIndex] : 0,
+            Access = strings ? place + offsets[body.AccessIndex] : 0,
+            Pointers = [.. body.Pointers],
+        });
+        site = new WindowSite { Address = rip, Original = original, Trampoline = place };
+        return true;
+    }
+
+    private static bool TryEncodeWindowBody(WindowAccessTrampoline.Body body, ulong address, out byte[] code, out uint[] offsets)
+    {
+        var writer = new StubCodeWriter();
+        var block = new InstructionBlock(writer, body.Code, address);
+        if (!BlockEncoder.TryEncode(64, block, out _, out var result, BlockEncoderOptions.ReturnNewInstructionOffsets))
+        {
+            code = [];
+            offsets = [];
+            return false;
+        }
+
+        code = [.. writer.Bytes];
+        offsets = result.NewInstructionOffsets;
+        return true;
+    }
+
+    // A jump to anywhere: through the eight bytes behind it.
+    private const int FarJumpBytes = 14;
+
+    private static byte[] JumpBytes(ulong from, ulong to, int size = EntryJumpBytes)
+    {
+        var bytes = new byte[size];
+        if (size == FarJumpBytes)
+        {
+            (bytes[0], bytes[1]) = (0xFF, 0x25);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(6), to);
+            return bytes;
+        }
+
+        bytes[0] = 0xE9;
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(1), checked((int)unchecked((long)(to - from - EntryJumpBytes))));
+        return bytes;
+    }
+
+    // The bytes a site's jump puts over its instruction. Where the jump is longer, what stands behind the instruction
+    // is the rest of it: the placement chose the entry by that.
+    private static byte[] SiteJump(ulong rip, int length, ulong entry, int prefixes)
+    {
+        var jump = new byte[Math.Max(length, prefixes + EntryJumpBytes)];
+        jump.AsSpan().Fill(0x90);
+        jump.AsSpan(0, prefixes).Fill(IdlePrefix);
+        JumpBytes(rip + (ulong)prefixes, entry).CopyTo(jump.AsSpan(prefixes));
+        return jump[..length];
+    }
+
+    // A rel32 jump's reach, less what both ends of a trampoline can add to a distance.
+    private const ulong JumpReach = 0x7FFF_0000UL;
+
+    private static ulong Distance(ulong left, ulong right) => left > right ? left - right : right - left;
+
+    private static ulong Below(ulong address) => address > JumpReach + 0x10000 ? address - JumpReach : 0x10000;
+
+    // The prefix a jump can carry without meaning anything: it moves the displacement one byte on.
+    private const byte IdlePrefix = 0x2E;
+
+    // Where a jump written over length bytes at rip can go, best first. The displacement's bytes past the site are
+    // the code behind it, so a short site leaves a choice only in the low ones.
+    private static List<(ulong Low, ulong High, int Prefixes)> JumpWindows(ulong rip, int length)
+    {
+        if (length >= EntryJumpBytes)
+        {
+            return [(Below(rip), rip + JumpReach, 0)];
+        }
+
+        var windows = new List<(ulong, ulong, int)>();
+        var behind = new byte[4];
+        if (!TryReadExecutableBytes(rip + (ulong)length, behind))
+        {
+            return windows;
+        }
+
+        for (var prefixCount = 0; prefixCount < length; prefixCount++)
+        {
+            var free = length - prefixCount - 1;
+            uint fixedPart = 0;
+            for (var index = free; index < 4; index++)
+            {
+                fixedPart |= (uint)behind[index - free] << (8 * index);
+            }
+
+            var target = unchecked(rip + (ulong)(prefixCount + EntryJumpBytes) + (ulong)(long)(int)fixedPart);
+            windows.Add((target, unchecked(target + (1UL << (8 * free))), prefixCount));
+        }
+
+        return windows;
+    }
+
+    private static bool InApplicationArea(ulong address) =>
+        address >= GuestAddressWindow.Start && address < SharpEmu.HLE.GuestMemoryLayout.ShiftedUserAreaEnd;
+
+    // size bytes of trampoline memory starting in [low, high), from a block that has room or a new one. New ones stay
+    // out of the application area, where a title may map later, unless the site itself is there.
+    private unsafe ulong TakeWindowCode(ulong low, ulong high, int size, ulong rip)
+    {
+        if (low < 0x10000 || low >= high || high >= 0x7FFF_0000_0000UL)
+        {
+            return 0;
+        }
+
+        // A site that can go anywhere leaves the small blocks to those that cannot.
+        var wide = high - low > 0x1000_0000;
+        var first = Math.Max(FirstAbove(_windowCodeBlocks, static block => block.Address, low) - 1, 0);
+        for (var index = first; index < _windowCodeBlocks.Count && _windowCodeBlocks[index].Address < high; index++)
+        {
+            var block = _windowCodeBlocks[index];
+            if (block.Address + (ulong)block.Size > low && (!wide || block.Size == WindowBlockBytes) &&
+                block.Take(low, high, size) is var taken && taken != 0)
+            {
+                return taken;
+            }
+        }
+
+        WindowCodeBlock? added = null;
+        if (wide && low < rip && high > rip)
+        {
+            var memory = (ulong)TryAllocateNear(rip, WindowBlockBytes);
+            if (memory != 0)
+            {
+                added = new WindowCodeBlock(memory, WindowBlockBytes);
+            }
+        }
+
+        if (added is null && (!InApplicationArea(low) || InApplicationArea(rip)))
+        {
+            var narrow = high - low <= 0x10000;
+            var bytes = narrow ? WindowNarrowBlockBytes : WindowBlockBytes;
+            var step = narrow ? (ulong)WindowNarrowBlockBytes : wide ? 0x1000_0000UL : 0x10_0000UL;
+            for (var candidate = low & ~(ulong)(WindowNarrowBlockBytes - 1); candidate < high && added is null; candidate += step)
+            {
+                var memory = (ulong)VirtualAlloc((void*)candidate, (nuint)bytes, 12288u, 64u);
+                if (memory == candidate)
+                {
+                    added = new WindowCodeBlock(memory, bytes);
+                }
+                else if (memory != 0)
+                {
+                    // The host takes the address for a hint.
+                    VirtualFree((void*)memory, 0u, 32768u);
+                }
+            }
+        }
+
+        if (added is null)
+        {
+            return 0;
+        }
+
+        new Span<byte>((void*)added.Address, added.Size).Fill(0xCC);
+        _windowCodeBlocks.Insert(FirstAbove(_windowCodeBlocks, static block => block.Address, added.Address), added);
+        _windowCodeBytes += added.Size;
+        return added.Take(low, high, size);
+    }
+
+    // Trampolines next to this one may be running: the page stays executable while it is written.
+    private static unsafe bool TryWriteWindowCode(ulong address, ReadOnlySpan<byte> code)
+    {
+        uint previous = 0;
+        if (!VirtualProtect((void*)address, (nuint)code.Length, PAGE_EXECUTE_READWRITE, &previous))
+        {
+            return false;
+        }
+
+        code.CopyTo(new Span<byte>((void*)address, code.Length));
+        VirtualProtect((void*)address, (nuint)code.Length, 32u, &previous);
+        FlushInstructionCache(GetCurrentProcess(), (void*)address, (nuint)code.Length);
+        return true;
+    }
+
+    private void NoteWindowSite(WindowSite site, ulong address, in Instruction instruction)
+    {
+        if (site.Jump is null)
+        {
+            if (_windowSitesFaulting <= 8)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] Blocked window: {instruction.Mnemonic} at 0x{site.Address:X16} ({instruction.Length} bytes) cannot be rewritten, nothing its jump reaches is free; it faults on every access.");
+            }
+
+            return;
+        }
+
+        var count = _windowSites.Count - _windowSitesFaulting;
+        if (count == 1)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Blocked window: the guest uses 0x{address:X}, which this host cannot map; its bytes are at +0x{GuestAddressWindow.TwinOffset:X} and " +
+                $"each access site is rewritten on its first use ({instruction.Mnemonic} at 0x{site.Address:X16}).");
+        }
+        else if (BitOperations.IsPow2(count) && count >= 16)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Blocked window: {count} access sites rewritten, {_windowSitesFaulting} keep faulting ({_windowSiteSlowFaults} faults), {_windowJumpsAimedAnew} jumps aimed anew, " +
+                $"{_windowCodeBytes / 1024} KiB of trampolines in {_windowCodeBlocks.Count} blocks.");
+        }
+    }
+
+    private void NoteSlowWindowFault()
+    {
+        if (++_windowSiteSlowFaults >= 1024 && BitOperations.IsPow2(_windowSiteSlowFaults))
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] Blocked window: {_windowSiteSlowFaults} accesses took the slow path at {_windowSitesFaulting} sites that could not be rewritten.");
+        }
+    }
+}

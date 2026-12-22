@@ -3641,6 +3641,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		{
 			var protections = new List<(ulong Start, ulong Size, uint Protection)>();
 			var previousBatch = _tlsWriteBatchRange;
+			TlsPatchCounts counts;
 			try
 			{
 				var allWritable = true;
@@ -3659,7 +3660,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				}
 
 				_tlsWriteBatchRange = allWritable ? new TlsPatchScanRange(rangeStart, rangeEnd) : null;
-				return ScanTlsPatternsInRange(rangeStart, rangeEnd);
+				counts = ScanTlsPatternsInRange(rangeStart, rangeEnd);
 			}
 			finally
 			{
@@ -3671,6 +3672,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 					FlushInstructionCache(GetCurrentProcess(), (void*)start, (nuint)size);
 				}
 			}
+
+			if (_windowSites.Count != 0)
+				TranslateMaskedAccesses();
+			return counts;
 		}
 	}
 
@@ -3702,6 +3707,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				if (instruction.Code != Code.INVALID)
 				{
 					counts += PatchDecodedTlsInstruction(in instruction);
+					NoteMaskedAccess(in instruction);
 				}
 			}
 		}
@@ -5167,7 +5173,12 @@ public sealed unsafe partial class DirectExecutionBackend :
 		var usesCachedCallbackStack = false;
 		if (stackAddress != 0 && stackSize >= 0x100)
 		{
-			callbackStackBase = stackAddress;
+			if (!SharpEmu.HLE.GuestMemory.GuestAddressWindow.TryGetStackTop(stackAddress, stackSize, out var callbackStackTop))
+			{
+				error = $"guest callback stack 0x{stackAddress:X}+0x{stackSize:X} is not contiguous on this host";
+				return false;
+			}
+			callbackStackBase = callbackStackTop - stackSize;
 			callbackStackSize = stackSize;
 		}
 		else

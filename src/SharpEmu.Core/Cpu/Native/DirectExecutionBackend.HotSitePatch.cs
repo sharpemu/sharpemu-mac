@@ -175,12 +175,13 @@ public sealed partial class DirectExecutionBackend
             // From here a fault at the site resumes in the stub.
             _patchedHotSites[rip] = stub;
 
-            Span<byte> tail = stackalloc byte[length - 1];
-            tail.Fill(0x90);
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tail, (int)displacement);
-            if (!WriteTlsInstructionLocked((nint)rip, [InvalidOpcodeByte]) ||
-                !WriteTlsInstructionLocked((nint)(rip + 1), tail) ||
-                !WriteTlsInstructionLocked((nint)rip, [0xE9]))
+            var jump = new byte[length];
+            jump.AsSpan().Fill(0x90);
+            jump[0] = 0xE9;
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(jump.AsSpan(1), (int)displacement);
+            var written = false;
+            ChangeGuestCode(rip, () => written = TryWriteSite(rip, jump));
+            if (!written)
             {
                 // The map keeps redirecting whatever state the bytes were left in.
                 return true;
@@ -201,6 +202,13 @@ public sealed partial class DirectExecutionBackend
 
         return true;
     }
+
+    /// <summary>Puts a jump over an instruction other threads may be running, in the order the top
+    /// of this file describes. Called under ImportStubPatchGate.</summary>
+    private static bool TryWriteSite(ulong address, byte[] bytes) =>
+        WriteTlsInstructionLocked((nint)address, [InvalidOpcodeByte]) &&
+        (bytes.Length == 1 || WriteTlsInstructionLocked((nint)(address + 1), bytes.AsSpan(1))) &&
+        WriteTlsInstructionLocked((nint)address, bytes.AsSpan(0, 1));
 
     /// <summary>The stub body for ADCX/ADOX dst, src (register or memory), without the jump
     /// back. Fails on a form it does not model: a segment override, or RSP as an operand.</summary>

@@ -1261,6 +1261,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public bool IsBackedView(ulong address)
     {
+        address = GuestAddressWindow.ToGuest(address);
         _gate.EnterReadLock();
         try
         {
@@ -1296,6 +1297,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public bool IsBackedRange(ulong address, ulong size)
     {
+        address = GuestAddressWindow.ToGuest(address);
         // A backed range confirmed from the view snapshot needs no lock; a miss (partly
         // unbacked, or a view being remapped) takes the locked path.
         if (_backedSpace is { } backed && !_disposed && backed.IsBackedWithoutLock(address, size))
@@ -1548,6 +1550,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data)
     {
+        address = GuestAddressWindow.ToGuest(address);
         _gate.EnterReadLock();
         try
         {
@@ -1561,6 +1564,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public bool TryReadBacking(ulong address, Span<byte> data)
     {
+        address = GuestAddressWindow.ToGuest(address);
         // The same lock-free single-view read TryRead takes first. The resource cache
         // validates every reused materialization through here, a few dozen ranges per
         // draw, and taking the gate for each one queued it behind every writer waiting
@@ -1592,26 +1596,29 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)
     {
         alias = 0;
-        return !_disposed && _backedSpace is { } backed && backed.TryResolveAlias(address, size, out alias);
+        return !_disposed && _backedSpace is { } backed && backed.TryResolveAlias(GuestAddressWindow.ToGuest(address), size, out alias);
     }
 
     public bool TryResolveBackingAliasSpan(ulong address, ulong size, out ulong alias)
     {
         alias = 0;
-        return !_disposed && _backedSpace is { } backed && backed.TryResolveAliasSpan(address, size, out alias);
+        return !_disposed && _backedSpace is { } backed && backed.TryResolveAliasSpan(GuestAddressWindow.ToGuest(address), size, out alias);
     }
 
-    // Backed views are mapped at their guest addresses, so a wholly backed range is its own
-    // host range however its pages are scattered over the backing.
+    // Backed views are mapped at their guest addresses, or at their twins in the window the host
+    // blocks, so a wholly backed range that crosses no edge of the window is one host range
+    // however its pages are scattered over the backing.
     public bool TryResolveBackedHostView(ulong address, ulong size, out ulong host)
     {
         host = 0;
-        if (size == 0 || size > ulong.MaxValue - address || !IsBackedRange(address, size))
+        address = GuestAddressWindow.ToGuest(address);
+        if (size == 0 || size > ulong.MaxValue - address || !IsBackedRange(address, size) ||
+            !GuestAddressWindow.IsContiguous(address, size))
         {
             return false;
         }
 
-        host = address;
+        host = GuestAddressWindow.ToHost(address);
         return true;
     }
 
@@ -2511,8 +2518,11 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         }
     }
 
+    // Guest code whose stack is in the window the host blocks runs with RSP at the stack's twin, so a pointer to a
+    // local arrives here as a twin. Every access by address names it by its guest address from here on.
     public bool TryRead(ulong virtualAddress, Span<byte> destination)
     {
+        virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
         // Backed guest memory is the shared backing itself, and the backing's view table
         // is readable without a lock; only other memory needs _gate to find its region.
         // Descriptor evaluation alone reads guest words ~40 at a time per draw here.
@@ -2764,6 +2774,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         out bool equal)
     {
         equal = false;
+        virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
         _gate.EnterReadLock();
         try
         {
@@ -2830,6 +2841,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
     {
+        virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
         OrdinaryWriteFailure failure = default;
         GuestSpaceOwner? diagnosticSpace = null;
         try
@@ -2882,6 +2894,8 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     //   ordinary writes run instead.
     public bool TryWritePair(ulong firstAddress, ReadOnlySpan<byte> first, ulong secondAddress, ReadOnlySpan<byte> second)
     {
+        firstAddress = GuestAddressWindow.ToGuest(firstAddress);
+        secondAddress = GuestAddressWindow.ToGuest(secondAddress);
         if (PairWriteEnabled && !first.IsEmpty && !second.IsEmpty && !GuestWriteWatch.Armed && !_disposed &&
             _backedSpace is { } backed)
         {
@@ -2910,6 +2924,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     public bool TryFillInPlace<TState>(ulong virtualAddress, int length, TState state, GuestSpanFill<TState> fill, out int filled)
     {
         filled = 0;
+        virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
         if (length <= 0 || GuestWriteWatch.Armed || _disposed || _backedSpace is not { } backed ||
             !backed.TryResolveAlias(virtualAddress, (ulong)length, out _))
         {
@@ -3157,6 +3172,8 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public bool TryCopy(ulong destinationAddress, ulong sourceAddress, ulong length)
     {
+        destinationAddress = GuestAddressWindow.ToGuest(destinationAddress);
+        sourceAddress = GuestAddressWindow.ToGuest(sourceAddress);
         if (length == 0)
         {
             return true;
@@ -3419,6 +3436,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public void* GetPointer(ulong virtualAddress)
     {
+        virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
         _gate.EnterReadLock();
         try
         {
@@ -3443,7 +3461,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                 }
             }
 
-            return (void*)virtualAddress;
+            return (void*)GuestAddressWindow.ToHost(virtualAddress);
         }
         finally
         {
@@ -3455,6 +3473,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public bool IsAccessible(ulong virtualAddress, ulong size)
     {
+        virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
         _gate.EnterReadLock();
         try
         {

@@ -1,0 +1,1223 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Runtime.InteropServices;
+using Iced.Intel;
+using SharpEmu.Core.Cpu;
+using SharpEmu.Core.Cpu.Native;
+using SharpEmu.Core.Loader;
+using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
+using SharpEmu.Libs.Fiber;
+using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.Kernel;
+using Xunit;
+using static Iced.Intel.AssemblerRegisters;
+
+namespace SharpEmu.Libs.Tests.Cpu;
+
+/// <summary>
+/// Guest code using addresses inside the window the host blocks, run natively with the real fault handler, each test
+/// in a worker process of its own. The instruction cases run one site four times: on ordinary memory, in the window
+/// (where it faults and is rewritten), in the window again and on ordinary memory again through the rewritten site.
+/// All four must leave the same registers, flags, vector registers, memory and stack behind.
+/// Plain arm64 `dotnet test` returns early: run these with the x64 SDK (docs/macos/testing.md).
+/// </summary>
+public sealed class BlockedWindowExecutionTests
+{
+    private static bool IsSupportedHost =>
+        RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsMacOS();
+
+    private static bool IsWorker => string.Equals(
+        Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable), "1", StringComparison.Ordinal);
+
+    private const string Completed = "[BLOCKED-WINDOW] completed";
+
+    private static async Task InWorker(string method, Action<Guest> body)
+    {
+        if (!IsSupportedHost)
+        {
+            return;
+        }
+
+        if (IsWorker)
+        {
+            // On a host that maps the window the twins serve it all the same.
+            GuestAddressWindow.EnabledOverride = true;
+            using var guest = new Guest();
+            body(guest);
+            File.WriteAllText(Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.FaultWorkerReportVariable)!, Completed);
+            return;
+        }
+
+        var report = Path.GetTempFileName();
+        try
+        {
+            var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(typeof(BlockedWindowExecutionTests), method, report);
+            Assert.True(result.Completed, result.Output);
+            Assert.True(result.ExitCode == 0, result.Output);
+            Assert.True(File.ReadAllText(report) == Completed, result.Output);
+        }
+        finally
+        {
+            File.Delete(report);
+        }
+    }
+
+    [Fact]
+    public Task EveryInstructionFormLeavesTheSameStateInTheWindowAsOutsideIt() =>
+        InWorker(nameof(EveryInstructionFormLeavesTheSameStateInTheWindowAsOutsideIt), guest =>
+        {
+            var failures = new List<string>();
+            var count = 0;
+            foreach (var test in InstructionCases())
+            {
+                Console.Error.WriteLine($"[BLOCKED-WINDOW] {test.Name}");
+                guest.RunCase(test, failures);
+                count++;
+            }
+
+            Assert.True(count > 100);
+            Assert.True(failures.Count == 0, string.Join('\n', failures));
+            Assert.Equal(0, guest.Backend.WindowAccessCounters.Unpatched);
+        });
+
+    private sealed record Case(string Name, Action<Assembler, ulong> Emit)
+    {
+        public Action<Registers, ulong>? Setup { get; init; }
+        public Action<Assembler, ulong>? Before { get; init; }
+        public Action<Assembler, ulong>? After { get; init; }
+        public Action<ulong, ulong>? Data { get; init; }
+
+        // A call: what is below the return address belongs to nobody.
+        public bool IsCall { get; init; }
+        public int Sites { get; init; } = 1;
+        public bool PerAddress { get; init; }
+
+        // Its first fault would end the process, so the scan of the code has to find it.
+        public bool IsMasked { get; init; }
+    }
+
+    private static Case C(string name, Action<Assembler> emit, Action<Registers, ulong>? setup = null) =>
+        new(name, (c, _) => emit(c)) { Setup = setup };
+
+    private static Case M(string name, Action<Assembler> emit) => new(name, (c, _) => emit(c)) { IsMasked = true };
+
+    // rbx is the address by default; the other registers hold distinct values.
+    private static IEnumerable<Case> InstructionCases()
+    {
+        // Moves of every size, register and immediate, with and without displacement and index.
+        yield return C("mov [rbx], rax", c => c.mov(__qword_ptr[rbx], rax));
+        yield return C("mov [rbx], eax", c => c.mov(__dword_ptr[rbx], eax));
+        yield return C("mov [rbx], ax", c => c.mov(__word_ptr[rbx], ax));
+        yield return C("mov [rbx], al", c => c.mov(__byte_ptr[rbx], al));
+        yield return C("mov [rbx], ah", c => c.mov(__byte_ptr[rbx], ah));
+        yield return C("mov ch, [rbx]", c => c.mov(ch, __byte_ptr[rbx]));
+        yield return C("mov [rbx], dil", c => c.mov(__byte_ptr[rbx], dil));
+        yield return C("mov [rbx], r13", c => c.mov(__qword_ptr[rbx], r13));
+        yield return C("mov qword [r15], 0", c => c.mov(__qword_ptr[r15], 0), (r, p) => r.R15 = p);
+        yield return C("mov byte [rbx+7], 5", c => c.mov(__byte_ptr[rbx + 7], 5));
+        yield return C("mov rax, [rbx]", c => c.mov(rax, __qword_ptr[rbx]));
+        yield return C("mov rbx, [rbx]", c => c.mov(rbx, __qword_ptr[rbx]));
+        yield return C("mov eax, [rbx]", c => c.mov(eax, __dword_ptr[rbx]));
+        yield return C("mov ax, [rbx]", c => c.mov(ax, __word_ptr[rbx]));
+        yield return C("mov r12, [r12+8]", c => c.mov(r12, __qword_ptr[r12 + 8]), (r, p) => r.R12 = p);
+        yield return C("mov r13, [r13]", c => c.mov(r13, __qword_ptr[r13]), (r, p) => r.R13 = p);
+        yield return C("mov [rbp-16], rcx", c => c.mov(__qword_ptr[rbp - 16], rcx), (r, p) => r.Rbp = p);
+        yield return C("mov [rbx+rcx*8+0x40], r9d", c => c.mov(__dword_ptr[rbx + rcx * 8 + 0x40], r9d));
+        yield return C("mov rax, [rcx+rbx]", c => c.mov(rax, __qword_ptr[rcx + rbx]));
+        yield return C("mov rcx, [rbx+rcx*4-0x80]", c => c.mov(rcx, __qword_ptr[rbx + rcx * 4 - 0x80]));
+        yield return C("mov rax, [rbx+0x12345]", c => c.mov(rax, __qword_ptr[rbx + 0x12345]), (r, p) => r.Rbx = p - 0x12345);
+        yield return C("the base below the window, the index inside it", c => c.mov(rax, __qword_ptr[rdx + rbx]), (r, _) => r.Rdx = 0x10);
+        yield return C("mov rax, [rbx+rcx] with a negative index", c => c.mov(rax, __qword_ptr[rbx + rcx]), (r, _) => r.Rcx = unchecked((ulong)-0x40));
+        yield return C("movzx eax, byte [rbx+5]", c => c.movzx(eax, __byte_ptr[rbx + 5]));
+        yield return C("movsx r8, word [rbx+6]", c => c.movsx(r8, __word_ptr[rbx + 6]));
+        yield return C("movsxd rdx, dword [rbx+4]", c => c.movsxd(rdx, __dword_ptr[rbx + 4]));
+        yield return C("movbe eax, [rbx]", c => c.movbe(eax, __dword_ptr[rbx]));
+        yield return C("movnti [rbx], rax", c => c.movnti(__qword_ptr[rbx], rax));
+
+        // Arithmetic: flags in, flags out.
+        yield return C("add [rbx], rax", c => c.add(__qword_ptr[rbx], rax));
+        yield return C("adc [rbx], rax", c => c.adc(__qword_ptr[rbx], rax));
+        yield return C("sbb rax, [rbx]", c => c.sbb(rax, __qword_ptr[rbx]));
+        yield return C("sub [rbx], ecx", c => c.sub(__dword_ptr[rbx], ecx));
+        yield return C("cmp [rbx], rax", c => c.cmp(__qword_ptr[rbx], rax));
+        yield return C("cmp byte [rbx], 3", c => c.cmp(__byte_ptr[rbx], 3));
+        yield return C("test [rbx], rdx", c => c.test(__qword_ptr[rbx], rdx));
+        yield return C("and [rbx], 0x7F", c => c.and(__qword_ptr[rbx], 0x7F));
+        yield return C("or [rbx], r14", c => c.or(__qword_ptr[rbx], r14));
+        yield return C("xor eax, [rbx]", c => c.xor(eax, __dword_ptr[rbx]));
+        yield return C("inc qword [rbx]", c => c.inc(__qword_ptr[rbx]));
+        yield return C("dec byte [rbx]", c => c.dec(__byte_ptr[rbx]));
+        yield return C("neg qword [rbx]", c => c.neg(__qword_ptr[rbx]));
+        yield return C("not dword [rbx]", c => c.not(__dword_ptr[rbx]));
+        yield return C("shl qword [rbx], cl", c => c.shl(__qword_ptr[rbx], cl));
+        yield return C("sar dword [rbx], 3", c => c.sar(__dword_ptr[rbx], 3));
+        yield return C("rcl qword [rbx], 1", c => c.rcl(__qword_ptr[rbx], 1));
+        yield return C("shld [rbx], rax, cl", c => c.shld(__qword_ptr[rbx], rax, cl));
+        yield return C("mul qword [rbx]", c => c.mul(__qword_ptr[rbx]));
+        yield return C("imul rax, [rbx], 7", c => c.imul(rax, __qword_ptr[rbx], 7));
+        yield return C("div qword [rbx]", c => c.div(__qword_ptr[rbx]), (r, _) => r.Rdx = 1);
+        yield return C("cmovne rax, [rbx]", c => c.cmovne(rax, __qword_ptr[rbx]));
+        yield return C("cmove eax, [rbx]", c => c.cmove(eax, __dword_ptr[rbx]));
+        yield return C("setb [rbx]", c => c.setb(__byte_ptr[rbx]));
+        yield return C("bsf rax, [rbx]", c => c.bsf(rax, __qword_ptr[rbx]));
+        yield return C("popcnt rax, [rbx]", c => c.popcnt(rax, __qword_ptr[rbx]));
+        yield return C("tzcnt rax, [rbx]", c => c.tzcnt(rax, __qword_ptr[rbx]));
+        yield return C("crc32 eax, [rbx]", c => c.crc32(eax, __dword_ptr[rbx]));
+        yield return C("andn rax, rcx, [rbx]", c => c.andn(rax, rcx, __qword_ptr[rbx]));
+        yield return C("shlx rax, [rbx], rcx", c => c.shlx(rax, __qword_ptr[rbx], rcx));
+        yield return C("rorx rcx, [rbx], 13", c => c.rorx(rcx, __qword_ptr[rbx], 13));
+        yield return C("bt qword [rbx], 9", c => c.bt(__qword_ptr[rbx], 9));
+        yield return C("bts dword [rbx], 30", c => c.bts(__dword_ptr[rbx], 30));
+        yield return C("btr [rbx], rcx reaching past the operand", c => c.btr(__qword_ptr[rbx], rcx), (r, _) => r.Rcx = 200);
+
+        // Atomic forms.
+        yield return C("xchg [rbx], rax", c => c.xchg(__qword_ptr[rbx], rax));
+        yield return C("xchg [rbx], rbx", c => c.xchg(__qword_ptr[rbx], rbx));
+        yield return C("lock xadd [rbx], rdx", c => c.@lock.xadd(__qword_ptr[rbx], rdx));
+        yield return C("lock inc dword [rbx]", c => c.@lock.inc(__dword_ptr[rbx]));
+        yield return C("lock or [rbx], r8", c => c.@lock.or(__qword_ptr[rbx], r8));
+        yield return C("lock bts dword [rbx], 4", c => c.@lock.bts(__dword_ptr[rbx], 4));
+        yield return C("lock cmpxchg [rbx], rcx, different", c => c.@lock.cmpxchg(__qword_ptr[rbx], rcx));
+        yield return C("lock cmpxchg [rbx], rcx, equal", c => c.@lock.cmpxchg(__qword_ptr[rbx], rcx), (r, p) => r.Rax = Guest.PatternAt(0));
+        yield return C("lock cmpxchg [rdi], ebx", c => c.@lock.cmpxchg(__dword_ptr[rdi], ebx), (r, p) => { r.Rdi = p; r.Rbx = 77; });
+        yield return C("lock cmpxchg8b [rsi]", c => c.@lock.cmpxchg8b(__qword_ptr[rsi]), (r, p) => { r.Rsi = p; r.Rbx = 4; });
+        yield return C("lock cmpxchg16b [rsi], different", c => c.@lock.cmpxchg16b(__xmmword_ptr[rsi]), (r, p) => { r.Rsi = p; r.Rbx = 4; });
+        yield return C("lock cmpxchg16b [rsi], equal", c => c.@lock.cmpxchg16b(__xmmword_ptr[rsi]), (r, p) =>
+        {
+            r.Rsi = p;
+            r.Rbx = 4;
+            r.Rax = Guest.PatternAt(0);
+            r.Rdx = Guest.PatternAt(8);
+        });
+
+        // Vectors.
+        yield return C("movups [rbx+1], xmm0", c => c.movups(__xmmword_ptr[rbx + 1], xmm0));
+        yield return C("movaps xmm1, [rbx]", c => c.movaps(xmm1, __xmmword_ptr[rbx]));
+        yield return C("movntdq [rbx], xmm2", c => c.movntdq(__xmmword_ptr[rbx], xmm2));
+        yield return C("movss xmm0, [rbx]", c => c.movss(xmm0, __dword_ptr[rbx]));
+        yield return C("movhps xmm0, [rbx]", c => c.movhps(xmm0, __qword_ptr[rbx]));
+        yield return C("movq [rbx], xmm3", c => c.movq(__qword_ptr[rbx], xmm3));
+        yield return C("paddd xmm0, [rbx]", c => c.paddd(xmm0, __xmmword_ptr[rbx]));
+        yield return C("pshufd xmm0, [rbx], 0x1B", c => c.pshufd(xmm0, __xmmword_ptr[rbx], 0x1B));
+        yield return C("pinsrw xmm1, [rbx], 3", c => c.pinsrw(xmm1, __word_ptr[rbx], 3));
+        yield return C("pextrq [rbx], xmm1, 1", c => c.pextrq(__qword_ptr[rbx], xmm1, 1));
+        yield return C("cvtsi2sd xmm0, qword [rbx]", c => c.cvtsi2sd(xmm0, __qword_ptr[rbx]));
+        yield return C("ptest xmm0, [rbx]", c => c.ptest(xmm0, __xmmword_ptr[rbx]));
+        yield return C("vmovdqu ymm1, [rbx+8]", c => c.vmovdqu(ymm1, __ymmword_ptr[rbx + 8]));
+        yield return C("vmovdqu [rbx+rcx*2], ymm2", c => c.vmovdqu(__ymmword_ptr[rbx + rcx * 2], ymm2));
+        yield return C("vpaddq ymm0, ymm1, [rbx]", c => c.vpaddq(ymm0, ymm1, __ymmword_ptr[rbx]));
+        yield return C("vbroadcastss ymm3, [rbx+4]", c => c.vbroadcastss(ymm3, __dword_ptr[rbx + 4]));
+        yield return M("vpmaskmovd [rbx], xmm1, xmm2", c => c.vpmaskmovd(__xmmword_ptr[rbx], xmm1, xmm2));
+        yield return M("vpmaskmovq [rbx+rcx*8], ymm1, ymm2", c => c.vpmaskmovq(__ymmword_ptr[rbx + rcx * 8], ymm1, ymm2));
+        yield return M("vmaskmovps [rbx+0x20], ymm3, ymm0", c => c.vmaskmovps(__ymmword_ptr[rbx + 0x20], ymm3, ymm0));
+        yield return M("vmaskmovps ymm1, ymm2, [rbx]", c => c.vmaskmovps(ymm1, ymm2, __ymmword_ptr[rbx]));
+        yield return M("vpmaskmovd xmm1, xmm2, [rbx+4]", c => c.vpmaskmovd(xmm1, xmm2, __xmmword_ptr[rbx + 4]));
+        yield return C("maskmovdqu xmm1, xmm2", c => c.maskmovdqu(xmm1, xmm2), (r, p) => r.Rdi = p);
+
+        // x87 and control words: the register state shows in the memory the code behind the site stores it to.
+        yield return new Case("fld tbyte [rbx]", (c, _) => c.fld(__tbyte_ptr[rbx]))
+        {
+            Data = static (p, _) => { Put(p, 0xC90F_DAA2_2168_C235); Put(p + 8, 0x4000); },
+            After = static (c, scratch) => c.AddInstruction(Instruction.Create(Code.Fstp_m80fp, At(scratch))),
+        };
+        yield return new Case("fstp tbyte [rbx]", (c, _) => c.fstp(__tbyte_ptr[rbx])) { Before = static (c, _) => c.fldpi() };
+        yield return new Case("fadd qword [rbx]", (c, _) => c.fadd(__qword_ptr[rbx]))
+        {
+            Data = static (p, _) => Put(p, BitConverter.DoubleToUInt64Bits(2.5)),
+            Before = static (c, _) => c.fld1(),
+            After = static (c, scratch) => c.AddInstruction(Instruction.Create(Code.Fstp_m64fp, At(scratch))),
+        };
+        yield return C("fnstcw [rbx]", c => c.fnstcw(__word_ptr[rbx]));
+        yield return C("stmxcsr [rbx]", c => c.stmxcsr(__dword_ptr[rbx]));
+        yield return new Case("ldmxcsr [rbx]", (c, _) => c.ldmxcsr(__dword_ptr[rbx]))
+        {
+            Data = static (p, _) => Put(p, 0x9FC0),
+            Before = static (c, scratch) => c.AddInstruction(Instruction.Create(Code.Stmxcsr_m32, At(scratch + 8))),
+            After = static (c, scratch) =>
+            {
+                c.AddInstruction(Instruction.Create(Code.Stmxcsr_m32, At(scratch)));
+                c.AddInstruction(Instruction.Create(Code.Ldmxcsr_m32, At(scratch + 8)));
+            },
+        };
+
+        // The stack and control flow.
+        yield return C("push qword [rbx]", c => c.push(__qword_ptr[rbx]));
+        yield return C("push qword [rbx+rcx*8]", c => c.push(__qword_ptr[rbx + rcx * 8]));
+        yield return C("pop qword [rbx]", c => c.pop(__qword_ptr[rbx]));
+        yield return C("mov [rbx], rsp", c => c.mov(__qword_ptr[rbx], rsp));
+        yield return new Case("mov rsp, [rbx]", (c, _) => c.mov(rsp, __qword_ptr[rbx])) { Data = static (p, stack) => Put(p, stack + 0x80) };
+        yield return new Case("xchg [rbx], rsp", (c, _) => c.xchg(__qword_ptr[rbx], rsp)) { Data = static (p, stack) => Put(p, stack - 0x80) };
+        yield return new Case("cmp rsp, [rbx]", (c, _) => c.cmp(rsp, __qword_ptr[rbx])) { Data = static (p, stack) => Put(p, stack) };
+        yield return C("mov rax, [rsp+rbx]", c => c.mov(rax, __qword_ptr[rsp + rbx]), (r, p) => r.Rbx = p - r.Rsp);
+        yield return C("mov [rsp+rbx*1+8], rcx", c => c.mov(__qword_ptr[rsp + rbx + 8], rcx), (r, p) => r.Rbx = p - r.Rsp);
+        yield return C("pop [rsp+rbx]", c => c.pop(__qword_ptr[rsp + rbx]), (r, p) => r.Rbx = p - r.Rsp);
+        yield return C("push [rsp+rbx]", c => c.push(__qword_ptr[rsp + rbx]), (r, p) => r.Rbx = p - r.Rsp);
+        yield return new Case("call [rbx+0x18]", (c, _) => c.call(__qword_ptr[rbx + 0x18])) { IsCall = true };
+        yield return new Case("call [r11]", (c, _) => c.call(__qword_ptr[r11])) { IsCall = true, Setup = (r, p) => r.R11 = p + 0x18 };
+        yield return new Case("jmp [rbx+0x18]", (c, _) => c.jmp(__qword_ptr[rbx + 0x18]));
+        yield return new Case("jmp [rbx+rcx*8]", (c, _) => c.jmp(__qword_ptr[rbx + rcx * 8]));
+
+        // 64-bit absolute addresses are part of the code, so each address has code of its own.
+        yield return new Case("mov rax, [abs64]", (c, address) => c.db(MoffsBytes([0x48, 0xA1], address))) { PerAddress = true };
+        yield return new Case("mov [abs64], al", (c, address) => c.db(MoffsBytes([0xA2], address))) { PerAddress = true };
+        yield return new Case("mov [abs64], eax", (c, address) => c.db(MoffsBytes([0xA3], address))) { PerAddress = true };
+
+        // Strings: each pointer may be in the window or not.
+        yield return C("rep stosb", c => c.rep.stosb(), (r, p) => { r.Rdi = p; r.Rcx = 0x73; });
+        yield return C("rep stosq", c => c.rep.stosq(), (r, p) => { r.Rdi = p; r.Rcx = 0x20; });
+        yield return C("rep stosb, nothing to do", c => c.rep.stosb(), (r, p) => { r.Rdi = p; r.Rcx = 0; });
+        yield return C("rep movsb, both", c => c.rep.movsb(), (r, p) => { r.Rsi = p + 0x100; r.Rdi = p; r.Rcx = 0x55; });
+        yield return C("rep movsq, from the stack", c => c.rep.movsq(), (r, p) => { r.Rsi = r.Rsp; r.Rdi = p; r.Rcx = 0x10; });
+        yield return C("rep movsd, to the stack", c => c.rep.movsd(), (r, p) => { r.Rsi = p; r.Rdi = r.Rsp + 0x40; r.Rcx = 0x10; });
+        yield return C("rep movsb, backwards", c => c.rep.movsb(), (r, p) =>
+        {
+            r.Rsi = p + 0x80;
+            r.Rdi = p + 0x90;
+            r.Rcx = 0x60;
+            r.Flags |= 0x400;
+        });
+        yield return C("movsq", c => c.movsq(), (r, p) => { r.Rsi = p + 8; r.Rdi = p + 0x40; });
+        yield return C("stosd", c => c.stosd(), (r, p) => r.Rdi = p);
+        yield return C("lodsb", c => c.lodsb(), (r, p) => r.Rsi = p);
+        yield return C("repne scasb, found", c => c.repne.scasb(), (r, p) => { r.Rdi = p; r.Rcx = 0x40; r.Rax = Guest.PatternByteAt(0x21); });
+        yield return C("repne scasb, not found", c => c.repne.scasb(), (r, p) => { r.Rdi = p; r.Rcx = 3; r.Rax = Guest.PatternByteAt(0x21); });
+        yield return new Case("repe cmpsb, equal to the end", (c, _) => c.repe.cmpsb())
+        {
+            Setup = (r, p) => { r.Rsi = p; r.Rdi = p + 0x100; r.Rcx = 0x40; },
+            Data = static (p, _) => CopyOperand(p, differentAt: -1),
+        };
+        yield return new Case("repe cmpsb, different", (c, _) => c.repe.cmpsb())
+        {
+            Setup = (r, p) => { r.Rsi = p; r.Rdi = p + 0x100; r.Rcx = 0x40; },
+            Data = static (p, _) => CopyOperand(p, differentAt: 0x13),
+        };
+
+        // Registers the code behind the site overwrites are not saved; it must not be able to tell.
+        yield return new Case("add [rbx], rax with dead registers behind it", (c, _) => c.add(__qword_ptr[rbx], rax))
+        {
+            After = static (c, _) => { c.mov(ecx, 5); c.mov(rdx, rbx); c.setc(sil); },
+        };
+        yield return new Case("mov rax, [rbx+rsi*2] with dead registers behind it", (c, _) => c.mov(rax, __qword_ptr[rbx + rsi * 2]))
+        {
+            Setup = (r, _) => r.Rsi = 0x10,
+            After = static (c, _) => { c.mov(rcx, rax); c.xor(edx, edx); },
+        };
+
+        // The first loop of the title that faulted at 0x11_0020_0000: a free list written into fresh memory.
+        yield return new Case("free list loop", (c, _) =>
+        {
+            var next = c.CreateLabel();
+            c.Label(ref next);
+            c.mov(__qword_ptr[r15 + 8], rax);
+            c.mov(rax, r15);
+            c.add(r15, 0x10);
+            c.dec(rcx);
+            c.jne(next);
+        })
+        { Setup = (r, p) => { r.R15 = p; r.Rcx = 12; r.Rax = 0; } };
+    }
+
+    // The state is reached relative to RIP: no register is free around the site.
+    private static MemoryOperand At(ulong address) => new(Register.RIP, unchecked((long)address), 8);
+
+    private static unsafe void Put(ulong pointer, ulong value) => *(ulong*)pointer = value;
+
+    private static unsafe void CopyOperand(ulong pointer, int differentAt)
+    {
+        Buffer.MemoryCopy((void*)pointer, (void*)(pointer + 0x100), 0x40, 0x40);
+        if (differentAt >= 0)
+        {
+            *(byte*)(pointer + 0x100 + (ulong)differentAt) ^= 0x80;
+        }
+    }
+
+    private static byte[] MoffsBytes(byte[] opcode, ulong address) => [.. opcode, .. BitConverter.GetBytes(address)];
+
+    [Fact]
+    public Task AStringRunsOverTheWindowsEndInEitherDirection() =>
+        InWorker(nameof(AStringRunsOverTheWindowsEndInEitherDirection), guest =>
+        {
+            const ulong size = 0x20000;
+            var across = guest.MapFixed(GuestAddressWindow.End - size / 2, size);
+            var ordinary = guest.Map(size);
+            var other = guest.Map(size);
+            var pattern = new byte[size];
+            new System.Random(7).NextBytes(pattern);
+            Assert.True(guest.Memory.TryWrite(other, pattern));
+            var read = new byte[size];
+
+            // rep movsb and rep movsq into the range, forwards: rdi, rsi and rcx as the instruction leaves them.
+            var copy = guest.Emit(c => { c.mov(rcx, rdx); c.rep.movsb(); c.mov(rax, rdi); c.sub(rax, rsi); c.add(rax, rcx); c.ret(); });
+            Assert.Equal(across - other, guest.Call(copy, across, other, size));
+            Assert.True(guest.Memory.TryRead(across, read));
+            Assert.Equal(pattern, read);
+
+            // Out of it, by quadwords.
+            var copyQuads = guest.Emit(c => { c.mov(rcx, rdx); c.shr(rcx, 3); c.rep.movsq(); c.mov(rax, rdi); c.ret(); });
+            Assert.Equal(ordinary + size, guest.Call(copyQuads, ordinary, across, size));
+            Assert.True(guest.Memory.TryRead(ordinary, read));
+            Assert.Equal(pattern, read);
+
+            // Backwards, from the last byte.
+            Array.Reverse(pattern);
+            Assert.True(guest.Memory.TryWrite(other, pattern));
+            var copyBack = guest.Emit(c =>
+            {
+                c.mov(rcx, rdx);
+                c.lea(rdi, __[rdi + rdx - 1]);
+                c.lea(rsi, __[rsi + rdx - 1]);
+                c.std();
+                c.rep.movsb();
+                c.cld();
+                c.mov(rax, rdi);
+                c.ret();
+            });
+            Assert.Equal(across - 1, guest.Call(copyBack, across, other, size));
+            Assert.True(guest.Memory.TryRead(across, read));
+            Assert.Equal(pattern, read);
+
+            // A fill, and a comparison that ends at a difference on the far side.
+            var fill = guest.Emit(c => { c.mov(rcx, rdx); c.mov(eax, esi); c.rep.stosb(); c.mov(rax, rdi); c.ret(); });
+            Assert.Equal(across + size, guest.Call(fill, across, 0x5A, size));
+            Assert.True(guest.Memory.TryRead(across, read));
+            Assert.All(read, value => Assert.Equal(0x5A, value));
+            Assert.Equal(ordinary + size, guest.Call(fill, ordinary, 0x5A, size));
+            Assert.True(guest.Memory.TryWrite(across + size / 2 + 0x123, new byte[] { 1 }));
+            var compare = guest.Emit(c => { c.mov(rcx, rdx); c.repe.cmpsb(); c.setne(al); c.movzx(eax, al); c.shl(rax, 63); c.or(rax, rcx); c.ret(); });
+            Assert.Equal((1UL << 63) | (size / 2 - 0x124), guest.Call(compare, across, ordinary, size));
+        });
+
+    [Fact]
+    public Task TheTwoTitlesThatFailedAtBootGetThroughTheirFirstUseOfTheWindow() =>
+        InWorker(nameof(TheTwoTitlesThatFailedAtBootGetThroughTheirFirstUseOfTheWindow), guest =>
+        {
+            // A free list over fresh direct memory mapped fixed at 0x11_0020_0000.
+            const ulong listBase = 0x11_0020_0000;
+            const ulong listSize = 0x20_0000;
+            Assert.Equal(listBase, guest.MapFixed(listBase, listSize));
+            var list = guest.Emit(c =>
+            {
+                c.push(r15);
+                c.mov(r15, rdi);
+                c.mov(rcx, rsi);
+                c.xor(eax, eax);
+                c.db(0x49, 0xC7, 0x07, 0, 0, 0, 0); // mov qword ptr [r15], 0: the instruction of the report
+                var next = c.CreateLabel();
+                c.Label(ref next);
+                c.mov(__qword_ptr[r15 + 8], rax);
+                c.mov(rax, r15);
+                c.add(r15, 0x10);
+                c.dec(rcx);
+                c.jne(next);
+                c.pop(r15);
+                c.ret();
+            });
+            const ulong nodes = listSize / 0x10;
+            // The guest gets back the pointers it computed, not where they are here.
+            Assert.Equal(listBase + (nodes - 1) * 0x10, guest.Call(list, listBase, nodes));
+            for (var node = 0UL; node < nodes; node += 0x1357)
+            {
+                Assert.Equal(node == 0 ? 0 : listBase + (node - 1) * 0x10, guest.Read(listBase + node * 0x10 + 8));
+            }
+
+            // The emulator's own memset called for 0x20_0000_0000, batch-mapped, and re-protected before.
+            const ulong poolBase = 0x20_0000_0000;
+            const ulong poolSize = 0x1_0000;
+            guest.BatchMapFixed(poolBase, poolSize);
+            guest.Protect(poolBase, poolSize);
+            var before = guest.Backend.WindowAccessCounters;
+            var memset = guest.EmitStub(DirectExecutionBackend.EmitGuestRosettaMemorySetStub(guest.UnexpectedSlowPath));
+            Assert.Equal(poolBase, guest.Call(memset, poolBase, 0xFF, poolSize));
+            var pool = new byte[poolSize];
+            Assert.True(guest.Memory.TryRead(poolBase, pool));
+            Assert.All(pool, value => Assert.Equal(0xFF, value));
+            Assert.True(guest.Backend.WindowAccessCounters.Patched > before.Patched, "the stub's stores were not translated");
+
+            // And the memcpy stub, into, out of and inside the window.
+            var memcpy = guest.EmitStub(DirectExecutionBackend.EmitGuestRosettaMemoryCopyStub(guest.UnexpectedSlowPath));
+            var ordinary = guest.Map(poolSize);
+            new System.Random(3).NextBytes(pool);
+            Assert.True(guest.Memory.TryWrite(ordinary, pool));
+            foreach (var (to, from, length) in new[]
+            {
+                (poolBase + 3, ordinary, poolSize - 3), (listBase, poolBase + 3, 0x4321UL), (ordinary + 1, listBase, 0x4321UL), (ordinary + 0x8000, listBase, 7UL),
+            })
+            {
+                Assert.Equal(to, guest.Call(memcpy, to, from, length));
+                Assert.Equal(guest.ReadBytes(from, length), guest.ReadBytes(to, length));
+            }
+
+            Assert.Equal(0, guest.Backend.WindowAccessCounters.Unpatched);
+        });
+
+    [Fact]
+    public Task ASiteTooShortForAJumpIsRewrittenThroughTheBytesBehindItOrKeepsFaulting() =>
+        InWorker(nameof(ASiteTooShortForAJumpIsRewrittenThroughTheBytesBehindItOrKeepsFaulting), guest =>
+        {
+            var window = guest.MapFixed(0x12_0000_0000, 0x10000);
+            (byte[] Site, ulong Offset, Func<ulong, ulong> Stored)[] stores =
+            [
+                ([0x89, 0x0F], 0, value => (uint)value),                                  // mov [rdi], ecx
+                ([0x48, 0x89, 0x0F], 0, value => value),                                  // mov [rdi], rcx
+                ([0x48, 0x89, 0x4F, 0x08], 8, value => value),                            // mov [rdi+8], rcx
+                ([0x48, 0x89, 0x4C, 0x27, 0x10], 0x10, value => value),                   // mov [rdi+0x10], rcx with an idle index
+                ([0x48, 0xC7, 0x07, 0x44, 0x33, 0x22, 0x11], 0, _ => 0x1122_3344),        // mov qword [rdi], 0x11223344
+            ];
+            var serial = 0;
+            foreach (var (site, offset, stored) in stores)
+            {
+                // How many forms of the jump (without a prefix, with one, ...) find what they reach taken.
+                var forms = site.Length >= 5 ? 1 : site.Length;
+                foreach (var blocked in site.Length >= 5 ? new[] { 0 } : new[] { 0, 1, forms }.Distinct())
+                {
+                    // The bytes behind a short site become part of its jump: they must keep their meaning, and a jump
+                    // to them must still find them. Different ones each time, so every case has targets of its own.
+                    serial++;
+                    // add, or, xor eax, imm32: with EAX zero each leaves the constant.
+                    byte opcode = blocked == 0 ? (byte)0x05 : blocked == 1 ? (byte)0x0D : (byte)0x35;
+                    byte[] behind = [opcode, (byte)(0x10 + serial), (byte)(0x20 + serial), (byte)(0x30 + serial), 0x00];
+                    var added = (ulong)BitConverter.ToUInt32(behind, 1);
+                    var function = guest.Emit(c =>
+                    {
+                        var skip = c.CreateLabel();
+                        c.mov(rcx, rsi);
+                        c.xor(eax, eax);
+                        c.test(rdx, rdx);
+                        c.jne(skip);
+                        c.db(site);
+                        c.Label(ref skip);
+                        c.db(behind);
+                        c.ret();
+                    });
+                    byte[] whole = [.. site, .. behind];
+                    var at = function + (ulong)guest.ReadCode(function, 0x40).AsSpan().IndexOf(whole);
+                    var label = $"{site.Length} bytes, {blocked} of {forms} forms blocked";
+                    for (var form = 0; form < blocked; form++)
+                    {
+                        Assert.True(guest.BlockJumpTarget(at, site.Length, form), $"{label}: form {form}");
+                    }
+
+                    var before = guest.Backend.WindowAccessCounters;
+                    const ulong calls = 5;
+                    for (var call = 1UL; call <= calls; call++)
+                    {
+                        var target = window + 0x100 * call;
+                        var value = 0x7766_5544_1111_0000 + call;
+                        Assert.Equal(added, guest.Call(function, target, value));
+                        Assert.Equal(stored(value), site.Length == 2 ? (uint)guest.Read(target + offset) : guest.Read(target + offset));
+                        Assert.Equal(added, guest.Call(function, target, value, 1)); // past the store, onto the bytes behind it
+                    }
+
+                    var after = guest.Backend.WindowAccessCounters;
+                    var rewritten = blocked < forms;
+                    Assert.True(after.Patched - before.Patched == (rewritten ? 1 : 0), label);
+                    Assert.True(after.Unpatched - before.Unpatched == (rewritten ? 0 : 1), label);
+                    // One that stays as it is works all the same: every access faults and is done in the trampoline.
+                    Assert.True(after.SlowFaults - before.SlowFaults == (rewritten ? 0 : (long)calls - 1), label);
+                    Assert.True(!guest.ReadCode(at, site.Length).AsSpan().SequenceEqual(site) == rewritten, label);
+                    Assert.Equal(behind, guest.ReadCode(at + (ulong)site.Length, behind.Length));
+                }
+            }
+        });
+
+    [Fact]
+    public Task NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn() =>
+        InWorker(nameof(NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn), guest =>
+        {
+            var window = guest.MapFixed(0x16_0000_0000, 0x10000);
+            var ordinary = guest.Map(0x10000);
+            // Stores of rcx through rdi, rsi and rdx. A site is rewritten when its own pointer is in the window, so the
+            // pointers choose the order; a short one's jump ends in the bytes of the next.
+            byte[][][] rows =
+            [
+                [[0x89, 0x0F], [0x89, 0x0E], [0x89, 0x0A]],
+                [[0x48, 0x89, 0x0F], [0x48, 0x89, 0x0E], [0x48, 0x89, 0x0A]],
+                [[0x48, 0x89, 0x4F, 0x00], [0x48, 0x89, 0x4E, 0x00], [0x48, 0x89, 0x4A, 0x00]],
+                [[0x89, 0x0F], [0x48, 0x89, 0x0E], [0x48, 0x89, 0x4A, 0x00]],
+                [[0x48, 0x89, 0x4F, 0x00], [0x89, 0x0E], [0x48, 0x89, 0x8A, 0, 0, 0, 0]],
+                [[0x89, 0x0F], [0x48, 0x89, 0x8E, 0, 0, 0, 0], [0x89, 0x0A]],
+            ];
+            int[][] orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+            var value = 0x1000UL;
+            foreach (var row in rows)
+            {
+                foreach (var order in orders)
+                {
+                    var function = guest.Emit(c =>
+                    {
+                        c.mov(rcx, rdi);
+                        c.shr(rcx, 48);
+                        c.shl(rdi, 16);
+                        c.shr(rdi, 16);
+                        foreach (var site in row)
+                        {
+                            c.db(site);
+                        }
+
+                        c.mov(eax, 0x600D);
+                        c.ret();
+                    });
+                    var before = guest.Backend.WindowAccessCounters;
+                    for (var step = 1; step <= order.Length; step++)
+                    {
+                        // The step's site for the first time, then every mix of those rewritten so far.
+                        var known = order[..step];
+                        foreach (var mix in Enumerable.Range(0, 8).Where(mix => known.Contains(order[step - 1]) && Enumerable.Range(0, 3).All(site => (mix & (1 << site)) == 0 || known.Contains(site))).Reverse())
+                        {
+                            value++;
+                            var pointers = new ulong[3];
+                            for (var site = 0; site < 3; site++)
+                            {
+                                pointers[site] = ((mix & (1 << site)) != 0 ? window : ordinary) + 0x100 * (ulong)(site + 1);
+                            }
+
+                            Assert.Equal(0x600DUL, guest.Call(function, pointers[0] | (value << 48), pointers[1], pointers[2]));
+                            Assert.All(pointers, pointer => Assert.Equal(value, guest.Read(pointer) & 0xFFFF));
+                        }
+
+                        var now = guest.Backend.WindowAccessCounters;
+                        Assert.Equal(step, now.Patched + now.Unpatched - before.Patched - before.Unpatched);
+                    }
+                }
+            }
+
+            var counters = guest.Backend.WindowAccessCounters;
+            Assert.True(counters.AimedAnew > 0, "no jump leaned on a neighbour");
+            // Among so many, a few may find nothing in reach; most must not.
+            Assert.True(counters.Unpatched * 10 < counters.Patched, counters.ToString());
+        });
+
+    [Fact]
+    public Task ASiteBesideAnInstructionRewrittenForAnotherReasonKeepsItsJump() =>
+        InWorker(nameof(ASiteBesideAnInstructionRewrittenForAnotherReasonKeepsItsJump), guest =>
+        {
+            var window = guest.MapFixed(0x16_0000_0000, 0x10000);
+            // ADCX faults under Rosetta and is rewritten after some faults (HotSitePatch): next to a short store, and with
+            // an operand in the window itself.
+            var function = guest.Emit(c =>
+            {
+                c.mov(rax, rsi);
+                c.mov(rcx, rsi);
+                c.clc();
+                c.mov(__qword_ptr[rdi], rcx);
+                c.adcx(rax, rcx);
+                c.adcx(rax, __qword_ptr[rdi]);
+                c.ret();
+            });
+            for (var call = 1UL; call <= 50; call++)
+            {
+                Assert.Equal(3 * call, guest.Call(function, window + 0x10 * call, call));
+                Assert.Equal(call, guest.Read(window + 0x10 * call));
+            }
+        });
+
+    [Fact]
+    public Task MaskedAccessesAreRewrittenBeforeOneOfThemMeetsTheWindow() =>
+        InWorker(nameof(MaskedAccessesAreRewrittenBeforeOneOfThemMeetsTheWindow), guest =>
+        {
+            var window = guest.MapFixed(0x16_0000_0000, 0x10000);
+            var ordinary = guest.Map(0x10000);
+            var masked = guest.Emit(c =>
+            {
+                c.vpcmpeqd(xmm0, xmm0, xmm0);
+                c.vmovq(xmm1, rsi);
+                c.vmaskmovps(__xmmword_ptr[rdi], xmm0, xmm1);
+                c.vpmaskmovq(xmm2, xmm0, __xmmword_ptr[rdi]);
+                c.vmovq(rax, xmm2);
+                c.ret();
+            });
+            var plain = guest.Emit(c => { c.mov(__qword_ptr[rdi], rsi); c.ret(); });
+            guest.Scan(masked, plain);
+            // A title that stays out of the window runs its code as it is.
+            var code = guest.ReadCode(masked, 0x20);
+            Assert.Equal(7UL, guest.Call(masked, ordinary, 7));
+            Assert.Equal(code, guest.ReadCode(masked, 0x20));
+            Assert.Equal(0, guest.Backend.WindowAccessCounters.Patched);
+            // The first access of any kind in there takes them along.
+            guest.Call(plain, window, 1);
+            Assert.Equal(3, guest.Backend.WindowAccessCounters.Patched);
+            Assert.Equal(8UL, guest.Call(masked, window + 0x20, 8));
+            Assert.Equal(8UL, guest.Read(window + 0x20));
+            Assert.Equal(9UL, guest.Call(masked, ordinary, 9));
+        });
+
+    [Fact]
+    public Task CodeTheGuestReplacesIsTranslatedAgain() =>
+        InWorker(nameof(CodeTheGuestReplacesIsTranslatedAgain), guest =>
+        {
+            var window = guest.MapFixed(0x16_0000_0000, 0x10000);
+            byte[] store = [0x48, 0x89, 0x37, 0x31, 0xC0, 0xC3, 0x90, 0x90]; // mov [rdi], rsi; xor eax, eax; ret
+            byte[] load = [0x48, 0x8B, 0x07, 0x48, 0x01, 0xF0, 0xC3, 0x90]; // mov rax, [rdi]; add rax, rsi; ret
+            var function = guest.Emit(c => c.db(store));
+            Assert.Equal(0UL, guest.Call(function, window, 0x111));
+            Assert.Equal(0UL, guest.Call(function, window + 8, 0x222));
+            guest.ReplaceCode(function, load);
+            Assert.Equal(0x111UL + 5, guest.Call(function, window, 5));
+            Assert.Equal(0x222UL + 6, guest.Call(function, window + 8, 6));
+            guest.ReplaceCode(function, store);
+            Assert.Equal(0UL, guest.Call(function, window, 0x333));
+            Assert.Equal(0x333UL, guest.Read(window));
+        });
+
+    [Fact]
+    public Task ThreadsMeetingAtFreshSitesLoseNoUpdate() =>
+        InWorker(nameof(ThreadsMeetingAtFreshSitesLoseNoUpdate), guest =>
+        {
+            const int threads = 4, sites = 64, rounds = 12;
+            const ulong passes = 50;
+            var window = guest.MapFixed(0x13_0000_0000, 0x10000);
+            for (var round = 0; round < rounds; round++)
+            {
+                // Fresh code every round, so all threads arrive at sites that are not rewritten yet, short ones among them.
+                var function = guest.Emit(c =>
+                {
+                    var again = c.CreateLabel();
+                    c.Label(ref again);
+                    for (var site = 0; site < sites; site++)
+                    {
+                        c.@lock.inc(site == 0 ? __qword_ptr[rdi] : __qword_ptr[rdi + 8 * site]);
+                    }
+
+                    c.dec(rsi);
+                    c.jne(again);
+                    c.xor(eax, eax);
+                    c.ret();
+                });
+                var counters = window + (ulong)round * 0x400;
+                guest.RunThreads(threads, function, counters, passes);
+                for (var site = 0; site < sites; site++)
+                {
+                    Assert.Equal(threads * passes, guest.Read(counters + 8 * (ulong)site));
+                }
+            }
+
+            Assert.Equal(sites * rounds, guest.Backend.WindowAccessCounters.Patched + guest.Backend.WindowAccessCounters.Unpatched);
+        });
+
+    [Fact]
+    public Task AWatchedPageInTheWindowReportsTheGuestsAddressAndTheAccessResumes() =>
+        InWorker(nameof(AWatchedPageInTheWindowReportsTheGuestsAddressAndTheAccessResumes), guest =>
+        {
+            const GuestPageProtection readWrite = GuestPageProtection.Read | GuestPageProtection.Write;
+            const ulong size = 0x10000;
+            var window = guest.MapFixed(0x14_0000_0000, size);
+            using var gpu = new GuestGpuMemory(guest.Memory);
+            gpu.Register(window, size, readWrite);
+            var store = new WatchingStore(() => gpu.Pages.RemoveWatch(window + 0x4000, 0x4000, blockReads: false));
+            gpu.AttachStores(store, null);
+            GuestGpuMemoryHook.Attach(gpu);
+            try
+            {
+                var write = guest.Emit(c => { c.mov(__qword_ptr[rdi + 0x18], rsi); c.mov(rax, __qword_ptr[rdi + 0x18]); c.ret(); });
+                // Watched before the site was ever translated, and again after it was: two faults the first time.
+                foreach (var value in new[] { 0x1234UL, 0x5678UL })
+                {
+                    gpu.Pages.AddWatch(window + 0x4000, 0x4000, blockReads: false);
+                    Assert.Equal(value, guest.Call(write, window + 0x4000, value));
+                    Assert.Equal(value, guest.Read(window + 0x4018));
+                    Assert.Equal(window + 0x4000, Assert.Single(store.Writes)); // the page, by the guest's address
+                    store.Writes.Clear();
+                }
+            }
+            finally
+            {
+                GuestGpuMemoryHook.Attach(null);
+            }
+        });
+
+    private sealed class WatchingStore(Action release) : IGuestBufferStore
+    {
+        public List<ulong> Writes { get; } = [];
+
+        public bool MarkCpuWrite(ulong address, ulong size)
+        {
+            Writes.Add(address);
+            release();
+            return true;
+        }
+
+        public bool DownloadToCpu(ulong address, ulong size) => true;
+    }
+
+    [Fact]
+    public Task CodeRunsOnAStackInTheWindow() =>
+        InWorker(nameof(CodeRunsOnAStackInTheWindow), guest =>
+        {
+            const ulong size = 0x10000;
+            var stack = guest.MapFixed(0x15_0000_0000, size);
+            // Pushes, a call, the red zone, and a pointer to a local handed on as an address.
+            var function = guest.Emit(c =>
+            {
+                var callee = c.CreateLabel();
+                var end = c.CreateLabel();
+                c.push(rbp);
+                c.mov(rbp, rsp);
+                c.sub(rsp, 0x40);
+                c.mov(__qword_ptr[rsp + 0x10], rsi);
+                c.lea(rax, __[rsp + 0x10]);
+                c.mov(__qword_ptr[rdi], rax); // where the local is, for the test
+                c.call(callee);
+                c.jmp(end);
+                c.Label(ref callee);
+                c.mov(__qword_ptr[rsp - 0x40], rax);
+                c.mov(rax, __qword_ptr[rsp - 0x40]);
+                c.mov(rax, __qword_ptr[rax]);
+                c.ret();
+                c.Label(ref end);
+                c.leave();
+                c.ret();
+            });
+            var result = guest.Map(0x4000);
+            Assert.Equal(0xABCDUL, guest.Call(function, result, 0xABCD, stack: stack, stackSize: size));
+            // The emulator takes that pointer for guest memory: the same bytes as the guest's own address names.
+            var local = guest.Read(result);
+            Assert.True(GuestAddressWindow.ContainsTwin(local));
+            Assert.Equal(0xABCDUL, guest.Read(local));
+            Assert.Equal(0xABCDUL, guest.Read(GuestAddressWindow.ToGuest(local)));
+            Assert.InRange(GuestAddressWindow.ToGuest(local), stack, stack + size - 1);
+
+            // A stack across the window's edge is refused before anything runs on it.
+            var across = guest.MapFixed(GuestAddressWindow.End - 0x8000, size);
+            Assert.False(guest.TryCall(function, result, 1, 0, across, size, out _, out var error));
+            Assert.Contains("not contiguous", error);
+        });
+
+    /// <summary>The registers a case starts with.</summary>
+    private sealed class Registers
+    {
+        public ulong Rax = 0x1111_2222_3333_4444, Rcx = 3, Rdx = 0x8765_4321_0000_00FF, Rbx, Rsp, Rbp = 0xB0B0_0001, Rsi = 0x51,
+            Rdi = 0xD1D1_D1D1, R8 = 0x0808_0808_0808_0808, R9 = 0x99, R10 = 0xA0A, R11 = 0xB0B, R12 = 0xC0C, R13 = 0xD0D, R14 = 0xE0E0_0000,
+            R15 = 0xF0F, Flags = 0x203; // carry set
+
+        public ulong[] InOrder() => [Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15];
+    }
+
+    /// <summary>A loaded guest with backed memory in and out of the window.</summary>
+    private sealed unsafe class Guest : IDisposable
+    {
+        private const int CodeBytes = 0x40_0000;
+        private static readonly Register[] Order =
+        [
+            Register.RAX, Register.RCX, Register.RDX, Register.RBX, Register.RSP, Register.RBP, Register.RSI, Register.RDI, Register.R8,
+            Register.R9, Register.R10, Register.R11, Register.R12, Register.R13, Register.R14, Register.R15,
+        ];
+
+        private const int In = 0, InFlags = 0x80, InVectors = 0x100, Out = 0x200, OutFlags = 0x280, OutVectors = 0x300, HostStack = 0x400, Scratch = 0x440;
+        private const int ScratchBytes = 0x10;
+
+        private const int DataBefore = 0x200, DataBytes = 0x600;
+        private const int StackAbove = 0x200, RedZone = 128;
+
+        private readonly BackedKernelMemory _kernel = new(256UL * 1024 * 1024);
+        private readonly CpuDispatcher _dispatcher;
+        private readonly CpuContext _context;
+        private readonly ulong _code;
+        private readonly ulong _state;
+        private readonly ulong _ordinary;
+        private readonly ulong _window;
+        private readonly ulong _stack;
+        private ulong _codeUsed;
+        private ulong _direct;
+
+        public Guest()
+        {
+            var modules = new ModuleManager();
+            modules.Freeze();
+            var image = new SelfLoader().Load(Gen5NativeReturnSmokeTests.BuildSyntheticElf([0xC3]), _kernel.Memory);
+            _kernel.ResetOutput(); // loading an image clears the memory it is loaded into
+            Backend = new DirectExecutionBackend(modules);
+            _dispatcher = new CpuDispatcher(_kernel.Memory, modules, Backend);
+            // The entry (xor eax, eax; ret) sets up the native session and installs the fault bridge.
+            Assert.Equal(OrbisGen2Result.ORBIS_GEN2_OK, _dispatcher.DispatchEntry(image.EntryPoint, Generation.Gen5, image.ImportStubs,
+                image.RuntimeSymbols, "blocked-window", new CpuExecutionOptions
+                {
+                    CpuEngine = CpuExecutionEngine.NativeOnly,
+                    EnableDisasmDiagnostics = false,
+                    StrictDynlibResolution = true,
+                    ImportTraceLimit = 0,
+                    DebugHook = null,
+                }));
+            _context = new CpuContext(new TrackedCpuMemory(_kernel.Memory), Generation.Gen5);
+            // One allocation: the code and, out of its pages, the state it reaches relative to RIP.
+            _code = (ulong)HostMemory.Alloc((void*)0x9_0000_0000, CodeBytes, HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_EXECUTE_READWRITE);
+            Assert.NotEqual(0UL, _code);
+            _state = _code + CodeBytes - 0x10000;
+            Assert.True(HostMemory.Protect((void*)_state, 0x10000, HostMemory.PAGE_READWRITE, out _));
+            UnexpectedSlowPath = (nint)Emit(c => { c.mov(rax, 0xBAD_0BAD_0BAD); c.ret(); });
+            _ordinary = Map(0x40000);
+            _window = MapFixed(0x18_0000_0000, 0x40000);
+            _stack = Map(0x10000) + 0x8000;
+        }
+
+        public DirectExecutionBackend Backend { get; }
+        public SharpEmu.Core.Memory.PhysicalVirtualMemory Memory => _kernel.Memory;
+        public nint UnexpectedSlowPath { get; }
+
+        public static byte PatternByteAt(int offset) => unchecked((byte)(offset * 37 + (offset >> 8) * 11 + 0x5B));
+
+        public static ulong PatternAt(int offset)
+        {
+            var value = 0UL;
+            for (var index = 7; index >= 0; index--)
+            {
+                value = (value << 8) | PatternByteAt(offset + index);
+            }
+
+            return value;
+        }
+
+        public ulong Map(ulong size) => MapAt(0, size);
+
+        public ulong MapFixed(ulong address, ulong size)
+        {
+            Assert.Equal(address, MapAt(address, size));
+            return address;
+        }
+
+        private ulong MapAt(ulong address, ulong size)
+        {
+            var offset = _direct;
+            _direct += size;
+            _kernel.Allocate(offset, size);
+            return _kernel.Map(offset, size, address);
+        }
+
+        public void BatchMapFixed(ulong address, ulong size)
+        {
+            var offset = _direct;
+            _direct += size;
+            _kernel.Allocate(offset, size);
+            KernelBlockedWindowTests.BatchMapOne(_kernel, address, offset, size);
+        }
+
+        public void Protect(ulong address, ulong size) => KernelBlockedWindowTests.Protect(_kernel, address, size, 0x33);
+
+        public ulong Read(ulong address)
+        {
+            Span<byte> value = stackalloc byte[8];
+            Assert.True(Memory.TryRead(address, value));
+            return BitConverter.ToUInt64(value);
+        }
+
+        public byte[] ReadBytes(ulong address, ulong size)
+        {
+            var bytes = new byte[size];
+            Assert.True(Memory.TryRead(address, bytes));
+            return bytes;
+        }
+
+        public byte[] ReadCode(ulong address, int length) => new ReadOnlySpan<byte>((void*)address, length).ToArray();
+
+        public ulong EmitStub(IReadOnlyList<byte> code)
+        {
+            var bytes = new byte[code.Count];
+            for (var index = 0; index < bytes.Length; index++)
+            {
+                bytes[index] = code[index];
+            }
+
+            return Place(_ => bytes);
+        }
+
+        public ulong Emit(Action<Assembler> emit) => Place(address =>
+        {
+            var assembler = new Assembler(64);
+            emit(assembler);
+            using var stream = new MemoryStream();
+            assembler.Assemble(new StreamCodeWriter(stream), address);
+            return stream.ToArray();
+        });
+
+        /// <summary>What happens to code when it is loaded.</summary>
+        public void Scan(ulong start, ulong end) => Backend.RescanTlsPatternsIfExecutable(start, end - start, HostMemory.PAGE_EXECUTE_READ);
+
+        private ulong Place(Func<ulong, byte[]> encode)
+        {
+            var address = _code + _codeUsed;
+            var bytes = encode(address);
+            _codeUsed = (_codeUsed + (ulong)bytes.Length + 0x1F) & ~0xFUL;
+            Assert.True(_codeUsed < CodeBytes - 0x10000);
+            ReplaceCode(address, bytes);
+            return address;
+        }
+
+        public void ReplaceCode(ulong address, byte[] bytes)
+        {
+            // Rewriting a site leaves its page read-execute.
+            Assert.True(HostMemory.Protect((void*)address, (nuint)bytes.Length, HostMemory.PAGE_EXECUTE_READWRITE, out _));
+            Marshal.Copy(bytes, 0, (nint)address, bytes.Length);
+            Assert.True(HostMemory.Protect((void*)address, (nuint)bytes.Length, HostMemory.PAGE_EXECUTE_READ, out _));
+        }
+
+        public ulong Call(ulong function, ulong first, ulong second = 0, ulong third = 0, ulong stack = 0, ulong stackSize = 0)
+        {
+            Assert.True(TryCall(function, first, second, third, stack, stackSize, out var value, out var error), error);
+            return value;
+        }
+
+        public bool TryCall(ulong function, ulong first, ulong second, ulong third, ulong stack, ulong stackSize, out ulong value, out string? error) =>
+            Backend.TryCallGuestFunction(_context, function, first, second, third, stack, stackSize, "blocked-window", out value, out error);
+
+        public void RunThreads(int count, ulong function, ulong first, ulong second)
+        {
+            using var start = new Barrier(count);
+            var errors = new string?[count];
+            var threads = new Thread[count];
+            for (var index = 0; index < count; index++)
+            {
+                var slot = index;
+                Assert.True(Memory.TryAllocateAtOrAbove(0x3_0000_0000, 0x10000, executable: false, 0x4000, out var stack));
+                threads[slot] = new Thread(() =>
+                {
+                    var context = new CpuContext(new TrackedCpuMemory(Memory), Generation.Gen5);
+                    start.SignalAndWait();
+                    errors[slot] = Backend.TryCallGuestFunction(context, function, first, second, 0, stack, 0x10000, $"blocked-window-{slot}", out _, out var error)
+                        ? null
+                        : error ?? "failed";
+                });
+                threads[slot].Start();
+            }
+
+            foreach (var thread in threads)
+            {
+                Assert.True(thread.Join(TimeSpan.FromSeconds(30)), "a guest thread did not return");
+            }
+
+            Assert.All(errors, Assert.Null);
+        }
+
+        /// <summary>Takes the pages that one form of the jump at a short site can reach.</summary>
+        public bool BlockJumpTarget(ulong site, int length, int prefixes)
+        {
+            var free = length - prefixes - 1;
+            uint high = 0;
+            for (var index = free; index < 4; index++)
+            {
+                high |= (uint)*(byte*)(site + (ulong)(length + index - free)) << (8 * index);
+            }
+
+            var target = unchecked(site + (ulong)(prefixes + 5) + (ulong)(long)(int)high);
+            var page = target & ~0x3FFFUL;
+            var end = (target + (1UL << (8 * free)) + 5 + 0x3FFF) & ~0x3FFFUL;
+            return HostMemory.Alloc((void*)page, (nuint)(end - page), HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_READWRITE) == (void*)page;
+        }
+
+        private sealed record Snapshot(ulong[] Registers, ulong Flags, byte[] Vectors, byte[] Scratch, byte[] Data, byte[] Stack);
+
+        public void RunCase(Case test, List<string> failures)
+        {
+            var ordinary = _ordinary + 0x20000;
+            var window = _window + 0x20000;
+            var function = BuildCase(test, ordinary, out var behind);
+            var windowFunction = function;
+            if (test.PerAddress)
+            {
+                windowFunction = BuildCase(test, window, out _);
+            }
+
+            var before = Backend.WindowAccessCounters.Patched;
+            var expected = Run(test, function, ordinary, behind);
+            if (Backend.WindowAccessCounters.Patched != before)
+            {
+                failures.Add($"{test.Name}: rewritten without a fault in the window");
+            }
+
+            if (test.IsMasked)
+            {
+                Scan(function, behind);
+            }
+
+            Compare(test, "first access", expected, Run(test, windowFunction, window, behind), failures);
+            var patched = Backend.WindowAccessCounters.Patched - before;
+            // An access the window's instruction never makes (a string of length zero) does not fault.
+            if (patched != test.Sites && !test.Name.Contains("nothing to do", StringComparison.Ordinal))
+            {
+                failures.Add($"{test.Name}: {patched} sites rewritten, expected {test.Sites}");
+            }
+
+            Compare(test, "through the jump", expected, Run(test, windowFunction, window, behind), failures);
+            if (!test.PerAddress)
+            {
+                Compare(test, "through the jump, outside the window", expected, Run(test, windowFunction, ordinary, behind), failures);
+            }
+
+            if (Backend.WindowAccessCounters.Patched - before != patched)
+            {
+                failures.Add($"{test.Name}: a rewritten site was rewritten again");
+            }
+        }
+
+        // Loads the state, runs the case's instruction, stores the state. behind is the code after the instruction.
+        private ulong BuildCase(Case test, ulong target, out ulong behind)
+        {
+            var afterOffset = 0UL;
+            MemoryOperand State(int offset) => At(_state + (ulong)offset);
+            var address = Place(at =>
+            {
+                var c = new Assembler(64);
+                foreach (var register in new[] { rbx, rbp, r12, r13, r14, r15 })
+                {
+                    c.push(register);
+                }
+
+                c.AddInstruction(Instruction.Create(Code.Mov_rm64_r64, State(HostStack), Register.RSP));
+                for (var index = 0; index < 4; index++)
+                {
+                    c.AddInstruction(Instruction.Create(Code.VEX_Vmovdqu_ymm_ymmm256, Register.YMM0 + index, State(InVectors + 32 * index)));
+                }
+
+                test.Before?.Invoke(c, _state + Scratch);
+                c.AddInstruction(Instruction.Create(Code.Push_rm64, State(InFlags)));
+                c.popfq();
+                for (var index = 0; index < Order.Length; index++)
+                {
+                    c.AddInstruction(Instruction.Create(Code.Mov_r64_rm64, Order[index], State(In + 8 * index)));
+                }
+
+                test.Emit(c, target);
+                var after = c.CreateLabel();
+                c.Label(ref after);
+                c.nop(); // holds the label where the site's code may end in a branch
+                test.After?.Invoke(c, _state + Scratch);
+                for (var index = 0; index < Order.Length; index++)
+                {
+                    c.AddInstruction(Instruction.Create(Code.Mov_rm64_r64, State(Out + 8 * index), Order[index]));
+                }
+
+                c.AddInstruction(Instruction.Create(Code.Mov_r64_rm64, Register.RSP, State(HostStack)));
+                c.pushfq();
+                c.AddInstruction(Instruction.Create(Code.Pop_rm64, State(OutFlags)));
+                c.cld();
+                for (var index = 0; index < 4; index++)
+                {
+                    c.AddInstruction(Instruction.Create(Code.VEX_Vmovdqu_ymmm256_ymm, State(OutVectors + 32 * index), Register.YMM0 + index));
+                }
+
+                foreach (var register in new[] { r15, r14, r13, r12, rbp, rbx })
+                {
+                    c.pop(register);
+                }
+
+                c.ret();
+                using var stream = new MemoryStream();
+                var result = c.Assemble(new StreamCodeWriter(stream), at, BlockEncoderOptions.ReturnNewInstructionOffsets);
+                afterOffset = result.GetLabelRIP(after) - at;
+                return stream.ToArray();
+            });
+            behind = address + afterOffset;
+            return address;
+        }
+
+        private Snapshot Run(Case test, ulong function, ulong target, ulong behind)
+        {
+            var data = (byte*)GuestAddressWindow.ToHost(target);
+            for (var offset = -DataBefore; offset < DataBytes - DataBefore; offset++)
+            {
+                data[offset] = PatternByteAt(offset);
+            }
+
+            // A pointer to the code behind the site, for the forms that go where memory says.
+            *(ulong*)(data + 0x18) = behind;
+            test.Data?.Invoke((ulong)data, _stack);
+            for (var offset = -StackAbove; offset < StackAbove; offset++)
+            {
+                *(byte*)(_stack + (ulong)offset) = unchecked((byte)(offset * 13 + 7));
+            }
+
+            var registers = new Registers { Rbx = target, Rsp = _stack };
+            test.Setup?.Invoke(registers, target);
+            var state = (byte*)_state;
+            new Span<byte>(state, 0x500).Clear();
+            var values = registers.InOrder();
+            for (var index = 0; index < values.Length; index++)
+            {
+                ((ulong*)(state + In))[index] = values[index];
+            }
+
+            *(ulong*)(state + InFlags) = registers.Flags;
+            for (var index = 0; index < 128; index++)
+            {
+                state[InVectors + index] = unchecked((byte)(index * 29 + 0x61));
+            }
+
+            Call(function, 0);
+            // Pointers to the operand compare by their distance from it.
+            var outRegisters = new ulong[16];
+            for (var index = 0; index < outRegisters.Length; index++)
+            {
+                var value = ((ulong*)(state + Out))[index];
+                outRegisters[index] = value - (target - 0x20000) < 0x40000 ? value - target + 0xAAAA_0000_0000 : value;
+            }
+
+            if (values[3] == target - _stack && outRegisters[3] == values[3])
+            {
+                outRegisters[3] = 0xAAAA_0000_0001; // the operand's distance from RSP
+            }
+
+            var stackLow = test.IsCall ? -8 : -RedZone;
+            return new Snapshot(
+                outRegisters,
+                *(ulong*)(state + OutFlags),
+                new Span<byte>(state + OutVectors, 128).ToArray(),
+                new Span<byte>(state + Scratch, ScratchBytes).ToArray(),
+                Relative(new Span<byte>(data - DataBefore, DataBytes), target),
+                new Span<byte>((byte*)_stack + stackLow, StackAbove - stackLow).ToArray());
+        }
+
+        // Memory with the pointers a case stored in it replaced the same way.
+        private static byte[] Relative(ReadOnlySpan<byte> memory, ulong target)
+        {
+            var copy = memory.ToArray();
+            for (var offset = 0; offset + 8 <= copy.Length; offset += 8)
+            {
+                var value = BitConverter.ToUInt64(copy, offset);
+                if (value - (target - 0x20000) < 0x40000)
+                {
+                    BitConverter.TryWriteBytes(copy.AsSpan(offset), value - target + 0xAAAA_0000_0000);
+                }
+            }
+
+            return copy;
+        }
+
+        private static void Compare(Case test, string pass, Snapshot expected, Snapshot actual, List<string> failures)
+        {
+            for (var index = 0; index < 16; index++)
+            {
+                if (expected.Registers[index] != actual.Registers[index])
+                {
+                    failures.Add($"{test.Name}, {pass}: {Order[index]} is 0x{actual.Registers[index]:X}, expected 0x{expected.Registers[index]:X}");
+                }
+            }
+
+            if (expected.Flags != actual.Flags)
+            {
+                failures.Add($"{test.Name}, {pass}: flags 0x{actual.Flags:X}, expected 0x{expected.Flags:X}");
+            }
+
+            Differ("vectors", expected.Vectors, actual.Vectors);
+            Differ("stored state", expected.Scratch, actual.Scratch);
+            Differ("memory", expected.Data, actual.Data);
+            Differ("stack", expected.Stack, actual.Stack);
+
+            void Differ(string what, byte[] wanted, byte[] got)
+            {
+                var at = wanted.AsSpan().CommonPrefixLength(got);
+                if (at != wanted.Length)
+                {
+                    failures.Add($"{test.Name}, {pass}: {what} differ at +0x{at:X}: 0x{got[at]:X2}, expected 0x{wanted[at]:X2}");
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            FiberExports.ResetRuntimeState();
+            _dispatcher.Dispose();
+            _kernel.Dispose();
+        }
+    }
+}

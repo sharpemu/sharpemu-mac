@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Host.MacOS;
@@ -283,44 +284,43 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
         }
     }
 
-    // SHARPEMU_VA_HOLE_VIRTUAL=1 (experimental): macOS 27 keeps [0x10_0000_0000, 0x70_0000_0000) as
-    // its GPU carveout, where no process can map anything. A guest view there is kept as a record
-    // alone: reserving, mapping, unmapping and protecting it change only the bookkeeping, and the
-    // emulator reaches its bytes through the backing (HLE reads and writes, the GPU's windows) - the
-    // guest's own CPU code still cannot. Ghost of Tsushima streams its textures into fixed pages there.
-    internal static readonly bool CarveoutVirtual =
-        Environment.GetEnvironmentVariable("SHARPEMU_VA_HOLE_VIRTUAL") == "1";
-    private const ulong CarveoutStart = 0x10_0000_0000UL;
-    private const ulong CarveoutEnd = 0x70_0000_0000UL;
-
-    private static bool InVirtualCarveout(ulong address, ulong size) =>
-        CarveoutVirtual && size != 0 && address >= CarveoutStart && address < CarveoutEnd && size <= CarveoutEnd - address;
-
+    // Views are recorded, watched and queried by guest address; every native call below takes the piece's
+    // host address, which differs only inside the window macOS 27 blocks (GuestAddressWindow). A range that
+    // crosses an edge of the window is contiguous for the guest and in two places here.
     public ulong ReserveHole(ulong address, ulong size)
     {
         lock (HostViewRegions.Gate)
         {
-            if (InVirtualCarveout(address, size) && address % Granularity == 0)
+            if (!HostViewMemory.IsValidRange(address, size) || address % Granularity != 0) return 0;
+            foreach (var piece in GuestAddressWindow.Split(address, size))
             {
-                HostViewRegions.Replace(address, size, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
-                return address;
+                if (ReserveHoleCore(piece) != 0) continue;
+                // Exact or nothing: the pieces before this one are fresh reservations of this call.
+                foreach (var done in GuestAddressWindow.Split(address, piece.OffsetFrom(address)))
+                    mach_vm_deallocate(mach_task_self(), done.Host, done.Size);
+                if (piece.Host != piece.Guest) ReportTwinTaken(piece);
+                return 0;
             }
 
-            var result = ReserveHoleCore(address, size);
-            if (result != 0)
-                HostViewRegions.Replace(address, size, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
-            return result;
+            HostViewRegions.Replace(address, size, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
+            return address;
         }
     }
 
-    private ulong ReserveHoleCore(ulong address, ulong size)
-    {
-        if (!HostViewMemory.IsValidRange(address, size) || address % Granularity != 0)
-        {
-            return 0;
-        }
+    private static int _twinTakenLogs;
 
-        if (MacMappedCopyState.Ledger is { } ledger && !ledger.BeforeNativeEffect(address, size)) return 0;
+    // Nothing but guest memory belongs at the twins; a refusal there is a host mapping in the way.
+    private static void ReportTwinTaken(GuestAddressWindow.Piece piece)
+    {
+        if (Interlocked.Increment(ref _twinTakenLogs) <= 8)
+            Console.Error.WriteLine(
+                $"[HOSTMEM][ERROR] Guest range 0x{piece.Guest:X}+0x{piece.Size:X} lies in the host's blocked window and its twin at 0x{piece.Host:X} could not be reserved: " +
+                DescribeNativeRegion(piece.Guest, piece.Size));
+    }
+
+    private static ulong ReserveHoleCore(GuestAddressWindow.Piece piece)
+    {
+        if (MacMappedCopyState.Ledger is { } ledger && !ledger.BeforeNativeEffect(piece.Guest, piece.Size)) return 0;
 
         // Darwin has no MAP_FIXED_NOREPLACE, and mmap's address argument is only
         // a hint there. On Apple Silicon the hint is ignored outright: every
@@ -334,7 +334,7 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
         // here, so a placement answer costs one syscall instead of a hint
         // attempt that is known to miss. (The Linux backend keeps the mmap path:
         // MAP_FIXED_NOREPLACE gives it the same exact-or-fail guarantee there.)
-        return ReserveHoleDarwinFixed(address, size);
+        return ReserveHoleDarwinFixed(piece.Host, piece.Size);
     }
 
     // Reserve exactly [address, address + size) or fail, without overwriting
@@ -373,7 +373,13 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
 
         lock (HostViewRegions.Gate)
         {
-            ReserveFreeAddressRangesLocked(start, end - start, Math.Max(minimumSize, Granularity), reserved);
+            foreach (var piece in GuestAddressWindow.Split(start, end - start))
+            {
+                // Ranges in the blocked window are reserved when a title asks for them: few ever do, and
+                // holding all of it would cost every title some 3,000 map entries.
+                if (piece.Host == piece.Guest)
+                    ReserveFreeAddressRangesLocked(piece.Guest, piece.Size, Math.Max(minimumSize, Granularity), reserved);
+            }
         }
 
         return reserved;
@@ -381,7 +387,7 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
 
     private void ReserveFreeAddressRangesLocked(ulong address, ulong size, ulong minimumSize, List<HostAddressRange> reserved)
     {
-        if (ReserveHoleCore(address, size) == address)
+        if (ReserveHoleCore(new(address, address, size)) == address)
         {
             HostViewRegions.Replace(address, size, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
             if (reserved.Count != 0 && reserved[^1].Address + reserved[^1].Size == address)
@@ -470,14 +476,18 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     {
         var end = size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
         var parts = new List<string>();
+        const ulong CarveoutStart = GuestMemoryLayout.UserAreaStart;
+        const ulong CarveoutEnd = GuestMemoryLayout.HostBlockedWindowEnd;
         if (OperatingSystem.IsMacOSVersionAtLeast(27) && address < CarveoutEnd && end > CarveoutStart)
         {
-            parts.Add($"macos27-carveout[0x{CarveoutStart:X},0x{CarveoutEnd:X}) {(CarveoutVirtual ? "virtual" : "unmappable")}");
+            parts.Add($"macos27-carveout[0x{CarveoutStart:X},0x{CarveoutEnd:X}) {(GuestAddressWindow.Enabled ? $"mapped at +0x{GuestAddressWindow.TwinOffset:X}" : "unmappable")}");
         }
 
         var task = mach_task_self();
         var info = stackalloc uint[VM_REGION_SUBMAP_SHORT_INFO_COUNT_64];
-        var cursor = address;
+        // Where the range's bytes are; a range across the window's edge is described from its first piece.
+        var cursor = GuestAddressWindow.ToHost(address);
+        end = GuestAddressWindow.IsContiguous(address, end - address) ? cursor + (end - address) : end;
         var listed = 0;
         while (cursor < end && listed < 4)
         {
@@ -532,18 +542,19 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
             { failure = HostViewFailure.OffsetOutOfBounds; return false; }
             lock (HostViewRegions.Gate)
             {
-                if (InVirtualCarveout(address, size))
-                {
-                    HostViewRegions.Replace(address, size, HostMemory.MEM_COMMIT, HostViewRegions.RawProtection(protection));
-                    failure = HostViewFailure.None;
-                    return true;
-                }
-
                 failure = HostViewFailure.WrongHostAddress;
                 var ledger = MacMappedCopyState.Ledger;
                 var prepared = ledger?.PrepareView(backing, address, size, offset, protection);
                 if (ledger is not null && !ledger.BeforeNativeEffect(address, size)) return false;
-                if (!TryMapViewCore(backing, address, offset, size, protection, out failure)) return false;
+                foreach (var piece in GuestAddressWindow.Split(address, size))
+                {
+                    if (TryMapViewCore(backing, piece.Host, offset + piece.OffsetFrom(address), piece.Size, protection, out failure)) continue;
+                    // The caller keeps a hole on failure, so the pieces already mapped become one again.
+                    foreach (var done in GuestAddressWindow.Split(address, piece.OffsetFrom(address)))
+                        if (!MapNoAccess(done))
+                            throw new InvalidOperationException($"A partly mapped view at 0x{address:X} could not be undone.");
+                    return false;
+                }
                 HostViewRegions.Replace(address, size, HostMemory.MEM_COMMIT, HostViewRegions.RawProtection(protection));
                 ledger?.PublishView(prepared);
                 return true;
@@ -611,7 +622,7 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
         lock (HostViewRegions.Gate)
         {
             if (MacMappedCopyState.Ledger is { } ledger && !ledger.BeforeNativeEffect(address, size)) return false;
-            if (mprotect((nint)address, (nuint)size, GetNativeProtection(protection)) != 0) return false;
+            if (!ProtectPieces(address, size, GetNativeProtection(protection))) return false;
             HostViewRegions.Replace(address, size, HostMemory.MEM_COMMIT, HostViewRegions.RawProtection(protection));
             return true;
         }
@@ -623,19 +634,13 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     {
         lock (HostViewRegions.Gate)
         {
-            if (InVirtualCarveout(address, size))
-            {
-                HostViewRegions.ChangeProtection(address, size, HostViewRegions.RawProtection(protection));
-                return true;
-            }
-
             var ledger = MacMappedCopyState.Ledger;
             var prepared = ledger?.PrepareProtectionChange(address, size, protection);
             if (ledger is not null && !ledger.BeginProtectionChange(prepared, address, size)) return false;
             var complete = false;
             try
             {
-                if (mprotect((nint)address, (nuint)size, GetNativeProtection(protection)) != 0) return false;
+                if (!ProtectPieces(address, size, GetNativeProtection(protection))) return false;
                 HostViewRegions.ChangeProtection(address, size, HostViewRegions.RawProtection(protection));
                 complete = true;
                 return true;
@@ -644,8 +649,18 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
         }
     }
 
-    // The region table keeps every page's access as ChangeAccess/ChangeDerivedAccess set it (carveout pages included,
-    // whose access lives only in the table), so the shadow table is the authority, as on Linux.
+    private static bool ProtectPieces(ulong address, ulong size, int native)
+    {
+        foreach (var piece in GuestAddressWindow.Split(address, size))
+            if (mprotect((nint)piece.Host, (nuint)piece.Size, native) != 0) return false;
+        return true;
+    }
+
+    private static bool MapNoAccess(GuestAddressWindow.Piece piece) =>
+        mmap((nint)piece.Host, (nuint)piece.Size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == (nint)piece.Host;
+
+    // The region table keeps every page's access as ChangeAccess/ChangeDerivedAccess set it, by guest address,
+    // so the shadow table is the authority, as on Linux.
     public IReadOnlyList<HostPageAccess> QueryAccess(ulong address, ulong size)
     {
         lock (HostViewRegions.Gate)
@@ -669,13 +684,6 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
         if (!HostMappedCopyLedger.IsValidDerivedProtection(guestAccess, derivedHostAccess)) return false;
         lock (HostViewRegions.Gate)
         {
-            if (InVirtualCarveout(address, size))
-            {
-                HostViewRegions.ChangeProtection(address, size, HostViewRegions.RawProtection(derivedHostAccess));
-                nativeResult = 0;
-                return true;
-            }
-
             var ledger = MacMappedCopyState.Ledger;
             HostMappedCopyLedger.ProtectionChange? prepared = null;
             HostMappedCopyLedger.DerivedProtectionReceipt receipt = default;
@@ -691,9 +699,12 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
             var complete = false;
             try
             {
-                nativeResult = mprotect((nint)address, (nuint)size, GetNativeProtection(derivedHostAccess));
-                nativeError = nativeResult == 0 ? 0 : Marshal.GetLastPInvokeError(); // before any helper/call
-                if (nativeResult != 0) return false;
+                foreach (var piece in GuestAddressWindow.Split(address, size))
+                {
+                    nativeResult = mprotect((nint)piece.Host, (nuint)piece.Size, GetNativeProtection(derivedHostAccess));
+                    nativeError = nativeResult == 0 ? 0 : Marshal.GetLastPInvokeError(); // before any helper/call
+                    if (nativeResult != 0) return false;
+                }
                 HostViewRegions.ChangeProtection(address, size, HostViewRegions.RawProtection(derivedHostAccess));
                 complete = true;
                 return true;
@@ -720,7 +731,7 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
             var complete = false;
             try
             {
-                nativeResult = mach_vm_protect(mach_task_self(), address, size, 1, PROT_READ);
+                nativeResult = mach_vm_protect(mach_task_self(), GuestAddressWindow.ToHost(address), size, 1, PROT_READ);
                 complete = nativeResult == KERN_SUCCESS;
                 return complete;
             }
@@ -732,14 +743,9 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     {
         lock (HostViewRegions.Gate)
         {
-            if (InVirtualCarveout(address, size))
-            {
-                HostViewRegions.Replace(address, size, HostMemory.MEM_FREE_STATE, HostMemory.PAGE_NOACCESS);
-                return true;
-            }
-
             if (MacMappedCopyState.Ledger is { } ledger && !ledger.BeforeNativeEffect(address, size)) return false;
-            if (munmap((nint)address, (nuint)size) != 0) return false;
+            foreach (var piece in GuestAddressWindow.Split(address, size))
+                if (munmap((nint)piece.Host, (nuint)piece.Size) != 0) return false;
             HostViewRegions.Replace(address, size, HostMemory.MEM_FREE_STATE, HostMemory.PAGE_NOACCESS);
             return true;
         }
@@ -749,15 +755,9 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     {
         lock (HostViewRegions.Gate)
         {
-            if (InVirtualCarveout(address, size))
-            {
-                HostViewRegions.Replace(address, size, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
-                return true;
-            }
-
             if (MacMappedCopyState.Ledger is { } ledger && !ledger.BeforeNativeEffect(address, size)) return false;
-            var ptr = mmap((nint)address, (nuint)size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-            if (ptr == MAP_FAILED || (ulong)ptr != address) return false;
+            foreach (var piece in GuestAddressWindow.Split(address, size))
+                if (!MapNoAccess(piece)) return false;
             HostViewRegions.Replace(address, size, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
             return true;
         }

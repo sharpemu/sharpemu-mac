@@ -607,9 +607,10 @@ public static partial class KernelMemoryCompatExports
         replaced = [];
         if ((flags & OrbisKernelMapFixed) != 0)
         {
-            // The host cannot place anything in its blocked window. Callers translate a request
-            // that lies wholly inside it (GuestVaHole.Relocates), so what still overlaps here
-            // straddles its edge or comes with relocation off: fail before it touches any state.
+            // The host cannot place anything in its blocked window. With translation it does not have
+            // to (GuestVaHole.Translates). Otherwise callers move a request that lies wholly inside it
+            // (GuestVaHole.Relocates), so what still overlaps here straddles its edge or comes with
+            // relocation off: fail before it touches any state.
             if (GuestVaHole.IsFixedRequestBlocked(requested, length))
                 return false;
             if (!TryReplaceWithHole(space, requested, length, (flags & OrbisKernelMapNoOverwrite) != 0, out replaced))
@@ -926,6 +927,11 @@ public static partial class KernelMemoryCompatExports
             return false;
         }
 
+        if (GuestVaHole.GrantsHint && GuestVaHole.Overlaps(requested, length) && TryGrantSparseHint(requested, length, alignment))
+        {
+            address = requested;
+            return true;
+        }
         if (TrySelectSparseReservationAddress(requested, length, alignment, UserAddressLimit, out address))
             return true;
         // A host that blocks the window cannot serve the range at its hint (below), and what is left
@@ -948,6 +954,17 @@ public static partial class KernelMemoryCompatExports
             return false;
         }
         address = extended;
+        return true;
+    }
+
+    // SHARPEMU_VA_WINDOW_GRANT_HINT: the hint itself, as the console would give it, when it is free.
+    private static bool TryGrantSparseHint(ulong requested, ulong length, ulong alignment)
+    {
+        if (requested < GuestMemoryLayout.UserAreaStart || requested % alignment != 0 || requested > UserAddressLimit - length ||
+            GetMappingSlices(requested, length).Length != 0)
+            return false;
+        Console.Error.WriteLine(
+            $"[LOADER][INFO] Virtual range reserved at its hint inside the host's blocked window: 0x{requested:X}+0x{length:X} (SHARPEMU_VA_WINDOW_GRANT_HINT=1).");
         return true;
     }
 

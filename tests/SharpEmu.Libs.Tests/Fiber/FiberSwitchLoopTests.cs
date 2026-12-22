@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Threading;
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.Libs.Fiber;
 
 using Xunit;
@@ -297,6 +298,53 @@ public sealed class FiberSwitchLoopTests : IDisposable
         Assert.InRange(toB.Rsp, ContextB, ContextB + ContextSize);
         Assert.InRange(toB.ReturnSlotAddress, ContextB, ContextB + ContextSize);
         Assert.NotEqual(toA.Rsp, toB.Rsp);
+    }
+
+    // RSP cannot be translated access by access, so a fiber whose stack the title put into the range the host blocks
+    // runs at the stack's twin; the kernel and the fiber's own state keep the title's address.
+    [Fact]
+    public void AStackInTheHostsBlockedWindowIsUsedAtItsTwinAndStillNamesItsFiber()
+    {
+        const ulong region = 0x11_0000_0000UL;
+        const ulong fiber = region;
+        const ulong stack = region + 0x1000;
+        var previous = GuestAddressWindow.EnabledOverride;
+        GuestAddressWindow.EnabledOverride = true;
+        try
+        {
+            var memory = new FakeCpuMemory(region, RegionSize);
+            var context = new CpuContext(new TwinAwareMemory(memory), Generation.Gen5);
+            InitializeFiber(memory, context, fiber, region + 0x300, EntryA, ArgOnInitializeA, stack);
+            GuestThreadExecution.EnterImportCallFrame(RootReturnRip, RootResumeRsp, RootReturnSlot);
+            context[CpuRegister.Rdi] = fiber;
+            context[CpuRegister.Rsi] = 0;
+            context[CpuRegister.Rdx] = 0;
+            Assert.Equal(0, FiberExports.FiberRun(context));
+            Assert.True(ConsumeCompletedTransfer(out var start));
+            Assert.True(GuestAddressWindow.ContainsTwin(start.Rsp));
+            Assert.InRange(GuestAddressWindow.ToGuest(start.Rsp), stack, stack + ContextSize - 1);
+            Assert.Equal(EntryA, start.Rip);
+
+            // On a thread without a record of its fiber, RSP alone names it.
+            GuestThreadExecution.EnterFiber(0);
+            GuestThreadExecution.EnterGuestThread(ThreadHandle + 7);
+            context[CpuRegister.Rsp] = start.Rsp - 0x40;
+            context[CpuRegister.Rdi] = region + 0x380;
+            Assert.Equal(0, FiberExports.FiberGetSelf(context));
+            Assert.Equal(fiber, ReadUInt64(memory, region + 0x380));
+        }
+        finally
+        {
+            GuestAddressWindow.EnabledOverride = previous;
+        }
+    }
+
+    // Both names of a byte in the window lead to it, as in the emulator's own memory layer.
+    private sealed class TwinAwareMemory(FakeCpuMemory memory) : ICpuMemory
+    {
+        public bool TryRead(ulong virtualAddress, Span<byte> destination) => memory.TryRead(GuestAddressWindow.ToGuest(virtualAddress), destination);
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) => memory.TryWrite(GuestAddressWindow.ToGuest(virtualAddress), source);
     }
 
     // Fibers are locked per fiber: workers running different fibers do not serialise, and

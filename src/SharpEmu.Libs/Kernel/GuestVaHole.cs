@@ -1,15 +1,23 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GuestMemory;
+
 namespace SharpEmu.Libs.Kernel;
 
 // macOS keeps [0xF_C000_0000, 0x70_0000_0000) for graphics memory, which covers the first
 // 0x60_0000_0000 bytes of the PS5 app map area and the 1 GiB below it. Direct execution uses guest addresses as host
 // addresses, so nothing can live there: kernel-chosen placements search around the window on
 // every macOS, and from macOS 27 on, where the host refuses even fixed mappings in it, a guest
-// that maps at a fixed address inside the window is served above it instead.
+// needs help to map at a fixed address inside the window. There are two schemes, and a title gets one:
 //
-// The two workarounds share one shift. The load-time code patch (GuestVaHolePatcher) moves the
+// Translation (Translates; the default). The title keeps the address it asked for, and its pages are mapped
+// at a host-only twin that only the CPU's accesses use (GuestAddressWindow). Nothing here moves.
+//
+// Relocation (Relocates), for a title whose one arena base the load-time patch moved out of the window
+// (GuestVaHolePatcher), and with SHARPEMU_VA_WINDOW_TRANSLATION=0. Such a title runs at full speed above the
+// window, and whatever window address it still uses has to name the same moved memory.
+// The two workarounds of this scheme share one shift. The load-time code patch (GuestVaHolePatcher) moves the
 // hardcoded arena bases it recognises by Shift; the kernel moves every other guest-supplied
 // address inside the window by the same Shift at each memory call. A title whose base was patched
 // asks for the moved address directly and never touches the window, a title that maps fixed at X
@@ -72,15 +80,31 @@ internal static class GuestVaHole
         return unchecked(relocatedBase - UserAreaStart);
     }
 
-    // SHARPEMU_VA_HOLE_VIRTUAL=1 (experimental): the host keeps a fixed request there as a view record
-    // alone (MacHostViews), so it is not refused; only the guest's own CPU accesses still fault.
-    private static readonly bool VirtualViews = Environment.GetEnvironmentVariable("SHARPEMU_VA_HOLE_VIRTUAL") == "1";
+    // Set once by the loader, before the title runs: its arena base now lies above the window.
+    private static bool _arenaBaseMoved;
+
+    internal static void NoteArenaBaseMoved() => Volatile.Write(ref _arenaBaseMoved, true);
+
+    internal static bool? TranslatesOverride { get; set; }
+
+    // A test that pins relocation pins the scheme.
+    public static bool Translates =>
+        TranslatesOverride ?? (RelocatesOverride is null && GuestAddressWindow.Enabled && !Volatile.Read(ref _arenaBaseMoved));
+
+    // SHARPEMU_VA_WINDOW_GRANT_HINT=1 (diagnostic): a large reservation that asks for an address in the window
+    // without insisting gets it. By default it is placed above the window, where accesses need no translation;
+    // this puts a title that would run there into the window instead, to exercise translation.
+    internal static bool? GrantsHintOverride { get; set; }
+
+    private static readonly bool GrantsHintSetting = Environment.GetEnvironmentVariable("SHARPEMU_VA_WINDOW_GRANT_HINT") == "1";
+
+    public static bool GrantsHint => (GrantsHintOverride ?? GrantsHintSetting) && Translates;
 
     // SHARPEMU_VA_HOLE_RELOCATE=0 turns the kernel-side relocation off, which brings the refusal back.
     private static readonly bool RelocationDisabled = Environment.GetEnvironmentVariable("SHARPEMU_VA_HOLE_RELOCATE") == "0";
 
     public static bool Relocates =>
-        RelocatesOverride ?? (BlocksFixed && !VirtualViews && !RelocationDisabled);
+        RelocatesOverride ?? (BlocksFixed && !Translates && !RelocationDisabled);
 
     public static bool Overlaps(ulong address, ulong length) =>
         length != 0 && address < End && (address > ulong.MaxValue - length || address + length > Start);
@@ -96,9 +120,10 @@ internal static class GuestVaHole
             (address > ulong.MaxValue - length || address + length > shadowStart);
     }
 
-    // A single guest address inside the window and where the kernel really keeps it.
+    // A single guest address inside the window and where the kernel really keeps it. An address of a local on a
+    // stack in the window names the stack's twin (GuestAddressWindow); the kernel knows it by its guest address.
     public static ulong Translate(ulong address) =>
-        Relocates && Contains(address) ? unchecked(address + Shift) : address;
+        Relocates && Contains(address) ? unchecked(address + Shift) : GuestAddressWindow.ToGuest(address);
 
     // The same for a range, translated only when all of it lies inside the window.
     public static bool TryTranslateRange(ulong address, ulong length, out ulong translated)
@@ -109,18 +134,21 @@ internal static class GuestVaHole
             return true;
         }
 
-        translated = address;
+        translated = GuestAddressWindow.ToGuest(address);
         return false;
     }
 
-    public static ulong TranslateRange(ulong address, ulong length) =>
-        TryTranslateRange(address, length, out var translated) ? translated : address;
+    public static ulong TranslateRange(ulong address, ulong length)
+    {
+        _ = TryTranslateRange(address, length, out var translated);
+        return translated;
+    }
 
     // Translates a fixed request that is about to map or reserve, and says so for the first few.
     public static ulong RelocateFixedRequest(ulong address, ulong length)
     {
         if (!TryTranslateRange(address, length, out var translated))
-            return address;
+            return translated;
         if (Volatile.Read(ref _relocationLogs) < 8)
         {
             bool first;
@@ -139,7 +167,7 @@ internal static class GuestVaHole
 
     public static bool IsFixedRequestBlocked(ulong address, ulong length)
     {
-        if (!BlocksFixed || !Overlaps(address, length) || (VirtualViews && address >= Start && length <= End - address))
+        if (!BlocksFixed || Translates || !Overlaps(address, length))
             return false;
         if (Interlocked.Increment(ref _blockedFixedRequests) <= 8)
             Console.Error.WriteLine(

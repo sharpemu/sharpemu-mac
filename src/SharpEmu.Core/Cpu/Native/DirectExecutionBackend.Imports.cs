@@ -13,6 +13,7 @@ using System.Threading;
 using SharpEmu.Core.Cpu.Debugging;
 using SharpEmu.Core.Cpu;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.DsTrace;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.SystemUi;
@@ -3286,7 +3287,7 @@ public sealed partial class DirectExecutionBackend
 		}
 		try
 		{
-			destination[0] = Marshal.ReadByte((nint)address);
+			destination[0] = Marshal.ReadByte((nint)GuestAddressWindow.ToHost(address));
 			return true;
 		}
 		catch
@@ -3309,7 +3310,7 @@ public sealed partial class DirectExecutionBackend
 		}
 		try
 		{
-			value = unchecked((ulong)Marshal.ReadInt64((nint)address));
+			value = unchecked((ulong)Marshal.ReadInt64((nint)GuestAddressWindow.ToHost(address)));
 			return true;
 		}
 		catch
@@ -3332,7 +3333,7 @@ public sealed partial class DirectExecutionBackend
 		}
 		try
 		{
-			Marshal.WriteInt64((nint)address, unchecked((long)value));
+			Marshal.WriteInt64((nint)GuestAddressWindow.ToHost(address), unchecked((long)value));
 			return true;
 		}
 		catch

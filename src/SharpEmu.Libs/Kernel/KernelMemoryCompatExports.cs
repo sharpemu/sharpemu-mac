@@ -7573,7 +7573,8 @@ public static partial class KernelMemoryCompatExports
 
         try
         {
-            new ReadOnlySpan<byte>((void*)address, destination.Length).CopyTo(destination);
+            foreach (var piece in GuestAddressWindow.Split(address, (ulong)destination.Length))
+                new ReadOnlySpan<byte>((void*)piece.Host, (int)piece.Size).CopyTo(destination[(int)piece.OffsetFrom(address)..]);
             return true;
         }
         catch
@@ -8004,7 +8005,8 @@ public static partial class KernelMemoryCompatExports
 
         try
         {
-            source.CopyTo(new Span<byte>((void*)address, source.Length));
+            foreach (var piece in GuestAddressWindow.Split(address, (ulong)source.Length))
+                source.Slice((int)piece.OffsetFrom(address), (int)piece.Size).CopyTo(new Span<byte>((void*)piece.Host, (int)piece.Size));
             return true;
         }
         catch
