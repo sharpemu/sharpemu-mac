@@ -823,7 +823,7 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
-                if (!HalfLocalBranchesHoldNoExchange())
+                if (!HalfLocalBranchesHoldNoExchange(blocks))
                 {
                     error = "a branch each half of a wave takes on its own skips an exchange between them";
                     return false;

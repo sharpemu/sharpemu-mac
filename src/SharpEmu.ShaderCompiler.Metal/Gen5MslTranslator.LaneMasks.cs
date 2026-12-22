@@ -211,11 +211,13 @@ public static partial class Gen5MslTranslator
             "Andn2" => $"({left} && !{right})",
             "Orn1" => $"(!{left} || {right})",
             "Orn2" => $"({left} || !{right})",
+            // SCC is one value for the wave, so every lane picks its own bit of the same source.
+            "Cselect" => $"(scc ? {left} : {right})",
             _ => string.Empty,
         };
 
         /// <summary>Emits a 64-bit mask op (S_AND/OR/XOR/NAND/NOR/XNOR/ANDN1/ANDN2/ORN1/ORN2, S_MOV,
-        /// S_NOT and the S_*_SAVEEXEC forms) as a mask-op marker. Returns false to leave the op to
+        /// S_NOT, S_CSELECT and the S_*_SAVEEXEC forms) as a mask-op marker. Returns false to leave the op to
         /// the pair-form emitter when an operand or the destination is not a plain mask.</summary>
         private bool TryEmitLaneMaskOp(Gen5ShaderInstruction instruction, uint destination)
         {
@@ -338,7 +340,7 @@ public static partial class Gen5MslTranslator
                 }
 
                 laneLines.Add($"{MaskBallotMarker}({destination}, {result});");
-                if (kind != "Mov")
+                if (kind is not ("Mov" or "Cselect"))
                 {
                     laneLines.Add($"{SccAnyMarker}({destination})");
                 }

@@ -26,22 +26,25 @@ namespace SharpEmu.ShaderCompiler.Metal;
 //     S_CBRANCH_EXECZ inside it is half-local too (one the wave takes as a whole exchanges).
 // Then the branch tests this half's EXEC (simd_ballot) and the mask-ballot elision drops the
 // exchange no reader is left for. The body's emitted text is checked again once the ballots
-// are resolved; one that still exchanges has the program translated without these branches.
+// are resolved; if one still exchanges, the program is translated again with the branches
+// around that exchange taken by the whole wave.
 public static partial class Gen5MslTranslator
 {
     private sealed partial class CompilationContext
     {
         private const int SccLiveSlot = 128;
 
-        /// <summary>Blocks whose closing S_CBRANCH_EXECZ each half takes on its own (null when none).</summary>
-        private bool[]? _halfLocalBranchBlocks;
+        /// <summary>For a block whose closing S_CBRANCH_EXECZ each half takes on its own, the block
+        /// it skips to; 0 for every other block (null when there is none). The blocks between must
+        /// hold no exchange.</summary>
+        private int[]? _halfLocalBranchJoins;
 
-        /// <summary>The blocks those branches skip, which must hold no exchange.</summary>
-        private bool[]? _halfLocalBranchBodies;
+        /// <summary>The PCs of the half-local branches whose body still exchanges once the mask
+        /// ballots are resolved; the program is then compiled again with those refused.</summary>
+        internal IReadOnlyCollection<uint> ExchangingHalfBranches { get; private set; } = [];
 
-        /// <summary>Set when a half-local branch body still exchanges once the mask ballots are
-        /// resolved; the program is then compiled again without half-local branches.</summary>
-        internal bool HalfLocalBranchExchanged { get; private set; }
+        /// <summary>The PCs of branches an earlier translation of the program found exchanging.</summary>
+        private readonly IReadOnlySet<uint> _refusedHalfBranches;
 
         private static readonly bool HalfBranchReport =
             Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCH_REPORT") == "1";
@@ -64,7 +67,7 @@ public static partial class Gen5MslTranslator
         }
 
         private bool IsHalfLocalBranchBlock(int block) =>
-            _halfLocalBranchBlocks is { } blocks && block < blocks.Length && blocks[block];
+            _halfLocalBranchJoins is { } joins && block < joins.Length && joins[block] != 0;
 
         private bool HalfLocalBranchesApply =>
             _options.HalfLocalExecBranches && _stage == Gen5MslStage.Compute && _waveLaneCount == 64 &&
@@ -163,6 +166,12 @@ public static partial class Gen5MslTranslator
                 }
 
                 candidate[block] = true;
+                if (_refusedHalfBranches.Contains(last.Pc))
+                {
+                    ReportHalfBranch(last, "its body exchanged in an earlier translation");
+                    continue;
+                }
+
                 if (join <= block + 1)
                 {
                     ReportHalfBranch(last, "backward or empty body");
@@ -203,27 +212,15 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            bool[]? branches = null;
-            bool[]? bodies = null;
             for (var block = 0; block < count; block++)
             {
-                if (!accepted[block])
+                if (accepted[block])
                 {
-                    continue;
-                }
-
-                ReportHalfBranch(instructions[blocks[block].EndIndex - 1], "accepted");
-                branches ??= new bool[count];
-                bodies ??= new bool[count];
-                branches[block] = true;
-                for (var inside = block + 1; inside < takenTargets[block]; inside++)
-                {
-                    bodies[inside] = true;
+                    ReportHalfBranch(instructions[blocks[block].EndIndex - 1], "accepted");
+                    _halfLocalBranchJoins ??= new int[count];
+                    _halfLocalBranchJoins[block] = takenTargets[block];
                 }
             }
-
-            _halfLocalBranchBlocks = branches;
-            _halfLocalBranchBodies = bodies;
         }
 
         /// <summary>Whether blocks [first, join) form a body a half may skip alone (see the file
@@ -805,33 +802,37 @@ public static partial class Gen5MslTranslator
         }
 
         /// <summary>After the mask ballots are resolved: a body a half may skip must hold no exchange.</summary>
-        private bool HalfLocalBranchesHoldNoExchange()
+        private bool HalfLocalBranchesHoldNoExchange(IReadOnlyList<ShaderBlock> blocks)
         {
-            if (_halfLocalBranchBodies is not { } bodies)
+            if (_halfLocalBranchJoins is not { } joins)
             {
                 return true;
             }
 
-            for (var block = 0; block < bodies.Length; block++)
+            var exchanging = new HashSet<uint>();
+            for (var branch = 0; branch < joins.Length; branch++)
             {
-                if (bodies[block] &&
-                    (_blockText[block].Contains(WaveSetFlip, StringComparison.Ordinal) ||
-                     _blockText[block].Contains(Wave64Barrier, StringComparison.Ordinal) ||
-                     _blockText[block].Contains("threadgroup_barrier", StringComparison.Ordinal) ||
-                     _blockText[block].Contains("sharpemu_wave_scratch", StringComparison.Ordinal) ||
-                     _blockText[block].Contains("simd_broadcast", StringComparison.Ordinal)))
+                for (var block = branch + 1; block < joins[branch]; block++)
                 {
-                    if (HalfBranchReport)
+                    if (HoldsExchange(_blockText[block]))
                     {
-                        Console.Error.WriteLine($"[MSL][HALF-BRANCH] 0x{_request.Hash:X16} body block {block} still exchanges");
+                        var last = _request.Program.Instructions[blocks[branch].EndIndex - 1];
+                        ReportHalfBranch(last, $"body block {block} still exchanges");
+                        exchanging.Add(last.Pc);
+                        break;
                     }
-
-                    HalfLocalBranchExchanged = true;
-                    return false;
                 }
             }
 
-            return true;
+            ExchangingHalfBranches = exchanging;
+            return exchanging.Count == 0;
         }
+
+        private bool HoldsExchange(string text) =>
+            text.Contains(WaveSetFlip, StringComparison.Ordinal) ||
+            text.Contains(Wave64Barrier, StringComparison.Ordinal) ||
+            text.Contains("threadgroup_barrier", StringComparison.Ordinal) ||
+            text.Contains("sharpemu_wave_scratch", StringComparison.Ordinal) ||
+            text.Contains("simd_broadcast", StringComparison.Ordinal);
     }
 }

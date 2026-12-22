@@ -106,38 +106,38 @@ public static partial class Gen5MslTranslator
             request = ShareLinkedCallBodies(request, out sharedCalls);
         }
 
-        var context = new CompilationContext(request, options, sharedCalls);
-        var compiled = context.TryCompile(out shader, out error);
-        if (!compiled && context.HalfLocalLoopExchanged)
+        // A translation can find in its own text that something it took for local to a half or to a
+        // lane is not. The program is then translated again without that, until nothing is left to
+        // give up: each round gives up a setting for good or refuses at least one more branch.
+        var refusedHalfBranches = new HashSet<uint>();
+        var halfBranchRounds = 0;
+        while (true)
         {
-            options = options with { HalfLocalWaveLoops = false };
-            context = new CompilationContext(request, options, sharedCalls);
-            compiled = context.TryCompile(out shader, out error);
-        }
-
-        if (!compiled && context.HalfLocalBranchExchanged)
-        {
-            if (Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCH_REPORT") == "1")
+            var context = new CompilationContext(request, options, sharedCalls, refusedHalfBranches);
+            if (context.TryCompile(out shader, out error))
             {
-                Console.Error.WriteLine($"[MSL][HALF-BRANCH] 0x{request.Hash:X16} program retranslated: an accepted body exchanged");
+                break;
             }
 
-            options = options with { HalfLocalExecBranches = false };
-            context = new CompilationContext(request, options, sharedCalls);
-            compiled = context.TryCompile(out shader, out error);
-        }
-
-        if (!compiled)
-        {
-            // A run of VALU writes emitted something that is not lane-local; the program is
-            // translated again with a guard on every write.
-            if (!context.ExecRunRefused)
+            if (options.HalfLocalWaveLoops && context.HalfLocalLoopExchanged)
             {
-                return false;
+                options = options with { HalfLocalWaveLoops = false };
             }
-
-            Interlocked.Increment(ref _execRunsRefused);
-            if (!new CompilationContext(request, options with { ExecRuns = false }, sharedCalls).TryCompile(out shader, out error))
+            else if (options.HalfLocalExecBranches && context.ExchangingHalfBranches.Count != 0)
+            {
+                refusedHalfBranches.UnionWith(context.ExchangingHalfBranches);
+                if (++halfBranchRounds == MaxHalfBranchRounds)
+                {
+                    options = options with { HalfLocalExecBranches = false };
+                }
+            }
+            else if (options.ExecRuns && context.ExecRunRefused)
+            {
+                // A run of VALU writes emitted something that is not lane-local: a guard on every write.
+                Interlocked.Increment(ref _execRunsRefused);
+                options = options with { ExecRuns = false };
+            }
+            else
             {
                 return false;
             }
@@ -147,6 +147,9 @@ public static partial class Gen5MslTranslator
         Gen5MslDump.Write(request, shader);
         return true;
     }
+
+    /// <summary>Translations that may each refuse more half-local branches before the program is left without any.</summary>
+    private const int MaxHalfBranchRounds = 4;
 
     private static long _standInClockPrograms;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> StandInClockHashes = new();
@@ -262,8 +265,10 @@ public static partial class Gen5MslTranslator
         private readonly Gen5MslCodegenOptions _options;
         private readonly SharedCallBodies? _sharedCalls;
 
-        public CompilationContext(ShaderCompileRequest request, Gen5MslCodegenOptions options, SharedCallBodies? sharedCalls = null)
+        public CompilationContext(ShaderCompileRequest request, Gen5MslCodegenOptions options, SharedCallBodies? sharedCalls,
+            IReadOnlySet<uint> refusedHalfBranches)
         {
+            _refusedHalfBranches = refusedHalfBranches;
             _request = request;
             _options = options;
             _sharedCalls = sharedCalls;

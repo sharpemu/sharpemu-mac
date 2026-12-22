@@ -233,6 +233,41 @@ public sealed class MslHalfLocalBranchTests
         Assert.Equal(expected, Execute(fixture, half));
     }
 
+    // Two ifs a half could skip alone, but the first body reads a lane mask as a pair (S_CSELECT_B64 with
+    // the constant 5 has no per-lane form), which exchanges it: only that if goes back to the whole wave.
+    [Fact]
+    public void ABodyThatExchanges_KeepsTheOtherBranchesHalfLocal()
+    {
+        var program = IfProgram([], [
+            0xD4C40006, 0x00020088,   // v_cmp_gt_u32 s[6:7], 8, v0
+            0xBF068080,               // s_cmp_eq_u32 0, 0
+            0x858C8506,               // s_cselect_b64 s[12:13], s[6:7], 5
+            0xD5010005, 0x00311283,   // v_cndmask_b32 v5, 3, 9, s[12:13]
+        ], [
+            0x7D88008A,               // v_cmp_gt_u32 vcc, 10, v0
+            0xBE82246A,               // s_and_saveexec_b64 s[2:3], vcc
+            0xBF880001,               // s_cbranch_execz +1
+            AddFiveToV5,
+            0xBEFE0402,               // s_mov_b64 exec, s[2:3]
+        ]);
+        var fixture = new Gen5ComputeFixture("half-branch-one-exchanges", program, 8, 64 * 4);
+        var half = Compile(fixture, new Gen5MslCodegenOptions());
+        Assert.Equal(1, Count(half.Source, HalfLocalTest));
+
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            return;
+        }
+
+        Assert.True(MetalNative.IsAvailable, "A Metal device is required.");
+        var stored = Execute(fixture, half);
+        for (var lane = 0; lane < 64; lane++)
+        {
+            var expected = lane < 10 ? lane + 5 : lane < 20 ? 3 : 0;
+            Assert.Equal(expected, BinaryPrimitives.ReadInt32LittleEndian(stored.AsSpan(lane * 4, 4)));
+        }
+    }
+
     private static byte[] Execute(Gen5ComputeFixture fixture, Gen5MslShader shader)
     {
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);

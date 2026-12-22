@@ -10,7 +10,7 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// <summary>
 /// Random programs of nested ifs whose bodies write scalar registers, VCC, SCC and vector registers, and whose code after each
 /// join reads some of them back. Each runs with the branches a half takes alone and with every branch testing the whole
-/// wave, and both have to store the same words. SHARPEMU_TEST_HALF_BRANCH_FUZZ=first:count runs other seeds, or more.
+/// wave, and both have to store the words of a translation that keeps every mask as a pair. SHARPEMU_TEST_HALF_BRANCH_FUZZ=first:count runs other seeds, or more.
 /// As everywhere in this project, nothing executes without SHARPEMU_TEST_REQUIRE_DEVICE=1.
 /// </summary>
 public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
@@ -57,7 +57,7 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         private void Alu()
         {
             Removable.Add(_words.Count);
-            switch (rng.Next(34))
+            switch (rng.Next(35))
             {
                 case 0 or 1: Sop1(0x03, Scalar(), Source()); break;                         // s_mov_b32
                 case 2: Sop1(0x04, Pair(), Pair()); break;                                  // s_mov_b64
@@ -88,6 +88,7 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
                 case 29: Vop3(0xC4, Pair(), Source(true), 256u + Vector()); break;           // v_cmp_gt_u32 pair
                 case 30: Vop3(0x169, Vector(), 256u + Vector(), Source(true)); break;        // v_mul_lo_u32
                 case 31: Vop3(0x36D, Vector(), 256u + Vector(), Source(true), Source()); break; // v_add3_u32
+                case 33: Sop2(0x0B, Pair(), rng.Next(3) == 0 ? Exec : Pair(), rng.Next(3) == 0 ? 128u : Pair()); break; // s_cselect_b64
                 case 32: _words.Add(0x7E106D00u); break;                                    // v_cos_f32 v8, v0: writes no VCC
                 default:
                     if (rng.Next(3) == 0)
@@ -226,15 +227,16 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         var fixture = new Gen5ComputeFixture("half-branch-fuzz", words, 8, 3 * 64 * 4);
         var half = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions()));
         var whole = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions { HalfLocalExecBranches = false }));
-        if (whole.AsSpan().SequenceEqual(half))
+        var pairs = Execute(fixture, Compile(fixture,
+            new Gen5MslCodegenOptions(ExecGuardElision: false, DeadMaskBallotElision: false) { HalfLocalExecBranches = false }));
+        if (pairs.AsSpan().SequenceEqual(half) && pairs.AsSpan().SequenceEqual(whole))
         {
             return null;
         }
 
-        var guarded = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions(ExecGuardElision: false) { HalfLocalExecBranches = false }));
-        var at = whole.AsSpan().CommonPrefixLength(half) / 4;
+        var at = Math.Min(pairs.AsSpan().CommonPrefixLength(half), pairs.AsSpan().CommonPrefixLength(whole)) / 4;
         uint Word(byte[] bytes) => BitConverter.ToUInt32(bytes, at * 4);
-        return $"v{5 + (at / 64)} of lane {at % 64}: alone {Word(half):X}, whole wave {Word(whole):X}, every write guarded {Word(guarded):X}";
+        return $"v{5 + (at / 64)} of lane {at % 64}: alone {Word(half):X}, whole wave {Word(whole):X}, every mask a pair {Word(pairs):X}";
     }
 
     /// <summary>The program with every instruction gone that the difference does not need, as words for a disassembler.</summary>
