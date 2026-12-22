@@ -1562,7 +1562,10 @@ public sealed class BlockedWindowExecutionTests
             })];
         });
 
-    /// <summary>The same as it happens: threads run a page's code while guest memory writes to it.</summary>
+    /// <summary>
+    /// The same as it happens: threads run a page's code while guest memory writes to it. No write may fault: the fault
+    /// handler rescues most of those, not all.
+    /// </summary>
     [Fact]
     public Task GuestMemoryWritesCodeWhileOtherThreadsRunItsPage() =>
         InWorker(nameof(GuestMemoryWritesCodeWhileOtherThreadsRunItsPage), guest =>
@@ -1589,6 +1592,9 @@ public sealed class BlockedWindowExecutionTests
                     GcSafePoint.Poll();
                 }
             })).ToArray();
+            var errors = Console.Error;
+            using var report = new StringWriter();
+            Console.SetError(report);
             Array.ForEach(runners, static runner => runner.Start());
             var choices = new System.Random(99);
             for (var write = 0; write < Writes; write++)
@@ -1601,6 +1607,8 @@ public sealed class BlockedWindowExecutionTests
 
             Volatile.Write(ref done, true);
             Array.ForEach(runners, static runner => runner.Join());
+            Console.SetError(errors);
+            Assert.DoesNotContain($"fault=0x{Code >> 12:X13}", report.ToString());
             Assert.True(runs > Writes, $"{runs} runs");
             Assert.Equal(0, wrong);
 
