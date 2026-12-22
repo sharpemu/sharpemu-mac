@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.ShaderCache;
 using Xunit;
@@ -81,7 +82,41 @@ public sealed class MetalStaticPrecompileCarryTests
     [InlineData("1", HostThreadQos.Background)]
     [InlineData("Utility", HostThreadQos.Utility)]
     [InlineData("0", HostThreadQos.Utility)]
-    [InlineData("turbo", HostThreadQos.Background)]
     public void TheThreadsClassComesFromTheEnvironment(string? value, HostThreadQos expected) =>
-        Assert.Equal(expected, MetalStaticPrecompile.ParseQos(value));
+        Assert.Equal(expected, MetalStaticPrecompile.QosOf(LiveSwitches.ParsePrecompileQosEnvironment(value)));
+
+    [Fact]
+    public void AnUnknownClassIsRefused() =>
+        Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParsePrecompileQosEnvironment("turbo"));
+
+    [Fact]
+    public void AWorkerTakesALiveClassOnceAndKeepsItWhilePaused()
+    {
+        var live = LiveSwitches.PrecompileQos;
+        var before = live.Value;
+        var applied = new List<HostThreadQos>();
+        bool Apply(HostThreadQos qos)
+        {
+            applied.Add(qos);
+            return true;
+        }
+
+        try
+        {
+            var current = LiveSwitches.PrecompileQosUtility;
+            foreach (var value in new[] { "background", "background", "pause", "utility" })
+            {
+                live.SetNow(live.Parse(value)!.Value);
+                MetalStaticPrecompile.TakeQos(ref current, Apply);
+                MetalStaticPrecompile.TakeQos(ref current, Apply);
+                Assert.Equal(live.Value, current);
+            }
+        }
+        finally
+        {
+            live.SetNow(before);
+        }
+
+        Assert.Equal([HostThreadQos.Background, HostThreadQos.Utility], applied);
+    }
 }

@@ -244,6 +244,14 @@ public static class LiveSwitches
         },
         static value => value switch { 1 => "realtime", 2 => "timeshare", _ => "qos" }));
 
+    // The class of the background shader precompile's threads, or no work at all while it lasts (MetalStaticPrecompile;
+    // PrecompileQosUtility, -Background, -Pause). Each thread takes a change before its next unit.
+    public static readonly LiveSwitch PrecompileQos = Add(new LiveSwitch("SHARPEMU_SHADER_PRECOMPILE_QOS", LiveOwner.Immediate,
+        "utility|background|pause",
+        ParsePrecompileQosEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PRECOMPILE_QOS")),
+        ParsePrecompileQos,
+        static value => value switch { PrecompileQosUtility => "utility", PrecompileQosPause => "pause", _ => "background" }));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 
@@ -285,6 +293,23 @@ public static class LiveSwitches
         "verify" => 2,
         "census" => 3,
         _ => throw new InvalidOperationException($"SHARPEMU_DRAW_REPEAT={value} is not 0, 1, verify or census."),
+    };
+
+    public const int PrecompileQosUtility = 0;
+    public const int PrecompileQosBackground = 1;
+    public const int PrecompileQosPause = 2;
+
+    public static int ParsePrecompileQosEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? PrecompileQosBackground
+        : ParsePrecompileQos(value.Trim()) ??
+          throw new InvalidOperationException($"SHARPEMU_SHADER_PRECOMPILE_QOS={value} is not utility, background or pause.");
+
+    private static int? ParsePrecompileQos(string text) => text.ToLowerInvariant() switch
+    {
+        "0" or "utility" => PrecompileQosUtility,
+        "1" or "background" => PrecompileQosBackground,
+        "pause" => PrecompileQosPause,
+        _ => null,
     };
 
     public static int ParseFrameThreadPolicyEnvironment(string? value) => value?.Trim().ToLowerInvariant() switch

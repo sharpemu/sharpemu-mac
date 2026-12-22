@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO.Hashing;
 using System.Runtime.InteropServices;
 using System.Text;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.Abstractions;
@@ -55,7 +56,6 @@ internal static class MetalStaticPrecompile
     internal const string BudgetVariable = "SHARPEMU_SHADER_PRECOMPILE_BUDGET";
     internal const string ScanVariable = "SHARPEMU_SHADER_SCAN";
     internal const string ComputeVariable = "SHARPEMU_SHADER_PRECOMPILE_COMPUTE";
-    internal const string QosVariable = "SHARPEMU_SHADER_PRECOMPILE_QOS";
     internal const string CarryVariable = "SHARPEMU_SHADER_PRECOMPILE_CARRY";
 
     /// <summary>
@@ -64,9 +64,13 @@ internal static class MetalStaticPrecompile
     /// carry their class, on the efficiency cores, so the precompile does not take a core from
     /// the frame's threads; it still makes progress on a machine that is never idle, as the
     /// efficiency cores are not otherwise saturated by the game. A precompile the guest is held
-    /// for runs at UserInitiated whatever this says.
+    /// for runs at UserInitiated whatever this says. A live switch (<see cref="LiveSwitches.PrecompileQos"/>):
+    /// each thread takes a new class, or a pause, before its next unit.
     /// </summary>
-    internal static HostThreadQos BackgroundQos { get; } = ParseQos(Environment.GetEnvironmentVariable(QosVariable));
+    internal static HostThreadQos BackgroundQos => QosOf(LiveSwitches.PrecompileQos.Value);
+
+    internal static HostThreadQos QosOf(int value) =>
+        value == LiveSwitches.PrecompileQosUtility ? HostThreadQos.Utility : HostThreadQos.Background;
 
     /// <summary>
     /// Whether the units an earlier build finished (the kept done lists of other translator
@@ -562,6 +566,22 @@ internal static class MetalStaticPrecompile
         return records;
     }
 
+    /// <summary>Moves the calling worker, at <paramref name="current"/>, to the live switch's class: a pause keeps the class it had.</summary>
+    internal static void TakeQos(ref int current, Func<HostThreadQos, bool> apply)
+    {
+        var wanted = LiveSwitches.PrecompileQos.Value;
+        if (wanted == current)
+        {
+            return;
+        }
+
+        current = wanted;
+        if (wanted != LiveSwitches.PrecompileQosPause && !apply(QosOf(wanted)))
+        {
+            Console.Error.WriteLine($"[LOADER][WARN] Shader precompile: a worker kept its class; {QosOf(wanted)} was refused.");
+        }
+    }
+
     private static void Work(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, bool hold)
     {
         // The first frame's programs go first: the guest waits for those.
@@ -571,8 +591,19 @@ internal static class MetalStaticPrecompile
         }
 
         var lastReport = Stopwatch.GetTimestamp();
+        var qos = LiveSwitches.PrecompileQos.Value;
         while (!_stopping)
         {
+            if (!hold)
+            {
+                TakeQos(ref qos, MetalCompileThread.ApplyToCurrent);
+                if (qos == LiveSwitches.PrecompileQosPause)
+                {
+                    Thread.Sleep(100);
+                    continue;
+                }
+            }
+
             if (!hold && (Volatile.Read(ref _stored) >= _budget ||
                           _startBytes + Interlocked.Read(ref _storedBytes) >= archive.Budget * ArchiveShare))
             {
@@ -1138,21 +1169,6 @@ internal static class MetalStaticPrecompile
             {
                 // Only the next start's skipping depends on it.
             }
-        }
-    }
-
-    // background (the default, also 1) or utility (also 0, the class before it); anything else is refused loudly.
-    internal static HostThreadQos ParseQos(string? value)
-    {
-        switch (value?.Trim().ToLowerInvariant())
-        {
-            case null or "" or "1" or "background":
-                return HostThreadQos.Background;
-            case "0" or "utility":
-                return HostThreadQos.Utility;
-            default:
-                Console.Error.WriteLine($"[LOADER][WARN] {QosVariable}={value} is not background or utility; background is used.");
-                return HostThreadQos.Background;
         }
     }
 
