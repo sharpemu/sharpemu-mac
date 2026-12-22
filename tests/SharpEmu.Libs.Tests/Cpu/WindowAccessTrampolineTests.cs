@@ -111,10 +111,48 @@ public sealed class WindowAccessTrampolineTests
     }
 
     [Theory]
+    [InlineData("call [r13+0x10]", new byte[] { 0x41, 0xFF, 0x55, 0x10 })]
+    [InlineData("jmp [rax]", new byte[] { 0xFF, 0x20 })]
+    public void WhatTheCodeBehindACallOrJumpOverwritesIsStillReadWhereItGoes(string name, byte[] code)
+    {
+        var original = Decode(code);
+        Assert.True(WindowAccessTrampoline.TryBuild(in original, Table, 0, out var careful, out _), name);
+        Assert.True(WindowAccessTrampoline.TryBuild(in original, Table, ushort.MaxValue, out var body, out _), name);
+        Assert.Equal(careful.Code.Select(instruction => instruction.ToString()), body.Code.Select(instruction => instruction.ToString()));
+    }
+
+    [Theory]
+    [InlineData("vpgatherdd xmm0, [rax+xmm1], xmm2", 1, new byte[] { 0xC4, 0xE2, 0x69, 0x90, 0x04, 0x08 })]
+    [InlineData("vgatherdps ymm0, [rax+ymm1], ymm2", 2, new byte[] { 0xC4, 0xE2, 0x6D, 0x92, 0x04, 0x08 })]
+    [InlineData("vgatherqpd ymm0, [rsp+ymm1], ymm2", 1, new byte[] { 0xC4, 0xE2, 0xED, 0x93, 0x04, 0x0C })]
+    public void AGatherIsDoneByGathersOfWholeAddressesWithoutTouchingTheFlags(string name, int gathers, byte[] code)
+    {
+        var original = Decode(code);
+        Assert.True(WindowAccessTrampoline.TryBuild(in original, Table, 0, out var body, out var refusal), $"{name}: {refusal}");
+        Assert.All(body.Code, instruction => Assert.True(instruction.RflagsModified == RflagsBits.None, $"{name}: {instruction}"));
+        var done = body.Code.Where(instruction => instruction.MemoryIndex.IsVectorRegister()).ToArray();
+        Assert.Equal(gathers, done.Length);
+        Assert.All(done, gather => Assert.True(gather.MemoryBase == Register.None && gather.MemoryIndexScale == 1 && gather.MemoryDisplacement64 == 0));
+        Assert.Equal(original.NextIP, body.Code[^1].NearBranchTarget);
+    }
+
+    [Theory]
+    [InlineData("lodsd", new byte[] { 0xAD })]
+    [InlineData("lodsq", new byte[] { 0x48, 0xAD })]
+    [InlineData("rep movsq", new byte[] { 0xF3, 0x48, 0xA5 })]
+    public void AStringInstructionLeavesTheComplementsOfItsPointersAlone(string name, byte[] code)
+    {
+        var original = Decode(code);
+        Assert.True(WindowAccessTrampoline.TryBuild(in original, Table, ushort.MaxValue, out var body, out _), name);
+        var used = new InstructionInfoFactory().GetInfo(original).GetUsedRegisters().Select(register => register.Register.GetFullRegister()).ToArray();
+        Assert.All(body.Pointers, pointer => Assert.DoesNotContain(pointer.Complement, used));
+    }
+
+    [Theory]
     [InlineData("mov rax, fs:[0]", "segment", new byte[] { 0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0 })]
     [InlineData("mov eax, [ebx]", "32-bit address", new byte[] { 0x67, 0x8B, 0x03 })]
     [InlineData("rep movsb with ESI, EDI", "32-bit address", new byte[] { 0x67, 0xF3, 0xA4 })]
-    [InlineData("vpgatherdd xmm0, [rax+xmm1], xmm2", "vector-indexed", new byte[] { 0xC4, 0xE2, 0x69, 0x90, 0x04, 0x08 })]
+    [InlineData("vpgatherdd xmm0{k1}, [rax+xmm1]", "vector-indexed", new byte[] { 0x62, 0xF2, 0x7D, 0x09, 0x90, 0x04, 0x08 })]
     [InlineData("mov rax, [rip+0]", "instruction-relative", new byte[] { 0x48, 0x8B, 0x05, 0, 0, 0, 0 })]
     [InlineData("add rax, rbx", "no single memory operand", new byte[] { 0x48, 0x01, 0xD8 })]
     [InlineData("xlatb", "unsupported form", new byte[] { 0xD7 })]

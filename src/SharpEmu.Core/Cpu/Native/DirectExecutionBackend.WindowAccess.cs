@@ -62,6 +62,9 @@ public sealed partial class DirectExecutionBackend
         public ulong Entry { get; set; }
         public int JumpLength { get; set; }
 
+        // How often it faulted without a jump.
+        public long SlowFaults { get; set; }
+
         public int LongestJump => Original.Length < EntryJumpBytes ? Original.Length - 1 + EntryJumpBytes : EntryJumpBytes;
     }
 
@@ -201,7 +204,7 @@ public sealed partial class DirectExecutionBackend
                 // Another thread was faster, or the site could not be rewritten.
                 if (site.Jump is null)
                 {
-                    NoteSlowWindowFault();
+                    NoteSlowWindowFault(site);
                 }
             }
             else
@@ -293,7 +296,7 @@ public sealed partial class DirectExecutionBackend
         }
 
         Console.Error.WriteLine(
-            $"[LOADER][INFO] Blocked window: {rewritten} masked loads and stores rewritten ahead of their first use." +
+            $"[LOADER][INFO] Blocked window: {rewritten} masked loads, masked stores and gathers rewritten ahead of their first use." +
             (refused == 0 ? "" : $" {refused} could not be, and one that meets the window ends the process: {reason}."));
     }
 
@@ -774,12 +777,15 @@ public sealed partial class DirectExecutionBackend
         }
     }
 
-    private void NoteSlowWindowFault()
+    private void NoteSlowWindowFault(WindowSite site)
     {
+        site.SlowFaults++;
         if (++_windowSiteSlowFaults >= 1024 && BitOperations.IsPow2(_windowSiteSlowFaults))
         {
+            var worst = _windowSites.Values.Where(candidate => candidate.SlowFaults != 0).OrderByDescending(candidate => candidate.SlowFaults).Take(4)
+                .Select(candidate => $"0x{candidate.Address:X16} ({Convert.ToHexString(candidate.Original)}) {candidate.SlowFaults}");
             Console.Error.WriteLine(
-                $"[LOADER][WARN] Blocked window: {_windowSiteSlowFaults} accesses took the slow path at {_windowSitesFaulting} sites that could not be rewritten.");
+                $"[LOADER][WARN] Blocked window: {_windowSiteSlowFaults} accesses took the slow path at {_windowSitesFaulting} sites that could not be rewritten, most at {string.Join(", ", worst)}.");
         }
     }
 }

@@ -1895,8 +1895,53 @@ public sealed unsafe partial class DirectExecutionBackend :
 			return false;
 		}
 
-		var tscMultiplier = KernelRuntimeCompatExports.GuestTscMultiplier;
-		ReadOnlySpan<byte> code = nid switch
+		var intrinsic = NativeImportIntrinsicCode(nid, KernelRuntimeCompatExports.GuestTscMultiplier);
+		if (intrinsic.IsEmpty)
+		{
+			address = 0;
+			return false;
+		}
+
+		byte[] code = [.. AsInstalled(intrinsic.ToArray())];
+		var intrinsicAllocationSize = (nuint)Math.Max(code.Length, 128);
+		void* memory = VirtualAlloc(null, intrinsicAllocationSize, 12288u, 64u);
+		if (memory == null)
+		{
+			address = 0;
+			return false;
+		}
+
+		code.CopyTo(new Span<byte>(memory, code.Length));
+		uint oldProtect = 0;
+		if (!VirtualProtect(memory, intrinsicAllocationSize, 32u, &oldProtect))
+		{
+			VirtualFree(memory, 0u, 32768u);
+			address = 0;
+			return false;
+		}
+
+		FlushInstructionCache(GetCurrentProcess(), memory, (nuint)code.Length);
+		address = (nint)memory;
+		_importHandlerTrampolines.Add(address);
+		return true;
+	}
+
+	/// <summary>The code of an import the guest's side answers without the emulator; empty for every other one.</summary>
+	internal static ReadOnlySpan<byte> NativeImportIntrinsicCode(string nid, ulong tscMultiplier)
+	{
+		var code = NativeImportIntrinsicTemplate(nid, tscMultiplier);
+		if (nid != "-2IRUCO--PM" || tscMultiplier == 0 || code.IsEmpty)
+		{
+			return code;
+		}
+
+		var counter = code.ToArray();
+		BitConverter.TryWriteBytes(counter.AsSpan(11), tscMultiplier);
+		return counter;
+	}
+
+	private static ReadOnlySpan<byte> NativeImportIntrinsicTemplate(string nid, ulong tscMultiplier) =>
+		nid switch
 		{
 			"-2IRUCO--PM" when !KernelRuntimeCompatExports.HostTscIsRdtsc => default,
 			"-2IRUCO--PM" when tscMultiplier == 0 =>
@@ -2129,38 +2174,6 @@ public sealed unsafe partial class DirectExecutionBackend :
 			],
 			_ => default,
 		};
-		if (code.IsEmpty)
-		{
-			address = 0;
-			return false;
-		}
-
-		const uint intrinsicAllocationSize = 128u;
-		void* memory = VirtualAlloc(null, intrinsicAllocationSize, 12288u, 64u);
-		if (memory == null)
-		{
-			address = 0;
-			return false;
-		}
-
-		code.CopyTo(new Span<byte>(memory, code.Length));
-		if (nid == "-2IRUCO--PM" && tscMultiplier != 0)
-		{
-			*(ulong*)((byte*)memory + 11) = tscMultiplier;
-		}
-		uint oldProtect = 0;
-		if (!VirtualProtect(memory, intrinsicAllocationSize, 32u, &oldProtect))
-		{
-			VirtualFree(memory, 0u, 32768u);
-			address = 0;
-			return false;
-		}
-
-		FlushInstructionCache(GetCurrentProcess(), memory, (nuint)code.Length);
-		address = (nint)memory;
-		_importHandlerTrampolines.Add(address);
-		return true;
-	}
 
 	private bool TryResolveDirectImportTarget(string nid, out ulong targetAddress, out string resolvedSymbol)
 	{

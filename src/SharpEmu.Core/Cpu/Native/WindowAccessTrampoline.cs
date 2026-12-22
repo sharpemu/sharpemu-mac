@@ -94,8 +94,8 @@ internal static class WindowAccessTrampoline
 
     /// <summary>
     /// Builds the trampoline of <paramref name="instruction"/>, ending in the jump to the instruction behind it.
-    /// <paramref name="deadRegisters"/> (bit n = GPR n) are overwritten later before anything reads them. Refuses, with
-    /// the reason, a form it does not model.
+    /// <paramref name="deadRegisters"/> (bit n = GPR n) are overwritten by the code behind the instruction before that
+    /// code reads them. Refuses, with the reason, a form it does not model.
     /// </summary>
     internal static bool TryBuild(in Instruction instruction, ulong table, ushort deadRegisters, out Body body, out string refusal)
     {
@@ -129,8 +129,14 @@ internal static class WindowAccessTrampoline
 
         if (instruction.MemoryIndex.IsVectorRegister())
         {
-            refusal = "vector-indexed addresses";
-            return false;
+            if (GatherForm.Of(instruction.Code) is not { } form)
+            {
+                refusal = "vector-indexed addresses";
+                return false;
+            }
+
+            builder.Gather(form);
+            return true;
         }
 
         if (instruction.IsIPRelativeMemoryOperand)
@@ -288,12 +294,41 @@ internal static class WindowAccessTrampoline
         Register.R9, Register.R10, Register.R11, Register.R12, Register.R13, Register.R14, Register.R15,
     ];
 
+    /// <summary>
+    /// A gather: how many elements it loads, whether their indices are quadwords, and the gather that takes a vector of
+    /// up to four whole addresses for them and writes elements of the same kind.
+    /// </summary>
+    private readonly record struct GatherForm(int Elements, bool QuadIndex, Code Wide, Code Narrow)
+    {
+        public static GatherForm? Of(Code code) => code switch
+        {
+            Code.VEX_Vgatherdps_xmm_vm32x_xmm => new(4, false, Code.VEX_Vgatherqps_xmm_vm64y_xmm, Code.INVALID),
+            Code.VEX_Vgatherdps_ymm_vm32y_ymm => new(8, false, Code.VEX_Vgatherqps_xmm_vm64y_xmm, Code.INVALID),
+            Code.VEX_Vgatherqps_xmm_vm64x_xmm => new(2, true, Code.INVALID, Code.VEX_Vgatherqps_xmm_vm64x_xmm),
+            Code.VEX_Vgatherqps_xmm_vm64y_xmm => new(4, true, Code.VEX_Vgatherqps_xmm_vm64y_xmm, Code.INVALID),
+            Code.VEX_Vgatherdpd_xmm_vm32x_xmm => new(2, false, Code.INVALID, Code.VEX_Vgatherqpd_xmm_vm64x_xmm),
+            Code.VEX_Vgatherdpd_ymm_vm32x_ymm => new(4, false, Code.VEX_Vgatherqpd_ymm_vm64y_ymm, Code.INVALID),
+            Code.VEX_Vgatherqpd_xmm_vm64x_xmm => new(2, true, Code.INVALID, Code.VEX_Vgatherqpd_xmm_vm64x_xmm),
+            Code.VEX_Vgatherqpd_ymm_vm64y_ymm => new(4, true, Code.VEX_Vgatherqpd_ymm_vm64y_ymm, Code.INVALID),
+            Code.VEX_Vpgatherdd_xmm_vm32x_xmm => new(4, false, Code.VEX_Vpgatherqd_xmm_vm64y_xmm, Code.INVALID),
+            Code.VEX_Vpgatherdd_ymm_vm32y_ymm => new(8, false, Code.VEX_Vpgatherqd_xmm_vm64y_xmm, Code.INVALID),
+            Code.VEX_Vpgatherqd_xmm_vm64x_xmm => new(2, true, Code.INVALID, Code.VEX_Vpgatherqd_xmm_vm64x_xmm),
+            Code.VEX_Vpgatherqd_xmm_vm64y_xmm => new(4, true, Code.VEX_Vpgatherqd_xmm_vm64y_xmm, Code.INVALID),
+            Code.VEX_Vpgatherdq_xmm_vm32x_xmm => new(2, false, Code.INVALID, Code.VEX_Vpgatherqq_xmm_vm64x_xmm),
+            Code.VEX_Vpgatherdq_ymm_vm32x_ymm => new(4, false, Code.VEX_Vpgatherqq_ymm_vm64y_ymm, Code.INVALID),
+            Code.VEX_Vpgatherqq_xmm_vm64x_xmm => new(2, true, Code.INVALID, Code.VEX_Vpgatherqq_xmm_vm64x_xmm),
+            Code.VEX_Vpgatherqq_ymm_vm64y_ymm => new(4, true, Code.VEX_Vpgatherqq_ymm_vm64y_ymm, Code.INVALID),
+            _ => null,
+        };
+    }
+
     private sealed class Builder
     {
         private readonly Instruction _instruction;
         private readonly ulong _table;
         private readonly Body _body;
         private readonly ushort _reads;
+        private readonly ushort _writes;
         private readonly ushort _free;
         private readonly List<Register> _saved = [];
         private ushort _taken;
@@ -304,9 +339,12 @@ internal static class WindowAccessTrampoline
             _instruction = instruction;
             _table = table;
             _body = body;
-            Classify(new InstructionInfoFactory(), in instruction, out _reads, out var writes);
+            Classify(new InstructionInfoFactory(), in instruction, out _reads, out _writes);
+            // A call or a jump goes elsewhere before the code behind it runs, and there every register may be read: the
+            // arguments of a call look unused where the caller sets them anew for the next one.
+            var dead = instruction.FlowControl == FlowControl.Next ? deadRegisters : (ushort)0;
             // A register the instruction itself overwrites is free until it does.
-            _free = (ushort)((deadRegisters | writes) & ~_reads & ~Bit(Register.RSP));
+            _free = (ushort)((dead | _writes) & ~_reads & ~Bit(Register.RSP));
         }
 
         private void Emit(Instruction instruction) => _body.Code.Add(instruction);
@@ -544,8 +582,126 @@ internal static class WindowAccessTrampoline
             Emit(Instruction.Create(Code.Retnq_imm16, RedZone));
         }
 
+        /// <summary>
+        /// A gather has an address for each element. They are computed here as the instruction would, moved to their
+        /// twins where they lie in the window, and handed to the gather that takes whole addresses. That one merges the
+        /// destination, clears the mask and raises faults as the guest's own does. Nothing in this touches the flags.
+        /// </summary>
+        public void Gather(GatherForm form)
+        {
+            var scratch = new List<Register>();
+            for (var number = 0; scratch.Count < 5; number++)
+            {
+                var candidate = Register.YMM0 + number;
+                if (candidate != Wide(_instruction.Op0Register) && candidate != Wide(_instruction.MemoryIndex) && candidate != Wide(_instruction.Op2Register))
+                {
+                    scratch.Add(candidate);
+                }
+            }
+
+            var address = Take();
+            var constant = Take();
+            Enter(valueSlots: 4 * scratch.Count);
+            for (var index = 0; index < scratch.Count; index++)
+            {
+                Emit(Instruction.Create(Code.VEX_Vmovdqu_ymmm256_ymm, Stack(ValueSlot + 32 * index), scratch[index]));
+            }
+
+            // The part of the address the elements share.
+            var displacement = unchecked((long)_instruction.MemoryDisplacement64) + (_instruction.MemoryBase == Register.RSP ? _frame : 0);
+            Emit(_instruction.MemoryBase == Register.None
+                ? Instruction.Create(Code.Mov_r64_imm64, address, unchecked((ulong)displacement))
+                : Instruction.Create(Code.Lea_r64_m, address, new MemoryOperand(_instruction.MemoryBase, displacement, DisplacementSize(displacement))));
+
+            var (destination, mask) = (_instruction.Op0Register, _instruction.Op2Register);
+            if (form.Elements == 8)
+            {
+                // The upper four into a register of their own: the lower gather clears the upper halves.
+                var (upper, upperMask) = (Narrow(scratch[4]), Narrow(scratch[1]));
+                ElementAddresses(form, upperHalf: true, address, constant, scratch);
+                Emit(Instruction.Create(Code.VEX_Vextracti128_xmmm128_ymm_imm8, upper, Wide(destination), 1));
+                Emit(Instruction.Create(Code.VEX_Vextracti128_xmmm128_ymm_imm8, upperMask, Wide(mask), 1));
+                Emit(GatherAt(form.Wide, upper, scratch[0], upperMask));
+                ElementAddresses(form, upperHalf: false, address, constant, scratch);
+                Emit(GatherAt(form.Wide, Narrow(destination), scratch[0], Narrow(mask)));
+                Emit(Instruction.Create(Code.VEX_Vinserti128_ymm_ymm_xmmm128_imm8, Wide(destination), Wide(destination), upper, 1));
+            }
+            else
+            {
+                ElementAddresses(form, upperHalf: false, address, constant, scratch);
+                Emit(form.Elements == 4 ? GatherAt(form.Wide, destination, scratch[0], mask) : GatherAt(form.Narrow, destination, Narrow(scratch[0]), mask));
+            }
+
+            for (var index = 0; index < scratch.Count; index++)
+            {
+                Emit(Instruction.Create(Code.VEX_Vmovdqu_ymm_ymmm256, scratch[index], Stack(ValueSlot + 32 * index)));
+            }
+
+            Leave();
+            Return();
+        }
+
+        // Up to four addresses, as quadwords, into scratch[0]; scratch[1] to [3] are used up.
+        private void ElementAddresses(GatherForm form, bool upperHalf, Register address, Register constant, List<Register> scratch)
+        {
+            var (addresses, granules, bound, inside) = (scratch[0], scratch[1], scratch[2], scratch[3]);
+            var index = _instruction.MemoryIndex;
+            if (form.QuadIndex)
+            {
+                Emit(Instruction.Create(Code.VEX_Vmovdqa_ymm_ymmm256, addresses, Wide(index)));
+            }
+            else
+            {
+                if (upperHalf)
+                {
+                    Emit(Instruction.Create(Code.VEX_Vextracti128_xmmm128_ymm_imm8, Narrow(addresses), Wide(index), 1));
+                }
+
+                Emit(Instruction.Create(Code.VEX_Vpmovsxdq_ymm_xmmm128, addresses, upperHalf ? Narrow(addresses) : Narrow(index)));
+            }
+
+            if (_instruction.MemoryIndexScale != 1)
+            {
+                Emit(Instruction.Create(Code.VEX_Vpsllq_ymm_ymm_imm8, addresses, addresses, System.Numerics.BitOperations.Log2((uint)_instruction.MemoryIndexScale)));
+            }
+
+            Spread(bound, address);
+            Emit(Instruction.Create(Code.VEX_Vpaddq_ymm_ymm_ymmm256, addresses, addresses, bound));
+
+            // Inside the window: its first granule - 1 < granule < its end granule. The comparisons are signed, and a
+            // granule has 33 bits.
+            Emit(Instruction.Create(Code.VEX_Vpsrlq_ymm_ymm_imm8, granules, addresses, GuestAddressWindow.GranuleShift));
+            Emit(Instruction.Create(Code.Mov_r64_imm64, constant, (GuestAddressWindow.Start >> GuestAddressWindow.GranuleShift) - 1));
+            Spread(bound, constant);
+            Emit(Instruction.Create(Code.VEX_Vpcmpgtq_ymm_ymm_ymmm256, inside, granules, bound));
+            Emit(Instruction.Create(Code.Mov_r64_imm64, constant, GuestAddressWindow.End >> GuestAddressWindow.GranuleShift));
+            Spread(bound, constant);
+            Emit(Instruction.Create(Code.VEX_Vpcmpgtq_ymm_ymm_ymmm256, bound, bound, granules));
+            Emit(Instruction.Create(Code.VEX_Vpand_ymm_ymm_ymmm256, inside, inside, bound));
+            Emit(Instruction.Create(Code.VEX_Vpsrlq_ymm_ymm_imm8, inside, inside, 63));
+            Emit(Instruction.Create(Code.VEX_Vpsllq_ymm_ymm_imm8, inside, inside, GuestAddressWindow.TwinBit));
+            Emit(Instruction.Create(Code.VEX_Vpaddq_ymm_ymm_ymmm256, addresses, addresses, inside));
+        }
+
+        private void Spread(Register vector, Register value)
+        {
+            Emit(Instruction.Create(Code.VEX_Vmovq_xmm_rm64, Narrow(vector), value));
+            Emit(Instruction.Create(Code.VEX_Vpbroadcastq_ymm_xmmm64, vector, Narrow(vector)));
+        }
+
+        private static Instruction GatherAt(Code code, Register destination, Register addresses, Register mask) =>
+            Instruction.Create(code, destination, new MemoryOperand(Register.None, addresses, 1, 0, 8), mask);
+
+        private static Register Wide(Register vector) => Register.YMM0 + VectorNumber(vector);
+
+        private static Register Narrow(Register vector) => Register.XMM0 + VectorNumber(vector);
+
+        private static int VectorNumber(Register vector) => vector - (vector.IsYMM() ? Register.YMM0 : Register.XMM0);
+
         public void String(int pointers)
         {
+            // What was added to a pointer is taken off again behind the instruction: LODS has written RAX by then.
+            _taken |= _writes;
             foreach (var (pointer, mask) in new[] { (Register.RDI, DestinationPointer), (Register.RSI, SourcePointer) })
             {
                 if ((pointers & mask) != 0)

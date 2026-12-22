@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Iced.Intel;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.Libs.Agc;
 using static Iced.Intel.AssemblerRegisters;
 
@@ -33,8 +34,13 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		var code = TryEmitGuestStub(nid, fallbackTrampoline);
-		if (code is null || code.Count > GuestStubAllocationSize)
+		if (TryEmitGuestStub(nid, fallbackTrampoline) is not { } emitted)
+		{
+			return false;
+		}
+
+		var code = AsInstalled(emitted);
+		if (code.Count > GuestStubAllocationSize)
 		{
 			return false;
 		}
@@ -100,6 +106,10 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		return null;
 	}
+
+	// Where guest addresses can be ones the host blocks, a stub's accesses are rewritten like the guest's own.
+	private static IReadOnlyList<byte> AsInstalled(IReadOnlyList<byte> code) =>
+		GuestAddressWindow.Enabled ? EmittedStubLayout.WithRoomForJumps(code) : code;
 
 	internal static List<byte> AssembleGuestStub(Assembler assembler)
 	{
