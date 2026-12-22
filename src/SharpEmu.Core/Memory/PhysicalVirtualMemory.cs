@@ -304,6 +304,20 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         public void FlushInstructionCache(ulong address, ulong size) =>
             HostMemory.FlushInstructionCache((void*)address, (nuint)size);
 
+        /// <summary>Writes to pages the guest may be running at this moment. False leaves what was written so far.</summary>
+        public static bool WriteCode(ulong address, ReadOnlySpan<byte> code)
+        {
+            for (var offset = 0; offset < code.Length; offset += (int)PageSize)
+            {
+                if (!HostMemory.WriteCode((void*)(address + (ulong)offset), code[offset..Math.Min(code.Length, offset + (int)PageSize)]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         private static uint ToRawProtection(HostPageProtection protection) => protection switch
         {
             HostPageProtection.NoAccess => HostMemory.PAGE_NOACCESS,
@@ -3394,6 +3408,18 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                 return true;
             }
 
+            if (WritesCodeThroughHost(region))
+            {
+                if (!CrossPlatformHostMemory.WriteCode((ulong)destPtr, source))
+                {
+                    refusal = "exclusive-code-write-refused";
+                    return false;
+                }
+
+                NotifyGuestWriteWatch(virtualAddress, source);
+                return true;
+            }
+
             var writeProtection = region.IsExecutable
                 ? HostPageProtection.ReadWriteExecute
                 : HostPageProtection.ReadWrite;
@@ -3675,8 +3701,29 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     private bool CanReadWithoutProtectionChange(ulong address, ulong size, MemoryRegion region) =>
         CanAccessWithoutProtectionChange(address, size, region, write: false);
 
+    // A store to a page that other threads run code of can fault even where the page is open (HostMemory.WriteCode), so
+    // no code is written with one. A host given to the constructor is the owner of its pages and is asked instead.
+    private bool WritesCodeThroughHost(MemoryRegion region) => region.IsExecutable && _hostMemory is CrossPlatformHostMemory;
+
     private bool CanWriteWithoutProtectionChange(ulong address, ulong size, MemoryRegion region) =>
-        CanAccessWithoutProtectionChange(address, size, region, write: true);
+        CanAccessWithoutProtectionChange(address, size, region, write: true) &&
+        !(WritesCodeThroughHost(region) && HoldsExecutablePage(address, size, region));
+
+    private bool HoldsExecutablePage(ulong address, ulong size, MemoryRegion region)
+    {
+        var endPage = AlignUp(address + size, PageSize);
+        for (var pageAddress = AlignDown(address, PageSize); pageAddress < endPage; pageAddress += PageSize)
+        {
+            if (_pageProtections.TryGetValue(pageAddress, out var flags)
+                    ? (flags & ProgramHeaderFlags.Execute) != 0
+                    : IsExecutableProtection(region.Protection))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private bool CanAccessWithoutProtectionChange(ulong address, ulong size, MemoryRegion region, bool write)
     {
