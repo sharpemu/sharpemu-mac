@@ -151,6 +151,15 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
             MslArgumentFieldKind.BindlessHeapFeedback);
     }
 
+    // Every index a shader may form stays in its own array: a heap record, a call record after those, the null element.
+    [Fact]
+    public void AnArrayOfTheElementTableHoldsEveryIndex()
+    {
+        Assert.True(Gen5MslArgumentLayout.HeapElementsPerArray > BindlessHeap.CallRecordNullIndex);
+        Assert.True(BindlessHeap.CallRecordNullIndex > BindlessHeap.CallRecordFirstIndex);
+        Assert.True(BindlessHeap.CallRecordFirstIndex >= BindlessHeap.Capacity);
+    }
+
     [Fact]
     public void AHeapSamplerReadsItsElementFromTheSamplerArray()
     {
@@ -159,7 +168,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         Assert.Empty(request.HeapImageByMemoryIndex);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Assert.Contains("struct sharpemu_heap_sampler { sampler state; };", shader.Source);
-        Assert.Contains($"{(uint)BindlessHeap.SamplerSlot * BindlessHeap.Capacity}u", shader.Source);
+        Assert.Contains($"{(uint)BindlessHeap.SamplerSlot * Gen5MslArgumentLayout.HeapElementsPerArray}u", shader.Source);
     }
 
     // ---------------------------------------------------------------- on the GPU
@@ -226,7 +235,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
     }
 
     private static void SetElement(byte[] elements, int slot, uint element, nint texture) =>
-        BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)slot * BindlessHeap.Capacity + element) * 8)),
+        BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)slot * Gen5MslArgumentLayout.HeapElementsPerArray + element) * 8)),
             texture == 0 ? 0 : MetalNative.ResourceId(texture));
 
     // The elements a pass marks in one array: each in-view record's element, and the null element for keys past it.
@@ -290,9 +299,12 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
             .Select(texture => LayeredTexture(MetalNative.PixelFormatRgba32Float, [.. Enumerable.Range(0, 4).Select(component => Texel(texture, component))]))
             .ToArray();
         int TextureOf(int record) => record % 7 == 3 ? -1 : record * 37 % 64;
-        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * 8];
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
         for (var record = 0; record < Entries; record++)
             SetElement(elements, slot, First + (uint)record, TextureOf(record) < 0 ? 0 : textures[TextureOf(record)]);
+        // The next array is full: the null element lies after the call records of its own array, not in this one.
+        for (var element = 0u; element < BindlessHeap.LogicalElements; element++)
+            SetElement(elements, slot + 1, element, textures[1]);
 
         var nullArray = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
         foreach (var (pass, (keys, result, feedback)) in Run(request, snapshot, elements, textures, [], nullArray).Index())
@@ -329,7 +341,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
             [(ImageNumericClass.Float, MetalNative.PixelFormatRgba32Float), (ImageNumericClass.Uint, MetalNative.PixelFormatRgba32Uint), (ImageNumericClass.Sint, Rgba32Sint)];
         uint TexelOf(int record, int component) => 0x4000_0000u + (uint)(record * 4 + component);
         ImageNumericClass? ClassOf(int record) => record % 5 == 4 ? null : kinds[record % 3].Class;
-        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * 8];
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
         var classes = new uint[BindlessHeap.ClassWords];
         var textures = new List<nint>();
         for (var record = 0; record < Entries; record++)
@@ -386,7 +398,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
         Assert.Equal(BindlessHeap.OneDimensionalSlot, slot);
         var texture = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
-        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * 8];
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
         for (var record = 0; record < Entries; record += 2)
             SetElement(elements, BindlessHeap.VolumeLayerSlot, First + (uint)record, texture);
 
@@ -412,7 +424,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         var request = Request(SizeQuery(), bindlessHeap: true, out var snapshot);
         var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
         var texture = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
-        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * 8];
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
         for (var record = 0; record < Entries; record += 2)
             SetElement(elements, slot, First + (uint)record, texture);
 
@@ -439,7 +451,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         var volume = MetalNative.CreateFloatTexture(7, 1, 1, 1, 1,
             [[.. Enumerable.Range(0, 4).SelectMany(component => BitConverter.GetBytes(Texel(1, component)))]]);
         var layered = LayeredTexture(MetalNative.PixelFormatRgba32Float, [.. Enumerable.Range(0, 4).Select(component => Texel(2, component))]);
-        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * 8];
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
         for (var record = 0; record < Entries; record++)
         {
             if (record % 3 == 0) SetElement(elements, BindlessHeap.VolumeSlot, First + (uint)record, volume);
@@ -474,12 +486,12 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         var texture = MetalNative.CreateFloatTexture(3, 2, 1, 2, 1, [[.. new byte[row.Length], .. row]]);
         var nearest = MetalNative.CreateFilterSampler(0);
         var linear = MetalNative.CreateFilterSampler(1);
-        var elements = new byte[BindlessHeap.ArrayCount * BindlessHeap.Capacity * 8];
-        for (var element = 0u; element < BindlessHeap.Capacity; element++)
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
+        for (var element = 0u; element < Gen5MslArgumentLayout.HeapElementsPerArray; element++)
         {
             var record = (int)element - (int)First;
             var sampler = record >= 0 && record < Entries && record % 2 == 1 ? linear : nearest;
-            BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)BindlessHeap.SamplerSlot * BindlessHeap.Capacity + element) * 8)),
+            BinaryPrimitives.WriteUInt64LittleEndian(elements.AsSpan((int)(((uint)BindlessHeap.SamplerSlot * Gen5MslArgumentLayout.HeapElementsPerArray + element) * 8)),
                 MetalNative.ResourceId(sampler));
         }
 

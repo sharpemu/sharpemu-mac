@@ -540,4 +540,62 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         var histogram = string.Join(' ', values.GroupBy(value => value).Select(group => $"{group.Key:X2}x{group.Count()}"));
         Assert.True(values.Count(value => value == Passed) == Texels, histogram);
     }
+
+    // One 64-thread group; thread t copies record t of the V# in s[0:3] to record t of the one in s[4:7].
+    private static readonly uint[] CopyWords =
+    [
+        0xE0302000, 0x80000100,    // buffer_load_dword v1, v0, s[0:3], 0 idxen
+        0xBF8C3F70,                // s_waitcnt vmcnt(0)
+        0xE0702000, 0x80010100,    // buffer_store_dword v1, v0, s[4:7], 0 idxen
+        0xBF810000,                // s_endpgm
+    ];
+
+    // A shader reads the plane through a read-only buffer binding while nothing owes it, twice, so that the binding is
+    // answered from the one before it (MetalReadBindingMemoV2; ranges: false, MetalReadBindingMemo). A stencil pass then
+    // makes the depth image owe the plane: no image is added and none newly goes GPU-modified, which is all the memos
+    // looked at, and the next read took guest memory's bytes from before the pass.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void AShaderReadsThePassesStencilThroughABindingItMadeBeforeThePass(bool ranges, bool laterSubmission)
+    {
+        const byte second = 0x33;
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.ReadBindingMemoRanges = ranges;
+        var d = NewRig(rig);
+        var output = rig.Memory.Allocate(4 * 0x100, 0x10000);
+        var pm4 = new ScenePm4();
+        void Next()
+        {
+            if (!laterSubmission) return;
+            rig.Submit(pm4);
+            pm4 = new ScenePm4();
+        }
+
+        void Copy(uint slot)
+        {
+            pm4.Event(ScenePm4.EventCsPartialFlush);
+            rig.Dispatch(pm4, CopyWords,
+                [.. Descriptors.Buffer(d.Stencil, 4, 64), .. Descriptors.Buffer(output + slot * 0x100, 4, 64)], 1);
+            pm4.Event(ScenePm4.EventCsPartialFlush);
+        }
+
+        FillStencil(d, pm4, Passed);
+        WriteData(pm4, d.Stencil, [.. Enumerable.Repeat(Written * 0x0101_0101u, 64)]);
+        Next();
+        Copy(0);
+        Copy(1);
+        Next();
+        FillStencil(d, pm4, second);
+        Next();
+        Copy(2);
+        rig.Submit(pm4);
+        var words = rig.Read<uint>(output, 3 * 64);
+        Assert.Empty(rig.Fatals);
+        Assert.All(words[..128], word => Assert.Equal(Written * 0x0101_0101u, word));
+        Assert.All(words[128..], word => Assert.Equal(second * 0x0101_0101u, word));
+    }
 }

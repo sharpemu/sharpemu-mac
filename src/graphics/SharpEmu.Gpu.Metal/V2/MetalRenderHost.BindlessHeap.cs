@@ -13,7 +13,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 // The bindless heap (see BindlessHeap): a program that reads an image or sampler from a heap V# at a record only its
 // shader knows reads it through an element table, one 8-byte handle (a gpuResourceID) per element and heap array,
-// slot-major (slot * Capacity + element), the arrays Vulkan keeps in descriptor set 1. Every element starts null: a zero
+// slot-major (Gen5MslArgumentLayout.HeapElementsPerArray), the arrays Vulkan keeps in descriptor set 1. Every element starts null: a zero
 // image handle, which the shader reads as zeros without touching a texture, or the null sampler. Each heap view of a draw
 // (a heap V# and the offset of a descriptor in its records) holds a run of elements (BindlessHeapViewTable), which the
 // draw's shader data names. The shader marks each element it reads in a feedback bitset; once a submission completes,
@@ -117,7 +117,7 @@ internal sealed partial class MetalRenderHost
     private const long HeapIdleFrames = 2;
 
     private static ulong HeapElementTableBytes =>
-        (ulong)BindlessHeap.ArrayCount * BindlessHeap.Capacity * Gen5MslArgumentLayout.HeapElementBytes;
+        (ulong)BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * Gen5MslArgumentLayout.HeapElementBytes;
 
     private static ulong HeapFeedbackBytes => (ulong)BindlessHeap.FeedbackWords * sizeof(uint);
 
@@ -238,7 +238,8 @@ internal sealed partial class MetalRenderHost
     }
 
     private unsafe Span<ulong> ElementSpan(int slot) =>
-        new((void*)(_heapElementsContents + (nint)((ulong)slot * BindlessHeap.Capacity * sizeof(ulong))), (int)BindlessHeap.Capacity);
+        new((void*)(_heapElementsContents + (nint)((ulong)slot * Gen5MslArgumentLayout.HeapElementsPerArray * sizeof(ulong))),
+            (int)Gen5MslArgumentLayout.HeapElementsPerArray);
 
     private unsafe Span<uint> FeedbackWords =>
         new((void*)_heapFeedbackContents, (int)BindlessHeap.FeedbackWords);

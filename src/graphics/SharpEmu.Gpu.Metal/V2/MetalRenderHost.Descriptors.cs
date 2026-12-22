@@ -1495,6 +1495,7 @@ internal sealed partial class MetalRenderHost
             ? snapshot.DeviceAddressRanges
             : [.. snapshot.DeviceAddressRanges, .. stage.CallRecordRanges];
         var unplanned = false;
+        var unplannedReach = false;
         var declaredWrite = false;
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled && (stage.Program.UsesDeviceAddresses || deviceRanges.Length != 0))
         {
@@ -1527,6 +1528,7 @@ internal sealed partial class MetalRenderHost
                 // so is what it reads: every copy still owed lands first.
                 OrderDeviceRange(stage, 0, ulong.MaxValue);
                 unplanned |= range.Written;
+                unplannedReach = true;
                 continue;
             }
 
@@ -1551,6 +1553,8 @@ internal sealed partial class MetalRenderHost
             }
 
             var size = ClampMappedSize(range.Base, range.Size);
+            // The granules the range spans are named by this submission before the program reads the table.
+            NameDeviceAddressRangeReach(range.Base, size);
             if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
             {
                 SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.MarkGpuRead(range.Base, size, SharpEmu.HLE.GpuMemory.OverlapRead.DeviceAddress, stage.Program.Hash);
@@ -1604,6 +1608,11 @@ internal sealed partial class MetalRenderHost
         }
 
         EndDeviceRangeOrdering(stage);
+        if (unplannedReach || (stage.Program.UsesDeviceAddresses && deviceRanges.Length == 0))
+        {
+            NoteUnplannedDeviceAddressReach();
+        }
+
         if (!unplanned && (!info.WritesDeviceAddresses || declaredWrite))
         {
             return;
