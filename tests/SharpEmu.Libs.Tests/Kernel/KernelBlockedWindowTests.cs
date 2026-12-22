@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using SharpEmu.Core.Loader;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
@@ -211,6 +212,69 @@ public sealed class KernelBlockedWindowTests : IDisposable
         Assert.Equal((address, address + 0x1_0000), test.Query(twin + 0x5000));
         // Where nothing is mapped a twin is no memory either.
         Assert.False(test.Memory.TryRead(twin + 0x100_0000, new byte[1]));
+    }
+
+    // A question about host memory by an address from a register: the answer is about that address. What the mapping has
+    // past the window's end is at its own address, not behind the twins.
+    [NativeX64Fact]
+    public unsafe void HostMemoryIsKnownByItsTwinUpToTheWindowsEdge()
+    {
+        if (!Supported) return;
+        using var test = new BackedKernelMemory();
+        const ulong size = 0x1_0000;
+        const ulong address = GuestAddressWindow.End - size / 2;
+        test.Allocate(0, size);
+        Assert.Equal(address, test.Map(0, size, address));
+        const ulong twin = GuestAddressWindow.End - 0x1000 + TwinOffset;
+        Assert.NotEqual((nuint)0, HostMemory.Query((void*)twin, out var information));
+        Assert.Equal((HostMemory.MEM_COMMIT, HostMemory.PAGE_READWRITE), (information.State, information.Protect));
+        Assert.InRange(information.BaseAddress, address + TwinOffset, twin);
+        Assert.Equal(GuestAddressWindow.End + TwinOffset, information.BaseAddress + information.RegionSize);
+        Assert.Equal(address + TwinOffset, information.AllocationBase);
+
+        // By the guest's address the answer is the one it was.
+        Assert.NotEqual((nuint)0, HostMemory.Query((void*)(address + 0x1000), out information));
+        Assert.Equal(address + size, information.BaseAddress + information.RegionSize);
+        Assert.NotEqual((nuint)0, HostMemory.Query((void*)(twin - 0x100_0000), out information));
+        Assert.NotEqual(HostMemory.MEM_COMMIT, information.State);
+    }
+
+    [DllImport("libc", EntryPoint = "mmap")]
+    private static extern nint MapNative(nint address, nuint bytes, int protection, int flags, int file, long offset);
+
+    [DllImport("libc", EntryPoint = "munmap")]
+    private static extern int UnmapNative(nint address, nuint bytes);
+
+    // Nothing backs a reservation yet, but its addresses have to be free. The title gets an error, and the log what is there.
+    [Fact]
+    public void AFixedReservationWhoseTwinIsTakenFailsAndSaysWhy()
+    {
+        if (!Supported) return;
+        using var test = new BackedKernelMemory();
+        const ulong address = 0x48_0000_0000;
+        const int privateFixedAnonymous = 0x1012;
+        const nuint taken = 0x1_0000;
+        Assert.Equal((nint)(address + TwinOffset), MapNative((nint)(address + TwinOffset), taken, 1, privateFixedAnonymous, -1, 0));
+        var log = Console.Error;
+        using var written = new StringWriter();
+        Console.SetError(written);
+        try
+        {
+            Assert.True(test.Context.TryWriteUInt64(test.Output, address));
+            test.Context[CpuRegister.Rdi] = test.Output;
+            test.Context[CpuRegister.Rsi] = 0x10_0000;
+            test.Context[CpuRegister.Rdx] = 0x10; // fixed
+            test.Context[CpuRegister.Rcx] = 0;
+            Assert.Equal(unchecked((int)0x8002000C), KernelRuntimeCompatExports.KernelReserveVirtualRange(test.Context));
+        }
+        finally
+        {
+            Console.SetError(log);
+            Assert.Equal(0, UnmapNative((nint)(address + TwinOffset), taken));
+        }
+
+        Assert.Contains("reserve_virtual address selection failed requested=0x0000004800000000", written.ToString());
+        Assert.Contains("its twin at 0x204800000000 could not be reserved", written.ToString());
     }
 
     [NativeX64Fact]

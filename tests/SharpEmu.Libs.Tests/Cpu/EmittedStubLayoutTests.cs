@@ -3,6 +3,7 @@
 
 using Iced.Intel;
 using SharpEmu.Core.Cpu.Native;
+using SharpEmu.GnmMode.Libraries.Gnm;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Cpu;
@@ -64,6 +65,14 @@ public sealed class EmittedStubLayoutTests
         yield return ("wcschr", DirectExecutionBackend.EmitGuestWcschrStub(Trampoline), 1024);
         yield return ("gettimeofday", DirectExecutionBackend.EmitGuestGettimeofdayStub(0x7777_0000, Trampoline), 1024);
         yield return ("self", DirectExecutionBackend.EmitGuestPthreadSelfStub(40, Trampoline), 1024);
+        yield return ("constant", DirectExecutionBackend.EmitGuestConstantStub(0x1234_5678_9ABC), 1024);
+        yield return ("yield", DirectExecutionBackend.EmitGuestYieldStub(0x7777_0000, 0x7777_1000), 1024);
+        yield return ("clock_gettime", DirectExecutionBackend.EmitGuestClockGettimeStub(0x7777_0000, 0x7777_1000, 0x7777_2000, 12345, 1_000_000_000, Trampoline), 1024);
+        foreach (var nid in new[] { GnmGuestStubs.IsUserPaEnabledNid, GnmGuestStubs.SetVsShaderNid, GnmGuestStubs.SetPsShaderNid, GnmGuestStubs.SetCsShaderNid })
+        {
+            yield return ($"gnm {nid}", GnmGuestStubs.TryEmit(nid, Trampoline)!, 1024);
+        }
+
         yield return ("getspecific", DirectExecutionBackend.EmitGuestPthreadGetspecificStub(40, Trampoline), 1024);
         yield return ("getthreadid", DirectExecutionBackend.EmitGuestPthreadGetthreadidStub(40, Trampoline), 1024);
         var clocks = new DirectExecutionBackend.ClockStubTargets(0x7777_0000, 12345, 0x7777_1000, 0x7777_2000);

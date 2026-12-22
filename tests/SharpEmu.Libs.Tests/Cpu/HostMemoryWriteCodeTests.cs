@@ -5,24 +5,19 @@ using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using Xunit;
 
-namespace SharpEmu.Libs.Tests.Memory;
+namespace SharpEmu.Libs.Tests.Cpu;
 
-/// <summary>HostMemory.WriteCode: the bytes are there, and the pages are as closed as they were.</summary>
+/// <summary>
+/// HostMemory.WriteCode: the bytes are there, and the pages are as closed as they were. An arm64 process may not open a
+/// page for writing and running at once, so these run with the x64 SDK (docs/macos/testing.md).
+/// </summary>
 public sealed unsafe class HostMemoryWriteCodeTests
 {
     private const int PageBytes = 0x1000;
 
-    // An arm64 process may not open a page for writing and running at once.
-    private static bool IsSupportedHost => RuntimeInformation.ProcessArchitecture == Architecture.X64;
-
-    [Fact]
+    [NativeX64Fact]
     public void CodeAcrossPagesOfDifferentProtectionIsWrittenAndBothKeepTheirs()
     {
-        if (!IsSupportedHost)
-        {
-            return;
-        }
-
         var memory = Allocate(3);
         try
         {
@@ -46,14 +41,9 @@ public sealed unsafe class HostMemoryWriteCodeTests
         }
     }
 
-    [Fact]
+    [NativeX64Fact]
     public void WhatIsNoMemoryOfOursIsRefusedAndNothingIsWritten()
     {
-        if (!IsSupportedHost)
-        {
-            return;
-        }
-
         var memory = Allocate(1);
         try
         {

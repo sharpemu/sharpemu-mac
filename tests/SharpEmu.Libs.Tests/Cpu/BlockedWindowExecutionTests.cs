@@ -9,6 +9,7 @@ using SharpEmu.Core.Loader;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.GuestMemory;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Fiber;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Kernel;
@@ -1036,8 +1037,39 @@ public sealed class BlockedWindowExecutionTests
             }
         });
 
+    // The worker runs a fault that is refused: it ends there, and says why.
+    private static async Task DiesInWorker(string method, Action<Guest> body, params string[] expected)
+    {
+        if (!IsSupportedHost)
+        {
+            return;
+        }
+
+        if (IsWorker)
+        {
+            await InWorker(method, body);
+            return;
+        }
+
+        var report = Path.GetTempFileName();
+        try
+        {
+            var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(typeof(BlockedWindowExecutionTests), method, report);
+            Assert.True(result.Completed, result.Output);
+            Assert.True(result.ExitCode != 0 && File.ReadAllText(report).Length == 0, result.Output);
+            Assert.All(expected, text => Assert.Contains(text, result.Output));
+        }
+        finally
+        {
+            File.Delete(report);
+        }
+    }
+
     [DllImport("libc", EntryPoint = "mprotect")]
     private static extern int ChangeNativeProtection(nint address, nuint bytes, int protection);
+
+    [DllImport("libc", EntryPoint = "mmap")]
+    private static extern nint MapNative(nint address, nuint bytes, int protection, int flags, int file, long offset);
 
     [Fact]
     public Task NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn() =>
@@ -1414,6 +1446,167 @@ public sealed class BlockedWindowExecutionTests
             Assert.Equal(0x333UL, guest.Read(window));
         });
 
+    /// <summary>
+    /// A JIT writes over the constant behind a short access. A jump there would lean on the constant's bytes and go
+    /// elsewhere with the new ones, so in code the guest can write a short access stays and faults.
+    /// </summary>
+    [Fact]
+    public Task AShortSiteDoesNotLeanOnCodeTheGuestCanWrite() =>
+        InWorker(nameof(AShortSiteDoesNotLeanOnCodeTheGuestCanWrite), guest =>
+        {
+            const ulong Code = 0xB_0000_0000;
+            var window = guest.MapFixed(0x16_0000_0000, 0x10000);
+            Assert.True(guest.Memory.TryWrite(window, BitConverter.GetBytes(0x7_0000_0000UL)));
+            byte[] code =
+            [
+                0x48, 0x8B, 0x07,                               // mov rax, [rdi]
+                0xB9, 0x21, 0x32, 0x43, 0x14,                   // mov ecx, 0x14433221
+                0x48, 0x01, 0xC8,                               // add rax, rcx
+                0x48, 0x89, 0x87, 0x00, 0x01, 0x00, 0x00, 0xC3, // mov [rdi+0x100], rax; ret
+            ];
+            guest.Memory.Map(Code, 0x1000, 0, code, ProgramHeaderFlags.Read | ProgramHeaderFlags.Write | ProgramHeaderFlags.Execute);
+            foreach (var constant in new uint[] { 0x1443_3221, 0x2554_4332, 0x0665_5443, 0x1443_3221 })
+            {
+                Assert.True(guest.Memory.TryWrite(Code + 4, BitConverter.GetBytes(constant)));
+                for (var call = 0; call < 3; call++)
+                {
+                    Assert.Equal(0x7_0000_0000UL + constant, guest.Call(Code, window));
+                    Assert.Equal(0x7_0000_0000UL + constant, guest.Read(window + 0x100));
+                }
+            }
+
+            Assert.Equal(code.AsSpan(0, 3).ToArray(), guest.ReadCode(Code, 3));
+            var counters = guest.Backend.WindowAccessCounters;
+            // The long one behind it stands on bytes of its own.
+            Assert.Equal((1L, 1L, 0L, 11L), (counters.Patched, counters.Unpatched, counters.Moved, counters.SlowFaults));
+        });
+
+    /// <summary>
+    /// The instruction behind a short site is to be moved, its first byte is written and the rest cannot be: it lies
+    /// across the end of the memory code can be written to. #UD stands there from then on and has to lead to what the
+    /// instruction did.
+    /// </summary>
+    [Fact]
+    public Task AnInstructionThatWasRewrittenOnlyHalfWayStillRuns() =>
+        InWorker(nameof(AnInstructionThatWasRewrittenOnlyHalfWayStillRuns), guest =>
+        {
+            const ulong Page = 0xB_0000_0000, End = Page + 0x10000, Function = End - 4;
+            const int ReadAndExecute = 5, AllProtections = 7, PrivateFixedAnonymous = 0x1012;
+            var window = guest.MapFixed(0x16_0000_0000, 0x10000);
+            byte[] code = [0x48, 0x8B, 0x07, 0xB9, 0x21, 0x32, 0x43, 0x14, 0x48, 0x01, 0xC8, 0xC3]; // mov rax, [rdi]; mov ecx, imm32; add rax, rcx; ret
+            unsafe
+            {
+                Assert.True(HostMemory.Alloc((void*)Page, 0x10000, HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_READWRITE) == (void*)Page);
+                // Memory of a view: it is known and can be run, but is not written to as code.
+                Assert.Equal((nint)End, MapNative((nint)End, 0x10000, AllProtections, PrivateFixedAnonymous, -1, 0));
+                code.CopyTo(new Span<byte>((void*)Function, code.Length));
+                Assert.True(HostMemory.Protect((void*)Page, 0x10000, HostMemory.PAGE_EXECUTE_READ, out var _));
+                Assert.Equal(0, ChangeNativeProtection((nint)End, 0x10000, ReadAndExecute));
+                lock (HostViewRegions.Gate)
+                {
+                    HostViewRegions.Replace(End, 0x10000, HostMemory.MEM_COMMIT, HostMemory.PAGE_EXECUTE_READ);
+                }
+
+                Assert.False(HostMemory.WriteCode((void*)End, [code[4]]));
+            }
+
+            for (var form = 0; form < 3; form++)
+            {
+                guest.BlockJumpTarget(Function, 3, form);
+            }
+
+            for (var call = 1UL; call <= 4; call++)
+            {
+                Assert.True(guest.Memory.TryWrite(window + 8 * call, BitConverter.GetBytes(call << 32)));
+                Assert.Equal((call << 32) + 0x1443_3221, guest.Call(Function, window + 8 * call));
+            }
+
+            // The case is the one meant: #UD over the first byte, the instruction's own bytes behind it.
+            Assert.Equal<byte>([0x06, 0x21, 0x32, 0x43, 0x14], guest.ReadCode(Function + 3, 5));
+        });
+
+    /// <summary>
+    /// What HLE writes into code goes the way of the emulator's own rewriting: the page may be closed by Rosetta at any
+    /// moment, whatever is recorded of it, and a store would end the process. Made to happen here by closing it.
+    /// </summary>
+    [Fact]
+    public Task GuestMemoryWritesCodeToAPageThatIsClosedBehindItsRecordedProtection() =>
+        InWorker(nameof(GuestMemoryWritesCodeToAPageThatIsClosedBehindItsRecordedProtection), guest =>
+        {
+            const ulong Code = 0xB_0000_0000;
+            const int ReadAndExecute = 5, Bytes = 0x5000;
+            foreach (var (address, flags) in new[]
+            {
+                (Code, ProgramHeaderFlags.Read | ProgramHeaderFlags.Write | ProgramHeaderFlags.Execute),
+                (Code + 0x10_0000, ProgramHeaderFlags.Execute),
+            })
+            {
+                guest.Memory.Map(address, Bytes, 0, new byte[Bytes], flags);
+                Assert.Equal(0, ChangeNativeProtection((nint)address, Bytes, ReadAndExecute));
+
+                // Over more pages than one write of code takes, and not at the start of one.
+                var code = new byte[0x3456];
+                new System.Random(5).NextBytes(code);
+                ((ReadOnlySpan<byte>)[0xB8, 0x44, 0x33, 0x22, 0x11, 0xC3]).CopyTo(code); // mov eax, 0x11223344; ret
+                var before = Protections(address);
+                Assert.True(guest.Memory.TryWrite(address + 0x7F3, code));
+                Assert.Equal(before, Protections(address));
+                Assert.Equal(code, guest.ReadBytes(address + 0x7F3, (ulong)code.Length));
+                Assert.Equal(0x1122_3344UL, guest.Call(address + 0x7F3, 0));
+            }
+
+            static unsafe uint[] Protections(ulong address) => [.. Enumerable.Range(0, Bytes / 0x1000).Select(page =>
+            {
+                Assert.NotEqual((nuint)0, HostMemory.Query((void*)(address + (ulong)page * 0x1000), out var information));
+                return information.Protect;
+            })];
+        });
+
+    /// <summary>The same as it happens: threads run a page's code while guest memory writes to it.</summary>
+    [Fact]
+    public Task GuestMemoryWritesCodeWhileOtherThreadsRunItsPage() =>
+        InWorker(nameof(GuestMemoryWritesCodeWhileOtherThreadsRunItsPage), guest =>
+        {
+            const int Threads = 4, Writes = 3000, Functions = 256, FunctionBytes = 16;
+            const ulong Code = 0xB_0000_0000;
+            var image = new byte[Functions * FunctionBytes];
+            for (var index = 0; index < Functions; index++)
+            {
+                ((ReadOnlySpan<byte>)[0xB8, 0x00, 0x33, 0x22, 0x11, 0xC3]).CopyTo(image.AsSpan(index * FunctionBytes)); // mov eax, 0x11223300; ret
+            }
+
+            guest.Memory.Map(Code, (ulong)image.Length, 0, image, ProgramHeaderFlags.Execute);
+            var done = false;
+            long runs = 0, wrong = 0;
+            var runners = Enumerable.Range(1, Threads).Select(seed => new Thread(() =>
+            {
+                var random = new System.Random(seed);
+                while (!Volatile.Read(ref done))
+                {
+                    // Any value a function had is one of these.
+                    Interlocked.Add(ref wrong, (Run(random.Next(Functions)) & ~0xFF) == 0x11223300 ? 0 : 1);
+                    Interlocked.Increment(ref runs);
+                    GcSafePoint.Poll();
+                }
+            })).ToArray();
+            Array.ForEach(runners, static runner => runner.Start());
+            var choices = new System.Random(99);
+            for (var write = 0; write < Writes; write++)
+            {
+                var index = choices.Next(Functions);
+                var value = choices.Next(256);
+                Assert.True(guest.Memory.TryWrite(Code + (ulong)(index * FunctionBytes) + 1, [(byte)value]), $"write {write}");
+                Assert.Equal(0x11223300 | value, Run(index));
+            }
+
+            Volatile.Write(ref done, true);
+            Array.ForEach(runners, static runner => runner.Join());
+            Assert.True(runs > Writes, $"{runs} runs");
+            Assert.Equal(0, wrong);
+
+            static unsafe int Run(int index) => ((delegate* unmanaged<int>)(Code + (ulong)(index * FunctionBytes)))();
+        });
+
     [Fact]
     public Task ThreadsMeetingAtFreshSitesLoseNoUpdate() =>
         InWorker(nameof(ThreadsMeetingAtFreshSitesLoseNoUpdate), guest =>
@@ -1537,6 +1730,236 @@ public sealed class BlockedWindowExecutionTests
             Assert.Contains("not contiguous", error);
         });
 
+    /// <summary>
+    /// An import's arguments past the sixth are on the stack, and where they start a new page the emulator asks whether
+    /// it can read them. Code on a stack in the window has RSP at the twin, so that is the address it asks by.
+    /// </summary>
+    [Fact]
+    public Task AnImportCalledOnAStackInTheWindowGetsItsStackArguments() =>
+        InWorker(nameof(AnImportCalledOnAStackInTheWindowGetsItsStackArguments), guest =>
+        {
+            const ulong size = 0x10000;
+            const int arguments = 6;
+            var import = guest.InstallImport();
+            // The return slot is the last quadword of a page, the arguments the first ones of the next.
+            var function = guest.Emit(c =>
+            {
+                c.push(rbp);
+                c.mov(rbp, rsp);
+                c.sub(rsp, 0x100);
+                c.and(rsp, -0x1000);
+                for (var index = 0; index < arguments; index++)
+                {
+                    c.lea(rax, __[rdi + index]);
+                    c.mov(__qword_ptr[rsp + 8 * index], rax);
+                }
+
+                c.call(import);
+                c.leave();
+                c.ret();
+            });
+            foreach (var stack in new[] { guest.Map(size), guest.MapFixed(0x15_0000_0000, size) })
+            {
+                var unreadable = DirectExecutionBackend.UnreadableImportStackArguments;
+                Assert.Equal(Guest.ImportResult, guest.Call(function, 0xA020, stack: stack, stackSize: size));
+                Assert.Equal([0xA020, 0xA021, 0xA022, 0xA023, 0xA024, 0xA025], guest.ImportArguments);
+                Assert.Equal(unreadable, DirectExecutionBackend.UnreadableImportStackArguments);
+            }
+
+            // At the very end of a stack there are none. The import gets zeros, which is said once and counted.
+            var atTheEnd = guest.Emit(c =>
+            {
+                c.push(rbx);
+                c.mov(rbx, rsp);
+                c.mov(rsp, rdi);
+                c.call(import);
+                c.mov(rsp, rbx);
+                c.pop(rbx);
+                c.ret();
+            });
+            var end = guest.MapFixed(0x15_1000_0000, size) + size;
+            var log = Console.Error;
+            using var written = new StringWriter();
+            Console.SetError(written);
+            try
+            {
+                for (var call = 1; call <= 2; call++)
+                {
+                    var before = DirectExecutionBackend.UnreadableImportStackArguments;
+                    Assert.Equal(Guest.ImportResult, guest.Call(atTheEnd, GuestAddressWindow.ToHost(end)));
+                    Assert.Equal(new ulong[arguments], guest.ImportArguments);
+                    Assert.True(DirectExecutionBackend.UnreadableImportStackArguments - before >= arguments, $"call {call}");
+                }
+            }
+            finally
+            {
+                Console.SetError(log);
+            }
+
+            Assert.Equal(2, written.ToString().Split("the import sees 0").Length);
+        });
+
+    /// <summary>Its accesses made longer, a stub can outgrow its allocation. The import then works without it, and the log names it.</summary>
+    [Fact]
+    public Task AStubThatOutgrowsItsRoomIsLeftOutAndNamed() =>
+        InWorker(nameof(AStubThatOutgrowsItsRoomIsLeftOutAndNamed), guest =>
+        {
+            var log = Console.Error;
+            using var written = new StringWriter();
+            Console.SetError(written);
+            ulong import;
+            try
+            {
+                import = guest.InstallImport(Guest.OversizedImportNid);
+            }
+            finally
+            {
+                Console.SetError(log);
+            }
+
+            Assert.Equal(1, guest.Backend.OversizedStubCount);
+            Assert.Contains($"The native stub of import {Guest.OversizedImportNid} takes {Guest.OversizedStubBytes} bytes and has room for 1024", written.ToString());
+            Assert.Equal(Guest.ImportResult, guest.Call(guest.Emit(c => { c.sub(rsp, 0x38); c.call(import); c.add(rsp, 0x38); c.ret(); }), 0));
+        });
+
+    /// <summary>What the emulator reads by an address of guest code: a register holds a twin, memory the guest's own address.</summary>
+    [Fact]
+    public Task TheEmulatorReadsTheStackByEitherNameOfAnAddressInTheWindow() =>
+        InWorker(nameof(TheEmulatorReadsTheStackByEitherNameOfAnAddressInTheWindow), guest =>
+        {
+            const ulong size = 0x10000;
+            foreach (var memory in new[] { guest.MapFixed(0x15_0000_0000, size), guest.MapFixed(GuestAddressWindow.End - size, size) })
+            {
+                Assert.True(guest.Memory.TryWrite(memory + size - 8, BitConverter.GetBytes(0x1234_5678_9ABCUL)));
+                foreach (var address in new[] { memory, GuestAddressWindow.ToHost(memory) })
+                {
+                    Assert.True(DirectExecutionBackend.TryReadStackU64(address + size - 8, out var value), $"0x{address:X}");
+                    Assert.Equal(0x1234_5678_9ABCUL, value);
+                    Assert.False(DirectExecutionBackend.TryReadStackU64(address + size - 4, out _), $"past the end of 0x{address:X}");
+                }
+            }
+        });
+
+    // Instructions that are given a null pointer in RBX (or as the string's destination or source), each with what
+    // stands behind it: registers that code overwrites are ones the trampoline would not have to keep.
+    private static readonly (string Name, Action<Assembler> Emit)[] NullAccesses =
+    [
+        ("a load, whose destination keeps its value", c => c.mov(rax, __qword_ptr[rbx + 0x10])),
+        ("a load that needs no displacement", c => c.mov(eax, __dword_ptr[rbx])),
+        ("a store with every register in use", c => c.mov(__qword_ptr[rbx + 0x10], rcx)),
+        ("a store before registers are set anew", c => { c.mov(__qword_ptr[rbx + 0x10], rcx); c.mov(edx, 5); c.mov(rsi, rcx); c.xor(edi, edi); }),
+        ("an indexed read, change and write", c => c.add(__qword_ptr[rbx + rcx * 8 + 0x10], rdx)),
+        ("a locked exchange", c => c.@lock.cmpxchg(__qword_ptr[rbx + 0x20], rdx)),
+        ("a comparison, whose flags are the old ones", c => c.cmp(__dword_ptr[rbx + 0x10], ecx)),
+        ("a store of a vector", c => c.vmovups(__ymmword_ptr[rbx + 0x20], ymm1)),
+        ("a store of the stack pointer", c => c.mov(__qword_ptr[rbx + 0x10], rsp)),
+        ("a push", c => c.push(__qword_ptr[rbx + 0x10])),
+        ("a pop", c => c.pop(__qword_ptr[rbx + 0x10])),
+        ("a call", c => c.call(__qword_ptr[rbx + 0x10])),
+        ("a jump", c => c.jmp(__qword_ptr[rbx + 0x10])),
+        ("a string's destination", c => { c.lea(rdi, __[rbx + 0x10]); c.nop(); c.rep.movsb(); }),
+        ("a string's source", c => { c.lea(rsi, __[rbx + 0x10]); c.nop(); c.rep.movsb(); }),
+        ("a loaded string", c => { c.lea(rsi, __[rbx + 0x10]); c.nop(); c.lodsq(); }),
+        ("a filled string", c => { c.lea(rdi, __[rbx + 0x10]); c.nop(); c.rep.stosb(); }),
+    ];
+
+    /// <summary>
+    /// A guest that handles its own null pointers gets the registers of the instruction that used one, whether that
+    /// instruction still stands where the guest has it or is performed in a trampoline.
+    /// </summary>
+    [Fact]
+    public Task AFaultHandlerOfTheGuestSeesTheFaultAtTheSiteWithTheSitesRegisters() =>
+        InWorker(nameof(AFaultHandlerOfTheGuestSeesTheFaultAtTheSiteWithTheSitesRegisters), guest =>
+        {
+            const ulong size = 0x10000;
+            var window = guest.MapFixed(0x15_0000_0000, size);
+            var ordinary = guest.Map(size);
+            var stack = guest.Map(size);
+            guest.InstallFaultHandler();
+            var failures = new List<string>();
+            foreach (var (name, emit) in NullAccesses)
+            {
+                Console.Error.WriteLine($"[BLOCKED-WINDOW] {name}");
+                var untouched = guest.EmitFaulting(emit, ordinary, out var untouchedSite, out _);
+                var rewritten = guest.EmitFaulting(emit, ordinary, out var site, out var behind);
+                // Where the call and the jump go while the pointer is one.
+                Assert.True(guest.Memory.TryWrite(window + 0x810, BitConverter.GetBytes(behind)));
+                var before = guest.Backend.WindowAccessCounters.Patched;
+                Assert.Equal(1UL, guest.Call(rewritten, window + 0x800, stack: stack, stackSize: size));
+                Assert.True(guest.Backend.WindowAccessCounters.Patched == before + 1, $"{name}: not rewritten");
+
+                Assert.Equal(1UL, guest.Call(untouched, 0, stack: stack, stackSize: size));
+                var expected = guest.TakeFault(untouchedSite);
+                Assert.True(expected[20] == 0, $"{name}: the untouched one faulted at 0x{expected[20]:X} past its site");
+                for (var time = 0; time < 2; time++)
+                {
+                    Assert.Equal(1UL, guest.Call(rewritten, 0, stack: stack, stackSize: size));
+                    var actual = guest.TakeFault(site);
+                    for (var slot = 0; slot < expected.Length; slot++)
+                    {
+                        if (expected[slot] != actual[slot])
+                        {
+                            failures.Add($"{name}: mcontext+0x{8 * slot:X} is 0x{actual[slot]:X}, not 0x{expected[slot]:X}");
+                        }
+                    }
+                }
+            }
+
+            Assert.True(failures.Count == 0, string.Join('\n', failures));
+            Assert.Equal(0, guest.Backend.RefusedGuestSignalCount);
+            Assert.Equal(3 * NullAccesses.Length, guest.Backend.GuestSignalDeliveryCount);
+        });
+
+    /// <summary>A string runs off mapped memory in the window: the registers say how far it got, in the guest's addresses.</summary>
+    [Fact]
+    public Task AFaultHandlerOfTheGuestSeesHowFarAStringInTheWindowGot() =>
+        InWorker(nameof(AFaultHandlerOfTheGuestSeesHowFarAStringInTheWindowGot), guest =>
+        {
+            const int rcxSlot = 4, rdiSlot = 1, rsiSlot = 2, addressSlot = 17;
+            var end = guest.MapFixed(0x15_0000_0000, 0x10000) + 0x10000;
+            var source = guest.Map(0x4000);
+            guest.InstallFaultHandler();
+            var function = guest.EmitFaulting(c => { c.mov(rdi, rbx); c.nop(); c.rep.movsb(); }, source, out var site, out _);
+            for (var time = 0; time < 2; time++)
+            {
+                Assert.Equal(1UL, guest.Call(function, end - 3));
+                var fault = guest.TakeFault(site);
+                Assert.Equal((0UL, end, end), (fault[20], fault[rdiSlot], fault[addressSlot]));
+                Assert.Equal((source + 0x803, Guest.StringBytes - 3), (fault[rsiSlot], fault[rcxSlot]));
+            }
+        });
+
+    /// <summary>The guest installs its handler after a site was rewritten without the registers the code behind it sets anew.</summary>
+    [Fact]
+    public Task AFaultWhoseRegistersAreGoneIsNotDelivered() =>
+        DiesInWorker(nameof(AFaultWhoseRegistersAreGoneIsNotDelivered), guest =>
+        {
+            var window = guest.MapFixed(0x15_0000_0000, 0x10000);
+            var function = guest.EmitFaulting(c => c.mov(rax, __qword_ptr[rbx + 0x10]), window, out _, out _);
+            Assert.Equal(1UL, guest.Call(function, window));
+            guest.InstallFaultHandler();
+            guest.Call(function, 0);
+        }, "Guest SIGSEGV is not delivered", "does not have the values of RAX");
+
+    [Fact]
+    public Task AFaultInAGathersTrampolineIsNotDelivered() =>
+        DiesInWorker(nameof(AFaultInAGathersTrampolineIsNotDelivered), guest =>
+        {
+            var window = guest.MapFixed(0x15_0000_0000, 0x10000);
+            guest.InstallFaultHandler();
+            var function = guest.EmitFaulting(c =>
+            {
+                c.vpxor(ymm2, ymm2, ymm2);
+                c.vpcmpeqd(ymm3, ymm3, ymm3);
+                c.vpgatherdd(ymm1, __dword_ptr[rbx + ymm2 * 4 + 0x10], ymm3);
+            }, window, out _, out _);
+            guest.Scan(function, function + 0x200);
+            // Any first use of the window rewrites it.
+            guest.Call(guest.Emit(c => { c.mov(rax, __qword_ptr[rdi]); c.ret(); }), window);
+            Assert.Equal(1UL, guest.Call(function, window));
+            guest.Call(function, 0);
+        }, "Guest SIGSEGV is not delivered", "vector registers");
+
     /// <summary>The registers a case starts with.</summary>
     private sealed class Registers
     {
@@ -1577,6 +2000,10 @@ public sealed class BlockedWindowExecutionTests
         public Guest()
         {
             var modules = new ModuleManager();
+            modules.RegisterExports([
+                new ExportedFunction("blocked-window", ImportNid, "takes twelve arguments", Generation.Gen5, TakeImportArguments),
+                new ExportedFunction("blocked-window", OversizedImportNid, "has a stub of its own", Generation.Gen5, TakeImportArguments),
+            ]);
             modules.Freeze();
             var image = new SelfLoader().Load(Gen5NativeReturnSmokeTests.BuildSyntheticElf([0xC3]), _kernel.Memory);
             _kernel.ResetOutput(); // loading an image clears the memory it is loaded into
@@ -1591,21 +2018,173 @@ public sealed class BlockedWindowExecutionTests
                     StrictDynlibResolution = true,
                     ImportTraceLimit = 0,
                     DebugHook = null,
+                    ModeGuestStubs = static (nid, _) => nid == OversizedImportNid ? [.. Enumerable.Repeat((byte)0xC3, OversizedStubBytes)] : null,
                 }));
             _context = new CpuContext(new TrackedCpuMemory(_kernel.Memory), Generation.Gen5);
             // One allocation: the code and, out of its pages, the state it reaches relative to RIP.
             _code = (ulong)HostMemory.Alloc((void*)0x9_0000_0000, CodeBytes, HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_EXECUTE_READWRITE);
             Assert.NotEqual(0UL, _code);
             _state = _code + CodeBytes - 0x10000;
+            Assert.True(HostMemory.Protect((void*)_code, CodeBytes - 0x10000, HostMemory.PAGE_EXECUTE_READ, out _));
             Assert.True(HostMemory.Protect((void*)_state, 0x10000, HostMemory.PAGE_READWRITE, out _));
             UnexpectedSlowPath = (nint)Emit(c => { c.mov(rax, 0xBAD_0BAD_0BAD); c.ret(); });
             _ordinary = Map(0x40000);
             _window = MapFixed(0x18_0000_0000, 0x40000);
             _stack = Map(0x10000) + 0x8000;
+            _fault = Map(0x4000);
         }
 
         public DirectExecutionBackend Backend { get; }
         public SharpEmu.Core.Memory.PhysicalVirtualMemory Memory => _kernel.Memory;
+
+        private const string ImportNid = "blockedWin#";
+        public const string OversizedImportNid = "blockedWin+";
+        public const int OversizedStubBytes = 1025;
+        public const ulong ImportResult = 0x1337;
+
+        /// <summary>The stack arguments the last call of the import got.</summary>
+        public ulong[] ImportArguments { get; private set; } = [];
+
+        private int TakeImportArguments(CpuContext context)
+        {
+            ImportArguments = [.. Enumerable.Range(0, 6).Select(index => context.TryGetImportStackArgument(index, out var value) ? value : throw new InvalidOperationException())];
+            context[CpuRegister.Rax] = ImportResult;
+            return (int)ImportResult;
+        }
+
+        /// <summary>The address guest code calls to reach the import.</summary>
+        public ulong InstallImport(string nid = ImportNid)
+        {
+            var stub = Place(static _ => [.. Enumerable.Repeat((byte)0x90, 16)]);
+            Assert.True(Backend.TryInstallAdditionalModule(new Dictionary<ulong, string> { [stub] = nid }, new Dictionary<string, ulong>(), out var error), error);
+            return stub;
+        }
+
+        // The words of the FreeBSD mcontext up to its stack segment, and in front of them where the handler goes on.
+        private const int FaultWords = 25, SaSiginfo = 0x40, Sigsegv = 11;
+        public const ulong StringBytes = 0x20;
+        private readonly ulong _fault;
+
+        /// <summary>A guest handler of SIGSEGV that stores the registers it is given and goes on behind the instruction.</summary>
+        public void InstallFaultHandler()
+        {
+            var handler = Emit(c =>
+            {
+                c.mov(r8, _fault);
+                for (var word = 1; word < FaultWords; word++)
+                {
+                    c.mov(rax, __qword_ptr[rdx + 0x40 + 8 * word]);
+                    c.mov(__qword_ptr[r8 + 8 * word], rax);
+                }
+
+                c.mov(rax, __qword_ptr[r8]);
+                c.mov(__qword_ptr[rdx + 0x40 + 160], rax);
+                c.ret();
+            });
+            var action = new byte[28];
+            BitConverter.TryWriteBytes(action, handler);
+            BitConverter.TryWriteBytes(action.AsSpan(8), SaSiginfo);
+            Assert.True(Memory.TryWrite(_fault + 0x1000, action));
+            _context[CpuRegister.Rdi] = Sigsegv;
+            _context[CpuRegister.Rsi] = _fault + 0x1000;
+            _context[CpuRegister.Rdx] = 0;
+            Assert.Equal(0, KernelSystemInfoExports.PosixSigaction(_context));
+        }
+
+        /// <summary>The fault the handler saw, RIP as its distance from the site. Fails if there was none.</summary>
+        public ulong[] TakeFault(ulong site)
+        {
+            var words = Enumerable.Range(0, FaultWords).Select(word => word == 0 ? 0 : Read(_fault + 8 * (ulong)word)).ToArray();
+            Assert.True(words[20] != 0, "the handler was not called");
+            words[20] -= site;
+            Assert.True(Memory.TryWrite(_fault, new byte[8 * FaultWords]));
+            return words;
+        }
+
+        /// <summary>
+        /// f(pointer): RBX is the pointer, RSI and RDI are ordinary memory, RCX is a small count and every other register
+        /// has a value of its own when emit's code runs. The site is its first access. Returns 1, also where the handler
+        /// went on behind the site.
+        /// </summary>
+        public ulong EmitFaulting(Action<Assembler> emit, ulong ordinary, out ulong site, out ulong behind)
+        {
+            var (found, end) = (0UL, 0UL);
+            var function = Place(at =>
+            {
+                var bodyAt = at + (ulong)Prologue(0).Length;
+                var body = Assemble(emit, bodyAt);
+                var decoder = Decoder.Create(64, new ByteArrayCodeReader(body), bodyAt);
+                Instruction instruction;
+                do
+                {
+                    decoder.Decode(out instruction);
+                    Assert.False(instruction.IsInvalid);
+                }
+                while (!WindowAccessTrampoline.AccessesMemory(in instruction));
+                (found, end) = (instruction.IP, bodyAt + (ulong)body.Length);
+                return [.. Prologue(instruction.NextIP), .. body, .. Assemble(Epilogue, end)];
+            });
+            (site, behind) = (found, end);
+            return function;
+
+            byte[] Prologue(ulong next) => Assemble(c =>
+            {
+                foreach (var register in new[] { rbx, rbp, r12, r13, r14, r15 })
+                {
+                    c.push(register);
+                }
+
+                c.sub(rsp, 0x108);
+                Set(c, Register.RAX, _state + HostStack);
+                c.mov(__qword_ptr[rax], rsp);
+                Set(c, Register.RAX, _fault);
+                Set(c, Register.RCX, next);
+                c.mov(__qword_ptr[rax], rcx);
+                c.push(0xA93); // carry, auxiliary, sign and overflow, but not parity and zero
+                c.popfq();
+                c.mov(rbx, rdi);
+                foreach (var register in Order)
+                {
+                    if (register is not (Register.RSP or Register.RBX))
+                    {
+                        Set(c, register, register switch
+                        {
+                            Register.RCX => StringBytes,
+                            Register.RSI => ordinary + 0x800,
+                            Register.RDI => ordinary + 0xC00,
+                            _ => 0x1111_0000_0000_0000UL * (ulong)(register - Register.RAX + 1) | 0xABCD,
+                        });
+                    }
+                }
+            }, 0);
+
+            void Epilogue(Assembler c)
+            {
+                Set(c, Register.RAX, _state + HostStack);
+                c.mov(rsp, __qword_ptr[rax]);
+                c.add(rsp, 0x108);
+                foreach (var register in new[] { r15, r14, r13, r12, rbp, rbx })
+                {
+                    c.pop(register);
+                }
+
+                c.cld();
+                c.mov(eax, 1);
+                c.ret();
+            }
+
+            static void Set(Assembler c, Register register, ulong value) => c.AddInstruction(Instruction.Create(Code.Mov_r64_imm64, register, value));
+        }
+
+        private static byte[] Assemble(Action<Assembler> emit, ulong address)
+        {
+            var assembler = new Assembler(64);
+            emit(assembler);
+            using var stream = new MemoryStream();
+            assembler.Assemble(new StreamCodeWriter(stream), address);
+            return stream.ToArray();
+        }
+
         public nint UnexpectedSlowPath { get; }
 
         public static byte PatternByteAt(int offset) => unchecked((byte)(offset * 37 + (offset >> 8) * 11 + 0x5B));
@@ -1674,14 +2253,7 @@ public sealed class BlockedWindowExecutionTests
             return Place(_ => bytes);
         }
 
-        public ulong Emit(Action<Assembler> emit) => Place(address =>
-        {
-            var assembler = new Assembler(64);
-            emit(assembler);
-            using var stream = new MemoryStream();
-            assembler.Assemble(new StreamCodeWriter(stream), address);
-            return stream.ToArray();
-        });
+        public ulong Emit(Action<Assembler> emit) => Place(address => Assemble(emit, address));
 
         /// <summary>What happens to code when it is loaded.</summary>
         public void Scan(ulong start, ulong end) => Backend.RescanTlsPatternsIfExecutable(start, end - start, HostMemory.PAGE_EXECUTE_READ);
