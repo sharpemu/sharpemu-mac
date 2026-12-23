@@ -50,8 +50,10 @@ shows the splash with a progress bar. Later runs reuse the caches in
 `user/pipeline_cache/<title ID>/metal-v2/` and start much faster. To compile
 everything for a title in one go, run it once with `--precompile-only`.
 
-- To start without the hold, set `SHARPEMU_SHADER_PREWARM_WAIT=0`. Frames then
-  wait for shader compiles as they arise.
+- To start the game before the bar is full, hold Enter or Cross for a second. The
+  rest compiles behind the game for 90 seconds, and at the next start.
+- To limit the hold, set `SHARPEMU_SHADER_PREWARM_WAIT` to a number of seconds. To
+  start without it, set it to `0`. Frames then wait for shader compiles as they arise.
 - To discard the caches, delete the title's `metal-v2` folder. They are rebuilt
   on the next run.
 - A cache from another macOS version, GPU or SharpEmu translator version is

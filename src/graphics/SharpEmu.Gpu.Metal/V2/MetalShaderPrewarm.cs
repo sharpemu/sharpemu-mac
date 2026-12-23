@@ -21,7 +21,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// recorded by default, or with SHARPEMU_SHADER_PREWARM_HOLD=first the programs of the
 /// first frame once a session has recorded them (MetalShaderPrecompile,
 /// MetalShaderPrewarm.HoldFirst), so the game does not wait on cold compiles. The window
-/// keeps presenting the splash and the progress meanwhile. SHARPEMU_SHADER_PREWARM_WAIT=0 opts out.
+/// keeps presenting the splash and the progress meanwhile. The player ends the hold early by holding Enter or
+/// Cross for a second, and SHARPEMU_SHADER_PREWARM_WAIT ends it after its number of seconds (0: no hold at all);
+/// what is left then compiles behind the game for <see cref="MetalShaderPrewarmGate.BackgroundBudget"/>.
 /// The v2 twin of the Vulkan presenter's WaitForShaderPrewarm.
 /// </summary>
 internal enum MetalWarmupPhase
@@ -33,9 +35,62 @@ internal enum MetalWarmupPhase
 
 // While it holds the game, what it compiles is what the game waits for: gpuProgress is told, so that the guest stall
 // watchdog does not end a run whose cold prewarm takes minutes.
-internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGpuProgress? gpuProgress = null)
+internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGpuProgress? gpuProgress = null,
+    TimeSpan? waitLimit = null, Func<bool>? startKeyDown = null)
 {
+    /// <summary>
+    /// How long the prewarm compiles beside a game that was let go before it finished. It covers the game's own load,
+    /// where frames matter least; what it leaves compiles at its first use, and the next start takes it up again.
+    /// </summary>
+    internal static readonly TimeSpan BackgroundBudget = TimeSpan.FromSeconds(90);
+
+    /// <summary>
+    /// SHARPEMU_SHADER_PREWARM_WAIT: 0 = no hold, 1 or nothing = the whole prewarm (the launcher's setting passes 0 or 1),
+    /// more = at most that many seconds.
+    /// </summary>
+    internal static TimeSpan? WaitLimit(string? seconds) =>
+        uint.TryParse(seconds, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var limit) && limit != 1
+            ? TimeSpan.FromSeconds(limit)
+            : null;
+
+    /// <summary>
+    /// The start key counts once it was pressed during the hold and held for a second: neither a key that was down before
+    /// nor a tap skips the prewarm.
+    /// </summary>
+    internal struct StartKey
+    {
+        internal static readonly TimeSpan HoldTime = TimeSpan.FromSeconds(1);
+        private bool _seenUp;
+        private TimeSpan? _downSince;
+
+        internal bool Update(bool down, TimeSpan now)
+        {
+            if (!down)
+            {
+                _seenUp = true;
+                _downSince = null;
+                return false;
+            }
+
+            if (!_seenUp)
+            {
+                return false;
+            }
+
+            _downSince ??= now;
+            return now - _downSince >= HoldTime;
+        }
+    }
+
+    private const int StartKeyPollMilliseconds = 50;
+
     private readonly object _sync = new();
+    // The game was let go before the prewarm finished: nothing holds it again, whatever phase comes next.
+    private volatile bool _early;
+    private long _earlySince;
+    private long _holdStarted;
+    // One holder at a time reads the start key; a later phase's holder reads it again.
+    private int _readsStartKey;
     private bool _started;
     private bool _decided;
     private bool _running;
@@ -86,6 +141,16 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
         }
     }
 
+    /// <summary>Whether the game was let go before the prewarm finished, which goes on behind it.</summary>
+    public bool InBackground => _early;
+
+    /// <summary>Whether the prewarm has run behind the game for <paramref name="budget"/>.</summary>
+    public bool BackgroundSpent(TimeSpan budget) =>
+        _early && Stopwatch.GetElapsedTime(Volatile.Read(ref _earlySince)) >= budget;
+
+    /// <summary>Whether the start key ends the hold right now, for the progress panel.</summary>
+    public bool TakesStartKey => Volatile.Read(ref _readsStartKey) != 0;
+
     /// <summary>The presenter started: a holder now waits for the prewarm to be decided.</summary>
     public void Begin()
     {
@@ -102,7 +167,7 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
         {
             _decided = true;
             _running = running;
-            _released = !running;
+            _released = !running || _early;
             if (running && _warmupStarted == 0)
             {
                 Volatile.Write(ref _warmupStarted, Stopwatch.GetTimestamp());
@@ -179,6 +244,10 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
         var reported = started;
         var reporter = false;
         var held = false;
+        var takesKey = false;
+        var startKey = default(StartKey);
+        var byPlayer = false;
+        var endedEarly = false;
         lock (_sync)
         {
             try
@@ -188,6 +257,11 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
                     if (!held)
                     {
                         held = true;
+                        if (_holdStarted == 0)
+                        {
+                            _holdStarted = started;
+                        }
+
                         Interlocked.Increment(ref _holders);
                         gpuProgress?.CompileStarted();
                     }
@@ -199,7 +273,20 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
                             $"[LOADER][INFO] Shader prewarm: holding the game at its {holder} until it finishes.");
                     }
 
-                    Monitor.Wait(_sync, 1000);
+                    takesKey = takesKey || (_running && startKeyDown is not null && Interlocked.Exchange(ref _readsStartKey, 1) == 0);
+                    var left = waitLimit is { } limit ? limit - Stopwatch.GetElapsedTime(_holdStarted) : TimeSpan.MaxValue;
+                    byPlayer = takesKey && startKey.Update(startKeyDown!(), Stopwatch.GetElapsedTime(started));
+                    if (byPlayer || left <= TimeSpan.Zero)
+                    {
+                        Volatile.Write(ref _earlySince, Stopwatch.GetTimestamp());
+                        _early = endedEarly = true;
+                        _released = true;
+                        Monitor.PulseAll(_sync);
+                        break;
+                    }
+
+                    var wait = takesKey ? StartKeyPollMilliseconds : 1000;
+                    Monitor.Wait(_sync, left.TotalMilliseconds < wait ? Math.Max(1, (int)left.TotalMilliseconds) : wait);
                     if (reporter && Stopwatch.GetElapsedTime(reported) >= TimeSpan.FromSeconds(5))
                     {
                         reported = Stopwatch.GetTimestamp();
@@ -212,6 +299,11 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
             }
             finally
             {
+                if (takesKey)
+                {
+                    Volatile.Write(ref _readsStartKey, 0);
+                }
+
                 if (held)
                 {
                     Interlocked.Decrement(ref _holders);
@@ -220,16 +312,18 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
             }
         }
 
-        if (reporter)
+        if (reporter || endedEarly)
         {
             Console.Error.WriteLine(string.Create(
                 System.Globalization.CultureInfo.InvariantCulture,
-                $"[LOADER][INFO] Shader prewarm: game released after {Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s."));
+                $"[LOADER][INFO] Shader prewarm: game released after {Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s" +
+                $"{(byPlayer ? " by the player" : string.Empty)}." +
+                $"{(endedEarly ? $" The prewarm goes on behind it: {Progress}/{Total}." : string.Empty)}"));
         }
     }
 
     private bool HoldingLocked(Func<bool> shutdownRequested) =>
-        _started && (!_decided || _running) && !_cancelled && !shutdownRequested();
+        _started && (!_decided || _running) && !_cancelled && !_early && !shutdownRequested();
 }
 
 /// <summary>
@@ -252,8 +346,56 @@ internal static class MetalShaderPrewarm
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelName = MetalNative.Selector("name");
 
-    public static readonly MetalShaderPrewarmGate Gate =
-        new(Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT") == "0", SharpEmu.HLE.GuestGpuProgress.Shared);
+    public static readonly MetalShaderPrewarmGate Gate = CreateGate(
+        MetalShaderPrecompile.Current.Mode, Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT"));
+
+    // Precompile-only never lets the game go, so neither a key nor a limit ends its hold.
+    internal static MetalShaderPrewarmGate CreateGate(MetalPrecompileMode mode, string? wait)
+    {
+        var limit = MetalShaderPrewarmGate.WaitLimit(wait);
+        var endsEarly = mode != MetalPrecompileMode.Exit;
+        return new MetalShaderPrewarmGate(limit == TimeSpan.Zero, SharpEmu.HLE.GuestGpuProgress.Shared,
+            endsEarly ? limit : null, endsEarly ? StartKeyDown : null);
+    }
+
+    // Enter or Cross in the window itself, which this process owns with and without the GPU process. The keys a test
+    // plan presses (SHARPEMU_INPUT_FILE) are not in there: a measured run keeps its whole prewarm.
+    private static bool StartKeyDown()
+    {
+        const int enter = 0x0D;
+        Span<int> keys = stackalloc int[64];
+        var count = SharpEmu.Libs.Pad.HostWindowInput.CopyState(keys, out _, out var gamepad, out _);
+        return keys[..count].Contains(enter) || (gamepad.Buttons & SharpEmu.HLE.Host.HostGamepadButtons.Cross) != 0;
+    }
+
+    private static int _backgroundEnded;
+    // A record a stop turned away: this prewarm is not complete, whatever its workers did besides.
+    private static volatile bool _turnedAway;
+
+    /// <summary>
+    /// Whether a prewarm still compiling behind a game that was let go early stops now
+    /// (<see cref="MetalShaderPrewarmGate.BackgroundBudget"/>). Asked before each compile that is left.
+    /// </summary>
+    internal static bool BackgroundSpent()
+    {
+        if (!Gate.BackgroundSpent(MetalShaderPrewarmGate.BackgroundBudget))
+        {
+            return false;
+        }
+
+        if (Interlocked.Exchange(ref _backgroundEnded, 1) == 0)
+        {
+            Console.Error.WriteLine(string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"[LOADER][INFO] Shader prewarm: stops after {MetalShaderPrewarmGate.BackgroundBudget.TotalSeconds:F0}s behind the game; " +
+                $"the rest compiles at first use and at the next start."));
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether no prewarm compile may start any more: the session ends, or the time behind the game is used up.</summary>
+    internal static bool Stops() => _stopping || BackgroundSpent();
 
     private static readonly object _startGate = new();
     private static bool _startRequested;
@@ -459,7 +601,7 @@ internal static class MetalShaderPrewarm
             threads[index] = MetalCompileThread.Create($"SharpEmu shader prewarm {index}", SharpEmu.HLE.Host.HostThreadQos.UserInitiated, () =>
             {
                 var lowered = false;
-                while (!_stopping && work.TryDequeue(out var item))
+                while (!work.IsEmpty && !Stops() && work.TryDequeue(out var item))
                 {
                     if (item.Graphics is { } graphicsItem)
                     {
@@ -469,12 +611,18 @@ internal static class MetalShaderPrewarm
                     }
                     else
                     {
-                        if (!item.Held)
+                        if (!item.Held || Gate.InBackground)
                         {
                             // The guest runs again: what is left compiles behind its threads.
                             if (!lowered)
                             {
                                 lowered = true;
+                                if (Gate.InBackground)
+                                {
+                                    // Let go early: the libraries its scenes ask for go first now (YieldToTheGame).
+                                    MetalLibraryPrewarm.Begin();
+                                }
+
                                 Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
                                 _onUtilityThread = MetalCompileThread.ApplyToCurrent(SharpEmu.HLE.Host.HostThreadQos.Utility);
                             }
@@ -484,9 +632,15 @@ internal static class MetalShaderPrewarm
 
                         // A linked record the guest is not held for is background work: it waits for the
                         // admission of linked compiles (MetalLinkedCompileAdmission); a held one does not.
-                        PrewarmComputePipeline(item.Compute!, item.Code!, compiler, device,
-                            backgroundLinked: !item.Held && LinkedPrewarmOrder.IsLinked(item.Compute!));
-                        _completed.Enqueue(ShaderPrewarmList.Identity(item.Compute!));
+                        if (PrewarmComputePipeline(item.Compute!, item.Code!, compiler, device,
+                                backgroundLinked: (!item.Held || Gate.InBackground) && LinkedPrewarmOrder.IsLinked(item.Compute!)))
+                        {
+                            _completed.Enqueue(ShaderPrewarmList.Identity(item.Compute!));
+                        }
+                        else
+                        {
+                            _turnedAway = true;
+                        }
                     }
 
                     if (item.Held)
@@ -536,6 +690,11 @@ internal static class MetalShaderPrewarm
                     {
                         FlushProgress(list, stamp);
                     }
+                }
+
+                if (!work.IsEmpty)
+                {
+                    _turnedAway = true;
                 }
 
                 FlushProgress(list, stamp);
@@ -777,7 +936,7 @@ internal static class MetalShaderPrewarm
     /// </summary>
     private static void BeginLibraries()
     {
-        if (!Precompile.HoldsUntilComplete)
+        if (!Precompile.HoldsUntilComplete || Gate.InBackground)
         {
             MetalLibraryPrewarm.Begin();
             return;
@@ -915,7 +1074,7 @@ internal static class MetalShaderPrewarm
         }
 
         var started = Stopwatch.GetTimestamp();
-        while (!_stopping && MetalLibraryPrewarm.Running)
+        while (!Stops() && MetalLibraryPrewarm.Running)
         {
             Thread.Sleep(2);
         }
@@ -1047,7 +1206,8 @@ internal static class MetalShaderPrewarm
             // heap policy it was linked with and is refused under another.
             bindlessHeap: MetalRenderHost.BindlessHeapEnabled);
 
-    private static void PrewarmComputePipeline(
+    // False when a stop turned the record away before its compile: it is not done, and the next start takes it.
+    private static bool PrewarmComputePipeline(
         ComputePrewarmRecord record,
         ShaderCodeCapture code,
         IGuestGpuBackend compiler,
@@ -1057,13 +1217,13 @@ internal static class MetalShaderPrewarm
         if (!TryCompileCompute(record, code, compiler, MetalStableImageLimits.Of(device), out var compiled, out var error))
         {
             NoteComputeRefusal(record, error);
-            return;
+            return true;
         }
 
         if (compiled is not MetalCompiledGuestShader metal)
         {
             NoteFailure(record, $"the compiler produced {compiled?.GetType().Name ?? "nothing"}, not MSL");
-            return;
+            return true;
         }
 
         // Records that differ only in what the plan never reads translate to the same
@@ -1073,7 +1233,7 @@ internal static class MetalShaderPrewarm
         if (!_prewarmedShaderIdentities!.TryAdd(identity, 0))
         {
             Interlocked.Increment(ref _deduplicated);
-            return;
+            return true;
         }
 
         // The title's binary archive holds this compute's library and its pipeline's binary
@@ -1086,25 +1246,25 @@ internal static class MetalShaderPrewarm
             archive.IsStored(MetalBinaryArchive.LibraryKey(metal.Shader.Source, metal.Shader.UsesPerVertexInputs)))
         {
             Interlocked.Increment(ref _archived);
-            return;
+            return true;
         }
 
         // A background linked compile first waits for its admission (retried until admitted or the prewarm stops), before
         // it takes a prewarm slot, and releases it once its compile is done.
         using var linkedAdmission = backgroundLinked && MetalLinkedCompileAdmission.Enabled
-            ? MetalLinkedCompileAdmission.Shared.Enter(record.Hash, metal.Shader.Source.Length, static () => _stopping)
+            ? MetalLinkedCompileAdmission.Shared.Enter(record.Hash, metal.Shader.Source.Length, static () => Stops())
             : MetalLinkedCompileAdmission.Ticket.NotAsked;
         if (!linkedAdmission.Entered)
         {
-            return;
+            return false;
         }
 
         // Waits while the game compiles (MetalCompileScheduler), and holds a prewarm slot
         // until this compile is done.
-        using var prewarm = MetalCompileScheduler.Shared.EnterPrewarm(static () => _stopping);
+        using var prewarm = MetalCompileScheduler.Shared.EnterPrewarm(static () => Stops());
         if (!prewarm.Entered)
         {
-            return;
+            return false;
         }
 
         // The game created this module while the prewarm waited: its own compile fills
@@ -1112,7 +1272,7 @@ internal static class MetalShaderPrewarm
         if (_runtimeComputeIdentities?.ContainsKey(identity) == true)
         {
             Interlocked.Increment(ref _runtimeFirst);
-            return;
+            return true;
         }
 
         // Not disposed: a dispatch may still be waking from it.
@@ -1143,6 +1303,8 @@ internal static class MetalShaderPrewarm
             _utilityCompiles.TryRemove(compiling, out _);
             compiling.Set();
         }
+
+        return true;
     }
 
     private static void CompileComputePipeline(ComputePrewarmRecord record, MetalCompiledGuestShader metal, nint device)
@@ -1221,8 +1383,9 @@ internal static class MetalShaderPrewarm
         var runtime = _runtimeComputeIdentities!;
         var prewarmed = _prewarmedShaderIdentities!;
         var matched = runtime.Keys.Count(prewarmed.ContainsKey);
-        if (_stopping)
+        if (_stopping || _turnedAway)
         {
+            // Not complete: the stamp stays unwritten, so the next start compiles what is missing (PendingComputes).
             Gate.SetRunning(false);
             return;
         }

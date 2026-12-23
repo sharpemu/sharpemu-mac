@@ -269,7 +269,7 @@ internal static class MetalLibraryPrewarm
             // this thread's class.
             threads[index] = MetalCompileThread.Create($"SharpEmu library prewarm {index}", SharpEmu.HLE.Host.HostThreadQos.UserInitiated, () =>
             {
-                while (!_stopping && work.TryDequeue(out var slot))
+                while (!work.IsEmpty && !Stops() && work.TryDequeue(out var slot))
                 {
                     CompileSlot(slot);
                 }
@@ -297,6 +297,9 @@ internal static class MetalLibraryPrewarm
             thread.Start();
         }
     }
+
+    // A slot left queued is compiled by the module that asks for it (TryTake).
+    private static bool Stops() => _stopping || MetalShaderPrewarm.BackgroundSpent();
 
     /// <summary>True while the queued sources are compiling.</summary>
     public static bool Running => _running;
@@ -332,7 +335,7 @@ internal static class MetalLibraryPrewarm
         var started = Stopwatch.GetTimestamp();
         void drain()
         {
-            while (!_stopping && work.TryDequeue(out var slot))
+            while (!work.IsEmpty && !Stops() && work.TryDequeue(out var slot))
             {
                 CompileSlot(slot);
                 compiled?.Invoke();
@@ -368,7 +371,7 @@ internal static class MetalLibraryPrewarm
         // Waits while the game compiles (MetalCompileScheduler). The slot stays queued until
         // then, so a module that asks for this source meanwhile claims it and compiles it
         // itself instead of waiting for a compile that has not started.
-        using var prewarm = MetalCompileScheduler.Shared.EnterPrewarm(static () => _stopping);
+        using var prewarm = MetalCompileScheduler.Shared.EnterPrewarm(static () => Stops());
         if (!prewarm.Entered || Interlocked.CompareExchange(ref slot.State, Compiling, Queued) != Queued)
         {
             return;
