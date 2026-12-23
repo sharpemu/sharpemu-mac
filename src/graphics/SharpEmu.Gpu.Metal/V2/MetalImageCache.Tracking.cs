@@ -2688,8 +2688,13 @@ internal sealed partial class MetalImageCache
         // a target next, and the bytes it published were reloaded over the clear. That is
         // how the scene's 1440p transients drew bands across Demon's Souls' 4K HUD layer,
         // which a DCC fast clear empties every frame over memory they reuse.
+        // A clear of the whole image replaces every byte of it, the padding of its blocks as well: the guest set the metadata
+        // of every block, and the slice was found to hold nothing but the clear code. So nothing under it is published
+        // first. A digging game's 1424x800 targets, laid out 1536 texels wide, had 21 MiB a frame of older transients
+        // written back for their clears.
         DrainOverlappingDeferredRefreshesLocked(image);
-        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true);
+        var replaces = fullImage && image.FirstLevel == 0;
+        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, replaces: replaces, replacesPadding: replaces);
         if (!fullImage)
         {
             // Taking GPU ownership drops the image's dirty state, so guest bytes not yet

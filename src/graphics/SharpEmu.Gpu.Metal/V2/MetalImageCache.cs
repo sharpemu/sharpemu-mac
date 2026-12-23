@@ -780,9 +780,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public long TakeAliasNewerKept() => Interlocked.Exchange(ref _aliasNewerKept, 0);
 
     // role names the use for the alias trace: rt, rt-overwrite, rt-load, depth, depth-read, storage, texture, other.
+    // replaces: what follows stores every texel of the image; replacesPadding: and every other byte of its range.
     private void SynchronizeAliases(
         ResourceSlotIdentifier imageIdentifier, bool takesGpuOwnership, bool keepsDepthPlane = false,
-        string role = "other", bool claimsStencil = true, bool replaces = false)
+        string role = "other", bool claimsStencil = true, bool replaces = false, bool replacesPadding = false)
     {
         var image = _slots[imageIdentifier];
         _aliasSyncRole = role;
@@ -886,7 +887,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
-                if (replaces && TryGiveUpReplacedRun(other, image, otherStart, otherEnd))
+                if (replaces && TryGiveUpReplacedRun(other, image, otherStart, otherEnd, replacesPadding))
                 {
                     // This image's pass writes all of it before anything reads it, so neither the pass nor the other
                     // image has a use for what its texels held; what its padding shares with the other image was just
@@ -975,7 +976,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 var discard = takesGpuOwnership && declined == MetalAliasFallbackReason.RunIsWholeOther &&
                     ((AliasWriteSkipLayout && !SameTexelLayout(in image.Description, in other.Description)) ||
                      (replaces && ReplacedRunsEnabled && !other.Description.HasStencil &&
-                      _transfer.CanDiscardAliasForOverwrite(in image.Description, in other.Description)));
+                      (replacesPadding || _transfer.CanDiscardAliasForOverwrite(in image.Description, in other.Description))));
                 if (discard)
                 {
                     // A write through a layout the other image's bytes do not fit, over all of

@@ -7,8 +7,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 // What a GPU-written image owes guest memory when only part of it changes hands.
 //
-// A writer that stores every byte of its range (a guest fill, a copy's destination, a pass proven to overwrite its whole
-// target, up to the block row that holds padding) leaves nothing of the range worth publishing. The image stays the owner of the rest and goes stale over the
+// A writer that stores every byte of its range (a guest fill, a copy's destination, a fast clear of a whole surface, a pass
+// proven to overwrite its whole target, up to the block row that holds padding) leaves nothing of the range worth publishing. The image stays the owner of the rest and goes stale over the
 // range; all it has to publish first is what its narrow reload of those bytes (TryRefreshDirtyRun, whole block rows)
 // will read around them. Unreal places its transient buffers and targets in one heap: a 24 KiB fill inside a 5 MiB
 // target that nothing reads again wrote all of the target back.
@@ -62,16 +62,19 @@ internal sealed partial class MetalImageCache
         return true;
     }
 
-    // The same for the bytes the image shares with one whose every texel a pass or a kernel writes.
-    private bool TryGiveUpReplacedRun(MetalCachedImage image, MetalCachedImage writer, ulong start, ulong end)
+    // The same for the bytes the image shares with one whose every texel a pass or a kernel writes, or every byte a clear
+    // of its metadata does.
+    private bool TryGiveUpReplacedRun(
+        MetalCachedImage image, MetalCachedImage writer, ulong start, ulong end, bool replacesPadding)
     {
         if (!ReplacedRunsEnabled)
         {
             return false;
         }
 
-        var (replacedStart, replacedEnd) = image.OverlapWithin(
-            writer.Description.Data.Address, _transfer.BytesWithoutPadding(in writer.Description));
+        var (replacedStart, replacedEnd) = replacesPadding
+            ? (start, end)
+            : image.OverlapWithin(writer.Description.Data.Address, _transfer.BytesWithoutPadding(in writer.Description));
         return TryGiveUpReplacedRun(image, start, end, replacedStart, replacedEnd, MetalWritebackCause.ImageOverlap);
     }
 
@@ -163,8 +166,10 @@ internal sealed partial class MetalImageCache
             count = Subtract(pieces, scratch, count, run.Start, run.End);
         }
 
-        // Every run settled before the first is written.
+        // Every run settled before the first is written. Pieces on either side of a skipped or stale run inside one block
+        // row cover the same row, which goes out once.
         ref readonly var description = ref image.Description;
+        var settled = 0;
         for (var index = 0; index < count; index++)
         {
             var (pieceStart, pieceEnd) = pieces[index];
@@ -175,10 +180,18 @@ internal sealed partial class MetalImageCache
                 return false;
             }
 
-            pieces[index] = (coveredStart, coveredEnd);
+            if (settled > 0)
+            {
+                coveredStart = Math.Max(coveredStart, pieces[settled - 1].End);
+            }
+
+            if (coveredEnd > coveredStart)
+            {
+                pieces[settled++] = (coveredStart, coveredEnd);
+            }
         }
 
-        for (var index = 0; index < count; index++)
+        for (var index = 0; index < settled; index++)
         {
             if (!TryWriteBackRun(image, pieces[index].Start, pieces[index].End, cause, out failure))
             {
