@@ -211,6 +211,9 @@ internal interface IMetalImageTransfer
     // What follows holds padding too, which it leaves alone. 0 when that is not known.
     ulong BytesWithoutPadding(in ImageDescription description) => 0;
 
+    // Whether the surface is one row of tiles, so that its row length places no texel.
+    bool IsOneBlockRow(in ImageDescription description) => false;
+
     bool CanDiscardAliasForOverwrite(in ImageDescription target, in ImageDescription source) => false;
 
     // A single texture-to-texture pass, without any intermediate buffer. A refusal

@@ -209,7 +209,7 @@ internal sealed partial class MetalImageCache
         DropLossyCopySourceLocked(from);
         WatchImage(selectedSource);
         SynchronizeAliases(selectedSource, takesGpuOwnership: false);
-        RefreshFromGuest(from);
+        RefreshFromGuest(from, reads: true);
         from.NoteUse(_owner.CurrentSerial);
         if (from.Texture == 0 || !TakeKernelWriteOwnershipLocked(selectedDestination, to))
         {

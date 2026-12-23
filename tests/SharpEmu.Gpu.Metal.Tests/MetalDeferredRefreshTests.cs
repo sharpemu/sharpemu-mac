@@ -258,6 +258,63 @@ public sealed unsafe class MetalDeferredRefreshTests(ITestOutputHelper output)
         AssertLayers(rig.Read(ArrayAddress, size), [0], SecondClear);
     }
 
+    // Layer 2 was given up as noise (MetalImageCache.AliasNoise.cs): a clear of another layer, stale or not, leaves it so,
+    // and a read then keeps the texels of layer 2 instead of loading the older bytes guest memory has.
+    [Fact]
+    public void AClearOfOneLayerLeavesTheNoiseUnderAnother()
+    {
+        if (!RequireDevice()) return;
+        if (!MetalV2Diagnostics.SkipOverwrittenRefresh) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        var layerBytes = ArrayLayerBytes();
+        ResourceSlotIdentifier image;
+        using (host.BeginPreparation())
+        {
+            var request = DepthArrayRequest(0, ImageRole.DepthTarget);
+            image = host.ImageCache.FindImage(ref request);
+        }
+
+        void Clear(uint layer, float depth)
+        {
+            using (host.BeginPreparation())
+            {
+                var acquisition = ((IRenderHost)host).AcquireDepthAttachment(DepthArrayTarget(image, layer, clear: true));
+                host.BeginRendering(DepthPass(acquisition.View, depth));
+                host.EndRendering();
+            }
+        }
+
+        foreach (var layer in new uint[] { 0, 1, 2, 3 })
+        {
+            Clear(layer, FirstClear);
+        }
+
+        host.FlushAndWaitForGpu();
+        var expected = LayerTexel(host, image, 2);
+        rig.FillBacking(ArrayAddress, layerBytes * ArrayLayers, LaterPattern);
+        var cached = host.ImageCache.GetImage(image);
+        cached.MarkCpuDirty(MetalImageDirtyCause.AliasWrite, 0, layerBytes);
+        cached.MarkUnderNoise(MetalImageDirtyCause.AliasWrite, 2 * layerBytes, 3 * layerBytes, givesUp: true);
+
+        Clear(0, SecondClear);
+        Assert.Equal([(2 * layerBytes, 3 * layerBytes)], cached.StaleRuns.ToArray());
+        Assert.Equal([(2 * layerBytes, 3 * layerBytes)], cached.NoiseRuns.ToArray());
+        Clear(1, SecondClear);
+        Assert.Equal([(2 * layerBytes, 3 * layerBytes)], cached.NoiseRuns.ToArray());
+
+        using (host.BeginPreparation())
+        {
+            var request = DepthArrayRequest(2, ImageRole.Texture);
+            var found = host.ImageCache.FindImage(ref request);
+            Assert.Equal(image, found);
+            Assert.NotEqual(0, host.ImageCache.AcquireTextureView(found, in request));
+        }
+
+        Assert.Equal(expected, LayerTexel(host, image, 2));
+        Assert.NotEqual([LaterPattern, LaterPattern, LaterPattern, LaterPattern], expected);
+    }
+
     private sealed record LayerOutcome(byte[] Round1, byte[] Round2, long Uploads, long Dropped, List<byte[]> Sampled);
 
     private LayerOutcome RunLayerClears(uint[] order, bool layerDefer, uint? sampleBeforeClear, bool replacedRuns = true)

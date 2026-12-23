@@ -487,6 +487,7 @@ internal sealed class MetalCachedImage : IDisposable
         _windowLinearView = true;
         _cpuDirty = false;
         _staleCount = 0;
+        _noiseCount = 0;
         NoteContentChanged();
     }
 
@@ -668,6 +669,8 @@ internal sealed class MetalCachedImage : IDisposable
     private int _staleCount;
     private readonly (ulong Start, ulong End)[] _published = new (ulong, ulong)[MaxRuns];
     private int _publishedCount;
+    private readonly (ulong Start, ulong End)[] _noise = new (ulong, ulong)[MaxRuns];
+    private int _noiseCount;
 
     /// <summary>
     /// The guest bytes of this image, as offsets into it, that guest memory holds a newer
@@ -777,10 +780,115 @@ internal sealed class MetalCachedImage : IDisposable
     /// <summary>True when the texture is stale over all of <c>[start, end)</c>: one run holds it.</summary>
     public bool IsStaleOver(ulong start, ulong end) => _cpuDirty && Contains(StaleRuns, start, end);
 
-    /// <summary>True when the texture is stale over any byte of <c>[start, end)</c>.</summary>
-    public bool StaleOverlaps(ulong start, ulong end)
+    /// <summary>
+    /// The stale bytes this image gave up without publishing them, to a write whose texels are laid out differently
+    /// (MetalImageCache.AliasNoise.cs). Guest memory has older bytes there than the texture, so a read keeps the texture's.
+    /// They end where the image is marked stale again (guest memory got newer bytes), refreshed or written.
+    /// </summary>
+    public ReadOnlySpan<(ulong Start, ulong End)> NoiseRuns => _noise.AsSpan(0, _noiseCount);
+
+    /// <summary>True when any byte of <c>[start, end)</c> was given up as noise.</summary>
+    public bool NoiseOverlaps(ulong start, ulong end) => Overlaps(NoiseRuns, start, end);
+
+    /// <summary>Whether a read that kept this image's noise was reported (MetalImageCache.KeepsNoiseForRead).</summary>
+    public bool NoiseReadReported;
+
+    /// <summary>
+    /// As <see cref="MarkCpuDirty(MetalImageDirtyCause, ulong, ulong)"/> for a write whose texels are laid out differently:
+    /// what was noise there stays noise. With <paramref name="givesUp"/> so becomes what only the texture held; what was
+    /// stale already is guest memory's.
+    /// </summary>
+    public void MarkUnderNoise(MetalImageDirtyCause cause, ulong start, ulong end, bool givesUp)
     {
-        foreach (var run in StaleRuns)
+        end = Math.Min(end, Description.Data.Size);
+        if (_windowLinearView || end <= start)
+        {
+            return;
+        }
+
+        Span<(ulong Start, ulong End)> given = stackalloc (ulong, ulong)[(2 * MaxRuns) + 2];
+        Span<(ulong Start, ulong End)> scratch = stackalloc (ulong, ulong)[(2 * MaxRuns) + 2];
+        var count = 0;
+        if (givesUp)
+        {
+            given[count++] = (start, end);
+            foreach (var run in StaleRuns)
+            {
+                count = SubtractRun(given[..count], run.Start, run.End, scratch);
+                scratch[..count].CopyTo(given);
+            }
+        }
+
+        foreach (var run in NoiseRuns)
+        {
+            if (run.Start < end && run.End > start)
+            {
+                given[count++] = (Math.Max(run.Start, start), Math.Min(run.End, end));
+            }
+        }
+
+        MarkCpuDirty(cause, start, end);
+        foreach (var run in given[..count])
+        {
+            NoteNoiseRun(run.Start, run.End);
+        }
+    }
+
+    /// <summary>
+    /// Stale bytes that are noise. A set too full forgets its shortest run, which a read then reloads as any stale one.
+    /// </summary>
+    public void NoteNoiseRun(ulong start, ulong end)
+    {
+        Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[MaxRuns + 1];
+        var count = UnionRun(NoiseRuns, start, end, runs);
+        SetNoise(runs, count);
+    }
+
+    /// <summary>What was given up as noise over <c>[start, end)</c> is stale as any other bytes from here on.</summary>
+    public void ForgetNoise(ulong start, ulong end)
+    {
+        if (_noiseCount == 0)
+        {
+            return;
+        }
+
+        Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[MaxRuns + 1];
+        var count = SubtractRun(NoiseRuns, start, end, runs);
+        SetNoise(runs, count);
+    }
+
+    private void SetNoise(Span<(ulong Start, ulong End)> runs, int count)
+    {
+        if (count > MaxRuns)
+        {
+            count = DropShortest(runs[..count]);
+        }
+
+        runs[..count].CopyTo(_noise);
+        _noiseCount = count;
+    }
+
+    /// <summary>The stale runs less what is noise, into room for twice <see cref="MaxRuns"/> and one: what a read reloads.</summary>
+    public int StaleRunsToRead(Span<(ulong Start, ulong End)> into)
+    {
+        var count = _staleCount;
+        StaleRuns.CopyTo(into);
+        Span<(ulong Start, ulong End)> scratch = stackalloc (ulong, ulong)[(2 * MaxRuns) + 1];
+        foreach (var run in NoiseRuns)
+        {
+            count = SubtractRun(into[..count], run.Start, run.End, scratch);
+            scratch[..count].CopyTo(into);
+        }
+
+        return count;
+    }
+
+    /// <summary>True when the texture is stale over any byte of <c>[start, end)</c>.</summary>
+    public bool StaleOverlaps(ulong start, ulong end) => Overlaps(StaleRuns, start, end);
+
+    private static bool Overlaps(ReadOnlySpan<(ulong Start, ulong End)> runs, ulong start, ulong end)
+    {
+        foreach (var run in runs)
         {
             if (run.Start < end && run.End > start)
             {
@@ -895,6 +1003,7 @@ internal sealed class MetalCachedImage : IDisposable
         // Guest memory got newer bytes; the texture itself is unchanged until the upload, so
         // released chunks stay restorable from it (the upload's read restores what it covers).
         BumpContentVersion();
+        ForgetNoise(start, end);
         StaleCauses = (byte)((_cpuDirty ? StaleCauses : 0) | (1 << (int)cause));
         if (!_cpuDirty)
         {
@@ -972,6 +1081,7 @@ internal sealed class MetalCachedImage : IDisposable
         var wasDirty = _cpuDirty;
         _cpuDirty = false;
         _staleCount = 0;
+        _noiseCount = 0;
         DeviceCopiedSinceRefresh = false;
         if (wasDirty)
         {
@@ -989,6 +1099,7 @@ internal sealed class MetalCachedImage : IDisposable
         }
 
         NoteContentChanged();
+        ForgetNoise(start, end);
         if (start <= DirtyStart && end >= DirtyEnd)
         {
             RefreshComplete();
@@ -1150,6 +1261,7 @@ internal sealed class MetalCachedImage : IDisposable
         {
             _cpuDirty = false;
             _staleCount = 0;
+            _noiseCount = 0;
         }
 
         _publishedCount = 0;

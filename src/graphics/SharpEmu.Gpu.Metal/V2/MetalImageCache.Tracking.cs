@@ -265,6 +265,8 @@ internal sealed partial class MetalImageCache
             UnwatchImageLocked(image);
         }
 
+        // A CPU store while nothing watched went unseen: only guest memory has it, whatever was noise there before.
+        image.ForgetNoise(0, ulong.MaxValue);
         image.WatchBegin = begin;
         image.WatchEnd = end;
         _pages.AddWatch(begin, end - begin, blockReads: false);
