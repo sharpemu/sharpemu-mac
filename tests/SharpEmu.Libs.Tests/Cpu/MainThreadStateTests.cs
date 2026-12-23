@@ -128,6 +128,52 @@ public sealed class MainThreadStateTests : IDisposable
         }
     }
 
+    // A garbage collector or a crash handler asks from a thread of its own; a job system asks on a fiber.
+    [Fact]
+    public void TheMainThreadsStackIsReportedToOtherThreadsAndOnAFiber()
+    {
+        const ulong scratch = 0x9_1000_0000;
+        var memory = new VirtualMemory();
+        memory.Map(scratch, 0x4000, 0, [], ProgramHeaderFlags.Read | ProgramHeaderFlags.Write);
+        (ulong Base, ulong Size) expected = default, onAFiber = default, elsewhere = default;
+        using var dispatcher = Dispatcher(memory, context =>
+        {
+            var rsp = context[CpuRegister.Rsp];
+            var stack = memory.SnapshotRegions().Single(region =>
+                rsp >= region.VirtualAddress && rsp - region.VirtualAddress < region.MemorySize);
+            expected = (stack.VirtualAddress, stack.MemorySize);
+            Assert.Equal(0, KernelPthreadCompatExports.PthreadSelf(context));
+            var self = context[CpuRegister.Rax];
+            onAFiber = StackOf(self);
+            var other = new Thread(() => elsewhere = StackOf(self));
+            other.Start();
+            other.Join();
+        });
+
+        Enter(dispatcher);
+
+        Assert.Equal(expected, onAFiber);
+        Assert.Equal(expected, elsewhere);
+
+        (ulong Base, ulong Size) StackOf(ulong thread)
+        {
+            var context = new CpuContext(memory, Generation.Gen5);
+            context[CpuRegister.Rsp] = scratch + 0x3000;
+            context[CpuRegister.Rdi] = scratch;
+            Assert.Equal(0, KernelPthreadExtendedCompatExports.PthreadAttrInit(context));
+            context[CpuRegister.Rdi] = thread;
+            context[CpuRegister.Rsi] = scratch;
+            Assert.Equal(0, KernelPthreadExtendedCompatExports.PthreadAttrGet(context));
+            context[CpuRegister.Rdi] = scratch;
+            context[CpuRegister.Rsi] = scratch + 8;
+            context[CpuRegister.Rdx] = scratch + 16;
+            Assert.Equal(0, KernelPthreadExtendedCompatExports.PthreadAttrGetstack(context));
+            Assert.True(context.TryReadUInt64(scratch + 8, out var address));
+            Assert.True(context.TryReadUInt64(scratch + 16, out var size));
+            return (address, size);
+        }
+    }
+
     private static CpuDispatcher Dispatcher(IVirtualMemory memory, Action<CpuContext> guest) =>
         new(memory, new ModuleManager(), new GuestBackend(guest));
 

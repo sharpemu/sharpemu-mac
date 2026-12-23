@@ -195,6 +195,8 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
+        KernelPthreadState.SetMainThread(stackBase, stackSize);
+
         // The module starts and the entry run on one thread: what a start leaves in its thread-locals stays there.
         var tlsBase = _mainThreadTlsBase;
         var newMainThread = tlsBase == 0 || !GuestTlsTemplate.HasThreadBlock(tlsBase);

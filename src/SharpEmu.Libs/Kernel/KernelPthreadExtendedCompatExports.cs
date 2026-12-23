@@ -660,6 +660,11 @@ public static class KernelPthreadExtendedCompatExports
 		{
 			hasStackBounds = true;
 		}
+		else if (KernelPthreadState.TryGetMainThreadStack(thread, out stackAddress, out stackSize))
+		{
+			// Whoever asks, and whatever stack (a fiber's) the main thread is on.
+			hasStackBounds = true;
+		}
 		else
 		{
 			stackAddress = 0;
