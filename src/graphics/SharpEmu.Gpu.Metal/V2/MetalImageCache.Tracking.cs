@@ -1698,7 +1698,8 @@ internal sealed partial class MetalImageCache
     }
 
     private static bool IsDccClearFill(uint fillValue) =>
-        (byte)fillValue is var code && fillValue == code * 0x01010101u && code is 0x00 or 0x20 or 0x40 or 0x80 or 0xc0;
+        (byte)fillValue is var code && fillValue == code * 0x01010101u &&
+        (code is 0x00 or 0x20 or 0x40 or 0x80 or 0xc0 || NativeColorClear.IsBlockFirstElement(code, cmask: false));
 
     /// <summary>
     /// The clear code a recorded fill leaves in one metadata slice whose bytes are still
@@ -2282,7 +2283,7 @@ internal sealed partial class MetalImageCache
         _surfaceMetadata.TryGetValue(address, out var found);
         // Only a fill this returns false for runs as written; one tracked here never does.
         RecordDccFillLocked(
-            address, size, code, dccClearMask != 0 && (found is null || found.Kind == SurfaceMetadataKind.PendingDcc));
+            address, size, code, IsDccClearFill(fillValue) && (found is null || found.Kind == SurfaceMetadataKind.PendingDcc));
         if (found is null)
         {
             // The fill may precede color-target discovery; a pending entry stays
@@ -2494,6 +2495,7 @@ internal sealed partial class MetalImageCache
                 var readable = !pending && (codesRead || _backing.TryReadBacking(address, firstByte));
                 byte code;
                 var recorded = false;
+                var expands = false;
                 GpuClearColor clear;
                 using (var held = _lock.Hold())
                 {
@@ -2534,7 +2536,8 @@ internal sealed partial class MetalImageCache
                             code * 0x01010101u,
                             description.Metadata,
                             allowClearToRegister: request.Role == ImageRole.ColorTarget,
-                            out clear))
+                            out clear) &&
+                        !(expands = NativeColorClear.IsBlockFirstElement(code, cmask: false)))
                     {
                         RemoveDccDeferralLocked(imageIdentifier, address);
                         if (claimStands)
@@ -2603,6 +2606,14 @@ internal sealed partial class MetalImageCache
                     continue;
                 }
 
+                if (expands && NativeColorClear.BlockFirstElementRefusal(in request) is { } refusal)
+                {
+                    // The keys and the image stay as they are, unclaimed: a lookup that can apply them still does.
+                    ForgetDeferredDccSlice(imageIdentifier, address);
+                    ReportBlockExpansionRefused(in request.Description, address, refusal);
+                    continue;
+                }
+
                 // Nothing marks the metadata once it is materialized, so the lookups that
                 // follow see the same clear code again — in The Oregon Trail twenty-four
                 // times a frame, two render-pass teardowns apiece. The claim remembers
@@ -2633,7 +2644,7 @@ internal sealed partial class MetalImageCache
                     continue;
                 }
 
-                if (run.Count != 0 && !run.Extends(imageFirst + slice, in clear))
+                if (run.Count != 0 && !run.Extends(imageFirst + slice, in clear, expands))
                 {
                     ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
                     run = default;
@@ -2641,7 +2652,7 @@ internal sealed partial class MetalImageCache
 
                 if (run.Count == 0)
                 {
-                    run = new DccClearRun(imageFirst + slice, 0, clear);
+                    run = new DccClearRun(imageFirst + slice, 0, clear, expands);
                 }
 
                 run.Count++;
@@ -2681,21 +2692,30 @@ internal sealed partial class MetalImageCache
     }
 
     // Consecutive slices of one image that a DCC scan decided to clear to one colour.
-    private struct DccClearRun(uint first, uint count, GpuClearColor clear)
+    // Expands: to the first element of each 256-byte block instead (MetalImageCache.BlockFirstElement.cs).
+    private struct DccClearRun(uint first, uint count, GpuClearColor clear, bool expands = false)
     {
         public readonly uint First = first;
         public uint Count = count;
         public readonly GpuClearColor Clear = clear;
+        public readonly bool Expands = expands;
 
         // The colour is compared by its bits: the decoded value is what the pass loads.
-        public readonly bool Extends(uint slice, in GpuClearColor clear) =>
-            slice == First + Count &&
+        public readonly bool Extends(uint slice, in GpuClearColor clear, bool expands = false) =>
+            slice == First + Count && expands == Expands &&
             clear.Uint32_0 == Clear.Uint32_0 && clear.Uint32_1 == Clear.Uint32_1 &&
             clear.Uint32_2 == Clear.Uint32_2 && clear.Uint32_3 == Clear.Uint32_3;
     }
 
     private void ClearDccRun(ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, GpuFormat clearFormat, in DccClearRun run)
     {
+        if (run.Expands)
+        {
+            Interlocked.Add(ref _dccSlicesCoalesced, run.Count - 1);
+            ExpandFirstElements(imageIdentifier, run.First, run.Count);
+            return;
+        }
+
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is null)
         {

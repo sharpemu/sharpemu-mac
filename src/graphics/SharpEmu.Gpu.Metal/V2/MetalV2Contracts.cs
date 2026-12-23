@@ -217,6 +217,11 @@ internal interface IMetalImageTransfer
         return false;
     }
 
+    // As EncodeGuestToTexture for a tiled colour image, with every element read as the first one of its 256-byte block
+    // (DCC key 0x10). False when that is not how its bytes can be read, or the transfer refused the piece; nothing encoded.
+    bool TryEncodeExpandedBlocks(IMetalSubmissionContext context, in ImageDescription description, SubresourceRange range,
+        MetalGuestRange source, nint texture, ulong guestBase, ulong pieceSize) => false;
+
     // As EncodeGuestToTexture, of guest bytes that are all zero.
     bool TryEncodeZeroLevels(IMetalSubmissionContext context, in ImageDescription description, SubresourceRange range,
         nint texture, ulong guestBase, ulong pieceSize, uint textureFirstLevel) => false;

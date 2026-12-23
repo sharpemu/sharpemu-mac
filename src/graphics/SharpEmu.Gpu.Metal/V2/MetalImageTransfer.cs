@@ -764,9 +764,35 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         return encoded;
     }
 
+    public bool TryEncodeExpandedBlocks(IMetalSubmissionContext context, in ImageDescription description,
+        SubresourceRange range, MetalGuestRange source, nint texture, ulong guestBase, ulong pieceSize) =>
+        EncodeGuestToTextureCore(
+            context, description, range, source, default, texture, guestBase, pieceSize, 0, expandBlocks: true);
+
+    // Makes the selected transfers read each 256-byte block's first element for the whole block, when all of them can.
+    // They are copies of the plan's, which stay as they are.
+    private bool TryExpandSelectedTiles(ulong guestBase)
+    {
+        var tiles = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_tiles);
+        foreach (ref readonly var transfer in tiles)
+        {
+            if (guestBase % NativeColorClear.DccBlockBytes != 0 || !MetalTiler.CanExpandBlocks(transfer))
+            {
+                return false;
+            }
+        }
+
+        foreach (ref var transfer in tiles)
+        {
+            transfer.ExpandBlocks = true;
+        }
+
+        return true;
+    }
+
     private bool EncodeGuestToTextureCore(IMetalSubmissionContext context, in ImageDescription description,
         SubresourceRange range, MetalGuestRange source, MetalGuestRange stencilSource, nint texture,
-        ulong guestBase, ulong pieceSize, uint textureFirstLevel)
+        ulong guestBase, ulong pieceSize, uint textureFirstLevel, bool expandBlocks = false)
     {
         // Per-sample tiled layouts are not decoded on either backend; the Vulkan cache
         // leaves a multisampled image untouched too.
@@ -776,6 +802,11 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         }
 
         var plan = PlanFor(description);
+        if (expandBlocks && (plan.DepthStencil || !plan.Tiled || plan.Volume))
+        {
+            return false;
+        }
+
         if (plan.DepthStencil)
         {
             if (textureFirstLevel != 0)
@@ -790,6 +821,11 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         }
 
         Select(plan, description, range, guestBase, pieceSize, textureFirstLevel);
+        if (expandBlocks && !TryExpandSelectedTiles(guestBase))
+        {
+            return false;
+        }
+
         if (_copies.Count == 0)
         {
             return true;

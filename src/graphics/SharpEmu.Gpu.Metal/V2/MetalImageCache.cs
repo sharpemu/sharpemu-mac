@@ -4131,10 +4131,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     private bool EncodeUpload(
         IMetalSubmissionContext context, in ImageDescription description, SubresourceRange range,
         MetalGuestRange source, MetalGuestRange stencil, nint texture, ulong guestBase, ulong pieceSize,
-        uint textureFirstLevel = 0)
+        uint textureFirstLevel = 0, bool expandBlocks = false)
     {
-        if (_transfer.EncodeGuestToTexture(
-                context, in description, range, source, stencil, texture, guestBase, pieceSize, textureFirstLevel))
+        if (expandBlocks
+                ? _transfer.TryEncodeExpandedBlocks(context, in description, range, source, texture, guestBase, pieceSize)
+                : _transfer.EncodeGuestToTexture(
+                    context, in description, range, source, stencil, texture, guestBase, pieceSize, textureFirstLevel))
         {
             return true;
         }
@@ -4577,7 +4579,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // the command buffer has not used the windows beside that edge yet, so a backed byte
     // reaches the texture through a window, and the ring stages only what no window holds
     // now: whole, even a run past the ring's cap.
-    private bool UploadInRuns(IMetalSubmissionContext context, MetalCachedImage image, ulong from, ulong to)
+    private bool UploadInRuns(
+        IMetalSubmissionContext context, MetalCachedImage image, ulong from, ulong to, bool expandBlocks = false)
     {
         ref readonly var description = ref image.Description;
         var address = description.Data.Address;
@@ -4613,7 +4616,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 : default;
             if (!EncodeUpload(
                     context, in description, range, source with { Size = run.Size }, stencil, image.Texture,
-                    run.Offset, run.Size, image.FirstLevel))
+                    run.Offset, run.Size, image.FirstLevel, expandBlocks))
             {
                 uncovered += run.Size;
                 continue;
@@ -4624,7 +4627,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         MetalV2Diagnostics.InfoOnce(
-            "image-upload-runs",
+            expandBlocks ? "block-expansion-runs" : "image-upload-runs",
             $"An image that is not one window-resident span is uploaded in runs: " +
             $"address=0x{address + from:X16} size=0x{Math.Min(to, description.Data.Size) - from:X} " +
             $"runs={runs.Count} staged=0x{staged:X} " +
