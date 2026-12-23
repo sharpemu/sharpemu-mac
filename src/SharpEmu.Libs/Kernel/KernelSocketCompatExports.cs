@@ -499,10 +499,10 @@ internal static class KernelSocketCompatExports
             return PosixSocketFailure(ctx, 22);
         if (length != 0 && address == 0)
             return PosixSocketFailure(ctx, 14);
-        const uint peek = 2, waitAll = 0x40, dontWait = 0x80;
-        if ((flags & ~(1u | peek | 4u | waitAll | dontWait | 0x20000u)) != 0)
+        const uint outOfBand = 1, peek = 2, waitAll = 0x40, dontWait = 0x80;
+        if ((flags & ~(outOfBand | peek | 4u | waitAll | dontWait | 0x20000u)) != 0)
             return PosixSocketFailure(ctx, 45);
-        var hostFlags = (SocketFlags)(flags & (1 | peek));
+        var hostFlags = (SocketFlags)(flags & (outOfBand | peek));
         var total = 0;
         try
         {
@@ -515,7 +515,12 @@ internal static class KernelSocketCompatExports
                 var size = Math.Min((int)length - total, buffer.Length);
                 int received;
                 if ((flags & dontWait) == 0)
+                {
+                    // Out-of-band data does not make a socket readable, and a receive of it never waits.
+                    if ((flags & outOfBand) == 0 && !GuestSocketWait.WaitUntilReadable(ctx, socket))
+                        return total == 0 ? PosixSocketFailure(ctx, 35) : ctx.SetReturn(total);
                     received = socket.Receive(buffer.AsSpan(0, size), hostFlags);
+                }
                 else if (!TryReceiveWithoutWaiting(socket, buffer.AsMemory(0, size), hostFlags, out received))
                     return total == 0 ? PosixSocketFailure(ctx, 35) : ctx.SetReturn(total);
                 if (received == 0)
