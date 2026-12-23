@@ -250,11 +250,14 @@ public static partial class Gen5MslTranslator
     // nothing still gets the floor so a stray address stays in bounds.
     private static uint MeshLdsDwordCount(ShaderCompileRequest request)
     {
-        var requested = request.PrimitiveShader is { LocalDataShareBytes: var bytes } && bytes != 0
-            ? (bytes + sizeof(uint) - 1) / sizeof(uint)
-            : request.LocalDataShareDwords;
+        var requested = DeclaredMeshLdsDwords(request);
         return requested == 0 ? MeshLdsDwordFloor : Math.Min(requested, MeshLdsDwordCeiling);
     }
+
+    private static uint DeclaredMeshLdsDwords(ShaderCompileRequest request) =>
+        request.PrimitiveShader is { LocalDataShareBytes: var bytes } && bytes != 0
+            ? (bytes + sizeof(uint) - 1) / sizeof(uint)
+            : request.LocalDataShareDwords;
 
     private static uint Clamp(uint value, uint low, uint high) => Math.Min(Math.Max(value, low), high);
 

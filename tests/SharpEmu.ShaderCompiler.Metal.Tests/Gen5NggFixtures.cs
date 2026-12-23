@@ -328,7 +328,7 @@ internal static class Gen5NggFixtures
 
     /// <summary>Every visible vertex samples the same LDS record, so its red output has
     /// an exact CPU oracle. Mutations cover masked writers, aliasing stores/atomics,
-    /// another region, non-affine writers and wrapped/unaligned read addresses.</summary>
+    /// another region, non-affine writers and out-of-range/unaligned read addresses.</summary>
     public static Gen5ShaderProgram MeshLdsForwardingProbe(uint readLane, int mutation, uint baseAddress = 0, bool allComponents = false)
     {
         var instructions = new List<Gen5ShaderInstruction>();

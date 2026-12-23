@@ -41,9 +41,10 @@ public static partial class Gen5MslTranslator
             var valid = Temp("bool", $"simd_shuffle((uint)sharpemu_lds_forward_valid, {lane}) != 0u && " +
                 $"{distance} < 512u && ({distance} & 15u) == 0u");
             var values = Temp("uint4", $"simd_shuffle(sharpemu_lds_forward_values, {lane})");
+            var inRange = LdsInRange(address, offset, 4);
             for (uint component = 0; component < 4; component++)
                 StoreVector(instruction.Destinations[(int)component].Value,
-                    $"{valid} ? {values}[{component}] : sharpemu_lds[{LdsIndex(address, offset + component * 4)}]");
+                    $"{valid} ? {values}[{component}] : {LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(address, offset + component * 4)}]")}");
             return true;
         }
     }

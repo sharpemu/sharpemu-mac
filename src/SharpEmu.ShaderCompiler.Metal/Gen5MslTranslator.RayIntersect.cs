@@ -135,13 +135,7 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            // The LDS array the program declares (LdsIndex's mask), which ring dwords are bounded by.
-            var ldsDwords = _stage switch
-            {
-                Gen5MslStage.Compute => _computeLdsDwords,
-                Gen5MslStage.Mesh => _meshLdsDwords,
-                _ => PrivateLdsDwordCount,
-            };
+            var ldsDwords = LdsBoundDwords;
             var cap = $"{capacity}u";
             Line($"if ({ExecCondition("true")})");
             Line("{");

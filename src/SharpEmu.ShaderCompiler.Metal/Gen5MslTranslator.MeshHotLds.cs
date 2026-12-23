@@ -99,6 +99,7 @@ public static partial class Gen5MslTranslator
             var write = instruction.Opcode.StartsWith("DsWrite", StringComparison.Ordinal);
             var address = Temp("uint", RawSource(instruction, 0));
             var index = Temp("uint", LdsIndex(address, control.SingleOffsetBytes));
+            var inRange = LdsInRange(address, control.SingleOffsetBytes, count);
             var nominal = (control.SingleOffsetBytes >> 2) &
                 (System.Numerics.BitOperations.RoundUpToPowerOf2(_meshLdsDwords) - 1);
             var primary = _meshHotLds.FirstOrDefault(region => region.Count >= count &&
@@ -107,6 +108,7 @@ public static partial class Gen5MslTranslator
             var values = Temp("uint4", write
                 ? $"uint4({string.Join(", ", Enumerable.Range(0, 4).Select(i => i < count ? RawSource(instruction, i + 1) : "0u"))})"
                 : "uint4(0u)");
+            BeginLdsGuard(inRange);
             if (primary is not null)
             {
                 Line($"if ({HotLdsContains(primary, index, count)})");
@@ -133,6 +135,7 @@ public static partial class Gen5MslTranslator
                 _indent--;
                 Line("}");
             }
+            EndLdsGuard(inRange);
             if (!write)
                 for (uint i = 0; i < count; i++)
                     StoreVector(instruction.Destinations[(int)i].Value, $"{values}[{i}]");
