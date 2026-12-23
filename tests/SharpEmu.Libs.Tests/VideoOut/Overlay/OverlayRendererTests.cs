@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.VideoOut.Overlay;
 using Xunit;
 using Xunit.Abstractions;
@@ -133,6 +134,22 @@ public sealed class OverlayRendererTests(ITestOutputHelper output)
         host.HandleKey(OverlayKey.TogglePause);
         Assert.NotNull(host.RenderOnce(1280, 720, 1.0));
     }
+
+    [Theory]
+    [InlineData(null, 10)]
+    [InlineData(" ", 10)]
+    [InlineData("1", 1)]
+    [InlineData(" 60 ", 60)]
+    public void TheOverlayRedrawRateIsTenUnlessSet(string? value, int expected) =>
+        Assert.Equal(expected, LiveSwitches.ParseOverlayHzEnvironment(value));
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("61")]
+    [InlineData("fast")]
+    public void TheOverlayRedrawRateRefusesWhatItCannotRun(string value) =>
+        Assert.Contains($"SHARPEMU_OVERLAY_HZ={value} is not 1 to 60",
+            Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseOverlayHzEnvironment(value)).Message);
 
     [Fact]
     public void LiveValuesAreRedrawnAtTheSetRateAndAnInteractionAtOnce()
