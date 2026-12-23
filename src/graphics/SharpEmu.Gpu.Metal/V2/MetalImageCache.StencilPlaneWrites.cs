@@ -136,7 +136,10 @@ internal sealed partial class MetalImageCache
     /// and go stale over the written bytes alone, InvalidateImagesUnderGpuWriteLocked). Off a stale HTile, a plane and
     /// every image's pages this is three lock-free tests.
     /// </summary>
-    public void PublishUnderGpuWrite(ulong address, ulong size)
+    public void PublishUnderGpuWrite(ulong address, ulong size) => PublishUnderGpuWrite(address, size, imagePixels: true);
+
+    // imagePixels: false leaves the images' own pixels to a caller that writes every image back whole.
+    private void PublishUnderGpuWrite(ulong address, ulong size, bool imagePixels)
     {
         // On the PS5 the DB wrote the words while the pass ran, and the write lands over them. Left stale, they would be
         // generated at the next read, over the write that has landed by then.
@@ -147,7 +150,7 @@ internal sealed partial class MetalImageCache
         }
 
         var planes = MayHaveStencilPlane(address, size);
-        var images = _pageOwners.MayHaveOwners(address, size);
+        var images = imagePixels && _pageOwners.MayHaveOwners(address, size);
         if (!planes && !images)
         {
             return;
