@@ -167,6 +167,17 @@ internal sealed partial class MetalRenderHost
             PendingSerialHinted(address, size) != 0;
     }
 
+    /// <summary>
+    /// <see cref="HasPendingGpuWrite"/> for the stores that named the range alone. On the worker, which is the only thread that
+    /// changes the records.
+    /// </summary>
+    bool IMetalImageCacheOwner.HasPendingNamedGpuWrite(ulong address, ulong size)
+    {
+        DrainDraws();
+        return !_gpuWrites.TryPendingSerialSnapshot(address, size, CompletedSerial, out var pending, includeUnbounded: false) ||
+            pending != 0;
+    }
+
     public void NoteIndirectArgumentsReadOnCpu(ulong address, ulong size)
     {
         Interlocked.Increment(ref _indirectCpuReads);

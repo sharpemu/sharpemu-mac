@@ -663,6 +663,7 @@ internal sealed partial class MetalImageCache
         // surface's first GPU-written keys as late and skip their clear.
         _dccKeyFills.Forget(address, size);
         ForgetMaskedHtileDepthClearsLocked(address, size);
+        ForgetCmasksLocked(address, size);
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
             if (_slots.TryGet(imageIdentifier) is not { } image)
@@ -1703,18 +1704,20 @@ internal sealed partial class MetalImageCache
     }
 
     /// <summary>
-    /// A metadata fill recorded with <see cref="RecordDccFill"/> was written. One the host stored, with no GPU work left to
-    /// land over it, is over: its bytes speak for themselves, and the next store there is not the fill's own.
+    /// The host wrote a metadata fill recorded with <see cref="RecordDccFill"/>: the next store there is not the fill's own.
+    /// What the fill left stays recorded. A shader with a table of device addresses may write anywhere and names no range,
+    /// so a lookup after it finds the keys pending, and the record is all that says what they hold.
     /// </summary>
     public void NoteDccFillWritten(ulong address, ulong size)
     {
-        if (_owner.HasPendingGpuWrite(address, size))
-        {
-            return;
-        }
-
         using var held = _lock.Hold();
-        CutRecordedDccFillsLocked(address, size);
+        foreach (var (start, fill) in _recordedDccFills)
+        {
+            if (fill.AwaitingOwnWrite && address < start + fill.Size && start < address + size)
+            {
+                System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_recordedDccFills, start).AwaitingOwnWrite = false;
+            }
+        }
     }
 
     /// <summary>
@@ -2776,7 +2779,9 @@ internal sealed partial class MetalImageCache
         // an sRGB target over a UNORM image would otherwise store the unencoded value.
         // A volume has no 2D view of one plane, so it is cleared in its own format, and
         // only a colour-renderable view format is worth a view a render pass can clear.
-        var reinterprets = !volume && PackedClearValue.SupportsDccFixedColor(viewFormat) &&
+        // An integer view's clear is an integer, which the texture's own format would take for a colour.
+        var reinterprets = !volume &&
+            (PackedClearValue.SupportsDccFixedColor(viewFormat) || viewFormat is GpuFormat.R32Uint or GpuFormat.R32Sint) &&
             MetalV2Formats.PixelFormat(viewFormat) != shape.PixelFormat;
         var layerCount = Math.Max(range.LayerCount, 1);
         var clearView = new ImageViewDescription(

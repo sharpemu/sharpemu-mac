@@ -146,32 +146,33 @@ public sealed class CmaskClearSceneTests(ITestOutputHelper output) : SceneTestBa
         }
     }
 
-    // A shader the host does not know as a fill zeroes the mask of a target in use, and the target is drawn to before those
-    // bytes can be read. The clear they turn out to hold was due before the draw, and must not erase it.
-    [Fact]
-    public void AMaskZeroedByUnknownWorkNeverErasesWhatWasDrawnSince()
+    // Work the host does not know as a fill, or a store the CPU lands when the submission completes, zeroes the mask of a
+    // target in use every frame. Each frame's first bind finds the clear, and no later one erases what was drawn since.
+    [Theory]
+    [InlineData(MaskStore.Copy, true)]
+    [InlineData(MaskStore.WriteData, true)]
+    [InlineData(MaskStore.WriteData, false)]
+    public void AMaskZeroedEveryFrameByAnyStoreClearsItsTargetEveryFrame(MaskStore store, bool gpuLabels)
     {
         using var rig = CreateRig();
         if (rig is null) return;
+        rig.Host.GpuTimedLabels = gpuLabels;
         var (target, mask) = Surface(rig, mask: 0x00);
-        var pm4 = new ScenePm4();
-        rig.DrawMesh(pm4, State(target, mask), SceneDraws.Quad(0.5f, 1, 0, 0, 1));
-        rig.Submit(pm4);
-        // The fill the next target bind consumes is the newest store the host knows of.
-        Zero(rig, pm4 = new ScenePm4(), MaskStore.ComputeFill, mask, MaskBytes);
-        rig.DrawMesh(pm4, State(target, mask), SceneDraws.Quad(0.5f, 1, 0, 0, 1));
-        rig.Submit(pm4);
+        rig.Submit(rig.DrawMesh(new ScenePm4(), State(target, mask).ScreenScissor(96, 96, 128, 128), SceneDraws.Quad(0.5f, 1, 0, 0, 1)));
+        for (var frame = 0; frame < 3; frame++)
+        {
+            var pm4 = new ScenePm4();
+            Zero(rig, pm4, store, mask, MaskBytes);
+            rig.DrawMesh(pm4, State(target, mask), SceneDraws.Quad(0.5f, 1, 0, 0, 1));
+            rig.Submit(pm4);
+            rig.Submit(rig.DrawMesh(new ScenePm4(), State(target, mask).ScreenScissor(64, 64, 64 + Drawn, 64 + Drawn), SceneDraws.Quad(0.5f, 1, 0, 0, 1)));
 
-        Zero(rig, pm4 = new ScenePm4(), MaskStore.Copy, mask, MaskBytes);
-        rig.DrawMesh(pm4, State(target, mask).ScreenScissor(64, 64, 64 + Drawn, 64 + Drawn), SceneDraws.Quad(0.5f, 1, 0, 0, 1));
-        rig.Submit(pm4);
-        pm4 = new ScenePm4();
-        rig.DrawMesh(pm4, State(target, mask).ScreenScissor(0, 64, Drawn, 64 + Drawn), SceneDraws.Quad(0.5f, 1, 0, 0, 1));
-        rig.Submit(pm4);
+            Assert.Empty(rig.Fatals);
+            Assert.Equal((2 * Drawn * Drawn, (int)(Size * Size) - (2 * Drawn * Drawn), 0), Count(rig, target));
+            Assert.Equal([(byte)0xFF], rig.Read(mask, MaskBytes).Distinct());
+        }
 
-        Assert.Empty(rig.Fatals);
-        Assert.Equal((3 * Drawn * Drawn, (int)(Size * Size) - (3 * Drawn * Drawn), 0), Count(rig, target));
-        Assert.Equal([(byte)0xFF], rig.Read(mask, MaskBytes).Distinct());
+        Assert.Equal((0, 0), (rig.Host.ImageCache.TakeCmaskUnsettled(), rig.Host.ImageCache.TakeCmaskClearsDropped()));
     }
 
     // An image lies exactly over the mask (a target the guest used there before). The mask's fill must reach guest memory,
@@ -231,6 +232,9 @@ public sealed class CmaskClearSceneTests(ITestOutputHelper output) : SceneTestBa
 
         /// <summary>A compute shader that copies zeros from a buffer.</summary>
         Copy,
+
+        /// <summary>A WRITE_DATA packet, which the CPU may store when its submission completes.</summary>
+        WriteData,
     }
 
     // 128 x 3072 texels are six mask blocks of 1024 x 512, more than a packet's fill.
@@ -273,6 +277,9 @@ public sealed class CmaskClearSceneTests(ITestOutputHelper output) : SceneTestBa
                 break;
             case MaskStore.DmaFill:
                 pm4.Packet(0x50, 2u << 29, 0u, 0u, (uint)mask, (uint)(mask >> 32), (uint)bytes);
+                break;
+            case MaskStore.WriteData:
+                pm4.Packet(ScenePm4.OpWriteData, [1u << 8, (uint)mask, (uint)(mask >> 32), .. new uint[bytes / 4]]);
                 break;
             default:
                 Copy(rig, pm4, rig.Memory.Allocate((ulong)bytes, 0x1000), mask, bytes);

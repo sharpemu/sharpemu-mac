@@ -116,6 +116,20 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
             return Pending;
         }
 
+        // The pending work is a shader that may write anywhere: it names no range.
+        public bool PendingIsUnbounded;
+
+        public bool HasPendingNamedGpuWrite(ulong address, ulong size) => Pending && !PendingIsUnbounded;
+
+        // Stores a completion lands on the CPU; no pending write says they are owed.
+        public Action? Owed;
+
+        public void LandCompletionStores(ulong address, ulong size)
+        {
+            Owed?.Invoke();
+            Owed = null;
+        }
+
         // Set by a test that wants the fill to reach guest memory.
         public Action<ulong, ulong, uint>? Filled;
 
@@ -629,6 +643,35 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
         }
 
         Assert.Equal(0, rig.Cache.TakeDccClearsDropped());
+    }
+
+    // The host stores a fill of the keys itself. The next store that names them replaces it; a shader that may write anywhere
+    // (a table of device addresses, as GTA V binds) names nothing, and leaves the lookup nothing but the fill's record to
+    // tell the clear by.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MaterializeDcc_AFillTheHostStoredIsKnownUntilAStoreNamesItsKeys(bool named)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Lookup(ImageRole.ColorTarget);
+        rig.Cache.RecordDccFill(MetadataAddress, SliceSize, 0);
+        rig.FillMetadata(0x00);
+        rig.Cache.InvalidateMemory(MetadataAddress, SliceSize);
+        rig.Cache.NoteDccFillWritten(MetadataAddress, SliceSize);
+
+        rig.Owner.Pending = true;
+        rig.Owner.PendingIsUnbounded = !named;
+        if (named)
+        {
+            rig.Cache.InvalidateMemoryFromGpu(MetadataAddress, SliceSize);
+        }
+
+        rig.Lookup(ImageRole.ColorTarget);
+
+        Assert.Equal(named ? null : (byte)0, rig.Cache.RecordedDccFillForTest(MetadataAddress, SliceSize));
+        Assert.Equal(named ? 0 : 1, rig.Owner.Clears);
     }
 
     private static readonly Lazy<nint> Device = new(MetalNative.MTLCreateSystemDefaultDevice);

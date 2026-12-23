@@ -181,15 +181,20 @@ public static partial class ImageRequestBuilders
         }
     }
 
-    private static readonly ConcurrentDictionary<GpuFormat, bool> _ignoredCmaskClears = new();
+    private static readonly ConcurrentDictionary<(GpuFormat Format, string Reason), bool> _ignoredCmaskClears = new();
 
-    private static void ReportIgnoredCmaskClear(GpuFormat format, in ColorTargetWords words)
+    /// <summary>Why fast clears of targets in this format were ignored so far.</summary>
+    internal static string[] IgnoredCmaskClears(GpuFormat format) =>
+        [.. _ignoredCmaskClears.Keys.Where(ignored => ignored.Format == format).Select(ignored => ignored.Reason)];
+
+    private static void ReportIgnoredCmaskClear(GpuFormat format, string reason, in ColorTargetWords words)
     {
-        if (_ignoredCmaskClears.TryAdd(format, true))
+        if (_ignoredCmaskClears.TryAdd((format, reason), true))
         {
             Console.Error.WriteLine(
-                $"[LOADER][WARN] a colour target's fast clear through its CMASK is ignored: format={format} clear0=0x{words.ClearWord0:X8} " +
-                $"cmask=0x{words.CmaskAddress:X16} address=0x{words.BaseAddress:X16}");
+                $"[LOADER][WARN] a colour target's fast clear through its CMASK is ignored, {reason}: format={format} " +
+                $"clear0=0x{words.ClearWord0:X8} cmask=0x{words.CmaskAddress:X16} address=0x{words.BaseAddress:X16} " +
+                $"info=0x{words.Info:X8} attrib=0x{words.Attrib:X8} attrib3=0x{words.Attrib3:X8}");
         }
     }
 
@@ -527,20 +532,28 @@ public static partial class ImageRequestBuilders
                 request = new ImageRequest(description, viewDescription, ImageRole.ColorTarget);
             }
         }
-        // DCC takes precedence. CMASK register clears apply only to single-sample color targets.
-        if ((NativeColorClearMetadata || CmaskClearMetadata) && !words.DccEnabled && words.FastClear && words.CmaskAddress != 0 &&
-            !words.FmaskCompression && !words.WriteVrsRateHintToCmask &&
-            !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget)
+        // DCC takes precedence. CMASK register clears apply only to single-sample color targets; a target that may be fast
+        // cleared and is not described says so.
+        if ((NativeColorClearMetadata || CmaskClearMetadata) && !words.DccEnabled && words.FastClear && words.CmaskAddress != 0)
         {
             var sliceSize = NativeColorClear.CmaskSliceSize(width, height);
             var metadataSize = sliceSize * description.TransferLayers;
+            var refused =
+                words.FmaskCompression || samples != 1 ? "it is multisampled" :
+                words.WriteVrsRateHintToCmask ? "its CMASK holds shading rates" :
+                is1D || levels != 1 || tileMode != GuestTileMode.RenderTarget ? "the layout of its CMASK is not known" :
+                sliceSize == 0 || (words.CmaskAddress & 4095) != 0 || metadataSize > ulong.MaxValue - words.CmaskAddress
+                    ? "its CMASK is not a valid range" : null;
             // Zero is every format's zero colour; the second clear word, which a larger texel needs, is not carried here.
-            var decoded = PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear) ||
-                bytesPerElement <= sizeof(uint) && words.ClearWord0 == 0;
-            if (!decoded || sliceSize == 0 || (words.CmaskAddress & 4095) != 0 ||
-                metadataSize > ulong.MaxValue - words.CmaskAddress)
+            if (!PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear) &&
+                (bytesPerElement > sizeof(uint) || words.ClearWord0 != 0))
             {
-                ReportIgnoredCmaskClear(targetFormat.HostFormat, in words);
+                refused ??= "its clear colour is not decoded";
+            }
+
+            if (refused is not null)
+            {
+                ReportIgnoredCmaskClear(targetFormat.HostFormat, refused, in words);
             }
             else
             {

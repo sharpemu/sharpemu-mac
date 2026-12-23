@@ -85,6 +85,10 @@ internal interface IMetalImageCacheOwner
     // are not settled yet.
     bool HasPendingGpuWrite(ulong address, ulong size);
 
+    // The same for stores that named the range: neither a shader that may write anywhere (MetalGpuWriteRanges.NoteUnbounded)
+    // nor an image whose contents have yet to be written back.
+    bool HasPendingNamedGpuWrite(ulong address, ulong size) => HasPendingGpuWrite(address, size);
+
     // A transfer begun now would end an open render pass (MetalRenderHost.UploadPrelude.cs).
     bool UploadWouldEndRenderPass => false;
 

@@ -156,6 +156,32 @@ public sealed class ColorTargetMemoTests
         }
     }
 
+    // Every fast clear that is not described is reported, with what stands in its way.
+    [Theory]
+    [InlineData("multisampled", GuestTileMode.RenderTarget, 0u, 2u, 0u)]
+    [InlineData("layout", GuestTileMode.RenderTarget, 1u, 0u, 0u)]
+    [InlineData("layout", GuestTileMode.Linear, 0u, 0u, 0u)]
+    [InlineData("valid range", GuestTileMode.RenderTarget, 0u, 0u, 0x100u)]
+    public void AFastClearThatIsNotDescribedIsReported(string reason, GuestTileMode tile, uint maxMip, uint samplesLog2, uint maskOffset)
+    {
+        var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
+        var words = RegisterWords.Color(
+            0x3C000000, 64, 64, tile, maxMip, samplesLog2: samplesLog2, fragmentsLog2: samplesLog2, type: ChannelType.SNorm);
+        words = words with { Info = words.Info | (1u << 13), CmaskAddress = 0x3D000000 + maskOffset };
+        try
+        {
+            ImageRequestBuilders.NativeColorClearMetadata = false;
+            ImageRequestBuilders.CmaskClearMetadata = true;
+            var description = ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description;
+            Assert.Equal(MetadataKind.None, description.Metadata.Kind);
+            Assert.Contains(ImageRequestBuilders.IgnoredCmaskClears(description.PixelFormat), said => said.Contains(reason));
+        }
+        finally
+        {
+            (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata) = previous;
+        }
+    }
+
     [Fact]
     public void MaskedTargetAndChangedRegistersDoNotReuseAnActiveRequest()
     {

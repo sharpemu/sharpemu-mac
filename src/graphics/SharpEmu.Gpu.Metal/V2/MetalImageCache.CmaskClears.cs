@@ -20,9 +20,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 //
 // A mask is written in GPU order and only there: recorded work still reads what it held before (the decal pass reads the
 // masks the next clear zeroes), so no host shortcut writes one (OverlapsCmask). A fill recorded over a mask keeps its value
-// (NoteFillRecorded), so a lookup need not wait for it to land. A mask some other work is writing is unknown until that
-// lands: the first lookup of a mask waits for it, since fills made before the mask was known went unrecorded, and a later
-// one reads it when it has landed and drops the clear when the layer was drawn to meanwhile.
+// (NoteFillRecorded), so a lookup need not wait for it to land. A mask that other work is writing is unknown until that
+// lands, and the lookup waits for it: a target is bound to be drawn to, and a clear found after the draw is lost. That goes
+// for a fill recorded before any target had named the mask, too.
 internal sealed partial class MetalImageCache
 {
     private const uint CmaskAllDrawn = 0xFFFFFFFF;
@@ -47,16 +47,65 @@ internal sealed partial class MetalImageCache
     /// <summary>Clears found after the target was already drawn to, their mask then consumed without one.</summary>
     public long TakeCmaskClearsDropped() => Interlocked.Exchange(ref _cmaskClearsDropped, 0);
 
-    /// <summary>Lookups of a layer whose mask unknown recorded work was still writing.</summary>
+    /// <summary>Lookups of a layer whose mask recorded work was still writing after a wait.</summary>
     public long TakeCmaskUnsettled() => Interlocked.Exchange(ref _cmaskUnsettled, 0);
 
-    /// <summary>GPU waits for work that wrote a mask before any target had named it.</summary>
+    /// <summary>GPU waits for work that writes a mask and is not a known fill.</summary>
     public long TakeCmaskWaits() => Interlocked.Exchange(ref _cmaskWaits, 0);
 
-    // The masks targets have named, by address, with their size. They outlive their images: a stale one only keeps later
-    // fills of those bytes in GPU order. Caller holds the lock, except for the count.
-    private readonly Dictionary<ulong, ulong> _cmaskRanges = new();
+    // The masks targets have named, by address. They outlive their images, whose memory the next target often takes over; one
+    // no target has named for a while is forgotten when another is added. Forgetting one is safe: what its lookup does not
+    // know, it waits for. Caller holds the lock, except for the count.
+    private readonly Dictionary<ulong, CmaskRange> _cmaskRanges = new();
     private int _cmaskRangeCount;
+
+    private struct CmaskRange
+    {
+        public ulong Size;
+        public ulong NamedAtTick;
+        public int Waits;
+    }
+
+    private const ulong CmaskTicksBeforeRemoval = 4096;
+
+    /// <summary>The masks the cache knows of.</summary>
+    internal int CmaskRangeCount => Volatile.Read(ref _cmaskRangeCount);
+
+    // Caller holds the lock.
+    private void ForgetCmasksLocked(ulong address, ulong size)
+    {
+        foreach (var (start, range) in _cmaskRanges)
+        {
+            if (address < start + range.Size && start < address + size)
+            {
+                _cmaskRanges.Remove(start);
+            }
+        }
+
+        Volatile.Write(ref _cmaskRangeCount, _cmaskRanges.Count);
+    }
+
+    // Caller holds the lock.
+    private void NameCmaskLocked(in GuestSpan mask)
+    {
+        if (!_cmaskRanges.TryGetValue(mask.Address, out var range))
+        {
+            foreach (var (start, other) in _cmaskRanges)
+            {
+                if (_collectionTick - other.NamedAtTick > CmaskTicksBeforeRemoval)
+                {
+                    _cmaskRanges.Remove(start);
+                }
+            }
+        }
+
+        range.Size = Math.Max(range.Size, mask.Size);
+        range.NamedAtTick = _collectionTick;
+        _cmaskRanges[mask.Address] = range;
+        Volatile.Write(ref _cmaskRangeCount, _cmaskRanges.Count);
+        // A CPU store into the mask ends what a fill still in flight says about it (OnMetadataCpuWriteLocked).
+        WatchMetadataLocked(mask.Address, range.Size);
+    }
 
     /// <summary>Whether the range reaches a mask some target has named.</summary>
     public bool OverlapsCmask(ulong address, ulong size)
@@ -72,9 +121,9 @@ internal sealed partial class MetalImageCache
 
     private bool OverlapsCmaskLocked(ulong address, ulong size)
     {
-        foreach (var (start, length) in _cmaskRanges)
+        foreach (var (start, range) in _cmaskRanges)
         {
-            if (address < start + length && start < address + size)
+            if (address < start + range.Size && start < address + size)
             {
                 return true;
             }
@@ -86,9 +135,9 @@ internal sealed partial class MetalImageCache
     // Whether the range is a mask, or part of one: its bytes are tiles, whatever image lies over them.
     private bool IsCmaskLocked(ulong address, ulong size)
     {
-        foreach (var (start, length) in _cmaskRanges)
+        foreach (var (start, range) in _cmaskRanges)
         {
-            if (address >= start && address + size <= start + length)
+            if (address >= start && address + size <= start + range.Size)
             {
                 return true;
             }
@@ -109,17 +158,25 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        // One record from the first mask to the last: masks of targets that share memory overlap, and a layer's mask is known
+        // only when a single record holds it whole.
         using var held = _lock.Hold();
-        foreach (var (start, length) in _cmaskRanges)
+        var first = ulong.MaxValue;
+        var end = 0UL;
+        foreach (var (start, range) in _cmaskRanges)
         {
-            var first = Math.Max(address, start);
-            var end = Math.Min(address + size, start + length);
-            if (first < end)
+            if (address < start + range.Size && start < address + size)
             {
-                CutRecordedDccFillsLocked(first, end - first);
-                SetRecordedDccFillLocked(first, new RecordedDccFill { Size = end - first, Code = code });
-                Epochs.NoteDccChanged();
+                first = Math.Min(first, Math.Max(address, start));
+                end = Math.Max(end, Math.Min(address + size, start + range.Size));
             }
+        }
+
+        if (first < end)
+        {
+            CutRecordedDccFillsLocked(first, end - first);
+            SetRecordedDccFillLocked(first, new RecordedDccFill { Size = end - first, Code = code });
+            Epochs.NoteDccChanged();
         }
     }
 
@@ -168,7 +225,6 @@ internal sealed partial class MetalImageCache
         const int StackLayers = 64;
         Span<long> writes = count <= StackLayers ? stackalloc long[StackLayers] : new long[count];
         writes = writes[..(int)count];
-        bool mayWait;
         using (var held = _lock.Hold())
         {
             if (_slots.TryGet(imageIdentifier) is not { } image)
@@ -185,10 +241,7 @@ internal sealed partial class MetalImageCache
             _surfaceMetadata.Remove(cmask.Range.Address);
             _adoptedDccMetadata[cmask.Range.Address] = Math.Max(
                 cmask.Range.Size, _adoptedDccMetadata.TryGetValue(cmask.Range.Address, out var adopted) ? adopted : 0);
-            var known = _cmaskRanges.TryGetValue(cmask.Range.Address, out var knownSize) ? knownSize : 0;
-            mayWait = known < cmask.Range.Size;
-            _cmaskRanges[cmask.Range.Address] = Math.Max(cmask.Range.Size, known);
-            Volatile.Write(ref _cmaskRangeCount, _cmaskRanges.Count);
+            NameCmaskLocked(in cmask.Range);
         }
 
         var run = default(DccClearRun);
@@ -196,7 +249,7 @@ internal sealed partial class MetalImageCache
         {
             var address = cmask.Range.Address + sliceSize * (first + slice);
             var written = writes[(int)slice];
-            if (!HoldsCmaskClear(imageIdentifier, address, sliceSize, written, ref mayWait))
+            if (!HoldsCmaskClear(imageIdentifier, in cmask.Range, address, sliceSize, written))
             {
                 continue;
             }
@@ -228,11 +281,15 @@ internal sealed partial class MetalImageCache
         }
     }
 
-    // Whether every tile of one layer's mask is cleared. mayWait allows one wait for the GPU, and takes it.
+    // Whether every tile of one layer's mask is cleared.
     private bool HoldsCmaskClear(
-        ResourceSlotIdentifier imageIdentifier, ulong address, ulong size, long layerWrites, ref bool mayWait)
+        ResourceSlotIdentifier imageIdentifier, in GuestSpan mask, ulong address, ulong size, long layerWrites)
     {
-        if (_owner.HasPendingGpuWrite(address, size))
+        // A command-processor store that a completion lands is no recorded GPU write: the lookup below would not see it.
+        _owner.LandCompletionStores(address, size);
+        // A shader with a table of device addresses leaves all of memory pending. It is not taken to write a mask, or every
+        // bind of a target after one would wait.
+        if (_owner.HasPendingNamedGpuWrite(address, size))
         {
             using (var held = _lock.Hold())
             {
@@ -242,8 +299,7 @@ internal sealed partial class MetalImageCache
                 }
             }
 
-            // Recorded work whose stores are not a known fill writes the mask.
-            if (!mayWait || !WaitForCmask(address, size, ref mayWait))
+            if (!WaitForCmask(in mask, address, size))
             {
                 // It is read once that has landed, and the clear it then holds is due only if nothing was drawn to the
                 // layer meanwhile (ConsumeCmask).
@@ -254,8 +310,8 @@ internal sealed partial class MetalImageCache
                     Epochs.NoteDccChanged();
                     MetalV2Diagnostics.WarnOnce(
                         $"cmask-unsettled-{address:X}",
-                        $"a target binds while unrecognised GPU work writes its CMASK; its fast clear waits for it: " +
-                        $"address=0x{address:X16} size=0x{size:X}.");
+                        $"a target's CMASK is still being written after a wait for the GPU; a fast clear it holds is lost if the " +
+                        $"target is drawn to first: address=0x{address:X16} size=0x{size:X}.");
                 }
 
                 return false;
@@ -304,11 +360,23 @@ internal sealed partial class MetalImageCache
         return cleared;
     }
 
-    private bool WaitForCmask(ulong address, ulong size, ref bool mayWait)
+    private bool WaitForCmask(in GuestSpan mask, ulong address, ulong size)
     {
-        mayWait = false;
         Interlocked.Increment(ref _cmaskWaits);
-        return _owner.WaitForGpu() && !_owner.HasPendingGpuWrite(address, size);
+        using (var held = _lock.Hold())
+        {
+            // The first is expected: a fill recorded before any target had named the mask.
+            ref var range = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_cmaskRanges, mask.Address);
+            if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref range) && ++range.Waits == 2)
+            {
+                MetalV2Diagnostics.WarnOnce(
+                    $"cmask-wait-{mask.Address:X}",
+                    $"GPU work that is not a known fill writes a target's CMASK; every bind after it waits for the GPU: " +
+                    $"address=0x{mask.Address:X16} size=0x{mask.Size:X}.");
+            }
+        }
+
+        return _owner.WaitForGpu() && !_owner.HasPendingNamedGpuWrite(address, size);
     }
 
     // Marks every tile of a layer drawn. False when the clear came due before something that was drawn since.

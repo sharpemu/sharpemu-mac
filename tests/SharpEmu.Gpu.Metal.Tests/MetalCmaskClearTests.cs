@@ -87,7 +87,7 @@ public sealed unsafe partial class MetalDccMaterializationTests
         Assert.Equal(0, rig.Cache.TakeCmaskClearsDropped());
     }
 
-    // Unrecognised work writes the mask while the target binds: nothing is assumed about it. Once it has landed as a
+    // Unrecognised work still writes the mask after a wait: nothing is assumed about it. Once it has landed as a
     // clear, that clear is due when nothing was drawn since, and is only consumed when something was.
     [Theory]
     [InlineData(false)]
@@ -139,28 +139,124 @@ public sealed unsafe partial class MetalDccMaterializationTests
         Assert.Equal(2, rig.Owner.Clears);
     }
 
-    // A mask no target has named before: what wrote it went unrecorded, so the first lookup waits for the GPU, once. A
-    // wait that ends early leaves the mask unknown.
+    // Work that is no known fill writes the mask: every lookup that finds it unfinished waits for the GPU, for a clear found
+    // after the draw is lost. A wait that ends early leaves the mask unknown.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void Cmask_TheFirstLookupOfAMaskWaitsForTheWorkThatWritesIt(bool lands)
+    public void Cmask_ALookupWaitsForUnknownWorkThatWritesTheMask(bool lands)
     {
         if (!RequireDevice()) return;
         using var rig = CmaskRig();
-        rig.FillMetadata(0x00);
-        rig.Owner.Pending = true;
         rig.Owner.Waited = () => rig.Owner.Pending = !lands;
+        for (var frame = 1; frame <= 3; frame++)
+        {
+            rig.FillMetadata(0x00);
+            rig.Cache.InvalidateMemoryFromGpu(MetadataAddress, SliceSize);
+            rig.Owner.Pending = true;
+
+            rig.Cache.MarkGpuWritten(LookupCmask(rig));
+
+            Assert.Equal((frame, lands ? frame : 0), (rig.Owner.Waits, rig.Owner.Clears));
+        }
+
+        Assert.Equal(3, rig.Cache.TakeCmaskWaits());
+        Assert.Equal(lands ? 0 : 3, rig.Cache.TakeCmaskUnsettled());
+    }
+
+    // A shader that may write anywhere leaves the mask pending like all of memory. The mask is read as it is, and nothing
+    // waits: every bind of a target after such a shader would.
+    [Theory]
+    [InlineData(0x00)]
+    [InlineData(0xFF)]
+    public void Cmask_WorkThatNamesNoRangeIsNotWaitedFor(int mask)
+    {
+        if (!RequireDevice()) return;
+        using var rig = CmaskRig();
+        rig.FillMetadata((byte)mask);
+        rig.Owner.Pending = rig.Owner.PendingIsUnbounded = true;
 
         LookupCmask(rig);
 
-        Assert.Equal((1, lands ? 1 : 0), (rig.Owner.Waits, rig.Owner.Clears));
-        Assert.Equal(1, rig.Cache.TakeCmaskWaits());
+        Assert.Equal((0, mask == 0 ? 1 : 0), (rig.Owner.Waits, rig.Owner.Clears));
+    }
+
+    // A command-processor store into the mask that a completion lands is no recorded GPU write. It lands before the mask is
+    // read: found later, its clear would erase what was drawn since.
+    [Fact]
+    public void Cmask_AStoreACompletionOwesLandsBeforeTheMaskIsRead()
+    {
+        if (!RequireDevice()) return;
+        using var rig = CmaskRig();
+        rig.FillMetadata(0xFF);
+        rig.Owner.Owed = () => rig.FillMetadata(0x00);
+
+        LookupCmask(rig);
+
+        Assert.Equal(1, rig.Owner.Clears);
+    }
+
+    // Targets that share memory put their masks over each other. A fill over all of the first is known for all of it, though
+    // the second begins inside.
+    [Fact]
+    public void Cmask_AFillIsKnownForAMaskAnotherOverlaps()
+    {
+        if (!RequireDevice()) return;
+        using var rig = CmaskRig();
+        rig.Backing.TryWriteBacking(MetadataAddress, Enumerable.Repeat((byte)0xFF, 3 * (int)SliceSize).ToArray());
+        LookupCmaskAt(rig, MetadataAddress, 2 * SliceSize);
+        LookupCmaskAt(rig, MetadataAddress + SliceSize, 2 * SliceSize);
         rig.Owner.Pending = true;
-        rig.Cache.InvalidateMemoryFromGpu(MetadataAddress, SliceSize);
+        FillInFlight(rig, MetadataAddress, 2 * SliceSize, 0);
+
+        LookupCmaskAt(rig, MetadataAddress, 2 * SliceSize);
+
+        Assert.Equal((1, 0), (rig.Owner.Clears, rig.Owner.Waits));
+    }
+
+    // The CPU stores into a mask while a fill of it is in flight: what the fill left is no longer what it holds.
+    [Fact]
+    public void Cmask_ACpuStoreEndsWhatAFillLeft()
+    {
+        if (!RequireDevice()) return;
+        using var rig = CmaskRig();
+        rig.FillMetadata(0xFF);
         LookupCmask(rig);
-        Assert.Equal(1, rig.Owner.Waits);
-        Assert.Equal(lands ? 1 : 2, rig.Cache.TakeCmaskUnsettled());
+        rig.Owner.Waited = () => rig.Owner.Pending = false;
+        rig.Owner.Pending = true;
+        FillInFlight(rig, MetadataAddress, SliceSize, 0xFFFFFFFF);
+
+        ((IGuestImageStore)rig.Cache).MarkCpuWrite(MetadataAddress, 8);
+        rig.FillMetadata(0x00);
+        LookupCmask(rig);
+
+        Assert.Equal((1, 1), (rig.Owner.Waits, rig.Owner.Clears));
+    }
+
+    // Unmapping a mask forgets it, and so does time once another mask is named: fills there need no GPU order any more.
+    [Fact]
+    public void Cmask_AMaskIsForgottenWhenItsMemoryGoesOrNoTargetNamesIt()
+    {
+        if (!RequireDevice()) return;
+        using var rig = CmaskRig();
+        LookupCmask(rig);
+        Assert.True(rig.Cache.OverlapsCmask(MetadataAddress, 1));
+
+        ((IGuestImageStore)rig.Cache).Unregister(MetadataAddress, SliceSize);
+        Assert.False(rig.Cache.OverlapsCmask(MetadataAddress, 1));
+        // The memory is used again.
+        rig.FillMetadata(0x00);
+        LookupCmask(rig);
+        Assert.Equal(1, rig.Owner.Clears);
+        Assert.True(rig.Cache.OverlapsCmask(MetadataAddress, 1));
+
+        for (var tick = 0; tick < 4000; tick++) rig.Cache.Collect();
+        LookupCmaskAt(rig, MetadataAddress + SliceSize, SliceSize);
+        Assert.Equal(2, rig.Cache.CmaskRangeCount);
+        for (var tick = 0; tick < 200; tick++) rig.Cache.Collect();
+        LookupCmaskAt(rig, MetadataAddress + (2 * SliceSize), SliceSize);
+        Assert.Equal(2, rig.Cache.CmaskRangeCount);
+        Assert.False(rig.Cache.OverlapsCmask(MetadataAddress, 1));
     }
 
     // One fill zeroes the masks of three layers, which bind one by one while it is in flight. Marking the first drawn
@@ -206,28 +302,6 @@ public sealed unsafe partial class MetalDccMaterializationTests
 
         Assert.Equal([0u, 1u, 2u], rig.Owner.ClearRanges.Select(range => range.BaseLayer));
         Assert.Equal(0, rig.Cache.TakeCmaskClearsDropped());
-    }
-
-    // A fill the host stored itself has no GPU store of its own to come: the next one is somebody else's.
-    [Fact]
-    public void Cmask_AStoreAfterAHostFillIsNotTakenForIt()
-    {
-        if (!RequireDevice()) return;
-        using var rig = CmaskRig();
-        rig.FillMetadata(0xFF);
-        LookupCmask(rig);
-        rig.Cache.RecordDccFill(MetadataAddress, SliceSize, 0);
-        rig.FillMetadata(0x00);
-        rig.Cache.InvalidateMemory(MetadataAddress, SliceSize);
-        rig.Cache.NoteDccFillWritten(MetadataAddress, SliceSize);
-
-        rig.Owner.Pending = true;
-        rig.Cache.InvalidateMemoryFromGpu(MetadataAddress, SliceSize);
-
-        Assert.Null(rig.Cache.RecordedDccFillForTest(MetadataAddress, SliceSize));
-        LookupCmask(rig);
-        Assert.Equal(0, rig.Owner.Clears);
-        Assert.Equal(1, rig.Cache.TakeCmaskUnsettled());
     }
 
     // The mask stays out of the image: a texture request for the surface does not name it, and the metadata of an image
@@ -294,6 +368,15 @@ public sealed unsafe partial class MetalDccMaterializationTests
     {
         var request = CmaskRequest(rig);
         return rig.Cache.FindImage(ref request);
+    }
+
+    private static void LookupCmaskAt(Rig rig, ulong mask, ulong size)
+    {
+        var request = CmaskRequest(rig);
+        var description = request.Description;
+        description.Metadata.Range = new GuestSpan(mask, size);
+        var masked = new ImageRequest(description, request.View, ImageRole.ColorTarget);
+        rig.Cache.FindImage(ref masked);
     }
 
     private static ImageRequest CmaskRequest(Rig rig)
