@@ -9,7 +9,8 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// <summary>
 /// Raw reads over a range that is mapped only in part (upstream B5-18, 8b5ac76eb "Bind buffer reads over partly mapped
 /// reservations"): the binding is clamped to the mapped prefix (IRenderHost.ClampMappedSize, MetalRenderHost.cs) and the
-/// GPU is never pointed past it; a range that starts unmapped is refused loudly because it cannot be bound.
+/// GPU is never pointed past it. A storage V# that starts unmapped binds as null (upstream b9fefb9b8); a vertex or
+/// indirect range that does is refused loudly.
 /// </summary>
 public sealed class PartlyMappedReadSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
@@ -88,5 +89,57 @@ public sealed class PartlyMappedReadSceneTests(ITestOutputHelper output) : Scene
         Assert.Empty(rig.Fatals);
         Assert.Equal(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(bytes.AsSpan(2 * (int)stride, 16)).ToArray(),
             rig.Read<uint>(result, 4));
+    }
+
+    private static uint[] LoadUserData(ulong input, ulong result, uint record)
+    {
+        var userData = new uint[16];
+        userData[0] = record;
+        Descriptors.Buffer(input, 16, 16, 77).CopyTo(userData, 8);
+        Descriptors.Buffer(result, 4, 4, format: 20).CopyTo(userData, 12);
+        return userData;
+    }
+
+    // The console reads a V# only when an instruction uses it, so a slot the shader skips can hold any address. The same
+    // descriptor has to see the memory once the game maps it.
+    [Fact]
+    public void AStorageReadThatStartsUnmappedReadsZeroUntilTheRangeIsMapped()
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        var input = rig.Memory.Allocate(0x4000, 0x4000);
+        rig.Memory.Write<uint>(input + 32, [11, 22, 33, 44]);
+        var result = rig.Memory.Allocate(16, 256);
+        rig.Memory.Write<uint>(result, [9, 9, 9, 9]);
+        rig.UnmapRange(input, 0x4000);
+        var program = new ScenePm4();
+        for (var pass = 0; pass < 3; pass++) rig.Dispatch(program, LoadIndexedFormat, LoadUserData(input, result, 2), 1);
+        rig.Submit(program);
+
+        Assert.Empty(rig.Fatals);
+        Assert.Equal([0u, 0u, 0u, 0u], rig.Read<uint>(result, 4));
+        Assert.NotEqual(0, rig.Host.UnmappedBufferNullBindings);
+
+        rig.MapRange(input, 0x4000);
+        rig.Submit(rig.Dispatch(new ScenePm4(), LoadIndexedFormat, LoadUserData(input, result, 2), 1));
+
+        Assert.Empty(rig.Fatals);
+        Assert.Equal([11u, 22u, 33u, 44u], rig.Read<uint>(result, 4));
+    }
+
+    [Fact]
+    public void AStorageWriteThatStartsUnmappedIsDropped()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var input = rig.Memory.Allocate(256, 256);
+        rig.Memory.Write<uint>(input, [1, 2, 3, 4]);
+        var result = rig.Memory.Allocate(16, 256);
+        rig.Memory.Write<uint>(result, [9, 9, 9, 9]);
+        rig.Submit(rig.Dispatch(new ScenePm4(), LoadIndexedFormat, LoadUserData(input, MappedEnd + 0x10000, 0), 1));
+        rig.Submit(rig.Dispatch(new ScenePm4(), LoadIndexedFormat, LoadUserData(input, result, 0), 1));
+
+        Assert.Empty(rig.Fatals);
+        Assert.Equal([1u, 2u, 3u, 4u], rig.Read<uint>(result, 4));
     }
 }

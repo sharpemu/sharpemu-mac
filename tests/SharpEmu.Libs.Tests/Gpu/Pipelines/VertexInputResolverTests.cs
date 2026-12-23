@@ -342,19 +342,23 @@ public sealed partial class VertexInputResolverTests : IDisposable
         Assert.Equal(0u, resources[1].OffsetBytes);
     }
 
+    // Each V# bounds its own fetch: a view past the first field of the last record ends one record earlier, and a
+    // merged buffer would let one attribute read records its descriptor does not have.
     [Fact]
-    public void MergeBuffers_RecordCountMismatch_IsFatal()
+    public void MergeBuffers_SeparatesDifferentRecordCounts()
     {
         var resources = new List<VertexAttributeResource>
         {
             Attribute(StreamBase, 16, 4, 0),
             Attribute(StreamBase + 4, 16, 5, 1),
+            Attribute(StreamBase + 8, 16, 4, 2),
         };
 
-        var fatal = Assert.Throws<SchedulerFatalException>(() => VertexInputResolver.MergeBuffers(resources, ShaderAddress));
+        var buffers = VertexInputResolver.MergeBuffers(resources, ShaderAddress);
 
-        Assert.Contains("disagree on the record count", fatal.Message);
-        Assert.Contains("records=4/5", fatal.Message);
+        Assert.Equal([new VertexInputBuffer(StreamBase, 16, 4), new VertexInputBuffer(StreamBase + 4, 16, 5)], buffers);
+        Assert.Equal([0, 1, 0], resources.Select(resource => resource.BufferIndex));
+        Assert.Equal([0u, 0u, 8u], resources.Select(resource => resource.OffsetBytes));
     }
 
 }

@@ -81,7 +81,8 @@ public static partial class RegisterWriteTable
             return 1;
         }
         banks.PrepareUserConfigWrite();
-        var consumed = WritePacket(banks, in packet, offset, values, UserConfig, UserConfigIndirect, "user-config",
+        // A run of registers goes through the entry writers one by one: a packet writer takes its own register only.
+        var consumed = WritePacket(banks, in packet, offset, values, values.Length > 1 ? [] : UserConfig, UserConfigIndirect, "user-config",
             emptyIsHandled: true, allowMixed: false);
         banks.MarkWritten(RegisterStamps.UserConfigBits);
         return consumed;

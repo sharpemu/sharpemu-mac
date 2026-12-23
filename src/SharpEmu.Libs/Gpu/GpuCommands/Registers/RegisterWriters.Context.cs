@@ -355,8 +355,6 @@ internal static partial class RegisterWriters
         return (uint)values.Length;
     }
 
-    private static uint IgnoreValues(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) => (uint)values.Length;
-
     private static uint IgnoreContextValue(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         values.IsEmpty ? 0u : 1u;
 

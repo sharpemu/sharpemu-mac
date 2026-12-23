@@ -348,12 +348,8 @@ internal sealed partial class RenderRecorder
 
                 break;
             case GuestPrimitiveType.QuadListLegacy:
-                if ((draw.Count & 0x3) != 0)
-                {
-                    throw _host.Fatal($"A legacy quad list count is not a multiple of four: count={draw.Count}.");
-                }
-
-                for (var i = 0u; i < draw.Count; i += 4)
+                // An incomplete last quad is dropped, as the primitive assembler drops it.
+                for (var i = 0u; i < (draw.Count & ~3u); i += 4)
                 {
                     if (emission.Indexed)
                     {
