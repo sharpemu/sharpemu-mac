@@ -148,6 +148,7 @@ public sealed class PartialUnmapTests
         {
             while (!Volatile.Read(ref stop))
             {
+                GcSafePoint.Poll();
                 failures += CanRead(view.Address) ? 0 : 1;
                 Interlocked.Increment(ref calls);
             }
