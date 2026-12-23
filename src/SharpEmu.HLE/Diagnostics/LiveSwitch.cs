@@ -225,6 +225,9 @@ public static class LiveSwitches
     // The command thread submits no resolution for a draw it expects to repeat (AgcExports.DeferWholeDraw).
     public static readonly LiveSwitch DrawRepeatWithoutJobs = Add(Flag("SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS"));
 
+    // The open command buffer is committed once the GPU has run dry (MetalRenderHost.CommitIfGpuDry).
+    public static readonly LiveSwitch CommitWhenGpuDry = Add(Flag("SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY"));
+
     // The idle nap of guest job workers (IdleNapExports): its length, and how long a worker that has started to nap goes
     // on spinning first. 0 = what the title patch asked for.
     public static readonly LiveSwitch IdleNapLength = Add(Microseconds("SHARPEMU_IDLE_NAP_LENGTH_US"));
