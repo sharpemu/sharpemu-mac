@@ -830,6 +830,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         var alone = true;
+        var takesOtherLayouts = !takesGpuOwnership && TakesOtherLayouts(imageIdentifier, image);
         _syncedScratch.Clear();
         _levelSources.Clear();
         _resizedSource = null;
@@ -970,6 +971,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
                 var (dirtyStart, dirtyEnd) = image.OverlapWithin(sharedStart, sharedSize);
                 if (!takesGpuOwnership && AliasReadSkipMismatchEnabled &&
+                    !(takesOtherLayouts && !other.Description.IsDepth) &&
                     !SameTexelLayout(in image.Description, in other.Description) &&
                     // A clear reads the same through any layout, and what this image gave up there is all it has instead.
                     !(other.HoldsClear && (image.NoiseOverlaps(dirtyStart, dirtyEnd) ||
