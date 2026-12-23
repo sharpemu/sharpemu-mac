@@ -31,17 +31,20 @@ public sealed class RemoteplayExportsTests
     [Fact]
     public void GetConnectionStatus_WritesDisconnectedStatus()
     {
-        var ctx = CreateContext(out var memory);
+        var ctx = CreateContext(out _);
         ctx[CpuRegister.Rdi] = 0x1000_0000;
         ctx[CpuRegister.Rsi] = StatusAddress;
-        memory.TryWrite(StatusAddress, stackalloc byte[] { 0xFF, 0xFF, 0xFF, 0xFF });
+        Assert.True(ctx.TryWriteUInt64(StatusAddress, ulong.MaxValue));
+        Assert.True(ctx.TryWriteUInt64(StatusAddress + 8, ulong.MaxValue));
 
         var result = RemoteplayExports.RemoteplayGetConnectionStatus(ctx);
 
         Assert.Equal(0, result);
-        var status = new byte[4];
-        Assert.True(ctx.Memory.TryRead(StatusAddress, status));
-        Assert.Equal(0, status[0]);
+        // The status is one int; the caller's stack goes on right behind it.
+        Assert.True(ctx.TryReadUInt64(StatusAddress, out var status));
+        Assert.Equal(0xFFFFFFFF_00000000ul, status);
+        Assert.True(ctx.TryReadUInt64(StatusAddress + 8, out var behind));
+        Assert.Equal(ulong.MaxValue, behind);
     }
 
     [Fact]
