@@ -615,4 +615,58 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(2, HazardBarriers);
         Assert.Equal(2, _host.Calls.Count(call => call == "access_barrier"));
     }
+
+    // A pointer whose offset nothing bounds has the planner's 16 MiB for a range and reads anywhere in its 4 GiB window. A
+    // write past the range is ordered against it, counted apart, and can be left unordered while the game runs.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AMarkedDispatchThatMeetsAPointersWindowPastItsRangeIsOrdered(bool pointerFirst)
+    {
+        LiveSwitches.OverlapBuffersApart.SetNow(1);
+        var window = LiveSwitches.OverlapPointerWindow.Value;
+        const ulong pointer = 0x3_0000_0000;
+        void pair(ulong first, ulong written)
+        {
+            // No mark: a new group.
+            Dispatch(first, [Read], [BufferDescriptor(BufferB, 4, 4)]);
+            if (pointerFirst) DispatchWindowedPointer(first + 1, pointer);
+            DispatchMarked(first + 2, [Written], [BufferDescriptor(written, 4, 16)]);
+            if (!pointerFirst) DispatchWindowedPointer(first + 3, pointer);
+        }
+
+        try
+        {
+            LiveSwitches.OverlapPointerWindow.SetNow(1);
+            pair(1, pointer + 0x480_0000);
+            pair(5, pointer + 0xFFFF_FF00);
+            pair(9, pointer + 0x1_0000_0100);
+            pair(13, pointer - 0x100);
+            LiveSwitches.OverlapPointerWindow.SetNow(0);
+            pair(17, pointer + 0x480_0000);
+            pair(21, pointer + 0x10_0000);
+        }
+        finally
+        {
+            LiveSwitches.OverlapPointerWindow.SetNow(window);
+        }
+
+        Assert.Equal([false, true, false, false, true, false, false, true, true, false, true, true, false, true, true, false, true, false], _host.DispatchOverlaps);
+    }
+
+    // The range the planner evaluates for a handle whose offset it cannot bound, in a program that keeps its pointers' reads
+    // in one 4 GiB window each.
+    private void DispatchWindowedPointer(ulong submitId, ulong address)
+    {
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = 0x0BAD_C0DE, UsesDeviceAddresses = true,
+            DeviceAddressReadsWindowed = true, DeviceAddressWindowBytes = 1UL << 32,
+        };
+        _pipelines.Compute = ComputeProgram(new ShaderStageResources(program, new ResourceSnapshot
+        {
+            DeviceAddressRanges = [new DeviceAddressRange(0, address, DeviceAddressRangePlanner.MaxRangeBytes, Planned: true, Written: false)],
+        }));
+        _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit);
+    }
 }

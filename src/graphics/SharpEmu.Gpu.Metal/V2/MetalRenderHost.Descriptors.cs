@@ -1528,6 +1528,9 @@ internal sealed partial class MetalRenderHost
         }
 
         BeginDeviceRangeOrdering(stage);
+        // The proofs do not cover a linked program's callees: its ranges stay as they are.
+        var boundRanges = stage.CallRecordRanges.Length == 0 ? DeviceRangesToBind(stage.Program, snapshot) : deviceRanges;
+        CountDeviceRanges(deviceRanges, boundRanges);
         if (deviceRanges.Length != 0 && _singleCopy is { } singleCopy)
         {
             // Counted, and given back, only if the program got past BeforeDeviceAddressPreparation:
@@ -1538,7 +1541,7 @@ internal sealed partial class MetalRenderHost
                 _mappedDeviceAddressBytes, late: true);
         }
 
-        foreach (var range in DeviceRangesToBind(stage, deviceRanges))
+        foreach (var range in boundRanges)
         {
             if (!range.Planned)
             {

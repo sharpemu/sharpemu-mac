@@ -16,8 +16,11 @@ namespace SharpEmu.Gpu.Metal.V2;
 // SHARPEMU_METAL_V2_DA_BANDS=0 keeps them all.
 internal sealed partial class MetalRenderHost
 {
-    internal static bool DeviceAddressBandsEnabled { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_BANDS") != "0";
+    internal static bool DeviceAddressBandsEnabled
+    {
+        get => DeviceAddressBands.Enabled;
+        set => DeviceAddressBands.Enabled = value;
+    }
 
     private readonly List<(ulong Start, ulong End)> _deviceAddressWindows = [];
     private readonly List<DeviceAddressBands.Entry> _deviceAddressBands = [];
@@ -25,28 +28,16 @@ internal sealed partial class MetalRenderHost
     private long _deviceRangesNarrowed;
     private long _deviceRangesWide;
 
-    /// <summary>The device-address ranges to bind for a stage: the evaluated ones, wide ones as the bands they read where those are proven.</summary>
-    private ReadOnlySpan<DeviceAddressRange> DeviceRangesToBind(MetalStageBindings stage, DeviceAddressRange[] ranges)
+    /// <summary>
+    /// The device-address ranges a stage binds: the evaluated ones, wide ones as the bands they read where those are proven.
+    /// Only what the snapshot holds goes into the answer, so it is the same before the preparation as in the bind. Good
+    /// until the next call.
+    /// </summary>
+    private ReadOnlySpan<DeviceAddressRange> DeviceRangesToBind(ShaderProgramInfo program, ResourceSnapshot snapshot)
     {
-        var wide = 0;
-        foreach (var range in ranges)
+        if (!DeviceAddressBands.TryNarrow(program, snapshot, MetalImagePageOwners.AddressSpaceSize, _deviceAddressWindows, _deviceAddressBands))
         {
-            wide += DeviceAddressBands.IsWide(in range) ? 1 : 0;
-        }
-
-        if (wide == 0)
-        {
-            return ranges;
-        }
-
-        if (!DeviceAddressBandsEnabled || stage.CallRecordRanges.Length != 0 ||
-            !DeviceAddressBands.TryNarrow(stage.Program, ranges,
-                stage.ShaderData.AsSpan(0, (int)stage.Program.Bindings!.ShaderDataDwordCount),
-                stage.StageResources.Resources.FlattenedResourceTable, MetalImagePageOwners.AddressSpaceSize,
-                _deviceAddressWindows, _deviceAddressBands))
-        {
-            _deviceRangesWide += wide;
-            return ranges;
+            return snapshot.DeviceAddressRanges;
         }
 
         _boundDeviceRanges.Clear();
@@ -58,14 +49,30 @@ internal sealed partial class MetalRenderHost
             }
             else
             {
-                wide -= DeviceAddressBands.IsWide(in range) ? 1 : 0;
-                _deviceRangesWide += DeviceAddressBands.IsWide(in range) ? 1 : 0;
                 _boundDeviceRanges.Add(range);
             }
         }
 
-        _deviceRangesNarrowed += wide;
         return CollectionsMarshal.AsSpan(_boundDeviceRanges);
+    }
+
+    // The PERF line's counts, once per bind: the handles with a run-time offset bound as bands, and those that keep their range.
+    private void CountDeviceRanges(DeviceAddressRange[] evaluated, ReadOnlySpan<DeviceAddressRange> bound)
+    {
+        var wide = 0;
+        foreach (var range in evaluated)
+        {
+            wide += DeviceAddressBands.IsWide(in range) ? 1 : 0;
+        }
+
+        if (wide == 0)
+        {
+            return;
+        }
+
+        var kept = bound == new ReadOnlySpan<DeviceAddressRange>(evaluated) ? wide : _deviceAddressBands.Count(static entry => !entry.Band && DeviceAddressBands.IsWide(entry.Range));
+        _deviceRangesWide += kept;
+        _deviceRangesNarrowed += wide - kept;
     }
 
     // A band covers every value its offset can take, so it may begin before a mapping, end after it or span a hole: each
