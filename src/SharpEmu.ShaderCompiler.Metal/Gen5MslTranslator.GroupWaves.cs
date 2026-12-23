@@ -150,7 +150,8 @@ public static partial class Gen5MslTranslator
 
                 for (var index = blocks[block].StartIndex; index < blocks[block].EndIndex; index++)
                 {
-                    if (!IsHalfLocalInstruction(_request.Program.Instructions[index]))
+                    if (!IsHalfLocalInstruction(_request.Program.Instructions[index]) ||
+                        WaveStoreWaits.Contains(_request.Program.Instructions[index].Pc))
                     {
                         return false;
                     }

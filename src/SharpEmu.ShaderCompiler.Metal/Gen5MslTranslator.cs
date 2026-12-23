@@ -2163,6 +2163,13 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
+                if (IsWave64 && WaveStoreWaits.Contains(instruction.Pc))
+                {
+                    CloseExecRun();
+                    inExecRun = false;
+                    EmitWaveStoreMeeting();
+                }
+
                 if (IsWave64 && _usesLds)
                 {
                     var barriers = LdsBarriersBefore();
