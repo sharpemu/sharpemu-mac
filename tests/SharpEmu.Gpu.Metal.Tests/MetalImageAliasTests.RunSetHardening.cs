@@ -210,6 +210,7 @@ public sealed unsafe partial class MetalImageAliasTests
         using var rig = new Rig(Device.Value);
         rig.Cache.DepthTwins = false;
         rig.Cache.WholeStaleReloadEnabled = wholeStaleReload;
+        rig.Cache.ReplacedRunsEnabled = wholeStaleReload;
         rig.Cache.DeviceAliasPublishEnabled = deviceOn;
         var depthRequest = Depth32Request(ImageRole.DepthTarget);
         var textureRequest = Depth32Request(ImageRole.Texture);

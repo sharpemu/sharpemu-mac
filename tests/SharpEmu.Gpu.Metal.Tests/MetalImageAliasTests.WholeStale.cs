@@ -26,6 +26,8 @@ public sealed unsafe partial class MetalImageAliasTests
         using var rig = new Rig(Device.Value);
         rig.Cache.AliasRunSetsEnabled = true;
         rig.Cache.WholeStaleReloadEnabled = reloadWhole;
+        // Writing around the stale bytes refuses nothing (MetalImageCache.ReplacedRuns.cs); the old arm is the old path.
+        rig.Cache.ReplacedRunsEnabled = reloadWhole;
         var (image, _, _) = GpuWrittenLarge(rig);
         byte seed = 0x11;
         foreach (var (offset, rows) in WholeCoverDraws)

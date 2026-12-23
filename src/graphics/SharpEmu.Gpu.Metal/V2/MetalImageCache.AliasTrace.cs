@@ -25,11 +25,14 @@ internal enum MetalAliasFallbackReason : byte
     RetileRefused,
     // Run sets: the other image already holds as many stale runs apart as it may.
     RunSetFull,
+    // The stale run it would leave widens, to whole block rows, over all of the other image or over bytes that could not
+    // be published: its reload would be refused, or put older guest bytes over the texture's.
+    ReloadNotNarrow,
 }
 
 internal sealed partial class MetalImageCache
 {
-    private const int AliasFallbackReasons = (int)MetalAliasFallbackReason.RunSetFull + 1;
+    private const int AliasFallbackReasons = (int)MetalAliasFallbackReason.ReloadNotNarrow + 1;
     // SHARPEMU_METAL_V2_ALIAS_TRACE=1 logs the first alias declines and publications of
     // every report window with both image descriptions; =depth logs only pairs with a depth
     // image in them, ten times as many, which a frame of other aliases would otherwise crowd out.

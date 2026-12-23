@@ -252,7 +252,8 @@ internal sealed partial class MetalImageCache
         (MetalImageDirtyCause Cause, (ulong Start, ulong End)[] Runs)? stale = null;
         if (entry.AliasesPending && (!overwritten || !TryDiscardOverwrittenAliases(entry.Identifier)))
         {
-            SynchronizeAliases(entry.Identifier, takesGpuOwnership: true, role: overwritten ? "rt-overwrite" : "rt-load");
+            SynchronizeAliases(entry.Identifier, takesGpuOwnership: true, role: overwritten ? "rt-overwrite" : "rt-load",
+                replaces: overwritten);
         }
         if (overwritten)
         {

@@ -45,8 +45,9 @@ internal sealed partial class MetalImageCache
         MetalCachedImage image, ulong address, ulong size, MetalWritebackCause cause, bool written)
     {
         if (!SubRangeConsumers || !SubRangeTransfersEnabled ||
-            cause is not (MetalWritebackCause.HostRead or MetalWritebackCause.BufferBinding
-                or MetalWritebackCause.StorageDescriptor) ||
+            (cause is not (MetalWritebackCause.HostRead or MetalWritebackCause.BufferBinding
+                or MetalWritebackCause.StorageDescriptor) &&
+             !(ReplacedRunsEnabled && cause == MetalWritebackCause.GuestCopy)) ||
             !IsRunShaped(image))
         {
             return false;
@@ -62,11 +63,22 @@ internal sealed partial class MetalImageCache
         {
             // Stale over these bytes already: guest memory, or the alias this same loop
             // publishes, holds the newer copy, so the image has nothing of them to give.
-            // Anything else keeps the whole writeback, which reloads the stale run first.
             if (!image.IsStaleOver(start, end) ||
                 (written && !CanKeepGpuOwnership(image, start, end)))
             {
-                return false;
+                // Stale elsewhere, or over part of them: what is missing goes out around the stale runs
+                // (MetalImageCache.ReplacedRuns.cs). Where that cannot be done the whole image does.
+                var bytes = _writebackBytes;
+                if (!ReplacedRunsEnabled ||
+                    !(written
+                        ? TryMakeRoomForWrittenRun(image, start, end, replaced: false, cause)
+                        : TryPublishMissing(image, start, end, 0, 0, cause, out _)))
+                {
+                    return false;
+                }
+
+                NoteConsumerRun((ulong)(_writebackBytes - bytes));
+                return true;
             }
 
             _consumerRunsSkipped++;

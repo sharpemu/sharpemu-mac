@@ -782,7 +782,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // role names the use for the alias trace: rt, rt-overwrite, rt-load, depth, depth-read, storage, texture, other.
     private void SynchronizeAliases(
         ResourceSlotIdentifier imageIdentifier, bool takesGpuOwnership, bool keepsDepthPlane = false,
-        string role = "other", bool claimsStencil = true)
+        string role = "other", bool claimsStencil = true, bool replaces = false)
     {
         var image = _slots[imageIdentifier];
         _aliasSyncRole = role;
@@ -886,6 +886,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
+                if (replaces && TryGiveUpReplacedRun(other, otherStart, otherEnd, MetalWritebackCause.ImageOverlap))
+                {
+                    // This image's pass writes all of it before anything reads it, so neither the pass nor the other
+                    // image has a use for what the shared bytes held (MetalImageCache.ReplacedRuns.cs).
+                    other.MarkCpuDirty(MetalImageDirtyCause.AliasWrite, otherStart, otherEnd);
+                    _aliasDiscarded++;
+                    _aliasDiscardedBytes += (long)sharedSize;
+                    ClassifyAlias("replaced-run", image, other, sharedSize);
+                    continue;
+                }
+
                 if ((image.Description.Data.Address != other.Description.Data.Address ||
                      image.Description.Data.Size != other.Description.Data.Size) &&
                     TryPublishAliasLayerSubset(image, other, takesGpuOwnership, otherStart, otherEnd))
@@ -960,8 +971,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
-                var discard = takesGpuOwnership && AliasWriteSkipLayout && declined == MetalAliasFallbackReason.RunIsWholeOther &&
-                    !SameTexelLayout(in image.Description, in other.Description);
+                var discard = takesGpuOwnership && declined == MetalAliasFallbackReason.RunIsWholeOther &&
+                    ((AliasWriteSkipLayout && !SameTexelLayout(in image.Description, in other.Description)) ||
+                     (replaces && ReplacedRunsEnabled && !other.Description.HasStencil &&
+                      _transfer.CanDiscardAliasForOverwrite(in image.Description, in other.Description)));
                 if (discard)
                 {
                     // A write through a layout the other image's bytes do not fit, over all of
@@ -1584,7 +1597,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // when it lies outside the stale interval, which one interval cannot hold apart. With
     // run sets (MetalImageCache.RunSets) it is refused only when the set is full, which the
     // caller's whole writeback then merges by publishing; and a run past half of the image
-    // is reloaded alone like any other (NarrowRefreshPastHalf).
+    // is reloaded alone like any other (NarrowRefreshPastHalf). And it is refused when the runs the
+    // image then is stale over could not be reloaded without the bytes around them (TryKeepHandOverReloadNarrow).
     private bool TryHandOverAliasRun(
         MetalCachedImage other, ulong start, ulong end, out MetalAliasFallbackReason declined)
     {
@@ -1605,6 +1619,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         if (declined != MetalAliasFallbackReason.None)
         {
+            return false;
+        }
+
+        if (!TryKeepHandOverReloadNarrow(other, start, end, out declined))
+        {
+            Interlocked.Increment(ref _handOversNotNarrow);
             return false;
         }
 
@@ -2528,6 +2548,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             if (_slots.TryGet(imageIdentifier) is { } image && image.GpuOverlaps(address, size))
             {
                 found = true;
+                if (TransferTraceActive)
+                {
+                    TraceTransferLine($"consumer 0x{address:X}+0x{size:X} cause={cause} written={written} of 0x{image.Description.Data.Address:X}+0x{image.Description.Data.Size:X}");
+                }
+
                 if (TryPublishConsumerRunLocked(image, address, size, cause, written))
                 {
                     continue;
@@ -2802,6 +2827,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             context.ProfileEncoded(ProfileLabel("alias-on-device", in image.Description));
         }
+        TraceTransfer("alias-on-device", image, 0, image.Description.Data.Size,
+            $"from={other.Description.PixelFormat} v{other.ContentVersion}");
         // The target now holds what the source holds, so it owes guest memory no upload - and what it had
         // published is not its content any more (the source still owes these bytes).
         image.RefreshComplete();
@@ -2901,6 +2928,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         if (image.IsCpuDirty && image.StaleOverlaps(aligned, alignedEnd))
         {
+            if (TryWriteBackAroundStale(image, aligned, alignedEnd, cause))
+            {
+                failure = MetalAliasFallbackReason.None;
+                return true;
+            }
+
             RefreshBeforeWriteback(image);
         }
 
@@ -2927,6 +2960,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             context.ProfileEncoded(ProfileLabel("writeback-run", in description));
         }
+        TraceTransfer("writeback-run", image, aligned, alignedEnd, $"cause={cause}");
         image.MarkPublished(aligned, alignedEnd);
         NoteOwnGuestWrite(description.Data.Address + aligned, alignedEnd - aligned);
         // Fenced as a whole writeback is: a store that replaces the image without asking it
@@ -3579,6 +3613,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         NoteUploadForTrace(image, image.DirtyCause, residentEnd - residentStart, run: false);
+        TraceTransfer("upload", image, residentStart, residentEnd, $"cause={image.DirtyCause} hoisted={hoisted}");
         if (TracedImageAddress != 0 && description.Data.Address == TracedImageAddress && _tracedUploads++ < 200)
         {
             Console.Error.WriteLine(
@@ -3737,6 +3772,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
 
             NoteUploadForTrace(image, cause, end - start, run: true);
+            TraceTransfer("upload-run", image, start, end, $"cause={cause} hoisted={hoisted}");
             _partialUploads++;
             _partialUploadBytesSaved += (long)(residentEnd - residentStart - (end - start));
             if (context is { WantsEncodedLabels: true })
@@ -4098,6 +4134,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return MetalWritebackOutcome.Failed;
         }
 
+        if (image.IsCpuDirty && TryWriteBackAroundStale(image, 0, image.Description.Data.Size, cause))
+        {
+            // Guest memory holds every byte of the image now, and the newer copy of the stale ones.
+            image.ClearGpuModified();
+            return MetalWritebackOutcome.Complete;
+        }
+
         RefreshBeforeWriteback(image);
         NoteRefusedRead(image, RefusedRead.Writeback, cause.ToString());
         ref readonly var description = ref image.Description;
@@ -4165,6 +4208,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         _writebackCauses[(int)cause]++;
         Interlocked.Increment(ref _writebacks);
+        TraceTransfer("writeback", image, 0, written, $"cause={cause}");
         if (TracedImageAddress != 0 && description.Data.Address == TracedImageAddress && _tracedWritebacks++ < 200)
         {
             Console.Error.WriteLine(

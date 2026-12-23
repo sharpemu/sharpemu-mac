@@ -129,6 +129,7 @@ internal sealed partial class MetalImageCache
         NoteOwnGuestWrite(description.Stencil.Address, description.Stencil.Size);
         FenceWriteback(description.Stencil.Address, description.Stencil.Size, context.SubmissionSerial, cause);
         Interlocked.Increment(ref _stencilAlonePublishes);
+        TraceTransfer("stencil-out", depth, 0, description.Stencil.Size, $"cause={cause} stencil=0x{description.Stencil.Address:X}");
         if (TracedImageAddress != 0 && description.Data.Address == TracedImageAddress && _tracedWritebacks++ < 200)
         {
             Console.Error.WriteLine(
@@ -191,6 +192,7 @@ internal sealed partial class MetalImageCache
         // Only the stencil changed: views and copies keyed on the content version see it, the depth plane's version holds.
         image.NoteStencilReloaded();
         Interlocked.Increment(ref _stencilAloneReloads);
+        TraceTransfer("stencil-in", image, 0, description.Stencil.Size, $"stencil=0x{description.Stencil.Address:X}");
         if (TracedImageAddress != 0 && description.Data.Address == TracedImageAddress && _tracedUploads++ < 200)
         {
             Console.Error.WriteLine(
