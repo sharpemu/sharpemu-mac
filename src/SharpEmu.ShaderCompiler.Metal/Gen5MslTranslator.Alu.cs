@@ -143,7 +143,9 @@ public static partial class Gen5MslTranslator
                     {
                         // The selected lane whatever its EXEC state; a lane the host never launched reads
                         // as the reading lane.
-                        StoreScalar(instruction.Destinations[0].Value, ReadGraphicsLane(Temp("uint", value), lane));
+                        StoreScalar(
+                            instruction.Destinations[0].Value,
+                            ReadGuestLaneSlots(instruction, ReadGraphicsLane(Temp("uint", value), lane)));
                         return true;
                     }
 
@@ -158,7 +160,7 @@ public static partial class Gen5MslTranslator
 
                     StoreScalar(
                         instruction.Destinations[0].Value,
-                        Temp("uint", ShuffleLane(value, lane)));
+                        ReadGuestLaneSlots(instruction, Temp("uint", ShuffleLane(value, lane))));
                     return true;
                 }
                 case "VMovrelsB32":
@@ -177,14 +179,13 @@ public static partial class Gen5MslTranslator
                     var source = RawSource(instruction, 0);
                     var lane = RawSource(instruction, 1);
                     // Under wave64 sharpemu_lane is the full 0..63 index, so only the
-                    // one matching lane writes; wave32 has 32 lanes.
-                    // A narrow wave64 masks with 63 as well: a lane >= 32 matches no thread, so the
-                    // write is a no-op, as on a wave whose upper half is inactive.
-                    var laneMask = IsWave64 || IsNarrowWave64 ? "63u" : "31u";
+                    // one matching lane writes; wave32 has 32 lanes. The lane is the guest wave's:
+                    // one past the threads here matches none of them (GuestLaneSlots).
                     StoreVector(
                         destination,
-                        $"(sharpemu_lane == (({lane}) & {laneMask})) ? ({source}) : v[{destination}]",
+                        $"(sharpemu_lane == (({lane}) & {GuestLaneMask}u)) ? ({source}) : v[{destination}]",
                         guardWithExec: false);
+                    StoreGuestLaneSlots(instruction, destination, source, lane);
                     if (LaneSpillPlan() is { } spills &&
                         spills.CopyWrites.TryGetValue(instruction.Pc, out var spillCopy))
                     {

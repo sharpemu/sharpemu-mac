@@ -1289,6 +1289,12 @@ public static partial class Gen5MslTranslator
                     source.AppendLine($"    uint sharpemu_spill{copy} = 0u;");
                 }
             }
+
+            for (var slot = 0; slot < GuestLaneSlots.Count; slot++)
+            {
+                source.AppendLine($"    uint {GuestLaneSlotName(slot)} = 0u;");
+            }
+
             if (_usesLds)
             {
                 if (_stage == Gen5MslStage.Mesh)
