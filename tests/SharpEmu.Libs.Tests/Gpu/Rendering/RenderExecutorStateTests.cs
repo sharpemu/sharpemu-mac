@@ -793,6 +793,24 @@ public sealed class RenderExecutorStateTests : IDisposable
             },
             "planes=0x03 mode=2"
         },
+        {
+            "vertex kill",
+            banks =>
+            {
+                banks.Context.Clip = ClipControlRegisters.Decode(1u << 21);
+                banks.Context.ShaderInterface.VertexOutputControl = 1u << 20;
+            },
+            "killAny=True"
+        },
+        {
+            "viewport index",
+            banks =>
+            {
+                banks.Context.Clip = ClipControlRegisters.Decode(1u << 25);
+                banks.Context.ShaderInterface.VertexOutputControl = 1u << 19;
+            },
+            "viewportIndex=True"
+        },
         { "copy centroid", banks => banks.Context.DepthTarget = banks.Context.DepthTarget with { RenderControl = 1u << 7 }, "renderControl=0x00000080" },
         { "copy sample", banks => banks.Context.DepthTarget = banks.Context.DepthTarget with { RenderControl = 2u << 8 }, "copySample=2" },
         { "front polygon type", banks => banks.Context.RasterMode = new RasterModeRegisters { PolygonMode = 1, FrontPolygonType = 3, BackPolygonType = 3 }, "polyMode=1 front=3 back=3" },
@@ -804,9 +822,30 @@ public sealed class RenderExecutorStateTests : IDisposable
         { "single-sample fmask", banks => banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { Info = banks.Context.ColorTargets[0].Info | (1u << 14) }, "FMASK compression" },
         { "fmask data compression disable", banks => banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { Info = banks.Context.ColorTargets[0].Info | (1u << 26) }, "FMASK data compression" },
         { "shading rate hint", banks => banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { Attrib3 = 1u << 31 }, "shading rate hint" },
-        { "overwrite combiner", banks => banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { DccControl = 1 }, "dccControl=0x00000001" },
         { "key clear", banks => banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { DccControl = 2 }, "dccControl=0x00000002" },
     };
+
+    // State that cannot change the picture: a compression heuristic, the clipper's NaN test, and the combine rule of a
+    // vertex kill flag or viewport index the vertex stage does not export (PA_CL_VS_OUT_CNTL).
+    public static TheoryData<string, Action<RegisterBanks>> RegisterStatesWithoutEffect => new()
+    {
+        { "overwrite combiner", banks => banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { DccControl = 1 } },
+        { "clip error detection", banks => banks.Context.Clip = ClipControlRegisters.Decode(1u << 20) },
+        { "vertex kill without a flag", banks => banks.Context.Clip = ClipControlRegisters.Decode(1u << 21) },
+        { "viewport index without an export", banks => banks.Context.Clip = ClipControlRegisters.Decode(1u << 25) },
+    };
+
+    [Theory]
+    [MemberData(nameof(RegisterStatesWithoutEffect))]
+    public void RegisterStateWithoutEffect_Draws(string state, Action<RegisterBanks> mutate)
+    {
+        var banks = Banks();
+        mutate(banks);
+
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        Assert.True(_host.Calls.Any(call => call.StartsWith("draw_indexed", StringComparison.Ordinal)), state);
+    }
 
     [Theory]
     [MemberData(nameof(FatalRegisterStates))]
