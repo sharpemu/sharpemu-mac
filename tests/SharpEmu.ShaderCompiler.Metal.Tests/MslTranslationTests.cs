@@ -884,9 +884,16 @@ public sealed class MslTranslationTests
             [],
             [],
             null);
-        var request = Gen5ComputeFixtures.RequestOrThrow(
-            new Gen5ShaderProgram(0, [export, end]), ShaderStage.Pixel, pixelOutputs: []);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        // The program narrows EXEC before the export, so the export's mask is the fragments left in it.
+        var kill = new Gen5ShaderInstruction(
+            0,
+            Gen5ShaderEncoding.Sop1,
+            "SMovB64",
+            [],
+            [Gen5Operand.Scalar(4)],
+            [Gen5Operand.Scalar(126), Gen5Operand.Scalar(127)],
+            null);
+        var shader = Compile(kill, export with { Pc = 4 }, end with { Pc = 12 });
         Assert.Contains(
             "bool pixel_valid_mask_active = true;",
             shader.Source,
@@ -899,6 +906,20 @@ public sealed class MslTranslationTests
             "if (!pixel_valid_mask_active)",
             shader.Source,
             StringComparison.Ordinal);
+        Assert.False(shader.CannotDiscard);
+
+        // Without it every fragment is still there at the export.
+        var plain = Compile(export, end);
+        Assert.DoesNotContain("pixel_valid_mask_active = exec;", plain.Source, StringComparison.Ordinal);
+        Assert.True(plain.CannotDiscard);
+
+        static Gen5MslShader Compile(params Gen5ShaderInstruction[] instructions)
+        {
+            var request = Gen5ComputeFixtures.RequestOrThrow(
+                new Gen5ShaderProgram(0, [.. instructions]), ShaderStage.Pixel, pixelOutputs: []);
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return shader;
+        }
     }
 
     [Fact]
