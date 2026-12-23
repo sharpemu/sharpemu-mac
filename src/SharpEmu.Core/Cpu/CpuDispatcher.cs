@@ -50,6 +50,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
     private readonly IVirtualMemory _virtualMemory;
     private readonly IModuleManager _moduleManager;
     private INativeCpuBackend? _nativeCpuBackend;
+    private ulong _mainThreadTlsBase;
 
     public CpuDispatcher(
         IVirtualMemory virtualMemory,
@@ -189,10 +190,18 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        var tlsBase = TryMapTlsRegion();
-        if (tlsBase == 0)
+        // The module starts and the entry run on one thread: what a start leaves in its thread-locals stays there.
+        var tlsBase = _mainThreadTlsBase;
+        var newMainThread = tlsBase == 0 || !GuestTlsTemplate.HasThreadBlock(tlsBase);
+        if (newMainThread)
         {
-            return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            tlsBase = TryMapTlsRegion();
+            if (tlsBase == 0)
+            {
+                return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+
+            _mainThreadTlsBase = tlsBase;
         }
 
         var trackedMemory = new TrackedCpuMemory(_virtualMemory);
@@ -221,7 +230,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        if (!InitializeTls(context, tlsBase))
+        if (newMainThread && !InitializeTls(context, tlsBase))
         {
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
