@@ -594,6 +594,36 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.Equal("Long", SaveDataStorage.ReadMetadata(SlotDir).Title);
     }
 
+    [Fact]
+    public void Texts_AreUtf8AndEndAtAWholeCharacter()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+
+        byte[] TitleOf(string text)
+        {
+            var param = new byte[0x530];
+            Encoding.UTF8.GetBytes(text).CopyTo(param, 0);
+            Assert.True(_memory.TryWrite(ParamStruct, param));
+            Assert.Equal(0, SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct, rcx: ParamSize)));
+            Assert.True(_memory.TryWrite(ParamStruct, new byte[0x530]));
+            Assert.Equal(0, SaveDataExports.SaveDataGetParam(Reg(rdi: MountPointStr, rdx: ParamStruct, rcx: ParamSize)));
+            var title = new byte[0x80];
+            Assert.True(_memory.TryRead(ParamStruct, title));
+            return title;
+        }
+
+        const string text = "Zapis gry: Żółw 第1章 😀";
+        Assert.Equal(Encoding.UTF8.GetBytes(text), TitleOf(text)[..Encoding.UTF8.GetByteCount(text)]);
+        Assert.Equal(text, SaveDataStorage.ReadMetadata(SlotDir).Title);
+
+        // 126 bytes of letters leave one byte before the terminator: the three-byte character goes whole.
+        SaveDataStorage.WriteMetadata(SlotDir, SaveDataStorage.ReadMetadata(SlotDir) with { Title = new string('a', 126) + "章" });
+        var full = SaveDataExports.BuildSaveParam(SlotDir, DirName, DateTime.UnixEpoch);
+        Assert.Equal((byte)'a', full[125]);
+        Assert.Equal(new byte[] { 0, 0 }, full[126..128]);
+    }
+
     private int SetText(ulong type, string text, ulong size)
     {
         Assert.True(_memory.TryWrite(ParamStruct, new byte[0x530]));
