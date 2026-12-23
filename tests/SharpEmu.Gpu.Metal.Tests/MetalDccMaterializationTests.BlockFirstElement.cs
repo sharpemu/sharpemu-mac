@@ -338,4 +338,38 @@ public sealed unsafe partial class MetalDccMaterializationTests
         Assert.Equal((0L, 1L), (rig.Cache.TakeDccBlockExpansions(), rig.Cache.TakeDccClearsDropped()));
         Assert.Equal(drawn, ReadTexels(rig, image));
     }
+
+    // An expansion that could not be made leaves the keys to the next lookup, unless its own was a draw's: what that drew
+    // stays.
+    [Theory]
+    [InlineData(ImageRole.Texture)]
+    [InlineData(ImageRole.ColorTarget)]
+    public void AnExpansionThatFailedIsMadeAtTheNextLookup(ImageRole role)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Backing.TryWriteBacking(BlockImageAddress, BlockBytes(71, layers: 1));
+        FillKeys(rig, 0x55);
+        var image = Bind(rig, BlockRequest(rig, ImageRole.ColorTarget, layers: 1));
+        var texels = BlockBytes(72, layers: 1);
+        StoreTexels(rig, image, texels);
+        FillKeys(rig, 0x10);
+
+        rig.Cache.RefuseWritebackForTest = _ => true;
+        Assert.Same(image, Bind(rig, BlockRequest(rig, role, layers: 1)));
+        Assert.Equal(0, rig.Cache.TakeDccBlockExpansions());
+        rig.Cache.RefuseWritebackForTest = null;
+        if (role == ImageRole.ColorTarget)
+        {
+            StoreTexels(rig, image, texels = BlockBytes(73, layers: 1));
+        }
+
+        for (var lookup = 0; lookup < 2; lookup++)
+        {
+            Assert.Same(image, Bind(rig, BlockRequest(rig, ImageRole.Texture, layers: 1)));
+        }
+
+        Assert.Equal(role == ImageRole.Texture ? 1 : 0, rig.Cache.TakeDccBlockExpansions());
+        Assert.Equal(role == ImageRole.Texture ? Expanded(texels, 0) : texels, ReadTexels(rig, image));
+    }
 }

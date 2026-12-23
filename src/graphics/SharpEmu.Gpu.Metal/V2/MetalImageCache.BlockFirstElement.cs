@@ -25,9 +25,10 @@ internal sealed partial class MetalImageCache
 
     /// <summary>
     /// Fills whole layers of a one-level tiled colour image from guest memory, each element read as the first one of its
-    /// 256-byte block, and takes GPU ownership: the image holds what the keys say, and guest memory does not.
+    /// 256-byte block, and takes GPU ownership: the image holds what the keys say, and guest memory does not. False when
+    /// it could not be made.
     /// </summary>
-    private void ExpandFirstElements(ResourceSlotIdentifier imageIdentifier, uint firstLayer, uint layerCount)
+    private bool ExpandFirstElements(ResourceSlotIdentifier imageIdentifier, uint firstLayer, uint layerCount)
     {
         LandCompletionStoresUnder(imageIdentifier);
         ulong address;
@@ -38,7 +39,7 @@ internal sealed partial class MetalImageCache
         {
             if (_slots.TryGet(imageIdentifier) is not { Texture: not 0 } found)
             {
-                return;
+                return false;
             }
 
             ref readonly var description = ref found.Description;
@@ -46,7 +47,7 @@ internal sealed partial class MetalImageCache
             {
                 ReportBlockExpansionRefused(
                     in description, description.Metadata.Range.Address, "the image is not made of whole colour layers");
-                return;
+                return false;
             }
 
             address = description.Data.Address + start;
@@ -59,7 +60,7 @@ internal sealed partial class MetalImageCache
         using var hold = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { Texture: not 0 } image)
         {
-            return;
+            return false;
         }
 
         foreach (var overlapping in FindImagesInRange(address, size, pageOverlap: false))
@@ -68,7 +69,7 @@ internal sealed partial class MetalImageCache
             {
                 ReportBlockExpansionRefused(
                     in image.Description, image.Description.Metadata.Range.Address, "texels over the layers could not be stored");
-                return;
+                return false;
             }
         }
 
@@ -91,7 +92,7 @@ internal sealed partial class MetalImageCache
         {
             ReportBlockExpansionRefused(
                 in image.Description, image.Description.Metadata.Range.Address, "no transfer could read the layers' blocks");
-            return;
+            return false;
         }
 
         if (context.WantsEncodedLabels)
@@ -106,5 +107,6 @@ internal sealed partial class MetalImageCache
         image.MarkGpuModified();
         image.NoteLayerWrite(firstLayer, layerCount);
         image.GpuWriteSerial = _owner.CurrentSerial;
+        return true;
     }
 }

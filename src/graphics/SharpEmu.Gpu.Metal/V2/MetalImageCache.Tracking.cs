@@ -1423,6 +1423,23 @@ internal sealed partial class MetalImageCache
         Epochs.NoteDccChanged();
     }
 
+    // An expansion of key 0x10 that could not be made gives its claims back: the keys still say what they said, and the
+    // next lookup makes it, unless the surface is drawn with them before.
+    private void DeferFailedExpansion(ResourceSlotIdentifier image, in DccClearRun run, long writeSequence, ImageRole role)
+    {
+        using var held = _lock.Hold();
+        for (var slice = 0u; slice < run.Count; slice++)
+        {
+            var address = run.Keys + (run.KeyBytes * slice);
+            if (_materializedDccSlices.Remove((image, address, NativeColorClear.DccBlockFirstElementCode)))
+            {
+                UnindexDccClaim(address);
+                UnstandDccClaimLocked(image, address);
+                DeferDccSliceLocked(image, address, run.KeyBytes, writeSequence, role);
+            }
+        }
+    }
+
     private long _dccClearsDropped;
 
     // Runs of slices a settled scan found claimed whole, by image and first slice address, with
@@ -2666,13 +2683,13 @@ internal sealed partial class MetalImageCache
 
                 if (run.Count != 0 && !run.Extends(imageFirst + slice, in clear, expands))
                 {
-                    ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
+                    TakeDccRun(imageIdentifier, in view, in request, in run, imageWriteSequence);
                     run = default;
                 }
 
                 if (run.Count == 0)
                 {
-                    run = new DccClearRun(imageFirst + slice, 0, clear, expands);
+                    run = new DccClearRun(imageFirst + slice, 0, clear, expands) { Keys = address, KeyBytes = sliceSize };
                 }
 
                 run.Count++;
@@ -2680,7 +2697,7 @@ internal sealed partial class MetalImageCache
 
             if (run.Count != 0)
             {
-                ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
+                TakeDccRun(imageIdentifier, in view, in request, in run, imageWriteSequence);
             }
 
             if (markable && claimedSettled == count)
@@ -2720,6 +2737,10 @@ internal sealed partial class MetalImageCache
         public readonly GpuClearColor Clear = clear;
         public readonly bool Expands = expands;
 
+        // The metadata of the first slice, and the bytes of each.
+        public ulong Keys;
+        public ulong KeyBytes;
+
         // The colour is compared by its bits: the decoded value is what the pass loads.
         public readonly bool Extends(uint slice, in GpuClearColor clear, bool expands = false) =>
             slice == First + Count && expands == Expands &&
@@ -2727,15 +2748,24 @@ internal sealed partial class MetalImageCache
             clear.Uint32_2 == Clear.Uint32_2 && clear.Uint32_3 == Clear.Uint32_3;
     }
 
-    private void ClearDccRun(ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, GpuFormat clearFormat, in DccClearRun run)
+    private void TakeDccRun(
+        ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, in ImageRequest request, in DccClearRun run, long imageWriteSequence)
     {
-        if (run.Expands)
+        if (!run.Expands)
         {
-            Interlocked.Add(ref _dccSlicesCoalesced, run.Count - 1);
-            ExpandFirstElements(imageIdentifier, run.First, run.Count);
+            ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
             return;
         }
 
+        Interlocked.Add(ref _dccSlicesCoalesced, run.Count - 1);
+        if (!ExpandFirstElements(imageIdentifier, run.First, run.Count))
+        {
+            DeferFailedExpansion(imageIdentifier, in run, imageWriteSequence, request.Role);
+        }
+    }
+
+    private void ClearDccRun(ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, GpuFormat clearFormat, in DccClearRun run)
+    {
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is null)
         {
