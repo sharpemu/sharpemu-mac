@@ -231,17 +231,30 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
     [Fact]
     public void SmoothSlotSharingAPerVertexParameter_InterpolatesThePerVertexInput()
     {
-        // Slot 1 is read per vertex, slot 2 interpolates the same VS parameter: one per-vertex
-        // input serves both, and slot 2 is rebuilt from the vertices with the barycentrics.
-        var shader = Compile([Interp(4, 2, 1, 0, 1), Interp(5, 1, 2, 0, 1), .. ExportAndEnd(4, 5, 4, 4)], PerspCenter,
-            cntl: [0, 1, 1], customMask: 2);
+        // Slot 1 is read per vertex, slot 2 interpolates the same VS parameter: one per-vertex input serves both, and
+        // slot 2 is P0 + I(P1 - P0) + J(P2 - P0) over the guest's own I/J registers, one step per instruction.
+        var shader = Compile([Interp(4, 2, 1, 0, 1), Interp(5, 0, 2, 0, 0), Interp(5, 1, 2, 0, 1), .. ExportAndEnd(4, 5, 4, 4)],
+            PerspCenter, cntl: [0, 1, 1], customMask: 2);
         Assert.Contains("vertex_value<float4> attr1 [[user(locn1)]];", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("attr2", shader.Source, StringComparison.Ordinal);
         Assert.Contains("[[barycentric_coord, center_perspective]]", shader.Source, StringComparison.Ordinal);
-        Assert.Contains(
-            "(sharpemu_in.attr1.get(vertex_index::first)[0] * sharpemu_in.sharpemu_bary_persp.x + " +
-            "sharpemu_in.attr1.get(vertex_index::second)[0] * sharpemu_in.sharpemu_bary_persp.y + " +
-            "sharpemu_in.attr1.get(vertex_index::third)[0] * sharpemu_in.sharpemu_bary_persp.z)",
+        string Vertex(string name) => $"sharpemu_in.attr1.get(vertex_index::{name})[0]";
+        Assert.Contains($"(({Vertex("second")} - {Vertex("first")}) * as_type<float>(v0) + {Vertex("first")})",
+            shader.Source, StringComparison.Ordinal);
+        Assert.Contains($"(({Vertex("third")} - {Vertex("first")}) * as_type<float>(v1) + as_type<float>(v5))",
+            shader.Source, StringComparison.Ordinal);
+        AssertCompiles(shader);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SmoothSlotsInterpolateDeltasWhateverTheCustomMask(bool custom)
+    {
+        // Only a flat slot, or a move, can hold raw vertex values: P1/P2 of a smooth slot weight the deltas.
+        var shader = Compile([Interp(4, 2, 1, 0, 1), Interp(5, 0, 1, 0, 0), Interp(5, 1, 1, 0, 1), .. ExportAndEnd(4, 5, 4, 4)],
+            PerspCenter, cntl: [0, 1], customMask: custom ? 2u : 0u);
+        Assert.Contains("((sharpemu_in.attr1.get(vertex_index::second)[0] - sharpemu_in.attr1.get(vertex_index::first)[0]) * ",
             shader.Source, StringComparison.Ordinal);
         AssertCompiles(shader);
     }
@@ -894,6 +907,36 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
             }
             Assert.Equal(10f, BitConverter.UInt32BitsToSingle(texels[offset + 2]));
             Assert.Equal(30f, BitConverter.UInt32BitsToSingle(texels[offset + 3]));
+        }
+    }
+
+    // A smooth slot that shares a slot read per vertex: the guest's arithmetic over the I/J the same pixel exports, for
+    // distinct vertex values and for equal ones, which must come back bit for bit whatever I and J round to.
+    [Theory]
+    [InlineData(0x2u, 10f, 20f, 40f)]
+    [InlineData(0x20u, 10f, 20f, 40f)]
+    [InlineData(0x2u, 0.734375f, 0.734375f, 0.734375f)]
+    [InlineData(0x2u, 1.1f, 1.1f, 1.1f)]
+    [InlineData(0x20u, 0.1f, 0.1f, 0.1f)]
+    public void SharedSmoothSlot_IsTheGuestsArithmetic(uint inputs, float first, float second, float third)
+    {
+        if (SkipWithoutMetalDevice("the shared smooth slot render test")) return;
+
+        string Value(float value) => $"float4({value.ToString("0.0########", System.Globalization.CultureInfo.InvariantCulture)});";
+        var vertexSource = PrimitiveCopiesVertexSource
+            .Replace("float4(10.0);", Value(first), StringComparison.Ordinal)
+            .Replace("float4(20.0);", Value(second), StringComparison.Ordinal)
+            .Replace("float4(40.0);", Value(third), StringComparison.Ordinal);
+        uint[] words = [Interp(4, 2, 0, 0, 0), Interp(5, 0, 1, 0, 0), Interp(5, 1, 1, 0, 1), .. ExportAndEnd(0, 1, 5, 4)];
+        var texels = Render(vertexSource, "primitive_copies_vs", 3, words, inputs,
+            Gen5PixelOutputKind.Float, languageVersion: null, cntl: [0, 0], fromPrimitive: true);
+        for (var texel = 0; texel < texels.Length; texel += 4)
+        {
+            var i = BitConverter.UInt32BitsToSingle(texels[texel]);
+            var j = BitConverter.UInt32BitsToSingle(texels[texel + 1]);
+            var partial = first + (float)(i * (second - first));
+            var expected = partial + (float)(j * (third - first));
+            Assert.Equal(expected, BitConverter.UInt32BitsToSingle(texels[texel + 2]));
         }
     }
 

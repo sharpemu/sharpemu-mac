@@ -1424,7 +1424,9 @@ public static partial class Gen5MslTranslator
             }
 
             var destination = instruction.Destinations[0].Value;
-            if (_perVertexAttributes.Contains(interpolation.Attribute) || IsFlatPackedAttribute(interpolation.Attribute))
+            var sharesVertices = _perVertexSourcedAttributes.TryGetValue(interpolation.Attribute, out var flatSource);
+            if (_perVertexAttributes.Contains(interpolation.Attribute) || IsFlatPackedAttribute(interpolation.Attribute) ||
+                (sharesVertices && !flatSource))
             {
                 return TryEmitInterpolationParameter(instruction, interpolation, destination, out error);
             }
@@ -1449,9 +1451,9 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            if (_perVertexSourcedAttributes.TryGetValue(interpolation.Attribute, out var flatSource))
+            if (sharesVertices)
             {
-                EmitPerVertexSourcedInterpolation(interpolation, destination, flatSource);
+                EmitPerVertexSourcedFlat(interpolation, destination);
                 return true;
             }
 
