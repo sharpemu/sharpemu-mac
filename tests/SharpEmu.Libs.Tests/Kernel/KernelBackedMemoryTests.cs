@@ -1108,6 +1108,26 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal(0, KernelMemoryCompatExports.KernelMprotect(test.Context));
     }
 
+    // FreeBSD's mprotect skips pages nobody mapped and changes the rest.
+    [Fact]
+    public void ProtectionOverAHoleChangesTheMappingsOnBothSides()
+    {
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0xC000);
+        var address = test.Map(0, 0xC000);
+        Assert.Equal(0, test.Unmap(address + 0x4000, 0x4000));
+        test.Context[CpuRegister.Rdi] = address;
+        test.Context[CpuRegister.Rsi] = 0xC000;
+        test.Context[CpuRegister.Rdx] = 0x11;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelMprotect(test.Context));
+        foreach (var page in new[] { address, address + 0x8000 })
+        {
+            Assert.Equal((page, page + 0x4000), test.Query(page));
+            Assert.True(test.Context.TryReadUInt32(test.Output + 0x118, out var protection));
+            Assert.Equal(0x11u, protection);
+        }
+    }
+
     [Fact]
     public void ClearResetsPhysicalStateBeforeTheSameMemoryMapsAgain()
     {
