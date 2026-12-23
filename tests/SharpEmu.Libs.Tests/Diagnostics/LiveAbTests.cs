@@ -370,4 +370,20 @@ public sealed class LiveAbTests
     public void AFlagRefusesAValueItDoesNotKnow(string value) =>
         Assert.Contains($"SHARPEMU_DIRECT_FINAL_RECORDS={value} is not 0 or 1",
             Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseFlagEnvironment("SHARPEMU_DIRECT_FINAL_RECORDS", value)).Message);
+
+    [Theory]
+    [InlineData(null, 10)]
+    [InlineData(" ", 10)]
+    [InlineData("1", 1)]
+    [InlineData(" 60 ", 60)]
+    public void TheOverlayRedrawRateIsTenUnlessSet(string? value, int expected) =>
+        Assert.Equal(expected, LiveSwitches.ParseOverlayHzEnvironment(value));
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("61")]
+    [InlineData("fast")]
+    public void TheOverlayRedrawRateRefusesWhatItCannotRun(string value) =>
+        Assert.Contains($"SHARPEMU_OVERLAY_HZ={value} is not 1 to 60",
+            Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseOverlayHzEnvironment(value)).Message);
 }

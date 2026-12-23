@@ -135,6 +135,40 @@ public sealed class OverlayRendererTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void LiveValuesAreRedrawnAtTheSetRateAndAnInteractionAtOnce()
+    {
+        var source = new CountingSource(FixedSnapshot());
+        using var host = new OverlayHost(source, null, () => true, null, OverlayLayoutModel.MinimalPreset);
+        var clock = Stopwatch.StartNew();
+        _ = host.AcquireFrame(320, 180, 1.0);
+        Assert.True(SpinWait.SpinUntil(() => source.Captures >= 8, TimeSpan.FromSeconds(30)));
+        // A redraw may come up to an eighth of an interval early, and the first few of a new overlay at once.
+        Assert.True(clock.Elapsed.TotalSeconds >= (8 - 3) * 0.875 / OverlayHost.TargetHz, $"8 redraws in {clock.Elapsed.TotalMilliseconds:F0} ms");
+
+        // The first redraw may count as one: a new overlay is dirty.
+        var before = host.InteractionSerial;
+        Assert.True(host.HandleKey(OverlayKey.TogglePause));
+        Assert.True(SpinWait.SpinUntil(() => host.InteractionSerial > before, TimeSpan.FromSeconds(30)));
+    }
+
+    private sealed class CountingSource(OverlaySnapshot snapshot) : IOverlayDataSource
+    {
+        private int _captures;
+
+        public int Captures => Volatile.Read(ref _captures);
+
+        public OverlaySnapshot Capture()
+        {
+            Interlocked.Increment(ref _captures);
+            return snapshot;
+        }
+
+        public void SetCaptureDemand(OverlayCaptureDemand demand)
+        {
+        }
+    }
+
+    [Fact]
     public void AnInvisibleOverlayProducesNoFrame()
     {
         using var host = new OverlayHost(new FixedSource(FixedSnapshot()), null, () => false, null, OverlayLayoutModel.MinimalPreset);
