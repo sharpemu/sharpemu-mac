@@ -39,13 +39,24 @@ public sealed class GuestTimerThreadTests
     [Fact]
     public void CancelledTimerNeverFires()
     {
+        // The timer thread is held in a callback while the timer is armed and cancelled, so a test thread that stalls past
+        // the deadline between the two calls cannot let it fire before it is cancelled. The marker is due after it.
         var thread = new GuestTimerThread("test timers");
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        thread.Schedule(0, () =>
+        {
+            held.Set();
+            release.Wait();
+        });
+        Assert.True(held.Wait(Wait));
         var fired = 0;
         using var marker = new ManualResetEventSlim();
         var timer = thread.Schedule(20_000_000, () => Interlocked.Increment(ref fired));
         timer.Cancel();
         Assert.False(timer.Change(0));
         thread.Schedule(60_000_000, marker.Set);
+        release.Set();
         Assert.True(marker.Wait(Wait));
         Assert.Equal(0, Volatile.Read(ref fired));
     }

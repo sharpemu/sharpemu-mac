@@ -150,7 +150,20 @@ internal sealed class MetalGpuWriteRanges
     /// Changes whenever a write is recorded or the records are cleared; retiring completed
     /// records leaves it alone, since that only ever makes a read wait for less.
     /// </summary>
-    public ulong Version { get; private set; }
+    // Published last in every mutation, with release semantics: a resolution that reads a version (or the write log's)
+    // sees the records of every mutation up to it, so one that starts in the middle of a mutation reads the old version
+    // and its take sees the version move. Bumped first, a resolution starting between the bump and the new record
+    // read the range as clean, kept the new version and saw nothing move at its take.
+    private ulong _version;
+
+    /// <summary>Test seam: runs inside Note, NoteUnbounded and Clear, before they change the records.</summary>
+    internal Action? MutationProbeForTest { get; set; }
+
+    public ulong Version
+    {
+        get => Volatile.Read(ref _version);
+        private set => Volatile.Write(ref _version, value);
+    }
 
     // Every write recorded lately, newest last, kept after its record retires. Retiring forgets a write, so a
     // program resolution checked after a write it overlaps both landed and retired would take the bytes it read
@@ -162,8 +175,14 @@ internal sealed class MetalGpuWriteRanges
     // Every write logged at a version above this one is still in the log.
     private ulong _writeLogFloor;
 
+    private ulong _writeLogVersion;
+
     /// <summary>Counts the writes logged; a resolution notes it when it starts reading.</summary>
-    public ulong WriteLogVersion { get; private set; }
+    public ulong WriteLogVersion
+    {
+        get => Volatile.Read(ref _writeLogVersion);
+        private set => Volatile.Write(ref _writeLogVersion, value);
+    }
 
     private void LogWrite(ulong start, ulong end)
     {
@@ -173,8 +192,33 @@ internal sealed class MetalGpuWriteRanges
             _writeLogFloor = slot.Version;
         }
 
-        slot = (++WriteLogVersion, start, end);
+        var version = WriteLogVersion + 1;
+        slot = (version, start, end);
         _writeLogCount++;
+        WriteLogVersion = version;
+    }
+
+    /// <summary>
+    /// Logs a write the host made in place of GPU work (a clear taken by the image cache, a fill written on the CPU)
+    /// without a pending record: nothing waits for it, but a program resolution that began before it and read any of the
+    /// bytes is refused at its take (<see cref="LoggedWriteSince"/>). Only the worker, which logs.
+    /// </summary>
+    public void LogHostWrite(ulong address, ulong size)
+    {
+        if (size == 0 || address > ulong.MaxValue - size)
+        {
+            return;
+        }
+
+        BeginMutation();
+        try
+        {
+            LogWrite(address, address + size);
+        }
+        finally
+        {
+            EndMutation();
+        }
     }
 
     /// <summary>
@@ -255,20 +299,17 @@ internal sealed class MetalGpuWriteRanges
         }
 
         BeginMutation();
+        var recorded = false;
         try
         {
-            if (size != 0 && address <= ulong.MaxValue - size)
-            {
-                LogWrite(address, address + size);
-            }
-
             if (size == 0 || serial == 0 || serial <= _retiredSerial || address > ulong.MaxValue - size)
             {
                 return 0;
             }
 
             _recorded++;
-            Version++;
+            recorded = true;
+            MutationProbeForTest?.Invoke();
             var sequence = ++_sequence;
             var end = address + size;
             InvalidateClean(address, end);
@@ -325,6 +366,17 @@ internal sealed class MetalGpuWriteRanges
         }
         finally
         {
+            // Last: the record (and bounds) first, then the log, then the version (see Version).
+            if (size != 0 && address <= ulong.MaxValue - size)
+            {
+                LogWrite(address, address + size);
+            }
+
+            if (recorded)
+            {
+                Version++;
+            }
+
             EndMutation();
         }
     }
@@ -517,8 +569,7 @@ internal sealed class MetalGpuWriteRanges
         BeginMutation();
         try
         {
-            Version++;
-            LogWrite(0, ulong.MaxValue);
+            MutationProbeForTest?.Invoke();
             if (serial != 0 && serial > _retiredSerial && serial >= _unboundedSerial)
             {
                 _unboundedSequence = ++_sequence;
@@ -532,6 +583,9 @@ internal sealed class MetalGpuWriteRanges
         }
         finally
         {
+            // Last, as in Note (see Version).
+            LogWrite(0, ulong.MaxValue);
+            Version++;
             EndMutation();
         }
     }
@@ -1358,7 +1412,7 @@ internal sealed class MetalGpuWriteRanges
         BeginMutation();
         try
         {
-            Version++;
+            MutationProbeForTest?.Invoke();
             _count = 0;
             _recordBuckets.Clear();
             _wideRecords.Clear();
@@ -1379,6 +1433,8 @@ internal sealed class MetalGpuWriteRanges
         }
         finally
         {
+            // Last, as in Note (see Version).
+            Version++;
             EndMutation();
         }
     }

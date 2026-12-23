@@ -668,6 +668,12 @@ public interface IRenderHost
 
     bool ClearMetadata(ulong address);
 
+    // A dispatch taken as a metadata clear, which stores nothing now, would have stored to this range: a program resolved
+    // ahead of it from any of these bytes no longer stands (IConcurrentResolveHost.ImageClearWritesLogged).
+    void NoteConsumedWrites(ulong address, ulong size)
+    {
+    }
+
     // A dispatch that runs and stores into the HTILE registered at the address: the HTILE now
     // holds what the program wrote, so its depth surface no longer loads as a clear. Whether
     // a cleared mark was dropped.

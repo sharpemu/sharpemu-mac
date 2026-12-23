@@ -225,6 +225,12 @@ public static class LiveSwitches
     // The command thread submits no resolution for a draw it expects to repeat (AgcExports.DeferWholeDraw).
     public static readonly LiveSwitch DrawRepeatWithoutJobs = Add(Flag("SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS"));
 
+    // Whether a program resolution made ahead of its draw or dispatch still stands at its take. Both are read on the
+    // worker alone, at the take or while a dispatch is consumed: what the resolving thread records does not depend on them.
+    public static readonly LiveSwitch TakeOwnedShortcut = Add(Verified("SHARPEMU_TAKE_OWNED_SHORTCUT"));
+
+    public static readonly LiveSwitch PrefetchExactClears = Add(Verified("SHARPEMU_PREFETCH_EXACT_CLEARS"));
+
     // The open command buffer is committed once the GPU has run dry (MetalRenderHost.CommitIfGpuDry).
     public static readonly LiveSwitch CommitWhenGpuDry = Add(Flag("SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY"));
 
@@ -342,6 +348,21 @@ public static class LiveSwitches
         ParseFlagEnvironment(name, Environment.GetEnvironmentVariable(name)),
         ParseFlag,
         static value => value != 0 ? "1" : "0");
+
+    /// <summary>
+    /// The start value of a switch that is on, off or checks itself: on when unset, or verify under SHARPEMU_PERF_VERIFY=1;
+    /// refused when none of them.
+    /// </summary>
+    internal static int ParseVerifiedEnvironment(string name, string? value, bool verifiesByDefault) =>
+        string.IsNullOrWhiteSpace(value) ? (verifiesByDefault ? 2 : 1)
+        : ParseVerified(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0, 1 or verify.");
+
+    private static int? ParseVerified(string text) => text.ToLowerInvariant() is "verify" ? 2 : ParseFlag(text);
+
+    private static LiveSwitch Verified(string name) => new(name, LiveOwner.Worker, "0|1|verify",
+        ParseVerifiedEnvironment(name, Environment.GetEnvironmentVariable(name), Environment.GetEnvironmentVariable("SHARPEMU_PERF_VERIFY") == "1"),
+        ParseVerified,
+        static value => value switch { 0 => "0", 2 => "verify", _ => "1" });
 
     private static LiveSwitch Add(LiveSwitch entry)
     {
