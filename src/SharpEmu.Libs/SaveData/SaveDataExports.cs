@@ -627,7 +627,7 @@ public static class SaveDataExports
                 return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
             }
 
-            TryWriteUInt32(ctx, iconAddress + 0x10, (uint)data.Length); // dataSize
+            ctx.TryWriteUInt64(iconAddress + 0x10, (ulong)data.Length); // dataSize
             return SetReturn(ctx, 0);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

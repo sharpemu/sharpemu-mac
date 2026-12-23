@@ -651,6 +651,23 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.Equal(ParameterError, SaveDataExports.SaveDataSetParam(Reg(MountPointStr, type, ParamStruct, size)));
     }
 
+    // SceSaveDataIcon.dataSize is a size_t; a game reads all eight bytes.
+    [Fact]
+    public void LoadIcon_WritesTheWholeDataSize()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        Directory.CreateDirectory(Path.GetDirectoryName(SaveDataStorage.IconPath(SlotDir))!);
+        File.WriteAllBytes(SaveDataStorage.IconPath(SlotDir), new byte[5]);
+
+        Assert.True(_ctx.TryWriteUInt64(MountInfo, ParamStruct));
+        Assert.True(_ctx.TryWriteUInt64(MountInfo + 0x08, 0x100));
+        Assert.True(_ctx.TryWriteUInt64(MountInfo + 0x10, ulong.MaxValue));
+        Assert.Equal(0, SaveDataExports.SaveDataLoadIcon(Reg(MountPointStr, MountInfo)));
+        Assert.True(_ctx.TryReadUInt64(MountInfo + 0x10, out var dataSize));
+        Assert.Equal(5ul, dataSize);
+    }
+
     [Fact]
     public void GetProgress_WritesOneFloat()
     {
