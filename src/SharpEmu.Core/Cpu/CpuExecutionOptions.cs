@@ -27,4 +27,10 @@ public readonly struct CpuExecutionOptions
     public ICpuDebugHook? DebugHook { get; init; }
 
     public Func<string, nint, List<byte>?>? ModeGuestStubs { get; init; }
+
+    /// <summary>
+    /// The call is a module start: the process goes on after it, and so do the guest threads it created.
+    /// Set by the dispatcher.
+    /// </summary>
+    public bool ModuleStart { get; init; }
 }

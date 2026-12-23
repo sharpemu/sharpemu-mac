@@ -303,6 +303,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             entryFrameDiagnostic,
             Environment.NewLine,
             "CpuEngine: native-only");
+        executionOptions = executionOptions with { ModuleStart = frameKind == EntryFrameKind.ModuleInitializer };
         // Frame boundaries an attached debugger observes; null hook = a branch.
         var debugHook = executionOptions.DebugHook;
         var debugFrame = debugHook is null
