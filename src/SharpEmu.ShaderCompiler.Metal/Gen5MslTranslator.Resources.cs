@@ -203,6 +203,8 @@ public static partial class Gen5MslTranslator
         // (TryIndexImageCandidates), which replace the constant case's.
         private string? _indexedImageElement;
         private string? _indexedImageResource;
+        // The same access's store width slot (ImageStoreWidth.Slot of the lane's candidate), for an integer storage table.
+        private string? _indexedStoreWidthSlot;
         private bool _hasGlobalDataShare;
         private bool _hasDeviceAddressTable;
         // CompactMemoryAccessPolicy chose the compact device-address lowering (the layout binds
@@ -2475,7 +2477,7 @@ public static partial class Gen5MslTranslator
 
             if (request.IndirectRootByMemoryIndex.TryGetValue(memoryIndex, out var keyMemoryIndex) && imageInfo.IndirectSearchIterations != 0)
             {
-                if (!_hasFlattenedTable)
+                if (imageInfo.IndirectSearchIterations != DescriptorConstants.DenseImageTable && !_hasFlattenedTable)
                 {
                     error = "indirect image access without a flattened table binding";
                     return false;
@@ -2518,17 +2520,18 @@ public static partial class Gen5MslTranslator
         // A runtime texture element costs more than a short case chain (shader bench, Ghost: 5
         // cases up to +36%, 9-13 cases -11 to -14%, 130 cases -20%), so short lists keep their cases.
         private const int IndexedCandidateMinimum = 8;
+        private const uint NoWidthSlot = uint.MaxValue;
 
         //
         // The runtime element differs between lanes, which the host allows only when it answers
         // NonUniformSampledImageIndexingEnabled (ShaderCompileRequest.SupportsNonUniformSampledImageIndexing, as
-        // Gen5SpirvTranslator.TryEmitIndexedImageCases reads it): a Metal argument buffer of tier 2 indexes its texture
-        // arrays with any per-lane value. Without it every candidate keeps its case.
+        // Gen5SpirvTranslator.ImageCandidateRun reads it), or NonUniformStorageImageIndexing for storage images: a Metal
+        // argument buffer of tier 2 indexes its texture arrays with any per-lane value. Without it every candidate keeps
+        // its case, and so does an atomic (its lock or element texture belongs to one image).
         private bool TryIndexImageCandidates(Gen5ShaderInstruction instruction, string selector, IReadOnlyList<(uint Resource, uint Element)> elements)
         {
             var request = _request;
-            if (!request.SupportsNonUniformSampledImageIndexing ||
-                !_options.IndexedImageCandidates || elements.Count < IndexedCandidateMinimum ||
+            if (!_options.IndexedImageCandidates || elements.Count < IndexedCandidateMinimum ||
                 !request.Memory.TryGetIndex(MemoryPc(instruction.Pc), 0, out var memoryIndex) ||
                 !request.IndirectRootByMemoryIndex.ContainsKey(memoryIndex))
             {
@@ -2545,9 +2548,17 @@ public static partial class Gen5MslTranslator
             }
 
             var first = info.Images[(int)elements[0].Resource];
-            var kind = ImageDescriptorBinding.ForImage(first);
-            foreach (var (resource, _) in elements)
+            var storage = first.ResourceClass == ImageResourceClass.Storage;
+            if (storage ? first.Atomic || !request.NonUniformStorageImageIndexing : !request.SupportsNonUniformSampledImageIndexing)
             {
+                return false;
+            }
+
+            var kind = ImageDescriptorBinding.ForImage(first);
+            var widthSlots = storage ? new uint[elements.Count] : [];
+            for (var index = 0; index < elements.Count; index++)
+            {
+                var resource = elements[index].Resource;
                 var candidate = info.Images[(int)resource];
                 // The conversion format decides how a texel is read and written (a packed 16-bit storage image's word),
                 // so candidates that differ in it keep their cases, as upstream's indexed path compares it.
@@ -2559,8 +2570,20 @@ public static partial class Gen5MslTranslator
                 {
                     return false;
                 }
+
+                if (storage)
+                {
+                    // A table's candidates take no store channel map; an integer store reads each one's own width slot.
+                    var slot = ImageStoreWidth.Slot(info.Images, (int)resource, info.UsesRuntimeImageSwizzles);
+                    widthSlots[index] = slot < 0 ? NoWidthSlot : (uint)slot;
+                    if (StoreChannelMapSlot((int)resource) >= 0 || (slot < 0) != (widthSlots[0] == NoWidthSlot))
+                    {
+                        return false;
+                    }
+                }
             }
 
+            _indexedStoreWidthSlot = storage && widthSlots[0] != NoWidthSlot ? CandidateMap(selector, widthSlots) : null;
             _indexedImageElement = CandidateMap(selector, elements.Select(static element => element.Element).ToArray());
             _indexedImageResource = first.MipStatistics
                 ? CandidateMap(selector, elements.Select(static element => element.Resource).ToArray())
@@ -2916,6 +2939,15 @@ public static partial class Gen5MslTranslator
 
         private string SelectIndirectCandidate(ImageResource imageInfo, string key, uint candidateCount)
         {
+            if (imageInfo.IndirectSearchIterations == DescriptorConstants.DenseImageTable)
+            {
+                // A fixed dense table (ShaderResourcePlan.FixedDenseStorageTables) has one candidate per 32-byte entry in
+                // key order and no key map: the key's distance from the first entry names it. A key between two entries
+                // or past the table is candidate 0, as in the SPIR-V path.
+                var relative = Temp("uint", $"{key} - {imageInfo.IndirectMappingOffset}u");
+                return Temp("uint", $"({relative} & 31u) == 0u && ({relative} >> 5u) < {candidateCount}u ? {relative} >> 5u : 0u");
+            }
+
             if ((imageInfo.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
             {
                 // An indexed sampled table (ResourceMaterializer.IndexSampledTables): the flattened-table word at the

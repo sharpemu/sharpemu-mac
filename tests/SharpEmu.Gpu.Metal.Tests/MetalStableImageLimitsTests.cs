@@ -23,7 +23,11 @@ public sealed class MetalStableImageLimitsTests
         uint samplers)
     {
         var limits = MetalStableImageLimits.FromCapabilities(tier2, apple7, apple9, uniqueSamplers);
-        Assert.Equal(new StableImageDescriptorLimits(1_000_000, 1_000_000, samplers, uint.MaxValue, 1_000_000), limits);
+        Assert.Equal(new StableImageDescriptorLimits(1_000_000, 1_000_000, samplers, uint.MaxValue, 1_000_000)
+        {
+            DynamicStorageImageIndexing = true,
+            NonUniformStorageImageIndexing = true,
+        }, limits);
     }
 
     [Theory]
@@ -42,5 +46,10 @@ public sealed class MetalStableImageLimitsTests
         Assert.NotEqual(MetalStableImageLimits.StampPart(default),
             MetalStableImageLimits.StampPart(MetalStableImageLimits.FromCapabilities(true, true, false, 1024)));
         Assert.Equal("stable_images=0,0,0,0,0", MetalStableImageLimits.StampPart(default));
+
+        // Programs translated before the budget said that storage images are indexed carry the case chain.
+        var limits = MetalStableImageLimits.FromCapabilities(true, true, false, 1024);
+        Assert.NotEqual(MetalStableImageLimits.StampPart(limits with { NonUniformStorageImageIndexing = false }),
+            MetalStableImageLimits.StampPart(limits));
     }
 }

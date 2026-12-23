@@ -86,6 +86,7 @@ public static partial class Gen5MslTranslator
                             EmitImageOperation(instruction, image, texture, samplerName, imageClass, dstSelect, mipLevel, compareFunction, packedFormat, samplerInfo, resourceIndex, out error);
                         _indexedImageElement = null;
                         _indexedImageResource = null;
+                        _indexedStoreWidthSlot = null;
                         return indexed;
                     }
 

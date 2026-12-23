@@ -83,13 +83,19 @@ internal static class MetalStableImageLimits
         }
 
         var samplers = (uint)Math.Min(apple9 ? SamplersPerStageApple9 : SamplersPerStageApple7, maxUniqueSamplers);
-        return new StableImageDescriptorLimits(TexturesPerStage, TexturesPerStage, samplers, uint.MaxValue, TexturesPerStage);
+        return new StableImageDescriptorLimits(TexturesPerStage, TexturesPerStage, samplers, uint.MaxValue, TexturesPerStage)
+        {
+            // A tier 2 argument buffer indexes its texture arrays, read_write ones included, with any per-lane value.
+            DynamicStorageImageIndexing = true,
+            NonUniformStorageImageIndexing = true,
+        };
     }
 
     /// <summary>The budget as the prewarm stamp keeps it: entries made under another budget are not taken as current.</summary>
     internal static string StampPart(StableImageDescriptorLimits limits) =>
         string.Create(CultureInfo.InvariantCulture,
-            $"stable_images={limits.SampledImages},{limits.StorageImages},{limits.Samplers},{limits.StorageBuffers},{limits.Resources}");
+            $"stable_images={limits.SampledImages},{limits.StorageImages},{limits.Samplers},{limits.StorageBuffers},{limits.Resources}" +
+            $"{(limits.NonUniformStorageImageIndexing ? ",storage_index" : "")}");
 
     private static StableImageDescriptorLimits Query(nint device)
     {

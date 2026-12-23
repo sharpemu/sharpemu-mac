@@ -673,10 +673,12 @@ internal static class MetalShaderPrewarm
     internal static int ComputeFailed => Volatile.Read(ref _failed);
 
     // A compute record the prewarm could not compile: stale when its specialization follows the other image binding
-    // policy (ResourceMaterializer.ImageBindingPolicyMismatch), a failure otherwise.
+    // policy (ResourceMaterializer.ImageBindingPolicyMismatch) or was recorded before its storage image table became a
+    // fixed dense one (FixedStorageTableMissing, which names the access), a failure otherwise.
     internal static void NoteComputeRefusal(ComputePrewarmRecord record, string error)
     {
-        if (error == SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.ImageBindingPolicyMismatch)
+        if (error == SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.ImageBindingPolicyMismatch ||
+            error.StartsWith(SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.FixedStorageTableMissing, StringComparison.Ordinal))
         {
             Interlocked.Increment(ref _computeStale);
             return;
