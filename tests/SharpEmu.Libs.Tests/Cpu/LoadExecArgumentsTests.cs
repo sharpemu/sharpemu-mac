@@ -92,12 +92,52 @@ public sealed class LoadExecArgumentsTests
         }
     }
 
-    private static CpuContext Initialize(IReadOnlyList<string>? arguments)
+    // Ratchet & Clank reads its options from a file and stores one pointer per option behind the arguments it was given.
+    // The console has the auxiliary vector, the strings and a spare page above argv, so this stays inside the stack.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(9)]
+    public void ATitleMayAppendItsOwnOptionsToArgv(int given)
+    {
+        try
+        {
+            var arguments = Enumerable.Range(0, given).Select(index => $"-given{index}").ToArray();
+            var context = Initialize(arguments, topOfStack: true);
+            var vector = context[CpuRegister.Rdi] + 8;
+            Assert.Equal(8UL, context[CpuRegister.Rsp] % 16);
+            for (var slot = given; slot < given + 48; slot++)
+            {
+                Assert.True(context.TryReadUInt64(vector + (ulong)slot * 8, out var before));
+                Assert.Equal(0UL, before);
+                Assert.True(context.TryWriteUInt64(vector + (ulong)slot * 8, 0x8_0000_0000UL + (ulong)slot));
+            }
+
+            for (var index = 0; index < given; index++)
+            {
+                Assert.True(context.TryReadUInt64(vector + (ulong)index * 8, out var pointer));
+                Assert.True(context.TryReadNullTerminatedUtf8(pointer, 1024, out var value));
+                Assert.Equal(arguments[index], value);
+            }
+
+            // A long option file runs on into the strings and the spare page, as it does on the console.
+            for (var slot = given + 48; slot < given + 512; slot++)
+            {
+                Assert.True(context.TryWriteUInt64(vector + (ulong)slot * 8, 0x8_0000_0000UL + (ulong)slot));
+            }
+        }
+        finally
+        {
+            HleDataSymbols.ConfigureProcessImageName("eboot.bin");
+        }
+    }
+
+    private static CpuContext Initialize(IReadOnlyList<string>? arguments, bool topOfStack = false)
     {
         HleDataSymbols.ConfigureProcessImageName("big2-ps4_Shipping.elf");
         const ulong address = 0x1_0000_0000;
         var context = new CpuContext(new FakeCpuMemory(address, 0x10000), Generation.Gen4);
-        context[CpuRegister.Rsp] = address + 0xFF00;
+        context[CpuRegister.Rsp] = address + (topOfStack ? 0x10000UL - sizeof(ulong) : 0xFF00UL);
         var initialize = typeof(CpuDispatcher).GetMethod("InitializeProcessEntryFrame", BindingFlags.Static | BindingFlags.NonPublic)!;
         Assert.True((bool)initialize.Invoke(null, [context, "big2-ps4_Shipping.elf", 123UL, arguments])!);
         return context;
