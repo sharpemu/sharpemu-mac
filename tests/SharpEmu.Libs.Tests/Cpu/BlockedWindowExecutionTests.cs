@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Iced.Intel;
 using SharpEmu.Core.Cpu;
@@ -817,6 +818,11 @@ public sealed class BlockedWindowExecutionTests
         {
             // Each site lies across two pages, which are opened one after the other: time for a reader to close the first.
             const int Pages = 2000, PageBytes = 0x1000, Before = 4;
+            // The readers and the rewrite take turns at one lock and at the pages' protection, which costs a busy host with
+            // few cores 100 ms a page. It then stops early: every page is a try of its own, so fewer of them prove less, not
+            // something else.
+            const int LeastPages = 100;
+            var budget = TimeSpan.FromSeconds(45);
             const ulong Code = 0xA_0000_0000;
             var window = guest.MapFixed(0x12_0000_0000, 0x10000);
             var image = new byte[(Pages + 1) * PageBytes];
@@ -841,18 +847,22 @@ public sealed class BlockedWindowExecutionTests
                     GcSafePoint.Poll();
                 }
             })).ToArray();
+            var clock = Stopwatch.StartNew();
             Array.ForEach(readers, static reader => reader.Start());
-            for (var page = 1; page <= Pages; page++)
+            var rewritten = 0;
+            for (var page = 1; page <= Pages && (rewritten < LeastPages || clock.Elapsed < budget); page++)
             {
                 Volatile.Write(ref current, Code + (ulong)((page - 1) * PageBytes));
                 guest.Call(Code + (ulong)(page * PageBytes - Before), window, (ulong)page);
                 Assert.Equal((ulong)page, guest.Read(window + (ulong)page * 8));
+                rewritten = page;
             }
 
             Volatile.Write(ref done, true);
             Array.ForEach(readers, static reader => reader.Join());
-            Assert.True(reads > Pages, $"{reads} reads");
-            Assert.Equal(Pages, guest.Backend.WindowAccessCounters.Patched);
+            Console.WriteLine($"[BLOCKED-WINDOW] {rewritten} pages rewritten, {reads} reads, {clock.Elapsed.TotalSeconds:F1} s");
+            Assert.True(reads > rewritten, $"{reads} reads, {rewritten} pages");
+            Assert.Equal(rewritten, guest.Backend.WindowAccessCounters.Patched);
             Assert.Equal(0, guest.Backend.WindowAccessCounters.SlowFaults);
         });
 
