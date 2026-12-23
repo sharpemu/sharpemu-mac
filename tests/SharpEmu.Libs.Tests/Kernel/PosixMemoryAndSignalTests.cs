@@ -35,6 +35,24 @@ public sealed class PosixMemoryAndSignalTests : IDisposable
         Assert.Equal(0, test.Unmap(address, 0x4000));
     }
 
+    // The caller frees with the length it asked for: a refused unmap leaks flexible memory on every round.
+    [Fact]
+    public void MunmapWithTheRequestedLengthGivesTheFlexiblePagesBack()
+    {
+        using var test = new BackedKernelMemory();
+        // The pool of this class holds 64 pages; each round takes two.
+        for (var round = 0; round < 64; round++)
+        {
+            SetMmapArguments(test.Context, 0x4001);
+            Assert.Equal(0, KernelMemoryCompatExports.PosixMmap(test.Context));
+            var address = test.Context[CpuRegister.Rax];
+            test.Context[CpuRegister.Rdi] = address;
+            test.Context[CpuRegister.Rsi] = 0x4001;
+            Assert.Equal(0, KernelMemoryCompatExports.PosixMunmap(test.Context));
+            Assert.False(test.Memory.IsBackedView(address));
+        }
+    }
+
     [Fact]
     public void FixedMmapReusesTheRequestedReservedRange()
     {

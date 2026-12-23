@@ -1129,15 +1129,20 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal(55UL, value);
     }
 
-    [Fact]
-    public void UnalignedUnmapIsRefusedByTheOwnerAsAccessDenied()
+    // FreeBSD's munmap rounds the start down and the end up to whole pages.
+    [Theory]
+    [InlineData(0x1000UL, 0x2000UL)]
+    [InlineData(0UL, 0x3FFFUL)]
+    [InlineData(0x3FFFUL, 1UL)]
+    public void AnUnalignedUnmapRemovesTheWholePagesItTouches(ulong offset, ulong length)
     {
         using var test = new BackedKernelMemory();
-        test.Allocate(0, 0x4000);
-        var address = test.Map(0, 0x4000);
-        Assert.Equal(unchecked((int)0x8002000D), test.Unmap(address + 0x1000, 0x2000));
-        Assert.True(test.Memory.IsBackedView(address));
-        Assert.Equal(0, test.Unmap(address, 0x4000));
+        test.Allocate(0, 0x8000);
+        var address = test.Map(0, 0x8000);
+        Assert.Equal(0, test.Unmap(address + offset, length));
+        Assert.False(test.Memory.IsBackedView(address));
+        Assert.Equal((address + 0x4000, address + 0x8000), test.Query(address + 0x4000));
+        Assert.Equal(0, test.Unmap(address, 0x8000));
     }
 
     [Fact]

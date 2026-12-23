@@ -4270,26 +4270,31 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelMunmap(CpuContext ctx)
     {
-        var length = ctx[CpuRegister.Rsi];
-        // The range the unmap applies to: a request inside the host's blocked hole is moved as UnmapMemoryCore moves it.
-        var address = GuestVaHole.TranslateRange(ctx[CpuRegister.Rdi], length);
+        if (!TryGetUnmapRange(ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], out var address, out var length))
+            return MemoryInvalidArgument;
         // A range that no GPU-registered span or lazy aperture reaches holds nothing the GPU worker must drop first.
-        return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
+        return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx, address, length), out var direct)
             ? direct
-            : RunMappingTransaction(() => UnmapMemoryCore(ctx), onlyUncachedUnmaps: memory => memory.IsRangeUncached(address, length));
+            : RunMappingTransaction(() => UnmapMemoryCore(ctx, address, length), onlyUncachedUnmaps: memory => memory.IsRangeUncached(address, length));
+    }
+
+    // munmap takes any address and length and works on the whole pages they touch: a caller of mmap passes the length
+    // it asked for, not the rounded one it got. The first page is below the lowest user address, which is an error.
+    // A range inside the host's blocked hole is where its mapping was moved to.
+    private static bool TryGetUnmapRange(ulong requested, ulong requestedLength, out ulong address, out ulong length)
+    {
+        address = 0;
+        return TryNormalizeProtectRange(requested, requestedLength, out var start, out length) && start != 0 &&
+            (address = GuestVaHole.TranslateRange(start, length)) <= ulong.MaxValue - length;
     }
 
     private static bool IsUnmapOutsideGpuMemory(ulong address, ulong length) =>
         length != 0 && address <= ulong.MaxValue - length && !GuestGpuMemoryHook.OverlapsRegistered(address, length) &&
         !GuestGpuMemoryHook.OverlapsLazyRange(address, length);
 
-    private static int UnmapMemoryCore(CpuContext ctx)
+    private static int UnmapMemoryCore(CpuContext ctx, ulong address, ulong length)
     {
         using var unmapProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelMemoryUnmap);
-        var length = ctx[CpuRegister.Rsi];
-        var address = GuestVaHole.TranslateRange(ctx[CpuRegister.Rdi], length);
-        if (length == 0 || address > ulong.MaxValue - length)
-            return MemoryInvalidArgument;
         lock (_memoryGate)
         {
             MappedRegion[] regions;
@@ -7099,7 +7104,8 @@ public static partial class KernelMemoryCompatExports
                     IsNewMappingOutsideGpuMemory(ctx, entryAddress + OrbisKernelBatchMapEntryStartOffset, entry.Length, unchecked((uint)flags)),
                 OrbisKernelMapOpProtect or OrbisKernelMapOpTypeProtect => BatchMapDirectLikeStandalone,
                 OrbisKernelMapOpUnmap => BatchMapDirectLikeStandalone &&
-                    IsUnmapOutsideGpuMemory(GuestVaHole.TranslateRange(entry.Start, entry.Length), entry.Length),
+                    TryGetUnmapRange(entry.Start, entry.Length, out var unmapStart, out var unmapLength) &&
+                    IsUnmapOutsideGpuMemory(unmapStart, unmapLength),
                 _ => false,
             };
             if (!standaloneDirect)
