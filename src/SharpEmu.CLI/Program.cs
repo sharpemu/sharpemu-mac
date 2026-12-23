@@ -668,7 +668,12 @@ internal static partial class Program
                 Log.Info(runtime.LastExecutionTrace);
             }
 
-            return result == OrbisGen2Result.ORBIS_GEN2_OK ? 0 : 4;
+            if (HostSessionControl.FailureReason is { } failure)
+            {
+                Log.Error($"The game was stopped by an emulator failure: {failure}");
+            }
+
+            return result == OrbisGen2Result.ORBIS_GEN2_OK ? VideoOutExports.ShutdownExitCode : 4;
         }
         finally
         {

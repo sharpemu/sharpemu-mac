@@ -279,8 +279,9 @@ bridge refuses (and reports) a call from the ring thread.
 - B exits when A exits (parent watch). A's `Shutdown` record on a clean session end exits it with code 0.
 - When B dies, the transport fails every pending and later call promptly; `SplitGpuSession` detaches its proxies (the
   memory manager stops waiting for a GPU worker), gives every span its plain guest protection back (B's watches would
-  otherwise turn guest stores into faults nothing resolves), and stops the guest through the window-closed shutdown,
-  after `[GPU-SPLIT][ERROR] The GPU process exited unexpectedly. The guest is stopped.`
+  otherwise turn guest stores into faults nothing resolves), and stops the guest through the same shutdown as a closed
+  window, but with exit code 4, after `[GPU-SPLIT][ERROR] The GPU process exited unexpectedly. The guest is stopped.`
+  When the player closed the window first, B's end is part of that and the exit code stays 0.
 - Every wait has a timeout and checks the peer state: ring writes 10 min (reported after 30 s), frame boundary,
   brackets, span changes and reverse calls 10 min (B's own waits inside them 9 min, so B answers first), faults and
   managed writes 60 s, protection waits 30 s. A park nobody ends lets B's worker go after 11 min.
