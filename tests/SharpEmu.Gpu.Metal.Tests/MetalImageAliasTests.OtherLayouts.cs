@@ -100,6 +100,41 @@ public sealed unsafe partial class MetalImageAliasTests
         }
     }
 
+    // What such a read costs: a target drawn since the last one is written back and the texture reloaded, once however many
+    // draws read it, and a target left alone costs neither, frame after frame, without the bind memo too.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ATextureOverAnotherFormatIsReloadedOncePerDrawIntoIt(bool redrawn)
+    {
+        if (!RequireDevice()) return;
+        using var rig = NoiseRig(true);
+        rig.WriteGuest(ImageAddress + TiledOffset, MetalTileOracle.Pattern(0x40000, 0x11));
+        var texture = HeapRequest(true, GuestTileMode.Standard64KB, ImageRole.Texture);
+        var target = HeapRequest(false, GuestTileMode.Standard64KB, ImageRole.ColorTarget);
+        Use(rig, texture);
+        Fill(rig, Use(rig, target), 0x31);
+        Use(rig, texture);
+
+        for (var frame = 0; frame < 4; frame++)
+        {
+            var before = rig.Cache.Counters;
+            if (redrawn)
+            {
+                Fill(rig, Use(rig, target), (byte)(0x41 + frame));
+            }
+
+            for (var draw = 0; draw < 3; draw++)
+            {
+                Use(rig, texture);
+            }
+
+            var after = rig.Cache.Counters;
+            var expected = redrawn ? 1 : 0;
+            Assert.Equal((expected, expected), (after.Writebacks - before.Writebacks, after.Uploads - before.Uploads));
+        }
+    }
+
     // Once one image over its start is taken, so is every other drawn over the rest of it.
     [Fact]
     public void ATextureReadsEveryImageDrawnOverItsMemory()
