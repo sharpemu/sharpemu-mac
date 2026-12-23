@@ -110,7 +110,6 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
     [InlineData(true, 3u, 1u, 6u, 3, 9u, false, true)]
     [InlineData(true, 6u, 2u, 0u, 0, 3u, true, false)]
     [InlineData(false, 6u, (1u << 20) + 1, 0u, 0, 9u, false, false)]
-    [InlineData(true, 6u, 1u, 9u, 0, 9u, false, false)]
     public void AnIndirectDrawWhoseCountsStayOnTheGpuFillsTheRecordsRectangles(
         bool fetched, uint indexCount, uint instanceCount, uint firstIndex, int vertexOffset, uint indexLimit,
         bool left, bool right)

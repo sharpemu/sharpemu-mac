@@ -151,6 +151,35 @@ public sealed class Gen5MslLdsBoundsTests
         }
     }
 
+    // A buffer load with LDS=1 stores DATA's first dword at M0 (lane 0's place) and leaves VDATA as it is.
+    [Theory]
+    [InlineData(16u)]
+    [InlineData((Allocated - 1) * 4)]
+    [InlineData(Allocated * 4)]
+    [InlineData(512u + 16u)]
+    public void ABufferLoadToLdsPastTheAllocationWritesNothing(uint address)
+    {
+        var shader = CompileProbe($"buffer-{address}",
+        [
+            0xBEFC03FF, address,        // s_mov_b32 m0, address
+            0x7E1C02FF, InputOffset + 16, // v_mov_b32 v14, 784
+            0xE0311000, 0x8002080E,     // buffer_load_dword v8, v14, s[8:11], 0 offen lds
+            0xBF8C3F70,                 // s_waitcnt vmcnt(0)
+        ]);
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        var memory = Seeded();
+        if (address < Allocated * 4)
+        {
+            memory[address >> 2] = Data[0];
+        }
+
+        AssertProbe($"buffer load at 0x{address:X}", shader, address, memory, [Untouched, Untouched, Untouched, Untouched]);
+    }
+
     [Theory]
     [InlineData("flat_load_dword", 0xDC300000u, 0x087D000Cu, 1u, false)]
     [InlineData("flat_load_dwordx2", 0xDC340000u, 0x087D000Cu, 2u, false)]
