@@ -234,12 +234,6 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
-        var argumentsSize = indexed ? DrawIndexedIndirectArgumentsSize : DrawIndirectArgumentsSize;
-        if (strideInBytes < argumentsSize)
-        {
-            throw _host.Fatal($"The indirect draw stride is smaller than the arguments: stride={strideInBytes} size={argumentsSize} address=0x{packetAddress:X16}.");
-        }
-
         for (var draw = 0u; draw < drawCount; draw++)
         {
             DrawIndirectArguments(packetAddress, opcode, DrawIndirectArgumentsBase + dataOffset + ((ulong)draw * strideInBytes), indexed, locations, draw);
