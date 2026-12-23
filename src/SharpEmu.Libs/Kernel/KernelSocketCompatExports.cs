@@ -30,6 +30,7 @@ internal static class KernelSocketCompatExports
         public bool ReusePort;
         public bool IPv6Only;
         public bool NoDelay;
+        public bool NonBlocking;
         public int SendBufferSize;
         public int ReceiveBufferSize;
         public int SendLowWater = 1;
@@ -121,6 +122,48 @@ internal static class KernelSocketCompatExports
         }
     }
 
+    // O_NONBLOCK of a socket descriptor, a sceNet socket's id included. A stream socket has no host socket before it
+    // connects, so the mode is kept with the descriptor and Connect applies it. False: not a socket.
+    internal static bool TrySetNonBlocking(int fd, bool nonBlocking)
+    {
+        lock (Gate)
+        {
+            System.Net.Sockets.Socket? socket;
+            if (Sockets.TryGetValue(fd, out var state))
+            {
+                state.NonBlocking = nonBlocking;
+                socket = state.Client?.Client ?? state.DatagramSocket;
+            }
+            else if (!NetExports.TryGetHostSocket(fd, out socket))
+            {
+                return false;
+            }
+
+            if (socket is not null)
+            {
+                socket.Blocking = !nonBlocking;
+            }
+
+            return true;
+        }
+    }
+
+    internal static bool TryGetNonBlocking(int fd, out bool nonBlocking)
+    {
+        lock (Gate)
+        {
+            if (Sockets.TryGetValue(fd, out var state))
+            {
+                nonBlocking = state.NonBlocking;
+                return true;
+            }
+        }
+
+        var found = NetExports.TryGetHostSocket(fd, out var socket);
+        nonBlocking = socket is { Blocking: false };
+        return found;
+    }
+
     internal static bool TryCloseSocketFd(int fd)
     {
         lock (Gate)
@@ -167,6 +210,11 @@ internal static class KernelSocketCompatExports
 
             socketRead = state.Stream.Read(socketBuffer, 0, requested);
         }
+        catch (IOException exception) when (IsWouldBlock(exception))
+        {
+            error = OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
+            return true;
+        }
         catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
         {
             return false;
@@ -204,6 +252,11 @@ internal static class KernelSocketCompatExports
             state.Stream.Write(payload, 0, payload.Length);
             state.Stream.Flush();
         }
+        catch (IOException exception) when (IsWouldBlock(exception))
+        {
+            error = OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
+            return true;
+        }
         catch (IOException)
         {
             return false;
@@ -218,6 +271,9 @@ internal static class KernelSocketCompatExports
         error = OrbisGen2Result.ORBIS_GEN2_OK;
         return true;
     }
+
+    private static bool IsWouldBlock(IOException exception) =>
+        exception.InnerException is SocketException { SocketErrorCode: SocketError.WouldBlock };
 
     internal static int PosixSetSocketOption(CpuContext ctx)
     {
@@ -797,6 +853,10 @@ internal static class KernelSocketCompatExports
             state.BoundPort = port;
             state.Bound = true;
             ApplySocketOptions(state);
+            if (state.NonBlocking)
+            {
+                client.Client.Blocking = false;
+            }
         }
 
         ctx[CpuRegister.Rax] = 0;
