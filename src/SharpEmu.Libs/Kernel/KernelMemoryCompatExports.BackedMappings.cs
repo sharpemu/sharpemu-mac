@@ -368,6 +368,20 @@ public static partial class KernelMemoryCompatExports
         return current == address + size;
     }
 
+    // Mappings that follow each other without a gap, as one range each.
+    private static List<(ulong Address, ulong Length)> MappedRuns(MappedRegion[] regions)
+    {
+        var runs = new List<(ulong Address, ulong Length)>();
+        foreach (var region in regions)
+        {
+            if (runs.Count != 0 && runs[^1].Address + runs[^1].Length == region.Address)
+                runs[^1] = (runs[^1].Address, runs[^1].Length + region.Length);
+            else
+                runs.Add((region.Address, region.Length));
+        }
+        return runs;
+    }
+
     private static void RemoveMappingLocked(ulong address, ulong size)
     {
         using var removalProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelMappingRemoval);
@@ -1087,11 +1101,20 @@ public static partial class KernelMemoryCompatExports
                     return MemoryInvalidArgument;
                 size = AlignUp(length + address - start, OrbisPageSize);
                 regions = GetMappingSlices(start, size);
-                if (!MappingsCoverRange(regions, start, size) || regions.Any(region => region.IsReserved) ||
-                    !KernelVirtualRangeAllocator.TryResolveAddressSpace(ctx.Memory, out var space) ||
-                    ((mode & GuestPageProtection.Execute) != 0 && !space.TryAllowExecute(start, size)) ||
-                    (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !space.TryProtect(start, size, mode)))
+                if (regions.Any(region => region.IsReserved) ||
+                    !KernelVirtualRangeAllocator.TryResolveAddressSpace(ctx.Memory, out var space))
                     return MemoryAccessDenied;
+                // Pages nobody mapped are skipped, as FreeBSD's vm_map_protect skips them.
+                var runs = MappedRuns(regions);
+                if ((mode & GuestPageProtection.Execute) != 0 && runs.Any(run => !space.TryAllowExecute(run.Address, run.Length)))
+                    return MemoryAccessDenied;
+                foreach (var run in runs)
+                {
+                    if (!GuestGpuMemoryHook.NoteProtected(run.Address, run.Length, mode) && !space.TryProtect(run.Address, run.Length, mode))
+                        return MemoryAccessDenied;
+                    _ = TryApplyMappedRegionProtectionLocked(run.Address, run.Length, protection, memoryType);
+                }
+                return 0;
             }
             else if (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !TryProtectHostRange(start, size, protection))
                 return unchecked((int)0x80020002);

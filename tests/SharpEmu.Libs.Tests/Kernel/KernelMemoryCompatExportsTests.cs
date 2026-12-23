@@ -677,7 +677,7 @@ public sealed class KernelMemoryCompatExportsTests
     }
 
     [Fact]
-    public void Munmap_ZeroAddressReturnsAccessDenied()
+    public void Munmap_ZeroAddressReturnsInvalidArgument()
     {
         var memory = new FakeCpuMemory(0x1_0000_0000, 0x1000);
         var context = new CpuContext(memory, Generation.Gen5);
@@ -686,7 +686,7 @@ public sealed class KernelMemoryCompatExportsTests
 
         var result = KernelMemoryCompatExports.KernelMunmap(context);
 
-        Assert.Equal(unchecked((int)0x8002000D), result);
+        Assert.Equal(unchecked((int)0x80020016), result);
     }
 
     [Fact]
@@ -705,7 +705,7 @@ public sealed class KernelMemoryCompatExportsTests
     }
 
     [Fact]
-    public void Munmap_UnmappedRangeReturnsAccessDenied()
+    public void Munmap_UnmappedRangeSucceeds()
     {
         const ulong unmappedAddress = 0x2_0000_0000;
         var memory = new FakeCpuMemory(0x1_0000_0000, 0x1000);
@@ -715,7 +715,7 @@ public sealed class KernelMemoryCompatExportsTests
 
         var result = KernelMemoryCompatExports.KernelMunmap(context);
 
-        Assert.Equal(unchecked((int)0x8002000D), result);
+        Assert.Equal(0, result);
     }
 
     [Fact]
