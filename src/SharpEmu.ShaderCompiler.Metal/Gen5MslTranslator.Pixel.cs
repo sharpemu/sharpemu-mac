@@ -1542,5 +1542,35 @@ public static partial class Gen5MslTranslator
             Input(14, PixelSystemInput(14));
             Input(15, PixelSystemInput(15));
         }
+
+        // The ObjPrimID write that adds the primitive index (Gen5MslPrimitiveId).
+        private bool WritesPrimitiveId => _stage == Gen5MslStage.Pixel &&
+            _pixelOutputBindings.Any(static binding => binding.ObjectId == Gen5PixelObjectId.ObjectIdAndPrimitiveId);
+
+        // The ObjPrimID write: VGT_OBJECT_ID (shader data) plus the primitive index when asked. No export feeds its
+        // output, and a fragment the program discards writes nothing, like any color output.
+        private void EmitObjectIdOutput(StringBuilder source)
+        {
+            foreach (var binding in _pixelOutputBindings)
+            {
+                if (binding.ObjectId == Gen5PixelObjectId.None)
+                {
+                    continue;
+                }
+
+                var value = ShaderDataDword(_request.Bindings.ObjectIdDword());
+                if (binding.ObjectId == Gen5PixelObjectId.ObjectIdAndPrimitiveId)
+                {
+                    value = $"{value} + {Gen5MslPrimitiveId.FragmentParameter}";
+                }
+
+                source.AppendLine($"    sharpemu_out.mrt{binding.GuestSlot} = " + binding.Kind switch
+                {
+                    Gen5PixelOutputKind.Uint => $"uint4({value}, 0u, 0u, 0u);",
+                    Gen5PixelOutputKind.Sint => $"int4(as_type<int>({value}), 0, 0, 0);",
+                    _ => $"float4(as_type<float>({value}), 0.0f, 0.0f, 0.0f);",
+                });
+            }
+        }
     }
 }

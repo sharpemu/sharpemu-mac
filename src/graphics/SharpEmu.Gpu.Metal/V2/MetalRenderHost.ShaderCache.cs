@@ -308,6 +308,7 @@ internal sealed partial class MetalRenderHost
             ReleaseSpecializedFunctions(module);
             ReleaseLibrary(module.Library);
             ReleaseRectangleForms(module);
+            ReleasePrimitiveIdForm(module);
 
             if (module.PointFunction != 0)
             {

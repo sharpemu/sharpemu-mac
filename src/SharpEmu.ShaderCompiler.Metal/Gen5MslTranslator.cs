@@ -96,9 +96,14 @@ public static partial class Gen5MslTranslator
     // EXP target MRTZ: depth, stencil, sample mask and MRT0 alpha per SPI_SHADER_Z_FORMAT.
     private const uint MrtzExportTarget = 8;
 
-    private static bool ValidatePixelOutputs(IReadOnlyList<Gen5PixelOutputBinding> outputs, out string error)
+    private static bool ValidatePixelOutputs(IReadOnlyList<Gen5PixelOutputBinding> outputs, BindingLayout layout, out string error)
     {
         error = string.Empty;
+        if (outputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None) != layout.UsesObjectId)
+        {
+            error = "the object id output and the layout's object id dword must come together";
+            return false;
+        }
         // Synthetic dual-source alpha (an alpha copy at index one) has no Metal emission: the
         // Metal path feeds dual-source blending from the program's own second export instead.
         if (outputs.Any(output => output.DualSourceAlpha))
@@ -1218,6 +1223,11 @@ public static partial class Gen5MslTranslator
                 source.AppendLine($"    device const uint* sharpemu_hull_vertices [[buffer({Gen5TessellationLaunch.HullVertexBufferIndex})]],");
             }
 
+            if (WritesPrimitiveId)
+            {
+                source.AppendLine($"    uint {Gen5MslPrimitiveId.FragmentParameter} [[primitive_id]],");
+            }
+
             CloseParameterList(source);
             source.AppendLine("{");
             if (_stage == Gen5MslStage.Compute && IsWave64)
@@ -1444,6 +1454,8 @@ public static partial class Gen5MslTranslator
                     // Lanes that never export MRTZ keep their whole coverage.
                     source.AppendLine("    sharpemu_out.sharpemu_coverage = 0xFFFFFFFFu;");
                 }
+
+                EmitObjectIdOutput(source);
             }
             else if (_stage == Gen5MslStage.Vertex)
             {

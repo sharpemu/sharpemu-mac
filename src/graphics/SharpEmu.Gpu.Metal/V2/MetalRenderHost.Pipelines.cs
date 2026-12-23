@@ -150,6 +150,11 @@ internal sealed partial class MetalRenderHost
         public UInt128 PointArchiveKey;
         public UInt128 PointSourceKey;
 
+        // Whether this pixel program reads the primitive index, and the form of this mesh program that writes it
+        // (Gen5MslPrimitiveId), both made the first time a mesh pipeline needs them.
+        public bool? ReadsPrimitiveId;
+        public PrimitiveIdForm? PrimitiveIdForm;
+
         // The pixel function with its colour outputs moved (ColorRemap -> library and function),
         // built the first time a subset join needs that remap of this program.
         public Dictionary<(uint Remap, bool LodStatistics), (nint Library, nint Function, UInt128 ArchiveKey)>? RemappedFunctions;
@@ -1154,7 +1159,8 @@ internal sealed partial class MetalRenderHost
             GraphicsDescription = description,
             LastUsedTicks = System.Diagnostics.Stopwatch.GetTimestamp(),
             DeclaresBufferWords = DeclaresBufferWords(vertexModule, pixelModule),
-            BufferWordVariants = BufferWordVariantsFor(description, vertexModule, pixelModule, mesh, rectangleList, MeshBufferWordVariants),
+            BufferWordVariants = BufferWordVariantsFor(description, vertexModule, pixelModule, mesh, rectangleList,
+                MeshBufferWordVariants && !UsesPrimitiveIdForm(mesh, pixelModule)),
         };
         _pipelineEntries[entry.Id] = entry;
         Interlocked.Increment(ref _residentPipelines);
@@ -1220,6 +1226,7 @@ internal sealed partial class MetalRenderHost
         vertexLayout = null;
         var pointForm = UsesPointForm(description, vertexModule, mesh, rectangleList);
         var rectangleForm = rectangleList ? RequireRectangleForm(vertexModule, RectangleFlatLocationsOf(pixelModule)) : null;
+        var primitiveIdForm = UsesPrimitiveIdForm(mesh, pixelModule) ? RequirePrimitiveIdForm(vertexModule, mesh!) : null;
         try
         {
             if (mesh is null)
@@ -1259,7 +1266,9 @@ internal sealed partial class MetalRenderHost
                 MetalNative.SendVoid(
                     descriptor,
                     MetalNative.Selector("setMeshFunction:"),
-                    bufferWords is { VertexFunction: not 0 } ? bufferWords.VertexFunction : vertexModule.Function);
+                    primitiveIdForm is not null ? primitiveIdForm.Function
+                    : bufferWords is { VertexFunction: not 0 } ? bufferWords.VertexFunction
+                    : vertexModule.Function);
                 MetalV2Native.SendVoidValue(
                     descriptor,
                     MetalNative.Selector("setMaxTotalThreadsPerMeshThreadgroup:"),
@@ -1406,6 +1415,7 @@ internal sealed partial class MetalRenderHost
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var archive = MetalBinaryArchive.For(_device);
             var vertexArchiveKey = rectangleForm is not null ? rectangleForm.ArchiveKey
+                : primitiveIdForm is not null ? primitiveIdForm.ArchiveKey
                 : pointForm ? vertexModule.PointArchiveKey
                 : vertexModule.ArchiveKey;
             // The same library makes two pipelines, with the counters and without, so the pair
@@ -2832,6 +2842,7 @@ internal sealed partial class MetalRenderHost
             }
 
             ReleaseRectangleForms(module);
+            ReleasePrimitiveIdForm(module);
 
             if (module.PointFunction != 0)
             {

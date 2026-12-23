@@ -51,11 +51,11 @@ public static partial class Gen5MslTranslator
     private const uint MeshLdsDwordFloor = 512;
     private const uint MeshLdsDwordCeiling = 4096;
 
-    private const string MeshVertexStructName = "Gen5MeshVertex";
-    private const string MeshPrimitiveStructName = "Gen5MeshPrimitive";
+    internal const string MeshVertexStructName = "Gen5MeshVertex";
+    internal const string MeshPrimitiveStructName = "Gen5MeshPrimitive";
     private const string MeshDrawInfoStructName = "Gen5MeshDrawInfo";
-    private const string MeshOutputTypeName = "Gen5MeshOutput";
-    private const string MeshOutputName = "sharpemu_mesh";
+    internal const string MeshOutputTypeName = "Gen5MeshOutput";
+    internal const string MeshOutputName = "sharpemu_mesh";
     private const string MeshDrawInfoName = "sharpemu_draw";
     private const string MeshIndexBufferName = "sharpemu_indices";
     private const string MeshletBufferName = "sharpemu_meshlets";

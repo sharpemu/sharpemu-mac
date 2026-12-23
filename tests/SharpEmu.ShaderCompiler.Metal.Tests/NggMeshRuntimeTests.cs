@@ -1214,7 +1214,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
 
     // The stage argument buffer; the synthetic programs touch no resources, so zeros are
     // enough — only its size has to match the layout.
-    private static byte[] BuildArgumentBuffer(Gen5MslShader shader) =>
+    internal static byte[] BuildArgumentBuffer(Gen5MslShader shader) =>
         new byte[Math.Max(shader.ArgumentLayout?.ByteSize ?? 0, 8)];
 
     // Gen5MeshDrawInfo, in field order.

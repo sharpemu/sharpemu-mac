@@ -3368,6 +3368,7 @@ internal sealed partial class MetalRenderHost :
             $"{TakeHeapReport()} " +
             // Pipelines specialized for a draw's buffer words, and the draws on them (FormatBufferWordCounters).
             $"buffer_words=[{FormatBufferWordCounters()}] " +
+            $"geometry_primitive_id_pipelines={GeometryPrimitiveIdPipelines} " +
             $"buffer_words_compute=[{FormatBufferWordComputeCounters()}] " +
             $"pipeline_waits_blocking={Interlocked.Exchange(ref _pipelineWaitsBlocking, 0)} " +
             $"async_compiles_inflight={PipelinesCompiling} " +

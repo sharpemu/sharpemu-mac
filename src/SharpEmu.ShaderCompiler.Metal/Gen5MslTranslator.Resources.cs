@@ -86,7 +86,7 @@ public static partial class Gen5MslTranslator
             return false;
         }
 
-        if (request.Stage == ShaderStage.Pixel && !ValidatePixelOutputs(request.PixelOutputs, out error))
+        if (request.Stage == ShaderStage.Pixel && !ValidatePixelOutputs(request.PixelOutputs, request.Bindings, out error))
         {
             return false;
         }
