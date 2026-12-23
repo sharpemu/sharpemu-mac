@@ -417,6 +417,20 @@ internal static class MetalV2Formats
         return Narrow(format, size, usedComponents);
     }
 
+    /// <summary>The components of a vertex format whose fetch gives the program the stored floats, and their size
+    /// (four bytes, or two for a half); no components for any other format.</summary>
+    public static (uint Components, uint ComponentBytes) FloatVertexFormat(uint format) => format switch
+    {
+        77 or 113 => (4u, 4u),
+        74 => (3u, 4u),
+        64 => (2u, 4u),
+        22 => (1u, 4u),
+        71 => (4u, 2u),
+        29 or 121 => (2u, 2u),
+        13 => (1u, 2u),
+        _ => (0u, 0u),
+    };
+
     // Fewer components than the format holds select the matching narrower format.
     private static MtlVertexFormat Narrow(MtlVertexFormat format, uint size, uint usedComponents)
     {

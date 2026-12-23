@@ -47,17 +47,20 @@ internal static class MetalPassLoads
     /// <summary>
     /// The colour attachments every fragment of a pipeline writes whole: its pixel program
     /// cannot discard and returns a value for the attachment, blending is off and the write
-    /// mask has every channel the attachment's format stores, at one sample per pixel.
+    /// mask has every channel the attachment's format stores, at one sample per pixel. With
+    /// <paramref name="coverageFromProgram"/> the program's outputs decide the coverage too (a
+    /// sample mask, alpha to coverage) and may leave even the one sample out.
     /// </summary>
     public static uint OverwriteMask(
         bool cannotDiscard,
+        bool coverageFromProgram,
         uint colorOutputMask,
         uint samples,
         ReadOnlySpan<bool> blends,
         ReadOnlySpan<nint> writeMasks,
         ReadOnlySpan<nint> channels)
     {
-        if (!cannotDiscard || samples > 1)
+        if (!cannotDiscard || coverageFromProgram || samples > 1)
         {
             return 0;
         }
@@ -103,14 +106,24 @@ internal static class MetalPassLoads
         return CoversRectangle(in draw, width, height);
     }
 
-    /// <summary>Whether the draw's primitives together cover the window rectangle
-    /// [0, width] x [0, height].</summary>
+    /// <summary>Whether the draw's primitives together cover every pixel of the window
+    /// rectangle [0, width] x [0, height].</summary>
     public static bool CoversRectangle(in Draw draw, uint width, uint height)
     {
         var positions = draw.Positions;
         if (positions is null || draw.VertexCount == 0 ||
             (ulong)draw.FirstVertex + draw.VertexCount > Gen5MslShader.ConstantPositionVertexCount ||
             positions.Length < Gen5MslShader.ConstantPositionVertexCount * 4)
+        {
+            return false;
+        }
+
+        // Nothing is drawn outside the viewport, however far the vertices reach.
+        var viewport = draw.Viewport;
+        if (Math.Min(viewport.OriginX, viewport.OriginX + viewport.Width) > EdgeSlack ||
+            Math.Min(viewport.OriginY, viewport.OriginY + viewport.Height) > EdgeSlack ||
+            !(Math.Max(viewport.OriginX, viewport.OriginX + viewport.Width) >= width - EdgeSlack) ||
+            !(Math.Max(viewport.OriginY, viewport.OriginY + viewport.Height) >= height - EdgeSlack))
         {
             return false;
         }
@@ -302,9 +315,17 @@ internal static class MetalPassLoads
         var maxX = Math.Max(a.X, Math.Max(b.X, c.X));
         var minY = Math.Min(a.Y, Math.Min(b.Y, c.Y));
         var maxY = Math.Max(a.Y, Math.Max(b.Y, c.Y));
-        return minX <= 0 && minY <= 0 && maxX >= width && maxY >= height;
+        return minX <= EdgeSlack && minY <= EdgeSlack && maxX >= width - EdgeSlack && maxY >= height - EdgeSlack;
     }
 
+    // A fragment is made where a pixel's centre is covered, half a pixel inside the target's edge. A
+    // corner a target size and its rounded reciprocal put a hair short of the edge covers the same
+    // pixels; a quarter of a pixel leaves the rasteriser's own grid (1/256) no say.
+    private const double EdgeSlack = 0.25;
+
     private static (double X, double Y)[] Corners(uint width, uint height) =>
-        [(0, 0), (width, 0), (0, height), (width, height)];
+    [
+        (EdgeSlack, EdgeSlack), (width - EdgeSlack, EdgeSlack),
+        (EdgeSlack, height - EdgeSlack), (width - EdgeSlack, height - EdgeSlack),
+    ];
 }

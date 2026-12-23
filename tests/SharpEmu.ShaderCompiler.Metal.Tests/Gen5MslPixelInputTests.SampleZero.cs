@@ -3,6 +3,7 @@
 
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace SharpEmu.ShaderCompiler.Metal.Tests;
@@ -205,7 +206,12 @@ public sealed partial class Gen5MslPixelInputTests
                 .. ExportAndEnd(5, 6, 6, 6)], PerspSample | LinearSample, cntl: [0]),
             _ => Compile([.. ExportAndEnd(2, 3, 2, 3)], PerspCenter | PosX | PosY, cntl: [0], supportsPerVertex: false),
         };
-        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(shader.Source)));
+        // These programs never write EXEC, so their exports are now known to be made with the mask the fragment began
+        // with (Gen5MslTranslator.EntryExec.cs). That line is put back: nothing else may differ.
+        var assignment = new Regex("(?<!bool )pixel_valid_mask_active = true;");
+        Assert.Single(assignment.Matches(shader.Source));
+        var source = assignment.Replace(shader.Source, "pixel_valid_mask_active = exec;");
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source)));
         output.WriteLine($"{program}: {digest}");
         Assert.Equal(expectedDigest, digest);
     }

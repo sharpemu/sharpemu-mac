@@ -33,6 +33,13 @@ internal sealed partial class MetalImageCache
         }
 
         using var held = _lock.Hold();
+        // As in TryClearImageFromBuffer: a mask is read back from its bytes.
+        if (IsCmaskLocked(address, size))
+        {
+            fallback = "cmask";
+            return false;
+        }
+
         var exact = new ImageQueryResults();
         if (FindKernelTargetsLocked(address, size, ref exact) is { } missing)
         {
@@ -146,6 +153,12 @@ internal sealed partial class MetalImageCache
         }
 
         using var held = _lock.Hold();
+        if (IsCmaskLocked(destination, size))
+        {
+            fallback = "cmask";
+            return false;
+        }
+
         var destinations = new ImageQueryResults();
         if (FindKernelTargetsLocked(destination, size, ref destinations) is { } missing)
         {

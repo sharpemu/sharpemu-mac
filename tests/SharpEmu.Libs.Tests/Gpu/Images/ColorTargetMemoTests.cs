@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Xunit;
@@ -68,11 +69,12 @@ public sealed class ColorTargetMemoTests
     [Fact]
     public void NativeMetadataModeIsPartOfTheMemoKey()
     {
-        var previous = ImageRequestBuilders.NativeColorClearMetadata;
+        var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
         var words = RegisterWords.Color(0x32000000, 64, 64, GuestTileMode.RenderTarget);
         words = words with { Info = words.Info | (1u << 13), CmaskAddress = 0x34000000, ClearWord0 = 0xff000000 };
         try
         {
+            ImageRequestBuilders.CmaskClearMetadata = false;
             ImageRequestBuilders.NativeColorClearMetadata = true;
             var enabled = ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value;
             Assert.True(enabled.Request.Description.Metadata.NativeColorClear);
@@ -85,7 +87,98 @@ public sealed class ColorTargetMemoTests
         }
         finally
         {
-            ImageRequestBuilders.NativeColorClearMetadata = previous;
+            (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata) = previous;
+        }
+    }
+
+    // The Metal backend: its own DCC tracking, and the CMASK description alone.
+    [Fact]
+    public void CmaskMetadataAloneDescribesTheTileMaskAndIsPartOfTheMemoKey()
+    {
+        var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
+        var words = RegisterWords.Color(0x36000000, 64, 64, GuestTileMode.RenderTarget);
+        words = words with { Info = words.Info | (1u << 13), CmaskAddress = 0x37000000, ClearWord0 = 0xff000000 };
+        try
+        {
+            ImageRequestBuilders.NativeColorClearMetadata = false;
+            ImageRequestBuilders.CmaskClearMetadata = false;
+            Assert.Equal(MetadataKind.None, Metadata(words).Kind);
+
+            ImageRequestBuilders.CmaskClearMetadata = true;
+            var described = Metadata(words);
+            Assert.Equal(MetadataKind.Cmask, described.Kind);
+            Assert.True(described.NativeColorClear);
+            Assert.Equal(new GuestSpan(0x37000000, 0x1000), described.Range);
+            Assert.Equal(1f, described.PackedColorClear.Float32_3);
+
+            // A target the colour block does not fast-clear, and one that has DCC keys, name no tile mask.
+            Assert.Equal(MetadataKind.None, Metadata(words with { Info = words.Info & ~(1u << 13) }).Kind);
+            Assert.NotEqual(MetadataKind.Cmask, Metadata(words with { Info = words.Info | (1u << 28), DccAddress = 0x38000000 }).Kind);
+        }
+        finally
+        {
+            (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata) = previous;
+        }
+
+        static MetadataDescription Metadata(in ColorTargetWords words) =>
+            ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description.Metadata;
+    }
+
+    // Zero is zero in every format; another clear word needs a format it can be decoded for, and a texel of more than four
+    // bytes has a second word.
+    [Theory]
+    [InlineData(1u, 0u, 0u, true)] // COLOR_8 UNORM
+    [InlineData(2u, 7u, 0u, true)] // COLOR_16 FLOAT
+    [InlineData(2u, 7u, 0x3C00u, false)]
+    [InlineData(12u, 7u, 0u, false)] // COLOR_16_16_16_16 FLOAT
+    [InlineData(10u, 0u, 0x01020304u, true)] // COLOR_8_8_8_8 UNORM
+    public void AFastClearIsDescribedWhenItsColourIsKnown(uint format, uint numberType, uint clearWord, bool described)
+    {
+        var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
+        var words = RegisterWords.Color(0x3A000000 + (format << 16), 64, 64, GuestTileMode.RenderTarget);
+        words = words with
+        {
+            Info = (words.Info & ~((0x1Fu << 2) | (7u << 8))) | (format << 2) | (numberType << 8) | (1u << 13),
+            CmaskAddress = 0x3B000000,
+            ClearWord0 = clearWord,
+        };
+        try
+        {
+            ImageRequestBuilders.NativeColorClearMetadata = false;
+            ImageRequestBuilders.CmaskClearMetadata = true;
+            var metadata = ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description.Metadata;
+            Assert.Equal(described ? MetadataKind.Cmask : MetadataKind.None, metadata.Kind);
+            Assert.Equal(described, metadata.PackedColorClearSupported);
+        }
+        finally
+        {
+            (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata) = previous;
+        }
+    }
+
+    // Every fast clear that is not described is reported, with what stands in its way.
+    [Theory]
+    [InlineData("multisampled", GuestTileMode.RenderTarget, 0u, 2u, 0u)]
+    [InlineData("layout", GuestTileMode.RenderTarget, 1u, 0u, 0u)]
+    [InlineData("layout", GuestTileMode.Linear, 0u, 0u, 0u)]
+    [InlineData("valid range", GuestTileMode.RenderTarget, 0u, 0u, 0x100u)]
+    public void AFastClearThatIsNotDescribedIsReported(string reason, GuestTileMode tile, uint maxMip, uint samplesLog2, uint maskOffset)
+    {
+        var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
+        var words = RegisterWords.Color(
+            0x3C000000, 64, 64, tile, maxMip, samplesLog2: samplesLog2, fragmentsLog2: samplesLog2, type: ChannelType.SNorm);
+        words = words with { Info = words.Info | (1u << 13), CmaskAddress = 0x3D000000 + maskOffset };
+        try
+        {
+            ImageRequestBuilders.NativeColorClearMetadata = false;
+            ImageRequestBuilders.CmaskClearMetadata = true;
+            var description = ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description;
+            Assert.Equal(MetadataKind.None, description.Metadata.Kind);
+            Assert.Contains(ImageRequestBuilders.IgnoredCmaskClears(description.PixelFormat), said => said.Contains(reason));
+        }
+        finally
+        {
+            (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata) = previous;
         }
     }
 

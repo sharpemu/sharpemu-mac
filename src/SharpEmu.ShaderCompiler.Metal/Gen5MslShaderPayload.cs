@@ -22,7 +22,7 @@ public static class Gen5MslShaderPayload
 {
     /// <summary>The layout version; part of the translation cache's stamp.</summary>
     /// <remarks>Version 2: argument layouts may hold the linked-call field kinds (call records, call marks, call faults).</remarks>
-    public const int FormatVersion = 2;
+    public const int FormatVersion = 3;
 
     // "MSLC", little-endian.
     private const uint Magic = 0x434C534D;
@@ -71,6 +71,7 @@ public static class Gen5MslShaderPayload
                 foreach (var position in positions) writer.Write(BitConverter.SingleToUInt32Bits(position));
             }
 
+            WriteFetchedPosition(writer, shader.FetchedPosition);
             writer.Write(shader.CannotDiscard);
             writer.Write(shader.ColorOutputMask);
             writer.Write(shader.PersistentThreads);
@@ -139,6 +140,7 @@ public static class Gen5MslShaderPayload
                 }
             }
 
+            var fetchedPosition = ReadFetchedPosition(reader);
             var cannotDiscard = reader.ReadBoolean();
             var colorOutputMask = reader.ReadUInt32();
             var persistentThreads = reader.ReadBoolean();
@@ -157,6 +159,7 @@ public static class Gen5MslShaderPayload
                 UsesMipStatisticsConstant = usesMipStatisticsConstant,
                 BufferWordConstants = bufferWordConstants,
                 ConstantPositions = constantPositions,
+                FetchedPosition = fetchedPosition,
                 CannotDiscard = cannotDiscard,
                 ColorOutputMask = colorOutputMask,
                 PersistentThreads = persistentThreads,
@@ -304,6 +307,111 @@ public static class Gen5MslShaderPayload
                 OutputClockwise: reader.ReadBoolean(),
                 MaxFactor: reader.ReadUInt32(),
                 Quad: reader.ReadBoolean());
+
+    private static void WriteFetchedPosition(BinaryWriter writer, Gen5MslVertexPosition? position)
+    {
+        writer.Write(position is not null);
+        if (position is null)
+        {
+            return;
+        }
+
+        writer.Write(position.Nodes.Count);
+        foreach (var node in position.Nodes)
+        {
+            writer.Write((byte)node.Operation);
+            writer.Write(node.A);
+            writer.Write(node.B);
+            writer.Write(node.C);
+        }
+
+        writer.Write(position.X);
+        writer.Write(position.Y);
+        writer.Write(position.Z);
+        writer.Write(position.W);
+        WriteClipSpace(writer, position.Clip);
+    }
+
+    private static Gen5MslVertexPosition? ReadFetchedPosition(BinaryReader reader)
+    {
+        if (!reader.ReadBoolean())
+        {
+            return null;
+        }
+
+        var nodes = new Gen5MslVertexPosition.Node[Count(reader)];
+        for (var index = 0; index < nodes.Length; index++)
+        {
+            nodes[index] = new Gen5MslVertexPosition.Node(
+                Defined((Gen5MslVertexPosition.Operation)reader.ReadByte()),
+                reader.ReadUInt32(),
+                reader.ReadUInt32(),
+                reader.ReadUInt32());
+        }
+
+        var position = new Gen5MslVertexPosition(
+            nodes, reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32(), ReadClipSpace(reader));
+        return position.IsWellFormed() ? position : throw new InvalidDataException("a vertex position names a missing value");
+    }
+
+    private static void WriteClipSpace(BinaryWriter writer, ShaderClipSpaceTransform clip)
+    {
+        writer.Write(clip.Enabled);
+        writer.Write(clip.ScaleX);
+        writer.Write(clip.ScaleY);
+        writer.Write(clip.OffsetX);
+        writer.Write(clip.OffsetY);
+        writer.Write(clip.HalfExtentX);
+        writer.Write(clip.HalfExtentY);
+        writer.Write(clip.DepthNegativeOneToOne);
+        writer.Write(clip.PositionYDown);
+        writer.Write(clip.PositionXMirror);
+        writer.Write((byte)clip.DepthPlanes);
+        writer.Write(clip.UserClipPlanes?.Length ?? -1);
+        foreach (var plane in clip.UserClipPlanes ?? []) writer.Write(plane);
+        writer.Write(clip.UserClipPlanesCullOnly);
+        writer.Write(clip.XyPreDivided);
+        writer.Write(clip.ZPreDivided);
+        writer.Write(clip.WReciprocal);
+        writer.Write(clip.DepthRemap);
+        writer.Write(clip.DepthScale);
+        writer.Write(clip.DepthOffset);
+    }
+
+    private static ShaderClipSpaceTransform ReadClipSpace(BinaryReader reader)
+    {
+        var clip = new ShaderClipSpaceTransform(
+            reader.ReadBoolean(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(),
+            reader.ReadSingle(), reader.ReadSingle())
+        {
+            DepthNegativeOneToOne = reader.ReadBoolean(),
+            PositionYDown = reader.ReadBoolean(),
+            PositionXMirror = reader.ReadBoolean(),
+            // A set of planes, so not a defined value of its own.
+            DepthPlanes = (ShaderDepthPlanes)reader.ReadByte(),
+        };
+        var planeCount = reader.ReadInt32();
+        float[]? planes = null;
+        if (planeCount != -1)
+        {
+            planes = new float[planeCount is >= 0 and <= MaxListCount
+                ? planeCount
+                : throw new InvalidDataException($"count {planeCount} out of range")];
+            for (var index = 0; index < planes.Length; index++) planes[index] = reader.ReadSingle();
+        }
+
+        return clip with
+        {
+            UserClipPlanes = planes,
+            UserClipPlanesCullOnly = reader.ReadBoolean(),
+            XyPreDivided = reader.ReadBoolean(),
+            ZPreDivided = reader.ReadBoolean(),
+            WReciprocal = reader.ReadBoolean(),
+            DepthRemap = reader.ReadBoolean(),
+            DepthScale = reader.ReadSingle(),
+            DepthOffset = reader.ReadSingle(),
+        };
+    }
 
     private static int Count(BinaryReader reader)
     {

@@ -60,8 +60,7 @@ internal static class MetalKernelFill
     /// The clear colour that stores exactly these texel bytes in a colour image of this
     /// format. A clear goes through floating-point clear values, so only values that
     /// survive that are taken: zero in any format, and otherwise normal (or zero)
-    /// floats and unsigned-normalized values. Integer formats take zero only, since the
-    /// clear path carries no integer values.
+    /// floats and unsigned-normalized values. Integer formats take zero only.
     /// </summary>
     public static bool TryDecodeTexel(GpuFormat format, ReadOnlySpan<byte> texel, out GpuClearColor color)
     {

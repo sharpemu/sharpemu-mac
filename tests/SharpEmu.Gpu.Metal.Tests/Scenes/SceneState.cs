@@ -87,7 +87,10 @@ internal static class Cx
     public const uint CbColor0View = 0x31B;
     public const uint CbColor0Info = 0x31C;
     public const uint CbColor0Attrib = 0x31D;
+    public const uint CbColor0Cmask = 0x31F;
+    public const uint CbColor0ClearWord0 = 0x323;
     public const uint CbColor0BaseExt = 0x390;
+    public const uint CbColor0CmaskBaseExt = 0x398;
     public const uint CbColor0Attrib2 = 0x3B0;
     public const uint CbColor0Attrib3 = 0x3B8;
     public const uint CbColorSlotStride = 15;

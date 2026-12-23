@@ -111,6 +111,11 @@ internal sealed partial class MetalRenderHost
         var encoder = EncodeStagedLabelReads(EnsureComputeEncoder());
         var entry = _pendingComputePipeline ??
             throw Fatal("A thread-unit indirect dispatch has no bound Metal compute pipeline state.");
+        if (MetalImageCache.TransferTraceActive)
+        {
+            MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} threads=indirect");
+        }
+
         var limits = _threadLimitsTarget;
         _threadLimitsTarget = default;
 

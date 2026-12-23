@@ -237,6 +237,13 @@ public static class LiveSwitches
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 
+    // The corners of a full-screen draw whose program fetches them are read before its pass, so that the pass need not
+    // load a target the draw overwrites (MetalRenderHost.UpcomingPositions.cs).
+    public static readonly LiveSwitch FetchedPositions = Add(Flag("SHARPEMU_METAL_V2_FETCHED_POSITIONS"));
+
+    // A colour target whose tile mask is zero takes its clear colour (MetalImageCache.CmaskClears.cs).
+    public static readonly LiveSwitch CmaskClears = Add(Flag("SHARPEMU_METAL_V2_CMASK_CLEARS"));
+
     // A compute shader that stores one depth in every texel of a depth texture's colour twin is a clear of the depth
     // texture (MetalImageCache.ImageFills).
     public static readonly LiveSwitch ImageFills = Add(Flag("SHARPEMU_METAL_V2_IMAGE_FILLS"));

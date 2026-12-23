@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -49,10 +50,16 @@ public static partial class ImageRequestBuilders
     /// <summary>
     /// Whether colour targets and textures carry the native colour-clear metadata: the
     /// DCC flags of a native clear and a CMASK description for a fast-cleared target.
-    /// Process-wide. The Metal backend turns it off: it implements neither and keeps its
-    /// own DCC clear tracking (see MetalGpuBackend.ConfigureSharedGpuCode).
+    /// Process-wide. The Metal backend turns it off: it keeps its own DCC clear tracking
+    /// (see MetalGpuBackend.ConfigureSharedGpuCode) and asks for the CMASK half alone.
     /// </summary>
     public static bool NativeColorClearMetadata { get; set; } = true;
+
+    /// <summary>
+    /// Whether fast-cleared colour targets carry their CMASK description when
+    /// <see cref="NativeColorClearMetadata"/> is off. Process-wide.
+    /// </summary>
+    public static bool CmaskClearMetadata { get; set; }
 
     public static uint SampleCount(uint encodedLog2) => encodedLog2 <= 3 ? 1u << (int)encodedLog2 : 0;
 
@@ -99,6 +106,7 @@ public static partial class ImageRequestBuilders
         public bool Enabled;
         public uint DrawLayerOffset;
         public bool NativeClearMetadata;
+        public bool CmaskMetadata;
         public uint NormalizedDepth;
         public ColorTargetResolution? Result;
     }
@@ -130,6 +138,7 @@ public static partial class ImageRequestBuilders
         // attachments often share the address hash, so retain four requests in each bucket.
         var enabled = words.BaseAddress != 0 && (ignoreTargetMask || (targetMask & 0xF) != 0);
         var nativeClearMetadata = NativeColorClearMetadata;
+        var cmaskMetadata = nativeClearMetadata || CmaskClearMetadata;
         var memos = _colorTargetMemos ??= new ColorTargetMemo[TargetMemoCount * TargetMemoWays];
         var bucket = TargetMemoSlot(words.BaseAddress);
         var start = bucket * TargetMemoWays;
@@ -137,7 +146,7 @@ public static partial class ImageRequestBuilders
         {
             ref var held = ref memos[start + way];
             if (held.Valid && held.Enabled == enabled && held.DrawLayerOffset == drawLayerOffset &&
-                held.NativeClearMetadata == nativeClearMetadata && held.Words.Equals(words))
+                held.NativeClearMetadata == nativeClearMetadata && held.CmaskMetadata == cmaskMetadata && held.Words.Equals(words))
             {
                 if (held.NormalizedDepth != 0) ReportNormalizedSliceRange(held.NormalizedDepth);
                 return held.Result;
@@ -155,6 +164,7 @@ public static partial class ImageRequestBuilders
             Enabled = enabled,
             DrawLayerOffset = drawLayerOffset,
             NativeClearMetadata = nativeClearMetadata,
+            CmaskMetadata = cmaskMetadata,
             NormalizedDepth = normalizedDepth,
             Result = result,
         };
@@ -168,6 +178,23 @@ public static partial class ImageRequestBuilders
         {
             Console.Error.WriteLine(
                 $"[LOADER][INFO] normalized an exclusive 3D color-target slice range to depth={depth} count={normalized}");
+        }
+    }
+
+    private static readonly ConcurrentDictionary<(GpuFormat Format, string Reason), bool> _ignoredCmaskClears = new();
+
+    /// <summary>Why fast clears of targets in this format were ignored so far.</summary>
+    internal static string[] IgnoredCmaskClears(GpuFormat format) =>
+        [.. _ignoredCmaskClears.Keys.Where(ignored => ignored.Format == format).Select(ignored => ignored.Reason)];
+
+    private static void ReportIgnoredCmaskClear(GpuFormat format, string reason, in ColorTargetWords words)
+    {
+        if (_ignoredCmaskClears.TryAdd((format, reason), true))
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] a colour target's fast clear through its CMASK is ignored, {reason}: format={format} " +
+                $"clear0=0x{words.ClearWord0:X8} cmask=0x{words.CmaskAddress:X16} address=0x{words.BaseAddress:X16} " +
+                $"info=0x{words.Info:X8} attrib=0x{words.Attrib:X8} attrib3=0x{words.Attrib3:X8}");
         }
     }
 
@@ -505,16 +532,30 @@ public static partial class ImageRequestBuilders
                 request = new ImageRequest(description, viewDescription, ImageRole.ColorTarget);
             }
         }
-        // DCC takes precedence. CMASK register clears apply only to single-sample color targets.
-        if (NativeColorClearMetadata && !words.DccEnabled && words.FastClear && words.CmaskAddress != 0 &&
-            !words.FmaskCompression && !words.WriteVrsRateHintToCmask &&
-            !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget &&
-            PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear))
+        // DCC takes precedence. CMASK register clears apply only to single-sample color targets; a target that may be fast
+        // cleared and is not described says so.
+        if ((NativeColorClearMetadata || CmaskClearMetadata) && !words.DccEnabled && words.FastClear && words.CmaskAddress != 0)
         {
             var sliceSize = NativeColorClear.CmaskSliceSize(width, height);
             var metadataSize = sliceSize * description.TransferLayers;
-            if (sliceSize != 0 && (words.CmaskAddress & 4095) == 0 &&
-                metadataSize <= ulong.MaxValue - words.CmaskAddress)
+            var refused =
+                words.FmaskCompression || samples != 1 ? "it is multisampled" :
+                words.WriteVrsRateHintToCmask ? "its CMASK holds shading rates" :
+                is1D || levels != 1 || tileMode != GuestTileMode.RenderTarget ? "the layout of its CMASK is not known" :
+                sliceSize == 0 || (words.CmaskAddress & 4095) != 0 || metadataSize > ulong.MaxValue - words.CmaskAddress
+                    ? "its CMASK is not a valid range" : null;
+            // Zero is every format's zero colour; the second clear word, which a larger texel needs, is not carried here.
+            if (!PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear) &&
+                (bytesPerElement > sizeof(uint) || words.ClearWord0 != 0))
+            {
+                refused ??= "its clear colour is not decoded";
+            }
+
+            if (refused is not null)
+            {
+                ReportIgnoredCmaskClear(targetFormat.HostFormat, refused, in words);
+            }
+            else
             {
                 description.Metadata.Kind = MetadataKind.Cmask;
                 description.Metadata.Range = new GuestSpan(words.CmaskAddress, metadataSize);

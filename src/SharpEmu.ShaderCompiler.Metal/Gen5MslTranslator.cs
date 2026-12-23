@@ -874,6 +874,9 @@ public static partial class Gen5MslTranslator
                     ConstantPositions = _stage == Gen5MslStage.Vertex && !DebugVertexPosition && _request.Tessellation is null
                         ? EvaluateConstantPositions(_request.Program.Instructions, _request.ClipSpace)
                         : null,
+                    FetchedPosition = _stage == Gen5MslStage.Vertex && !DebugVertexPosition && _request.Tessellation is null
+                        ? DescribeFetchedPosition()
+                        : null,
                     CannotDiscard = _stage == Gen5MslStage.Pixel && _usesPixelValidMask && !_validMaskFromExec,
                     ColorOutputMask = _stage == Gen5MslStage.Pixel ? ColorOutputLocations(_pixelOutputBindings) : 0,
                     PersistentThreads = IsPersistentThreadsKernel(),

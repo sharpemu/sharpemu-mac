@@ -63,6 +63,10 @@ internal sealed partial class MetalRenderHost
         // (MetalPassLoads): the clip positions the vertex program makes from the vertex
         // index alone, and the colour attachments every fragment overwrites whole.
         public float[]? ConstantPositions;
+
+        // How the vertex program makes its clip position out of fetched attributes and constants,
+        // for a program that has no positions of its own (MetalRenderHost.UpcomingPositions.cs).
+        public Gen5MslVertexPosition? FetchedPosition;
         public uint OverwriteMask;
 
         // The shader hashes behind this pipeline, formatted once for the per-draw GPU
@@ -1142,6 +1146,7 @@ internal sealed partial class MetalRenderHost
             RectangleVertexStrides = rectangleList ? RectangleVertexStrides(description.VertexInput) : null,
             WritesViewportIndex = vertexModule.Shader.WritesViewportIndex,
             ConstantPositions = mesh is null ? vertexModule.Shader.ConstantPositions : null,
+            FetchedPosition = mesh is null ? vertexModule.Shader.FetchedPosition : null,
             OverwriteMask = OverwriteMaskOf(description, pixelModule),
             Profile = ProfileLabelFor(vertexModule, pixelModule, mesh),
             VertexHash = vertexModule.Hash,
@@ -1163,7 +1168,8 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>The colour attachments every fragment of the pipeline writes whole: the
     /// pixel program returns a value for it and cannot discard, blending is off (as the
-    /// pipeline state below decides it) and the write mask has every channel. One sample.</summary>
+    /// pipeline state below decides it), the write mask has every channel, and neither a sample
+    /// mask the program exports nor its alpha decides the coverage. One sample.</summary>
     private static uint OverwriteMaskOf(GraphicsPipelineDescription description, MetalShaderModule? pixelModule)
     {
         var parameters = description.StaticParameters;
@@ -1182,6 +1188,7 @@ internal sealed partial class MetalRenderHost
 
         return MetalPassLoads.OverwriteMask(
             pixelModule is not null && pixelModule.Shader.CannotDiscard,
+            description.PixelInfo is { SampleMaskExportEnable: true } || parameters.AlphaToCoverageEnable,
             pixelModule?.Shader.ColorOutputMask ?? 0,
             parameters.Samples,
             blends,

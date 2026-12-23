@@ -32,6 +32,8 @@ public static class MetalGpuBackend
     internal static void ConfigureSharedGpuCode()
     {
         SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.NativeColorClearMetadata = false;
+        // A target without DCC that is cleared through its tile mask (MetalImageCache.CmaskClears.cs).
+        SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.CmaskClearMetadata = true;
         // The image cache takes textures described from their first resident level (MetalImageCache.ResidentLevels.cs).
         // This is the process that runs the request builders and the cache alike: the guest process with one process,
         // the GPU host with two (GpuHostMain.ComposeMetal), which reads the same environment.

@@ -85,6 +85,10 @@ internal interface IMetalImageCacheOwner
     // are not settled yet.
     bool HasPendingGpuWrite(ulong address, ulong size);
 
+    // The same for stores that named the range: neither a shader that may write anywhere (MetalGpuWriteRanges.NoteUnbounded)
+    // nor an image whose contents have yet to be written back.
+    bool HasPendingNamedGpuWrite(ulong address, ulong size) => HasPendingGpuWrite(address, size);
+
     // A transfer begun now would end an open render pass (MetalRenderHost.UploadPrelude.cs).
     bool UploadWouldEndRenderPass => false;
 
@@ -134,7 +138,7 @@ internal interface IMetalImageCacheOwner
         return any;
     }
 
-    // Fills a guest byte range with a repeating dword on the GPU.
+    // Fills a guest byte range that is metadata with a repeating dword, in the order of recorded work.
     void FillGuestRange(ulong address, ulong size, uint value);
 
     // Recorded work stores into this guest range, so a later read of these bytes
@@ -171,6 +175,7 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // The colour's components are integers where the texture's pixel format is one.
     void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color);
 
     void ClearTextureDepthStencil(
@@ -331,12 +336,19 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         long imageWriteSequence;
         // The scanned slices' write order (AdoptDccMetadataLocked); a request with more slices brings its own array.
         Span<long> layerWrites = stackalloc long[DccLayerWriteStackSlices];
+        var hasCmask = TakeCmask(ref request, out var cmask);
         // One hold for the lookup and the DCC metadata the request brings: a texture
         // binding takes the lock once, and only a DCC slice scan takes it again.
         using (var held = _lock.Hold())
         {
             result = LookUpImageLocked(ref request, exactFormat);
             scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence, ref layerWrites);
+        }
+
+        if (hasCmask)
+        {
+            request.Description.Metadata = cmask;
+            MaterializeCmaskClear(result, in request, in cmask, metadataBaseLayer);
         }
 
         if (scanDcc)
@@ -2597,6 +2609,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             using var rearmHeld = _lock.Hold();
             ReArmMaterializedDccLocked(address, size);
             NoteRecordedDccStoreLocked(address, size);
+        }
+
+        if (OverlapsCmask(address, size))
+        {
+            // Its target may be drawn to again without a lookup (RenderRecorder.RepeatsKeptTargets), which would miss the clear.
+            Epochs.NoteDccChanged();
         }
 
         if (_lossyTextures)

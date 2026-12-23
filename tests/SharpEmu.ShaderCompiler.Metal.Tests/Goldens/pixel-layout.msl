@@ -688,7 +688,7 @@ fragment Gen5PsOut gen5_ps(
         v2 = t0;
         uint t1 = 0x3F000000u;
         v3 = t1;
-        pixel_valid_mask_active = exec;
+        pixel_valid_mask_active = true;
         sharpemu_out.mrt0 = vec<float, 4>(as_type<float>(v0), as_type<float>(v1), as_type<float>(v2), as_type<float>(v3));
     }
     if (!pixel_valid_mask_active)

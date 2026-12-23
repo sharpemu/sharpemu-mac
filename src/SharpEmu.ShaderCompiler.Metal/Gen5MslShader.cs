@@ -234,6 +234,11 @@ public sealed partial record Gen5MslShader(
     /// <see cref="ConstantPositionVertexCount"/> - 1, four floats each. Null otherwise.</summary>
     public float[]? ConstantPositions { get; init; }
 
+    /// <summary>A vertex program whose clip position is float arithmetic on its attributes and
+    /// constant-buffer dwords: how it is made, for a host to evaluate with a draw's data. Null
+    /// otherwise.</summary>
+    public Gen5MslVertexPosition? FetchedPosition { get; init; }
+
     /// <summary>A pixel program that provably never discards a fragment: every fragment
     /// it runs for writes its colour outputs.</summary>
     public bool CannotDiscard { get; init; }
