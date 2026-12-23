@@ -23,7 +23,7 @@ internal static partial class Program
 {
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("SharpEmu.CLI");
     private static readonly object ConsoleMirrorSync = new();
-    private static StreamWriter? _consoleMirrorFile;
+    private static ConsoleFileMirror? _consoleMirror;
     private sealed record ParsedLaunch(string Path, SharpEmuRuntimeOptions Runtime, HostVideoOptions Video, LogLevel LogLevel, string? LogFile);
     private static ParsedLaunch? _preparedLaunch;
     private const int DefaultImportTraceLimit = 32;
@@ -1245,7 +1245,7 @@ internal static partial class Program
     {
         lock (ConsoleMirrorSync)
         {
-            if (_consoleMirrorFile is not null)
+            if (_consoleMirror is not null)
             {
                 return;
             }
@@ -1262,20 +1262,8 @@ internal static partial class Program
                     .FirstOrDefault(argument => argument.StartsWith(GnmLoadExecSession.ArgumentPrefix, StringComparison.Ordinal));
                 var append = sessionArgument is not null &&
                     GnmLoadExecSession.IsRestart(sessionArgument[GnmLoadExecSession.ArgumentPrefix.Length..]);
-                var stream = new FileStream(
-                    path,
-                    append ? FileMode.Append : FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.ReadWrite,
-                    bufferSize: 4096,
-                    FileOptions.SequentialScan);
-                _consoleMirrorFile = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
-                {
-                    AutoFlush = true,
-                };
-
-                Console.SetOut(new TeeTextWriter(Console.Out, _consoleMirrorFile));
-                Console.SetError(new TeeTextWriter(Console.Error, _consoleMirrorFile));
+                _consoleMirror = ConsoleFileMirror.Open(path, append);
+                _consoleMirror.Install();
                 Log.Debug($"Log file: {Path.GetFullPath(path)}");
                 // The split's GPU host (SHARPEMU_GPU_PROCESS=1) inherits the console but not this
                 // mirror: it keeps a log of its own next to this one.
@@ -1295,16 +1283,8 @@ internal static partial class Program
     {
         lock (ConsoleMirrorSync)
         {
-            try
-            {
-                _consoleMirrorFile?.Flush();
-                _consoleMirrorFile?.Dispose();
-            }
-            catch
-            {
-            }
-
-            _consoleMirrorFile = null;
+            _consoleMirror?.Dispose();
+            _consoleMirror = null;
         }
     }
 
@@ -2456,56 +2436,6 @@ internal static partial class Program
         public nuint JobMemoryLimit;
         public nuint PeakProcessMemoryUsed;
         public nuint PeakJobMemoryUsed;
-    }
-
-    private sealed class TeeTextWriter : TextWriter
-    {
-        private readonly TextWriter _primary;
-        private readonly TextWriter _mirror;
-
-        public TeeTextWriter(TextWriter primary, TextWriter mirror)
-        {
-            _primary = primary;
-            _mirror = mirror;
-        }
-
-        public override Encoding Encoding => _primary.Encoding;
-
-        public override void Write(char value)
-        {
-            lock (ConsoleMirrorSync)
-            {
-                _primary.Write(value);
-                _mirror.Write(value);
-            }
-        }
-
-        public override void Write(string? value)
-        {
-            lock (ConsoleMirrorSync)
-            {
-                _primary.Write(value);
-                _mirror.Write(value);
-            }
-        }
-
-        public override void WriteLine(string? value)
-        {
-            lock (ConsoleMirrorSync)
-            {
-                _primary.WriteLine(value);
-                _mirror.WriteLine(value);
-            }
-        }
-
-        public override void Flush()
-        {
-            lock (ConsoleMirrorSync)
-            {
-                _primary.Flush();
-                _mirror.Flush();
-            }
-        }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
