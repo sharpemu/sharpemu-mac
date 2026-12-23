@@ -1535,7 +1535,7 @@ internal sealed partial class MetalRenderHost
                 _mappedDeviceAddressBytes, late: true);
         }
 
-        foreach (var range in deviceRanges)
+        foreach (var range in DeviceRangesToBind(stage, deviceRanges))
         {
             if (!range.Planned)
             {
