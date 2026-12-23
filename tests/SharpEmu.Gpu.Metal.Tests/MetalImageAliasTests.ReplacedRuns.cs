@@ -4,6 +4,7 @@
 using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Abstractions;
@@ -30,6 +31,17 @@ public sealed unsafe partial class MetalImageAliasTests
         Array.Fill(bytes, value);
         rig.WriteGuest(ImageAddress + offset, bytes);
         rig.Cache.InvalidateMemoryFromGpu(ImageAddress + offset, size);
+    }
+
+    // A colour target whose pass is proven to write every texel, as the render host resolves one before the pass opens.
+    private static ResourceSlotIdentifier AcquireOverwritten(Rig rig, ImageRequest request)
+    {
+        var identifier = rig.Cache.FindImage(ref request);
+        var view = rig.Cache.AcquireColorTargetView(identifier, in request, deferRefresh: true);
+        rig.Cache.ResolveDeferredRefresh(view, overwritten: true);
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        return identifier;
     }
 
     private static byte[] FlushAndRead(Rig rig, ulong offset, ulong size)
@@ -79,6 +91,85 @@ public sealed unsafe partial class MetalImageAliasTests
         rig.Acquire(ImageAddress, LargeSide, ImageRole.Texture);
         Assert.Equal(expected, ReadTexture(rig, image));
         Assert.Equal(expected, FlushAndRead(rig, 0, LargeSize));
+    }
+
+    // A pass that overwrites a small target inside the image: the shared bytes are written back for neither the pass nor
+    // the image, which keeps the rest. A pass that loads the target finds them in it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void APassThatOverwritesATargetInsideAGpuWrittenImagePublishesNoneOfIt(bool overwrites)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Cache.ReplacedRunsEnabled = true;
+        // Bytes that move between the two go through guest memory unless a proof drops them.
+        rig.Cache.AliasWriteSkipLayout = false;
+        var (image, written, stale) = GpuWrittenLarge(rig);
+        const ulong offset = 0x1000, size = 0x1000;
+        var request = Rig.Request(ImageAddress + offset, 64, 16, ImageRole.ColorTarget);
+        var target = rig.Cache.GetImage(overwrites ? AcquireOverwritten(rig, request) : rig.Acquire(request));
+        Assert.Equal(overwrites ? 1 : 0, rig.Cache.ReplacedRuns.Runs);
+        if (overwrites)
+        {
+            Assert.Equal(stale, rig.ReadGuest(ImageAddress, LargeSize));
+        }
+        else
+        {
+            Assert.Equal(written.AsSpan((int)offset, (int)size).ToArray(), ReadTexture(rig, target));
+        }
+
+        Assert.True(image.IsGpuModified);
+        Assert.True(image.IsStaleOver(offset, offset + size));
+
+        var drawn = MetalTileOracle.Pattern((int)size, 0xB7);
+        Assert.True(rig.Harness.Transfer.EncodeGuestToTexture(rig.Harness, target.Description, SubresourceRange.First,
+            new MetalGuestRange(rig.Harness.Buffer(drawn), 0, size, 0), default, target.Texture, 0, size));
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        var expected = (byte[])written.Clone();
+        drawn.CopyTo(expected, (int)offset);
+        rig.Acquire(ImageAddress, LargeSide, ImageRole.Texture);
+        Assert.Equal(expected, ReadTexture(rig, image));
+        Assert.Equal(expected, FlushAndRead(rig, 0, LargeSize));
+    }
+
+    // The switch may move between two writers of one image: each is decided on its own, and what the image is stale over
+    // or has published means the same to both.
+    [Fact]
+    public void TheLiveSwitchDecidesEachWriter()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Cache.AliasRunSetsEnabled = true;
+        var live = LiveSwitches.ReplacedRuns;
+        var before = live.Value;
+        try
+        {
+            live.SetNow(1);
+            var (image, written, _) = GpuWrittenLarge(rig);
+            var expected = (byte[])written.Clone();
+            Fill(rig, 0x1080, 0x800, 0xE1);
+            Array.Fill(expected, (byte)0xE1, 0x1080, 0x800);
+            Assert.Equal(1, rig.Cache.ReplacedRuns.Runs);
+            Assert.True(image.IsGpuModified);
+
+            live.SetNow(0);
+            Fill(rig, 0x2080, 0x800, 0xE2);
+            Array.Fill(expected, (byte)0xE2, 0x2080, 0x800);
+            Assert.Equal(1, rig.Cache.ReplacedRuns.Runs);
+
+            live.SetNow(1);
+            Fill(rig, 0x3080, 0x800, 0xE3);
+            Array.Fill(expected, (byte)0xE3, 0x3080, 0x800);
+            rig.Acquire(ImageAddress, LargeSide, ImageRole.Texture);
+            Assert.Equal(expected, ReadTexture(rig, image));
+            Assert.Equal(expected, FlushAndRead(rig, 0, LargeSize));
+        }
+        finally
+        {
+            live.SetNow(before);
+        }
     }
 
     // Two fills apart from each other, and the image is read by the CPU before any draw samples it: the writeback goes
@@ -184,9 +275,12 @@ public sealed unsafe partial class MetalImageAliasTests
     // One step over a surface (its rows [First, First + Count)) or over bytes of the space.
     private readonly record struct Step(Action Action, Surface Surface, ulong First, ulong Count, ulong Offset, ulong Size, byte Seed)
     {
+        // Half of the draws of a whole surface are ones the pass proves to overwrite it (ResolveDeferredRefresh).
+        public bool Overwrites => Action == Action.Draw && First == 0 && Count * Surface.Row == Surface.Size && (Seed & 1) == 0;
+
         public override string ToString() => Action switch
         {
-            Action.Draw => $"draw 0x{Surface.Offset:X} {Surface.Width}x{Surface.Height} rows {First}+{Count} seed {Seed}",
+            Action.Draw => $"draw 0x{Surface.Offset:X} {Surface.Width}x{Surface.Height} rows {First}+{Count}{(Overwrites ? " overwriting" : "")} seed {Seed}",
             Action.Sample => $"sample 0x{Surface.Offset:X} {Surface.Width}x{Surface.Height}",
             _ => $"{Action} 0x{Offset:X}+0x{Size:X} seed {Seed}",
         };
@@ -243,7 +337,9 @@ public sealed unsafe partial class MetalImageAliasTests
                 case Action.Draw:
                 {
                     var surface = step.Surface;
-                    var image = rig.Cache.GetImage(rig.Acquire(surface.Request(ImageRole.ColorTarget)));
+                    var image = rig.Cache.GetImage(step.Overwrites
+                        ? AcquireOverwritten(rig, surface.Request(ImageRole.ColorTarget))
+                        : rig.Acquire(surface.Request(ImageRole.ColorTarget)));
                     var bytes = MetalTileOracle.Pattern((int)(step.Count * surface.Row), step.Seed);
                     Assert.True(rig.Harness.Transfer.EncodeGuestToTexture(
                         rig.Harness, image.Description, new SubresourceRange(0, 1, 0, 1),
@@ -311,6 +407,46 @@ public sealed unsafe partial class MetalImageAliasTests
             ? null
             : $"byte 0x{at:X} of 0x{actual.Length:X} is {Convert.ToHexString(actual.Slice(at, Math.Min(8, actual.Length - at)))}, " +
               $"not {Convert.ToHexString(expected.Slice(at, Math.Min(8, actual.Length - at)))}";
+    }
+
+    private static Step Draw(Surface surface, ulong first, ulong count, byte seed) =>
+        new(Action.Draw, surface, first, count, 0, 0, seed);
+
+    private static Step Bytes(Action action, ulong offset, ulong size, byte seed) =>
+        new(action, default, 0, 0, offset, size, seed);
+
+    // The shortest sequences the random ones below found, each in a few hundred or thousand of them: an image that lost
+    // part of a block row to a write, and then the rest of its rows to a surface over the same bytes, kept showing its own
+    // older pixels under both. Its reload would have been all of it, which a GPU-written image is refused.
+    private static readonly Step[][] LostRowSequences =
+    [
+        [
+            Draw(TiledSurfaces[0], 0, 2, 17), Bytes(Action.Write, TiledOffset + 0x20000, 0x10000, 18), Draw(TiledSurfaces[1], 0, 1, 19),
+        ],
+        [
+            Draw(TiledSurfaces[3], 0, 2, 14), Bytes(Action.Fill, TiledOffset + 0x40000, 0x10000, 17), Draw(TiledSurfaces[2], 0, 1, 18),
+            new(Action.Sample, TiledSurfaces[3], 0, 0, 0, 0, 0),
+        ],
+        [
+            Draw(LinearSurfaces[2], 0, 16, 19), Bytes(Action.Fill, 0x1080, 0xB30, 27), Draw(LinearSurfaces[4], 19, 5, 30),
+            new(Action.Sample, LinearSurfaces[2], 0, 0, 0, 0, 0),
+        ],
+        [
+            Draw(LinearSurfaces[5], 38, 13, 22), Bytes(Action.Write, 0x4558, 0x1A20, 24), Draw(LinearSurfaces[6], 0, 8, 28),
+            Draw(LinearSurfaces[0], 33, 27, 34), new(Action.Sample, LinearSurfaces[5], 0, 0, 0, 0, 0),
+        ],
+    ];
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    public void AnImageThatLostItsRowsToAWriteAndToAnAliasReloadsThem(int sequence, bool replacedRuns)
+    {
+        if (!RequireDevice()) return;
+        long replaced = 0, around = 0;
+        Assert.Null(RunSteps(LostRowSequences[sequence], replacedRuns, ref replaced, ref around));
     }
 
     [Theory]
