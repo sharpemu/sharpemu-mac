@@ -107,6 +107,46 @@ public sealed unsafe partial class MetalImageAliasTests
         Assert.Equal(held, FlushAndRead(rig, writer.Offset, writer.Size));
     }
 
+    // Drawn to again, the old target owns every byte once more: what nothing draws over has to be what guest memory holds,
+    // here the texels of the target that took the run, which the CPU has read since.
+    [Fact]
+    public void ADrawTakesWhatGuestMemoryHoldsOverTheNoise()
+    {
+        if (!RequireDevice()) return;
+        using var rig = NoiseRig(true);
+        var (wide, drawn, _) = GpuWritten(rig, WideTiled, 0x3D);
+        var narrow = Draw(rig, NarrowOverSecondRow);
+        var held = FlushAndRead(rig, NarrowOverSecondRow.Offset, NarrowOverSecondRow.Size);
+        Assert.False(narrow.IsGpuModified);
+        Sample(rig, WideTiled);
+
+        Draw(rig, WideTiled);
+
+        Assert.Equal([.. drawn[..(int)SecondRow], .. held], TexelsAsGuest(rig, wide));
+        Assert.Equal(0, wide.NoiseRuns.Length);
+    }
+
+    // Of a run given up as noise, what was stale before is guest memory's: a read loads it.
+    [Fact]
+    public void WhatWasStaleUnderTheNoiseIsLoaded()
+    {
+        if (!RequireDevice()) return;
+        using var rig = NoiseRig(true);
+        rig.Cache.AliasRunSetsEnabled = true;
+        var surface = new Surface(TiledOffset, 256, 384, Tiled: true);
+        var (image, drawn, _) = GpuWritten(rig, surface, 0x3D);
+        var stored = MetalTileOracle.Pattern((int)SecondRow, 0x71);
+        rig.WriteGuest(ImageAddress + TiledOffset, stored);
+        rig.Cache.InvalidateMemoryFromGpu(ImageAddress + TiledOffset, SecondRow);
+        Assert.True(image.IsGpuModified);
+
+        Draw(rig, new Surface(TiledOffset, 128, 512, Tiled: true));
+        Assert.Equal([(SecondRow, 2 * SecondRow)], image.NoiseRuns.ToArray());
+        Sample(rig, surface);
+
+        Assert.Equal([.. stored, .. drawn[(int)SecondRow..]], TexelsAsGuest(rig, image));
+    }
+
     // Bytes stored there since are the old target's to read, whoever stored them, and so is a store no watch reported.
     [Theory]
     [InlineData("cpu")]
