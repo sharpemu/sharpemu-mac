@@ -507,7 +507,7 @@ public static partial class Gen5MslTranslator
         private bool IsBridgedComputeWaves =>
             _options.BridgeComputeWaves && _waveLaneCount == 64 && _stage == Gen5MslStage.Compute &&
             _request.Tessellation is null && ComputeThreads is > 64 and <= 1024 && ComputeThreads % 64 == 0 &&
-            (ProgramUsesLds ? _computeLdsDwords : 0u) + (WaveScratchDwords + 1) * (ComputeThreads / 64) <= LdsDwordCount &&
+            (ProgramUsesLds && !SpillsLds ? _computeLdsDwords : 0u) + (WaveScratchDwords + 1) * (ComputeThreads / 64) <= LdsDwordCount &&
             !ComputeGroupCanBePartial &&
             ((_options.MultiWaveCompute64 && (!_options.MultiWaveComputeByNeed || NeedsWholeWaves)) ||
              ReadsUpperLaneByNumber);
@@ -578,12 +578,12 @@ public static partial class Gen5MslTranslator
         /// back, and halves polling that tightly kept the core's issue slots from the partners
         /// they waited for (Gen5MslTranslator.GroupWaves.cs).</summary>
         private string Wave64Barrier => UsesWavePairBarrier
-            ? "{ simdgroup_barrier(mem_flags::mem_threadgroup); sharpemu_wave_gen += 2u; " +
+            ? $"{{ simdgroup_barrier({GroupMemoryFlags}); {PairFence}sharpemu_wave_gen += 2u; " +
               "if ((sharpemu_lane & 31u) == 0u) { atomic_fetch_add_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], 1u, memory_order_relaxed); } " +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
               $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
-              "simdgroup_barrier(mem_flags::mem_threadgroup); }"
-            : "threadgroup_barrier(mem_flags::mem_threadgroup);";
+              $"{PairFence}simdgroup_barrier({GroupMemoryFlags}); }}"
+            : $"threadgroup_barrier({GroupMemoryFlags});";
 
         private const string PairBarrierBackoff =
             $"if ({ResourcesName}.{Gen5MslArgumentLayout.StepReportName} != nullptr) " +
@@ -681,6 +681,12 @@ public static partial class Gen5MslTranslator
         {
             shader = default!;
             error = string.Empty;
+            if (_ldsLimitError is not null)
+            {
+                error = _ldsLimitError;
+                return false;
+            }
+
             try
             {
                 // A 64-lane guest wave that uses cross-lane ops needs the
@@ -1171,7 +1177,14 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(PadsPartialWave
                     ? "    uint3 sharpemu_padded_id [[thread_position_in_threadgroup]],"
                     : "    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
-                source.AppendLine("    uint3 sharpemu_group_id [[threadgroup_position_in_grid]],");
+                if (SpillsLds)
+                {
+                    EmitSpilledLdsParameters(source);
+                }
+                else
+                {
+                    source.AppendLine("    uint3 sharpemu_group_id [[threadgroup_position_in_grid]],");
+                }
             }
 
             if (_stage == Gen5MslStage.Vertex && _request.Tessellation is { Role: Gen5TessellationRole.Domain } patchDomain)
@@ -1220,6 +1233,11 @@ public static partial class Gen5MslTranslator
 
             CloseParameterList(source);
             source.AppendLine("{");
+            if (SpillsLds)
+            {
+                source.AppendLine("    const uint3 sharpemu_group_id = sharpemu_chunk_group + uint3(sharpemu_group_base);");
+            }
+
             if (_stage == Gen5MslStage.Compute && IsWave64)
             {
                 source.AppendLine("    uint sharpemu_lane = sharpemu_tg_index & 63u;");
@@ -1292,6 +1310,10 @@ public static partial class Gen5MslTranslator
                     source.AppendLine(UsesDeviceLds
                         ? "    threadgroup uint sharpemu_lds_slot;"
                         : $"    threadgroup uint sharpemu_lds[{_meshLdsDwords}];");
+                }
+                else if (SpillsLds)
+                {
+                    EmitSpilledLdsPointer(source);
                 }
                 else if (_stage == Gen5MslStage.Compute)
                 {
@@ -1998,7 +2020,7 @@ public static partial class Gen5MslTranslator
             // block hands over with no half's LDS access still in flight.
             if (emitted && _ldsPhase != LdsPhase.None && !(terminator.Kind == TerminatorKind.Jump && terminator.TrueTarget == ExitTarget))
             {
-                Line(Wave64Barrier);
+                Line(LdsOrderBarrier);
             }
 
             return emitted;
@@ -2021,7 +2043,7 @@ public static partial class Gen5MslTranslator
             if (!_ldsOrderingBuilt)
             {
                 _ldsOrderingBuilt = true;
-                if (IsWave64 && _usesLds)
+                if (OrdersLdsAccesses)
                 {
                     var sharedFlatPcs = _request.Memory.Entries
                         .Where(static memory => memory.AddressSpace is FlatAddressSpace.Shared or FlatAddressSpace.SharedOrPrivate)
@@ -2146,7 +2168,7 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
-                if (IsWave64 && _usesLds)
+                if (OrdersLdsAccesses)
                 {
                     var barriers = LdsBarriersBefore();
                     if (barriers is not null)
@@ -2155,7 +2177,7 @@ public static partial class Gen5MslTranslator
                         {
                             CloseExecRun();
                             inExecRun = false;
-                            Line(Wave64Barrier);
+                            Line(LdsOrderBarrier);
                         }
                     }
                     else
@@ -2175,7 +2197,7 @@ public static partial class Gen5MslTranslator
                             {
                                 CloseExecRun();
                                 inExecRun = false;
-                                Line(Wave64Barrier);
+                                Line(LdsOrderBarrier);
                             }
 
                             _ldsPhase = nextPhase;
@@ -2581,7 +2603,7 @@ public static partial class Gen5MslTranslator
                     // The device fence only orders this program's own buffer writes for
                     // the rest of the group. A program with none — an LDS-only kernel
                     // like a UE5 FFT pass, 48 barriers per thread — skips it.
-                    Line(ProgramWritesDeviceMemory()
+                    Line(ProgramWritesDeviceMemory() || SpillsLds
                         ? "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
                         : "threadgroup_barrier(mem_flags::mem_threadgroup);");
                     return true;

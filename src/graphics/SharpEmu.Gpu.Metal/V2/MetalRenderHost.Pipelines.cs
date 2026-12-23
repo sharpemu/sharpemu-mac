@@ -26,6 +26,9 @@ internal sealed partial class MetalRenderHost
 
         /// <summary>See <see cref="Gen5MslShader.PersistentThreads"/>.</summary>
         public bool PersistentThreads;
+
+        // The compute program's LDS is in device memory (MetalRenderHost.LdsSpill.cs).
+        public bool SpillsLds;
         public nuint PrimitiveType;
         public nint CullMode;
         public nint Winding;
@@ -2110,6 +2113,7 @@ internal sealed partial class MetalRenderHost
             State = state,
             Graphics = false,
             PersistentThreads = module.Shader.PersistentThreads,
+            SpillsLds = module.Shader.ArgumentLayout?.Find(DescriptorBindingKind.LocalDataShareSpill, MslArgumentFieldKind.Pointer) is not null,
             ThreadsPerThreadgroup = threads,
             Profile = ProfileLabelFor(module, null, null),
             VertexHash = module.Hash,

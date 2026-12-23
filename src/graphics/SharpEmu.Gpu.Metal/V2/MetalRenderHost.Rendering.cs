@@ -2389,7 +2389,10 @@ internal sealed partial class MetalRenderHost
 
     private readonly HashSet<ulong> _clampAnnounced = [];
 
-    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ)
+    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) => DispatchGroups(groupsX, groupsY, groupsZ, default);
+
+    // groupBase: the first group's ID, for a chunk of a spilled-LDS dispatch (MetalRenderHost.LdsSpill.cs).
+    private void DispatchGroups(uint groupsX, uint groupsY, uint groupsZ, (uint X, uint Y, uint Z) groupBase)
     {
         using var overlapOp = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Op(dispatch: true);
         var started = DrawTimingStart();
@@ -2409,6 +2412,7 @@ internal sealed partial class MetalRenderHost
             MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} groups={groupsX}x{groupsY}x{groupsZ}");
         }
 
+        var recorded = BindSpillChunk(encoder, entry, groupsX, groupsY, groupsZ, groupBase);
         if (entry.PersistentThreads && PersistentThreadGroups != 0 && groupsY <= 1 && groupsZ <= 1 &&
             groupsX > PersistentThreadGroups)
         {
@@ -2440,8 +2444,11 @@ internal sealed partial class MetalRenderHost
             entry,
             "dispatch",
             WorkShape.Groups(groupsX, groupsY, groupsZ, entry.ThreadsPerThreadgroup));
-        TraceDispatchGds();
-        CommitAfterWrittenGuestViews();
+        if (recorded)
+        {
+            TraceDispatchGds();
+            CommitAfterWrittenGuestViews();
+        }
     }
 
     // SHARPEMU_METAL_V2_TRACE_INDIRECT_DISPATCH=<hash>[,<hash>...]: the group counts those programs'
@@ -2571,6 +2578,7 @@ internal sealed partial class MetalRenderHost
             MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} groups=indirect");
         }
 
+        RefuseSpilledIndirectDispatch(entry);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);

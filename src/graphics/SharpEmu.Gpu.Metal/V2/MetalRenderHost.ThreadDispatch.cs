@@ -116,6 +116,7 @@ internal sealed partial class MetalRenderHost
             MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} threads=indirect");
         }
 
+        RefuseSpilledIndirectDispatch(entry);
         var limits = _threadLimitsTarget;
         _threadLimitsTarget = default;
 

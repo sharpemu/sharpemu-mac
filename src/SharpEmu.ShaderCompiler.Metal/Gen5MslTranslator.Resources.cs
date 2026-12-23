@@ -302,13 +302,15 @@ public static partial class Gen5MslTranslator
                     _meshInfo = _meshInfo with { ThreadgroupMemoryBytes = MeshHotLdsWords * sizeof(uint) };
             }
 
-            if (_stage == Gen5MslStage.Compute)
+            SpillsLds = _stage == Gen5MslStage.Compute &&
+                request.Bindings.Find(DescriptorBindingKind.LocalDataShareSpill) is not null;
+            if (_stage == Gen5MslStage.Compute && !SpillsLds)
             {
-                NoteOversizeLds(request, request.LocalDataShareDwords);
+                CheckThreadgroupLds(request);
             }
 
-            _computeLdsDwords = options.DispatchThreadgroupMemory
-                ? ComputeLdsDwordCount(request)
+            _computeLdsDwords = SpillsLds ? SpilledLdsDwordCount(request)
+                : options.DispatchThreadgroupMemory ? ComputeLdsDwordCount(request)
                 : LdsDwordCount;
 
             _pixelOutputBindings = request.PixelOutputs;
@@ -391,6 +393,9 @@ public static partial class Gen5MslTranslator
                         break;
                     case DescriptorBindingKind.CallMarks:
                         _hasCallMarks = true;
+                        break;
+                    case DescriptorBindingKind.LocalDataShareSpill:
+                        // The LDS array is a slot of this buffer (Gen5MslTranslator.LdsSpill.cs).
                         break;
                     case DescriptorBindingKind.ImageAtomicLocks:
                         // The byte image atomics lock pair-lock slots (Gen5MslTranslator.ByteImageAtomics.cs).

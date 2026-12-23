@@ -403,6 +403,29 @@ internal static class ComputeScenePrograms
         0xBF810000,                // s_endpgm
     ];
 
+    /// <summary>
+    /// Each lane swaps its global id with the lane at (lane ^ s5) of its wave through LDS at 0xF000, twice, with no S_BARRIER:
+    /// record = {the partner's id, its own}. s4 is the group's thread count, s6 the group.
+    /// </summary>
+    public static readonly uint[] LdsWaveExchangeHigh =
+    [
+        0x93070406,                // s_mul_i32 s7, s6, s4
+        0x4A020007,                // v_add_nc_u32_e32 v1, s7, v0
+        0x3A060005,                // v_xor_b32_e32 v3, s5, v0
+        0x34040082,                // v_lshlrev_b32_e32 v2, 2, v0
+        0x34060682,                // v_lshlrev_b32_e32 v3, 2, v3
+        0xD834F000, 0x00000102,    // ds_write_b32 v2, v1 offset:61440
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0xD8D8F000, 0x04000003,    // ds_read_b32 v4, v3 offset:61440
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0xD834F000, 0x00000402,    // ds_write_b32 v2, v4 offset:61440
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0xD8D8F000, 0x05000003,    // ds_read_b32 v5, v3 offset:61440
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0xE0742000, 0x80000401,    // buffer_store_dwordx2 v[4:5], v1, s[0:3], 0 idxen
+        0xBF810000,                // s_endpgm
+    ];
+
     /// <summary>ds_add/max/min/and/or/inc atomics on LDS words, ds_add_rtn returns per thread</summary>
     public static readonly uint[] LdsAtomics =
     [

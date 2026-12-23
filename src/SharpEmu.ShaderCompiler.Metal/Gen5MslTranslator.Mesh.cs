@@ -270,7 +270,7 @@ public static partial class Gen5MslTranslator
         /// Only a dispatch that asked for the whole 32 KB leaves no room for its own
         /// slots.</summary>
         private bool AliasesWaveScratchIntoLds =>
-            _stage == Gen5MslStage.Compute && _usesLds &&
+            _stage == Gen5MslStage.Compute && _usesLds && !SpillsLds &&
             _computeLdsDwords + ComputeWaveScratchDwords > LdsDwordCount;
 
         /// <summary>The wave64 bridge's slots of a compute group: both sets for each wave.</summary>
@@ -290,7 +290,7 @@ public static partial class Gen5MslTranslator
         private bool UsesDeviceLds => _usesLds && _meshInfo is { DeviceLds: true };
 
         /// <summary>The address space of a pointer to guest LDS.</summary>
-        private string LdsAddressSpace => UsesDeviceLds ? "device" : "threadgroup";
+        private string LdsAddressSpace => UsesDeviceLds || SpillsLds ? "device" : "threadgroup";
 
         private string MeshWorkgroupBarrier => UsesDeviceLds
             ? "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
