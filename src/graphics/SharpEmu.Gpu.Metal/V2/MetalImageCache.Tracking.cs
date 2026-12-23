@@ -1401,7 +1401,28 @@ internal sealed partial class MetalImageCache
     // Trail's menu art flicker black. A clear the image has been written past since it was
     // deferred is dropped instead. Keyed per slice, not per image, so drawing one layer of
     // an array does not cost the next layer its clear.
-    private readonly Dictionary<(ResourceSlotIdentifier Image, ulong Address), long> _deferredDccSlices = new();
+    private readonly Dictionary<(ResourceSlotIdentifier Image, ulong Address), DccDeferral> _deferredDccSlices = new();
+
+    // Drawn: a lookup that writes the surface through these keys was among the deferred ones, so a write since may be its.
+    private readonly record struct DccDeferral(long WriteSequence, bool Drawn);
+
+    // The first deferral's write sequence stands. Caller holds the lock.
+    private void DeferDccSliceLocked(ResourceSlotIdentifier image, ulong address, ulong size, long writeSequence, ImageRole role)
+    {
+        var drawn = role is ImageRole.ColorTarget or ImageRole.StorageImage;
+        ref var deferral = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
+            _deferredDccSlices, (image, address), out var known);
+        if (known)
+        {
+            deferral = deferral with { Drawn = deferral.Drawn || drawn };
+            return;
+        }
+
+        deferral = new DccDeferral(writeSequence, drawn);
+        ForgetDccRunMarkersLocked(image, address, size);
+        Epochs.NoteDccChanged();
+    }
+
     private long _dccClearsDropped;
 
     // Runs of slices a settled scan found claimed whole, by image and first slice address, with
@@ -1744,7 +1765,7 @@ internal sealed partial class MetalImageCache
     /// </summary>
     private DccClearDecision DecideDccClear(
         ResourceSlotIdentifier image, ulong address, ulong size, byte code, long imageWriteSequence, long layerWriteSequence,
-        ImageRole role)
+        ImageRole role, bool expands)
     {
         using var held = _lock.Hold();
         var deferred = _deferredDccSlices.Remove((image, address), out var deferredAt);
@@ -1763,7 +1784,8 @@ internal sealed partial class MetalImageCache
         // would erase them (a G-buffer written by a prepass after its keys were filled). The keys are consumed (the claim
         // stands) without the clear (upstream 3b5896ee4, GuestImageCache.Metadata MaterializeDccClear).
         var keys = _dccKeyFills.Count == 0 ? -1 : _dccKeyFills.Newest(address, size);
-        var late = keys >= 0 && layerWriteSequence > keys;
+        // Not key 0x10: its colour is what those writes stored, whichever came first (upstream has no such rule for it).
+        var late = keys >= 0 && layerWriteSequence > keys && !expands;
         // The claim consumes the keys and their record; a display surface keeps the record for its next lookup.
         if (keys >= 0 && role != ImageRole.DisplaySurface)
         {
@@ -1775,7 +1797,10 @@ internal sealed partial class MetalImageCache
             return DccClearDecision.Late;
         }
 
-        return deferred && imageWriteSequence > deferredAt ? DccClearDecision.Drop : DccClearDecision.Apply;
+        // The same for a deferral, unless the surface was drawn with these keys since: that draw changed them on the console.
+        return deferred && imageWriteSequence > deferredAt.WriteSequence && (!expands || deferredAt.Drawn)
+            ? DccClearDecision.Drop
+            : DccClearDecision.Apply;
     }
 
     // The clear keys host fills wrote (RecordDccFill, TryAbsorbDccFill) that no lookup has consumed, with the GPU write
@@ -2519,12 +2544,7 @@ internal sealed partial class MetalImageCache
                     }
                     else
                     {
-                        if (_deferredDccSlices.TryAdd((imageIdentifier, address), imageWriteSequence))
-                        {
-                            ForgetDccRunMarkersLocked(imageIdentifier, address, sliceSize);
-                            Epochs.NoteDccChanged();
-                        }
-
+                        DeferDccSliceLocked(imageIdentifier, address, sliceSize, imageWriteSequence, request.Role);
                         TraceDcc(imageIdentifier, in request, address, sliceSize, "pending-deferred");
                         continue;
                     }
@@ -2620,7 +2640,7 @@ internal sealed partial class MetalImageCache
                 // what has been done; a rewrite of the metadata re-arms it, so a surface
                 // the game clears every frame keeps working.
                 var decision = DecideDccClear(imageIdentifier, address, sliceSize, code, imageWriteSequence,
-                    slice < layerWrites.Length ? layerWrites[(int)slice] : imageWriteSequence, request.Role);
+                    slice < layerWrites.Length ? layerWrites[(int)slice] : imageWriteSequence, request.Role, expands);
                 if (DccTraceActive)
                 {
                     TraceDcc(imageIdentifier, in request, address, sliceSize, $"decision={decision} code=0x{code:X2} recorded={recorded}");

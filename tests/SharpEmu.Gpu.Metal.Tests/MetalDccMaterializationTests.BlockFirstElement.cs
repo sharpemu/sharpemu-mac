@@ -272,4 +272,70 @@ public sealed unsafe partial class MetalDccMaterializationTests
         Assert.Equal(0, rig.Owner.Clears);
         Assert.Equal(keys, rig.ReadMetadata());
     }
+
+    // The host fills the keys, or a GPU fill of them is still in flight at a first lookup; the GPU then stores the first
+    // elements through a view without DCC, and the surface is bound with its keys. It reads as the first elements,
+    // whichever of the two came first.
+    [Theory]
+    [InlineData("gpu-fill")]
+    [InlineData("host-fill")]
+    [InlineData("deferred")]
+    public void FirstElementsStoredAfterTheKeysAreExpanded(string fill)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Backing.TryWriteBacking(BlockImageAddress, BlockBytes(61, layers: 1));
+        FillKeys(rig, 0x55);
+        var image = Bind(rig, BlockRequest(rig, ImageRole.ColorTarget, layers: 1));
+
+        rig.FillMetadata(0x10);
+        if (fill == "host-fill")
+        {
+            rig.Cache.RecordDccFill(MetadataAddress, SliceSize, 0x10101010);
+        }
+        else
+        {
+            rig.Cache.InvalidateMemoryFromGpu(MetadataAddress, SliceSize);
+        }
+
+        if (fill == "deferred")
+        {
+            rig.Owner.Pending = true;
+            Bind(rig, BlockRequest(rig, ImageRole.Texture, layers: 1));
+            rig.Owner.Pending = false;
+        }
+
+        Assert.Same(image, Bind(rig, BlockRequest(rig, ImageRole.ColorTarget, dcc: false, layers: 1)));
+        var stored = BlockBytes(62, layers: 1);
+        StoreTexels(rig, image, stored);
+
+        Assert.Same(image, Bind(rig, BlockRequest(rig, ImageRole.Texture, layers: 1)));
+
+        Assert.Equal((1L, 0L, 0L),
+            (rig.Cache.TakeDccBlockExpansions(), rig.Cache.TakeDccLateClearsSkipped(), rig.Cache.TakeDccClearsDropped()));
+        Assert.Equal(Expanded(stored, 0), ReadTexels(rig, image));
+    }
+
+    // A target drawn with its keys while their fill was in flight: the draw changed the keys on the console, so what it drew
+    // is not read as first elements once the fill has settled.
+    [Fact]
+    public void AFirstElementKeyDeferredByADrawLeavesWhatItDrew()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Backing.TryWriteBacking(BlockImageAddress, BlockBytes(63, layers: 1));
+        FillKeys(rig, 0x55);
+        Bind(rig, BlockRequest(rig, ImageRole.ColorTarget, layers: 1));
+        FillKeys(rig, 0x10);
+        rig.Owner.Pending = true;
+        var image = Bind(rig, BlockRequest(rig, ImageRole.ColorTarget, layers: 1));
+        var drawn = BlockBytes(64, layers: 1);
+        StoreTexels(rig, image, drawn);
+        rig.Owner.Pending = false;
+
+        Assert.Same(image, Bind(rig, BlockRequest(rig, ImageRole.Texture, layers: 1)));
+
+        Assert.Equal((0L, 1L), (rig.Cache.TakeDccBlockExpansions(), rig.Cache.TakeDccClearsDropped()));
+        Assert.Equal(drawn, ReadTexels(rig, image));
+    }
 }
