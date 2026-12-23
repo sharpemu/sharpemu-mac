@@ -797,6 +797,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         _flushCauses[(int)why]++;
+        NotePreparationCommit(why);
         RequestLabelLanding(LabelLandCause.Commit);
         _passEndFlushReason = reason;
         EndEncoders(cause);
@@ -3416,6 +3417,7 @@ internal sealed partial class MetalRenderHost :
             .Append(" host_cp_writes=").Append(cpWrites.Host)
             .Append(" cp_overlay_reads=").Append(TakeOverlayReads())
             .Append(CompletionStoreCounterText())
+            .Append(EncodedAfterCommitText())
             .Append(" label_overlay_hits=").Append(TakeLabelOverlayHits())
             .Append(TakeLabelReaderCounters())
             .Append(SharpEmu.ShaderCompiler.WorkerScratch.TakeCounters())
