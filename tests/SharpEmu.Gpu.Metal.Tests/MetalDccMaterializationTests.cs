@@ -645,13 +645,14 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
         Assert.Equal(0, rig.Cache.TakeDccClearsDropped());
     }
 
-    // The host stores a fill of the keys itself. The next store that names them replaces it; a shader that may write anywhere
-    // (a table of device addresses, as GTA V binds) names nothing, and leaves the lookup nothing but the fill's record to
-    // tell the clear by.
+    // The host stores a fill of the keys itself. The next store that names them replaces it, a shader's or the CPU's; a
+    // shader that may write anywhere (a table of device addresses, as GTA V binds) names nothing, and leaves the lookup
+    // nothing but the fill's record to tell the clear by.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void MaterializeDcc_AFillTheHostStoredIsKnownUntilAStoreNamesItsKeys(bool named)
+    [InlineData("shader")]
+    [InlineData("cpu")]
+    [InlineData(null)]
+    public void MaterializeDcc_AFillTheHostStoredIsKnownUntilAStoreNamesItsKeys(string? namedBy)
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
@@ -665,11 +666,16 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
         rig.Cache.InvalidateMemory(MetadataAddress, SliceSize);
         rig.Cache.NoteDccFillWritten(MetadataAddress, SliceSize, 0);
 
+        var named = namedBy is not null;
         rig.Owner.Pending = true;
-        rig.Owner.PendingIsUnbounded = !named;
-        if (named)
+        rig.Owner.PendingIsUnbounded = namedBy != "shader";
+        if (namedBy == "shader")
         {
             rig.Cache.InvalidateMemoryFromGpu(MetadataAddress, SliceSize);
+        }
+        else if (named)
+        {
+            ((IGuestImageStore)rig.Cache).MarkPreciseCpuWrite(MetadataAddress, SliceSize);
         }
 
         rig.Lookup(ImageRole.ColorTarget);
