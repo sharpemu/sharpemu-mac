@@ -325,6 +325,38 @@ public static partial class Gen5MslTranslator
             }
         }
 
+        // Metal hands at most 124 scalars from one stage to the next, one float4 less than the guest's 32 parameters. A
+        // pipeline over that cannot be created, which ends the process, so the program is refused instead. The pixel side
+        // counts the inputs it declares; a mesh counts all it declares, read or not: its position is four scalars, every
+        // other system field (all clip distances together) one.
+        private const int MaximumInterfaceScalars = 124;
+
+        private string? InterfaceLimitFailure()
+        {
+            int scalars;
+            if (_stage == Gen5MslStage.Pixel)
+            {
+                scalars = 4 * (_manualInterpolation?.Interpolants.Count ?? 0) + (ReconstructPerspectiveBarycentrics ? 3 : 0) +
+                    ((EnabledPixelInputs & (1u << 13)) != 0 ? 1 : 0) + // the layer, from ANCILLARY
+                    _pixelAttributes.Where(attribute => !_sharedPixelInputs.ContainsKey(attribute))
+                        .Sum(attribute => PerVertexInputsFromPrimitive && _perVertexAttributes.Contains(attribute) ? 12 : 4);
+            }
+            else if (_stage == Gen5MslStage.Mesh)
+            {
+                var perVertex = MeshPerVertexLocations.Count();
+                scalars = 4 + 4 * (_vertexOutputs.Count + _request.VertexInterpolants.Count) + 12 * perVertex + (perVertex != 0 ? 3 : 0) +
+                    (_writesPointSize ? 1 : 0) + (_writesLayer ? 1 : 0) + (_writesViewportIndex ? 1 : 0) + (HostClipDistanceCount != 0 ? 1 : 0);
+            }
+            else
+            {
+                return null;
+            }
+
+            return scalars <= MaximumInterfaceScalars
+                ? null
+                : $"the {_stage} stage's interface takes {scalars} scalars, Metal allows {MaximumInterfaceScalars}";
+        }
+
         /// <summary>The Gen5PsIn members for the V_INTERP slots and the pixel system inputs.</summary>
         private void EmitPixelInputMembers(StringBuilder source)
         {

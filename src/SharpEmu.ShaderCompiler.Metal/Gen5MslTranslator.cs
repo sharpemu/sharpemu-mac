@@ -824,6 +824,12 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
+                if (InterfaceLimitFailure() is { } interfaceFailure)
+                {
+                    error = interfaceFailure;
+                    return false;
+                }
+
                 // Emit the block bodies first: block translation discovers nothing
                 // that changes the signature in the compute stage, but keeping the
                 // order body-then-wrap matches how the pixel/vertex stages need it
