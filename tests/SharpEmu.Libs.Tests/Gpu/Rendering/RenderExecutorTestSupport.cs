@@ -220,6 +220,12 @@ internal sealed class RecordingRenderHost : IRenderHost
         return GuestMemory.TryRead(address, destination);
     }
 
+    // Bytes the GPU has yet to write: a read that waits gets them, one that does not is refused.
+    public Func<ulong, bool>? NotLandedYet { get; set; }
+
+    public bool TryReadGuestIfLanded(ulong address, Span<byte> destination) =>
+        NotLandedYet?.Invoke(address) != true && TryReadGuest(address, destination);
+
     public ulong ClampMappedSize(ulong address, ulong size) => ClampOverride?.Invoke(address, size) ?? size;
 
     public ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat)
@@ -686,6 +692,8 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     public bool ImageFillAccepted { get; set; }
+
+    public bool TakesImageFills { get; set; } = true;
 
     public bool TryClearImageFromImageFill(in ShaderStageResources stage, in ImageFillCandidate fill)
     {

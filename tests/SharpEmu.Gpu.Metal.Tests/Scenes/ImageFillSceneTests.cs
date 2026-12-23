@@ -31,6 +31,16 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
         0xBF810000,                // s_endpgm
     ];
 
+    private const uint ConstantWords = 4;
+
+    // s4 in the word of each thread: V# s0-3.
+    private static readonly uint[] StoreWordProgram =
+    [
+        0x7E040204,                // v_mov_b32 v2, s4
+        0xE0702000, 0x80000200,    // buffer_store_dword v2, v0, s[0:3], 0 idxen
+        0xBF810000,                // s_endpgm
+    ];
+
     private sealed class Scene(SceneRig rig, bool d16, uint layers = 1, ulong map = 0)
     {
         // A layer of either format is one 64 KiB block.
@@ -44,7 +54,12 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
 
         public Scene Clear(float value, uint groupsX = Groups, uint? clearedLayers = null, uint dstSelect = Descriptors.IdentitySelect)
         {
-            var constants = Rig.Memory.Upload<float>([value, 0.125f, 0.25f, 1f]);
+            return ClearFrom(Rig.Memory.Upload<float>([value, 0.125f, 0.25f, 1f]), groupsX, clearedLayers, dstSelect);
+        }
+
+        // The value from guest memory at this address.
+        public Scene ClearFrom(ulong constants, uint groupsX = Groups, uint? clearedLayers = null, uint dstSelect = Descriptors.IdentitySelect)
+        {
             uint[] userData =
             [
                 .. Descriptors.Texture(Map, MapFormat, N, N, type: 13, tileMode: 24, depthOrLastLayer: layers - 1,
@@ -54,6 +69,15 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
             Rig.Dispatch(Pm4, ClearProgram, userData, groupsX, Groups, clearedLayers ?? layers, threadsX: 8, threadsY: 8, groupIdY: true, groupIdZ: true,
                 threadIdComponents: 1);
             // Two clears with no flush between them may run side by side, on the console as here.
+            Pm4.Event(ScenePm4.EventCsPartialFlush);
+            return this;
+        }
+
+        // A dispatch that stores this value in the four words of a clear's constants.
+        public Scene StoreConstants(ulong constants, float value)
+        {
+            uint[] userData = [.. Descriptors.Buffer(constants, 4, ConstantWords, format: 20), SceneState.F(value)];
+            Rig.Dispatch(Pm4, StoreWordProgram, userData, 1, threadsX: ConstantWords);
             Pm4.Event(ScenePm4.EventCsPartialFlush);
             return this;
         }
@@ -367,6 +391,43 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
         if (Bytes(fills: true) is not { } cleared || Bytes(fills: false) is not { } stored) return;
         Assert.Equal(stored, cleared);
         Assert.Contains(cleared, static value => value != 0);
+    }
+
+    // The value is one the GPU has only just been told to write (Unreal hands an exposure from a buffer to a texture so). To
+    // read it now would be to wait for the GPU in the middle of the frame, so the shader runs; the next frame, when the
+    // value is in memory, it is a clear again. Neither way of running waits, the shortcut switched off included.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AValueTheGpuHasYetToWriteIsNotWaitedFor(bool fills)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.ImageCache.ImageFillsEnabled = fills;
+        var constants = rig.Memory.Upload<float>([0.75f, 0.75f, 0.75f, 0.75f]);
+        var scene = new Scene(rig, d16: false);
+        scene.Clear(1f).Cast(0.5f);
+        rig.Submit(scene.Pm4);
+        _ = rig.Host.TakeKernelFillCounters();
+
+        var written = new Scene(rig, d16: false, map: scene.Map);
+        var target = written.StoreConstants(constants, 0.25f).ClearFrom(constants).Sample();
+        var waits = rig.Host.HostGpuWaits;
+        rig.Enqueue(written.Pm4.ToArray());
+        rig.RecordPending();
+        Assert.Equal(waits, rig.Host.HostGpuWaits);
+        rig.Drain();
+        var counters = rig.Host.TakeKernelFillCounters();
+        Output.WriteLine(counters);
+        Assert.Equal(0, Counter(counters, "image_fills"));
+        Assert.All(rig.ReadImage<float>(target, N, N), static value => Assert.Equal(0.25f, value));
+
+        var landed = new Scene(rig, d16: false, map: scene.Map);
+        target = landed.Cast(0.125f).ClearFrom(constants).Sample();
+        rig.Submit(landed.Pm4);
+        Assert.Equal(fills ? 1 : 0, Counter(rig.Host.TakeKernelFillCounters(), "image_fills"));
+        Assert.All(rig.ReadImage<float>(target, N, N), static value => Assert.Equal(0.25f, value));
+        Assert.Empty(rig.Fatals);
     }
 
     // What the shader stores is not a clear of the whole map: it runs, and the result is the same.

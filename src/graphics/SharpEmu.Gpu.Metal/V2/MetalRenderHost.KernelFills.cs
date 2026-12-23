@@ -161,11 +161,14 @@ internal sealed partial class MetalRenderHost
         return TryInterceptKernelFill(KernelKind.Copy, destination, size, pattern);
     }
 
+    /// <summary>Off with either switch, so that switched off nothing is read for the shortcut either.</summary>
+    public bool TakesImageFills => MetalV2Diagnostics.KernelFills && _imageCache.ImageFillsEnabled;
+
     /// <summary>A shader that stores one value in every texel of its storage image, as a clear of the depth texture
     /// that holds those bytes (MetalImageCache.ImageFills).</summary>
     public bool TryClearImageFromImageFill(in ShaderStageResources stage, in ImageFillCandidate fill)
     {
-        if (!MetalV2Diagnostics.KernelFills || !_imageCache.ImageFillsEnabled)
+        if (!TakesImageFills)
         {
             return false;
         }
