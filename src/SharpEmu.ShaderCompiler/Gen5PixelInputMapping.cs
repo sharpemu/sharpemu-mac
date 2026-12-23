@@ -5,6 +5,42 @@ namespace SharpEmu.ShaderCompiler;
 
 public static class Gen5PixelInputMapping
 {
+    // SPI_PS_INPUT_CNTL_n. OFFSET is 6 bits, and bit 5 has two meanings. Without FLAT_SHADE no parameter export feeds the
+    // slot, which reads its DEFAULT_VAL instead (0000, 0001, 1110 or 1111). With FLAT_SHADE the parameter the low bits name
+    // is read in passthrough mode, one value per vertex, which is how a custom-interpolated input is set up.
+    // sceAgcCreateInterpolantMapping writes both, the first for an input the vertex stage does not export, and so does Mesa
+    // (offset_to_ps_input).
+    private const uint DefaultBit = 1u << 5;
+    private const uint HalfInterpolationBit = 1u << 19;
+    private const uint SecondDefaultBit = 1u << 20;
+    private const uint BothHalvesValid = 3u << 24;
+
+    /// <summary>
+    /// The bits of an input slot's 32-bit channel that come from DEFAULT_VAL rather than from the parameter it names,
+    /// and their value. A slot of two halves (FP16_INTERP_MODE with ATTR0_VALID and ATTR1_VALID) has one default per half.
+    /// </summary>
+    public static (uint Mask, uint Bits) DefaultChannel(uint control, uint channel)
+    {
+        uint On(int field) => (control >> (channel == 3 ? field : field + 1)) & 1u;
+        if ((control & FlatShadeBit) != 0)
+        {
+            return (0, 0);
+        }
+
+        var low = (control & DefaultBit) != 0;
+        if ((control & HalfInterpolationBit) == 0)
+        {
+            return low ? (uint.MaxValue, On(8) * 0x3F800000u) : (0, 0);
+        }
+
+        var high = (control & BothHalvesValid) == BothHalvesValid ? (control & SecondDefaultBit) != 0 : low;
+        return ((low ? 0xFFFFu : 0u) | (high ? 0xFFFF0000u : 0u),
+            (low ? On(8) * 0x3C00u : 0u) | (high ? On(21) * 0x3C000000u : 0u));
+    }
+
+    /// <summary>Whether a slot reads no parameter at all.</summary>
+    public static bool ReadsOnlyDefaults(uint control) => DefaultChannel(control, 0).Mask == uint.MaxValue;
+
     public static uint PackedLocations(Gen5ShaderProgram program, ReadOnlySpan<uint> controls)
     {
         // Runs on every draw's pixel resolve: the program keeps the attributes its f16 interpolations read, so this
@@ -15,6 +51,11 @@ public static class Gen5PixelInputMapping
         {
             var attribute = (uint)System.Numerics.BitOperations.TrailingZeroCount(attributes);
             var control = attribute < (uint)controls.Length ? controls[(int)attribute] : attribute;
+            if (ReadsOnlyDefaults(control))
+            {
+                continue;
+            }
+
             // SPI_PS_INPUT_CNTL.FP16_INTERP_MODE interprets each exported dword as two halves.
             if ((high & (1ul << (int)attribute)) != 0 || (control & (1u << 19)) != 0)
                 mask |= 1u << (int)(control & 0x1Fu);
@@ -99,6 +140,11 @@ public static class Gen5PixelInputMapping
 
             var attribute = (int)control.Attribute;
             var slot = attribute < controls.Length ? controls[attribute] : (uint)attribute;
+            if (ReadsOnlyDefaults(slot))
+            {
+                continue;
+            }
+
             if ((slot & FlatShadeBit) != 0 || (customInterpolationMask & (1u << attribute)) != 0 ||
                 (packed & (1u << (int)(slot & 0x1Fu))) != 0 ||
                 instruction.Opcode == "VInterpMovF32" || IsHalfInterpolation(instruction.Opcode) ||
@@ -150,10 +196,10 @@ public static class Gen5PixelInputMapping
         var mask = 0u;
         for (var attribute = 0; attribute < 32; attribute++)
         {
-            if (needsVertices[attribute] && otherThanP0[attribute])
+            var control = attribute < controls.Length ? controls[attribute] : (uint)attribute;
+            if (needsVertices[attribute] && otherThanP0[attribute] && !ReadsOnlyDefaults(control))
             {
-                var offset = attribute < controls.Length ? controls[attribute] & 0x1Fu : (uint)attribute;
-                mask |= 1u << (int)offset;
+                mask |= 1u << (int)(control & 0x1Fu);
             }
         }
 

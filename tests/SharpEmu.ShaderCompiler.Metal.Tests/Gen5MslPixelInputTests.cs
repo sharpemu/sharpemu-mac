@@ -421,6 +421,71 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         }
     }
 
+    // With FLAT_SHADE, OFFSET bit 5 asks for the passthrough read of the parameter the low bits name: the slots of Demon's
+    // Souls' custom-interpolated inputs are 0x420, 0x421 and 0x422. No default value is involved.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void PassthroughSlot_ReadsTheParameterItNames(bool fromPrimitive, bool manualInterpolation)
+    {
+        uint[] words = manualInterpolation
+            ? ManualHalfInterpolation
+            : [Interp(4, 2, 1, 0, 0), Interp(5, 2, 1, 0, 1), Interp(6, 2, 1, 0, 2), .. ExportAndEnd(4, 5, 6, 6)];
+        string Source(uint bit) => Compile(words, PerspCenter,
+            cntl: manualInterpolation ? [0x400 | bit] : [0, 0x401 | bit], customMask: manualInterpolation ? 1u : 2u,
+            supportsPerVertex: !fromPrimitive && !manualInterpolation, fromPrimitive: fromPrimitive,
+            manualInterpolation: manualInterpolation).Source;
+        Assert.Contains(manualInterpolation ? "attr0" : "attr1", Source(0x20), StringComparison.Ordinal);
+        Assert.Equal(Source(0), Source(0x20));
+    }
+
+    // Without FLAT_SHADE the bit says the vertex stage exports nothing for the slot, which reads DEFAULT_VAL (bits 8-9)
+    // rather than the parameter the low OFFSET bits, zero then, would name.
+    [Theory]
+    [InlineData(0u, 0f, 0f)]
+    [InlineData(1u, 0f, 1f)]
+    [InlineData(2u, 1f, 0f)]
+    [InlineData(3u, 1f, 1f)]
+    public void SlotWithoutAParameter_RendersItsDefaultValue(uint defaultValue, float xyz, float w)
+    {
+        if (SkipWithoutMetalDevice("the default pixel input render test")) return;
+
+        uint[] words =
+        [
+            Interp(4, 0, 1, 0, 0), Interp(4, 1, 1, 0, 1),
+            Interp(5, 0, 1, 3, 0), Interp(5, 1, 1, 3, 1),
+            Interp(6, 2, 2, 1, 2),
+            Interp(7, 2, 0, 0, 2),
+            .. ExportAndEnd(4, 5, 6, 7),
+        ];
+        var control = 0x20u | (defaultValue << 8);
+        var texels = Render(PerVertexVertexSource, "per_vertex_vs", 3, words, PerspCenter,
+            Gen5PixelOutputKind.Float, languageVersion: null, cntl: [0, control, control], supportsPerVertex: false);
+        Assert.Equal(new[] { xyz, w, xyz, 10f }, texels.AsSpan((int)((3 * TargetWidth) + 7) * 4, 4).ToArray().Select(BitConverter.UInt32BitsToSingle));
+    }
+
+    // Reads that need vertex values on a parameter need none on a constant: P0 is the default, P10 and P20 are zero, and
+    // a custom-interpolated slot hands the default out for every vertex.
+    [Theory]
+    [InlineData(false, 0f)]
+    [InlineData(true, 1f)]
+    public void SlotWithoutAParameter_NeedsNoVertexValues(bool custom, float difference)
+    {
+        if (SkipWithoutMetalDevice("the default pixel input vertex value test")) return;
+
+        const uint halves = 0x20u | (1u << 19) | (1u << 20) | (3u << 24) | (3u << 8);
+        uint[] words =
+        [
+            Interp(4, 2, 1, 0, 2), Interp(5, 2, 1, 0, 0), Interp(6, 2, 1, 0, 1),
+            .. Vop3Interp(OpP1llF16, 7, 2, 0, V0),
+            .. ExportAndEnd(4, 5, 6, 7),
+        ];
+        var texels = Render(PerVertexVertexSource, "per_vertex_vs", 3, words, PerspCenter, Gen5PixelOutputKind.Float,
+            languageVersion: null, cntl: [0, 0x320, halves], customMask: custom ? 2u : 0u, supportsPerVertex: false);
+        Assert.Equal(new[] { 1f, difference, difference, 1f }, texels.AsSpan((int)((3 * TargetWidth) + 7) * 4, 4).ToArray().Select(BitConverter.UInt32BitsToSingle));
+    }
+
     private static double Interpolate((double X, double Y)[] v, double[] values, double x, double y)
     {
         double Edge((double X, double Y) a, (double X, double Y) b) => ((b.X - a.X) * (y - a.Y)) - ((b.Y - a.Y) * (x - a.X));

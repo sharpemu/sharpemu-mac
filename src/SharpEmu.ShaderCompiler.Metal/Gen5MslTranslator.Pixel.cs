@@ -1415,7 +1415,7 @@ public static partial class Gen5MslTranslator
         {
             error = string.Empty;
             if (_stage != Gen5MslStage.Pixel ||
-                !_pixelAttributes.Contains(interpolation.Attribute) ||
+                !(_pixelAttributes.Contains(interpolation.Attribute) || _defaultPixelAttributes.Contains(interpolation.Attribute)) ||
                 instruction.Destinations.Count == 0 ||
                 instruction.Destinations[0].Kind != Gen5OperandKind.VectorRegister)
             {
@@ -1425,7 +1425,8 @@ public static partial class Gen5MslTranslator
 
             var destination = instruction.Destinations[0].Value;
             var sharesVertices = _perVertexSourcedAttributes.TryGetValue(interpolation.Attribute, out var flatSource);
-            if (_perVertexAttributes.Contains(interpolation.Attribute) || IsFlatPackedAttribute(interpolation.Attribute) ||
+            if (_defaultPixelAttributes.Contains(interpolation.Attribute) ||
+                _perVertexAttributes.Contains(interpolation.Attribute) || IsFlatPackedAttribute(interpolation.Attribute) ||
                 (sharesVertices && !flatSource))
             {
                 return TryEmitInterpolationParameter(instruction, interpolation, destination, out error);
@@ -1433,7 +1434,7 @@ public static partial class Gen5MslTranslator
 
             var packed = IsPackedPixelAttribute(interpolation.Attribute);
             var channel = packed
-                ? $"as_type<float>({PixelInputField(interpolation.Attribute)}[{interpolation.Channel}])"
+                ? $"as_type<float>({WithDefaultHalf(interpolation.Attribute, interpolation.Channel, $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]")})"
                 : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
             if (IsManuallyInterpolated(interpolation.Attribute))
             {

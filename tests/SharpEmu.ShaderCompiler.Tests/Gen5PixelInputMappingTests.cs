@@ -50,6 +50,51 @@ public sealed class Gen5PixelInputMappingTests
         Assert.Equal(0u, Gen5PixelInputMapping.PerVertexParameterMask(program, [0, 1]));
     }
 
+    // SPI_PS_INPUT_CNTL: OFFSET bit 5 without FLAT_SHADE (10) is "no parameter", with it the passthrough read of a
+    // custom-interpolated parameter. DEFAULT_VAL is bits 8-9 (0000, 0001, 1110, 1111). With
+    // FP16_INTERP_MODE (bit 19) the high halves have their own USE_DEFAULT_ATTR1 (20) and DEFAULT_VAL_ATTR1 (21-22) once
+    // both ATTR0_VALID and ATTR1_VALID (24-25) are set.
+    [Theory]
+    [InlineData(0x305u, 0u, 0u, 0u)]
+    [InlineData(0x420u, 3u, 0u, 0u)]
+    [InlineData(0x721u, 3u, 0u, 0u)]
+    [InlineData(0x020u, 3u, 0xFFFFFFFFu, 0u)]
+    [InlineData(0x120u, 0u, 0xFFFFFFFFu, 0u)]
+    [InlineData(0x120u, 3u, 0xFFFFFFFFu, 0x3F800000u)]
+    [InlineData(0x220u, 2u, 0xFFFFFFFFu, 0x3F800000u)]
+    [InlineData(0x220u, 3u, 0xFFFFFFFFu, 0u)]
+    [InlineData(0x3780120u, 3u, 0xFFFFFFFFu, 0x3C003C00u)]
+    [InlineData(0x3080320u, 0u, 0x0000FFFFu, 0x00003C00u)]
+    [InlineData(0x3580005u, 0u, 0xFFFF0000u, 0x3C000000u)]
+    [InlineData(0x1180005u, 0u, 0u, 0u)]
+    [InlineData(0x2680320u, 0u, 0xFFFFFFFFu, 0x3C003C00u)]
+    public void DefaultChannel_ReadsTheDefaultFieldsOfTheSlot(uint control, uint channel, uint mask, uint bits) =>
+        Assert.Equal((mask, bits), Gen5PixelInputMapping.DefaultChannel(control, channel));
+
+    [Fact]
+    public void ASlotWithoutAParameterNeedsNoneFromTheVertexStage()
+    {
+        // Slot 1 reads every vertex and slot 2 halves, both of a default value over OFFSET 0.
+        var program = Program(Interpolation("VInterpP1F32", 0, 0), Interpolation("VInterpMovF32", 1, 0),
+            Interpolation("VInterpP1llF16", 2, 0));
+        uint[] controls = [0, 0x120, 0x3180020];
+        Assert.Equal(0u, Gen5PixelInputMapping.PerVertexParameterMask(program, controls));
+        Assert.Equal(0u, Gen5PixelInputMapping.PackedLocations(program, controls));
+        Assert.False(Gen5PixelInputMapping.ReadsVertexOrder(program, controls, 0));
+        Assert.Null(Gen5ManualInterpolation.Analyze(program, controls, 0, 2, out var reason));
+        Assert.Equal("no per-vertex input", reason);
+    }
+
+    // The slots of Demon's Souls' custom-interpolated inputs: 0x42n names parameter n.
+    [Fact]
+    public void APassthroughSlotReadsTheVerticesOfItsParameter()
+    {
+        var program = Program(Interpolation("VInterpP1F32", 0, 0), Interpolation("VInterpMovF32", 1, 0),
+            Interpolation("VInterpMovF32", 2, 0));
+        Assert.Equal(0b110u, Gen5PixelInputMapping.PerVertexParameterMask(program, [0, 0x421, 0x422]));
+        Assert.True(Gen5PixelInputMapping.ReadsVertexOrder(program, [0, 0x421, 0x422], 0b110));
+    }
+
     // RenderExecutor.RoutesForVertexOrderRewrite reads its CPU path only for a last-provoking draw whose pixel program
     // reads something the rotation of a primitive's vertices changes; a smooth-only program must stay on the GPU path.
     [Fact]
