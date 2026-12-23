@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Gpu.Metal.V2;
+using Xunit;
 
 namespace SharpEmu.Gpu.Metal.Tests;
 
