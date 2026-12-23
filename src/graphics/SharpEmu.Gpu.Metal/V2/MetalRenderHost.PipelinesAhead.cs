@@ -82,10 +82,19 @@ internal sealed partial class MetalRenderHost
         return result != PipelineAheadResult.Unresolved;
     }
 
-    // Around every wait that looks ahead: the command thread runs further ahead meanwhile, so there is more to look over.
-    private void BeginLookingAhead() => _commandThread!.BeginDeepQueue();
+    // Around every wait that looks ahead: the command thread runs further ahead meanwhile, so there is more to look over,
+    // and no background compile starts beside the ones the worker and the draws behind wait for.
+    private void BeginLookingAhead()
+    {
+        _commandThread!.BeginDeepQueue();
+        MetalCompileScheduler.Shared.WorkerWaitStarted();
+    }
 
-    private void EndLookingAhead() => _commandThread!.EndDeepQueue();
+    private void EndLookingAhead()
+    {
+        MetalCompileScheduler.Shared.WorkerWaitDone();
+        _commandThread!.EndDeepQueue();
+    }
 
     // Waits for the compile, looking ahead meanwhile. LooksAhead holds.
     private void WaitLookingAhead(Task compiling)

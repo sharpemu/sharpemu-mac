@@ -235,6 +235,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         // The compile of the held one's own pipeline.
         var own = held == Held.DispatchLibrary ? 0 : 1;
         var everythingEnded = false;
+        var backgroundHeld = false;
         var left = string.Empty;
         void Hold()
         {
@@ -245,6 +246,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
                     started += host.PipelineCompiler.TakeCounters().Started;
                     return started >= draws + own && host.PipelineCompiler.InFlight == own;
                 });
+                backgroundHeld |= MetalCompileScheduler.Shared.WorkerWaits;
                 left += $"[{Thread.CurrentThread.Name}] {host.PipelineCompiler.DescribeInFlight(12)} looks={string.Join(",", Enum.GetValues<PipelineAheadResult>().Take((int)PipelineAheadResult.Count).Select(result => $"{result}:{host.PeekPipelinesAhead(result)}"))}; ";
             }
         }
@@ -279,6 +281,9 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
 
         Assert.Empty(rig.Fatals);
         Assert.True(!ahead || everythingEnded, $"{started} compiles were started while the worker waited, in flight after it: {left}");
+        // No background compile starts beside them, until the wait is over.
+        Assert.Equal(ahead, backgroundHeld);
+        Assert.False(MetalCompileScheduler.Shared.WorkerWaits);
         var waits = host.CompilingDrawCounters.Waits - before;
         var (looks, taken, unused, failed) = host.TakePipelinesAheadCounters();
         return new(rig.ReadImage(first, Size, Size), rig.ReadImage(second, Size, Size, 8), waits, looks, taken, unused, failed);
