@@ -4576,8 +4576,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         SharpEmu.Libs.VideoOut.PresentTimeLog.Record();
         if (MetalStaticPrecompile.MeasuresHeadroom)
         {
-            var (_, idleTicks, gpuMs) = LiveCounters();
-            PrecompileHeadroom.Shared.NoteFrame(System.Diagnostics.Stopwatch.GetTimestamp(), idleTicks, gpuMs);
+            var (freeTicks, gpuMs) = HeadroomCounters();
+            PrecompileHeadroom.Shared.NoteFrame(System.Diagnostics.Stopwatch.GetTimestamp(), freeTicks, gpuMs);
         }
 
         // The worker's frame boundary: live switches it owns change here, between this frame's items and the next's.

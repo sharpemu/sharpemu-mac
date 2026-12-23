@@ -14,8 +14,13 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// The measure is the GPU worker's busy time plus the GPU's, over the time that passed: past 1 the two no longer fit
 /// one after the other into the frame. Games that hold 60 fps measured 0.3 to 0.75; Demon's Souls and a GPU-bound
 /// title below its rate measured 1.07 to 1.25. The two limits lie between, apart from each other so that one frame
-/// more or less of work does not switch it back and forth. A game that is slow for a reason other than rendering (its
-/// own code) is not recognised.
+/// more or less of work does not switch it back and forth.
+/// </para>
+/// <para>
+/// What it does not see: a game that is slow for a reason other than rendering (its own code), and the GPU time of the
+/// buffers that had not quite finished when the worker looked (gpu_unsampled in the periodic line, a quarter of them in
+/// Demon's Souls), so a game whose GPU work sits in one or two long buffers per frame can pass as having room. Buffers
+/// that ran at the same time count twice.
 /// </para>
 /// The worker notes its frames; any thread asks. Without frames (a loading screen that presents nothing) there is room.
 /// </summary>
@@ -31,7 +36,7 @@ internal sealed class PrecompileHeadroom(long frequency)
     internal const double StaleSeconds = 2;
 
     private long _start;
-    private long _startIdle;
+    private long _startFree;
     private double _startGpuMs;
     private long _last;
     private bool _short;
@@ -41,16 +46,16 @@ internal sealed class PrecompileHeadroom(long frequency)
     /// <summary>The last measurement, for the log.</summary>
     internal double Load { get; private set; }
 
-    /// <summary>The worker's frame boundary, with its idle ticks and the GPU's busy milliseconds since the start (MetalRenderHost.LiveCounters).</summary>
-    public void NoteFrame(long now, long idleTicks, double gpuMs)
+    /// <summary>The worker's frame boundary, with the ticks it was idle or waited for the GPU and the GPU's busy milliseconds, both since the start (MetalRenderHost.HeadroomCounters).</summary>
+    public void NoteFrame(long now, long freeTicks, double gpuMs)
     {
         var gap = now - _last;
         Volatile.Write(ref _last, now);
         var elapsed = now - _start;
         // The first frame, the first after a pause in presenting, or one of a new render host, whose counters start again.
-        if (_start == 0 || gap > StaleSeconds * frequency || idleTicks < _startIdle || gpuMs < _startGpuMs)
+        if (_start == 0 || gap > StaleSeconds * frequency || freeTicks < _startFree || gpuMs < _startGpuMs)
         {
-            Restart(now, idleTicks, gpuMs);
+            Restart(now, freeTicks, gpuMs);
             Volatile.Write(ref _short, false);
             return;
         }
@@ -60,20 +65,20 @@ internal sealed class PrecompileHeadroom(long frequency)
             return;
         }
 
-        var worker = Math.Max(0, 1 - (idleTicks - _startIdle) / (double)elapsed);
+        var worker = Math.Max(0, 1 - (freeTicks - _startFree) / (double)elapsed);
         var gpu = (gpuMs - _startGpuMs) / 1000 * frequency / elapsed;
         Load = worker + gpu;
         Volatile.Write(ref _short, Load >= (_short ? RoomBelow : ShortFrom));
-        Restart(now, idleTicks, gpuMs);
+        Restart(now, freeTicks, gpuMs);
     }
 
     /// <summary>Whether the frames of now leave no room for background compiling.</summary>
     public bool IsShort(long now) => Volatile.Read(ref _short) && now - Volatile.Read(ref _last) <= StaleSeconds * frequency;
 
-    private void Restart(long now, long idleTicks, double gpuMs)
+    private void Restart(long now, long freeTicks, double gpuMs)
     {
         _start = now;
-        _startIdle = idleTicks;
+        _startFree = freeTicks;
         _startGpuMs = gpuMs;
     }
 }

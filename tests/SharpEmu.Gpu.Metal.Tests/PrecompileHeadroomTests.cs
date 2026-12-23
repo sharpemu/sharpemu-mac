@@ -90,4 +90,12 @@ public sealed class PrecompileHeadroomTests
     [InlineData(100.5, 100.0, 0)]
     public void ACommandBufferWithoutAStartTookNoGpuTime(double start, double end, double seconds) =>
         Assert.Equal(seconds, MetalRenderHost.ExecutionSeconds(start, end), 9);
+
+    [Theory]
+    [InlineData(100.0, 100.0125, "12.50")]
+    [InlineData(100.0125, 100.0, "-12.50")]
+    [InlineData(0, 135_583, "n/a")]
+    [InlineData(135_583, 0, "n/a")]
+    public void ALogLineNamesNoSpanFromATimeMetalDidNotGive(double from, double to, string text) =>
+        Assert.Equal(text, MetalRenderHost.SpanMs(from, to));
 }

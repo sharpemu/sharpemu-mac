@@ -274,7 +274,13 @@ internal sealed partial class MetalRenderHost
 
         var start = MetalNative.SendDouble(buffer, SelGpuStartTime);
         var end = MetalNative.SendDouble(buffer, SelGpuEndTime);
-        MetalShaderProfile.Note(key, detail, Math.Max(end - start, 0.0));
+        if (start <= 0)
+        {
+            MetalShaderProfile.NoteFailure(key, detail, status, "finished without its GPU times");
+            return;
+        }
+
+        MetalShaderProfile.Note(key, detail, ExecutionSeconds(start, end));
     }
 
     private long _profileTransfers;

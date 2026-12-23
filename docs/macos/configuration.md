@@ -152,8 +152,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_SHADER_PRECOMPILE_ONLY` | off | `1` holds the guest, compiles everything, then exits. CLI: `--precompile-only`. |
 | `SHARPEMU_SHADER_PRECOMPILE_JOBS` | `2` | Threads of the background compile, 1 to 16. |
 | `SHARPEMU_SHADER_PRECOMPILE_BUDGET` | `3000` | New libraries one session may store. |
-| `SHARPEMU_SHADER_PRECOMPILE_YIELD` | on | The background compile's planned units wait while the game's frames leave no room: the GPU worker's and the GPU's busy time together fill the frame (from 95% on, until below 85%, measured over a second). Programs the game has just created are compiled in any case. `0` compiles all the time (Demon's Souls at 1080p: about 6 ms per frame). A live switch (below). |
-| `SHARPEMU_SHADER_PRECOMPILE_CARRY` | on | Units an earlier build finished (its kept done lists) are planned last; 256 of them are translated, and when at most 1 in 100 stores a library the archive lacked, the rest are listed as done without translating. `0` translates every unit again after each build. |
+| `SHARPEMU_SHADER_PRECOMPILE_YIELD` | on | The background compile's planned units wait while the game's frames leave no room: the GPU worker's and the GPU's busy time together fill the frame (from 95% on, until below 85%, measured over a second). Programs the game has just created do not wait. `0` compiles all the time (Demon's Souls at 1080p: about 6 ms per frame). A live switch (below). |
 | `SHARPEMU_SHADER_SCAN` | `shaders` | Which game files the background compile scans: `shaders`, `all` or `off`. |
 | `SHARPEMU_SHADER_PRECOMPILE_COMPUTE` | off | `1` includes compute programs in the background compile. |
 | `SHARPEMU_PREWARM_PROGRESS` | on | `0` hides the progress bar drawn over the splash during the prewarm. |

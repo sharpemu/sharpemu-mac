@@ -56,24 +56,6 @@ internal static class MetalStaticPrecompile
     internal const string BudgetVariable = "SHARPEMU_SHADER_PRECOMPILE_BUDGET";
     internal const string ScanVariable = "SHARPEMU_SHADER_SCAN";
     internal const string ComputeVariable = "SHARPEMU_SHADER_PRECOMPILE_COMPUTE";
-    internal const string CarryVariable = "SHARPEMU_SHADER_PRECOMPILE_CARRY";
-
-    /// <summary>
-    /// Whether the units an earlier build finished (the kept done lists of other translator
-    /// stamps, <see cref="MaxOtherDoneFiles"/>) are carried over instead of translated again
-    /// (SHARPEMU_SHADER_PRECOMPILE_CARRY, on unless 0). A new build is a new stamp, yet the MSL
-    /// of nearly every unit comes out the same and its library is already in the archive (Demon's
-    /// Souls: 49,509 of 49,788 translations found their library present in one session). So the
-    /// units no build finished go first; then <see cref="CarrySample"/> carried units spread over
-    /// the rest are translated as before, and when no more than one in a hundred of them stores
-    /// a library the archive lacked, the rest are listed as done under this stamp untranslated.
-    /// Past that share the translators changed what they emit, and every carried unit is
-    /// translated again. With 0 they are planned as units no build finished, as before.
-    /// </summary>
-    internal static bool CarryEnabled { get; } = Environment.GetEnvironmentVariable(CarryVariable) != "0";
-
-    /// <summary>The carried units translated to decide whether the rest are trusted.</summary>
-    internal const int CarrySample = 256;
 
     /// <summary>
     /// Compute programs only with SHARPEMU_SHADER_PRECOMPILE_COMPUTE=1: a compute's
@@ -109,22 +91,17 @@ internal static class MetalStaticPrecompile
     private static readonly nint SelNewFunctionWithName = MetalNative.Selector("newFunctionWithName:");
 
     private static readonly object _gate = new();
-    private static readonly ConcurrentQueue<StaticShaderJob> _created = new();
+    private static readonly StaticUnitQueue _units = new();
     private static readonly ConcurrentDictionary<ulong, byte> _done = new();
-    // Units an earlier translator stamp finished (its kept done lists), not yet done under this one.
-    private static readonly HashSet<ulong> _carried = [];
     private static readonly ConcurrentDictionary<UInt128, byte> _inFlight = new();
     private static readonly ConcurrentDictionary<string, nint> _stubs = new(StringComparer.Ordinal);
     private static readonly ManualResetEventSlim _finished = new(false);
     private static StaticShaderPlanner? _planner;
     private static FileStream? _doneFile;
-    private static List<StaticShaderJob> _plan = [];
     private static MetalCompileThread[] _threads = [];
-    private static int _next = -1;
     private static bool _started;
     private static volatile bool _stopping;
     private static volatile bool _phase;
-    private static volatile bool _planned;
     private static readonly CancellationTokenSource _scanCancel = new();
     private static string _titleId = string.Empty;
     private static string _seedPath = string.Empty;
@@ -137,22 +114,13 @@ internal static class MetalStaticPrecompile
     private static int _underivable;
     private static int _failed;
     private static int _jobsDone;
-    private static int _createdJobs;
-    private static long _startedTicks;
-    // The carried sample: plan indices [_sampleStart, _sampleEnd); the units past it are carried.
-    private static int _sampleStart = int.MaxValue;
-    private static int _sampleEnd = int.MaxValue;
-    private static int _sampleDone;
-    private static int _sampleChanged;
-    // 0: no carried units or no verdict yet; 1: the rest trusted; 2: the rest translated.
-    private static volatile int _carryVerdict;
-    private static int _trusted;
     private const int YieldPollMs = 100;
-    // Worker time spent waiting for room, over all workers.
+    // Worker time the plan spent waiting for room, over all workers.
     private static long _yieldedMs;
     private static int _yieldReported;
-    // The workers run and take planned units: only then does the render host measure the frames.
+    // The workers run beside the game: the render host notes its frames in PrecompileHeadroom.
     private static volatile bool _measuresHeadroom;
+    private static long _startedTicks;
 
     /// <summary>Whether the precompile (and the capture of created programs) runs: SHARPEMU_SHADER_CACHE, on unless off.</summary>
     public static bool Enabled { get; } = ShaderCacheSwitch(Environment.GetEnvironmentVariable(CacheVariable)) &&
@@ -165,7 +133,7 @@ internal static class MetalStaticPrecompile
 
     /// <summary>The counters of this session's precompile, for the log and tests.</summary>
     public static (int Jobs, int Done, int Stored, long StoredBytes, int Present, int Underivable, int Failed) Counters =>
-        (Volatile.Read(ref _plan).Count + Volatile.Read(ref _createdJobs), Volatile.Read(ref _jobsDone), Volatile.Read(ref _stored),
+        (_units.Count, Volatile.Read(ref _jobsDone), Volatile.Read(ref _stored),
             Interlocked.Read(ref _storedBytes), Volatile.Read(ref _present), Volatile.Read(ref _underivable), Volatile.Read(ref _failed));
 
     internal static bool ShaderCacheSwitch(string? value, bool fallback = true) =>
@@ -231,12 +199,12 @@ internal static class MetalStaticPrecompile
         }
 
         // The plan is ready once the scan is done.
-        while (!_finished.IsSet && !_planned && !_stopping)
+        while (!_finished.IsSet && !_units.Planned && !_stopping)
         {
             _finished.Wait(100);
         }
 
-        var remaining = Math.Max(0, Volatile.Read(ref _plan).Count - Math.Max(0, Volatile.Read(ref _next)));
+        var remaining = _units.PlanLeft;
         if (!_finished.IsSet)
         {
             MetalShaderPrewarm.Gate.SetTotal(remaining, MetalWarmupPhase.Static);
@@ -254,7 +222,7 @@ internal static class MetalStaticPrecompile
         var (jobs, done, stored, bytes, present, underivable, failed) = Counters;
         return string.Create(CultureInfo.InvariantCulture,
             $"static_jobs={jobs} static_done={done} static_stored={stored} static_mb={bytes / 1048576.0:F1} " +
-            $"static_present={present} static_underivable={underivable} static_failed={failed} static_trusted={Volatile.Read(ref _trusted)} " +
+            $"static_present={present} static_underivable={underivable} static_failed={failed} " +
             $"static_yielded_s={Interlocked.Read(ref _yieldedMs) / 1000}");
     }
 
@@ -335,8 +303,7 @@ internal static class MetalStaticPrecompile
         {
             if (!_done.ContainsKey(job.Id) && (IncludeComputes || job.Kind != StaticShaderKind.Compute))
             {
-                _created.Enqueue(job);
-                Interlocked.Increment(ref _createdJobs);
+                _units.AddCreated(job);
             }
         });
 
@@ -394,127 +361,14 @@ internal static class MetalStaticPrecompile
             plan.RemoveAll(static job => job.Kind == StaticShaderKind.Compute);
         }
 
-        plan = OrderCarried(plan, hold);
-        Volatile.Write(ref _plan, plan);
-        _planned = true;
+        _units.SetPlan(plan);
         Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"[LOADER][INFO] Shader precompile (static): programs={planner.Programs} pairs={planner.Pairs} " +
             $"signatures={planner.Signatures} states={planner.States} jobs={plan.Count} done_before={_done.Count} " +
-            $"created_jobs={Volatile.Read(ref _createdJobs)} budget={(hold ? "all" : _budget.ToString(CultureInfo.InvariantCulture))} " +
+            $"created_jobs={_units.CreatedCount} budget={(hold ? "all" : _budget.ToString(CultureInfo.InvariantCulture))} " +
             $"threads={jobs} archive_mb={_startBytes / 1048576.0:F0} " +
-            $"interpolant_variant={(planner.SecondInterpolantVariant ? 2 : 1)} votes={planner.FirstVariantVotes}/{planner.SecondVariantVotes} " +
-            $"carried={(_sampleStart == int.MaxValue ? 0 : plan.Count - _sampleStart)} " +
-            $"carry_sample={(_sampleStart == int.MaxValue ? 0 : _sampleEnd - _sampleStart)}"));
+            $"interpolant_variant={(planner.SecondInterpolantVariant ? 2 : 1)} votes={planner.FirstVariantVotes}/{planner.SecondVariantVotes}"));
     }
-
-    // Orders the plan (CarryEnabled) and publishes the carried sample's bounds.
-    private static List<StaticShaderJob> OrderCarried(List<StaticShaderJob> plan, bool hold)
-    {
-        if (!CarryEnabled || hold || _carried.Count == 0)
-        {
-            return plan;
-        }
-
-        var (ordered, sampleStart, sampleEnd) = OrderCarried(plan, _carried, CarrySample);
-        if (sampleStart == sampleEnd)
-        {
-            return ordered;
-        }
-
-        _sampleEnd = sampleEnd;
-        Volatile.Write(ref _sampleStart, sampleStart);
-        return ordered;
-    }
-
-    /// <summary>
-    /// The plan with the units <paramref name="carried"/> does not name first, in their order,
-    /// then <paramref name="sampleSize"/> carried units spread evenly over the carried ones,
-    /// then the other carried units. With no more carried units than the sample, they follow
-    /// the others as plain units and the sample is empty (start == end).
-    /// </summary>
-    internal static (List<StaticShaderJob> Plan, int SampleStart, int SampleEnd) OrderCarried(
-        IReadOnlyList<StaticShaderJob> plan, IReadOnlySet<ulong> carried, int sampleSize)
-    {
-        var ordered = new List<StaticShaderJob>(plan.Count);
-        var carriedJobs = new List<StaticShaderJob>();
-        foreach (var job in plan)
-        {
-            (carried.Contains(job.Id) ? carriedJobs : ordered).Add(job);
-        }
-
-        var sampleStart = ordered.Count;
-        if (carriedJobs.Count <= sampleSize)
-        {
-            ordered.AddRange(carriedJobs);
-            return (ordered, sampleStart, sampleStart);
-        }
-
-        var (sample, rest) = SplitSample(carriedJobs, sampleSize);
-        ordered.AddRange(sample);
-        ordered.AddRange(rest);
-        return (ordered, sampleStart, sampleStart + sample.Count);
-    }
-
-    /// <summary><paramref name="count"/> items spread evenly over <paramref name="items"/>, and the others in their order.</summary>
-    internal static (List<T> Sample, List<T> Others) SplitSample<T>(IReadOnlyList<T> items, int count)
-    {
-        var sample = new List<T>(count);
-        var rest = new List<T>(Math.Max(0, items.Count - count));
-        var picked = 0;
-        for (var index = 0; index < items.Count; index++)
-        {
-            // Item index is picked when it is the first at or past the next stride point.
-            if (picked < count && (long)index * count >= (long)picked * items.Count)
-            {
-                sample.Add(items[index]);
-                picked++;
-            }
-            else
-            {
-                rest.Add(items[index]);
-            }
-        }
-
-        return (sample, rest);
-    }
-
-    // A sampled carried unit is done; the last one decides whether the rest are trusted.
-    private static void NoteSample(bool changed)
-    {
-        if (changed)
-        {
-            Interlocked.Increment(ref _sampleChanged);
-        }
-
-        var size = _sampleEnd - _sampleStart;
-        if (Interlocked.Increment(ref _sampleDone) != size)
-        {
-            return;
-        }
-
-        var changedCount = Volatile.Read(ref _sampleChanged);
-        var trust = TrustCarried(size, changedCount);
-        if (trust)
-        {
-            var plan = Volatile.Read(ref _plan);
-            var ids = new List<ulong>(plan.Count - _sampleEnd);
-            for (var index = _sampleEnd; index < plan.Count; index++)
-            {
-                ids.Add(plan[index].Id);
-            }
-
-            MarkDone(ids);
-            Interlocked.Add(ref _trusted, ids.Count);
-        }
-
-        _carryVerdict = trust ? 1 : 2;
-        Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"[LOADER][INFO] Shader precompile (static) carried units: sampled={size} changed={changedCount} " +
-            $"{(trust ? $"trusted={Volatile.Read(ref _trusted)}" : $"translating={Volatile.Read(ref _plan).Count - _sampleEnd}")}"));
-    }
-
-    /// <summary>Whether a sample of <paramref name="sampled"/> carried units, <paramref name="changed"/> of which stored a library, lets the rest be trusted.</summary>
-    internal static bool TrustCarried(int sampled, int changed) => sampled > 0 && changed * 100L <= sampled;
 
     private static void Scan(StaticShaderPlanner planner, string root, string scan, bool hold)
     {
@@ -591,6 +445,7 @@ internal static class MetalStaticPrecompile
         }
 
         var lastReport = Stopwatch.GetTimestamp();
+        Func<bool> planWaits = hold ? static () => false : MustYield;
         while (!_stopping)
         {
             if (!hold && (Volatile.Read(ref _stored) >= _budget ||
@@ -599,68 +454,37 @@ internal static class MetalStaticPrecompile
                 break;
             }
 
-            // A carried sample unit counts toward the verdict when it is taken from the plan.
-            var sampled = false;
-            if (!_created.TryDequeue(out var job))
+            var taken = _units.Take(planWaits, out var job);
+            if (taken == StaticUnitQueue.Taken.PlanDone && hold)
             {
-                var plan = Volatile.Read(ref _plan);
-                var index = Volatile.Read(ref _next) + 1;
-                if (index >= _sampleEnd && index < plan.Count && _carryVerdict != 2)
-                {
-                    // Past the carried sample: wait for its verdict; once trusted, the plan is done.
-                    if (_carryVerdict == 0)
-                    {
-                        Thread.Sleep(100);
-                        continue;
-                    }
+                break;
+            }
 
-                    index = plan.Count;
-                }
+            if (taken == StaticUnitQueue.Taken.PlanWaits)
+            {
+                Thread.Sleep(YieldPollMs);
+                Interlocked.Add(ref _yieldedMs, YieldPollMs);
+                continue;
+            }
 
-                if (index >= plan.Count)
-                {
-                    // Created programs keep arriving while the game runs; the plan does not.
-                    if (hold && _planned)
-                    {
-                        break;
-                    }
-
-                    Thread.Sleep(250);
-                    continue;
-                }
-
-                // Only the plan waits: a program the game has just created is likely to be drawn soon.
-                if (!hold && MustYield())
-                {
-                    Thread.Sleep(YieldPollMs);
-                    Interlocked.Add(ref _yieldedMs, YieldPollMs);
-                    continue;
-                }
-
-                if (Interlocked.CompareExchange(ref _next, index, index - 1) != index - 1)
-                {
-                    continue;
-                }
-
-                job = plan[index];
-                sampled = index >= Volatile.Read(ref _sampleStart) && index < _sampleEnd;
+            if (taken != StaticUnitQueue.Taken.Unit)
+            {
+                // Created programs keep arriving while the game runs; the plan does not.
+                Thread.Sleep(250);
+                continue;
             }
 
             if (_done.ContainsKey(job.Id))
             {
-                // Done this session by another route (a created program): nothing new to learn.
-                if (sampled)
-                {
-                    NoteSample(changed: false);
-                }
-
                 continue;
             }
 
-            var stored = 0;
             try
             {
-                stored = Process(planner, archive, device, compiler, job);
+                if (!Process(planner, archive, device, compiler, job))
+                {
+                    break;
+                }
             }
             catch (Exception exception) when (!_stopping)
             {
@@ -675,11 +499,6 @@ internal static class MetalStaticPrecompile
 
             MarkDone(job.Id);
             Interlocked.Increment(ref _jobsDone);
-            if (sampled)
-            {
-                NoteSample(stored > 0);
-            }
-
             if (_phase)
             {
                 MetalShaderPrewarm.Gate.Advance();
@@ -693,14 +512,13 @@ internal static class MetalStaticPrecompile
         }
     }
 
-    // The libraries the unit stored.
-    private static int Process(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, in StaticShaderJob job)
+    // False when the session's end interrupted the unit: it is not done, and the next session takes it again.
+    private static bool Process(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, in StaticShaderJob job)
     {
-        var stored = 0;
         if (!planner.TryBuild(job, out var build, out _))
         {
             Interlocked.Increment(ref _underivable);
-            return stored;
+            return true;
         }
 
         foreach (var shader in Translate(build, compiler, MetalStableImageLimits.Of(device)))
@@ -719,13 +537,12 @@ internal static class MetalStaticPrecompile
                 using var slot = MetalCompileScheduler.Shared.EnterPrewarm(static () => _stopping);
                 if (!slot.Entered)
                 {
-                    return stored;
+                    return false;
                 }
 
                 var bytes = Store(archive, device, shader, key, out var error);
                 if (bytes > 0)
                 {
-                    stored++;
                     Interlocked.Increment(ref _stored);
                     Interlocked.Add(ref _storedBytes, bytes);
                 }
@@ -740,7 +557,7 @@ internal static class MetalStaticPrecompile
             }
         }
 
-        return stored;
+        return true;
     }
 
     /// <summary>The MSL a build translates to, through the request builders of recorded programs.</summary>
@@ -1052,22 +869,12 @@ internal static class MetalStaticPrecompile
             // to MaxOtherDoneFiles, as the library and prewarm lists are: a start of a build
             // that is used again (one checkout's, then another's) would otherwise translate
             // every unit again behind the game (The Oregon Trail: 1399 programs over 126 s).
-            var others = new DirectoryInfo(metalDirectory).GetFiles("static-precompile-*.done")
-                .Where(file => !string.Equals(file.Name, name, StringComparison.Ordinal))
-                .OrderByDescending(static file => file.LastWriteTimeUtc)
-                .ToList();
-            foreach (var other in others.Skip(MaxOtherDoneFiles))
+            foreach (var other in new DirectoryInfo(metalDirectory).GetFiles("static-precompile-*.done")
+                         .Where(file => !string.Equals(file.Name, name, StringComparison.Ordinal))
+                         .OrderByDescending(static file => file.LastWriteTimeUtc)
+                         .Skip(MaxOtherDoneFiles))
             {
                 other.Delete();
-            }
-
-            var carried = new HashSet<ulong>();
-            if (CarryEnabled)
-            {
-                foreach (var other in others.Take(MaxOtherDoneFiles))
-                {
-                    carried.UnionWith(ReadDone(other.FullName));
-                }
             }
 
             var file = new FileStream(Path.Combine(metalDirectory, name), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
@@ -1077,9 +884,6 @@ internal static class MetalStaticPrecompile
             {
                 _done.TryAdd(id, 0);
             }
-
-            carried.ExceptWith(_done.Keys);
-            _carried.UnionWith(carried);
 
             file.SetLength(bytes.Length);
             file.Position = bytes.Length;
@@ -1091,54 +895,6 @@ internal static class MetalStaticPrecompile
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             Console.Error.WriteLine($"[LOADER][WARN] Shader precompile progress unavailable: {exception.Message}");
-        }
-    }
-
-    // The ids of a done list; a torn last entry is left out.
-    private static IEnumerable<ulong> ReadDone(string path)
-    {
-        byte[] bytes;
-        try
-        {
-            bytes = File.ReadAllBytes(path);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            Console.Error.WriteLine($"[LOADER][WARN] Shader precompile: an earlier build's progress is unreadable: {exception.Message}");
-            return [];
-        }
-
-        return MemoryMarshal.Cast<byte, ulong>(bytes.AsSpan(0, bytes.Length - bytes.Length % sizeof(ulong))).ToArray();
-    }
-
-    // Lists many units at once (the trusted carried units), in one write.
-    private static void MarkDone(List<ulong> ids)
-    {
-        var added = new List<ulong>(ids.Count);
-        foreach (var id in ids)
-        {
-            if (_done.TryAdd(id, 0))
-            {
-                added.Add(id);
-            }
-        }
-
-        lock (_gate)
-        {
-            if (_doneFile is not { } file || added.Count == 0)
-            {
-                return;
-            }
-
-            try
-            {
-                file.Write(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(added)));
-                file.Flush();
-            }
-            catch (IOException)
-            {
-                // Only the next start's skipping depends on it.
-            }
         }
     }
 
