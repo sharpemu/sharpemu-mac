@@ -53,12 +53,14 @@ public sealed unsafe partial class MetalImageAliasTests
     }
 
     // The large image is 64 linear rows of 256 bytes. A fill of whole rows leaves nothing to write back; one that cuts
-    // rows writes back those rows alone. Either way the image keeps the rest in its texture and reads the fill back.
+    // rows writes back those rows alone, each once, also when it lies inside one. Either way the image keeps the rest in
+    // its texture and reads the fill back.
     [Theory]
     [InlineData(0x1000UL, 0x800UL)]
     [InlineData(0x1080UL, 0x800UL, 0x1000UL, 0x1800UL)]
     [InlineData(0x0UL, 0x400UL)]
     [InlineData(0x3C80UL, 0x380UL, 0x3C00UL)]
+    [InlineData(0x1040UL, 0x40UL, 0x1000UL)]
     public void AFillInsideAGpuWrittenImagePublishesOnlyTheRowsItCuts(ulong offset, ulong size, params ulong[] cutRows)
     {
         if (!RequireDevice()) return;
