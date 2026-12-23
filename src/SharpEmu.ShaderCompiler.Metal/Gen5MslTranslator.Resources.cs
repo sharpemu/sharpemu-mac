@@ -106,38 +106,46 @@ public static partial class Gen5MslTranslator
             request = ShareLinkedCallBodies(request, out sharedCalls);
         }
 
-        var context = new CompilationContext(request, options, sharedCalls);
-        var compiled = context.TryCompile(out shader, out error);
-        if (!compiled && context.HalfLocalLoopExchanged)
+        // A translation can find in its own text that something it took for local to a half or to a
+        // lane is not. The program is then translated again without that, until nothing is left to
+        // give up: each round gives up a setting for good or refuses at least one more branch.
+        var refusedHalfBranches = new HashSet<uint>();
+        var halfBranchRounds = 0;
+        while (true)
         {
-            options = options with { HalfLocalWaveLoops = false };
-            context = new CompilationContext(request, options, sharedCalls);
-            compiled = context.TryCompile(out shader, out error);
-        }
-
-        if (!compiled && context.HalfLocalBranchExchanged)
-        {
-            if (Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCH_REPORT") == "1")
+            var context = new CompilationContext(request, options, sharedCalls, refusedHalfBranches);
+            if (context.TryCompile(out shader, out error))
             {
-                Console.Error.WriteLine($"[MSL][HALF-BRANCH] 0x{request.Hash:X16} program retranslated: an accepted body exchanged");
+                break;
             }
 
-            options = options with { HalfLocalExecBranches = false };
-            context = new CompilationContext(request, options, sharedCalls);
-            compiled = context.TryCompile(out shader, out error);
-        }
-
-        if (!compiled)
-        {
-            // A run of VALU writes emitted something that is not lane-local; the program is
-            // translated again with a guard on every write.
-            if (!context.ExecRunRefused)
+            if (options.HalfLocalWaveLoops && context.HalfLocalLoopExchanged)
             {
-                return false;
+                options = options with { HalfLocalWaveLoops = false };
             }
-
-            Interlocked.Increment(ref _execRunsRefused);
-            if (!new CompilationContext(request, options with { ExecRuns = false }, sharedCalls).TryCompile(out shader, out error))
+            else if (options.HalfLocalExecBranches && context.ExchangingHalfBranches.Count != 0)
+            {
+                refusedHalfBranches.UnionWith(context.ExchangingHalfBranches);
+                if (++halfBranchRounds == MaxHalfBranchRounds)
+                {
+                    options = options with { HalfLocalExecBranches = false };
+                }
+            }
+            else if (options.ExactLaneUnobservedWrites && context.ExactLanesRefusal is { } refusal)
+            {
+                // Not a guess: the previous analysis bounds every register an instruction may read.
+                Interlocked.Increment(ref _exactLanesRefused);
+                Console.Error.WriteLine($"[MSL][EXACT-LANES] 0x{request.Hash:X16} retranslated with the previous analysis: {refusal}");
+                options = options with { ExactLaneUnobservedWrites = false };
+            }
+            else if (options.ExecRuns && context.ExecRunRefused)
+            {
+                // A run of VALU writes emitted something that is not lane-local: a guard on every write.
+                Interlocked.Increment(ref _execRunsRefused);
+                Console.Error.WriteLine($"[MSL][EXEC-RUNS] 0x{request.Hash:X16} retranslated with a guard per write");
+                options = options with { ExecRuns = false };
+            }
+            else
             {
                 return false;
             }
@@ -147,6 +155,9 @@ public static partial class Gen5MslTranslator
         Gen5MslDump.Write(request, shader);
         return true;
     }
+
+    /// <summary>Translations that may each refuse more half-local branches before the program is left without any.</summary>
+    private const int MaxHalfBranchRounds = 4;
 
     private static long _standInClockPrograms;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> StandInClockHashes = new();
@@ -262,8 +273,10 @@ public static partial class Gen5MslTranslator
         private readonly Gen5MslCodegenOptions _options;
         private readonly SharedCallBodies? _sharedCalls;
 
-        public CompilationContext(ShaderCompileRequest request, Gen5MslCodegenOptions options, SharedCallBodies? sharedCalls = null)
+        public CompilationContext(ShaderCompileRequest request, Gen5MslCodegenOptions options, SharedCallBodies? sharedCalls,
+            IReadOnlySet<uint> refusedHalfBranches)
         {
+            _refusedHalfBranches = refusedHalfBranches;
             _request = request;
             _options = options;
             _sharedCalls = sharedCalls;
@@ -892,12 +905,11 @@ public static partial class Gen5MslTranslator
 
         // ---- scalar memory ----
 
-        // One dword of a buffer whose V# lives in scalar registers rather than in a host
-        // binding. The descriptor's first two dwords are its base address, its stride and
-        // record count say how far it reaches, and a read past that is zero - the bound
-        // the hardware applies - rather than whatever guest bytes follow the buffer.
-        private string DeviceDescriptorWord(uint descriptorRegister, string byteOffset) =>
-            DeviceDescriptorWord(DeviceDescriptorBounds(descriptorRegister), byteOffset);
+        // A device-address read whose result each lane keeps to itself, in the lanes EXEC has on only. The guard of
+        // the store it feeds does not say so: that one goes where no other lane reads the register, and a value held
+        // in a temporary is read before it. A lane that is off holds an address the program never uses, and the page
+        // table reports what it is asked for: a miss, a granule no submission named, a released page.
+        private string LaneDeviceLoad(string load) => _execKnownFull ? load : $"exec ? {load} : 0u";
 
         // The reach of a V# held in scalar registers: its base address, byte size and stride.
         private (string Base, string Size, string Stride) DeviceDescriptorBounds(uint descriptorRegister)
@@ -911,15 +923,21 @@ public static partial class Gen5MslTranslator
             return (baseAddress, size, stride);
         }
 
-        // The byte offset may differ per lane; a read past the descriptor's size is zero. A
-        // GLC read takes the device-coherent value (coherent_load_prelude).
-        private string DeviceDescriptorWord((string Base, string Size, string Stride) descriptor, string byteOffset, bool glc = false)
+        // One dword of a buffer whose V# lives in scalar registers rather than in a host
+        // binding. The descriptor's first two dwords are its base address, its stride and
+        // record count say how far it reaches, and a read past that is zero - the bound
+        // the hardware applies - rather than whatever guest bytes follow the buffer. A GLC
+        // read takes the device-coherent value (coherent_load_prelude). perLane: a vector load,
+        // whose offset is a lane's own and which a lane EXEC has off does not perform
+        // (LaneDeviceLoad); a scalar load runs whatever EXEC is.
+        private string DeviceDescriptorWord((string Base, string Size, string Stride) descriptor, string byteOffset, bool glc, bool perLane)
         {
             var address = DeviceDescriptorWordAddress(descriptor, byteOffset);
+            var inRange = DeviceDescriptorWordInRange(descriptor, byteOffset);
             _usesCoherentLoads |= glc;
             return Temp(
                 "uint",
-                $"({DeviceDescriptorWordInRange(descriptor, byteOffset)} ? " +
+                $"({(perLane ? ExecCondition(inRange) : inRange)} ? " +
                 $"sharpemu_load_device_dword{(glc ? "_coherent" : string.Empty)}({DeviceArguments}, {address}) : 0u)");
         }
 
@@ -1061,7 +1079,8 @@ public static partial class Gen5MslTranslator
         // A formatted load from a V# held in scalar registers: the element's bytes are read
         // through the device-address page table at an offset from the descriptor's base, and
         // a component whose bytes reach past the descriptor's size is out of range. A read
-        // runs only when it is in range, so it never touches the guest bytes that follow.
+        // runs only when it is in range, so it never touches the guest bytes that follow,
+        // and only in the lanes EXEC has on (LaneDeviceLoad).
         private FormatMemory DeviceFormatMemory((string Base, string Size, string Stride) descriptor, bool glc = false)
         {
             _usesCoherentLoads |= glc;
@@ -1069,7 +1088,7 @@ public static partial class Gen5MslTranslator
                 (byteOffset, bytes) => Temp("bool", DeviceBufferFits(descriptor, byteOffset, bytes)),
                 (byteOffset, bytes, inBounds) => Temp(
                     "uint",
-                    $"({bytes} != 0u && {inBounds}) ? sharpemu_load_device_unaligned{(glc ? "_coherent" : string.Empty)}({DeviceArguments}, " +
+                    $"({ExecCondition($"{bytes} != 0u && {inBounds}")}) ? sharpemu_load_device_unaligned{(glc ? "_coherent" : string.Empty)}({DeviceArguments}, " +
                     $"({descriptor.Base} + (ulong){byteOffset}) & {FormatULong(DeviceAddressPaging.AddressMask)}, {bytes}) : 0u"),
                 LoadWords: null,
                 ZeroInvalidFormat: true);
@@ -1463,7 +1482,7 @@ public static partial class Gen5MslTranslator
                 _usesCoherentLoads |= control.Glc;
                 StoreSubdwordLoad(
                     control.VectorData,
-                    $"{inRange} ? (sharpemu_load_device_unaligned{(control.Glc ? "_coherent" : string.Empty)}({DeviceArguments}, {address}, {loadBytes}u) & {FormatUInt(loadBytes == 1 ? 0xFFu : 0xFFFFu)}) : 0u",
+                    $"{ExecCondition(inRange)} ? (sharpemu_load_device_unaligned{(control.Glc ? "_coherent" : string.Empty)}({DeviceArguments}, {address}, {loadBytes}u) & {FormatUInt(loadBytes == 1 ? 0xFFu : 0xFFFFu)}) : 0u",
                     loadBytes,
                     signExtend,
                     subwordD16,
@@ -1489,7 +1508,7 @@ public static partial class Gen5MslTranslator
 
                 for (uint index = 0; index < control.DwordCount; index++)
                 {
-                    StoreVector(control.VectorData + index, DeviceDescriptorWord(descriptor, byteOffset.At(index * sizeof(uint)), control.Glc));
+                    StoreVector(control.VectorData + index, DeviceDescriptorWord(descriptor, byteOffset.At(index * sizeof(uint)), control.Glc, perLane: true));
                 }
 
                 return true;
@@ -1741,7 +1760,7 @@ public static partial class Gen5MslTranslator
                         $"({dynamicOffset} + {FormatUInt(unchecked((uint)control.ImmediateOffsetBytes + ((uint)component * sizeof(uint))))})");
                     // Snapshot the V# before the first destination store: SDATA may overlap SBASE.
                     deviceDescriptor ??= DeviceDescriptorBounds(instruction.Sources[0].Value);
-                    value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc);
+                    value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc, perLane: false);
                 }
                 else if (entry.Kind == MemoryResourceKind.ScalarBuffer &&
                          TryScalarBufferRun(component, out var run))
@@ -2004,7 +2023,7 @@ public static partial class Gen5MslTranslator
             {
                 StoreSubdwordLoad(
                     control.DestinationVectorRegister,
-                    $"sharpemu_load_device_unaligned{coherent}({DeviceArguments}, {address}, {loadBytes}u) & {FormatUInt(loadBytes == 1 ? 0xFFu : 0xFFFFu)}",
+                    LaneDeviceLoad($"sharpemu_load_device_unaligned{coherent}({DeviceArguments}, {address}, {loadBytes}u) & {FormatUInt(loadBytes == 1 ? 0xFFu : 0xFFFFu)}"),
                     loadBytes,
                     signExtend,
                     d16,
@@ -2019,6 +2038,11 @@ public static partial class Gen5MslTranslator
             }
 
             var aligned = Temp("ulong", $"{address} & ~3ul");
+            if (TryEmitAddressRegionLoad(instruction, aligned))
+            {
+                return true;
+            }
+
             if (control.Glc && control.DwordCount == 2)
             {
                 StorePairLoad(
@@ -2065,9 +2089,9 @@ public static partial class Gen5MslTranslator
             for (uint index = 0; index < control.DwordCount; index++)
             {
                 var componentAddress = index == 0 ? aligned : $"{aligned} + {index * sizeof(uint)}ul";
-                StoreVector(
-                    control.DestinationVectorRegister + index,
-                    $"sharpemu_load_device_dword{coherent}({DeviceArguments}, {componentAddress})");
+                var register = control.DestinationVectorRegister + index;
+                var loaded = $"sharpemu_load_device_dword{coherent}({DeviceArguments}, {componentAddress})";
+                StoreVector(register, _unobservedAluWrites.Contains(register) ? LaneDeviceLoad(loaded) : loaded);
             }
 
             return true;

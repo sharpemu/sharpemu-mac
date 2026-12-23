@@ -13,11 +13,13 @@ namespace SharpEmu.GpuHost;
 /// the synthetic proof of the GPU host's profile. Creates the Metal device as the backend does, applies the profile
 /// (<see cref="SeatbeltSandbox.ConfineGpuHost"/>), then compiles an MSL library, builds a compute pipeline through
 /// Metal's compiler service, serialises a binary archive into the title's pipeline cache, and tries what the profile
-/// must refuse. Prints <c>probe.&lt;name&gt;=ok|denied|fail: ...</c> and exits 0 when every line matched.
+/// must refuse. <c>--sandbox-probe --archive-control</c> does the archive step alone, unconfined. Prints <c>probe.&lt;name&gt;=ok|denied|fail: ...</c> and exits 0 when every line matched.
 /// </summary>
 internal static unsafe class GpuHostSandboxProbe
 {
     public const string Argument = "--sandbox-probe";
+
+    public const string ArchiveControlArgument = "--archive-control";
 
     private const string Source = """
         #include <metal_stdlib>
@@ -32,6 +34,25 @@ internal static unsafe class GpuHostSandboxProbe
 
     public static int Run(string[] args)
     {
+        // --sandbox-probe --archive-control: the archive step alone, unconfined. The control for a refused
+        // metal.binary-archive line: when Metal writes no archive outside the sandbox either, the profile is not the cause.
+        if (args.Length == 2 && args[1] == ArchiveControlArgument)
+        {
+            var folder = Directory.CreateTempSubdirectory("sharpemu-archive-control-").FullName;
+            try
+            {
+                var controlDevice = MTLCreateSystemDefaultDevice();
+                Expect("metal.binary-archive.unconfined", true,
+                    () => controlDevice == 0 ? "no Metal device" : SerializeProbeArchive(controlDevice, folder));
+            }
+            finally
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+
+            return _failures == 0 ? 0 : 1;
+        }
+
         if (args.Length < 2)
         {
             Console.Error.WriteLine($"usage: {Argument} <title id> [--deny-read <path>]... [--deny-write <folder>]... [--tcp <port>]");

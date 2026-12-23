@@ -26,6 +26,12 @@ namespace SharpEmu.ShaderCompiler.Ir;
 /// SGPRs turns the tag into Any. Cross-lane reads are observed in every lane. Where EXEC is
 /// provably full (<see cref="Gen5ExecFullAnalysis"/>) no lane is inactive and Observed is
 /// empty. A write is unobserved when its registers are not Observed right after it.
+///
+/// With exactLanes the register sets are exact (<see cref="Gen5VectorObservationAnalysis.TryDescribeExact"/>) and
+/// two facts bound the lanes further. A tag whose mask EXEC covers (<see cref="Gen5ExecCoverAnalysis"/>) is about
+/// lanes that are all running, so it says nothing about a lane that is off and is dropped; and a tag whose mask a
+/// lane mask operation writes moves to that operation's operands (<see cref="Gen5MaskOp"/>) instead of becoming Any:
+/// the lanes of S &amp; T or S &amp; ~T are lanes of S, those of S | T are lanes of S or of T.
 /// </summary>
 public static class Gen5LaneObservationAnalysis
 {
@@ -87,8 +93,15 @@ public static class Gen5LaneObservationAnalysis
 
     // nestedMasks: the rules for EXEC nested below a narrowed EXEC (see NestedMasks).
     public static Gen5VectorObservationPlan? Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave,
-        bool nestedMasks)
+        bool nestedMasks) =>
+        Analyze(program, wave32, trackLaneSpills, trackWholeWave, nestedMasks, exactLanes: false);
+
+    // exactLanes: exact register sets, masks EXEC covers and masks followed through mask operations (see the
+    // class). Implies nestedMasks.
+    public static Gen5VectorObservationPlan? Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave,
+        bool nestedMasks, bool exactLanes)
     {
+        nestedMasks |= exactLanes;
         var instructions = program.Instructions;
         if (instructions.Count == 0)
         {
@@ -98,7 +111,9 @@ public static class Gen5LaneObservationAnalysis
         var effects = new Gen5VectorObservationAnalysis.Effect[instructions.Count];
         for (var index = 0; index < instructions.Count; index++)
         {
-            if (!Gen5VectorObservationAnalysis.TryDescribe(instructions[index], laneLocalImageAddresses: nestedMasks, out effects[index]))
+            if (!(exactLanes
+                ? Gen5VectorObservationAnalysis.TryDescribeExact(instructions[index], out effects[index])
+                : Gen5VectorObservationAnalysis.TryDescribe(instructions[index], laneLocalImageAddresses: nestedMasks, out effects[index])))
             {
                 return null;
             }
@@ -110,6 +125,7 @@ public static class Gen5LaneObservationAnalysis
         }
 
         var execFull = Gen5ExecFullAnalysis.Analyze(program, wave32, trackLaneSpills, trackWholeWave);
+        var cover = exactLanes ? Gen5ExecCoverAnalysis.Analyze(instructions, successors, wave32) : null;
         var predecessors = new List<int>[instructions.Count];
         for (var index = 0; index < instructions.Count; index++)
         {
@@ -145,7 +161,12 @@ public static class Gen5LaneObservationAnalysis
 
             queued[index] = false;
             var output = Out(index, successors, states);
-            var input = Transfer(instructions[index], effects[index], execFull.Contains(instructions[index].Pc), wave32, trackWholeWave, nestedMasks, output);
+            var input = Transfer(instructions[index], effects[index], execFull.Contains(instructions[index].Pc), wave32, trackWholeWave, nestedMasks, exactLanes, output);
+            if (cover is not null)
+            {
+                input = input with { Tags = DropCovered(input.Tags, cover, index, default) };
+            }
+
             if (input.SameAs(states[index]))
             {
                 continue;
@@ -171,9 +192,14 @@ public static class Gen5LaneObservationAnalysis
                 continue;
             }
 
-            var dead = execFull.Contains(instructions[index].Pc)
-                ? writes
-                : writes.Except(Out(index, successors, states).Observed());
+            var after = Out(index, successors, states);
+            if (cover is not null && effects[index].Exec == Gen5VectorObservationAnalysis.ExecEffect.None)
+            {
+                // The write itself leaves EXEC alone, so what EXEC covers before it is covered at it.
+                after = after with { Tags = DropCovered(after.Tags, cover, index, ScalarWrites(instructions[index])) };
+            }
+
+            var dead = execFull.Contains(instructions[index].Pc) ? writes : writes.Except(after.Observed());
             if (!dead.IsEmpty)
             {
                 unobserved[instructions[index].Pc] = dead;
@@ -181,6 +207,19 @@ public static class Gen5LaneObservationAnalysis
         }
 
         return new Gen5VectorObservationPlan(unobserved);
+    }
+
+    // The tags about lanes that may be off: a tag names its mask's value after the instruction, so one the
+    // instruction writes is kept.
+    private static Tag[]? DropCovered(Tag[]? tags, Gen5ExecCoverAnalysis cover, int index, UInt128 written)
+    {
+        if (tags is null || !tags.Any(tag => (written & TagBits(tag.Sgpr)) == UInt128.Zero && cover.Covers(index, tag.Sgpr)))
+        {
+            return tags;
+        }
+
+        var kept = tags.Where(tag => (written & TagBits(tag.Sgpr)) != UInt128.Zero || !cover.Covers(index, tag.Sgpr)).ToArray();
+        return kept.Length == 0 ? null : kept;
     }
 
     private static State Out(int index, int[][] successors, State[] states)
@@ -195,7 +234,7 @@ public static class Gen5LaneObservationAnalysis
     }
 
     private static State Transfer(Gen5ShaderInstruction instruction, in Gen5VectorObservationAnalysis.Effect effect,
-        bool execFull, bool wave32, bool trackWholeWave, bool nestedMasks, State output)
+        bool execFull, bool wave32, bool trackWholeWave, bool nestedMasks, bool exactLanes, State output)
     {
         var live = output.Live;
         var any = output.Any;
@@ -207,6 +246,30 @@ public static class Gen5LaneObservationAnalysis
         {
             // Lanes this turns off are active before it: what they read later is Live here.
             live = live.Union(output.Observed());
+        }
+
+        // A mask operation makes its destination of its operands: what a tag on the destination says after it is
+        // about lanes of those operands before it. An operand that is EXEC or 0 holds no lane that is off.
+        List<(Gen5MaskOperand Operand, VectorRegisterSet Registers)>? remade = null;
+        if (exactLanes && kind == ExecKind.None && Gen5MaskOp.TryDecode(instruction, wave32, out var operation) &&
+            operation.Destination.Kind == Gen5MaskOperandKind.Sgpr && TryRemoveTag(ref tags, operation.Destination.Sgpr, out var bounded))
+        {
+            remade = [];
+            if (operation.Kind is Gen5MaskOpKind.Copy or Gen5MaskOpKind.Subset)
+            {
+                remade.Add((operation.A, bounded));
+            }
+            else if (operation.Kind == Gen5MaskOpKind.And)
+            {
+                // Within both: the more telling operand is enough.
+                remade.Add((IsBounded(operation.B) && !IsBounded(operation.A) || operation.A.Kind == Gen5MaskOperandKind.Unknown
+                    ? operation.B : operation.A, bounded));
+            }
+            else
+            {
+                remade.Add((operation.A, bounded));
+                remade.Add((operation.B, bounded));
+            }
         }
 
         // A move between masks: lanes bounded by the destination after it are bounded by
@@ -258,6 +321,22 @@ public static class Gen5LaneObservationAnalysis
             }
 
             tags = [.. kept];
+        }
+
+        if (remade is not null)
+        {
+            // The operands' values before this instruction, so its own write of one does not matter.
+            foreach (var (operand, registers) in remade)
+            {
+                if (operand.Kind == Gen5MaskOperandKind.Sgpr)
+                {
+                    tags = WithTag(tags, operand.Sgpr, registers);
+                }
+                else if (operand.Kind == Gen5MaskOperandKind.Unknown)
+                {
+                    any = any.Union(registers);
+                }
+            }
         }
 
         if (moved is { } move)
@@ -336,6 +415,8 @@ public static class Gen5LaneObservationAnalysis
 
         return new State(live, any, tags.Length == 0 ? null : tags);
     }
+
+    private static bool IsBounded(Gen5MaskOperand operand) => operand.Kind is Gen5MaskOperandKind.Exec or Gen5MaskOperandKind.Zero;
 
     // How a write of EXEC changes the active lanes, the SGPR pair bounding any lane it turns
     // on, and the destination of a SAVEEXEC.
@@ -475,7 +556,7 @@ public static class Gen5LaneObservationAnalysis
 
     // The SGPRs this instruction writes, EXEC aside; all of them when the decoder does not
     // name its destination.
-    private static UInt128 ScalarWrites(Gen5ShaderInstruction instruction)
+    public static UInt128 ScalarWrites(Gen5ShaderInstruction instruction)
     {
         var opcode = instruction.Opcode;
         if (opcode.StartsWith("SMovrel", StringComparison.Ordinal))
@@ -508,10 +589,7 @@ public static class Gen5LaneObservationAnalysis
             {
                 written |= Bit(sdst) | Bit(sdst + 1);
             }
-            else if ((opcode.StartsWith("VCmp", StringComparison.Ordinal) && !opcode.StartsWith("VCmpx", StringComparison.Ordinal)) ||
-                opcode.Contains("Co", StringComparison.Ordinal) ||
-                opcode is "VAddcU32" or "VSubbU32" or "VSubbrevU32" ||
-                opcode.StartsWith("VDivScale", StringComparison.Ordinal))
+            else if (Gen5SourceOperands.WritesVccUnnamed(instruction))
             {
                 // VOPC compares and VOP2 carries write VCC without naming it.
                 written |= Bit(Vcc) | Bit(Vcc + 1);

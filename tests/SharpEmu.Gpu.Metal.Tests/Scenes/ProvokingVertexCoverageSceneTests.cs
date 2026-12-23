@@ -81,8 +81,10 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
     // rewrite can change it, judged from the pixel program earlier draws with the same pixel registers resolved; the first
     // such draw is routed because its program is not known yet. Each scene is therefore submitted twice, and the second
     // submission is the one measured: (rewrite CPU reads, rewrite CPU waits) the host counted during it, and its pixels.
+    // `expectsWait`: the CPU reads what a dispatch of the submission writes. The GPU can finish that dispatch first, and then
+    // there is nothing to wait for, so the scene is submitted again until a read did wait, a few times at most.
     private static (long Reads, long Waits, uint Left, uint Right) DrawTwice(SceneRig rig, bool last, bool flat, bool depthOnly,
-        Action<SceneRig, ScenePm4> draw, Func<SceneRig, ScenePm4, ulong>? before = null)
+        Action<SceneRig, ScenePm4> draw, Func<SceneRig, ScenePm4, ulong>? before = null, bool expectsWait = false)
     {
         var target = rig.ColorTarget(Size, Size);
         var depth = rig.Memory.Allocate(0x100000, 0x10000);
@@ -113,6 +115,11 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
 
         Submit();
         var (measuredReads, measuredWaits) = Submit();
+        for (var again = 0; expectsWait && measuredWaits == 0 && again < 10; again++)
+        {
+            (measuredReads, measuredWaits) = Submit();
+        }
+
         if (depthOnly)
         {
             return (measuredReads, measuredWaits, 0, 0);
@@ -196,7 +203,7 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
                     .Packet(ScenePm4.OpIndexBufferSize, 6u);
                 pm4.DrawIndexIndirect(record);
             },
-            (r, pm4) => record = WrittenByDispatch(r, pm4, indexed ? [6, 1, 0, 0, 0] : [6, 1, 0, 0]));
+            (r, pm4) => record = WrittenByDispatch(r, pm4, indexed ? [6, 1, 0, 0, 0] : [6, 1, 0, 0]), expectsWait: true);
         Assert.Equal(Blue, left);
         Assert.Equal(Green, right);
         Assert.True(reads >= 1, $"reads={reads}");
@@ -287,7 +294,7 @@ public sealed class ProvokingVertexCoverageSceneTests(ITestOutputHelper output) 
 
                 pm4.IndexType(1).DrawIndexed(indices, 6, 6);
             },
-            gpuWritten ? (r, pm4) => indices = WrittenByDispatch(r, pm4, [0, 1, 2, 3, 4, 5]) : null);
+            gpuWritten ? (r, pm4) => indices = WrittenByDispatch(r, pm4, [0, 1, 2, 3, 4, 5]) : null, expectsWait: gpuWritten);
         Assert.Equal(Blue, left);
         Assert.Equal(Green, right);
         Assert.Equal(gpuWritten ? 1 : 0, reads);

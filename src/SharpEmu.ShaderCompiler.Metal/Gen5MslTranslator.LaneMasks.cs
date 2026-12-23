@@ -26,9 +26,8 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // A 64-bit mask op is emitted as a MASKOP marker with two spellings: the lane form (per-lane bool
 // math plus ballot markers) and the pair form (the original ulong math over the pairs). Pair form
 // is free when the pairs it reads are materialized for another reader anyway, so the resolver
-// picks it then and the lane form otherwise (see PrefersPairForm); either way no barrier is added
-// where the old code had none. SCC (= the result is non-zero) is a marker too: it needs the whole
-// wave, so it reads the result pair, but only if SCC is read.
+// picks it then and the lane form otherwise (see PrefersPairForm). SCC (= the result is non-zero)
+// is a marker too: it needs the whole wave, so it reads the result pair, but only if SCC is read.
 //
 // Uniform control flow is untouched: every exchange stays at statement level where the producer
 // or the consumer already was, and scalar branches only read pairs that are materialized, which
@@ -51,6 +50,15 @@ public static partial class Gen5MslTranslator
             public required uint[] FixedLazy { get; init; }
 
             public required HashSet<uint> Dests { get; init; }
+
+            /// <summary>A S_*_SAVEEXEC: the pair form reads the EXEC pair, which is no named source.</summary>
+            public required bool ReadsExecUnnamed { get; init; }
+
+            /// <summary>Whether SCC becomes "the result is not zero" (not for a move or a select).</summary>
+            public required bool SetsScc { get; init; }
+
+            /// <summary>S_CSELECT_B64, which only one of its two sources reaches.</summary>
+            public required bool Selects { get; init; }
 
             /// <summary>The pair whose lane variable the op sets, or -1.</summary>
             public required int LaneVariable { get; init; }
@@ -208,11 +216,13 @@ public static partial class Gen5MslTranslator
             "Andn2" => $"({left} && !{right})",
             "Orn1" => $"(!{left} || {right})",
             "Orn2" => $"({left} || !{right})",
+            // SCC is one value for the wave, so every lane picks its own bit of the same source.
+            "Cselect" => $"(scc ? {left} : {right})",
             _ => string.Empty,
         };
 
         /// <summary>Emits a 64-bit mask op (S_AND/OR/XOR/NAND/NOR/XNOR/ANDN1/ANDN2/ORN1/ORN2, S_MOV,
-        /// S_NOT and the S_*_SAVEEXEC forms) as a mask-op marker. Returns false to leave the op to
+        /// S_NOT, S_CSELECT and the S_*_SAVEEXEC forms) as a mask-op marker. Returns false to leave the op to
         /// the pair-form emitter when an operand or the destination is not a plain mask.</summary>
         private bool TryEmitLaneMaskOp(Gen5ShaderInstruction instruction, uint destination)
         {
@@ -246,6 +256,7 @@ public static partial class Gen5MslTranslator
             }
 
             var twoSources = !saveexec && kind is not ("Mov" or "Not");
+            var setsScc = kind is not ("Mov" or "Cselect");
             if (CombineLaneBits(kind, "a", "b").Length == 0 ||
                 instruction.Sources.Count < (twoSources ? 2 : 1))
             {
@@ -335,7 +346,7 @@ public static partial class Gen5MslTranslator
                 }
 
                 laneLines.Add($"{MaskBallotMarker}({destination}, {result});");
-                if (kind != "Mov")
+                if (setsScc)
                 {
                     laneLines.Add($"{SccAnyMarker}({destination})");
                 }
@@ -358,6 +369,9 @@ public static partial class Gen5MslTranslator
                 SourceRegisters = [.. sources],
                 FixedLazy = [.. fixedLazy],
                 Dests = dests,
+                ReadsExecUnnamed = saveexec,
+                SetsScc = setsScc,
+                Selects = kind == "Cselect",
                 LaneVariable = variable,
             });
             Line($"{MaskOpMarker}({_maskOps.Count - 1})");

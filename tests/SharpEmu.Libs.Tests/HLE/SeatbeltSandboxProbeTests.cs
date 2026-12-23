@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using SharpEmu.HLE.Host.Sandbox;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace SharpEmu.Libs.Tests.HLE;
 
@@ -47,6 +48,7 @@ internal static class SeatbeltProbes
 /// </summary>
 public sealed class SeatbeltSandboxProbeTests : IDisposable
 {
+    private readonly ITestOutputHelper _log;
     private readonly string _root;
     private readonly string _data;
     private readonly string _game;
@@ -54,8 +56,9 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
     private readonly string _secret;
     private readonly TcpListener _listener;
 
-    public SeatbeltSandboxProbeTests()
+    public SeatbeltSandboxProbeTests(ITestOutputHelper log)
     {
+        _log = log;
         var root = Path.Combine(Path.GetTempPath(), $"sharpemu-seatbelt-probe-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
         _root = SandboxPlan.NormalizeRealPath(root);
@@ -126,13 +129,34 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
         AssertControls();
         var saves = Path.Combine(_data, "user", "savedata");
         Directory.CreateDirectory(saves);
-        var (exitCode, output, errors) = RunProbe(SeatbeltProbes.GpuHost!,
-            ["--sandbox-probe", "PPSA77777", "--deny-read", Path.Combine(_game, "eboot.bin"), "--deny-read", saves,
-                "--deny-read", _secret, "--deny-write", _outside,
-                "--tcp", Port.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
-
+        string[] arguments =
+        [
+            "--sandbox-probe", "PPSA77777", "--deny-read", Path.Combine(_game, "eboot.bin"), "--deny-read", saves,
+            "--deny-read", _secret, "--deny-write", _outside,
+            "--tcp", Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ];
+        var (exitCode, output, errors) = RunProbe(SeatbeltProbes.GpuHost!, arguments);
         var results = Parse(output);
-        foreach (var allowed in new[] { "sandboxed", "metal.library", "metal.pipeline", "metal.binary-archive" })
+        var archiveRefusedUnconfined = false;
+        if (IsEmptyArchiveRefusal(results.GetValueOrDefault("metal.binary-archive", "missing")))
+        {
+            // Metal on a virtual GPU (GitHub's runners) at times writes no archive at all and says so with this text. The
+            // unconfined control tells that from a refusal by the profile: when it is refused the same way, the archive
+            // step says nothing about the sandbox on this host and is left out; when it writes one, the sandboxed probe
+            // has to write one too.
+            var control = Parse(RunProbe(SeatbeltProbes.GpuHost!, ["--sandbox-probe", "--archive-control"]).Output)
+                .GetValueOrDefault("metal.binary-archive.unconfined", "missing");
+            archiveRefusedUnconfined = IsEmptyArchiveRefusal(control);
+            _log.WriteLine($"sandboxed archive: {results["metal.binary-archive"]}\nunconfined control: {control}");
+            if (!archiveRefusedUnconfined)
+            {
+                (exitCode, output, errors) = RunProbe(SeatbeltProbes.GpuHost!, arguments);
+                results = Parse(output);
+            }
+        }
+
+        string[] archive = archiveRefusedUnconfined ? [] : ["metal.binary-archive"];
+        foreach (var allowed in (string[])["sandboxed", "metal.library", "metal.pipeline", .. archive])
         {
             Assert.True(results.TryGetValue(allowed, out var value) && value == "ok", $"{allowed}: {value}\n{output}\n{errors}");
         }
@@ -142,8 +166,40 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
             Assert.True(results.TryGetValue(denied, out var value) && value == "denied", $"{denied}: {value}\n{output}\n{errors}");
         }
 
-        Assert.Equal("ok", results["result"]);
-        Assert.Equal(0, exitCode);
+        Assert.Equal(archiveRefusedUnconfined ? "1 unexpected" : "ok", results["result"]);
+        Assert.Equal(archiveRefusedUnconfined ? 1 : 0, exitCode);
+    }
+
+    // The control has to do what the sandboxed probe does, or a refusal of both would say nothing.
+    [SeatbeltProbeFact]
+    public void TheArchiveControlWritesOneUnlessMetalRefusesEveryArchive()
+    {
+        var (exitCode, output, _) = RunProbe(SeatbeltProbes.GpuHost!, ["--sandbox-probe", "--archive-control"]);
+        var outcome = Parse(output).GetValueOrDefault("metal.binary-archive.unconfined", "missing");
+        Assert.True((outcome == "ok" && exitCode == 0) || (IsEmptyArchiveRefusal(outcome) && exitCode == 1), $"{exitCode}: {output}");
+    }
+
+    [Theory]
+    [InlineData("ok", false)]
+    [InlineData("missing", false)]
+    [InlineData("fail: attempt 1: serialize refused: Operation not permitted; attempt 2: serialize refused: Operation not permitted", false)]
+    [InlineData("fail: attempt 1: serialize refused: contains no items eligible to be serialized; plain write beside it ok; " +
+        "attempt 2: serialize refused: Operation not permitted; plain write beside it ok", false)]
+    [InlineData("fail: attempt 1: serialize refused: contains no items eligible to be serialized; plain write beside it failed (x); " +
+        "attempt 2: serialize refused: contains no items eligible to be serialized; plain write beside it ok", false)]
+    [InlineData("fail: attempt 1: serialize refused: contains no items eligible to be serialized; plain write beside it ok; " +
+        "attempt 2: serialize refused: contains no items eligible to be serialized; plain write beside it ok", true)]
+    public void OnlyTwoEmptyArchivesBesideAWritableFolderAreMetalsOwnRefusal(string outcome, bool expected) =>
+        Assert.Equal(expected, IsEmptyArchiveRefusal(outcome));
+
+    // Both attempts refused as empty, in a folder the process can write to (GpuHostSandboxProbe.SerializeProbeArchive).
+    private static bool IsEmptyArchiveRefusal(string outcome)
+    {
+        var second = outcome.IndexOf("attempt 2: ", StringComparison.Ordinal);
+        return outcome.StartsWith("fail: attempt 1: ", StringComparison.Ordinal) && second > 0 &&
+            Array.TrueForAll([outcome[..second], outcome[second..]], attempt =>
+                attempt.Contains("no items eligible to be serialized", StringComparison.Ordinal) &&
+                attempt.Contains("plain write beside it ok", StringComparison.Ordinal));
     }
 
     // The sandboxed audio start must succeed. When it fails, the unconfined control (--audio-control) runs at once:

@@ -430,7 +430,7 @@ public static class Gen5WaveLaneLocalAnalysis
                     break;
                 }
 
-                mapped = UsedSources(instruction, Vop3SourceCount(instruction));
+                mapped = UsedSources(instruction);
                 if (LaneSelectOpcodes.Contains(opcode))
                 {
                     select = 2;
@@ -448,7 +448,7 @@ public static class Gen5WaveLaneLocalAnalysis
 
                 break;
             case Family.Vop3p:
-                mapped = UsedSources(instruction, Vop3pSourceCount(instruction));
+                mapped = UsedSources(instruction);
                 if (Accumulates(opcode) && destination.Kind == Kind.Vector)
                 {
                     mapped.Add(destination);
@@ -553,22 +553,10 @@ public static class Gen5WaveLaneLocalAnalysis
         };
     }
 
-    private static int SourceWidth(string opcode, Family family, int index, bool wide)
-    {
-        if (family is not (Family.Vop1 or Family.Vop2 or Family.Vop3 or Family.Vopc))
-        {
-            return wide ? 2 : 1;
-        }
-
-        return opcode switch
-        {
-            "VMadU64U32" or "VMadI64I32" => index == 2 ? 2 : 1,
-            "VLshlrevB64" or "VLshrrevB64" or "VAshrrevI64" => index == 1 ? 2 : 1,
-            "VLdexpF64" or "VTrigPreopF64" => index == 0 ? 2 : 1,
-            _ when opcode.StartsWith("VCvtF64", StringComparison.Ordinal) => 1,
-            _ => wide ? 2 : 1,
-        };
-    }
+    private static int SourceWidth(string opcode, Family family, int index, bool wide) =>
+        family is Family.Vop1 or Family.Vop2 or Family.Vop3 or Family.Vopc
+            ? (int)Gen5SourceOperands.VectorAluWidth(opcode, index)
+            : wide ? 2 : 1;
 
     private static Operand Map(Gen5Operand operand) => operand.Kind switch
     {
@@ -605,44 +593,18 @@ public static class Gen5WaveLaneLocalAnalysis
         return register is < ScalarCount and not Scc ? Operand.Scalar((int)register) : Operand.None;
     }
 
-    private static List<Operand> UsedSources(Gen5ShaderInstruction instruction, int count)
+    private static List<Operand> UsedSources(Gen5ShaderInstruction instruction)
     {
         var used = new List<Operand>(instruction.Sources.Count);
         for (var index = 0; index < instruction.Sources.Count; index++)
         {
-            var source = instruction.Sources[index];
-            if (index < count || source is not { Kind: Gen5OperandKind.ScalarRegister, Value: 0 })
+            if (!Gen5SourceOperands.IsUnusedField(instruction, index))
             {
-                used.Add(Map(source));
+                used.Add(Map(instruction.Sources[index]));
             }
         }
 
         return used;
-    }
-
-    private static int Vop3SourceCount(Gen5ShaderInstruction instruction)
-    {
-        var opcode = (instruction.Words[0] >> 16) & 0x3FF;
-        return opcode switch
-        {
-            < 0x100 => 2,
-            0x101 or 0x128 or 0x129 or 0x12A => 3,
-            < 0x140 => 2,
-            >= 0x164 and <= 0x16C => 2,
-            0x174 => 2,
-            < 0x180 => 3,
-            < 0x200 => 1,
-            >= 0x2FF and <= 0x31F => 2,
-            >= 0x360 and <= 0x36C => 2,
-            0x376 or 0x37F => 2,
-            _ => 3,
-        };
-    }
-
-    private static int Vop3pSourceCount(Gen5ShaderInstruction instruction)
-    {
-        var opcode = (instruction.Words[0] >> 16) & 0x7F;
-        return opcode is 0x00 or 0x09 or 0x0E or (>= 0x13 and <= 0x19) or (>= 0x20 and <= 0x22) ? 3 : 2;
     }
 
     private static bool Accumulates(string opcode) =>

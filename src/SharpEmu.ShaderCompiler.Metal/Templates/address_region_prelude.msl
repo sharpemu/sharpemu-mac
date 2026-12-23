@@ -1,0 +1,64 @@
+// The host memory behind a scalar base address: a pointer to the base's own byte and the bytes mapped from there
+// to the end of its range. Worked out where the program writes the base (sharpemu_address_region), so a load at
+// base + offset is one compare and an indexed load. room is zero where a load must take the page-table walk: the
+// base is unmapped or not dword aligned, or its range reports its lookups (page_count bits 62 and 63).
+struct Gen5AddressRegion
+{
+    device uchar* origin;
+    uint room;
+};
+
+// Reads the range table only: a base the program never loads through is no fault. The search is
+// sharpemu_resolve_device_address's.
+static inline Gen5AddressRegion sharpemu_address_region(device const Gen5AddressRange* ranges, uint range_count, ulong address)
+{
+    ulong masked = address & {{address_mask}};
+    ulong page = masked >> {{page_bits}}u;
+    uint entry_count = range_count & 0x7FFFFFFFu;
+    uint low = 0u;
+    uint high = entry_count;
+    if ((range_count & 0x80000000u) != 0u)
+    {
+        device const uint* index = (device const uint*)(ranges + entry_count);
+        ulong granule = (page >> index[0]) - (ulong(index[3]) << 32 | ulong(index[2]));
+        if (granule < ulong(index[1]))
+        {
+            uint2 bucket = *(device const uint2*)(index + 4u + (uint)granule * 2u);
+            low = bucket.x;
+            high = bucket.y;
+        }
+    }
+    for (uint step = 0u; step < {{search_steps}}u && low < high; step++)
+    {
+        uint middle = low + ((high - low) >> 1u);
+        bool move_up = ranges[middle].first_page <= page;
+        low = move_up ? middle + 1u : low;
+        high = move_up ? high : middle;
+    }
+    Gen5AddressRegion region = { nullptr, 0u };
+    if (low != 0u && (address & 3ul) == 0ul)
+    {
+        Gen5AddressRange range = ranges[low - 1u];
+        ulong page_count = range.page_count & 0xFFFFFFFFul;
+        if ((range.page_count >> 62u) == 0ul && page - range.first_page < page_count)
+        {
+            ulong offset = masked - (range.first_page << {{page_bits}}u);
+            region.origin = (device uchar*)range.base + offset;
+            region.room = (uint)min((page_count << {{page_bits}}u) - offset, 0x7FFFFFFFul);
+        }
+    }
+    return region;
+}
+
+// A load the region does not hold: every dword through the walk, with its faults, as a program without regions reads it.
+__attribute__((noinline)) static uint4 sharpemu_load_outside_region(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, ulong address, uint count)
+{
+    Gen5RangeCache cache = { 0ul, 0ul, nullptr };
+    uint4 words = uint4(0u);
+    for (uint index = 0u; index < count; index++)
+    {
+        words[index] = sharpemu_load_device_dword(ranges, range_count, faults, fault_words, cache, address + ulong(index * 4u));
+    }
+    return words;
+}
+

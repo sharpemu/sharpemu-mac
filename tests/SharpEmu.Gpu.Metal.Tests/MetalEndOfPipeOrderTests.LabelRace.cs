@@ -328,11 +328,12 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         }
     }
 
-    private static RaceResult RunRace(bool fragment, RaceSeparator separator, bool withStore, int tries)
+    // Tries until enough labels overtook (untilOvertaken), or all of them.
+    private static RaceResult RunRace(bool fragment, RaceSeparator separator, bool withStore, int tries, int untilOvertaken = int.MaxValue)
     {
         using var rig = new LabelRaceRig(Device.Value);
         var result = new RaceResult();
-        for (var index = 0; index < tries; index++)
+        for (var index = 0; index < tries && result.Stale + result.Late < untilOvertaken; index++)
         {
             rig.Try(fragment, separator, withStore, separator, result);
         }
@@ -359,7 +360,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
     }
 
     // The rig sees the hazard: with the shared signal taken away (a device-only event), or with the shared signal but
-    // nothing waiting for it, the label overtakes the earlier stores in most tries.
+    // nothing waiting for it, the label overtakes the earlier stores. How often is up to the GPU's clock and to what else
+    // the machine runs (most tries on an idle Mac, one in a hundred on a busy one), so it tries until it has seen enough.
     [Theory]
     [InlineData(true, RaceSeparator.DeviceEvent)]
     [InlineData(false, RaceSeparator.DeviceEvent)]
@@ -368,7 +370,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
     public void WithoutTheSharedSignalAndAWaitOnItTheLabelOvertakesEarlierStores(bool fragment, RaceSeparator separator)
     {
         if (!RequireDevice()) return;
-        var result = RunRace(fragment, separator, withStore: false, 100);
+        var result = RunRace(fragment, separator, withStore: false, tries: 5000, untilOvertaken: 10);
         output.WriteLine(Describe(result));
         Assert.Equal(0, result.Timeouts);
         Assert.True(result.Stale + result.Late >= 10, Describe(result));
