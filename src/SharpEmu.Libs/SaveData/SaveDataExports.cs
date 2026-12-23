@@ -681,8 +681,7 @@ public static class SaveDataExports
         var outAddress = ctx[CpuRegister.Rdi];
         if (outAddress != 0)
         {
-            Span<byte> progress = stackalloc byte[8];
-            progress.Clear();
+            Span<byte> progress = stackalloc byte[sizeof(float)];
             BinaryPrimitives.WriteSingleLittleEndian(progress, 1.0f);
             ctx.Memory.TryWrite(outAddress, progress);
         }

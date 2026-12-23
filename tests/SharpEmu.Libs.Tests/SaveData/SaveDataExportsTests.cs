@@ -652,6 +652,15 @@ public sealed class SaveDataExportsTests : IDisposable
     }
 
     [Fact]
+    public void GetProgress_WritesOneFloat()
+    {
+        Assert.True(_ctx.TryWriteUInt64(EventOut, ulong.MaxValue));
+        Assert.Equal(0, SaveDataExports.SaveDataGetProgress(Reg(EventOut)));
+        Assert.True(_ctx.TryReadUInt64(EventOut, out var written));
+        Assert.Equal(0xFFFFFFFF_00000000ul | BitConverter.SingleToUInt32Bits(1f), written);
+    }
+
+    [Fact]
     public void SetParam_WithoutMount_ReturnsNotMounted()
     {
         WriteAscii(MountPointStr, "/notmounted");
