@@ -2515,6 +2515,11 @@ internal sealed partial class MetalRenderHost
         var encoder = EncodeStagedLabelReads(EnsureComputeEncoder());
         var entry = _pendingComputePipeline ??
             throw Fatal("An indirect dispatch has no bound Metal compute pipeline state.");
+        if (MetalImageCache.TransferTraceActive)
+        {
+            MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} groups=indirect");
+        }
+
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);

@@ -158,6 +158,64 @@ public sealed class Gen5MslLoadElisionTests
         Assert.False(position.TryEvaluate(ref inputs, 2, positions));
     }
 
+    // A move or a multiply-add of -y, in either encoding that carries the sign.
+    public static TheoryData<string, Gen5InstructionControl> SignFlips => new()
+    {
+        { "VMovB32", new Gen5SdwaControl(6, 0, 6, 6, false, false, 0, 1, 0, false, null) },
+        { "VMovB32", new Gen5Vop3Control(0, 1, 0, false, 0, null) },
+        { "VMadF32", new Gen5Vop3Control(0, 1, 0, false, 0, null) },
+        { "VMulF32", new Gen5SdwaControl(6, 0, 6, 6, false, false, 0, 1, 0, false, null) },
+    };
+
+    [Theory]
+    [MemberData(nameof(SignFlips))]
+    public void AMinusSignOnASourceIsPartOfTheDescription(string opcode, Gen5InstructionControl control)
+    {
+        // Unreal's DrawRectangle turns its y over with V_MOV_B32 v1, -v1.
+        var encoding = control is Gen5Vop3Control ? Gen5ShaderEncoding.Vop3 : opcode == "VMovB32" ? Gen5ShaderEncoding.Vop1 : Gen5ShaderEncoding.Vop2;
+        Gen5Operand[] sources = opcode switch
+        {
+            "VMovB32" => [Gen5Operand.Vector(7)],
+            "VMulF32" => [Gen5Operand.Vector(7), Literal(Bits(1f))],
+            _ => [Gen5Operand.Vector(7), Literal(Bits(1f)), Literal(Bits(0f))],
+        };
+        var shader = CompileFetching(WithBeforeExport(
+            FetchedQuad(scaledByConstants: false), Instruction(0, opcode, encoding, sources, [Gen5Operand.Vector(7)], control)));
+
+        var position = Assert.IsType<Gen5MslVertexPosition>(shader.FetchedPosition);
+        var inputs = new Inputs([[0f, 0f], [1f, 0.25f]], []);
+        Span<float> positions = stackalloc float[8];
+        Assert.True(position.TryEvaluate(ref inputs, 2, positions));
+        Assert.Equal([-1f, -1f, 0f, 1f, 1f, -0.5f, 0f, 1f], positions.ToArray());
+    }
+
+    [Theory]
+    [InlineData(5u, 6u, 0u, 0u, false)]
+    [InlineData(6u, 5u, 0u, 0u, false)]
+    [InlineData(6u, 6u, 1u, 0u, false)]
+    [InlineData(6u, 6u, 0u, 1u, false)]
+    [InlineData(6u, 6u, 0u, 0u, true)]
+    public void AModifierThatIsNotModelledLeavesThePositionUnknown(uint destination, uint source, uint absolute, uint scale, bool clamp)
+    {
+        var shader = CompileFetching(WithBeforeExport(
+            FetchedQuad(scaledByConstants: false),
+            Instruction(0, "VMovB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Vector(7)], [Gen5Operand.Vector(7)],
+                new Gen5SdwaControl(destination, 0, source, 6, false, false, absolute, 1, scale, clamp, null))));
+
+        Assert.Null(shader.FetchedPosition);
+    }
+
+    [Fact]
+    public void AMinusSignOnAnIntegerOperationLeavesThePositionUnknown()
+    {
+        var shader = CompileFetching(WithBeforeExport(
+            FetchedQuad(scaledByConstants: false),
+            Instruction(0, "VAndB32", Gen5ShaderEncoding.Vop3, [Literal(uint.MaxValue), Literal(1)], [Gen5Operand.Vector(7)],
+                new Gen5Vop3Control(0, 1, 0, false, 0, null))));
+
+        Assert.Null(shader.FetchedPosition);
+    }
+
     [Fact]
     public void HostClipSpaceTransformAndPlanesApplyToAFetchedPosition()
     {

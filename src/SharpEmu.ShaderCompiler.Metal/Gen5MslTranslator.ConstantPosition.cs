@@ -524,18 +524,31 @@ public static partial class Gen5MslTranslator
             out KnownBits value)
         {
             value = KnownBits.Unknown;
-            // Source and output modifiers, op_sel, DPP and SDWA are not modelled.
-            if (instruction.Control is not (null or Gen5Vop3Control
-                {
-                    AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false, OperandSelect: 0, ScalarDestination: null,
-                }))
+            if (NegatedSources(instruction.Control) is not { } negated)
             {
                 return false;
             }
 
-            KnownBits Source(int index) => index < instruction.Sources.Count
-                ? ReadScalarOperand(scalars, vectors, instruction.Sources[index])
-                : KnownBits.Unknown;
+            // Only the float operations below take a minus sign; Unreal's full-screen passes turn their y over with a
+            // move of -y.
+            if (negated != 0 && instruction.Opcode is not ("VMovB32" or "VAddF32" or "VSubF32" or "VSubrevF32" or "VMulF32" or
+                    "VFmaF32" or "VMadF32" or "VFmacF32" or "VMacF32"))
+            {
+                return false;
+            }
+
+            KnownBits Source(int index)
+            {
+                if (index >= instruction.Sources.Count)
+                {
+                    return KnownBits.Unknown;
+                }
+
+                var source = ReadScalarOperand(scalars, vectors, instruction.Sources[index]);
+                return (negated & (1u << index)) == 0 ? source
+                    : source.IsConstant ? KnownBits.Of(source.Value ^ SignBit)
+                    : FloatOperation(graph, Gen5MslVertexPosition.Operation.Negate, source, KnownBits.Of(0), KnownBits.Of(0));
+            }
 
             static uint Bits(float value) => BitConverter.SingleToUInt32Bits(value);
 
@@ -580,10 +593,10 @@ public static partial class Gen5MslTranslator
                 "VAndB32" => And(Source(0), Source(1)),
                 "VOrB32" => Or(Source(0), Source(1)),
                 // A flipped sign bit is a negation of what a node makes.
-                "VXorB32" when graph is not null && Source(0) is { Node: not 0 } negated && Source(1) is { IsConstant: true, Value: SignBit } =>
-                    Float(Gen5MslVertexPosition.Operation.Negate, negated, KnownBits.Of(0)),
-                "VXorB32" when graph is not null && Source(1) is { Node: not 0 } negated && Source(0) is { IsConstant: true, Value: SignBit } =>
-                    Float(Gen5MslVertexPosition.Operation.Negate, negated, KnownBits.Of(0)),
+                "VXorB32" when graph is not null && Source(0) is { Node: not 0 } flipped && Source(1) is { IsConstant: true, Value: SignBit } =>
+                    Float(Gen5MslVertexPosition.Operation.Negate, flipped, KnownBits.Of(0)),
+                "VXorB32" when graph is not null && Source(1) is { Node: not 0 } flipped && Source(0) is { IsConstant: true, Value: SignBit } =>
+                    Float(Gen5MslVertexPosition.Operation.Negate, flipped, KnownBits.Of(0)),
                 "VXorB32" => Xor(Source(0), Source(1)),
                 "VLshlrevB32" => ShiftLeft(Source(1), Source(0)),
                 "VLshrrevB32" => ShiftRight(Source(1), Source(0)),
@@ -608,6 +621,25 @@ public static partial class Gen5MslTranslator
             value = known;
             return true;
         }
+
+        // The sources whose sign bit the instruction flips first; null for any modifier that is not modelled: an absolute
+        // value, an output modifier, op_sel, DPP, and an SDWA select of less than the whole dword.
+        private static uint? NegatedSources(Gen5InstructionControl? control) => control switch
+        {
+            null => 0u,
+            Gen5Vop3Control
+            {
+                AbsoluteMask: 0, OutputModifier: 0, Clamp: false, OperandSelect: 0, ScalarDestination: null,
+            } vop3 => vop3.NegateMask,
+            Gen5SdwaControl
+            {
+                DestinationSelect: SdwaDword, Source0Select: SdwaDword, Source1Select: SdwaDword,
+                AbsoluteMask: 0, OutputModifier: 0, Clamp: false, ScalarDestination: null,
+            } sdwa => sdwa.NegateMask,
+            _ => null,
+        };
+
+        private const uint SdwaDword = 6;
 
         private static bool? MaskBit(KnownBits[] scalars, Gen5Operand operand) =>
             operand.Kind == Gen5OperandKind.ScalarRegister && operand.Value < ScalarRegisterFileCount
