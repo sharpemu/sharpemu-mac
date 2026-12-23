@@ -205,6 +205,10 @@ internal interface IMetalImageTransfer
     bool TryEncodeLayerSubsetCopy(IMetalSubmissionContext context, nint sourceTexture, uint sourceFirstLayer,
         nint targetTexture, uint targetFirstLayer, uint layers, uint width, uint height) => false;
 
+    // Copies the rectangle two single-layer textures of one format share, top left on top left, in every level both have.
+    bool TryEncodeSharedRectangle(IMetalSubmissionContext context, nint sourceTexture, in MetalTextureShape source,
+        nint targetTexture, in MetalTextureShape target) => false;
+
     // The guest bytes each level of each layer of a tiled image lies in; false for an image that has no such plan
     // (MetalImageTransfer.LevelRuns).
     bool TryGetTiledLevelRuns(in ImageDescription description, List<MetalLevelRun> runs)

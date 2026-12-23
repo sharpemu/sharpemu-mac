@@ -832,6 +832,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var alone = true;
         _syncedScratch.Clear();
         _levelSources.Clear();
+        _resizedSource = null;
         var writtenBefore = _writebackBytes;
         foreach (var otherIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
@@ -930,6 +931,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
+                if (!replaces && TryQueueResizedSibling(image, other, takesGpuOwnership) && !takesGpuOwnership)
+                {
+                    // Copied after the loop (MetalImageCache.ResizeSiblings.cs); the other keeps its bytes.
+                    _aliasPublishes++;
+                    NoteAliasPublication("resized-sibling", image, other, otherOwedGuestMemory, otherStart, otherEnd);
+                    continue;
+                }
+
                 if ((image.Description.Data.Address != other.Description.Data.Address ||
                      image.Description.Data.Size != other.Description.Data.Size) &&
                     TryPublishAliasLayerSubset(image, other, takesGpuOwnership, otherStart, otherEnd))
@@ -963,7 +972,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 if (!takesGpuOwnership && AliasReadSkipMismatchEnabled &&
                     !SameTexelLayout(in image.Description, in other.Description) &&
                     // A clear reads the same through any layout, and what this image gave up there is all it has instead.
-                    !(other.HoldsClear && image.NoiseOverlaps(dirtyStart, dirtyEnd)))
+                    !(other.HoldsClear && (image.NoiseOverlaps(dirtyStart, dirtyEnd) ||
+                        IsResizeSibling(in image.Description, in other.Description))))
                 {
                     // A read through a layout the written bytes do not fit gets noise on the
                     // console and would get noise here, after a retile of the other image
@@ -1127,9 +1137,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         TakeQueuedBlockLevels(image);
+        var taken = TakeResizedSibling(image, reads: !takesGpuOwnership);
         _aliasMovedWritebackBytes += _writebackBytes - writtenBefore;
         image.AlonePageVersions = alone ? pageVersions : -1;
         RecordSync(image, alone, pageVersions, kind);
+        if (!taken)
+        {
+            image.SyncedOthers = null;
+        }
     }
 
     // The kinds of alias sync. A write leaves every other image over the bytes cleared of GPU

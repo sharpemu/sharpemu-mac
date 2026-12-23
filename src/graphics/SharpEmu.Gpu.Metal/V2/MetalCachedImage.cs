@@ -195,6 +195,17 @@ internal sealed partial class MetalCachedImage : IDisposable
         BumpContentVersion();
     }
 
+    /// <summary>Whether anything was ever put into this image: an upload, a copy or a GPU write.</summary>
+    public bool HasTexels { get; private set; }
+
+    /// <summary>A device copy put texels of another image into this one, which keeps its ownership of guest memory.</summary>
+    public void NoteTexelsReplaced()
+    {
+        HoldsClear = false;
+        HasTexels = true;
+        NoteContentChanged();
+    }
+
     private void BumpContentVersion()
     {
         ContentVersion = Interlocked.Increment(ref _contentCounter);
@@ -1092,6 +1103,7 @@ internal sealed partial class MetalCachedImage : IDisposable
 
     private void MarkCurrent()
     {
+        HasTexels = true;
         var wasDirty = _cpuDirty;
         _cpuDirty = false;
         _staleCount = 0;
@@ -1121,6 +1133,7 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// </summary>
     public void CutStale(ulong start, ulong end)
     {
+        HasTexels = true;
         if (!_cpuDirty)
         {
             return;
@@ -1253,6 +1266,7 @@ internal sealed partial class MetalCachedImage : IDisposable
 
     private void MarkGpuModified(bool depthPlaneChanged, bool keepStale)
     {
+        HasTexels = true;
         // Every write path gives a texture held from a later level the whole chain first
         // (MetalImageCache.PromoteLinearView): a writeback of a cut texture would retile its
         // levels into the wrong guest offsets.

@@ -245,4 +245,30 @@ internal sealed partial class MetalImageTransfer
         MetalTiler.EndEncoding(context, blit);
         return true;
     }
+    public bool TryEncodeSharedRectangle(
+        IMetalSubmissionContext context, nint sourceTexture, in MetalTextureShape source,
+        nint targetTexture, in MetalTextureShape target)
+    {
+        if (_disposed || context.CommandBuffer == 0 || sourceTexture == 0 || targetTexture == 0 ||
+            sourceTexture == targetTexture || source.PixelFormat != target.PixelFormat)
+        {
+            return false;
+        }
+
+        var blit = _tiler.BeginBlit(context);
+        for (var level = 0; level < (int)Math.Min(source.MipLevels, target.MipLevels); level++)
+        {
+            var size = new MtlSize
+            {
+                Width = Math.Max(Math.Min(source.Width, target.Width) >> level, 1),
+                Height = Math.Max(Math.Min(source.Height, target.Height) >> level, 1),
+                Depth = 1,
+            };
+            MetalNative.SendCopyTextureSlice(
+                blit, SelCopyTextureSlice, sourceTexture, 0, (nuint)level, default, size, targetTexture, 0, (nuint)level, default);
+        }
+
+        MetalTiler.EndEncoding(context, blit);
+        return true;
+    }
 }
