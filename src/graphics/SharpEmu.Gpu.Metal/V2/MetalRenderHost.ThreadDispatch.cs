@@ -14,7 +14,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// ~40 ms wait a frame). Instead a one-thread kernel on the dispatch's own compute encoder,
 /// ordered as the guest dispatch would be and with a barrier between it and the dispatch when
 /// the encoder is concurrent, reads the record and writes the group counts - rounded up per axis as
-/// RenderExecutor.GroupsFromThreads, placed on the pipeline's physical axes - for
+/// RenderExecutor.GroupsFromThreads, at most MaxComputeWorkGroupCount as RenderRecorder.DeviceGroups, placed on the
+/// pipeline's physical axes - for
 /// dispatchThreadgroupsWithIndirectBuffer, and the thread counts as the program's thread
 /// limits, which mask the threads of the last group past them.
 /// </para>
@@ -43,6 +44,7 @@ internal sealed partial class MetalRenderHost
             uint physical_axis[3];
             uint byte_shift;
             uint write_limits;
+            uint max_groups[3];
         };
 
         kernel void sharpemu_thread_dispatch(device const uchar* threads [[buffer(0)]],
@@ -62,7 +64,8 @@ internal sealed partial class MetalRenderHost
             {
                 uint size = max(p.local_size[axis], 1u);
                 uint count = counts[axis];
-                groups[p.physical_axis[axis]] = count == 0u ? 0u : (count + size - 1u) / size;
+                uint physical = p.physical_axis[axis];
+                groups[physical] = count == 0u ? 0u : min((count - 1u) / size + 1u, p.max_groups[physical]);
             }
 
             if (p.write_limits != 0u)
@@ -122,7 +125,7 @@ internal sealed partial class MetalRenderHost
 
         var groups = _guestMemory.Allocate(4 * sizeof(uint), 16, out var groupSpan);
         groupSpan.Clear();
-        var parameters = stackalloc uint[8];
+        var parameters = stackalloc uint[11];
         parameters[0] = localX;
         parameters[1] = localY;
         parameters[2] = localZ;
@@ -131,6 +134,7 @@ internal sealed partial class MetalRenderHost
         parameters[5] = (uint)axisOrder[2];
         parameters[6] = (uint)shift;
         parameters[7] = limits.IsValid ? 1u : 0u;
+        (parameters[8], parameters[9], parameters[10]) = MaxComputeWorkGroupCount;
 
         // The kernel reads counts earlier work may have written: it takes the guest dispatch's
         // ordering (a concurrent encoder runs nothing in order unless a barrier says so). The
@@ -146,7 +150,7 @@ internal sealed partial class MetalRenderHost
             limits.IsValid ? limits.Buffer : groups.Buffer,
             (nuint)(limits.IsValid ? limits.Offset : groups.Offset),
             2);
-        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)parameters, 8 * sizeof(uint), 3);
+        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)parameters, 11 * sizeof(uint), 3);
         MetalNative.SendDispatch(
             encoder,
             SelDispatchThreadgroups,
