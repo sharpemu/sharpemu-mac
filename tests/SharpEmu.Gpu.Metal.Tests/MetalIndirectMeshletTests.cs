@@ -394,13 +394,19 @@ public sealed class MetalIndirectMeshletTests
         scene.DrawAndExpect(Shared, 1, 5);
     }
 
+    // The render encoder of the paravirtual device of hosted CI runners has no setMeshBuffer, and calling it ends the test
+    // host: that device counts only when a device is demanded, and then fails loudly.
     private static bool RequireDevice()
     {
-        if (Device.Value != 0) return true;
-        Assert.False(
-            Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1", "This test needs a Metal device.");
+        var demanded = Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1";
+        if (Device.Value != 0 && (demanded || !DrawsNoMeshes.Value)) return true;
+        Assert.False(demanded, "This test needs a Metal device.");
         return false;
     }
+
+    private static readonly Lazy<bool> DrawsNoMeshes = new(() => Marshal.PtrToStringUTF8(MetalNative.Send(
+            MetalNative.Send(Device.Value, MetalNative.Selector("name")), MetalNative.Selector("UTF8String")))
+        ?.Contains("Paravirtual", StringComparison.OrdinalIgnoreCase) ?? false);
 
     private sealed class Scene : IDisposable
     {
