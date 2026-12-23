@@ -876,6 +876,21 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // The pass about to open, for SHARPEMU_METAL_V2_TRACE_TRANSFERS.
+    private string DescribeUpcomingPass(in RenderingState state, MetalPipelineEntry? entry, uint vertexCount)
+    {
+        var colors = new System.Text.StringBuilder();
+        for (var index = 0; index < state.ColorAttachmentCount && index < MaxColorAttachments; index++)
+        {
+            colors.Append(index == 0 ? "" : ",").Append(state.ColorAttachments[index].IsClear ? "clear" : _elidedLoads[index] ? "elided" : "load");
+        }
+
+        ref readonly var depth = ref state.DepthStencilAttachment;
+        return $"pass {state.Width}x{state.Height} vs={entry?.VertexHash:X16} vertices={vertexCount} " +
+            $"colors=[{colors}] depth={(depth.HasDepth ? depth.DepthClear ? "clear" : "load" : "-")} mesh={entry?.Mesh is not null} " +
+            $"positions={entry?.ConstantPositions is not null} overwrites=0x{entry?.OverwriteMask:X} cull={entry?.CullMode}";
+    }
+
     /// <summary>
     /// Decides, for the pass about to begin, the upload of every attachment whose acquire
     /// left it waiting (MetalImageCache.DeferredRefresh): dropped when the pass writes all
@@ -1088,6 +1103,11 @@ internal sealed partial class MetalRenderHost
         }
 
         ChooseElidedLoads(in state, upcoming, upcomingVertexCount, upcomingFirstVertex);
+        if (MetalImageCache.TransferTraceActive)
+        {
+            MetalImageCache.TraceTransferLine(DescribeUpcomingPass(in state, upcoming, upcomingVertexCount));
+        }
+
         ResolveDeferredRefreshes(in opening);
         var commandBuffer = EnsureCommandBuffer();
         // A depth target with more samples than the pass rasterises with is drawn through a
@@ -2352,6 +2372,11 @@ internal sealed partial class MetalRenderHost
 
         var encoder = EncodeStagedLabelReads(EnsureComputeEncoder());
         var entry = _pendingComputePipeline ?? throw Fatal("A dispatch has no bound Metal compute pipeline state.");
+        if (MetalImageCache.TransferTraceActive)
+        {
+            MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} groups={groupsX}x{groupsY}x{groupsZ}");
+        }
+
         if (entry.PersistentThreads && PersistentThreadGroups != 0 && groupsY <= 1 && groupsZ <= 1 &&
             groupsX > PersistentThreadGroups)
         {

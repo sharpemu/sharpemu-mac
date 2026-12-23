@@ -42,7 +42,7 @@ internal sealed partial class MetalImageCache
     /// </summary>
     public void PublishUnderCompletionStore(ulong address, ulong size)
     {
-        PublishUnderGpuWrite(address, size);
+        PublishUnderGpuWrite(address, size, imagePixels: false);
         if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size))
         {
             return;

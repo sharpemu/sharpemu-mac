@@ -207,6 +207,10 @@ internal interface IMetalImageTransfer
 
     bool HasDenseAliasCoverage(in ImageDescription description) => false;
 
+    // How many of the surface's first bytes all belong to texels: a pass that writes every texel stores each of them.
+    // What follows holds padding too, which it leaves alone. 0 when that is not known.
+    ulong BytesWithoutPadding(in ImageDescription description) => 0;
+
     bool CanDiscardAliasForOverwrite(in ImageDescription target, in ImageDescription source) => false;
 
     // A single texture-to-texture pass, without any intermediate buffer. A refusal

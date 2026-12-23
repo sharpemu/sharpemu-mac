@@ -85,6 +85,45 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         return d;
     }
 
+    // A fill of every byte of a plane a stencil pass still owes: the pass's stencil is gone, so it is not written back
+    // first, and the next stencil test reads the fill. A fill of half of its texels leaves the others to the pass.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void AFillOfAPlaneAStencilPassStillOwesReplacesIt(bool whole, bool laterSubmission)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.ImageCache.ReplacedRunsEnabled = true;
+        var d = NewRig(rig);
+        FillStencil(d, d.Pm4, Passed);
+        var pm4 = d.Pm4;
+        if (laterSubmission)
+        {
+            rig.Submit(pm4);
+            pm4 = new ScenePm4();
+        }
+
+        var size = whole ? PlaneBytes : Texels / 2;
+        // DMA_DATA with a data source: a fill.
+        pm4.Packet(0x50, 2u << 29, Written * 0x0101_0101u, 0u, (uint)d.Stencil, (uint)(d.Stencil >> 32), (uint)size);
+        // Red where the stencil is the fill's.
+        var test = DepthState(d, d.Depth).DepthControl(false, false, CompareFunc.Always, stencil: true, stencilFunc: CompareFunc.Equal);
+        DepthSceneTests.SetStencil(test, new StencilFace(0, 0, 0, Ref: Written));
+        rig.DrawMesh(pm4, test, d.Full(0.5f, 1, 0, 0));
+        rig.Submit(pm4);
+
+        var plane = rig.Read(d.Stencil, PlaneBytes);
+        var colour = rig.ReadImage<uint>(d.Color, Size, Size);
+        Assert.Empty(rig.Fatals);
+        Assert.All(plane[..size], value => Assert.Equal(Written, value));
+        Assert.Equal(whole ? 0 : Texels - size, plane.AsSpan(size).Count(Passed));
+        Assert.Equal(whole ? 1 : 0, rig.Host.ImageCache.ReplacedRuns.Planes);
+        Assert.Equal(whole ? Texels : Texels / 2, colour.Count(value => (value & 0xFF) == 0xFF));
+    }
+
     // (a) The stencil pass's plane is still owed to guest memory when the write lands: it goes out before the write, so
     // the write's bytes are what guest memory holds after the next sync point, and the pass's stencil everywhere else.
     // gpuLabels false: the command processor's store is not encoded on the GPU but stored by the CPU when the submission
