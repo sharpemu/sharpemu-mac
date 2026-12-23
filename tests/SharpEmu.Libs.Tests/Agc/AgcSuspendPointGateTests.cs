@@ -47,8 +47,10 @@ public sealed class AgcSuspendPointGateTests(ITestOutputHelper output)
             // Another guest thread's async compute submit, measured while the boundary waits.
             var watch = Stopwatch.StartNew();
             var compute = Task.Run(() => { var result = SubmitAcb(memory); watch.Stop(); return result; });
-            await Task.WhenAny(compute, Task.Delay(WorkerLag));
+            // The boundary waits until the drain below, so a submit that is let past it may take a loaded machine's time.
+            await Task.WhenAny(compute, Task.Delay(split ? TimeSpan.FromSeconds(10) : WorkerLag));
             Assert.Equal(split, compute.IsCompleted);
+            Assert.False(render.IsCompleted);
 
             Drain(queue, render);
             Assert.Equal(0, await render.WaitAsync(TimeSpan.FromSeconds(10)));
