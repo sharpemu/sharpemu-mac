@@ -15,10 +15,18 @@ namespace SharpEmu.Gpu.Metal.V2;
 // depth draw.
 //
 // What a culling pass decides is how many instances a mesh draws. Its index count and first index stay what they are,
-// so the kernel that reads the record stores the range it found (Gen5MslMeshLaunch.WriteObservedSlot), and the next
+// so the kernel that reads the record stores the range it found (Gen5MslMeshLaunch.WriteObservedSlot), and a later
 // launch of the same record over the same index buffer is offered the meshlets of that range. The kernel takes them
 // only when the record names exactly the range they were built from; any other record runs whole subgroups, as before.
-// A stale or half-written observation therefore costs an unused build and never a wrong draw.
+// A stale or half-written observation therefore costs an unused build and never another range than the record's.
+//
+// The kernel cannot tell whether the indices are still the ones the meshlets were built from. The draw can: a launch
+// written ahead of its draw, which the guest may not have submitted by then, is taken only if they are
+// (MeshletsStillHold).
+//
+// A range is built once a launch that ran after it was seen has found it again. A game that packs the records of what
+// it draws into one list puts another mesh behind an address every frame, and each would be hashed and built for a
+// launch that names the next one.
 //
 // SHARPEMU_METAL_V2_INDIRECT_MESHLETS=0 runs whole subgroups for all of them.
 internal sealed partial class MetalRenderHost
@@ -26,6 +34,9 @@ internal sealed partial class MetalRenderHost
     // Records remembered; the map is dropped and relearnt past this. A kernel still running then may store into an entry
     // that has a new owner, which is an observation like any other.
     private const int MaxObservedLaunches = 8192;
+
+    /// <summary>Test hook: the records remembered, at most <see cref="MaxObservedLaunches"/>.</summary>
+    internal int ObservedLaunchLimit { get; set; } = MaxObservedLaunches;
 
     private bool? _indirectMeshletsOverride;
 
@@ -37,7 +48,8 @@ internal sealed partial class MetalRenderHost
     }
 
     private readonly Dictionary<(ulong Record, ulong Indices), int> _observedLaunches = new();
-    private readonly (uint Count, uint FirstIndex)[] _offeredRanges = new (uint, uint)[MaxObservedLaunches + 1];
+    // The range each entry held when it was last looked at, and the submission of the launch that looked first.
+    private readonly (uint Count, uint FirstIndex, ulong Serial)[] _seenRanges = new (uint, uint, ulong)[MaxObservedLaunches + 1];
     private nint _observedLaunchBuffer;
     private nint _observedLaunchContents;
 
@@ -45,7 +57,7 @@ internal sealed partial class MetalRenderHost
     private long _indirectMeshletsUnseen;
     private long _indirectMeshletsMoved;
 
-    /// <summary>Test hook: launches offered cached meshlets, and launches of a record not seen before.</summary>
+    /// <summary>Test hook: launches offered cached meshlets, and launches of a record whose range is not known yet.</summary>
     internal (long Offered, long Unseen) IndirectMeshlets =>
         (Interlocked.Read(ref _indirectMeshlets), Interlocked.Read(ref _indirectMeshletsUnseen));
 
@@ -71,9 +83,9 @@ internal sealed partial class MetalRenderHost
     }
 
     // Has the kernel observe the launch's index range, and offers it the meshlets of the range it observed last. The
-    // meshlets, and the guest bytes of the indices they stand for; nothing when there are none to offer.
-    private (MetalMeshletCache.Meshlets Meshlets, ulong Indices, ulong IndexBytes) OfferMeshlets(
-        Span<uint> parameters, in IndirectLaunchKey launch, Gen5MslMeshInfo mesh)
+    // meshlets and the range they stand for; nothing when there are none to offer.
+    private (MetalMeshletCache.Meshlets Meshlets, uint Indices, uint FirstIndex) OfferMeshlets(
+        Span<uint> parameters, in IndirectLaunchKey launch, Gen5MslMeshInfo mesh, bool ahead)
     {
         if (!IndirectMeshletsEnabled || MetalMeshletCache.IsDisabled || !launch.Indexed ||
             launch.IndexAddress == 0 || mesh.HasGeometryHalf || mesh.Amplified || !DrawsTriangleList(launch.Entry, mesh))
@@ -85,14 +97,14 @@ internal sealed partial class MetalRenderHost
         var observed = (launch.Address, launch.IndexAddress);
         if (!_observedLaunches.TryGetValue(observed, out var slot))
         {
-            if (_observedLaunches.Count >= MaxObservedLaunches)
+            if (_observedLaunches.Count >= ObservedLaunchLimit)
             {
                 _observedLaunches.Clear();
             }
 
             slot = _observedLaunches.Count + 1;
             _observedLaunches[observed] = slot;
-            _offeredRanges[slot] = default;
+            _seenRanges[slot] = default;
             WriteObservedRange(slot, 0, 0);
         }
 
@@ -104,15 +116,27 @@ internal sealed partial class MetalRenderHost
             return default;
         }
 
-        if (_offeredRanges[slot] is { Count: not 0 } offered && offered != (count, firstIndex))
+        var seen = _seenRanges[slot];
+        if ((seen.Count, seen.FirstIndex) != (count, firstIndex))
         {
-            Interlocked.Increment(ref _indirectMeshletsMoved);
+            if (seen.Count != 0)
+            {
+                Interlocked.Increment(ref _indirectMeshletsMoved);
+            }
+
+            seen = (count, firstIndex, SubmissionSerial);
+            _seenRanges[slot] = seen;
         }
 
-        _offeredRanges[slot] = (count, firstIndex);
-        var index32 = launch.IndexType == 2;
+        if (seen.Serial > CompletedSerialHint)
+        {
+            Interlocked.Increment(ref _indirectMeshletsUnseen);
+            return default;
+        }
+
         if (!TryGetMeshlets(
-                launch.Entry, mesh, launch.IndexAddress, launch.IndexSize, index32, count, firstIndex, out var meshlets) ||
+                launch.Entry, mesh, launch.IndexAddress, launch.IndexSize, launch.IndexType == 2, count, firstIndex,
+                out var meshlets, ahead) ||
             meshlets.Count == 0)
         {
             return default;
@@ -121,8 +145,25 @@ internal sealed partial class MetalRenderHost
         Gen5MslMeshLaunch.WriteMeshlets(
             parameters, count, firstIndex, meshlets.Count, meshlets.VertexBase, meshlets.PrimitiveBase);
         Interlocked.Increment(ref _indirectMeshlets);
-        var elementBytes = index32 ? 4UL : 2UL;
-        return (meshlets, launch.IndexAddress + (firstIndex * elementBytes), count * elementBytes);
+        return (meshlets, count, firstIndex);
+    }
+
+    // Whether the meshlets a launch was offered are still those of the indices, for the draw that is about to use it. By
+    // now the guest has submitted the draw, and its index binding has waited for what the draw follows.
+    private bool MeshletsStillHold(in IndirectLaunchKey key, in IndirectLaunch launch) =>
+        key.Entry.Mesh is { } mesh &&
+        TryGetMeshlets(
+            key.Entry, mesh, key.IndexAddress, key.IndexSize, key.IndexType == 2, launch.MeshletIndices,
+            launch.MeshletFirstIndex, out var now) &&
+        now.Buffer == launch.Meshlets;
+
+    private void DisposeIndirectMeshlets()
+    {
+        if (_observedLaunchBuffer != 0)
+        {
+            _guestMemory.ReleaseMeshletBuffer(_observedLaunchBuffer);
+            _observedLaunchBuffer = 0;
+        }
     }
 
     private unsafe (uint Count, uint FirstIndex) ReadObservedRange(int slot)

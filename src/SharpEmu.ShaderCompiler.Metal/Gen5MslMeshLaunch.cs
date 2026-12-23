@@ -290,15 +290,16 @@ public static class Gen5MslMeshLaunch
                 subgroups = p.meshlet_count;
             }
 
-            if (p.observed_slot != 0u && instances != 0u && count != 0u)
-            {
-                observed[p.observed_slot * {{ObservedDwords}}u] = count;
-                observed[p.observed_slot * {{ObservedDwords}}u + 1u] = first_index;
-            }
-
             if (instances == 0u || ulong(subgroups) * ulong(instances) > limit)
             {
                 subgroups = 0u;
+            }
+
+            // Only what is launched: a record that draws nothing, or too much to be one, names no range to build.
+            if (p.observed_slot != 0u && subgroups != 0u)
+            {
+                observed[p.observed_slot * {{ObservedDwords}}u] = count;
+                observed[p.observed_slot * {{ObservedDwords}}u + 1u] = first_index;
             }
 
             block[0] = p.vertices_per_subgroup;

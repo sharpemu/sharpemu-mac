@@ -186,6 +186,12 @@ public sealed unsafe partial class MetalMeshletCacheTests
         Assert.Equal((long)((ulong)fit * BigBytes.Value / Mib), Counter(counters, "meshlet_mb"));
         Assert.Equal(0, Counter(counters, "meshlet_builds"));
 
+        // Asked again by the same submission, it is refused without another look at the indices.
+        Assert.False(TryGetBig(rig, fit, (ulong)fit + 1, 0, out _));
+        counters = rig.Cache.TakeCounters();
+        Assert.Contains("meshlet_fallbacks=0/0/0/0/0/1 ", counters);
+        Assert.Equal(0, Counter(counters, "meshlet_hash_kb"));
+
         // Once the oldest submission completes, the same build goes through and evicts exactly it.
         GetBig(rig, fit, (ulong)fit + 2, 1);
         Assert.Equal(1, rig.Cache.Evictions);

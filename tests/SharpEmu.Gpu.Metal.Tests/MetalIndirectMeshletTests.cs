@@ -18,9 +18,9 @@ using Xunit;
 namespace SharpEmu.Gpu.Metal.Tests;
 
 /// <summary>
-/// Cached meshlets of a mesh draw whose record the GPU reads (MetalRenderHost.IndirectMeshlets.cs): the first draw of a
-/// record runs whole triangles, a later one the meshlets of the range the record named, and every draw covers the
-/// columns its record and index buffer name at the time, whatever was expected of them.
+/// Cached meshlets of a mesh draw whose record the GPU reads (MetalRenderHost.IndirectMeshlets.cs): the first two draws
+/// of a range run whole triangles, a later one the meshlets of the range the record named twice, and every draw covers
+/// the columns its record and index buffer name at the time, whatever was expected of them.
 /// </summary>
 /// <remarks>
 /// The mesh program honours the draw-info block as a translated one does. Vertex 4c + k is corner k of column c of
@@ -32,6 +32,7 @@ public sealed class MetalIndirectMeshletTests
     private const int Columns = 8;
     private const uint IndicesPerColumn = 6;
     private const ulong Target = MetalPassRig.GuestBase;
+    private const ulong OtherTarget = MetalPassRig.GuestBase + 0x30000;
     private const ulong Indices = MetalPassRig.GuestBase + 0x10000;
     private const ulong Record = MetalPassRig.GuestBase + 0x20000;
     private const byte Whole = 0x40;
@@ -63,12 +64,17 @@ public sealed class MetalIndirectMeshletTests
             return out;
         }
 
+        static inline uint read_index(device const uint* words, bool wide, uint at)
+        {
+            return wide ? words[at] : (words[at / 2u] >> (16u * (at & 1u))) & 0xFFFFu;
+        }
+
         [[mesh]] void gen5_ms(
             Gen5Mesh sharpemu_mesh,
             uint sharpemu_lane [[thread_index_in_threadgroup]],
             uint3 group [[threadgroup_position_in_grid]],
             device const uint* info [[buffer(2)]],
-            device const uint* indices [[buffer(3)]],
+            device const uint* index_words [[buffer(3)]],
             device const uint* meshlets [[buffer(4)]])
         {
             if (sharpemu_lane != 0)
@@ -77,6 +83,7 @@ public sealed class MetalIndirectMeshletTests
             }
 
             const uint base = info[5];
+            const bool wide = info[3] == 2u;
             if (info[16] != 0u)
             {
                 device const uint* header = meshlets + group.x * 4u;
@@ -103,7 +110,7 @@ public sealed class MetalIndirectMeshletTests
             const uint primitives = min(info[1], info[15] / 3u - first);
             for (uint i = 0; i < primitives * 3u; i++)
             {
-                sharpemu_mesh.set_vertex(i, corner(indices[info[4] + first * 3u + i] + base, 0.25f));
+                sharpemu_mesh.set_vertex(i, corner(read_index(index_words, wide, info[4] + first * 3u + i) + base, 0.25f));
                 sharpemu_mesh.set_index(i, i);
             }
 
@@ -117,10 +124,9 @@ public sealed class MetalIndirectMeshletTests
         if (!RequireDevice()) return;
         using var scene = new Scene(Device.Value);
         scene.Name(first: 0, columns: Columns);
-        scene.DrawAndExpect(Whole, 0, Columns);
+        scene.LearnRange(0, Columns);
         scene.DrawAndExpect(Shared, 0, Columns);
-        scene.DrawAndExpect(Shared, 0, Columns);
-        Assert.Equal((2L, 1L), scene.Host.IndirectMeshlets);
+        Assert.Equal((2L, 2L), scene.Host.IndirectMeshlets);
     }
 
     // The guest culls by instance count: a record that draws nothing says nothing about its range.
@@ -130,7 +136,7 @@ public sealed class MetalIndirectMeshletTests
         if (!RequireDevice()) return;
         using var scene = new Scene(Device.Value);
         scene.Name(first: 2, columns: 3);
-        scene.DrawAndExpect(Whole, 2, 3);
+        scene.LearnRange(2, 3);
         scene.Name(first: 0, columns: 0, instances: 0);
         scene.DrawAndExpect(Shared, 0, 0);
         scene.Name(first: 2, columns: 3);
@@ -147,11 +153,26 @@ public sealed class MetalIndirectMeshletTests
         if (!RequireDevice()) return;
         using var scene = new Scene(Device.Value);
         scene.Name(first: 0, columns: 4);
-        scene.DrawAndExpect(Whole, 0, 4);
-        scene.DrawAndExpect(Shared, 0, 4);
+        scene.LearnRange(0, 4);
         scene.Name(first, columns);
         scene.DrawAndExpect(Whole, first, columns);
+        scene.DrawAndExpect(Whole, first, columns);
         scene.DrawAndExpect(Shared, first, columns);
+    }
+
+    // A list the guest packs anew every frame: no range is built for the one that follows it.
+    [Fact]
+    public void ARecordThatNamesAnotherRangeEveryTimeIsOfferedNothing()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        for (var frame = 0; frame < 6; frame++)
+        {
+            scene.Name(first: frame, columns: 2);
+            scene.DrawAndExpect(Whole, frame, 2);
+        }
+
+        Assert.Equal((0L, 6L), scene.Host.IndirectMeshlets);
     }
 
     [Fact]
@@ -160,11 +181,58 @@ public sealed class MetalIndirectMeshletTests
         if (!RequireDevice()) return;
         using var scene = new Scene(Device.Value);
         scene.Name(first: 0, columns: 2);
-        scene.DrawAndExpect(Whole, 0, 2);
-        scene.DrawAndExpect(Shared, 0, 2);
+        scene.LearnRange(0, 2);
         // The same two columns' worth of indices now name columns 5 and 6.
         scene.WriteIndices(at: 0, fromColumn: 5, columns: 2);
         scene.DrawAndExpect(Shared, 5, 2);
+    }
+
+    // The meshlets hold the values of the indices, whatever their width, and the base vertex of the record is added to
+    // them by the draw, which may name another one over the same range.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheBaseVertexOfTheRecordIsAddedToTheMeshlets(bool index32)
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value) { Index32 = index32 };
+        scene.WriteIndices(at: 0, fromColumn: 0, Columns);
+        scene.Name(first: 1, columns: 2, baseColumn: 3);
+        scene.LearnRange(4, 2);
+        scene.Name(first: 1, columns: 2, baseColumn: 5);
+        scene.DrawAndExpect(Shared, 6, 2);
+        scene.Name(first: 1, columns: 2, baseColumn: -1);
+        scene.DrawAndExpect(Shared, 0, 2);
+    }
+
+    // More records than are remembered: each draw still covers what its record names, and they are learnt once they fit.
+    [Fact]
+    public void RecordsPastTheLimitAreRelearnt()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        (int First, int Columns)[] records = [(0, 2), (3, 1), (6, 2)];
+        for (var record = 0; record < records.Length; record++)
+        {
+            scene.Name(records[record].First, records[record].Columns, record: record);
+        }
+
+        for (var frame = 0; frame < 12; frame++)
+        {
+            scene.Host.ObservedLaunchLimit = frame < 6 ? 2 : 3;
+            scene.Clear();
+            for (var record = 0; record < records.Length; record++)
+            {
+                scene.Record(record);
+            }
+
+            var columns = scene.ReadColumns();
+            Assert.True(columns is [not 0, not 0, 0, not 0, 0, 0, not 0, not 0], $"frame {frame}: {string.Join(",", columns)}");
+            if (frame == 11)
+            {
+                Assert.True(columns is [Shared, Shared, 0, Shared, 0, 0, Shared, Shared], string.Join(",", columns));
+            }
+        }
     }
 
     // Another index buffer behind the same record is another range, whatever the record named over the first.
@@ -174,10 +242,9 @@ public sealed class MetalIndirectMeshletTests
         if (!RequireDevice()) return;
         using var scene = new Scene(Device.Value);
         scene.Name(first: 0, columns: 2);
-        scene.DrawAndExpect(Whole, 0, 2);
+        scene.LearnRange(0, 2);
         scene.IndexBufferColumn = 4;
-        scene.DrawAndExpect(Whole, 4, 2);
-        scene.DrawAndExpect(Shared, 4, 2);
+        scene.LearnRange(4, 2);
         scene.IndexBufferColumn = 0;
         scene.DrawAndExpect(Shared, 0, 2);
     }
@@ -191,9 +258,9 @@ public sealed class MetalIndirectMeshletTests
         scene.Name(first: 0, columns: 2, record: 0);
         scene.Name(first: 3, columns: 1, record: 1);
         scene.Name(first: 6, columns: 2, record: 2);
-        for (var frame = 0; frame < 3; frame++)
+        for (var frame = 0; frame < 4; frame++)
         {
-            var depth = frame == 0 ? Whole : Shared;
+            var depth = frame < 2 ? Whole : Shared;
             scene.Clear();
             for (var record = 0; record < 3; record++)
             {
@@ -214,12 +281,12 @@ public sealed class MetalIndirectMeshletTests
         using var scene = new Scene(Device.Value);
         scene.Name(first: 0, columns: 1, record: 0);
         scene.Name(first: 4, columns: 1, record: 1);
-        for (var frame = 0; frame < 2; frame++)
+        for (var frame = 0; frame < 3; frame++)
         {
             scene.Clear();
             scene.Record(0);
             scene.Record(1);
-            Assert.Equal(frame == 0 ? Whole : Shared, scene.ReadColumns()[4]);
+            Assert.Equal(frame < 2 ? Whole : Shared, scene.ReadColumns()[4]);
         }
 
         scene.Clear();
@@ -232,13 +299,95 @@ public sealed class MetalIndirectMeshletTests
         Assert.Equal(0, columns[4]);
     }
 
+    public enum Successor
+    {
+        InTheSamePass,
+        InAnotherPass,
+        DrawnDirectly,
+    }
+
+    // A launch written ahead is for a draw the guest has not submitted yet: it may still write the indices, and no wait
+    // tells that it did. The meshlets were built from the bytes before.
+    [Theory]
+    [InlineData(Successor.InTheSamePass)]
+    [InlineData(Successor.InAnotherPass)]
+    [InlineData(Successor.DrawnDirectly)]
+    public void IndicesTheGuestRewroteAfterALaunchWasWrittenAheadAreDrawn(Successor successor)
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.LearnTwoRecords();
+        scene.Clear();
+        scene.Record(0);
+        scene.WriteIndices(at: 4, fromColumn: 6, columns: 1);
+        if (successor == Successor.InAnotherPass)
+        {
+            scene.EndPass();
+        }
+
+        if (successor == Successor.DrawnDirectly)
+        {
+            scene.DrawDirect(first: 4, columns: 1);
+        }
+        else
+        {
+            scene.Record(1);
+        }
+
+        var columns = scene.ReadColumns();
+        Assert.True(columns is [Shared, 0, 0, 0, 0, 0, not 0, 0], string.Join(",", columns));
+    }
+
+    // The same for a command-processor store that lands on the CPU once its submission completes: nothing pending names
+    // it, and the binding of the draw that reads it waits for the landing without ending the pass.
+    [Fact]
+    public void AStoreThatLandsAfterALaunchWasWrittenAheadIsDrawn()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.LearnTwoRecords();
+        var host = scene.Host;
+        using var release = new ManualResetEventSlim();
+        var timedOut = false;
+        var waits = 0;
+        try
+        {
+            host.CompletionStoreWaitForTest = () =>
+            {
+                waits++;
+                release.Set();
+            };
+            host.CompletionStoreLandingForTest = () => timedOut |= !release.Wait(10_000);
+            host.GpuTimedLabels = false;
+            // Behind recorded work, so that it is owed; committed, so that the wait for it does not have to end the pass.
+            scene.Clear();
+            host.RecordCommandProcessorWrite(
+                scene.IndexAddress(4), MemoryMarshal.AsBytes(Scene.ColumnIndices(6, 1).AsSpan()), "WRITE_DATA");
+            scene.Commit();
+            scene.Record(0);
+            Assert.Equal(0, waits);
+            scene.Record(1);
+            Assert.Equal(1, waits);
+        }
+        finally
+        {
+            release.Set();
+            host.CompletionStoreWaitForTest = null;
+            host.CompletionStoreLandingForTest = null;
+        }
+
+        var columns = scene.ReadColumns();
+        Assert.False(timedOut);
+        Assert.True(columns is [Shared, 0, 0, 0, 0, 0, not 0, 0], string.Join(",", columns));
+    }
+
     [Fact]
     public void TheSwitchOffRunsWholeTriangles()
     {
         if (!RequireDevice()) return;
         using var scene = new Scene(Device.Value);
         scene.Name(first: 1, columns: 5);
-        scene.DrawAndExpect(Whole, 1, 5);
+        scene.LearnRange(1, 5);
         scene.Host.IndirectMeshletsEnabled = false;
         scene.DrawAndExpect(Whole, 1, 5);
         scene.Host.IndirectMeshletsEnabled = true;
@@ -259,11 +408,13 @@ public sealed class MetalIndirectMeshletTests
         private readonly PipelineHandle _pipeline;
         private readonly PipelineHandle _clear;
         private readonly MetalPassRig.Target _target;
+        private readonly MetalPassRig.Target _other;
 
         public Scene(nint device)
         {
             _rig = new MetalPassRig(device, 0x40000);
             _target = _rig.MakeTarget(Target, GpuFormat.R8G8B8A8Unorm, Size, Size);
+            _other = _rig.MakeTarget(OtherTarget, GpuFormat.R8G8B8A8Unorm, Size, Size);
             _pipeline = _rig.Host.CreateGraphicsPipeline(_rig.PipelineDescription(
                 [GpuFormat.R8G8B8A8Unorm], ["float4(in.position.z, 0, 0, 1)"], meshProgram: (MeshSource, Mesh)));
             _clear = _rig.Pipeline([GpuFormat.R8G8B8A8Unorm], ["float4(0)"]);
@@ -275,8 +426,25 @@ public sealed class MetalIndirectMeshletTests
         /// <summary>The column whose indices the bound index buffer begins with.</summary>
         public int IndexBufferColumn { get; set; }
 
+        /// <summary>The columns of index buffer each record has to itself, or 0 when all of them share the whole one.</summary>
+        public int IndexBufferColumns { get; set; }
+
         /// <summary>The guest writes the indices of <paramref name="columns"/> columns, from the place of column <paramref name="at"/> on.</summary>
         public void WriteIndices(int at, int fromColumn, int columns)
+        {
+            var words = ColumnIndices(fromColumn, columns);
+            _rig.WriteRaw(
+                IndexAddress(at),
+                Index32 ? MemoryMarshal.AsBytes(words.AsSpan()) : MemoryMarshal.AsBytes(words.Select(word => (ushort)word).ToArray().AsSpan()));
+        }
+
+        public bool Index32 { get; init; } = true;
+
+        private ulong IndexBytes => Index32 ? 4UL : 2UL;
+
+        public ulong IndexAddress(int column) => Indices + ((ulong)column * IndicesPerColumn * IndexBytes);
+
+        public static uint[] ColumnIndices(int fromColumn, int columns)
         {
             var words = new uint[columns * IndicesPerColumn];
             for (var column = 0; column < columns; column++)
@@ -286,13 +454,48 @@ public sealed class MetalIndirectMeshletTests
                 quad.CopyTo(words, column * IndicesPerColumn);
             }
 
-            _rig.WriteRaw(Indices + ((ulong)at * IndicesPerColumn * sizeof(uint)), MemoryMarshal.AsBytes(words.AsSpan()));
+            return words;
         }
 
-        /// <summary>The guest writes a record: these columns of the bound index buffer.</summary>
-        public void Name(int first, int columns, uint instances = 1, int record = 0)
+        /// <summary>Draws the record until its range has been seen by two launches, and is offered to the third.</summary>
+        public void LearnRange(int first, int columns)
         {
-            uint[] words = [(uint)columns * IndicesPerColumn, instances, (uint)first * IndicesPerColumn, 0, 0];
+            DrawAndExpect(Whole, first, columns);
+            DrawAndExpect(Whole, first, columns);
+            DrawAndExpect(Shared, first, columns);
+        }
+
+        /// <summary>
+        /// Two records of a pass, column 0 and column 4, each over an index buffer of its own four columns, drawn until
+        /// the launch of the second is written ahead with the first and offered its meshlets.
+        /// </summary>
+        public void LearnTwoRecords()
+        {
+            IndexBufferColumns = Columns / 2;
+            Name(first: 0, columns: 1, record: 0);
+            Name(first: 0, columns: 1, record: 1);
+            byte[] columns = [];
+            for (var frame = 0; frame < 4; frame++)
+            {
+                Clear();
+                Record(0);
+                Record(1);
+                columns = ReadColumns();
+            }
+
+            Assert.True(columns is [Shared, 0, 0, 0, Shared, 0, 0, 0], string.Join(",", columns));
+        }
+
+        /// <summary>Ends the pass, as a draw into another target does.</summary>
+        public void EndPass() => _rig.Draw(_clear, [_other]);
+
+        public void Commit() => Host.FlushCommandBuffer();
+
+        /// <summary>The guest writes a record: these columns of the bound index buffer.</summary>
+        public void Name(int first, int columns, uint instances = 1, int record = 0, int baseColumn = 0)
+        {
+            uint[] words =
+                [(uint)columns * IndicesPerColumn, instances, (uint)first * IndicesPerColumn, unchecked((uint)(baseColumn * 4)), 0];
             _rig.WriteRaw(RecordAddress(record), MemoryMarshal.AsBytes(words.AsSpan()));
         }
 
@@ -307,16 +510,27 @@ public sealed class MetalIndirectMeshletTests
                 [_target],
                 bind: host =>
                 {
-                    var start = (ulong)IndexBufferColumn * IndicesPerColumn * sizeof(uint);
-                    var size = (Columns * IndicesPerColumn * sizeof(uint)) - start;
-                    var indices = host.GuestMemory.Resolve(Indices + start, size);
-                    ((IRenderHost)host).BindIndexBuffer(new BufferBinding((ulong)indices.Buffer, indices.Offset), GpuIndexType.Uint32);
-                    ((IRenderHost)host).NoteIndexSource(Indices + start, size);
+                    var size = BindIndices(host, IndexBufferColumn + (record * IndexBufferColumns));
                     var range = host.GuestMemory.Resolve(RecordAddress(record), 20);
                     arguments = new BufferBinding((ulong)range.Buffer, range.Offset);
-                    host.PrepareIndirectDraw(in _pipeline, RecordAddress(record), arguments, indexed: true, (uint)(size / sizeof(uint)));
+                    host.PrepareIndirectDraw(in _pipeline, RecordAddress(record), arguments, indexed: true, (uint)(size / IndexBytes));
                 },
                 draw: host => host.DrawIndexedIndirect(arguments));
+        }
+
+        /// <summary>Draws columns of the index buffer with counts the CPU has.</summary>
+        public void DrawDirect(int first, int columns) => _rig.Draw(
+            _pipeline, [_target], bind: host => BindIndices(host, first),
+            draw: host => host.DrawIndexed((uint)columns * IndicesPerColumn, 1, 0, 0, 0));
+
+        private ulong BindIndices(MetalRenderHost host, int column)
+        {
+            var columns = IndexBufferColumns != 0 ? IndexBufferColumns : Columns - column;
+            var size = (ulong)columns * IndicesPerColumn * IndexBytes;
+            ((IRenderHost)host).BindIndexBuffer(
+                host.ObtainBuffer(IndexAddress(column), size, isWritten: false), Index32 ? GpuIndexType.Uint32 : GpuIndexType.Uint16);
+            ((IRenderHost)host).NoteIndexSource(IndexAddress(column), size);
+            return size;
         }
 
         public void DrawAndExpect(byte value, int first, int columns)

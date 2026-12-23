@@ -157,8 +157,8 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
         }
     }
 
-    // The kernel stores the range a drawing record names, clamped, at the launch's own entry; one that draws nothing
-    // leaves the entry as it was, and a launch without an entry stores nothing.
+    // The kernel stores the range a drawing record names, clamped, at the launch's own entry; one that draws nothing, or
+    // more than is launched, leaves the entry as it was, and a launch without an entry stores nothing.
     [Fact]
     public void TheLaunchKernelStoresTheRangeADrawingRecordNames()
     {
@@ -173,8 +173,9 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
             new(list, Indexed: true, 36, 0, uint.MaxValue),
             new(list, Indexed: true, 0, 1, uint.MaxValue),
             new(list, Indexed: true, 36, 1, uint.MaxValue),
+            new(list, Indexed: true, 36, uint.MaxValue, uint.MaxValue),
         ];
-        uint[] entries = [1, 2, 3, 4, 0];
+        uint[] entries = [1, 2, 3, 4, 0, 5];
         var records = new byte[cases.Length * RecordBytes];
         var slots = new byte[cases.Length * (int)Gen5MslMeshLaunch.SlotBytes];
         for (var index = 0; index < cases.Length; index++)
@@ -186,11 +187,11 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
             Gen5MslMeshLaunch.WriteObservedSlot(Parameters(slots, index), entries[index]);
         }
 
-        var observed = Bytes([.. Enumerable.Repeat(9u, 5 * Gen5MslMeshLaunch.ObservedDwords)]);
+        var observed = Bytes([.. Enumerable.Repeat(9u, 6 * Gen5MslMeshLaunch.ObservedDwords)]);
         Assert.True(
             MetalNative.TryRunMeshLaunchKernel(records, slots, observed, (uint)cases.Length, out _, out var error), error);
         Assert.Equal(
-            [9u, 9u, 36u, LaunchCase.FirstIndexOrVertex, 31u, LaunchCase.FirstIndexOrVertex, 9u, 9u, 9u, 9u],
+            [9u, 9u, 36u, LaunchCase.FirstIndexOrVertex, 31u, LaunchCase.FirstIndexOrVertex, 9u, 9u, 9u, 9u, 9u, 9u],
             System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(observed).ToArray());
     }
 

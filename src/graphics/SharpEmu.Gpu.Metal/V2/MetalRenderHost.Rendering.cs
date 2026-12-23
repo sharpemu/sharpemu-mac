@@ -2706,7 +2706,7 @@ internal sealed partial class MetalRenderHost
     // MetalRenderHost.MeshIndirect.cs).
     private bool TryGetMeshlets(
         MetalPipelineEntry? entry, Gen5MslMeshInfo mesh, ulong indexAddress, ulong indexSize, bool index32,
-        uint indexCount, uint firstIndex, out MetalMeshletCache.Meshlets meshlets)
+        uint indexCount, uint firstIndex, out MetalMeshletCache.Meshlets meshlets, bool ahead = false)
     {
         meshlets = default;
         var cache = MeshletCache;
@@ -2746,7 +2746,8 @@ internal sealed partial class MetalRenderHost
             mesh.MaxPrimitives,
             SubmissionSerial,
             CompletedSerial,
-            out meshlets);
+            out meshlets,
+            ahead);
     }
 
     private static bool DrawsTriangleList(MetalPipelineEntry? entry, Gen5MslMeshInfo mesh) =>

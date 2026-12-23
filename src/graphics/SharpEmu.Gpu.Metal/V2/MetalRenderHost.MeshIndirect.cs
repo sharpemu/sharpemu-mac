@@ -79,8 +79,8 @@ internal sealed partial class MetalRenderHost
         ulong IndexSize);
 
     // What the kernel wrote for one launch: its slot and, when the kernel was offered cached meshlets, their buffer and
-    // the index bytes they stand for.
-    private readonly record struct IndirectLaunch(MetalGuestRange Slot, nint Meshlets, ulong MeshletIndices, ulong MeshletIndexBytes);
+    // the index range they stand for.
+    private readonly record struct IndirectLaunch(MetalGuestRange Slot, nint Meshlets, uint MeshletIndices, uint MeshletFirstIndex);
 
     private nint _indirectLaunchPipeline;
     private nint _indirectLaunchFence;
@@ -298,8 +298,9 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        // Written since: the meshlets stand for the indices as they were when the launch was.
-        if (launch.Meshlets != 0 && GpuStillWritesIndices(launch.MeshletIndices, launch.MeshletIndexBytes))
+        // The meshlets stand for the indices as they were when the launch was written, before the guest submitted this
+        // draw: it may have written them since, itself or through the GPU.
+        if (launch.Meshlets != 0 && !MeshletsStillHold(key, launch))
         {
             return false;
         }
@@ -348,7 +349,7 @@ internal sealed partial class MetalRenderHost
             var parameters = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
                 span.Slice(slotOffset + (int)Gen5MslMeshLaunch.ParametersByteOffset, Gen5MslMeshLaunch.ParameterDwords * sizeof(uint)));
             MetalMeshletCache.Meshlets meshlets = default;
-            var (meshletIndices, meshletIndexBytes) = (0UL, 0UL);
+            var (meshletIndices, meshletFirstIndex) = (0u, 0u);
             if (launch.Entry.Mesh is { } mesh)
             {
                 Gen5MslMeshLaunch.WriteMeshParameters(
@@ -360,7 +361,7 @@ internal sealed partial class MetalRenderHost
                     launch.IndexType,
                     launch.IndexLimit,
                     MaxIndirectLaunchThreadgroups);
-                (meshlets, meshletIndices, meshletIndexBytes) = OfferMeshlets(parameters, launch, mesh);
+                (meshlets, meshletIndices, meshletFirstIndex) = OfferMeshlets(parameters, launch, mesh, ahead: index != 0);
             }
             else
             {
@@ -369,7 +370,7 @@ internal sealed partial class MetalRenderHost
 
             _preparedLaunches[launch] = new IndirectLaunch(
                 slots with { Offset = slots.Offset + (ulong)slotOffset, Size = Gen5MslMeshLaunch.SlotBytes },
-                meshlets.Buffer, meshletIndices, meshletIndexBytes);
+                meshlets.Buffer, meshletIndices, meshletFirstIndex);
         }
 
         var encoder = PassProfileEnabled
