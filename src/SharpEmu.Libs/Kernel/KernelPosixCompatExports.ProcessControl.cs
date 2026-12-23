@@ -44,6 +44,15 @@ public static partial class KernelPosixCompatExports
         return limits;
     }
 
+    /// <summary>RLIMIT_STACK of a process whose main thread has a stack of this size.</summary>
+    internal static void SetMainThreadStackLimit(ulong stackSize)
+    {
+        lock (_resourceLimitGate)
+        {
+            _resourceLimits[ResourceStack] = (stackSize, stackSize);
+        }
+    }
+
     private static void ReportUnsupportedProcessCall(string call, string detail)
     {
         if (_reportedUnsupportedProcessCalls.TryAdd(call, 0))
