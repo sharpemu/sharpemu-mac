@@ -118,8 +118,7 @@ public static class KernelPthreadExtendedCompatExports
         var resolvedAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
-            return _attrStates.TryGetValue(resolvedAddress, out var attributes) ||
-                _attrStates.TryGetValue(attrAddress, out attributes)
+            return _attrStates.TryGetValue(resolvedAddress, out var attributes)
                 ? attributes.DetachState
                 : DefaultDetachState;
         }
@@ -580,7 +579,8 @@ public static class KernelPthreadExtendedCompatExports
 
         lock (_stateGate)
         {
-            _attrStates[attrAddress] = PthreadAttrState.Default;
+            // A state the variable's address had before it was initialized.
+            _attrStates.Remove(attrAddress);
             _attrStates[syntheticHandle] = PthreadAttrState.Default;
         }
 
@@ -614,11 +614,7 @@ public static class KernelPthreadExtendedCompatExports
         var resolvedAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
-            _attrStates.Remove(attrAddress);
-            if (resolvedAddress != attrAddress)
-            {
-                _attrStates.Remove(resolvedAddress);
-            }
+            _attrStates.Remove(resolvedAddress);
         }
 
         _ = ctx.TryWriteUInt64(attrAddress, 0);
@@ -660,6 +656,11 @@ public static class KernelPthreadExtendedCompatExports
 		{
 			hasStackBounds = true;
 		}
+		else if (KernelPthreadState.TryGetMainThreadStack(thread, out stackAddress, out stackSize))
+		{
+			// Whoever asks, and whatever stack (a fiber's) the main thread is on.
+			hasStackBounds = true;
+		}
 		else
 		{
 			stackAddress = 0;
@@ -672,6 +673,7 @@ public static class KernelPthreadExtendedCompatExports
 			}
 		}
 
+        outAttrAddress = ResolvePthreadAttrHandle(ctx, outAttrAddress);
         lock (_stateGate)
         {
             var threadState = GetOrCreateThreadStateLocked(thread);
@@ -732,6 +734,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         PthreadAttrState state;
         lock (_stateGate)
         {
@@ -760,6 +763,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         PthreadAttrState state;
         lock (_stateGate)
         {
@@ -788,6 +792,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         PthreadAttrState state;
         lock (_stateGate)
         {
@@ -816,6 +821,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         PthreadAttrState state;
         lock (_stateGate)
         {
@@ -845,6 +851,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         PthreadAttrState state;
         lock (_stateGate)
         {
@@ -875,6 +882,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         PthreadAttrState state;
         lock (_stateGate)
         {
@@ -903,6 +911,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
             var state = GetOrCreateAttrStateLocked(attrAddress);
@@ -927,6 +936,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
             var state = GetOrCreateAttrStateLocked(attrAddress);
@@ -951,6 +961,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
             var state = GetOrCreateAttrStateLocked(attrAddress);
@@ -975,6 +986,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
             var state = GetOrCreateAttrStateLocked(attrAddress);
@@ -999,6 +1011,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
             var state = GetOrCreateAttrStateLocked(attrAddress);
@@ -1023,6 +1036,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         PthreadAttrState state;
         lock (_stateGate)
         {
@@ -1064,6 +1078,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         PthreadAttrState state;
         lock (_stateGate)
         {
@@ -1098,6 +1113,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
             var state = GetOrCreateAttrStateLocked(attrAddress);
@@ -1122,6 +1138,7 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
             var state = GetOrCreateAttrStateLocked(attrAddress);
@@ -1146,16 +1163,11 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        var resolvedAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
-            var state = GetOrCreateAttrStateLocked(resolvedAddress);
-            var updated = state with { StackSize = stackSize };
-            _attrStates[resolvedAddress] = updated;
-            if (resolvedAddress != attrAddress)
-            {
-                _attrStates[attrAddress] = updated;
-            }
+            var state = GetOrCreateAttrStateLocked(attrAddress);
+            _attrStates[attrAddress] = state with { StackSize = stackSize };
         }
 
         ctx[CpuRegister.Rax] = 0;
@@ -1187,16 +1199,11 @@ public static class KernelPthreadExtendedCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        var resolvedAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
-            var state = GetOrCreateAttrStateLocked(resolvedAddress);
-            var updated = state with { StackAddress = stackAddress, StackSize = stackSize };
-            _attrStates[resolvedAddress] = updated;
-            if (resolvedAddress != attrAddress)
-            {
-                _attrStates[attrAddress] = updated;
-            }
+            var state = GetOrCreateAttrStateLocked(attrAddress);
+            _attrStates[attrAddress] = state with { StackAddress = stackAddress, StackSize = stackSize };
         }
 
         ctx[CpuRegister.Rax] = 0;
@@ -2206,19 +2213,13 @@ public static class KernelPthreadExtendedCompatExports
         return state;
     }
 
+    // A ScePthreadAttr is a pointer to the attribute object, so every copy of the variable names the same one.
+    // A variable that was never initialized holds no handle and is known by its address.
     private static ulong ResolvePthreadAttrHandle(CpuContext ctx, ulong attrAddress)
     {
         if (attrAddress == 0)
         {
             return 0;
-        }
-
-        lock (_stateGate)
-        {
-            if (_attrStates.ContainsKey(attrAddress))
-            {
-                return attrAddress;
-            }
         }
 
         if (ctx.TryReadUInt64(attrAddress, out var pointedHandle) && pointedHandle != 0)
@@ -2331,13 +2332,14 @@ public static class KernelPthreadExtendedCompatExports
             ? PosixAttrResult(ctx, 0)
             : PosixAttrResult(ctx, PosixEfault);
 
-    private static PthreadAttrState? ReadAttrState(ulong attrAddress)
+    private static PthreadAttrState? ReadAttrState(CpuContext ctx, ulong attrAddress)
     {
         if (attrAddress == 0)
         {
             return null;
         }
 
+        attrAddress = ResolvePthreadAttrHandle(ctx, attrAddress);
         lock (_stateGate)
         {
             return GetOrCreateAttrStateLocked(attrAddress);
@@ -2350,7 +2352,7 @@ public static class KernelPthreadExtendedCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int PthreadAttrGetinheritschedPOSIX(CpuContext ctx) =>
-        ReadAttrState(ctx[CpuRegister.Rdi]) is { } state
+        ReadAttrState(ctx, ctx[CpuRegister.Rdi]) is { } state
             ? WriteAttrInt32(ctx, ctx[CpuRegister.Rsi], state.InheritSched)
             : PosixAttrResult(ctx, PosixEinval);
 
@@ -2360,7 +2362,7 @@ public static class KernelPthreadExtendedCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int PthreadAttrGetschedpolicyPOSIX(CpuContext ctx) =>
-        ReadAttrState(ctx[CpuRegister.Rdi]) is { } state
+        ReadAttrState(ctx, ctx[CpuRegister.Rdi]) is { } state
             ? WriteAttrInt32(ctx, ctx[CpuRegister.Rsi], state.SchedPolicy)
             : PosixAttrResult(ctx, PosixEinval);
 
@@ -2402,7 +2404,7 @@ public static class KernelPthreadExtendedCompatExports
         LibraryName = "libKernel")]
     public static int PthreadAttrGetstackaddrPOSIX(CpuContext ctx)
     {
-        if (ReadAttrState(ctx[CpuRegister.Rdi]) is not { } state)
+        if (ReadAttrState(ctx, ctx[CpuRegister.Rdi]) is not { } state)
         {
             return PosixAttrResult(ctx, PosixEinval);
         }
