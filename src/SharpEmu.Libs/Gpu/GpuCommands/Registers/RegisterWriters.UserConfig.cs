@@ -13,12 +13,7 @@ internal static partial class RegisterWriters
         direct[VgtPrimitiveType] = PrimitiveTypePacket;
         direct[VgtIndexType] = IndexTypePacket;
         direct[VgtObjectId] = ObjectIdPacket;
-        direct[TextureGradientFactors] = TextureGradientPacket;
-        direct[TextureGradientControl] = TextureGradientPacket;
-        direct[IaMultiVgtParam] = IgnoreValues;
         direct[GeMultiPrimIbResetEn] = PrimitiveResetControlPacket;
-        direct[TaCsBcBaseAddr] = BorderColorTablePacket;
-        direct[TaCsBcBaseAddrHi] = BorderColorTablePacket;
         direct[GeIndexOffset] = IndexOffsetPacket;
         direct[GdsOaCntl] = OrderedAppendPacket;
         direct[GdsOaCounter] = OrderedAppendPacket;
@@ -92,14 +87,8 @@ internal static partial class RegisterWriters
     private static uint ObjectIdPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[VgtObjectId]!);
 
-    private static uint TextureGradientPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        RequireUserConfigRange(banks, in packet, offset, values, TextureGradientFactors, TextureGradientControl);
-
     private static uint PrimitiveResetControlPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[GeMultiPrimIbResetEn]!);
-
-    private static uint BorderColorTablePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        RequireUserConfigRange(banks, in packet, offset, values, TaCsBcBaseAddr, TaCsBcBaseAddrHi);
 
     private static uint IndexOffsetPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[GeIndexOffset]!);
@@ -116,17 +105,6 @@ internal static partial class RegisterWriters
 
         entry(banks, offset, values[0]);
         return 1;
-    }
-
-    // The values in the range are ignored; a packet outside the range is fatal.
-    private static uint RequireUserConfigRange(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values, uint first, uint last)
-    {
-        if (values.Length == 0 || offset < first || offset + (uint)values.Length - 1 > last)
-        {
-            throw banks.Fatal($"The user-config register packet is outside its range: offset=0x{offset:X4} count={values.Length} range=0x{first:X4}-0x{last:X4} header=0x{packet.Header:X8} address=0x{packet.PacketAddress:X16}.");
-        }
-
-        return (uint)values.Length;
     }
 
     private static void PrimitiveTypeEntry(RegisterBanks banks, uint offset, uint value) =>
