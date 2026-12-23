@@ -2570,50 +2570,44 @@ public static partial class ResourceMaterializer
             dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray;
     }
 
-    // The candidate whose class the most non-null candidates of the table share; the first such on a tie.
+    // The candidate whose class the most non-null candidates of the table share; the first such on a tie. A dense table has
+    // up to 4096 candidates, so they are counted by class and not against each other.
     private static uint MostCommonCandidateClass(List<ImageSpecialization> images, MaterializedSnapshot snapshot, int rootIndex,
         uint first, bool separateSampledDimensions)
     {
-        var best = first;
-        var bestCount = -1;
+        var classes = new Dictionary<CandidateClass, (int Count, uint First)>();
         for (var candidate = (int)first; candidate < images.Count; candidate++)
         {
-            if (images[candidate].IndirectRoot != rootIndex || NullImageDescriptor(snapshot.Images[candidate]))
+            if (images[candidate].IndirectRoot == rootIndex && !NullImageDescriptor(snapshot.Images[candidate]))
             {
-                continue;
-            }
-
-            var count = 0;
-            for (var other = 0; other < images.Count; other++)
-            {
-                if (images[other].IndirectRoot == rootIndex && !NullImageDescriptor(snapshot.Images[other]) &&
-                    CompatibleCandidates(images[other], images[candidate], separateSampledDimensions))
-                {
-                    count++;
-                }
-            }
-
-            if (count > bestCount)
-            {
-                best = (uint)candidate;
-                bestCount = count;
+                var key = ClassOf(images[candidate], separateSampledDimensions);
+                classes[key] = classes.TryGetValue(key, out var seen) ? (seen.Count + 1, seen.First) : (1, (uint)candidate);
             }
         }
 
-        return best;
+        var best = (Count: 0, First: first);
+        foreach (var found in classes.Values)
+        {
+            if (found.Count > best.Count || (found.Count == best.Count && found.First < best.First))
+            {
+                best = found;
+            }
+        }
+
+        return best.First;
     }
 
-    private static bool CompatibleCandidates(ImageSpecialization image, ImageSpecialization exemplar, bool separateSampledDimensions)
-    {
-        // Each sampled candidate has its own binding and coordinate width.
-        var compatibleDimensions = image.Dimension == exemplar.Dimension ||
-            separateSampledDimensions && !image.Cube && !exemplar.Cube &&
-            image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray &&
-            exemplar.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray;
-        return image.NumericClass == exemplar.NumericClass && compatibleDimensions &&
-            image.MipCount == exemplar.MipCount && image.ConversionFormat == exemplar.ConversionFormat &&
-            image.ShaderSwizzle == exemplar.ShaderSwizzle && image.Cube == exemplar.Cube;
-    }
+    private readonly record struct CandidateClass(ImageNumericClass NumericClass, ImageDimension Dimension, uint MipCount,
+        uint ConversionFormat, uint ShaderSwizzle, bool Cube);
+
+    // Each sampled candidate has its own binding and coordinate width, so a 2D image and a 2D array are one class there.
+    private static CandidateClass ClassOf(ImageSpecialization image, bool separateSampledDimensions) => new(
+        image.NumericClass,
+        separateSampledDimensions && !image.Cube && image.Dimension == ImageDimension.Dim2DArray ? ImageDimension.Dim2D : image.Dimension,
+        image.MipCount, image.ConversionFormat, image.ShaderSwizzle, image.Cube);
+
+    private static bool CompatibleCandidates(ImageSpecialization image, ImageSpecialization exemplar, bool separateSampledDimensions) =>
+        ClassOf(image, separateSampledDimensions) == ClassOf(exemplar, separateSampledDimensions);
 
     private static bool UsableImageCandidate(ReadOnlySpan<uint> candidate, bool r128) =>
         !NullImageDescriptor(candidate) && ValidImageDescriptor(candidate, r128) && ReservedImageBitsClear(candidate) &&

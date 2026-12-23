@@ -22,6 +22,10 @@ public static partial class Gen5MslTranslator
         private bool HostSubgroupMayBePartial =>
             _stage == Gen5MslStage.Pixel && !IsSingleLaneStage && !IsWave64 && ReadsOtherLanes;
 
+        /// <summary>Whether the guest's EXEC is kept beside the running lanes' one: also for the slots of lanes that have no
+        /// thread (GuestLaneSlots), in a single-lane stage too.</summary>
+        private bool TracksGuestExec => HostSubgroupMayBePartial || GuestLanes.Holds.Count != 0;
+
         private bool? _readsOtherLanes;
 
         private bool ReadsOtherLanes =>
@@ -32,7 +36,7 @@ public static partial class Gen5MslTranslator
 
         private void DeclareGuestExec(System.Text.StringBuilder source)
         {
-            if (HostSubgroupMayBePartial)
+            if (TracksGuestExec)
             {
                 source.AppendLine($"    ulong {GuestExecName} = 0ul;");
             }
@@ -41,7 +45,7 @@ public static partial class Gen5MslTranslator
         // The entry mask: the launched lanes, as EXEC starts.
         private void InitializeGuestExec(System.Text.StringBuilder source)
         {
-            if (HostSubgroupMayBePartial)
+            if (TracksGuestExec)
             {
                 source.AppendLine($"    {GuestExecName} = (ulong)sharpemu_ballot({EntryLaneCondition});");
             }
@@ -50,7 +54,7 @@ public static partial class Gen5MslTranslator
         // A new EXEC low dword before the clamp to the running lanes.
         private void RecordGuestExecLow(string unclamped)
         {
-            if (HostSubgroupMayBePartial)
+            if (TracksGuestExec)
             {
                 Line($"{GuestExecName} = ({GuestExecName} & 0xFFFFFFFF00000000ul) | (ulong)({unclamped});");
             }
@@ -58,7 +62,7 @@ public static partial class Gen5MslTranslator
 
         private void RecordGuestExecHigh(string value)
         {
-            if (HostSubgroupMayBePartial)
+            if (TracksGuestExec)
             {
                 Line($"{GuestExecName} = ({GuestExecName} & 0xFFFFFFFFul) | ((ulong)({value}) << 32);");
             }
@@ -66,7 +70,7 @@ public static partial class Gen5MslTranslator
 
         private void RecordGuestExec64(string unclamped)
         {
-            if (HostSubgroupMayBePartial)
+            if (TracksGuestExec)
             {
                 Line($"{GuestExecName} = {unclamped};");
             }

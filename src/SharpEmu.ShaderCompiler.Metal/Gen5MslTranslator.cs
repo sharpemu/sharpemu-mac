@@ -1308,10 +1308,7 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            for (var slot = 0; slot < GuestLaneSlots.Count; slot++)
-            {
-                source.AppendLine($"    uint {GuestLaneSlotName(slot)} = 0u;");
-            }
+            DeclareGuestLaneSlots(source);
 
             if (_usesLds)
             {
@@ -2383,6 +2380,7 @@ public static partial class Gen5MslTranslator
                 else
                 {
                     EmitInterpolationRewrites(instruction.Pc);
+                    ReleaseGuestLaneSlots(instruction);
                     if (waveReductions is not null)
                     {
                         ApplyWaveReduction(waveReductions, index);
@@ -5164,7 +5162,7 @@ public static partial class Gen5MslTranslator
 
                 case ExecLoRegister:
                 {
-                    if (HostSubgroupMayBePartial)
+                    if (TracksGuestExec)
                     {
                         expression = Temp("uint", expression);
                         RecordGuestExecLow(expression);
@@ -5179,7 +5177,7 @@ public static partial class Gen5MslTranslator
                 case VccHiRegister:
                 case ExecHiRegister:
                 {
-                    if (register == ExecHiRegister && HostSubgroupMayBePartial)
+                    if (register == ExecHiRegister && TracksGuestExec)
                     {
                         expression = Temp("uint", expression);
                         RecordGuestExecHigh(expression);

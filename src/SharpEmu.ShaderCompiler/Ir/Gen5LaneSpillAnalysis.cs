@@ -187,9 +187,7 @@ public static class Gen5LaneSpillAnalysis
             return output;
         }
 
-        if (opcode.StartsWith("VMovreld", StringComparison.Ordinal) ||
-            opcode.StartsWith("VMovrelsd", StringComparison.Ordinal) ||
-            opcode.StartsWith("VSwaprel", StringComparison.Ordinal))
+        if (IsRelativeVectorWrite(opcode))
         {
             // The destination is relative to M0: any VGPR.
             Array.Clear(output);
@@ -212,6 +210,32 @@ public static class Gen5LaneSpillAnalysis
 
         return output;
     }
+
+    /// <summary>Whether <paramref name="instruction"/> may write <paramref name="vector"/> in the lanes EXEC has on (a
+    /// V_WRITELANE writes one lane whatever EXEC says, so it is not one). A destination relative to M0 may be any VGPR.</summary>
+    public static bool MayWriteVector(Gen5ShaderInstruction instruction, uint vector)
+    {
+        var opcode = instruction.Opcode;
+        if (opcode == "VWritelaneB32")
+        {
+            return false;
+        }
+
+        if (IsRelativeVectorWrite(opcode) ||
+            opcode == "VSwapB32" && instruction.Sources is [{ Kind: Gen5OperandKind.VectorRegister } swapped, ..] && swapped.Value == vector)
+        {
+            return true;
+        }
+
+        var width = VectorWriteWidth(instruction);
+        return instruction.Destinations.Any(destination => destination.Kind == Gen5OperandKind.VectorRegister &&
+            vector >= destination.Value && vector - destination.Value < width);
+    }
+
+    private static bool IsRelativeVectorWrite(string opcode) =>
+        opcode.StartsWith("VMovreld", StringComparison.Ordinal) ||
+        opcode.StartsWith("VMovrelsd", StringComparison.Ordinal) ||
+        opcode.StartsWith("VSwaprel", StringComparison.Ordinal);
 
     /// <summary>How many consecutive VGPRs a destination operand may cover, erring wide: a
     /// memory return its components, with one dword more when TFE or LWE asks for a status

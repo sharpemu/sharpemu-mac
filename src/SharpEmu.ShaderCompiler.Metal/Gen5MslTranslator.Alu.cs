@@ -2393,7 +2393,7 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
-                if (HostSubgroupMayBePartial)
+                if (TracksGuestExec)
                 {
                     combined = Temp("uint", combined);
                     RecordGuestExecLow(combined);
@@ -2860,7 +2860,7 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
-                if (HostSubgroupMayBePartial)
+                if (TracksGuestExec)
                 {
                     combined = Temp("ulong", combined);
                     RecordGuestExec64(combined);

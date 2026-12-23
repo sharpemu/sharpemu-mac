@@ -10,7 +10,8 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// <summary>
 /// A wave64 graphics shader runs as 32-wide waves (a vertex shader as one lane) and spills to lanes past 31: each guest lane
 /// keeps its own value, whether Gen5LaneSpillAnalysis covers the reload or not, by constant or by register
-/// (Gen5MslTranslator.GuestLaneSlots; upstream's SpillLaneMask).
+/// (Gen5MslTranslator.GuestLaneSlots; upstream's SpillLaneMask). A lane chosen at run time is kept as well, and whole-wave
+/// code that writes the register replaces what its lanes held.
 /// </summary>
 public sealed class Gen5MslGuestLaneTests
 {
@@ -60,16 +61,75 @@ public sealed class Gen5MslGuestLaneTests
         }
     }
 
-    // A single-lane stage has no lane but the first; every other one is a slot.
+    // v_mov_b32 v9, 0; s_mov_b32 s2, 0x1111; s_mov_b32 s8, lane; v_writelane_b32 v9, s2, s8; v_readlane_b32 s4, v9, s8
+    [Theory]
+    [InlineData(8u, true)]
+    [InlineData(8u, false)]
+    [InlineData(40u, true)]
+    [InlineData(40u, false)]
+    public void ASpillToALaneChosenAtRunTimeIsReadBack(uint lane, bool onePixel) => AssertPixels(
+        [0x7E120280, 0xBE8203FF, 0x00001111, 0xBE880380 + lane, 0xD7610009, 0x02001002, 0xD7600004, 0x02001109, .. ExportS4],
+        0x1111u, onePixel);
+
+    // s_mov_b32 s2, 0x1111; v_writelane_b32 v9, s2, 52; s_mov_b64 s[12:13], exec; s_mov_b64 exec, -1 (or 0x0F, which leaves
+    // lane 52 off); v_mov_b32 v9, 5; s_mov_b64 exec, s[12:13]; v_readlane_b32 s4, v9, 52
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void AWriteReplacesWhatAGuestLaneHeldWhereExecHasIt(bool wholeWave, bool onePixel) => AssertPixels(
+        [
+            0xBE8203FF, 0x00001111, 0xD7610009, 0x02016802, 0xBE8C047E, wholeWave ? 0xBEFE04C1 : 0xBEFE048F, 0x7E120285,
+            0xBEFE040C, 0xD7600004, 0x02016909, .. ExportS4,
+        ],
+        wholeWave ? 5u : 0x1111u, onePixel);
+
+    // The same in a stage of one lane, whose guest EXEC is kept only for the slots.
     [Fact]
-    public void AVertexProgramKeepsTheLanesItDoesNotRun()
+    public void AVertexProgramReleasesALaneAWholeWaveWriteReplaced()
+    {
+        uint[] words =
+        [
+            0xBE8203FF, 0x00001111, 0xD7610009, 0x02016802, 0xBE8C047E, 0xBEFE04C1, 0x7E120285, 0xBEFE040C, 0xD7600004, 0x02016909,
+            .. ExportS4[..4], 0xF80008CF, 0x03020100, 0xF800020F, 0x03020100, 0xBF810000,
+        ];
+        var source = Gen5ComputeFixtures.CompileStageRequestOrThrow(words, ShaderStage.Vertex, requiredVertexOutputCount: 1).Source;
+        var release = source.IndexOf("sharpemu_lanes_held_v9 &= ~sharpemu_guest_exec;", StringComparison.Ordinal);
+        Assert.InRange(source.LastIndexOf("sharpemu_guest_exec = ", release, StringComparison.Ordinal),
+            source.IndexOf("sharpemu_lanes_held_v9 |= 4503599627370496ul;", StringComparison.Ordinal), release);
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1") return;
+        Assert.True(MetalNative.CompilesOnDevice(source, out var error), error + source);
+    }
+
+    // v_mov_b32 v0..v3, s4; exp mrt0 v0, v1, v2, v3 done vm; s_endpgm
+    private static readonly uint[] ExportS4 = [0x7E000204, 0x7E020204, 0x7E040204, 0x7E060204, 0xF800180F, 0x03020100, 0xBF810000];
+
+    private static void AssertPixels(uint[] words, uint expected, bool onePixel)
+    {
+        var texels = Render(words, onePixel);
+        if (texels.Length == 0) return;
+        const int First = (int)(TargetSize + 1) * 4;
+        Assert.Equal([expected], (onePixel ? texels[First..(First + 4)] : texels).Distinct());
+    }
+
+    // A single-lane stage has no lane but the first; every other one is a slot: one for each lane constants name, or, once a
+    // V_WRITELANE takes its lane from a register, one for every lane.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AVertexProgramKeepsTheLanesItDoesNotRun(bool runTimeLane)
     {
         // exp pos0 v0, v1, v2, v3 done; exp param0 v0, v1, v2, v3
-        uint[] words = [.. Pixel(6, 7, 10, 11)[..^3], 0xF80008CF, 0x03020100, 0xF800020F, 0x03020100, 0xBF810000];
+        uint[] words =
+        [
+            .. runTimeLane ? Spills : Spills[..^5], .. Pixel(6, 7, 10, runTimeLane ? 11u : 6u)[Spills.Length..^3],
+            0xF80008CF, 0x03020100, 0xF800020F, 0x03020100, 0xBF810000,
+        ];
         var source = Gen5ComputeFixtures.CompileStageRequestOrThrow(words, ShaderStage.Vertex, requiredVertexOutputCount: 1).Source;
-        Assert.Contains("sharpemu_lane_slot0 = ", source, StringComparison.Ordinal);
-        Assert.Contains("s6 = sharpemu_lane_slot0;", source, StringComparison.Ordinal);
-        Assert.Contains("s7 = sharpemu_lane_slot1;", source, StringComparison.Ordinal);
+        Assert.Contains(runTimeLane ? "uint sharpemu_lane_slots_v9[64];" : "uint sharpemu_lane_slot1 = 0u;", source, StringComparison.Ordinal);
+        Assert.Contains(runTimeLane ? "? sharpemu_lane_slots_v9[" : "(sharpemu_lanes_held_v9 & 1048576ul) != 0ul) ? sharpemu_lane_slot0 : (",
+            source, StringComparison.Ordinal);
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1") return;
         Assert.True(MetalNative.CompilesOnDevice(source, out var error), error + source);
     }
