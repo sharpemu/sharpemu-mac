@@ -14,9 +14,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 // fullscreen triangle per region, as the last draws of the present pass.
 internal static partial class MetalV2Presenter
 {
-    // The overlay redraws at up to 30 Hz; an unchanged guest frame is presented again at that
-    // rate while the overlay is up so its graphs keep moving during a stall.
-    private const long OverlayRefreshMilliseconds = 33;
+    // An unchanged guest frame is presented again at the rate the overlay redraws its live values
+    // (OverlayHost.TargetHz) while it is up, so its graphs keep moving during a stall, and at up to
+    // this rate for a frame the overlay drew for an interaction.
+    private const long OverlayInteractionMilliseconds = 33;
 
     private static nint _overlayTexture;
     private static int _overlayTextureWidth;
@@ -28,6 +29,7 @@ internal static partial class MetalV2Presenter
     private static OverlayFrame? _overlayUploadedFrame;
     private static long _overlayUploadedVersion = -1;
     private static long _overlayFilledAt;
+    private static long _overlayFilledInteraction;
     private static bool _overlayDrawn;
 
     // True when an unchanged guest frame must still be presented again: the overlay is due a
@@ -40,9 +42,14 @@ internal static partial class MetalV2Presenter
             return true;
         }
 
-        return shown &&
-            (Stopwatch.GetTimestamp() - _overlayFilledAt) * 1000 >= OverlayRefreshMilliseconds * Stopwatch.Frequency;
+        return shown && PerfOverlayRefreshDue(
+            (Stopwatch.GetTimestamp() - _overlayFilledAt) * 1000 / Stopwatch.Frequency,
+            PerfOverlay.InteractionSerial != _overlayFilledInteraction,
+            OverlayHost.TargetHz);
     }
+
+    internal static bool PerfOverlayRefreshDue(long millisecondsSinceFilled, bool interactionDrawn, int liveHz) =>
+        millisecondsSinceFilled >= (interactionDrawn ? Math.Min(OverlayInteractionMilliseconds, 1000 / liveHz) : 1000 / liveHz);
 
     // Runs on the window thread, inside the present encoder, after the frame is drawn.
     private static unsafe void EncodePerfOverlay(nint encoder, double contentsScale)
@@ -59,6 +66,8 @@ internal static partial class MetalV2Presenter
         }
 
         var scale = contentsScale <= 0 ? 1.0 : contentsScale;
+        // Read first: a frame drawn for an interaction after this is seen by the next check.
+        _overlayFilledInteraction = PerfOverlay.InteractionSerial;
         var frame = PerfOverlay.AcquireFrame((int)_drawableWidth, (int)_drawableHeight, scale);
         // Counted as a refresh even when no frame is ready yet, so a slow first render does not
         // force a present per display refresh.
@@ -247,6 +256,7 @@ internal static partial class MetalV2Presenter
         _overlayUploadedFrame = null;
         _overlayUploadedVersion = -1;
         _overlayFilledAt = 0;
+        _overlayFilledInteraction = 0;
         _overlayDrawn = false;
     }
 }
