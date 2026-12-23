@@ -124,6 +124,38 @@ public sealed class ColorTargetMemoTests
             ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description.Metadata;
     }
 
+    // Zero is zero in every format; another clear word needs a format it can be decoded for, and a texel of more than four
+    // bytes has a second word.
+    [Theory]
+    [InlineData(1u, 0u, 0u, true)] // COLOR_8 UNORM
+    [InlineData(2u, 7u, 0u, true)] // COLOR_16 FLOAT
+    [InlineData(2u, 7u, 0x3C00u, false)]
+    [InlineData(12u, 7u, 0u, false)] // COLOR_16_16_16_16 FLOAT
+    [InlineData(10u, 0u, 0x01020304u, true)] // COLOR_8_8_8_8 UNORM
+    public void AFastClearIsDescribedWhenItsColourIsKnown(uint format, uint numberType, uint clearWord, bool described)
+    {
+        var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
+        var words = RegisterWords.Color(0x3A000000 + (format << 16), 64, 64, GuestTileMode.RenderTarget);
+        words = words with
+        {
+            Info = (words.Info & ~((0x1Fu << 2) | (7u << 8))) | (format << 2) | (numberType << 8) | (1u << 13),
+            CmaskAddress = 0x3B000000,
+            ClearWord0 = clearWord,
+        };
+        try
+        {
+            ImageRequestBuilders.NativeColorClearMetadata = false;
+            ImageRequestBuilders.CmaskClearMetadata = true;
+            var metadata = ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description.Metadata;
+            Assert.Equal(described ? MetadataKind.Cmask : MetadataKind.None, metadata.Kind);
+            Assert.Equal(described, metadata.PackedColorClearSupported);
+        }
+        finally
+        {
+            (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata) = previous;
+        }
+    }
+
     [Fact]
     public void MaskedTargetAndChangedRegistersDoNotReuseAnActiveRequest()
     {
