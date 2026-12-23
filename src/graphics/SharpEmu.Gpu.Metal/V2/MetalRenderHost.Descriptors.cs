@@ -1931,6 +1931,7 @@ internal sealed partial class MetalRenderHost
         {
             NoteJoinStages(stages);
             NoteBufferWordStages(stages);
+            NoteVertexStores(stages);
         }
         else
         {

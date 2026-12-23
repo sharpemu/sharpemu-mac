@@ -3829,6 +3829,7 @@ internal sealed partial class MetalRenderHost :
         DisposeLabelScatter();
         DisposeThreadDispatch();
         DisposeLdsSpill();
+        DisposeIndirectGuard();
         DisposeFillWords();
         DisposeOcclusionAudit();
         DisposeWriteFences();

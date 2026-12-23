@@ -116,9 +116,10 @@ public static class Gen5MslMeshLaunch
     /// The parameters of one mesh launch slot: <paramref name="argumentsOffset"/> is the byte
     /// offset of the guest record in buffer 0, (indexCount, instanceCount, firstIndex,
     /// vertexOffset, firstInstance) when <paramref name="indexed"/>, else (vertexCount,
-    /// instanceCount, firstVertex, firstInstance). An indexed count is clamped to
-    /// <paramref name="indexLimit"/>, as the bound index range clamps it on the CPU. A launch
-    /// past <paramref name="maxThreadgroups"/> threadgroups is written as an empty grid.
+    /// instanceCount, firstVertex, firstInstance). An indexed count stops at
+    /// <paramref name="indexLimit"/> indices of the bound index range, and a first index past it draws nothing. More than
+    /// <paramref name="maxInstances"/> instances, more than <paramref name="maxVertices"/> vertices of a draw without
+    /// indices, or more than <paramref name="maxThreadgroups"/> threadgroups are not a real draw: the grid is empty.
     /// </summary>
     public static void WriteMeshParameters(
         Span<uint> parameters,
@@ -128,7 +129,9 @@ public static class Gen5MslMeshLaunch
         bool indexed,
         uint indexType,
         uint indexLimit,
-        ulong maxThreadgroups)
+        ulong maxThreadgroups,
+        uint maxInstances,
+        uint maxVertices)
     {
         parameters[..ParameterDwords].Clear();
         parameters[0] = unchecked((uint)argumentsOffset);
@@ -146,6 +149,8 @@ public static class Gen5MslMeshLaunch
         parameters[12] = unchecked((uint)maxThreadgroups);
         parameters[13] = (uint)(maxThreadgroups >> 32);
         parameters[14] = mesh.Amplified ? 1u : 0u;
+        parameters[21] = maxInstances;
+        parameters[22] = maxVertices;
     }
 
     /// <summary>
@@ -176,7 +181,8 @@ public static class Gen5MslMeshLaunch
     /// (vertex_base = base_vertex = firstVertex) and MTLDrawPatchIndirectArguments with one patch per
     /// rectangle, as the CPU draw does.
     /// </summary>
-    public static void WriteRectangleParameters(Span<uint> parameters, ulong argumentsOffset, ulong maxThreadgroups)
+    public static void WriteRectangleParameters(
+        Span<uint> parameters, ulong argumentsOffset, ulong maxThreadgroups, uint maxInstances, uint maxVertices)
     {
         parameters[..ParameterDwords].Clear();
         parameters[0] = unchecked((uint)argumentsOffset);
@@ -184,6 +190,8 @@ public static class Gen5MslMeshLaunch
         parameters[2] = 1; // A rectangle list.
         parameters[12] = unchecked((uint)maxThreadgroups);
         parameters[13] = (uint)(maxThreadgroups >> 32);
+        parameters[21] = maxInstances;
+        parameters[22] = maxVertices;
     }
 
     /// <summary>
@@ -217,6 +225,8 @@ public static class Gen5MslMeshLaunch
             uint meshlet_vertex_base;
             uint meshlet_prim_base;
             uint observed_slot;
+            uint max_instances;
+            uint max_vertices;
         };
 
         kernel void {{KernelFunction}}(
@@ -238,7 +248,8 @@ public static class Gen5MslMeshLaunch
             // baseInstance), one patch per {{Gen5MslRectangleList.VerticesPerRectangle}} vertices.
             if (p.rectangle_list != 0u)
             {
-                const uint patches = arguments[1] == 0u ? 0u : arguments[0] / {{Gen5MslRectangleList.VerticesPerRectangle}}u;
+                const bool real = arguments[1] != 0u && arguments[1] <= p.max_instances && arguments[0] <= p.max_vertices;
+                const uint patches = real ? arguments[0] / {{Gen5MslRectangleList.VerticesPerRectangle}}u : 0u;
                 block[0] = arguments[2];
                 block[1] = 0u;
                 block[2] = 0u;
@@ -251,9 +262,12 @@ public static class Gen5MslMeshLaunch
                 return;
             }
 
-            const uint count = p.indexed != 0u ? min(arguments[0], p.index_limit) : arguments[0];
             const uint instances = arguments[1];
-            const uint first_index = p.indexed != 0u ? arguments[2] : 0u;
+            const bool in_range = p.indexed != 0u && arguments[2] < p.index_limit;
+            const uint first_index = in_range ? arguments[2] : 0u;
+            const uint count = p.indexed == 0u
+                ? (arguments[0] <= p.max_vertices ? arguments[0] : 0u)
+                : (in_range ? min(arguments[0], p.index_limit - first_index) : 0u);
             const uint base_vertex = p.indexed != 0u ? arguments[3] : 0u;
             const uint first_instance = p.indexed != 0u ? arguments[4] : arguments[3];
 
@@ -290,7 +304,7 @@ public static class Gen5MslMeshLaunch
                 subgroups = p.meshlet_count;
             }
 
-            if (instances == 0u || ulong(subgroups) * ulong(instances) > limit)
+            if (instances == 0u || instances > p.max_instances || ulong(subgroups) * ulong(instances) > limit)
             {
                 subgroups = 0u;
             }
