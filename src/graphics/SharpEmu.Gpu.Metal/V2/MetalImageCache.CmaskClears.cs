@@ -54,8 +54,8 @@ internal sealed partial class MetalImageCache
     public long TakeCmaskWaits() => Interlocked.Exchange(ref _cmaskWaits, 0);
 
     // The masks targets have named, by address. They outlive their images, whose memory the next target often takes over; one
-    // no target has named for a while is forgotten when another is added. Forgetting one is safe: what its lookup does not
-    // know, it waits for. Caller holds the lock, except for the count.
+    // no target has named for a while is forgotten when another is added, and is memory like any other from then on. Its next
+    // lookup loses nothing: what it does not know, it waits for. Caller holds the lock, except for the count.
     private readonly Dictionary<ulong, CmaskRange> _cmaskRanges = new();
     private int _cmaskRangeCount;
 
@@ -304,10 +304,8 @@ internal sealed partial class MetalImageCache
                 // It is read once that has landed, and the clear it then holds is due only if nothing was drawn to the
                 // layer meanwhile (ConsumeCmask).
                 Interlocked.Increment(ref _cmaskUnsettled);
-                using var held = _lock.Hold();
-                if (_deferredDccSlices.TryAdd((imageIdentifier, address), layerWrites))
+                if (DeferCmaskClear(imageIdentifier, address, layerWrites))
                 {
-                    Epochs.NoteDccChanged();
                     MetalV2Diagnostics.WarnOnce(
                         $"cmask-unsettled-{address:X}",
                         $"a target's CMASK is still being written after a wait for the GPU; a fast clear it holds is lost if the " +
@@ -347,7 +345,17 @@ internal sealed partial class MetalImageCache
 
         if (!cleared)
         {
-            ForgetDeferredDccSlice(imageIdentifier, address);
+            if (_owner.HasPendingGpuWrite(address, size))
+            {
+                // A shader that names no range may zero the mask yet. A clear found later is older than what is drawn from
+                // here on.
+                DeferCmaskClear(imageIdentifier, address, layerWrites);
+            }
+            else
+            {
+                ForgetDeferredDccSlice(imageIdentifier, address);
+            }
+
             if (!readable || begins)
             {
                 MetalV2Diagnostics.WarnOnce(
@@ -358,6 +366,20 @@ internal sealed partial class MetalImageCache
         }
 
         return cleared;
+    }
+
+    // Dates a clear the mask may turn out to hold: due only while nothing is drawn to the layer after this lookup
+    // (ConsumeCmask). A store that names the mask starts over (ReArmMaterializedDccLocked).
+    private bool DeferCmaskClear(ResourceSlotIdentifier imageIdentifier, ulong address, long layerWrites)
+    {
+        using var held = _lock.Hold();
+        if (!_deferredDccSlices.TryAdd((imageIdentifier, address), layerWrites))
+        {
+            return false;
+        }
+
+        Epochs.NoteDccChanged();
+        return true;
     }
 
     private bool WaitForCmask(in GuestSpan mask, ulong address, ulong size)

@@ -181,6 +181,78 @@ public sealed unsafe partial class MetalDccMaterializationTests
         Assert.Equal((0, mask == 0 ? 1 : 0), (rig.Owner.Waits, rig.Owner.Clears));
     }
 
+    // Such a shader may still zero the mask while its target binds. The clear found later is older than what was drawn since.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Cmask_AClearFromWorkThatNamesNoRangeNeverErasesADraw(bool drawnMeanwhile)
+    {
+        if (!RequireDevice()) return;
+        using var rig = CmaskRig();
+        rig.FillMetadata(0xFF);
+        rig.Owner.Pending = rig.Owner.PendingIsUnbounded = true;
+        var target = LookupCmask(rig);
+        if (drawnMeanwhile)
+        {
+            rig.Cache.MarkGpuWritten(target);
+        }
+
+        rig.FillMetadata(0x00);
+        rig.Owner.Pending = false;
+        LookupCmask(rig);
+
+        Assert.Equal(drawnMeanwhile ? 0 : 1, rig.Owner.Clears);
+        Assert.Equal(drawnMeanwhile ? 1 : 0, rig.Cache.TakeCmaskClearsDropped());
+        Assert.Equal([(byte)0xFF], rig.ReadMetadata().Distinct());
+
+        // A store that names the mask is a clear of its own again.
+        rig.Cache.MarkGpuWritten(target);
+        rig.Owner.Pending = true;
+        LookupCmask(rig);
+        rig.Cache.MarkGpuWritten(target);
+        FillInFlight(rig, MetadataAddress, SliceSize, 0);
+        rig.Owner.PendingIsUnbounded = false;
+        LookupCmask(rig);
+        Assert.Equal(drawnMeanwhile ? 1 : 2, rig.Owner.Clears);
+    }
+
+    // A target that is drawn to again without a lookup (RenderRecorder.RepeatsKeptTargets) looks its mask up again after any
+    // store into it, by the GPU or the CPU.
+    [Fact]
+    public void Cmask_AStoreIntoTheMaskEndsTheReuseOfItsTarget()
+    {
+        if (!RequireDevice()) return;
+        using var rig = CmaskRig();
+        rig.FillMetadata(0xFF);
+        LookupCmask(rig);
+        var before = rig.Cache.Epochs.Dcc;
+
+        rig.Cache.InvalidateMemoryFromGpu(MetadataAddress - 64, 32);
+        Assert.Equal(before, rig.Cache.Epochs.Dcc);
+        rig.Cache.InvalidateMemoryFromGpu(MetadataAddress + 16, 4);
+        Assert.NotEqual(before, before = rig.Cache.Epochs.Dcc);
+        ((IGuestImageStore)rig.Cache).MarkCpuWrite(MetadataAddress, 8);
+        Assert.NotEqual(before, rig.Cache.Epochs.Dcc);
+    }
+
+    // One fill covers two masks with other bytes between them. A store there says nothing about either.
+    [Fact]
+    public void Cmask_AStoreBetweenTwoMasksLeavesTheirFillKnown()
+    {
+        if (!RequireDevice()) return;
+        using var rig = CmaskRig();
+        rig.Backing.TryWriteBacking(MetadataAddress, Enumerable.Repeat((byte)0xFF, 3 * (int)SliceSize).ToArray());
+        LookupCmaskAt(rig, MetadataAddress, SliceSize);
+        LookupCmaskAt(rig, MetadataAddress + (2 * SliceSize), SliceSize);
+        FillInFlight(rig, MetadataAddress, 3 * SliceSize, 0);
+
+        rig.Cache.InvalidateMemoryFromGpu(MetadataAddress + SliceSize + 8, 4);
+
+        Assert.Equal((byte)0, rig.Cache.RecordedDccFillForTest(MetadataAddress, SliceSize));
+        Assert.Null(rig.Cache.RecordedDccFillForTest(MetadataAddress + SliceSize, SliceSize));
+        Assert.Equal((byte)0, rig.Cache.RecordedDccFillForTest(MetadataAddress + (2 * SliceSize), SliceSize));
+    }
+
     // A command-processor store into the mask that a completion lands is no recorded GPU write. It lands before the mask is
     // read: found later, its clear would erase what was drawn since.
     [Fact]

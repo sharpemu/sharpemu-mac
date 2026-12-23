@@ -655,11 +655,15 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
-        rig.Lookup(ImageRole.ColorTarget);
-        rig.Cache.RecordDccFill(MetadataAddress, SliceSize, 0);
+        // An earlier frame's clear: the cache watches the keys it took.
         rig.FillMetadata(0x00);
+        rig.Cache.MarkGpuWritten(rig.Lookup(ImageRole.ColorTarget));
+        rig.Owner.Clears = 0;
+        rig.Cache.RecordDccFill(MetadataAddress, SliceSize, 0);
+        // The host's store announces itself as the CPU's (PhysicalVirtualMemory.TryWrite).
+        ((IGuestImageStore)rig.Cache).MarkPreciseCpuWrite(MetadataAddress, SliceSize);
         rig.Cache.InvalidateMemory(MetadataAddress, SliceSize);
-        rig.Cache.NoteDccFillWritten(MetadataAddress, SliceSize);
+        rig.Cache.NoteDccFillWritten(MetadataAddress, SliceSize, 0);
 
         rig.Owner.Pending = true;
         rig.Owner.PendingIsUnbounded = !named;

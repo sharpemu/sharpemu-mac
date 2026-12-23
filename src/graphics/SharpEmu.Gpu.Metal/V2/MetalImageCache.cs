@@ -2611,6 +2611,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             NoteRecordedDccStoreLocked(address, size);
         }
 
+        if (OverlapsCmask(address, size))
+        {
+            // Its target may be drawn to again without a lookup (RenderRecorder.RepeatsKeptTargets), which would miss the clear.
+            Epochs.NoteDccChanged();
+        }
+
         if (_lossyTextures)
         {
             // Recorded with no image over the bytes too: a sampled image made over them
