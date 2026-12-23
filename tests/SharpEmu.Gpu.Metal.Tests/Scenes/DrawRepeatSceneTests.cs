@@ -228,6 +228,29 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
         Assert.Equal(before + 8, rig.Host.LiveCounters().Draws);
     }
 
+    // What the background shader precompile's pause rule reads (PrecompileHeadroom): the wait for a submission and the idle
+    // time leave the worker's core free, the GPU's time grows, and the periodic line's reset takes none of it back.
+    [Fact]
+    public void TheHeadroomCountsAWaitForTheGpuAsFreeTime()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var pm4 = new ScenePm4();
+        EmitRuns(new StripeMesh(rig), pm4);
+        var before = rig.Host.HeadroomCounters();
+        rig.Submit(pm4);
+        rig.Host.FlushAndWaitForGpu();
+        var waited = rig.Host.HeadroomCounters();
+        Assert.True(waited.FreeTicks > before.FreeTicks, $"free {before.FreeTicks} -> {waited.FreeTicks}");
+        rig.Host.NoteIdle(1000);
+        var idled = rig.Host.HeadroomCounters();
+        Assert.Equal(waited.FreeTicks + 1000, idled.FreeTicks);
+
+        typeof(MetalRenderHost).GetField("_statsTimestamp", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(rig.Host, 1L);
+        rig.Host.ReportCounters();
+        Assert.Equal(idled, rig.Host.HeadroomCounters());
+    }
+
     // A buffer no window covers is staged again by every full path: verify compares the copies' bytes, not where they lie.
     [Fact]
     public void AStagedBufferIsComparedByItsBytes()

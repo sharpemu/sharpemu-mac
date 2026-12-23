@@ -143,8 +143,12 @@ public sealed partial class Ps5PkgTests
         WithPackage(BuildPackage(new Spec()).Bytes, (package, destination) =>
         {
             var reports = new List<PkgExtractProgress>();
-            package.Extract(destination, new CollectingProgress<PkgExtractProgress>(reports.Add), default, 1, null);
-            Assert.True(reports.Select(r => r.BytesDone).Distinct().Count() > 5);
+            // One worker and whole files as its items: every chunk is a report. Several workers merge their reports when
+            // one of them is held up between adding its bytes and reporting, down to the first and the last.
+            package.Extract(destination, new CollectingProgress<PkgExtractProgress>(reports.Add), default, 1, null, long.MaxValue, 1);
+            var done = reports.Select(r => r.BytesDone).ToList();
+            Assert.Equal(done.Order(), done);
+            Assert.True(done.Distinct().Count() > 5, $"reports: {string.Join(' ', done)}");
             Assert.Equal(reports[^1].BytesTotal, reports[^1].BytesDone);
         });
     }

@@ -244,6 +244,9 @@ public static class LiveSwitches
         },
         static value => value switch { 1 => "realtime", 2 => "timeshare", _ => "qos" }));
 
+    // The background shader precompile's planned units wait while the frame has no room for them (MetalStaticPrecompile).
+    public static readonly LiveSwitch PrecompileYield = Add(Flag("SHARPEMU_SHADER_PRECOMPILE_YIELD"));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 
