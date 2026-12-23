@@ -91,6 +91,35 @@ internal static class Gen5ComputeFixtures
         StoreScalarResourceBase: 8,
         StoreBackingBytes: 16);
 
+    // Loop with a back edge past the reach of S_BRANCH, and a jump of the same kind over an instruction that would clear
+    // the sum: s_getpc_b64, a 64-bit add or subtract of the distance, s_setpc_b64.
+    public static readonly Gen5ComputeFixture FarJumpLoop = new(
+        "far-jump-loop",
+        [
+            0xBE800385,             // s_mov_b32 s0, 5
+            0x7E020280,             // v_mov_b32 v1, 0
+            // loop: (pc=0x8)
+            0x4A020200,             // v_add_nc_u32 v1, s0, v1
+            0x81808100,             // s_sub_i32 s0, s0, 1
+            0xBF078000,             // s_cmp_lg_u32 s0, 0
+            0xBF840005,             // s_cbranch_scc0 done
+            0xBE9E1F00,             // s_getpc_b64 s[30:31]
+            0x809EFF1E, 0x14,       // s_sub_u32 s30, s30, 0x14
+            0x829F801F,             // s_subb_u32 s31, s31, 0
+            0xBE80201E,             // s_setpc_b64 s[30:31]    -> loop
+            // done: (pc=0x2C)
+            0xBE9E1F00,             // s_getpc_b64 s[30:31]
+            0x801EFF1E, 0x14,       // s_add_u32 s30, s30, 0x14
+            0x821F801F,             // s_addc_u32 s31, s31, 0
+            0xBE80201E,             // s_setpc_b64 s[30:31]    -> store
+            0x7E020280,             // v_mov_b32 v1, 0
+            // store: (pc=0x44)
+            0xE0700000, 0x80020100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF810000,             // s_endpgm
+        ],
+        StoreScalarResourceBase: 8,
+        StoreBackingBytes: 16);
+
     // A loop that continues from three places through one short latch, the shape of
     // UE5's persistent culling loop. Odd i runs X and X2, i == 4 continues straight to
     // the latch, i == 6 runs Y, and i == 9 leaves from inside X. s1 counts X (+1) and
