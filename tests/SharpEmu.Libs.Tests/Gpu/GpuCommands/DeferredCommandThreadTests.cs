@@ -175,6 +175,55 @@ public sealed class DeferredCommandThreadTests
         Assert.False(producer.Producing);
     }
 
+    // The host sends what it holds to the GPU when the stream has nothing runnable (ProducerIdle; the Metal host's
+    // RequestIdleCommit), whether every queue is empty or all wait: what the stream posted before that, labels a guest thread
+    // may wait for included, comes first. Upstream marks the last label of a burst at the same places (MarkBurstEnds).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStreamWithNothingRunnableAsksForACommitBehindWhatItPosted(bool blocked)
+    {
+        const ulong stream = StreamRunner.CommandAddress;
+        const ulong label = StreamRunner.LabelAddress;
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        var producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        var items = new List<string>();
+        var states = new System.Collections.Concurrent.ConcurrentQueue<int>();
+        producer.ProducerIdle = () =>
+        {
+            states.Enqueue(producer.ProducerState);
+            producer.Post(() => items.Add("commit"));
+        };
+        Assert.True(queue.TryEnqueueControlBarrier(() => producer.Post(() => items.Add("label")), () => { }));
+        if (blocked)
+        {
+            host.WriteDword(label, 0);
+            var words = StreamRunner.Packet(PacketOpcode.WaitRegisterMemory, 0x13u, StreamRunner.Low(label), StreamRunner.High(label), 1, 0xFFFF_FFFFu, 0);
+            host.WriteWords(stream, words);
+            queue.EnqueueGraphics(stream, (uint)words.Length, 1, null);
+        }
+
+        var wanted = blocked ? DeferredCommandThread.ProducerBlockedState : DeferredCommandThread.ProducerIdleState;
+        producer.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                producer.RunBatch(long.MaxValue, 64, () => { });
+                return items.Contains("commit") && states.Contains(wanted);
+            }, TimeSpan.FromSeconds(10)));
+            producer.ThrowIfFailed();
+        }
+        finally
+        {
+            producer.Stop(() => producer.RunBatch(long.MaxValue, 64, () => { }));
+        }
+
+        Assert.Equal("label", items[0]);
+        Assert.Contains("commit", items);
+    }
+
     // A read the stopping GPU host refused on the render thread (UnlandedReadException) reaches the command thread as a
     // refusal, from a synchronous callback (WaitFor) and from posted work (ThrowIfFailed): never inside an
     // InvalidOperationException, which the shader cache's filters take for a rejected shader or plan and go on from

@@ -972,6 +972,30 @@ public sealed class RenderExecutorComputeTests : IDisposable
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("host_copy", StringComparison.Ordinal));
     }
 
+    // A host that keeps such a copy on the GPU, or answers reads of its destination from the source, is offered it first
+    // (IRenderHost.TakesLargeWordCopies, the Metal host); one that refuses it still runs the dispatch.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LargeLinearBoundedCopy_IsOfferedToAHostThatTakesThem(bool accepted)
+    {
+        const uint words = 1 << 18;
+        _host.TakesLargeWordCopies = true;
+        _host.HostCopyAccepted = accepted;
+        ConfigureBoundedCopy(count: words, modulus: words, sourceRecords: words, destinationRecords: words);
+        _executor.Dispatch(1, Banks(), words / 64, 1, 1, 0x41);
+
+        Assert.Contains($"host_copy {MetadataAddress:X} {CopySource:X} {words} {words}", _host.Calls);
+        if (accepted)
+        {
+            AssertNotDispatched();
+        }
+        else
+        {
+            AssertDispatched(words / 64, 1, 1);
+        }
+    }
+
     [Fact]
     public void BoundedCopy_IsClampedToTheThreadsAndTheDestinationRecords()
     {
