@@ -2563,7 +2563,7 @@ internal sealed partial class MetalRenderHost :
         if (pending != 0)
         {
             AbandonSpeculativeWait(address, size);
-            if (size <= SmallReadWaitBytes)
+            if (size <= SmallReadWaitBytes || WaitOrigins)
             {
                 ReportSmallReadWaitSite(address, size);
             }
@@ -2674,6 +2674,7 @@ internal sealed partial class MetalRenderHost :
     // A read this small that waits for the GPU is a command-processor operand (an indirect
     // draw's arguments, a count, a predicate) rather than data; each distinct reader is
     // named once, with its stack, so the stall can be traced to the packet that asked.
+    // With SHARPEMU_METAL_V2_WAIT_ORIGINS=1 the readers of data are named as well.
     private const ulong SmallReadWaitBytes = 0x14;
     private const int MaxSmallReadWaitSites = 64;
     private readonly HashSet<string> _smallReadWaitSites = new(StringComparer.Ordinal);
@@ -2708,7 +2709,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         Console.Error.WriteLine(
-            $"[METAL-V2][SMALL-READ-WAIT] read=0x{address:X16}+0x{size:X} site={site}{Environment.NewLine}" +
+            $"[METAL-V2][{(size <= SmallReadWaitBytes ? "SMALL-READ-WAIT" : "READ-WAIT")}] read=0x{address:X16}+0x{size:X} site={site}{Environment.NewLine}" +
             Environment.StackTrace);
     }
 
