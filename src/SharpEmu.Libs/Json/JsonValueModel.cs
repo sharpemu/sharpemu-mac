@@ -80,6 +80,10 @@ internal static class JsonObjectHeap
 
     public static ConcurrentDictionary<ulong, string> Strings { get; } = new();
 
+    // The guest copy c_str returned for the string at an address. It outlives the string, so the next
+    // one built there reuses it.
+    public static ConcurrentDictionary<ulong, (ulong Address, int Capacity)> StringBuffers { get; } = new();
+
     // Guest function the library should call when a Value is read as the wrong type. This HLE
     // never dereferences missing members (shadows degrade to defaults), so the hook is stored for
     // fidelity but not invoked.
@@ -108,6 +112,7 @@ internal static class JsonObjectHeap
     {
         Values.Clear();
         Strings.Clear();
+        StringBuffers.Clear();
         GlobalNullAccessCallback = 0;
         GlobalNullAccessCallbackContext = 0;
         GlobalSpecialFloatHandler = 0;
