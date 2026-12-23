@@ -1546,13 +1546,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     }
 
     // Whether the stencil an 8-bit image over a depth image's stencil bytes holds can be copied into the depth
-    // texture on the device at all (whatever either image owes guest memory).
+    // texture on the device at all (whatever either image owes guest memory). It asks everything
+    // MetalImageTransfer.TryEncodeStencilFromColor does: a copy left for after the reload takes the other image's
+    // ownership first, so one refused then would lose what the GPU wrote (another depth target over the plane).
     private static bool CanCopyStencilOnDevice(MetalCachedImage depth, MetalCachedImage other) =>
         StencilDeviceHandOver && depth.Texture != 0 && other.Texture != 0 &&
         !depth.IsWindowLinearView && !other.IsWindowLinearView &&
         depth.FirstLevel == 0 && other.FirstLevel == 0 &&
         other.Description.Data.Address == depth.Description.Stencil.Address &&
         other.Description.Samples == 1 && depth.Description.Samples == 1 &&
+        !other.Description.IsBlock && other.Description.BytesPerBlock == 1 && other.Description.Resources.Levels == 1 &&
+        other.Description.TransferLayers == 1 && depth.Description.TransferLayers == 1 &&
         other.Description.Extent.Width == depth.Description.Extent.Width &&
         other.Description.Extent.Height == depth.Description.Extent.Height;
 
@@ -1579,6 +1583,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.MarkCpuDirty(MetalImageDirtyCause.AliasWrite);
             RefreshFromGuestCore(image);
             _stencilPlanePublishes++;
+        }
+        else if (live)
+        {
+            // The bind that left the copy took the source's ownership, so nothing can publish it any more.
+            MetalV2Diagnostics.WarnOnce(
+                "stencil-pending-copy-lost",
+                $"A stencil left to be copied after its depth image's reload could not be: plane=0x{image.Description.Stencil.Address:X16} " +
+                $"source={source.Description.PixelFormat} {source.Description.Extent.Width}x{source.Description.Extent.Height}.");
         }
     }
 
