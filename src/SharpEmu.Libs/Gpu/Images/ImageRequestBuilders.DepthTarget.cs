@@ -231,10 +231,6 @@ public static partial class ImageRequestBuilders
                     $"depthControl=0x{depthWords.DepthControl:X8} renderControl=0x{depthWords.RenderControl:X8} view=0x{depthWords.DepthView:X8}.");
             }
         }
-        else if (!copyMode && (depthWords.StencilReadBase != 0 || depthWords.StencilWriteBase != 0))
-        {
-            throw GpuFatal.Fatal($"Stencil state is set without an active stencil attachment: read=0x{depthWords.StencilReadBase:X16} write=0x{depthWords.StencilWriteBase:X16}.");
-        }
 
         if (hasHtile)
         {

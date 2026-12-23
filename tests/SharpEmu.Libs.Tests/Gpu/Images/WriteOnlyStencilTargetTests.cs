@@ -46,6 +46,24 @@ public sealed class WriteOnlyStencilTargetTests
         Assert.Empty(fatal.Messages);
     }
 
+    // DB_STENCIL_INFO.FORMAT alone decides whether the DB has a stencil plane; the bases keep an earlier target's.
+    [Theory]
+    [InlineData(StencilWrite, StencilWrite)]
+    [InlineData(0UL, StencilWrite)]
+    public void BasesLeftByAnEarlierTargetDoNotBindAStencilPlane(ulong readBase, ulong writeBase)
+    {
+        using var fatal = new FatalScope();
+        var words = RegisterWords.Depth(Base, 64, 64) with { StencilReadBase = readBase, StencilWriteBase = writeBase };
+
+        var resolution = ImageRequestBuilders.DepthTarget(words, new AcceptingFormatSupport());
+
+        Assert.NotNull(resolution);
+        Assert.False(resolution.Value.HasStencil);
+        Assert.Equal(0UL, resolution.Value.StencilAddress);
+        Assert.Equal(0UL, resolution.Value.Request.Description.Stencil.Size);
+        Assert.Empty(fatal.Messages);
+    }
+
     [Fact]
     public void StencilClearBindsTheWriteBasePlane()
     {
