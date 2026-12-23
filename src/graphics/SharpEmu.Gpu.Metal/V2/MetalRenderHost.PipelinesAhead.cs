@@ -82,16 +82,29 @@ internal sealed partial class MetalRenderHost
         return result != PipelineAheadResult.Unresolved;
     }
 
+    // Around every wait that looks ahead: the command thread runs further ahead meanwhile, so there is more to look over.
+    private void BeginLookingAhead() => _commandThread!.BeginDeepQueue();
+
+    private void EndLookingAhead() => _commandThread!.EndDeepQueue();
+
     // Waits for the compile, looking ahead meanwhile. LooksAhead holds.
     private void WaitLookingAhead(Task compiling)
     {
         var done = ((IAsyncResult)compiling).AsyncWaitHandle;
-        bool more;
-        do
+        BeginLookingAhead();
+        try
         {
-            more = LookAhead(compiling);
+            bool more;
+            do
+            {
+                more = LookAhead(compiling);
+            }
+            while (!done.WaitOne(more ? 0 : LookAheadMilliseconds));
         }
-        while (!done.WaitOne(more ? 0 : LookAheadMilliseconds));
+        finally
+        {
+            EndLookingAhead();
+        }
     }
 
     /// <summary>

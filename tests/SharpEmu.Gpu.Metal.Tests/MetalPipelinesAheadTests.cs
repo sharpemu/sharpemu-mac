@@ -310,6 +310,41 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         Assert.Contains(on.Second, value => value != 0);
     }
 
+    // A draw further behind than the command thread usually runs ahead (64 items): the queue is deeper while the worker waits.
+    [Fact]
+    public void ADrawFarBehindACompileTheWorkerWaitsForIsReachedMeanwhile()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.AsynchronousGraphics = true;
+        rig.Host.PipelinesAhead = true;
+        var target = rig.ColorTarget(Size, Size);
+        rig.Submit(rig.DrawMesh(new ScenePm4(), State(target), SceneDraws.Quad(0.5f, 0, 0, 1)));
+        _ = rig.Host.TakePipelinesAheadCounters();
+        var reached = false;
+        rig.Host.BeforeLibraryCompile = () => reached = Soon(() => rig.Host.PeekPipelinesAhead(PipelineAheadResult.Started) != 0);
+
+        var stream = rig.DrawMesh(new ScenePm4(), State(target), Strip(0, 1, 0, 0), pixelProgram: PaddedColor);
+        for (var index = 0; index < 200; index++)
+        {
+            stream = rig.DrawMesh(stream, State(target), Strip(4, 0, 0, 1));
+        }
+
+        var blended = State(target);
+        blended.Context[Cx.CbBlend0Control] = 1u | (1u << 16) | (1u << 30);
+        // Not RunQueued: the command thread cannot queue all of it before the worker waits.
+        rig.Submit(rig.DrawMesh(stream, blended, Strip(6, 0, 1, 0)));
+        rig.Host.BeforeLibraryCompile = null;
+
+        Assert.Empty(rig.Fatals);
+        Assert.True(reached);
+        Assert.Equal(1, rig.Host.TakePipelinesAheadCounters().Taken);
+        var image = rig.ReadImage(target, Size, Size);
+        Assert.Equal(0x800000FFu, SceneDraws.Pixel(image, Size, 4, 2));
+        Assert.Equal(0x80FF0000u, SceneDraws.Pixel(image, Size, 4, 18));
+        Assert.Equal(0x8000FF00u, SceneDraws.Pixel(image, Size, 4, 28));
+    }
+
     // A draw or dispatch with a new program behind a draw with another one: its pipeline is started while its own library
     // still compiles, and built once that is done.
     [Theory]

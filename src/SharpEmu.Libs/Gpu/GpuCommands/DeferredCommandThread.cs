@@ -966,7 +966,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         }
 
         Interlocked.Increment(ref _itemsEnqueued);
-        if (Volatile.Read(ref _outstanding) >= MaxOutstanding)
+        if (Volatile.Read(ref _outstanding) >= _depth)
         {
             var started = Stopwatch.GetTimestamp();
             var producer = IsProducerThread;
@@ -1022,7 +1022,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             {
                 _waitingForSpace = true;
                 Interlocked.MemoryBarrier();
-                if (Volatile.Read(ref _outstanding) < MaxOutstanding / 2 || _failure is not null)
+                if (Volatile.Read(ref _outstanding) < _depth / 2 || _failure is not null)
                 {
                     break;
                 }
@@ -1113,7 +1113,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             var outstanding = Interlocked.Decrement(ref _outstanding);
             // One pulse per wait: the producer sets its flag again if it keeps waiting.
             var wakeForSync = item.Sync && _waitingForSync;
-            var wakeForSpace = _waitingForSpace && outstanding < MaxOutstanding / 2;
+            var wakeForSpace = _waitingForSpace && outstanding < _depth / 2;
             if (wakeForSync || wakeForSpace)
             {
                 if (wakeForSync)

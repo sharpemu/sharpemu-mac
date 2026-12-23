@@ -23,6 +23,15 @@ public sealed class DeferredCommandThreadLookAheadTests
         return new(new CommandStreamQueue(host), host.Memory, draw, null, Nothing, recycleAsyncItems: true);
     }
 
+    // Everything queued, and what running it queues. An item the queue lost leaves HasWork true for ever: it fails here.
+    private static void RunDry(DeferredCommandThread thread)
+    {
+        while (thread.HasWork)
+        {
+            Assert.True(thread.RunBatch(long.MaxValue, int.MaxValue, Nothing) > 0, "The queue counts work it does not have.");
+        }
+    }
+
     [Fact]
     public void ALookSeesEveryQueuedDrawAndDispatchWithItsDistanceAndLeavesTheOrderAlone()
     {
@@ -47,10 +56,7 @@ public sealed class DeferredCommandThreadLookAheadTests
         thread.Post(() => ran.Add(2));
         thread.EnqueueDeferredDispatch(new Draw(3), hasJob: false);
 
-        while (thread.HasWork)
-        {
-            thread.RunBatch(long.MaxValue, 64, Nothing);
-        }
+        RunDry(thread);
 
         Assert.Equal([(1, 1), (3, 3), (4, 4)], seen);
         Assert.Equal(Enumerable.Range(0, 7), ran);
@@ -152,13 +158,70 @@ public sealed class DeferredCommandThreadLookAheadTests
         });
         thread.EnqueueDeferred(new Draw(0), isDraw: true);
 
-        while (thread.HasWork)
-        {
-            thread.RunBatch(long.MaxValue, int.MaxValue, Nothing);
-        }
+        RunDry(thread);
 
         Assert.Equal(Enumerable.Range(0, count), ran);
         Assert.Equal(count - 1, seen);
+    }
+
+    // The producer runs on past its usual bound while the consumer waits, and not one item further once the wait is over.
+    [Fact]
+    public void TheQueueIsDeeperOnlyWhileTheConsumerWaits()
+    {
+        const int usual = 64;
+        const int total = DeferredCommandThread.DeepOutstanding + 500;
+        var queued = 0;
+        int before = 0, during = 0;
+        using var began = new ManualResetEventSlim();
+        DeferredCommandThread thread = null!;
+        thread = NewThread(work =>
+        {
+            if (((Draw)work).Index != 0)
+            {
+                return;
+            }
+
+            before = Settled(() => Volatile.Read(ref queued), usual);
+            thread.BeginDeepQueue();
+            during = Settled(() => Volatile.Read(ref queued), DeferredCommandThread.DeepOutstanding);
+            thread.EndDeepQueue();
+        });
+        var producer = new Thread(() =>
+        {
+            for (var index = 0; index < total; index++)
+            {
+                thread.EnqueueDeferred(new Draw(index), isDraw: true);
+                Volatile.Write(ref queued, index + 1);
+                began.Set();
+            }
+        }) { IsBackground = true };
+        producer.Start();
+        Assert.True(began.Wait(TimeSpan.FromSeconds(30)));
+
+        Assert.Equal(1, thread.RunBatch(long.MaxValue, 1, Nothing));
+        Assert.Equal(usual, before);
+        Assert.Equal(DeferredCommandThread.DeepOutstanding, during);
+
+        // The queue is run down to half its usual depth before the producer goes on, and is never deeper than that again.
+        var ran = 1;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (producer.IsAlive || thread.HasWork)
+        {
+            var most = Volatile.Read(ref queued);
+            Assert.True(most == during ? ran <= during : ran > during - (usual / 2) && most - ran <= usual, $"queued={most} ran={ran}");
+            ran += thread.RunBatch(long.MaxValue, 1, Nothing);
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(60), $"queued={most} ran={ran}");
+        }
+
+        Assert.Equal(total, Volatile.Read(ref queued));
+
+        // The count once it reached the expected value and stays there, or what it is after a while.
+        static int Settled(Func<int> count, int expected)
+        {
+            SpinWait.SpinUntil(() => count() >= expected, TimeSpan.FromSeconds(10));
+            Thread.Sleep(50);
+            return count();
+        }
     }
 
     [Fact]

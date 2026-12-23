@@ -918,17 +918,34 @@ internal sealed partial class MetalRenderHost
         }
 
         var done = ((IAsyncResult)compiling).AsyncWaitHandle;
-        var more = false;
-        do
+        if (!LooksAhead)
         {
-            _imageCache.ServiceStoreRequests();
-            ServiceCommitRequest();
-            if (LooksAhead)
+            do
             {
+                _imageCache.ServiceStoreRequests();
+                ServiceCommitRequest();
+            }
+            while (!done.WaitOne(LibraryWaitServiceMilliseconds));
+
+            return;
+        }
+
+        BeginLookingAhead();
+        try
+        {
+            bool more;
+            do
+            {
+                _imageCache.ServiceStoreRequests();
+                ServiceCommitRequest();
                 more = LookAhead(compiling);
             }
+            while (!done.WaitOne(more ? 0 : LibraryWaitServiceMilliseconds));
         }
-        while (!done.WaitOne(more ? 0 : LibraryWaitServiceMilliseconds));
+        finally
+        {
+            EndLookingAhead();
+        }
     }
 
     /// <summary>A rectangle list draws one patch per rectangle, so its count is needed up
