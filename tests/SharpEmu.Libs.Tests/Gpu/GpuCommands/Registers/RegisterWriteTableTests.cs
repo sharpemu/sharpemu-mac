@@ -744,4 +744,13 @@ public sealed class RegisterWriteTableTests
         Assert.Equal(3u, WriteUserConfig(banks, GeUserVgpr1, 7, 8, 9));
         RegisterWriteTable.WriteUserConfigEntry(banks, GeUserVgpr1, 7, 0);
     }
+
+    [Fact]
+    public void AVertexShadingRateIsAccepted()
+    {
+        var banks = NewBanks();
+
+        Assert.Equal(1u, WriteUserConfig(banks, GeVrsRate, 0x11));
+        RegisterWriteTable.WriteUserConfigEntry(banks, GeVrsRate, 0x11, 0);
+    }
 }

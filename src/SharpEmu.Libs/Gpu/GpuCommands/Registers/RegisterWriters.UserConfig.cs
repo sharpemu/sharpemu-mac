@@ -84,9 +84,11 @@ internal static partial class RegisterWriters
         };
         indirect[GeVrsRate] = static (banks, offset, value) =>
         {
-            if (value != 0)
+            // As for DB_VRS_OVERRIDE_CNTL: the 1x1 rate shades every pixel the coarse one covers.
+            if (value != 0 && Interlocked.Exchange(ref _coarseVertexRateReported, 1) == 0)
             {
-                throw banks.Fatal($"Variable-rate shading is not emulated: GE_VRS_RATE offset=0x{offset:X4} value=0x{value:X8}.");
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] A coarse shading rate is drawn at the 1x1 rate: GE_VRS_RATE value=0x{value:X8}.");
             }
         };
         indirect[VgtInstanceBaseId] = static (banks, offset, value) =>
@@ -104,6 +106,8 @@ internal static partial class RegisterWriters
             }
         };
     }
+
+    private static int _coarseVertexRateReported;
 
     private static uint PrimitiveTypePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleUserConfigValue(banks, in packet, offset, values, PrimitiveTypeEntry);
