@@ -25,6 +25,9 @@ internal static partial class MetalNative
     // MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh.
     private const nuint MeshLaunchStages = 1 | 8 | 16;
 
+    // Room for the observed index ranges a launch test names.
+    private const int ObservedBytes = 256;
+
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     private static partial void SendWaitForFence(nint receiver, nint selector, nint fence, nuint stages);
 
@@ -34,7 +37,12 @@ internal static partial class MetalNative
 
     /// <summary>Runs the launch kernel once per slot over shared copies of the two buffers and
     /// returns the slots afterwards.</summary>
-    public static bool TryRunMeshLaunchKernel(byte[] records, byte[] slots, uint launches, out byte[] result, out string error)
+    public static bool TryRunMeshLaunchKernel(byte[] records, byte[] slots, uint launches, out byte[] result, out string error) =>
+        TryRunMeshLaunchKernel(records, slots, new byte[ObservedBytes], launches, out result, out error);
+
+    /// <summary>The same with the observed index ranges (buffer 2), which come back in <paramref name="observed"/>.</summary>
+    public static bool TryRunMeshLaunchKernel(
+        byte[] records, byte[] slots, byte[] observed, uint launches, out byte[] result, out string error)
     {
         result = [];
         using var scope = new ObjCScope();
@@ -46,22 +54,29 @@ internal static partial class MetalNative
         using var lease = Lease(library);
         var recordBuffer = scope.Own(SharedBuffer(records));
         var slotBuffer = scope.Own(SharedBuffer(slots));
-        if (recordBuffer == 0 || slotBuffer == 0)
+        var observedBuffer = scope.Own(SharedBuffer(observed));
+        if (recordBuffer == 0 || slotBuffer == 0 || observedBuffer == 0)
         {
             error = "failed to create the launch buffers";
             return false;
         }
 
-        return RunKernel(
-            library,
-            Gen5MslMeshLaunch.KernelFunction,
-            [(recordBuffer, 0), (slotBuffer, 1)],
-            [],
-            launches,
-            slotBuffer,
-            slots.Length,
-            out result,
-            out error);
+        if (!RunKernel(
+                library,
+                Gen5MslMeshLaunch.KernelFunction,
+                [(recordBuffer, 0), (slotBuffer, 1), (observedBuffer, 2)],
+                [],
+                launches,
+                slotBuffer,
+                slots.Length,
+                out result,
+                out error))
+        {
+            return false;
+        }
+
+        ReadSharedBuffer(observedBuffer, observed.Length).CopyTo(observed, 0);
+        return true;
     }
 
     // The compute half of an indirect launch, encoded ahead of the draw's pass on the same
@@ -84,8 +99,9 @@ internal static partial class MetalNative
             : scope.Own(Send(Device.Value, Selector("newComputePipelineStateWithFunction:error:"), function, ref nsError));
         var records = scope.Own(SharedBuffer(launch.Records));
         var slot = scope.Own(SharedBuffer(launch.Slot));
+        var observed = scope.Own(SharedBuffer(new byte[ObservedBytes]));
         fence = scope.Own(Send(Device.Value, Selector("newFence")));
-        if (pipeline == 0 || records == 0 || slot == 0 || fence == 0)
+        if (pipeline == 0 || records == 0 || slot == 0 || observed == 0 || fence == 0)
         {
             error = $"the launch kernel could not be set up: {DescribeError(nsError)}";
             return 0;
@@ -95,6 +111,7 @@ internal static partial class MetalNative
         SendVoid(encoder, Selector("setComputePipelineState:"), pipeline);
         SendSetBuffer(encoder, Selector("setBuffer:offset:atIndex:"), records, 0, 0);
         SendSetBuffer(encoder, Selector("setBuffer:offset:atIndex:"), slot, 0, 1);
+        SendSetBuffer(encoder, Selector("setBuffer:offset:atIndex:"), observed, 0, 2);
         var one = new MtlSize { Width = 1, Height = 1, Depth = 1 };
         SendDispatch(encoder, Selector("dispatchThreadgroups:threadsPerThreadgroup:"), one, one);
         SendVoid(encoder, Selector("updateFence:"), fence);

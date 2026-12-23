@@ -15,7 +15,8 @@ namespace SharpEmu.ShaderCompiler.Metal;
 /// the draw-info block at 0 (or, for a non-indexed rectangle list, Gen5RectDraw), the grid at
 /// <see cref="GridByteOffset"/> - MTLDrawMeshThreadgroupsIndirectArguments, or
 /// MTLDrawPatchIndirectArguments for a rectangle list - and the parameters the host fills at
-/// <see cref="ParametersByteOffset"/>. Buffer 0 holds the guest records, buffer 1 the slots.
+/// <see cref="ParametersByteOffset"/>. Buffer 0 holds the guest records, buffer 1 the slots,
+/// buffer 2 the index ranges the kernel found in them (<see cref="WriteObservedSlot"/>).
 /// </remarks>
 public static class Gen5MslMeshLaunch
 {
@@ -29,7 +30,10 @@ public static class Gen5MslMeshLaunch
     public const uint ParametersByteOffset = 128;
 
     /// <summary>Dwords of the parameters (see <see cref="WriteMeshParameters"/>).</summary>
-    public const int ParameterDwords = 16;
+    public const int ParameterDwords = 24;
+
+    /// <summary>Dwords of one observed index range: the index count and the first index.</summary>
+    public const int ObservedDwords = 2;
 
     /// <summary>The kernel's function name in <see cref="KernelSource"/>.</summary>
     public const string KernelFunction = "sharpemu_mesh_indirect";
@@ -145,6 +149,29 @@ public static class Gen5MslMeshLaunch
     }
 
     /// <summary>
+    /// Offers a mesh launch the cached meshlets of <paramref name="indexCount"/> indices from
+    /// <paramref name="firstIndex"/> on, which the host expects the record to name. The kernel
+    /// launches them when the record names exactly that range (its count clamped to the index
+    /// limit), and whole subgroups when it does not.
+    /// </summary>
+    public static void WriteMeshlets(
+        Span<uint> parameters, uint indexCount, uint firstIndex, uint meshletCount, uint vertexBase, uint primitiveBase)
+    {
+        parameters[15] = meshletCount;
+        parameters[16] = indexCount;
+        parameters[17] = firstIndex;
+        parameters[18] = vertexBase;
+        parameters[19] = primitiveBase;
+    }
+
+    /// <summary>
+    /// Has the kernel store the index range it found in the record - the clamped index count and
+    /// the first index - at entry <paramref name="slot"/> of buffer 2, unless the record draws
+    /// nothing. Entry 0 is none.
+    /// </summary>
+    public static void WriteObservedSlot(Span<uint> parameters, uint slot) => parameters[20] = slot;
+
+    /// <summary>
     /// The parameters of one non-indexed rectangle-list slot: the kernel writes Gen5RectDraw
     /// (vertex_base = base_vertex = firstVertex) and MTLDrawPatchIndirectArguments with one patch per
     /// rectangle, as the CPU draw does.
@@ -184,11 +211,18 @@ public static class Gen5MslMeshLaunch
             uint max_threadgroups_low;
             uint max_threadgroups_high;
             uint amplified;
+            uint meshlet_count;
+            uint meshlet_index_count;
+            uint meshlet_first_index;
+            uint meshlet_vertex_base;
+            uint meshlet_prim_base;
+            uint observed_slot;
         };
 
         kernel void {{KernelFunction}}(
             device const uchar* records [[buffer(0)]],
             device uint* slots [[buffer(1)]],
+            device uint* observed [[buffer(2)]],
             uint slot_index [[thread_position_in_grid]])
         {
             device uint* block = slots + slot_index * {{SlotBytes / 4}}u;
@@ -248,9 +282,24 @@ public static class Gen5MslMeshLaunch
                 subgroups = (primitives + p.primitives_per_subgroup - 1u) / p.primitives_per_subgroup;
             }
 
+            // Cached meshlets stand for exactly the index range they were built from.
+            const bool meshlets = p.meshlet_count != 0u && p.indexed != 0u && p.has_geometry_half == 0u && p.amplified == 0u &&
+                count == p.meshlet_index_count && first_index == p.meshlet_first_index;
+            if (meshlets)
+            {
+                subgroups = p.meshlet_count;
+            }
+
             if (instances == 0u || ulong(subgroups) * ulong(instances) > limit)
             {
                 subgroups = 0u;
+            }
+
+            // Only what is launched: a record that draws nothing, or too much to be one, names no range to build.
+            if (p.observed_slot != 0u && subgroups != 0u)
+            {
+                observed[p.observed_slot * {{ObservedDwords}}u] = count;
+                observed[p.observed_slot * {{ObservedDwords}}u + 1u] = first_index;
             }
 
             block[0] = p.vertices_per_subgroup;
@@ -269,10 +318,10 @@ public static class Gen5MslMeshLaunch
             block[13] = p.input_topology;
             block[14] = p.input_primitives_per_subgroup;
             block[15] = count;
-            // No cached meshlets: the program runs whole subgroups.
-            block[16] = 0u;
-            block[17] = 0u;
-            block[18] = 0u;
+            // Without cached meshlets the program runs whole subgroups.
+            block[16] = meshlets ? p.meshlet_count : 0u;
+            block[17] = meshlets ? p.meshlet_vertex_base : 0u;
+            block[18] = meshlets ? p.meshlet_prim_base : 0u;
             block[19] = 0u;
             grid[0] = subgroups;
             grid[1] = subgroups == 0u ? 0u : instances;
