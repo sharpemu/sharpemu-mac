@@ -1005,7 +1005,7 @@ internal sealed partial class MetalRenderHost
             if (stage.Program is { UsesDeviceAddresses: true } program)
             {
                 singleCopy.BeforeDeviceAddressProgram(
-                    program.WritesDeviceAddresses, stage.Resources.DeviceAddressRanges, mappingVersion,
+                    program.WritesDeviceAddresses, DeviceRangesToBind(program, stage.Resources), mappingVersion,
                     _mappedDeviceAddressBytes, late: _preparation is not null);
             }
         }
@@ -1112,9 +1112,11 @@ internal sealed partial class MetalRenderHost
                 LandBeforePreparation(owner, description.Stencil.Address, description.Stencil.Size);
             }
 
-            foreach (var range in snapshot.DeviceAddressRanges)
+            // The same ranges the bind orders after the stores (BindDeviceAddressRanges), so it finds each one landed.
+            foreach (var range in DeviceRangesToBind(stage.Program, snapshot))
             {
                 LandBeforePreparation(owner, range.Base, range.Size);
+                NoteOwedPastRange(stage.Program, in range);
             }
 
             foreach (var table in snapshot.BindlessImages)
@@ -1537,7 +1539,7 @@ internal sealed partial class MetalRenderHost
             // ranges it pinned are known and cost a lookup each.
             _mappedDeviceAddressBytes ??= MappedDeviceAddressBytes;
             singleCopy.BeforeDeviceAddressProgram(
-                info.WritesDeviceAddresses, deviceRanges, DeviceAddressMappingVersion(),
+                info.WritesDeviceAddresses, boundRanges, DeviceAddressMappingVersion(),
                 _mappedDeviceAddressBytes, late: true);
         }
 

@@ -27,6 +27,7 @@ internal sealed partial class MetalRenderHost
     private readonly List<DeviceAddressRange> _boundDeviceRanges = [];
     private long _deviceRangesNarrowed;
     private long _deviceRangesWide;
+    private long _owedPastDeviceRanges;
 
     /// <summary>
     /// The device-address ranges a stage binds: the evaluated ones, wide ones as the bands they read where those are proven.
@@ -75,6 +76,17 @@ internal sealed partial class MetalRenderHost
         _deviceRangesNarrowed += wide - kept;
     }
 
+    // Before the preparation, for each range the stage binds: a store owed past it, where a pointer without a proof can still
+    // read. Landing a store is a commit and a wait for the GPU, and the labels of a frame lie in most pointers' 4 GiB
+    // windows, so only the bound range waits: such a read may see the bytes from before the store, and is counted.
+    private void NoteOwedPastRange(ShaderProgramInfo program, in DeviceAddressRange range)
+    {
+        if (DeviceAddressBands.TryGetTail(program, in range, out var tail) && OwesCompletionStoreIn(tail.Address, tail.Size))
+        {
+            _owedPastDeviceRanges++;
+        }
+    }
+
     // A band covers every value its offset can take, so it may begin before a mapping, end after it or span a hole: each
     // mapped part is bound. The page table resolves pages of this size, and an unmapped one reads zero.
     private void AddMappedParts(in DeviceAddressRange band)
@@ -96,5 +108,6 @@ internal sealed partial class MetalRenderHost
     }
 
     private string TakeDeviceAddressBandCounters() => string.Create(CultureInfo.InvariantCulture,
-        $" da_banded={Interlocked.Exchange(ref _deviceRangesNarrowed, 0)} da_wide={Interlocked.Exchange(ref _deviceRangesWide, 0)}");
+        $" da_banded={Interlocked.Exchange(ref _deviceRangesNarrowed, 0)} da_wide={Interlocked.Exchange(ref _deviceRangesWide, 0)} " +
+        $"da_owed_past={Interlocked.Exchange(ref _owedPastDeviceRanges, 0)}");
 }
