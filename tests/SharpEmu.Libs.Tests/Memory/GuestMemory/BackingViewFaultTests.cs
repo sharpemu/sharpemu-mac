@@ -15,6 +15,8 @@ using static SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport;
 
 namespace SharpEmu.Libs.Tests.Memory.GuestMemory;
 
+// On the hosts that map the rest of a partly unmapped view again; where the part is taken out there is nothing to restore
+// (PartialUnmapTests).
 [Collection(GuestMemoryStateCollection.Name)]
 public sealed class BackingViewFaultTests
 {
@@ -25,7 +27,7 @@ public sealed class BackingViewFaultTests
     public void PartialUnmapRestoresTheSurvivorsBeforeFaultRecovery()
     {
         if (!Supported) return;
-        var host = new FailingHostViews(HostViewMemory.Create());
+        var host = new FailingHostViews(HostViewMemory.Create()) { UnmapsPartsOfViews = false };
         using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
         using var manager = new GuestGpuMemory(memory);
         Assert.True(memory.TryHoldRangeAtOrAbove(0x2_0000_0000, 4 * Segment, host.Granularity, out var address));
@@ -92,7 +94,7 @@ public sealed class BackingViewFaultTests
     public void FailedPartialUnmapAllowsAccessAfterTheOriginalViewIsRestored()
     {
         if (!Supported) return;
-        var host = new FailingHostViews(HostViewMemory.Create());
+        var host = new FailingHostViews(HostViewMemory.Create()) { UnmapsPartsOfViews = false };
         using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
         using var manager = new GuestGpuMemory(memory);
         Assert.True(memory.TryHoldRangeAtOrAbove(0x2_0000_0000, 4 * Segment, host.Granularity, out var address));
@@ -129,7 +131,7 @@ public sealed class BackingViewFaultTests
             return;
         }
 
-        var host = new FailingHostViews(HostViewMemory.Create());
+        var host = new FailingHostViews(HostViewMemory.Create()) { UnmapsPartsOfViews = false };
         using var harness = new CacheHarness(vulkan, viewHost: host);
         using var fatal = new FatalScope();
         GuestGpuMemoryHook.Attach(harness.Gpu);

@@ -617,6 +617,9 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
 
     public bool UnmapView(ulong address, ulong size) => RestoreHole(address, size);
 
+    // The kernel cuts its map entry around the range in one step; nothing outside the range is unmapped meanwhile.
+    public bool UnmapsPartsOfViews => true;
+
     public bool CommitPrivate(ulong address, ulong size, HostPageProtection protection)
     {
         lock (HostViewRegions.Gate)
@@ -755,10 +758,13 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     {
         lock (HostViewRegions.Gate)
         {
-            if (MacMappedCopyState.Ledger is { } ledger && !ledger.BeforeNativeEffect(address, size)) return false;
+            var ledger = MacMappedCopyState.Ledger;
+            var kept = ledger?.PreparePartsKept(address, size) ?? [];
+            if (ledger is not null && !ledger.BeforeNativeEffect(address, size)) return false;
             foreach (var piece in GuestAddressWindow.Split(address, size))
                 if (!MapNoAccess(piece)) return false;
             HostViewRegions.Replace(address, size, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
+            ledger?.PublishPartsKept(kept);
             return true;
         }
     }
