@@ -9,11 +9,13 @@ public sealed partial class RenderExecutor
 {
     // The region and value of a dispatch whose program is an image fill (ImageFillDetector), read now, in the dispatch's
     // place in the stream. Null when the program's registers are not the ones this dispatch gets its group and thread ids
-    // in, when its groups are not the ones the program counts in, or when a component cannot be read.
+    // in, when its groups are not the ones the program counts in, or when a component cannot be read. A component the GPU
+    // has yet to write is one of those: most of these programs store no clear at all (Unreal hands its exposure from a
+    // buffer to a texture with one), and a wait for the value would stall the frame at every such dispatch.
     private ImageFillCandidate? DecodeImageFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {
         var program = input.Stage.Program!;
-        if (program.ImageFill is not { } fill)
+        if (program.ImageFill is not { } fill || !_host.TakesImageFills)
         {
             return null;
         }
@@ -60,9 +62,9 @@ public sealed partial class RenderExecutor
         {
             var stored = fill.Components[component];
             components[component] = stored.Constant;
-            if (stored.Word is { } word && !TryResolveFillWord(word, userData, out components[component]))
+            if (stored.Word is { } word && !TryResolveFillWord(word, userData, out components[component], landedOnly: true))
             {
-                return Refuse<ImageFillCandidate>(program, $"image fill component {component} unreadable");
+                return Refuse<ImageFillCandidate>(program, $"image fill component {component} unreadable or not written yet");
             }
         }
 

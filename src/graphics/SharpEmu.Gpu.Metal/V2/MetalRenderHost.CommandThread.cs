@@ -496,7 +496,7 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private bool ReadOnCommandThread(ulong address, Span<byte> destination)
+    private bool ReadOnCommandThread(ulong address, Span<byte> destination, bool wait)
     {
         var size = (ulong)destination.Length;
         _commandThread!.WaitForPendingRange(address, size);
@@ -510,7 +510,9 @@ internal sealed partial class MetalRenderHost
                 NoteCommandThreadReadReason(address, size);
             }
 
-            return ReadOnWorker(address, destination, (at, bytes) => TryReadGuest(at, bytes));
+            return ReadOnWorker(address, destination, wait
+                ? (at, bytes) => TryReadGuest(at, bytes)
+                : (at, bytes) => TryReadGuestIfLanded(at, bytes));
         }
 
         return _memory.TryRead(address, destination);

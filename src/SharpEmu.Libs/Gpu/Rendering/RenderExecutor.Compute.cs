@@ -1113,7 +1113,8 @@ public sealed partial class RenderExecutor
         return null;
     }
 
-    private bool TryResolveFillWord(Pipelines.FillWord word, ReadOnlySpan<uint> userData, out uint value)
+    // landedOnly: false as well for a word the GPU has yet to write, instead of a wait for it.
+    private bool TryResolveFillWord(Pipelines.FillWord word, ReadOnlySpan<uint> userData, out uint value, bool landedOnly = false)
     {
         value = 0;
         switch (word.Source)
@@ -1141,21 +1142,21 @@ public sealed partial class RenderExecutor
                     return true;
                 }
 
-                return TryReadFillWord((resource.Address & ~3ul) + offset, out value);
+                return TryReadFillWord((resource.Address & ~3ul) + offset, landedOnly, out value);
             }
             case Pipelines.FillWordSource.Pointer:
-                return TryReadPointer(word.Register, userData, out var pointer) && TryReadFillWord(pointer + (ulong)word.Offset, out value);
+                return TryReadPointer(word.Register, userData, out var pointer) && TryReadFillWord(pointer + (ulong)word.Offset, landedOnly, out value);
             case Pipelines.FillWordSource.IndirectPointer:
             {
                 if (!TryReadPointer(word.Register, userData, out var outer) ||
-                    !TryReadFillWord(outer + (ulong)word.PointerOffset, out var low) ||
-                    !TryReadFillWord(outer + (ulong)word.PointerOffset + sizeof(uint), out var high))
+                    !TryReadFillWord(outer + (ulong)word.PointerOffset, landedOnly, out var low) ||
+                    !TryReadFillWord(outer + (ulong)word.PointerOffset + sizeof(uint), landedOnly, out var high))
                 {
                     return false;
                 }
 
                 var inner = ((low | ((ulong)high << 32)) & DescriptorAddressMask) & ~3ul;
-                return TryReadFillWord(inner + (ulong)word.Offset, out value);
+                return TryReadFillWord(inner + (ulong)word.Offset, landedOnly, out value);
             }
             default:
                 return false;
@@ -1174,11 +1175,11 @@ public sealed partial class RenderExecutor
         return pointer != 0;
     }
 
-    private bool TryReadFillWord(ulong address, out uint value)
+    private bool TryReadFillWord(ulong address, bool landedOnly, out uint value)
     {
         value = 0;
         Span<byte> bytes = stackalloc byte[sizeof(uint)];
-        if (address == 0 || !_host.TryReadGuest(address, bytes))
+        if (address == 0 || !(landedOnly ? _host.TryReadGuestIfLanded(address, bytes) : _host.TryReadGuest(address, bytes)))
         {
             return false;
         }

@@ -2373,7 +2373,14 @@ internal sealed partial class MetalRenderHost :
 
     public string DescribeGuestRead(ulong address, ulong size) => _memory.DescribeReadRange(address, size);
 
-    public bool TryReadGuest(ulong address, Span<byte> destination)
+    public bool TryReadGuest(ulong address, Span<byte> destination) => ReadGuest(address, destination, wait: true);
+
+    /// <summary>
+    /// <see cref="TryReadGuest"/> without its waits for the GPU: the same bytes, or false where it would have waited.
+    /// </summary>
+    public bool TryReadGuestIfLanded(ulong address, Span<byte> destination) => ReadGuest(address, destination, wait: false);
+
+    private bool ReadGuest(ulong address, Span<byte> destination, bool wait)
     {
         if (destination.IsEmpty)
         {
@@ -2382,7 +2389,7 @@ internal sealed partial class MetalRenderHost :
 
         if (OnCommandThread)
         {
-            return ReadOnCommandThread(address, destination);
+            return ReadOnCommandThread(address, destination, wait);
         }
 
         // A parse-time read (a packet operand, the words a recognised fill or copy kernel is decoded from) comes after a
@@ -2390,6 +2397,11 @@ internal sealed partial class MetalRenderHost :
         // The wait commits and waits on the worker only; another thread's read (a flip, a test) reads memory as it is.
         if (_relay.IsGpuQueueThread)
         {
+            if (!wait && Volatile.Read(ref _imageCache.PendingCompletionStores) != 0 && CompletionStoresMayOverlap(address, (ulong)destination.Length))
+            {
+                return false;
+            }
+
             OrderAfterCompletionStores(address, (ulong)destination.Length);
         }
 
@@ -2415,7 +2427,7 @@ internal sealed partial class MetalRenderHost :
                     NotePendingAnswer(address, destination.Length);
                     return true;
                 case MetalOverlayCoverage.Partial:
-                    if (!TryReadGuestCore(address, destination))
+                    if (!TryReadGuestCore(address, destination, wait))
                     {
                         return false;
                     }
@@ -2427,7 +2439,7 @@ internal sealed partial class MetalRenderHost :
             }
         }
 
-        return TryReadGuestCore(address, destination);
+        return TryReadGuestCore(address, destination, wait);
     }
 
     private long _overlayReads;
@@ -2450,7 +2462,7 @@ internal sealed partial class MetalRenderHost :
         return coverage;
     }
 
-    private bool TryReadGuestCore(ulong address, Span<byte> destination)
+    private bool TryReadGuestCore(ulong address, Span<byte> destination, bool wait = true)
     {
         // Guest memory is the GPU's memory, so a read only has to wait for work that
         // may still be writing these bytes: an image that owns them, or a recorded
@@ -2471,9 +2483,18 @@ internal sealed partial class MetalRenderHost :
             return true;
         }
 
+        if (!wait && OwesGuestBytes(address, size))
+        {
+            return false;
+        }
+
         WaitForGuestBytes(address, size);
         return _memory.TryRead(address, destination);
     }
+
+    // Whether WaitForGuestBytes would wait, by the tests it makes.
+    private bool OwesGuestBytes(ulong address, ulong size) =>
+        _imageCache.HasGpuModifiedImageBytes(address, size) || _imageCache.HasStaleHtile(address, size) || PendingSerialHinted(address, size) != 0;
 
     public void SynchronizeShaderCode(ulong address, ulong size)
     {

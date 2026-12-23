@@ -139,6 +139,27 @@ public sealed class RenderExecutorImageFillTests : IDisposable
         AssertRanAsWritten();
     }
 
+    // The third component is one the GPU has yet to write: nothing waits for it.
+    [Fact]
+    public void AComponentTheGpuHasYetToWriteRunsAsWritten()
+    {
+        _host.NotLandedYet = static address => address == Constants + 8;
+        Configure(ArrayFill());
+        _executor.Dispatch(1, Banks(), 4, 4, 1, 0x41);
+        AssertRanAsWritten();
+        Assert.Equal(2, _host.GuestReads);
+    }
+
+    [Fact]
+    public void AHostThatTakesNoFillsHasNothingReadForThem()
+    {
+        _host.TakesImageFills = false;
+        Configure(ArrayFill());
+        _executor.Dispatch(1, Banks(), 4, 4, 1, 0x41);
+        AssertRanAsWritten();
+        Assert.Equal(0, _host.GuestReads);
+    }
+
     // Past its user data a program's registers hold the group ids: a component moved from one is another value in each group.
     [Fact]
     public void AComponentThatIsAGroupIdRunsAsWritten()

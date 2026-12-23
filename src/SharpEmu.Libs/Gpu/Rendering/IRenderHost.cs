@@ -226,6 +226,10 @@ public interface IRenderHost
 
     bool TryReadGuest(ulong address, Span<byte> destination);
 
+    // TryReadGuest without a wait: false as well when the bytes are ones the GPU has yet to write. For a read that only
+    // tells whether a shortcut applies, where waiting for the GPU costs more than the shortcut saves.
+    bool TryReadGuestIfLanded(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
+
     // The part of the range that is mapped from its start; zero when the start is unmapped.
     ulong ClampMappedSize(ulong address, ulong size);
 
@@ -699,6 +703,9 @@ public interface IRenderHost
     // A compute fill of repeating dwords over [address, address + size), the pattern starting at
     // address, that a host may do as an image clear instead; false leaves the dispatch to run.
     bool TryClearImageFromKernelFill(ulong address, ulong size, ReadOnlySpan<uint> pattern) => false;
+
+    // Whether TryClearImageFromImageFill takes any dispatch at all; when not, none is decoded and no value is read for it.
+    bool TakesImageFills => false;
 
     // A dispatch that stores one value over a region of its stage's one image (ImageFillCandidate), which a host may do as
     // a clear of the image that holds those bytes instead; false leaves the dispatch to run.
