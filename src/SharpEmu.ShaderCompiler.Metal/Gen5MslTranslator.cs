@@ -2957,6 +2957,19 @@ public static partial class Gen5MslTranslator
                 }
             }
 
+            else if (specialized.FormatSlot >= 0 && descriptorFormat == DescriptorConstants.InvalidFormat)
+            {
+                // Without portable words a compute program's formatted loads still read word 3 at run time, from the
+                // slot the shared plan gave the buffer (BindingLayout.WriteBufferFormats).
+                if (specialized.FormatSlot >= _request.Bindings.BufferFormatCount)
+                {
+                    error = $"buffer {bindingIndex} reads its format at run time, but the layout has no word for it";
+                    return false;
+                }
+
+                descriptorWord3 = Temp("uint", ShaderDataDword(_request.Bindings.BufferFormatsDword + (uint)specialized.FormatSlot));
+            }
+
             var scalarOffset = instruction.Sources.Count > 2
                 ? SourceExpression(instruction.Sources[2], instruction)
                 : "0u";

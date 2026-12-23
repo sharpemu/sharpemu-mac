@@ -31,14 +31,14 @@ public sealed partial class MslRuntimeFormatLoadTests(ITestOutputHelper output)
         Compile(fixture, new Gen5MslCodegenOptions(RuntimeDwordFormatLoads: fast, ForceRegisterInitialization: true), threads);
 
     private static (Gen5MslShader Shader, BindingLayout Layout) Compile(
-        Gen5ComputeFixture fixture, Gen5MslCodegenOptions options, uint threads = 1)
+        Gen5ComputeFixture fixture, Gen5MslCodegenOptions options, uint threads = 1, bool portable = true)
     {
         var program = Gen5ComputeFixtures.DecodeOrThrow(fixture);
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x1234, 0, 16);
         var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
         var layout = BindingLayout.Allocate(resources.Info,
             BindingLayout.CollectUserDataRegisters(program, 0, 16),
-            false, false, false, portableBuffers: true);
+            false, false, false, portableBuffers: portable);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             LocalSizeX = threads,
@@ -116,6 +116,42 @@ public sealed partial class MslRuntimeFormatLoadTests(ITestOutputHelper output)
             "A Metal device is required for runtime-format validation.");
         output.WriteLine("No Metal device; runtime-format execution skipped.");
         return false;
+    }
+
+    // SHARPEMU_METAL_V2_PORTABLE_BUFFERS=0: the specialization still leaves a compute load's format out
+    // (BufferResource.FormatSlot), so the program reads word 3 from the slot the layout gives it and loads the same.
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(4u)]
+    public void WithoutPortableWordsTheFormatIsReadFromItsSlot(uint components)
+    {
+        var options = new Gen5MslCodegenOptions(ForceRegisterInitialization: true);
+        var (portable, portableLayout) = Compile(Fixture(components), options);
+        var (slotted, slottedLayout) = Compile(Fixture(components), options, portable: false);
+        Assert.Equal(0u, portableLayout.BufferFormatCount);
+        Assert.Equal((0u, 1u), (slottedLayout.BufferWordCount, slottedLayout.BufferFormatCount));
+        if (!RequireDevice()) return;
+        Assert.True(MetalNative.TryCompileLibrary(portable.Source, out var portableLibrary, out var error), error);
+        Assert.True(MetalNative.TryCompileLibrary(slotted.Source, out var slottedLibrary, out error), error);
+        var data = Enumerable.Range(0, BufferBytes).Select(i => (byte)(i * 37 + 11)).ToArray();
+        uint[] words = [.. from format in Enumerable.Range(0, 128)
+                           from swizzle in new uint[] { 0xFAC, 0x977, 0x204 }
+                           select ((uint)format << 12) | swizzle];
+        var results = Execute(portableLibrary, portable, word => Push(portableLayout, word, 32));
+        Assert.Equal(results, Execute(slottedLibrary, slotted, word =>
+        {
+            var push = Push(slottedLayout, 0, 32);
+            BinaryPrimitives.WriteUInt32LittleEndian(push.AsSpan((int)slottedLayout.BufferFormatsDword * 4), word);
+            return push;
+        }));
+        Assert.True(results.Distinct().Count() > 8, "the formats must load differently");
+
+        string[] Execute(nint library, Gen5MslShader shader, Func<uint, byte[]> push)
+        {
+            Assert.True(MetalNative.TryExecuteEachWithArgumentBuffer(library, shader.EntryPoint, data, words.Select(push).ToArray(),
+                shader.ArgumentLayout!, 1, out var actual, out var failure), failure);
+            return [.. actual.Select(Convert.ToHexString)];
+        }
     }
 
     [Theory]

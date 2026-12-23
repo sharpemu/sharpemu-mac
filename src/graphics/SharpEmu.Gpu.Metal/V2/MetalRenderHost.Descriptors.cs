@@ -658,6 +658,9 @@ internal sealed partial class MetalRenderHost
             }
         }
 
+        // Without portable buffers: word 3 of each buffer a compute program decodes at run time.
+        layout.WriteBufferFormats(shaderData, info.Buffers, snapshot.Buffers);
+
         if (layout.MipStatisticsCount != 0)
         {
             MipStatistics.WriteImageFields(shaderData, layout, info, snapshot.Images);
