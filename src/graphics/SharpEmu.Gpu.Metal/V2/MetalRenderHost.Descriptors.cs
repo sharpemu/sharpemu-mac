@@ -1934,6 +1934,7 @@ internal sealed partial class MetalRenderHost
         {
             NoteJoinStages(stages);
             NoteBufferWordStages(stages);
+            NoteVertexStores(stages);
         }
         else
         {
@@ -2336,6 +2337,8 @@ internal sealed partial class MetalRenderHost
                 return UploadDwords(stage.CallRecordWords);
             case DescriptorBindingKind.CallMarks:
                 return CallMarksAddress();
+            case DescriptorBindingKind.LocalDataShareSpill:
+                return LocalDataShareSpillAddress();
             default:
                 throw Fatal($"The argument layout has a pointer field of an unknown kind: kind={kind}.");
         }

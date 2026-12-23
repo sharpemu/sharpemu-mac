@@ -512,7 +512,7 @@ public static partial class Gen5MslTranslator
         private bool IsBridgedComputeWaves =>
             _options.BridgeComputeWaves && _waveLaneCount == 64 && _stage == Gen5MslStage.Compute &&
             _request.Tessellation is null && ComputeThreads is > 64 and <= 1024 && ComputeThreads % 64 == 0 &&
-            (ProgramUsesLds ? _computeLdsDwords : 0u) + (WaveScratchDwords + 1) * (ComputeThreads / 64) <= LdsDwordCount &&
+            (ProgramUsesLds && !SpillsLds ? _computeLdsDwords : 0u) + (WaveScratchDwords + 1) * (ComputeThreads / 64) <= LdsDwordCount &&
             !ComputeGroupCanBePartial &&
             ((_options.MultiWaveCompute64 && (!_options.MultiWaveComputeByNeed || NeedsWholeWaves)) ||
              ReadsUpperLaneByNumber);
@@ -583,12 +583,12 @@ public static partial class Gen5MslTranslator
         /// back, and halves polling that tightly kept the core's issue slots from the partners
         /// they waited for (Gen5MslTranslator.GroupWaves.cs).</summary>
         private string Wave64Barrier => UsesWavePairBarrier
-            ? "{ simdgroup_barrier(mem_flags::mem_threadgroup); sharpemu_wave_gen += 2u; " +
+            ? $"{{ simdgroup_barrier({GroupMemoryFlags}); {PairFence}sharpemu_wave_gen += 2u; " +
               "if ((sharpemu_lane & 31u) == 0u) { atomic_fetch_add_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], 1u, memory_order_relaxed); } " +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
               $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
-              "simdgroup_barrier(mem_flags::mem_threadgroup); }"
-            : "threadgroup_barrier(mem_flags::mem_threadgroup);";
+              $"{PairFence}simdgroup_barrier({GroupMemoryFlags}); }}"
+            : $"threadgroup_barrier({GroupMemoryFlags});";
 
         private const string PairBarrierBackoff =
             $"if ({ResourcesName}.{Gen5MslArgumentLayout.StepReportName} != nullptr) " +
@@ -686,6 +686,12 @@ public static partial class Gen5MslTranslator
         {
             shader = default!;
             error = string.Empty;
+            if (_ldsLimitError is not null)
+            {
+                error = _ldsLimitError;
+                return false;
+            }
+
             try
             {
                 // A 64-lane guest wave that uses cross-lane ops needs the
@@ -1176,7 +1182,14 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(PadsPartialWave
                     ? "    uint3 sharpemu_padded_id [[thread_position_in_threadgroup]],"
                     : "    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
-                source.AppendLine("    uint3 sharpemu_group_id [[threadgroup_position_in_grid]],");
+                if (SpillsLds)
+                {
+                    EmitSpilledLdsParameters(source);
+                }
+                else
+                {
+                    source.AppendLine("    uint3 sharpemu_group_id [[threadgroup_position_in_grid]],");
+                }
             }
 
             if (_stage == Gen5MslStage.Vertex && _request.Tessellation is { Role: Gen5TessellationRole.Domain } patchDomain)
@@ -1230,6 +1243,11 @@ public static partial class Gen5MslTranslator
 
             CloseParameterList(source);
             source.AppendLine("{");
+            if (SpillsLds)
+            {
+                source.AppendLine("    const uint3 sharpemu_group_id = sharpemu_chunk_group + uint3(sharpemu_group_base);");
+            }
+
             if (_stage == Gen5MslStage.Compute && IsWave64)
             {
                 source.AppendLine("    uint sharpemu_lane = sharpemu_tg_index & 63u;");
@@ -1308,6 +1326,10 @@ public static partial class Gen5MslTranslator
                     source.AppendLine(UsesDeviceLds
                         ? "    threadgroup uint sharpemu_lds_slot;"
                         : $"    threadgroup uint sharpemu_lds[{_meshLdsDwords}];");
+                }
+                else if (SpillsLds)
+                {
+                    EmitSpilledLdsPointer(source);
                 }
                 else if (_stage == Gen5MslStage.Compute)
                 {
@@ -2016,7 +2038,7 @@ public static partial class Gen5MslTranslator
             // block hands over with no half's LDS access still in flight.
             if (emitted && _ldsPhase != LdsPhase.None && !(terminator.Kind == TerminatorKind.Jump && terminator.TrueTarget == ExitTarget))
             {
-                Line(Wave64Barrier);
+                Line(LdsOrderBarrier);
             }
 
             return emitted;
@@ -2039,7 +2061,7 @@ public static partial class Gen5MslTranslator
             if (!_ldsOrderingBuilt)
             {
                 _ldsOrderingBuilt = true;
-                if (IsWave64 && _usesLds)
+                if (OrdersLdsAccesses)
                 {
                     var sharedFlatPcs = _request.Memory.Entries
                         .Where(static memory => memory.AddressSpace is FlatAddressSpace.Shared or FlatAddressSpace.SharedOrPrivate)
@@ -2176,7 +2198,7 @@ public static partial class Gen5MslTranslator
                     EmitWaveStoreMeeting();
                 }
 
-                if (IsWave64 && _usesLds)
+                if (OrdersLdsAccesses)
                 {
                     var barriers = LdsBarriersBefore();
                     if (barriers is not null)
@@ -2185,7 +2207,7 @@ public static partial class Gen5MslTranslator
                         {
                             CloseExecRun();
                             inExecRun = false;
-                            Line(Wave64Barrier);
+                            Line(LdsOrderBarrier);
                         }
                     }
                     else
@@ -2205,7 +2227,7 @@ public static partial class Gen5MslTranslator
                             {
                                 CloseExecRun();
                                 inExecRun = false;
-                                Line(Wave64Barrier);
+                                Line(LdsOrderBarrier);
                             }
 
                             _ldsPhase = nextPhase;
@@ -2615,7 +2637,7 @@ public static partial class Gen5MslTranslator
                     // The device fence only orders this program's own buffer writes for
                     // the rest of the group. A program with none — an LDS-only kernel
                     // like a UE5 FFT pass, 48 barriers per thread — skips it.
-                    Line(ProgramWritesDeviceMemory()
+                    Line(ProgramWritesDeviceMemory() || SpillsLds
                         ? "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
                         : "threadgroup_barrier(mem_flags::mem_threadgroup);");
                     return true;
@@ -2831,7 +2853,7 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            Line(ExecGuarded($"sharpemu_lds[{LdsIndex(ldsAddress, 0)}] = v[{control.VectorData}];"));
+            StoreLds(LdsInRange(ldsAddress, 0), LdsIndex(ldsAddress, 0), $"v[{control.VectorData}]");
             Line($"v[{control.VectorData}] = {staged};");
             return true;
         }
@@ -3822,12 +3844,6 @@ public static partial class Gen5MslTranslator
 
             if (TryEmitMeshHotLds(instruction, control)) return true;
 
-            void StoreLds(string index, string value)
-            {
-                // Exec-guarded like every other lane-visible write.
-                Line(ExecGuarded($"sharpemu_lds[{index}] = {value};"));
-            }
-
             switch (instruction.Opcode)
             {
                 case "DsSwizzleB32":
@@ -3868,7 +3884,8 @@ public static partial class Gen5MslTranslator
                     var m0 = Temp("uint", RawSource(instruction, 0));
                     var baseAddress = Temp("uint", $"{m0} >> 16u");
                     var sizeBytes = Temp("uint", $"{m0} & 0xFFFFu");
-                    var inBounds = Temp("bool", $"{offset + 3}u < {sizeBytes}");
+                    var allocated = LdsInRange(baseAddress, offset);
+                    var inBounds = Temp("bool", $"{offset + 3}u < {sizeBytes}{(allocated is null ? string.Empty : $" && {allocated}")}");
                     var index = LdsIndex(baseAddress, offset);
                     var destination = instruction.Destinations[0].Value;
                     var operation = instruction.Opcode == "DsAppend" ? "add" : "sub";
@@ -3922,15 +3939,19 @@ public static partial class Gen5MslTranslator
                     {
                         address = Temp("uint", $"({address} & 0xFFFFu) + (sharpemu_lane << 2u)");
                     }
-                    StoreLds(LdsIndex(address, control.SingleOffsetBytes), RawSource(instruction, 1));
+                    StoreLds(
+                        LdsInRange(address, control.SingleOffsetBytes),
+                        LdsIndex(address, control.SingleOffsetBytes),
+                        RawSource(instruction, 1));
                     return true;
                 }
                 case "DsWriteB64":
                 {
                     var address = Temp("uint", RawSource(instruction, 0));
                     var offset = control.SingleOffsetBytes;
-                    StoreLds(LdsIndex(address, offset), RawSource(instruction, 1));
-                    StoreLds(LdsIndex(address, offset + sizeof(uint)), RawSource(instruction, 2));
+                    var inRange = LdsInRange(address, offset, 2);
+                    StoreLds(inRange, LdsIndex(address, offset), RawSource(instruction, 1));
+                    StoreLds(inRange, LdsIndex(address, offset + sizeof(uint)), RawSource(instruction, 2));
                     return true;
                 }
                 case "DsWriteB96":
@@ -3939,9 +3960,11 @@ public static partial class Gen5MslTranslator
                     var dwordCount = instruction.Opcode == "DsWriteB128" ? 4 : 3;
                     var address = Temp("uint", RawSource(instruction, 0));
                     var offset = control.SingleOffsetBytes;
+                    var inRange = LdsInRange(address, offset, (uint)dwordCount);
                     for (var dword = 0; dword < dwordCount; dword++)
                     {
                         StoreLds(
+                            inRange,
                             LdsIndex(address, offset + (uint)(dword * sizeof(uint))),
                             RawSource(instruction, 1 + dword));
                     }
@@ -3958,9 +3981,11 @@ public static partial class Gen5MslTranslator
                     var st64 = instruction.Opcode == "DsWrite2St64B32";
                     var address = Temp("uint", RawSource(instruction, 0));
                     StoreLds(
+                        LdsInRange(address, EffectiveDsPairOffsetBytes(control.Offset0, st64)),
                         LdsIndex(address, EffectiveDsPairOffsetBytes(control.Offset0, st64)),
                         RawSource(instruction, 1));
                     StoreLds(
+                        LdsInRange(address, EffectiveDsPairOffsetBytes(control.Offset1, st64)),
                         LdsIndex(address, EffectiveDsPairOffsetBytes(control.Offset1, st64)),
                         RawSource(instruction, 2));
                     return true;
@@ -3981,7 +4006,9 @@ public static partial class Gen5MslTranslator
                     }
                     StoreVector(
                         instruction.Destinations[0].Value,
-                        $"sharpemu_lds[{LdsIndex(address, control.SingleOffsetBytes)}]");
+                        LdsOrZero(
+                            LdsInRange(address, control.SingleOffsetBytes),
+                            $"sharpemu_lds[{LdsIndex(address, control.SingleOffsetBytes)}]"));
                     return true;
                 }
                 case "DsReadI8":
@@ -3996,7 +4023,9 @@ public static partial class Gen5MslTranslator
                     // comes from the low two bits of the offset address.
                     var address = Temp("uint", RawSource(instruction, 0));
                     var byteAddress = Temp("uint", $"{address} + {control.SingleOffsetBytes}u");
-                    var word = Temp("uint", $"sharpemu_lds[{LdsIndex(address, control.SingleOffsetBytes)}]");
+                    var word = Temp("uint", LdsOrZero(
+                        LdsInRange(address, control.SingleOffsetBytes),
+                        $"sharpemu_lds[{LdsIndex(address, control.SingleOffsetBytes)}]"));
                     var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
                     StoreVector(
                         instruction.Destinations[0].Value,
@@ -4017,11 +4046,12 @@ public static partial class Gen5MslTranslator
                     var address = Temp("uint", RawSource(instruction, 0));
                     var offset = control.SingleOffsetBytes;
                     if (TryForwardMeshLdsRead(instruction, address, offset)) return true;
+                    var inRange = LdsInRange(address, offset, (uint)dwordCount);
                     for (var dword = 0; dword < dwordCount; dword++)
                     {
                         StoreVector(
                             instruction.Destinations[dword].Value,
-                            $"sharpemu_lds[{LdsIndex(address, offset + (uint)(dword * sizeof(uint)))}]");
+                            LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(address, offset + (uint)(dword * sizeof(uint)))}]"));
                     }
 
                     return true;
@@ -4040,12 +4070,14 @@ public static partial class Gen5MslTranslator
 
                     var st64 = instruction.Opcode == "DsRead2St64B32";
                     var address = Temp("uint", RawSource(instruction, 0));
-                    StoreVector(
-                        instruction.Destinations[0].Value,
-                        $"sharpemu_lds[{LdsIndex(address, EffectiveDsPairOffsetBytes(control.Offset0, st64))}]");
-                    StoreVector(
-                        instruction.Destinations[1].Value,
-                        $"sharpemu_lds[{LdsIndex(address, EffectiveDsPairOffsetBytes(control.Offset1, st64))}]");
+                    for (var word = 0; word < 2; word++)
+                    {
+                        var offset = EffectiveDsPairOffsetBytes(word == 0 ? control.Offset0 : control.Offset1, st64);
+                        StoreVector(
+                            instruction.Destinations[word].Value,
+                            LdsOrZero(LdsInRange(address, offset), $"sharpemu_lds[{LdsIndex(address, offset)}]"));
+                    }
+
                     return true;
                 }
                 case "DsMskorB32":
@@ -4071,7 +4103,9 @@ public static partial class Gen5MslTranslator
                     var high = Temp("uint", RawSource(instruction, 2));
                     var originalLow = Temp("uint", "0u");
                     var originalHigh = Temp("uint", "0u");
+                    var inRange = LdsInRange(address, control.SingleOffsetBytes, 2);
                     BeginExecGuard();
+                    BeginLdsGuard(inRange);
                     void Exchange()
                     {
                         Line($"{originalLow} = {EmitDataShareAtomicWord("Condxchg", lowIndex, low, "0u")};");
@@ -4087,6 +4121,7 @@ public static partial class Gen5MslTranslator
                         Exchange();
                     }
 
+                    EndLdsGuard(inRange);
                     Line($"v[{instruction.Destinations[0].Value}] = {originalLow};");
                     Line($"v[{instruction.Destinations[1].Value}] = {originalHigh};");
                     EndExecGuard();
@@ -4131,7 +4166,9 @@ public static partial class Gen5MslTranslator
             var data = RawSource(instruction, 1);
             var value = Temp("uint", sourceShift == 0 ? $"{data} & 0x{mask:X}u" : $"({data} >> {sourceShift}u) & 0x{mask:X}u");
             var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
+            var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bytes, _ldsGuestDwords);
             BeginExecGuard();
+            BeginLdsGuard(inRange);
             EmitLdsMaskedWrite(LdsIndex(byteAddress, 0), $"{value} << {shift}", $"0x{mask:X}u << {shift}");
             if (bytes == 2)
             {
@@ -4142,6 +4179,7 @@ public static partial class Gen5MslTranslator
                     $"{spills} ? 0xFFu : 0u");
             }
 
+            EndLdsGuard(inRange);
             EndExecGuard();
             return true;
         }
@@ -4196,12 +4234,13 @@ public static partial class Gen5MslTranslator
             var address = Temp("uint", RawSource(instruction, 0));
             var byteAddress = Temp("uint", $"{address} + {control.SingleOffsetBytes}u");
             var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
-            var low = Temp("uint", $"sharpemu_lds[{LdsIndex(byteAddress, 0)}]");
+            var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bits / 8, _ldsGuestDwords);
+            var low = Temp("uint", LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(byteAddress, 0)}]"));
             var raw = bits == 8
                 ? Temp("uint", $"({low} >> {shift}) & 0xFFu")
                 : Temp(
                     "uint",
-                    $"(uint)(((ulong){low} | ((ulong)sharpemu_lds[{LdsIndex(byteAddress, sizeof(uint))}] << 32)) >> {shift}) & 0xFFFFu");
+                    $"(uint)(((ulong){low} | ((ulong){LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(byteAddress, sizeof(uint))}]")} << 32)) >> {shift}) & 0xFFFFu");
             var extended = signExtend
                 ? Temp("uint", $"(uint)extract_bits(as_type<int>({raw}), 0u, {bits}u)")
                 : raw;
@@ -4270,15 +4309,16 @@ public static partial class Gen5MslTranslator
 
             var address = Temp("uint", RawSource(instruction, 0));
             var index = Temp("uint", LdsIndex(address, control.SingleOffsetBytes));
+            var inRange = LdsInRange(address, control.SingleOffsetBytes);
             var first = Temp("uint", RawSource(instruction, 1));
             var second = takesThreeSources ? Temp("uint", RawSource(instruction, 2)) : "0u";
             if (IsWave64 && HasSharedLds && instruction.Destinations.Count > 0)
             {
-                return EmitDataShareAtomicInLaneOrder(instruction, name, index, first, second);
+                return EmitDataShareAtomicInLaneOrder(instruction, name, inRange, index, first, second);
             }
 
             BeginExecGuard();
-            var original = EmitLockedDataShareAtomicWord(name, index, first, second);
+            var original = EmitBoundedDataShareAtomicWord(name, inRange, index, first, second);
             if (instruction.Destinations.Count > 0)
             {
                 Line($"v[{instruction.Destinations[0].Value}] = {original};");
@@ -4298,7 +4338,7 @@ public static partial class Gen5MslTranslator
         /// they meet again before the wave's next access. The meetings are at statement level,
         /// which every lane of a bridged wave reaches.</summary>
         private bool EmitDataShareAtomicInLaneOrder(
-            Gen5ShaderInstruction instruction, string name, string index, string first, string second)
+            Gen5ShaderInstruction instruction, string name, string? inRange, string index, string first, string second)
         {
             var original = Temp("uint", "0u");
             foreach (var half in new[] { "sharpemu_lane < 32u", "sharpemu_lane >= 32u" })
@@ -4307,7 +4347,7 @@ public static partial class Gen5MslTranslator
                 Line("{");
                 _indent++;
                 BeginExecGuard();
-                Line($"{original} = {EmitLockedDataShareAtomicWord(name, index, first, second)};");
+                Line($"{original} = {EmitBoundedDataShareAtomicWord(name, inRange, index, first, second)};");
                 EndExecGuard();
                 _indent--;
                 Line("}");
@@ -4458,9 +4498,11 @@ public static partial class Gen5MslTranslator
             var secondIndex = Temp("uint", LdsIndex(address, EffectiveDsPairOffsetBytes(control.Offset1, st64)));
             var first = Temp("uint", RawSource(instruction, 1));
             var second = Temp("uint", RawSource(instruction, 2));
+            var firstInRange = LdsInRange(address, EffectiveDsPairOffsetBytes(control.Offset0, st64));
+            var secondInRange = LdsInRange(address, EffectiveDsPairOffsetBytes(control.Offset1, st64));
             BeginExecGuard();
-            var firstOriginal = EmitLockedDataShareAtomicWord("Swap", firstIndex, first, "0u");
-            var secondOriginal = EmitLockedDataShareAtomicWord("Swap", secondIndex, second, "0u");
+            var firstOriginal = EmitBoundedDataShareAtomicWord("Swap", firstInRange, firstIndex, first, "0u");
+            var secondOriginal = EmitBoundedDataShareAtomicWord("Swap", secondInRange, secondIndex, second, "0u");
             Line($"v[{instruction.Destinations[0].Value}] = {firstOriginal};");
             Line($"v[{instruction.Destinations[1].Value}] = {secondOriginal};");
             EndExecGuard();
@@ -4516,7 +4558,9 @@ public static partial class Gen5MslTranslator
                 var highIndex = Temp("uint", LdsIndex(address, control.SingleOffsetBytes + sizeof(uint)));
                 var low = Temp("uint", $"(uint){data0}");
                 var high = Temp("uint", $"(uint)({data0} >> 32)");
+                var inRange = LdsInRange(address, control.SingleOffsetBytes, 2);
                 BeginExecGuard();
+                BeginLdsGuard(inRange);
                 switch (operation)
                 {
                     case "Add":
@@ -4539,6 +4583,7 @@ public static partial class Gen5MslTranslator
                         break;
                 }
 
+                EndLdsGuard(inRange);
                 EndExecGuard();
                 return true;
             }
@@ -4555,7 +4600,9 @@ public static partial class Gen5MslTranslator
             {
                 var lowIndex = Temp("uint", LdsIndex(address, offset));
                 var highIndex = Temp("uint", LdsIndex(address, offset + sizeof(uint)));
+                var inRange = LdsInRange(address, offset, 2);
                 var observed = Temp("ulong", "0ul");
+                BeginLdsGuard(inRange);
                 void ReadModifyWrite()
                 {
                     var next = Temp("ulong", DataShareQwordResult(operation, observed, value, data1));
@@ -4585,6 +4632,7 @@ public static partial class Gen5MslTranslator
                     ReadModifyWrite();
                 }
 
+                EndLdsGuard(inRange);
                 originals.Add(observed);
             }
 

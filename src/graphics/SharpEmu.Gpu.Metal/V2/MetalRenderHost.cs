@@ -3800,7 +3800,7 @@ internal sealed partial class MetalRenderHost :
         {
             // The compile threads still end (bounded) before the host gives up on releasing.
             _ = DisposePipelines(keep: true);
-            kept.Add("label barrier events, occlusion, label scatter, thread dispatch, fill words, write fences, host movie, " +
+            kept.Add("label barrier events, occlusion, label scatter, thread dispatch, LDS slots, fill words, write fences, host movie, " +
                 "bindless heap and images, pipelines, image cache, guest memory mappings, staged ranges, transfer, shared event");
             KeptOnDispose = kept;
             ReportKept(left, kept);
@@ -3829,6 +3829,8 @@ internal sealed partial class MetalRenderHost :
         DisposeNativeOcclusion();
         DisposeLabelScatter();
         DisposeThreadDispatch();
+        DisposeLdsSpill();
+        DisposeIndirectGuard();
         DisposeFillWords();
         DisposeOcclusionAudit();
         DisposeWriteFences();

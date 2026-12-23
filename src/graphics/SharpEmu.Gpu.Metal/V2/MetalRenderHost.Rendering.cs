@@ -1641,6 +1641,12 @@ internal sealed partial class MetalRenderHost
     private void EnsureComputePipelineState(nint encoder, MetalPipelineEntry entry)
     {
         UsePipelineState(entry);
+        if (_boundComputePipeline == 0)
+        {
+            // A new encoder, or host work in this one: nothing later joins a guard recorded before it.
+            _dispatchGroup++;
+        }
+
         var state = _pendingComputeState != 0 && ReferenceEquals(entry, _pendingComputePipeline)
             ? _pendingComputeState
             : entry.State;
@@ -2190,11 +2196,12 @@ internal sealed partial class MetalRenderHost
         var started = DrawTimingStart();
         // The guest's argument layout is (vertexCount, instanceCount, firstVertex,
         // firstInstance), which is exactly MTLDrawPrimitivesIndirectArguments.
+        EncodeDrawGuard(arguments, indexed: false);
         ApplyGraphicsState();
         var entry = _boundGraphicsPipeline!;
         if (entry.Mesh is { } mesh)
         {
-            DrawMeshIndirect(entry, mesh, arguments, indexed: false);
+            DrawMeshIndirect(entry, mesh, UnguardedRecord(arguments), indexed: false);
             CountDraw(started);
             ProfileWork(entry, "draw-mesh-indirect", "indirect");
             return;
@@ -2202,7 +2209,7 @@ internal sealed partial class MetalRenderHost
 
         if (entry.RectangleStates is not null)
         {
-            DrawRectanglesIndirect(entry, arguments);
+            DrawRectanglesIndirect(entry, UnguardedRecord(arguments));
             CountDraw(started);
             ProfileWork(entry, "draw-rectangles-indirect", "indirect");
             return;
@@ -2321,11 +2328,12 @@ internal sealed partial class MetalRenderHost
 
         // The guest's argument layout is (indexCount, instanceCount, firstIndex,
         // vertexOffset, firstInstance), which is exactly MTLDrawIndexedPrimitivesIndirectArguments.
+        EncodeDrawGuard(arguments, indexed: true);
         ApplyGraphicsState();
         var entry = _boundGraphicsPipeline!;
         if (entry.Mesh is { } mesh)
         {
-            DrawMeshIndirect(entry, mesh, arguments, indexed: true);
+            DrawMeshIndirect(entry, mesh, UnguardedRecord(arguments), indexed: true);
             CountDraw(started);
             ProfileWork(entry, "draw-indexed-mesh-indirect", "indirect");
             return;
@@ -2389,7 +2397,10 @@ internal sealed partial class MetalRenderHost
 
     private readonly HashSet<ulong> _clampAnnounced = [];
 
-    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ)
+    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) => DispatchGroups(groupsX, groupsY, groupsZ, default);
+
+    // groupBase: the first group's ID, for a chunk of a spilled-LDS dispatch (MetalRenderHost.LdsSpill.cs).
+    private void DispatchGroups(uint groupsX, uint groupsY, uint groupsZ, (uint X, uint Y, uint Z) groupBase)
     {
         using var overlapOp = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Op(dispatch: true);
         var started = DrawTimingStart();
@@ -2409,6 +2420,7 @@ internal sealed partial class MetalRenderHost
             MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} groups={groupsX}x{groupsY}x{groupsZ}");
         }
 
+        var recorded = BindSpillChunk(encoder, entry, groupsX, groupsY, groupsZ, groupBase);
         if (entry.PersistentThreads && PersistentThreadGroups != 0 && groupsY <= 1 && groupsZ <= 1 &&
             groupsX > PersistentThreadGroups)
         {
@@ -2440,8 +2452,11 @@ internal sealed partial class MetalRenderHost
             entry,
             "dispatch",
             WorkShape.Groups(groupsX, groupsY, groupsZ, entry.ThreadsPerThreadgroup));
-        TraceDispatchGds();
-        CommitAfterWrittenGuestViews();
+        if (recorded)
+        {
+            TraceDispatchGds();
+            CommitAfterWrittenGuestViews();
+        }
     }
 
     // SHARPEMU_METAL_V2_TRACE_INDIRECT_DISPATCH=<hash>[,<hash>...]: the group counts those programs'
@@ -2501,25 +2516,23 @@ internal sealed partial class MetalRenderHost
     // command processor kept for it (FetchedDispatchArguments).
     private ulong _indirectDispatchArguments;
     private FetchedDispatchArguments? _indirectDispatchFetched;
+    private readonly int[] _indirectDispatchAxes = new int[3];
 
-    // The counts of an indirect dispatch as DispatchIndirect takes them. The recorder asks before it commits the bindings;
-    // the ordering against earlier writers belongs to the dispatch itself and is done there. Metal's programs keep the
-    // thread axis order for their groups (RunsYOnlyGroupsOnX is false), so the guest's counts are on the physical axes.
+    // Names the counts DispatchIndirect takes. The recorder asks before it commits the bindings; the guard's kernel goes
+    // where the dispatch goes and is ordered against earlier writers there (EncodeDispatchGuard).
     public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical)
     {
-        for (var axis = 0; axis < physicalAxisOfLogical.Length; axis++)
-        {
-            if (physicalAxisOfLogical[axis] != axis)
-            {
-                throw Fatal($"An indirect dispatch asks for the group axes in another order: arguments=0x{argumentsAddress:X16}.");
-            }
-        }
-
+        physicalAxisOfLogical[..3].CopyTo(_indirectDispatchAxes);
         if (arguments is not null)
         {
-            _indirectDispatchFetched = arguments as FetchedDispatchArguments ??
+            var fetched = arguments as FetchedDispatchArguments ??
                 throw Fatal($"The Metal host was handed indirect dispatch arguments it did not prepare: {arguments.GetType().Name}.");
+            var limits = MaxComputeWorkGroupCount;
+            Span<uint> groups = stackalloc uint[3];
+            IndirectArgumentGuard.GuardDispatchRecord(
+                [fetched.X, fetched.Y, fetched.Z], groups, _indirectDispatchAxes, [limits.X, limits.Y, limits.Z]);
+            _indirectDispatchFetched = new FetchedDispatchArguments(groups[0], groups[1], groups[2]);
             _indirectDispatchArguments = 0;
             return NullBuffer;
         }
@@ -2571,18 +2584,20 @@ internal sealed partial class MetalRenderHost
             MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} groups=indirect");
         }
 
+        RefuseSpilledIndirectDispatch(entry);
+        var groups = EncodeDispatchGuard(encoder, in range, _indirectDispatchAxes);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);
         MetalV2Native.SendDispatchIndirect(
             encoder,
             SelDispatchIndirect,
-            range.Buffer,
-            (nuint)range.Offset,
+            groups.Buffer,
+            (nuint)groups.Offset,
             entry.ThreadsPerThreadgroup);
         if (PassProfileEnabled)
         {
-            PassProfileNoteIndirectGroups(encoder, range.Buffer, range.Offset);
+            PassProfileNoteIndirectGroups(encoder, groups.Buffer, groups.Offset);
         }
 
         CountDraw(started);
@@ -3020,6 +3035,11 @@ internal sealed partial class MetalRenderHost
 
     private void OrderGuestDispatch(nint encoder)
     {
+        if (!_computeEncoderConcurrent || !_nextDispatchMayOverlap)
+        {
+            _dispatchGroup++;
+        }
+
         if (!_computeEncoderConcurrent)
         {
             _nextDispatchMayOverlap = false;

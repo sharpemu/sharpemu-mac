@@ -76,6 +76,10 @@ public sealed class Gen5MslArgumentLayout
     public const string CallRecordWordsName = "call_record_words";
     public const string CallMarksName = "call_marks";
     public const string CallFaultsName = "call_faults";
+    public const string LdsSpillName = "lds_spill";
+    /// <summary>The compute buffer slot of a spilled-LDS program's group base: three words the host sets per dispatch
+    /// (a chunk's base, LocalDataShareSpill.Chunk). Slots 2 and 3 are a hull launch's.</summary>
+    public const int GroupBaseBufferIndex = 4;
     /// <summary>The words of the call fault report: a claim word (2 once a wave has reported), then the caller's hash
     /// (low, high), the call's pc, the target (low, high), the stage and 1 — the record SPIR-V keeps at the end of its fault
     /// buffer.</summary>
@@ -165,6 +169,10 @@ public sealed class Gen5MslArgumentLayout
                 case DescriptorBindingKind.CallMarks:
                     // The call marks bitset (CallMarks.Bytes) a call to a callee the program lacks sets.
                     Add(binding.Kind, MslArgumentFieldKind.Pointer, CallMarksName, 1, ResourceBytes);
+                    break;
+                case DescriptorBindingKind.LocalDataShareSpill:
+                    // The slots of a compute program whose LDS does not fit threadgroup memory (LocalDataShareSpill).
+                    Add(binding.Kind, MslArgumentFieldKind.Pointer, LdsSpillName, 1, ResourceBytes);
                     break;
                 case DescriptorBindingKind.ImageAtomicLocks:
                     // No field: an R8_UINT image atomic locks a slot of the pair-lock table every program has

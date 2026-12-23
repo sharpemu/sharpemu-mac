@@ -3,9 +3,10 @@
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
-internal readonly record struct DrawIndexedClampResult(uint IndexCount, uint InstanceCount, uint FirstIndex, bool InstanceCapped);
+public readonly record struct DrawIndexedClampResult(uint IndexCount, uint InstanceCount, uint FirstIndex, bool InstanceCapped);
 
-internal static class IndirectArgumentGuard
+// Public for the Metal host, whose guard kernels clamp to the same limits (no InternalsVisibleTo reaches it).
+public static class IndirectArgumentGuard
 {
     public const uint MaxInstanceCount = 1u << 20;
     public const uint MaxAutoVertexCount = 1u << 25;

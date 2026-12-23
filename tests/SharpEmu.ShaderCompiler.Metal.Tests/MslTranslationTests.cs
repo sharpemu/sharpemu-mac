@@ -243,7 +243,6 @@ public sealed class MslTranslationTests
     [InlineData(256u, 256u)]
     [InlineData(1024u, 1024u)]
     [InlineData(8192u, 8192u)]
-    [InlineData(99999u, 8192u)]  // more than the hardware has: clamp to the ceiling
     public void ComputeThreadgroupMemoryFollowsTheDispatchAllocation(uint declared, uint expected)
     {
         var shader = Gen5ComputeFixtures.CompileRequestOrThrow(
@@ -255,6 +254,17 @@ public sealed class MslTranslationTests
             shader.Source,
             StringComparison.Ordinal);
         Assert.Contains($"& {expected - 1}u", shader.Source, StringComparison.Ordinal);
+    }
+
+    /// <summary>A program with more LDS than Metal gives a threadgroup keeps it in a slot buffer. Without the binding it
+    /// does not compile, rather than wrap its addresses into 32 KB.</summary>
+    [Fact]
+    public void AComputeProgramOverTheThreadgroupLimitNeedsItsSlotBuffer()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => Gen5ComputeFixtures.CompileRequestOrThrow(
+            Gen5ComputeFixtures.Lds,
+            localDataShareDwords: 8193));
+        Assert.Contains("binds no LDS slot buffer", error.Message, StringComparison.Ordinal);
     }
 
     /// <summary>The wave64 ballot bridge only has to share the LDS allocation when the
