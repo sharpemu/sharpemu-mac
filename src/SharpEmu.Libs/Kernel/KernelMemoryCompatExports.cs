@@ -4300,8 +4300,10 @@ public static partial class KernelMemoryCompatExports
             MappedRegion[] regions;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapRangeLookup))
                 regions = GetMappingSlices(address, length);
+            // FreeBSD's munmap returns 0 for pages nothing maps. Releasing direct memory drops its mappings, so an unmap
+            // after it finds none.
             if (regions.Length == 0)
-                return MemoryAccessDenied;
+                return 0;
             var space = ResolveBackingSpace(ctx);
             if (space is null && regions.Any(region => region.IsBacked || region.IsReserved))
                 return MemoryAccessDenied;

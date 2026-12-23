@@ -1146,6 +1146,28 @@ public sealed class KernelBackedMemoryTests
     }
 
     [Fact]
+    public void UnmappingWhatAReleaseAlreadyUnmappedSucceeds()
+    {
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0x8000);
+        var address = test.Map(0, 0x8000);
+        Assert.Equal(0, test.Release(0, 0x8000));
+        Assert.Equal(0, test.Unmap(address, 0x8000));
+    }
+
+    [Fact]
+    public void AnUnmapOverAHoleRemovesTheMappingsOnBothSides()
+    {
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0xC000);
+        var address = test.Map(0, 0xC000);
+        Assert.Equal(0, test.Unmap(address + 0x4000, 0x4000));
+        Assert.Equal(0, test.Unmap(address, 0xC000));
+        Assert.False(test.Memory.IsBackedView(address));
+        Assert.False(test.Memory.IsBackedView(address + 0x8000));
+    }
+
+    [Fact]
     public void ReleaseCanCrossContiguousPhysicalAllocations()
     {
         using var test = new BackedKernelMemory();
