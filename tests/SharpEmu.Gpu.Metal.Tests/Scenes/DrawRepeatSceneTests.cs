@@ -94,6 +94,26 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
             pm4.IndexType(0);
         }
 
+        // The runs over a depth target too: the colour draws of Registers, and depth-only draws with the same mesh.
+        public void Depth(ulong address, CompareFunc function, bool write)
+        {
+            _state.DepthTarget(address, Width, Width, zFormat: 3).DepthControl(test: true, write, function);
+        }
+
+        public void DepthOnlyRegisters(ScenePm4 pm4, ulong address)
+        {
+            var state = new SceneState(Width, Width).DepthTarget(address, Width, Width, zFormat: 3)
+                .DepthControl(test: true, write: true, CompareFunc.Always);
+            state.Context[Cx.CbTargetMask] = 0;
+            state.Context[Cx.CbShaderMask] = 0;
+            state.Context[Cx.SpiShaderColFormat] = 0;
+            state.VertexShader(_vertex, _mesh);
+            state.PixelShader(0);
+            state.Emit(pm4);
+            pm4.NumInstances(1);
+            pm4.IndexType(0);
+        }
+
         // Green stripes whose fragments also store a word to guest memory.
         public void StoringRegisters(ScenePm4 pm4, ulong output)
         {

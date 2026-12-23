@@ -31,6 +31,7 @@ internal sealed partial class MetalRenderHost
     private void InitializeLive()
     {
         LiveSwitches.EncoderBarrier.Subscribe(this, static (host, value) => host.EncoderOrdering = (EncoderOrderingMode)value);
+        LiveSwitches.CommitWhenGpuDry.Subscribe(this, static (host, value) => host.CommitWhenGpuDry = value != 0);
         if (LiveAb.Enabled)
         {
             var self = new WeakReference<MetalRenderHost>(this);
