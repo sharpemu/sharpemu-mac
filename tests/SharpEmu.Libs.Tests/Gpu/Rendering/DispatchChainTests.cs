@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -22,11 +24,18 @@ public sealed class DispatchChainTests : IDisposable
     private readonly RenderExecutor _executor;
     private readonly FatalScope _fatal = new();
     private readonly bool _sameProgramWrites = DispatchChain.SameProgramWrites;
+    private readonly int _buffersApart = LiveSwitches.OverlapBuffersApart.Value;
 
-    public DispatchChainTests() => _executor = new RenderExecutor(_host, _pipelines);
+    // The finer overlap rules below are those of SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART=0.
+    public DispatchChainTests()
+    {
+        _executor = new RenderExecutor(_host, _pipelines);
+        LiveSwitches.OverlapBuffersApart.SetNow(0);
+    }
 
     public void Dispose()
     {
+        LiveSwitches.OverlapBuffersApart.SetNow(_buffersApart);
         DispatchChain.SameProgramWrites = _sameProgramWrites;
         _fatal.Dispose();
     }
@@ -344,6 +353,83 @@ public sealed class DispatchChainTests : IDisposable
         {
             DispatchChain.OverlapHazardsChecked = saved;
         }
+    }
+
+    // What the guest left unordered (no wait or cache event) stays unordered when the shaders reach the shared bytes
+    // through buffer descriptors, whichever side reads or writes. It can be switched while the game runs.
+    [Fact]
+    public void MarkedDispatchesSharingBytesThroughDescriptorsStayBesideEachOtherUnlessSwitchedOff()
+    {
+        void round(ulong first)
+        {
+            DispatchMarked(first, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+            DispatchMarked(first + 1, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
+            DispatchMarked(first + 2, [Written], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
+            DispatchMarked(first + 3, [AtomicAndPlain], [BufferDescriptor(BufferA, 4, 16)]);
+            // No mark: the stream passed a wait or a cache event, and everything before it is ordered.
+            Dispatch(first + 4, [Read], [BufferDescriptor(BufferB, 4, 4)]);
+        }
+
+        LiveSwitches.OverlapBuffersApart.SetNow(1);
+        round(1);
+        LiveSwitches.OverlapBuffersApart.SetNow(0);
+        round(6);
+
+        Assert.Equal([true, true, true, true, false, true, false, false, false, false], _host.DispatchOverlaps);
+    }
+
+    // What the emulator itself has to order: an access by address (565323eee: the reader took the bytes from before the
+    // copy its pointer names), in either direction and also behind a dispatch that shared its buffer without an order.
+    [Theory]
+    [InlineData("pointer-read-after-write")]
+    [InlineData("write-after-pointer-read")]
+    [InlineData("read-after-pointer-write")]
+    [InlineData("pointer-write-after-read")]
+    public void AMarkedDispatchThatMeetsAnAccessByAddressIsOrdered(string kind)
+    {
+        LiveSwitches.OverlapBuffersApart.SetNow(1);
+        var shared = new[] { BufferDescriptor(BufferA, 4, 16) };
+        if (kind == "pointer-read-after-write") DispatchMarked(1, [Written], shared);
+        else if (kind == "pointer-write-after-read") DispatchMarked(1, [Read], shared);
+        else DispatchPointer(1, BufferA + 0x10, written: kind == "read-after-pointer-write");
+        // One that shares nothing by address between them does not end the group.
+        DispatchMarked(2, [Written], [BufferDescriptor(BufferB, 4, 16)]);
+        DispatchMarked(3, [Read], [BufferDescriptor(BufferB, 4, 16)]);
+        if (kind == "write-after-pointer-read") DispatchMarked(4, [Written], shared);
+        else if (kind == "read-after-pointer-write") DispatchMarked(4, [Read], shared);
+        else DispatchPointer(4, BufferA + 0x10, written: kind == "pointer-write-after-read");
+
+        Assert.Equal([true, true, true, false], _host.DispatchOverlaps);
+    }
+
+    // The arguments an indirect dispatch reads are the host's to order, on both sides.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AMarkedDispatchThatMeetsIndirectArgumentsIsOrdered(bool argumentsFirst)
+    {
+        LiveSwitches.OverlapBuffersApart.SetNow(1);
+        void indirect(ulong submitId)
+        {
+            _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [Read]), buffers: [BufferDescriptor(BufferB, 4, 4)]));
+            _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit, indirectArgumentsAddress: BufferA);
+        }
+
+        if (argumentsFirst) indirect(1);
+        DispatchMarked(2, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        if (!argumentsFirst) indirect(3);
+
+        Assert.Equal([true, false], _host.DispatchOverlaps);
+    }
+
+    private void DispatchPointer(ulong submitId, ulong address, bool written)
+    {
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x0BAD_C0DE, UsesDeviceAddresses = true };
+        _pipelines.Compute = ComputeProgram(new ShaderStageResources(program, new ResourceSnapshot
+        {
+            DeviceAddressRanges = [new DeviceAddressRange(1, address, 16, Planned: true, Written: written)],
+        }));
+        _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit);
     }
 
     [Fact]

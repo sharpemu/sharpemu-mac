@@ -274,6 +274,9 @@ public static class LiveSwitches
     // The background shader precompile's planned units wait while the frame has no room for them (MetalStaticPrecompile).
     public static readonly LiveSwitch PrecompileYield = Add(Flag("SHARPEMU_SHADER_PRECOMPILE_YIELD"));
 
+    // Dispatches with no wait between them share a buffer without an order (DispatchChain.KeepsOverlap).
+    public static readonly LiveSwitch OverlapBuffersApart = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART"));
+
     // Whether a mesh draw whose counts the GPU writes may run cached meshlets (MetalRenderHost.IndirectMeshlets.cs).
     public static readonly LiveSwitch IndirectMeshlets = Add(Flag("SHARPEMU_METAL_V2_INDIRECT_MESHLETS"));
 
