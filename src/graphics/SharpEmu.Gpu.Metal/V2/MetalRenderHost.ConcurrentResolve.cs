@@ -491,65 +491,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         // any owned answer of a resolution whose ownership tests did not share one scoped serial.
         public bool OwnedLapsesUnseen;
 
-        // The 256-byte lines read under each clean page answer, bit k for line k of the page (TakeWriteLogLines): the
-        // write log is tested against these lines instead of the whole page. Every read a clean page answers passes
-        // IsOwnedRecorded with its range (or notes it here itself), which marks it.
-        public readonly List<(ulong Page, ushort Lines)> PageReads = new();
-
-        public void NoteRead(ulong address, ulong size)
-        {
-            if (size == 0)
-            {
-                return;
-            }
-
-            var page = address & ~(ConcurrentPageBytes - 1);
-            var last = address + size - 1;
-            if ((last & ~(ConcurrentPageBytes - 1)) != page)
-            {
-                // Not within one page: every page it touches whole (never asked so; kept conservative).
-                for (var at = page; at <= last && at >= page; at += ConcurrentPageBytes)
-                {
-                    MarkLines(at, ushort.MaxValue);
-                }
-
-                return;
-            }
-
-            var first = (int)((address - page) / ConcurrentWordLineBytes);
-            var end = (int)((last - page) / ConcurrentWordLineBytes);
-            MarkLines(page, (ushort)(((1 << (end - first + 1)) - 1) << first));
-        }
-
-        private void MarkLines(ulong page, ushort lines)
-        {
-            for (var index = PageReads.Count - 1; index >= 0; index--)
-            {
-                if (PageReads[index].Page == page)
-                {
-                    PageReads[index] = (page, (ushort)(PageReads[index].Lines | lines));
-                    return;
-                }
-            }
-
-            PageReads.Add((page, lines));
-        }
-
-        // The lines read in the page, or null when nothing was noted for it (then the whole page counts as read).
-        public ushort? ReadLines(ulong page)
-        {
-            for (var index = PageReads.Count - 1; index >= 0; index--)
-            {
-                if (PageReads[index].Page == page)
-                {
-                    return PageReads[index].Lines;
-                }
-            }
-
-            return null;
-        }
-
-        // The take was decided by TakeOwnedShortcut or TakeWriteLogLines (their verify: the prefetch resolves it again).
+        // The take was decided by TakeOwnedShortcut (its verify: the prefetch resolves it again).
         public bool TakenByShortcut;
 
         // A verify on the resolving thread found a GPU write logged since the resolution began over what it read and
@@ -563,7 +505,6 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             CopiedThrough.Clear();
             ReliesOnOwned = false;
             OwnedLapsesUnseen = false;
-            PageReads.Clear();
             TakenByShortcut = false;
             Superseded = false;
             Versions = versions;
@@ -822,7 +763,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     {
         var assumptions = (ConcurrentAssumptions)assumptionsObject;
         if (assumptions.Superseded ||
-            (assumptions.WriteLogVersion != _gpuWrites.WriteLogVersion && LoggedWriteCoversRead(assumptions, count)))
+            (assumptions.WriteLogVersion != _gpuWrites.WriteLogVersion && LoggedWriteCoversRead(assumptions)))
         {
             CountTake(ref _writeLogRefusals, count);
             return false;
@@ -909,14 +850,8 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
     internal static OwnedShortcutMode TakeOwnedShortcut => (OwnedShortcutMode)LiveSwitches.TakeOwnedShortcut.Value;
 
-    // SHARPEMU_TAKE_WRITE_LOG_LINES=0 tests the GPU write log against a clean page answer's whole page, as before; on, against
-    // the 256-byte lines of it the resolution read (ConcurrentAssumptions.PageReads); =verify also has the prefetch resolve
-    // every take the lines decided again and compare.
-    internal static OwnedShortcutMode TakeWriteLogLines => (OwnedShortcutMode)LiveSwitches.TakeWriteLogLines.Value;
-
     private long _takeRecheckOwnedEqual;
     private long _takeOwnedShortcutVerifyFailed;
-    private long _writeLogLinesExcused;
 
     // The first answer the re-test gives otherwise, for the verify's message.
     private string FirstDifferingAnswer(ConcurrentAssumptions assumptions)
@@ -933,10 +868,9 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         return "none(raced)";
     }
 
-    // Prefetch verify (IConcurrentResolveHost.TakeVerifies): a take a shortcut above decided, under its =verify.
+    // Prefetch verify (IConcurrentResolveHost.TakeVerifies): a take the shortcut above decided, under its =verify.
     bool IConcurrentResolveHost.TakeVerifies(object assumptions) =>
-        assumptions is ConcurrentAssumptions { TakenByShortcut: true } &&
-        (TakeOwnedShortcut == OwnedShortcutMode.Verify || TakeWriteLogLines == OwnedShortcutMode.Verify);
+        TakeOwnedShortcut == OwnedShortcutMode.Verify && assumptions is ConcurrentAssumptions { TakenByShortcut: true };
 
     // SHARPEMU_TAKE_WRITE_LOG_RECHECK=0 re-tests every answer of a take whenever any ownership version moved; =verify
     // re-tests the takes the write log accepts too and counts those the re-test would refuse (take_recheck verify_differed).
@@ -980,7 +914,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             System.FormattableString.Invariant(
             $"owned={Interlocked.Exchange(ref _takeRecheckOwned, 0)},owned_equal={Interlocked.Exchange(ref _takeRecheckOwnedEqual, 0)},verify_differed={Interlocked.Exchange(ref _takeRecheckVerifyDiffered, 0)},moved=[{moved}],") +
             System.FormattableString.Invariant(
-            $"write_log_lines_excused={Interlocked.Exchange(ref _writeLogLinesExcused, 0)},owned_verify_failed={Interlocked.Read(ref _takeOwnedShortcutVerifyFailed)})");
+            $"owned_verify_failed={Interlocked.Read(ref _takeOwnedShortcutVerifyFailed)})");
     }
 
     // Re-tests every answer of a resolution against ownership now.
@@ -1117,23 +1051,12 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
     // On the worker, which logs: whether a GPU write logged since the resolution began covers a range it answered or read
     // through a copy.
-    private bool LoggedWriteCoversRead(ConcurrentAssumptions assumptions, bool count)
+    private bool LoggedWriteCoversRead(ConcurrentAssumptions assumptions)
     {
         foreach (var (_, address, size, owned) in assumptions.Answers)
         {
             if (_gpuWrites.LoggedWriteSince(assumptions.WriteLogVersion, address, size))
             {
-                // A clean page answer stands for the lines read in it (TakeWriteLogLines): a write elsewhere in the page
-                // left those bytes as they were read.
-                if (TakeWriteLogLines != OwnedShortcutMode.Off && !owned && size == ConcurrentPageBytes &&
-                    (address & (ConcurrentPageBytes - 1)) == 0 && assumptions.ReadLines(address) is { } lines &&
-                    !LoggedWriteCoversLines(assumptions.WriteLogVersion, address, lines))
-                {
-                    CountTake(ref _writeLogLinesExcused, count);
-                    assumptions.TakenByShortcut = true;
-                    continue;
-                }
-
                 return true;
             }
         }
@@ -1144,25 +1067,6 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             {
                 return true;
             }
-        }
-
-        return false;
-    }
-
-    // Whether a write logged since the version covers one of the page's read lines (each run of lines tested as one range).
-    private bool LoggedWriteCoversLines(ulong version, ulong page, ushort lines)
-    {
-        var bits = (uint)lines;
-        while (bits != 0)
-        {
-            var first = System.Numerics.BitOperations.TrailingZeroCount(bits);
-            var run = System.Numerics.BitOperations.TrailingZeroCount(~(bits >> first));
-            if (_gpuWrites.LoggedWriteSince(version, page + (ulong)(first * ConcurrentWordLineBytes), (ulong)(run * ConcurrentWordLineBytes)))
-            {
-                return true;
-            }
-
-            bits &= ~(((1u << run) - 1) << first);
         }
 
         return false;
@@ -1293,7 +1197,6 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         {
             if (assumptions.IsCleanPage(query, page))
             {
-                assumptions.NoteRead(address, size);
                 return false;
             }
 
@@ -1304,7 +1207,6 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                 {
                     assumptions.Record(query, page, ConcurrentPageBytes, false);
                     assumptions.NoteCleanPage(query, page);
-                    assumptions.NoteRead(address, size);
                     return false;
                 }
 
@@ -1313,7 +1215,6 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                 {
                     assumptions.Record(query, page, ConcurrentPageBytes, false);
                     assumptions.NoteCleanPage(query, page);
-                    assumptions.NoteRead(address, size);
                     if (CrossDrawCleanPages)
                     {
                         NoteCrossDrawClean(query, page, assumptions.Versions);
@@ -1380,14 +1281,6 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         if (owned && (_lastConcurrentOwner != AbandonCause.GpuWrite || t_ownerUndecided))
         {
             assumptions.OwnedLapsesUnseen = true;
-        }
-
-        // A clean answer of exactly one aligned page from here (the page was owned or tested owned, and the write
-        // retired before this test) reads as a page answer at the take (LoggedWriteCoversRead narrows those to the
-        // lines in PageReads), so its lines are noted like every other page answer's.
-        if (!owned)
-        {
-            assumptions.NoteRead(address, size);
         }
 
         assumptions.Record(query, address, size, owned);
