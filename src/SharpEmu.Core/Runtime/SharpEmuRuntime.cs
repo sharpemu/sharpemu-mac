@@ -53,6 +53,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
     private readonly string? _modsDirectory;
     private readonly bool _disableHomebrew;
     private readonly object _dynamicModuleGate = new();
+    private readonly HashSet<ulong> _boundDataSlots = [];
     private bool _disposed;
 
     public string? LastExecutionDiagnostics { get; private set; }
@@ -273,6 +274,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         var loadedModuleImages = LoadAdjacentSceModules(_executableRelativePath is null ? ebootPath : Path.Combine(app0Root, "eboot.bin"),
             image, activeImportStubs, activeRuntimeSymbols, useInstalledHomebrewLibc: requiresSharedLibc && NeedsPayloadLibc(image));
         ConfigurePayloadLibcModule(image, loadedModuleImages);
+        _boundDataSlots.Clear();
         RebindImportedDataSymbols(image, loadedModuleImages, activeRuntimeSymbols);
         KernelModuleRegistry.ConfigureModuleLoader(modulePath => LoadRequestedAppModule(
             modulePath,
@@ -1228,10 +1230,11 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         var rebound = 0;
         var unresolved = 0;
 
-        rebound += RebindImportedDataSymbols(mainImage, runtimeSymbols, ref unresolved);
+        rebound += RebindImportedDataSymbols(_virtualMemory, mainImage, runtimeSymbols, _boundDataSlots, ref unresolved);
         for (var i = 0; i < loadedModuleImages.Count; i++)
         {
-            rebound += RebindImportedDataSymbols(loadedModuleImages[i].Image, runtimeSymbols, ref unresolved);
+            rebound += RebindImportedDataSymbols(
+                _virtualMemory, loadedModuleImages[i].Image, runtimeSymbols, _boundDataSlots, ref unresolved);
         }
 
         if (rebound != 0 || unresolved != 0)
@@ -1241,9 +1244,16 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         }
     }
 
-    private int RebindImportedDataSymbols(
+    /// <summary>
+    /// Points the image's imported-data slots at their symbols. The linker relocates a slot once, when its module is
+    /// loaded: a slot in <paramref name="boundSlots"/> belongs to the game from then on, which may have stored a
+    /// pointer of its own there, so a module loaded later only binds what had no symbol until now.
+    /// </summary>
+    internal static int RebindImportedDataSymbols(
+        IVirtualMemory memory,
         SelfImage image,
         IReadOnlyDictionary<string, ulong> runtimeSymbols,
+        HashSet<ulong> boundSlots,
         ref int unresolved)
     {
         if (image.ImportedRelocations.Count == 0)
@@ -1260,7 +1270,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         for (var i = 0; i < image.ImportedRelocations.Count; i++)
         {
             var relocation = image.ImportedRelocations[i];
-            if (!relocation.IsData)
+            if (!relocation.IsData || boundSlots.Contains(relocation.TargetAddress))
             {
                 continue;
             }
@@ -1279,15 +1289,15 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             }
 
             var reboundValue = AddSigned(symbolAddress, relocation.Addend);
-            if (!TryWriteUInt64(_virtualMemory, relocation.TargetAddress, reboundValue))
+            if (!TryWriteUInt64(memory, relocation.TargetAddress, reboundValue))
             {
                 if (logRebind)
                 {
-                    var readable = _virtualMemory.TryRead(relocation.TargetAddress, relocationValueBytes);
+                    var readable = memory.TryRead(relocation.TargetAddress, relocationValueBytes);
                     var currentValue = readable ? BinaryPrimitives.ReadUInt64LittleEndian(relocationValueBytes) : 0;
                     Console.Error.WriteLine(
                         $"[RUNTIME] Imported data write-failed: nid={relocation.Nid} target=0x{relocation.TargetAddress:X16} value=0x{reboundValue:X16} readable={readable} current=0x{currentValue:X16}");
-                    foreach (var region in _virtualMemory.SnapshotRegions())
+                    foreach (var region in memory.SnapshotRegions())
                     {
                         if (relocation.TargetAddress >= region.VirtualAddress &&
                             relocation.TargetAddress - region.VirtualAddress < region.MemorySize)
@@ -1308,6 +1318,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
                     $"[RUNTIME] Imported data rebound: nid={relocation.Nid} target=0x{relocation.TargetAddress:X16} value=0x{reboundValue:X16}");
             }
 
+            boundSlots.Add(relocation.TargetAddress);
             rebound++;
         }
 

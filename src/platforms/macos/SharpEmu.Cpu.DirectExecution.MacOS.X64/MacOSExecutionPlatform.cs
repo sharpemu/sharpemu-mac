@@ -150,7 +150,7 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
 
     public void RemoveFaultHandling() => PosixFaultBridge.Remove();
 
-    public void RouteGuestFaultsOnCurrentThread() => MacOSGuestFaultRouting.RouteGuestAccessFaultsToSignals();
+    public void RouteGuestFaultsOnCurrentThread() => MacOSGuestFaultRouting.RouteGuestFaultsToSignals();
 
     public bool TryReadHostMemory(ulong address, byte* destination, int byteCount) =>
         MacOSHostMemoryProbe.TryRead(GuestAddressWindow.ToHost(address), destination, byteCount);

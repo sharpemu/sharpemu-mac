@@ -1,8 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE;
 using SharpEmu.HLE.FileSystem;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.Cpu;
 using SharpEmu.Logging;
 using HLEPkg = SharpEmu.HLE.FileSystem.Pkg;
 using Xunit;
@@ -46,6 +48,78 @@ public sealed class App0ArchiveTests : IDisposable
         }
 
         return bytes;
+    }
+
+    // An archive whose first block, all of damaged.bin, no longer decompresses; intact.bin is in the second.
+    private string MountDamagedArchive()
+    {
+        App0Archive.Unmount();
+        var archivePath = Path.Combine(_directory, "damaged.zar");
+        var archive = ZArchiveTestWriter.Build([("damaged.bin", Bytes(ZArchive.BlockSize, 5)), ("intact.bin", Bytes(3_000, 6))]);
+        archive.AsSpan(0, 16).Fill(0xFF);
+        File.WriteAllBytes(archivePath, archive);
+        var root = Path.Combine(_directory, "damaged-cache");
+        Directory.CreateDirectory(root);
+        App0Archive.Mount(ZArchive.Open(archivePath)!, root);
+        return root;
+    }
+
+    [Fact]
+    public void ADamagedBlockIsAnInputOutputErrorOfTheRead()
+    {
+        var root = MountDamagedArchive();
+        var buffer = new byte[256];
+        using (var damaged = App0Archive.OpenRead(Path.Combine(root, "damaged.bin"))!)
+        {
+            var exception = Assert.Throws<IOException>(() => damaged.Read(buffer));
+            Assert.IsType<InvalidDataException>(exception.InnerException);
+            Assert.Contains("damaged.bin", exception.Message);
+        }
+
+        using (var intact = App0Archive.OpenRead(Path.Combine(root, "intact.bin"))!)
+        {
+            Assert.Equal(buffer.Length, intact.Read(buffer));
+            Assert.Equal(Bytes(3_000, 6)[..buffer.Length], buffer);
+        }
+    }
+
+    // In a process of its own: an exception that leaves the asynchronous reader's thread ends the process.
+    [Fact]
+    public async Task AnAsynchronousReadOfADamagedBlockFailsWithEioAndTheProcessGoesOn()
+    {
+        if (Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable) != "1")
+        {
+            var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(
+                typeof(App0ArchiveTests), nameof(AnAsynchronousReadOfADamagedBlockFailsWithEioAndTheProcessGoesOn));
+            Assert.True(result.Completed && result.ExitCode == 0, result.Output);
+            return;
+        }
+
+        const ulong memoryBase = 0x10000, path = memoryBase + 0x40, request = memoryBase + 0x100, id = memoryBase + 0x200,
+            state = memoryBase + 0x300, completion = memoryBase + 0x400, data = memoryBase + 0x800;
+        const long eio = unchecked((int)0x80020005);
+        KernelMemoryCompatExports.RegisterGuestPathMount("/damaged", MountDamagedArchive());
+        var memory = new FakeCpuMemory(memoryBase, 0x4000);
+        var context = new CpuContext(memory, Generation.Gen5);
+        memory.WriteCString(path, "/damaged/damaged.bin");
+        context[CpuRegister.Rdi] = path;
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, KernelExports.KernelOpen(context));
+        var command = new byte[40];
+        BitConverter.TryWriteBytes(command.AsSpan(8), 256UL);
+        BitConverter.TryWriteBytes(command.AsSpan(16), data);
+        BitConverter.TryWriteBytes(command.AsSpan(24), completion);
+        BitConverter.TryWriteBytes(command.AsSpan(32), (int)context[CpuRegister.Rax]);
+        Assert.True(memory.TryWrite(request, command));
+        (context[CpuRegister.Rdi], context[CpuRegister.Rsi], context[CpuRegister.Rdx], context[CpuRegister.Rcx]) = (request, 1, 0, id);
+        Assert.Equal(0, KernelMemoryCompatExports.KernelAioSubmitReadCommands(context));
+
+        var identifier = new byte[4];
+        Assert.True(memory.TryRead(id, identifier));
+        (context[CpuRegister.Rdi], context[CpuRegister.Rsi], context[CpuRegister.Rdx]) = (BitConverter.ToUInt32(identifier), state, 0);
+        Assert.Equal(0, KernelMemoryCompatExports.KernelAioWaitRequest(context));
+        var value = new byte[8];
+        Assert.True(memory.TryRead(completion, value));
+        Assert.Equal(eio, BitConverter.ToInt64(value));
     }
 
     [Fact]

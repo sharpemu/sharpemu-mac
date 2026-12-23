@@ -26,7 +26,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 /// All four must leave the same registers, flags, vector registers, memory and stack behind.
 /// Plain arm64 `dotnet test` returns early: run these with the x64 SDK (docs/macos/testing.md).
 /// </summary>
-public sealed class BlockedWindowExecutionTests
+public sealed partial class BlockedWindowExecutionTests
 {
     private static bool IsSupportedHost =>
         RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsMacOS();

@@ -13,11 +13,18 @@ namespace SharpEmu.Cpu.DirectExecution.MacOS.X64;
 // handler resolves guest faults and chains every other one to the runtime's own signal handler,
 // the same path the runtime uses on Linux.
 //
+// Illegal instructions go the same way. For those the runtime builds a frame at RSP first and only
+// then lets the signal through: the frame starts with RIP at RSP-8, in the red zone, where a guest
+// leaf function keeps its locals, so each emulated instruction damaged them. The kernel's own
+// signal frame starts below the red zone. Divide errors stay with the runtime: managed code raises
+// them too, and only the Mach handler makes a DivideByZeroException of them.
+//
 // Moved verbatim out of SharpEmu.Core/Cpu/Native/DirectExecutionBackend.MachExceptions.cs by W10;
 // the only change is that the macOS checks are gone, because this assembly only loads on macOS.
 internal static unsafe class MacOSGuestFaultRouting
 {
-    private const uint ExceptionMaskBadAccess = 1u << 1;
+    // EXC_MASK_BAD_ACCESS and EXC_MASK_BAD_INSTRUCTION.
+    private const uint GuestFaultExceptions = 1u << 1 | 1u << 2;
     private const int ExceptionDefault = 1;
     private const int ThreadStateNone = 13;
 
@@ -29,16 +36,16 @@ internal static unsafe class MacOSGuestFaultRouting
     private static readonly uint MachTaskSelf =
         (uint)Marshal.ReadInt32(NativeLibrary.GetExport(NativeLibrary.Load("libSystem.dylib"), "mach_task_self_"));
 
-    internal static void RouteGuestAccessFaultsToSignals()
+    internal static void RouteGuestFaultsToSignals()
     {
         if (_guestFaultsUseSignals)
             return;
         _guestFaultsUseSignals = true;
         var thread = MachThreadSelf();
-        var result = ThreadSetExceptionPorts(thread, ExceptionMaskBadAccess, 0, ExceptionDefault, ThreadStateNone);
+        var result = ThreadSetExceptionPorts(thread, GuestFaultExceptions, 0, ExceptionDefault, ThreadStateNone);
         _ = MachPortDeallocate(MachTaskSelf, thread);
         if (result != 0 && Interlocked.Exchange(ref _machExceptionPortWarning, 1) == 0)
-            Console.Error.WriteLine($"[LOADER][WARN] Cannot hand guest access faults to the signal handler: thread_set_exception_ports={result}.");
+            Console.Error.WriteLine($"[LOADER][WARN] Cannot hand guest faults to the signal handler: thread_set_exception_ports={result}.");
     }
 
     [DllImport("libSystem.dylib", EntryPoint = "mach_thread_self")]

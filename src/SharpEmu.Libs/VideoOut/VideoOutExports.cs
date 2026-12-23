@@ -291,6 +291,18 @@ public static partial class VideoOutExports
         RequestHostShutdown("host-interrupt");
     }
 
+    /// <summary>The GPU process ended on its own: the guest cannot go on, and the run ends as a failed one.</summary>
+    public static void NotifyGpuProcessLost(string reason)
+    {
+        if (Interlocked.Exchange(ref _presentationWindowCloseNotified, 1) != 0)
+        {
+            return;
+        }
+
+        HostSessionControl.ReportFailure(reason);
+        RequestHostShutdown("gpu-process-lost");
+    }
+
     internal static void RequestQuitFromSystemMenu()
     {
         if (Interlocked.Exchange(ref _presentationWindowCloseNotified, 1) != 0)
@@ -329,12 +341,16 @@ public static partial class VideoOutExports
     // its submitted work on the way out) before the process exits regardless.
     private const int ShutdownGraceMilliseconds = 4000;
 
+    /// <summary>The process's exit code after a requested shutdown: 4 (an emulation error) when the emulator itself
+    /// failed.</summary>
+    public static int ShutdownExitCode => HostSessionControl.FailureReason is null ? 0 : 4;
+
     private static void StartShutdownDeadline()
     {
         new Thread(static () =>
         {
             Thread.Sleep(ShutdownGraceMilliseconds);
-            Environment.Exit(0);
+            Environment.Exit(ShutdownExitCode);
         })
         {
             IsBackground = true,

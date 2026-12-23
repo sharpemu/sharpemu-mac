@@ -61,7 +61,15 @@ everything for a title in one go, run it once with `--precompile-only`.
 
 ## The game stops with exit code 4
 
-The stall watchdog ends the process when, for 20 seconds (scaled up when the
+Exit code 4 means that the run failed, not that the game was closed. These are the
+usual causes; the log names the one that applies.
+
+**The GPU process ended.** The log says
+`[GPU-SPLIT][ERROR] The GPU process exited unexpectedly. The guest is stopped.` and
+`The game was stopped by an emulator failure`. The reason is in the GPU process's own
+log, `<log>.gpuhost.log` with `--log-file`.
+
+**The game made no progress.** The stall watchdog ends the process when, for 20 seconds (scaled up when the
 machine's load average is high), the guest makes no import progress and the GPU
 side it may be waiting for does nothing either: no command-stream slice, draw,
 dispatch or write finishes, no shader the game needs compiles, and no shader
