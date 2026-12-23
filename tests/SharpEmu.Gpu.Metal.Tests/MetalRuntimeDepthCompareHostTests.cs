@@ -51,6 +51,7 @@ public sealed class MetalRuntimeDepthCompareHostTests
             MemoryOffsetDword = 8,
             CompareSamplerCount = (uint)info.Samplers.Count,
             CompareImageCount = (uint)info.Images.Count,
+            SamplerBiasCount = info.Samplers.Any(static sampler => sampler.LodBiased) ? (uint)info.Samplers.Count : 0,
         };
         var program = new ShaderProgramInfo
         {
@@ -160,6 +161,36 @@ public sealed class MetalRuntimeDepthCompareHostTests
         Assert.Same(none, MetalRenderHost.BoundImageWords(native, none));
         Assert.All(MetalRenderHost.BoundImageWords(colour, none), word => Assert.Equal(0u, word));
         Assert.Equal(8, MetalRenderHost.BoundImageWords(colour, depth).Length);
+    }
+
+    /// <summary>The bias of every bound S# is shader data (RuntimeSamplerBias), in the packet and on the recording thread alike,
+    /// and a layout with more biases than the draw binds samplers is refused instead of read as unbiased.</summary>
+    [Fact]
+    public void TheShaderDataCarriesEachSamplersLodBias()
+    {
+        var info = PairInfo(3);
+        info.Samplers[1].LodBiased = true;
+        var (program, resources, layout) = Program(info);
+        Assert.Equal(3u, layout.SamplerBiasCount);
+        Assert.Equal(layout.SamplerBiasesDword + 3, layout.ShaderDataDwordCount);
+        ResourceSnapshot Snapshot(params float[] biases) => new()
+        {
+            Images = [Texture(0x10_0000, Float32), Texture(0x20_0000, Float16), Texture(0x10_0000, Float32)],
+            Samplers = [.. biases.Select(bias => Descriptors.Sampler(depthCompare: CompareFunc.Less, lodBias: bias))],
+            UserData = [7],
+        };
+        foreach (var biases in new[] { new[] { 0f, -187f / 256, 31.5f }, [0f, -211f / 256, -32f] })
+        {
+            var shaderData = new uint[layout.ShaderDataDwordCount];
+            Assert.True(MetalRenderHost.WriteStageShaderData(shaderData, program, layout, info, Snapshot(biases), 0));
+            Assert.Equal(biases, shaderData.Skip((int)layout.SamplerBiasesDword).Select(BitConverter.UInt32BitsToSingle));
+            var packet = MetalRenderHost.BuildBindingPacket(program, resources, layout, Snapshot(biases), 0)!;
+            Assert.True(packet.HasShaderData);
+            Assert.Equal(shaderData, packet.ShaderData[..packet.ShaderDataCount]);
+        }
+
+        Assert.False(MetalRenderHost.WriteStageShaderData(
+            new uint[layout.ShaderDataDwordCount], program, layout, info, Snapshot(0f, 1f), 0));
     }
 
     [Fact]

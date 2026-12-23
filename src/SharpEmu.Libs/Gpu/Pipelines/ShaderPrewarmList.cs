@@ -1730,7 +1730,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
         };
     }
 
-    private static void WriteSpecialization(BinaryWriter writer, ResourceSpecialization specialization)
+    internal static void WriteSpecialization(BinaryWriter writer, ResourceSpecialization specialization)
     {
         writer.Write(specialization.BaseBufferCount);
         writer.Write(specialization.StableImageBindings);
@@ -1777,7 +1777,9 @@ public sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(specialization.Samplers.Count);
         foreach (var sampler in specialization.Samplers)
         {
-            writer.Write(sampler.LodBias);
+            // Lists written before the bias became shader data hold its value here, so the word stays an int and any value
+            // but zero reads as biased: their records keep standing for the program, and those of other biases for the same one.
+            writer.Write(sampler.LodBiased ? 1 : 0);
             writer.Write(sampler.MirrorOnceBorderAxes);
             writer.Write(sampler.BorderColorType);
             writer.Write(sampler.ForceDegamma);
@@ -1787,7 +1789,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
 
     }
 
-    private static ResourceSpecialization ReadSpecialization(BinaryReader reader, int limit)
+    internal static ResourceSpecialization ReadSpecialization(BinaryReader reader, int limit)
     {
         var specialization = new ResourceSpecialization { BaseBufferCount = reader.ReadInt32(), StableImageBindings = reader.ReadBoolean() };
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)
@@ -1823,7 +1825,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)
         {
             specialization.Samplers.Add(new SamplerSpecialization(
-                reader.ReadInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadBoolean(), reader.ReadUInt32(), reader.ReadBoolean()));
+                reader.ReadInt32() != 0, reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadBoolean(), reader.ReadUInt32(), reader.ReadBoolean()));
         }
 
         return specialization;

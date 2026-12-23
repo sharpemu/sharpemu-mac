@@ -665,6 +665,12 @@ internal sealed partial class MetalRenderHost
         // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
         RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, info.Images, snapshot.Images);
         WriteStoreComponentWidths(shaderData, layout, info, snapshot.Images);
+        // The LOD bias of each bound S# (RuntimeSamplerBias), refused as the compare words are when the draw binds fewer.
+        if (!RuntimeSamplerBias.TryWrite(shaderData, layout, snapshot.Samplers))
+        {
+            return false;
+        }
+
         // The compare function of each bound S# and the view each compare pair samples (MetalRenderHost.DepthCompare.cs).
         return WriteRuntimeDepthCompare(shaderData, layout, info, snapshot);
     }
@@ -689,6 +695,12 @@ internal sealed partial class MetalRenderHost
                     $"A user register is outside the draw's user data: register={register} base={program.UserDataBase} " +
                     $"count={snapshot.UserData.Length} hash=0x{program.Hash:X16}.");
             }
+        }
+
+        if (layout.SamplerBiasCount > (uint)snapshot.Samplers.Length)
+        {
+            return Fatal($"The sampler LOD biases name more samplers than the draw binds: hash=0x{program.Hash:X16} " +
+                $"sampler_biases={layout.SamplerBiasCount}/{snapshot.Samplers.Length}.");
         }
 
         if (RuntimeDepthCompareMismatch(layout, program.Resources!.Info, snapshot) is { } compare)

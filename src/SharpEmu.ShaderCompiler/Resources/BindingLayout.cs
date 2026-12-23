@@ -421,6 +421,10 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     // The component width code of every other written integer storage image (ImageStoreWidth), 16 to a dword.
     public uint StorageImageWidthCount { get; init; }
+
+    // The LOD bias of every sampler of the program (RuntimeSamplerBias), one float to a dword, when any is biased.
+    public uint SamplerBiasCount { get; init; }
+
     // The program reads bindless heap records through descriptor set 1 (see BindlessHeap).
     public bool UsesBindlessHeap { get; init; }
 
@@ -470,7 +474,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint StorageImageWidthsDword => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
 
-    public uint ShaderDataDwordCount => StorageImageWidthsDword + ImageStoreWidth.DwordCount(StorageImageWidthCount);
+    public uint SamplerBiasesDword => StorageImageWidthsDword + ImageStoreWidth.DwordCount(StorageImageWidthCount);
+
+    public uint ShaderDataDwordCount => SamplerBiasesDword + SamplerBiasCount;
 
     public void WriteBufferFormats(uint[] data, IReadOnlyList<BufferResource> buffers, IReadOnlyList<uint[]> descriptors)
     {
@@ -766,13 +772,14 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             ? (uint)info.Samplers.Count : 0;
         var compareImageCount = info.Images.Any(image => image.ColorCompareView >= 0) ? (uint)info.Images.Count : 0;
         var bufferFormatCount = (uint)info.Buffers.Count(buffer => buffer.FormatSlot >= 0);
+        var samplerBiasCount = RuntimeSamplerBias.SlotCount(info.Samplers);
         var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + bufferWordCount +
             (usesBufferLengths ? memoryOffsetCount : 0) +
             (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? 6u : 0u) +
             (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
-            ImageStoreWidth.DwordCount(storageImageWidthCount);
+            ImageStoreWidth.DwordCount(storageImageWidthCount) + samplerBiasCount;
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -896,6 +903,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             BufferStrideCount = bufferStrideCount,
             StorageImageSwizzleCount = storageImageSwizzleCount,
             StorageImageWidthCount = storageImageWidthCount,
+            SamplerBiasCount = samplerBiasCount,
             CompareSamplerCount = compareSamplerCount,
             CompareImageCount = compareImageCount,
             BufferFormatCount = bufferFormatCount,
@@ -936,6 +944,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             StorageImageSwizzleCount != other.StorageImageSwizzleCount ||
             StorageImageWidthCount != other.StorageImageWidthCount ||
             CompareSamplerCount != other.CompareSamplerCount ||
+            SamplerBiasCount != other.SamplerBiasCount ||
             CompareImageCount != other.CompareImageCount ||
             BufferFormatCount != other.BufferFormatCount ||
             UsesBindlessHeap != other.UsesBindlessHeap ||

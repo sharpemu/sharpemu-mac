@@ -603,7 +603,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
             list.RecordCompute(code, Variant(images));
             var samplers = original.Specialization.Clone();
             samplers.SamplerDescriptorGroups.AddRange([0u, 0u]);
-            samplers.Samplers.Add(new SamplerSpecialization(-3, MirrorOnceBorderAxes: 5, BorderColorType: 2));
+            samplers.Samplers.Add(new SamplerSpecialization(LodBiased: true, MirrorOnceBorderAxes: 5, BorderColorType: 2));
             list.RecordCompute(code, Variant(samplers));
         }
 
@@ -614,10 +614,34 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.Equal([0u, 1u, 1u], aliased.Specialization.ImageDescriptorGroups);
         var sampled = Assert.Single(records, record => record.Specialization.SamplerDescriptorGroups.Count != 0);
         Assert.Equal([0u, 0u], sampled.Specialization.SamplerDescriptorGroups);
-        Assert.Equal(new SamplerSpecialization(-3, 5, 2), Assert.Single(sampled.Specialization.Samplers));
+        Assert.Equal(new SamplerSpecialization(true, 5, 2), Assert.Single(sampled.Specialization.Samplers));
         Assert.Equal(3, records.Select(ShaderPrewarmList.Identity).Distinct().Count());
         Assert.Equal(ShaderPrewarmList.Identity(original),
             ShaderPrewarmList.Identity(Assert.Single(records, record => record.Specialization.Equals(original.Specialization))));
+    }
+
+    // The bias of a sampler was its value before it became shader data (RuntimeSamplerBias). Such a list keeps loading: any
+    // value but zero says biased, so the records of every bias a title used stand for its one program.
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(-187, true)]
+    [InlineData(-211, true)]
+    public void ASamplerRecordedWithABiasValueReadsAsBiased(int recorded, bool biased)
+    {
+        var specialization = new ResourceSpecialization();
+        specialization.Samplers.Add(new SamplerSpecialization(LodBiased: false, MirrorOnceBorderAxes: 5, BorderColorType: 2));
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        ShaderPrewarmList.WriteSpecialization(writer, specialization);
+        // The bias leads the one sampler that ends the record: 4 bytes, then 3 words and 2 booleans.
+        stream.Position = stream.Length - 18;
+        writer.Write(recorded);
+        stream.Position = 0;
+        using var reader = new BinaryReader(stream);
+        var read = ShaderPrewarmList.ReadSpecialization(reader, 16);
+        Assert.Equal(stream.Length, stream.Position);
+        Assert.Equal(new SamplerSpecialization(biased, 5, 2), Assert.Single(read.Samplers));
     }
 
     [Theory]
