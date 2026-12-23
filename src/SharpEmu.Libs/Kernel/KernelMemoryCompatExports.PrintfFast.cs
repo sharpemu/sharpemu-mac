@@ -241,8 +241,7 @@ public static partial class KernelMemoryCompatExports
                         var address = arguments.NextGpArg();
                         if (address == 0)
                         {
-                            "(null)"u8.CopyTo(output[length..]);
-                            length += 6;
+                            length = AppendPadded(output, length, "(null)"u8, width, leftAlign);
                             break;
                         }
 

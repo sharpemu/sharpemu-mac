@@ -967,13 +967,13 @@ public static class LibcStdioExports
         var handle = ctx[CpuRegister.Rdi];
         var formatAddress = ctx[CpuRegister.Rsi];
 
-        if (!KernelMemoryCompatExports.TryReadNullTerminatedUtf8(ctx, formatAddress, MaxPathLength, out var format))
+        if (!KernelMemoryCompatExports.TryReadNullTerminatedBytes(ctx, formatAddress, MaxPathLength, out var format))
         {
             ctx[CpuRegister.Rax] = unchecked((ulong)(-1L));
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var rendered = KernelMemoryCompatExports.FormatStringFromVarArgs(ctx, format, firstGpArgIndex: 2);
+        var rendered = KernelMemoryCompatExports.FormatBytesFromVarArgs(ctx, format, firstGpArgIndex: 2);
         return WriteRenderedText(ctx, handle, rendered);
     }
 
@@ -988,20 +988,18 @@ public static class LibcStdioExports
         var formatAddress = ctx[CpuRegister.Rsi];
         var vaListAddress = ctx[CpuRegister.Rdx];
 
-        if (!KernelMemoryCompatExports.TryReadNullTerminatedUtf8(ctx, formatAddress, MaxPathLength, out var format))
+        if (!KernelMemoryCompatExports.TryReadNullTerminatedBytes(ctx, formatAddress, MaxPathLength, out var format))
         {
             ctx[CpuRegister.Rax] = unchecked((ulong)(-1L));
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        KernelMemoryCompatExports.TryFormatStringFromVaList(ctx, format, vaListAddress, out var rendered);
+        KernelMemoryCompatExports.TryFormatBytesFromVaList(ctx, format, vaListAddress, out var rendered);
         return WriteRenderedText(ctx, handle, rendered);
     }
 
-    private static int WriteRenderedText(CpuContext ctx, ulong handle, string rendered)
+    private static int WriteRenderedText(CpuContext ctx, ulong handle, byte[] payload)
     {
-        var payload = System.Text.Encoding.UTF8.GetBytes(rendered);
-
         if (_fileHandles.TryGetValue(handle, out var file))
         {
             try
@@ -1026,7 +1024,7 @@ public static class LibcStdioExports
         }
         else
         {
-            HostConsoleFor(handle).Write(rendered);
+            HostConsoleFor(handle).Write(System.Text.Encoding.UTF8.GetString(payload));
         }
 
         ctx[CpuRegister.Rax] = (ulong)payload.Length;

@@ -157,6 +157,60 @@ public sealed class KernelPrintfConsoleOutputTests
         AssertPrints(expected, format, BitConverter.UInt64BitsToDouble(bits));
     }
 
+    [Theory]
+    [InlineData("%.2s", "caf\u00C3\u00A9", "ca")]
+    [InlineData("%.4s", "caf\u00C3\u00A9", "caf\u00C3")]
+    [InlineData("%6s|", "caf\u00C3\u00A9", " caf\u00C3\u00A9|")]
+    [InlineData("%s", "\u00FF\u00FE", "\u00FF\u00FE")]
+    [InlineData("\u00FF%s\u0080", "a", "\u00FFa\u0080")]
+    [InlineData("%10s|", null, "    (null)|")]
+    [InlineData("%-10s|", null, "(null)    |")]
+    [InlineData("%.3s|", null, "(null)|")]
+    public void NarrowStringsAreCountedInBytes(string format, string? text, string expected) =>
+        AssertPrints(expected, format, text is null ? (object)0L : Latin1(text));
+
+    [Theory]
+    [InlineData("%ls", "caf\u00E9", "caf\u00C3\u00A9")]
+    [InlineData("%S", "ab\u00E9", "ab\u00C3\u00A9")]
+    [InlineData("%.4ls|", "caf\u00E9", "caf|")]
+    [InlineData("%.5ls|", "caf\u00E9", "caf\u00C3\u00A9|")]
+    [InlineData("%6ls|", "caf\u00E9", " caf\u00C3\u00A9|")]
+    [InlineData("%ls", "\u65E5", "\u00E6\u0097\u00A5")]
+    public void WideStringsInNarrowOutputAreCountedInBytes(string format, string text, string expected) =>
+        AssertPrints(expected, format, new Wide(text));
+
+    [Fact]
+    public void OneCharacterPrintsOneByte()
+    {
+        AssertPrints("\u00E9", "%c", 0xE9L);
+        AssertPrints("a\u00E9b", "a%cb", 0xE9L);
+        AssertPrints("\u00C3\u00A9", "%lc", 0xE9L);
+    }
+
+    [Fact]
+    public void TheByteCountSoFarCountsBytes()
+    {
+        var count = Base + 0x3000;
+        var (context, _) = Prepare(Encoding.UTF8.GetBytes("caf\u00E9%n"), [(long)count]);
+        KernelMemoryCompatExports.Vsnprintf(context);
+        Assert.True(context.TryReadInt32(count, out var written));
+        Assert.Equal(5, written);
+    }
+
+    // vsprintf has no size: what it writes past the console's length lands on the caller's stack.
+    [Fact]
+    public void VsprintfWritesTheConsolesNumberOfBytes()
+    {
+        var (context, memory) = Prepare(Encoding.ASCII.GetBytes("%.4s"), [Latin1("\u00FF\u00FF\u00FF\u00FF\u00FF")]);
+        context[CpuRegister.Rsi] = FormatAddress;
+        context[CpuRegister.Rdx] = VaList;
+        Assert.Equal(0, KernelMemoryCompatExports.Vsprintf(context));
+        Assert.Equal(4UL, context[CpuRegister.Rax]);
+        var written = new byte[6];
+        Assert.True(memory.TryRead(Destination, written));
+        Assert.Equal(new byte[] { 0xFF, 0xFF, 0xFF, 0xFF, 0, 0xAA }, written);
+    }
+
     private static string Print(string format, params object[] arguments)
     {
         var (context, memory) = Prepare(Encoding.Latin1.GetBytes(format), arguments);

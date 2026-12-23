@@ -490,9 +490,13 @@ public static class KernelExports
     public static int Printf(CpuContext ctx)
     {
         ulong fmtPtr = ctx[CpuRegister.Rdi];
-        string fmt = ReadCString(ctx, fmtPtr, 4096);
-        string outStr = KernelMemoryCompatExports.FormatStringFromVarArgs(ctx, fmt, firstGpArgIndex: 1);
-        var byteCount = System.Text.Encoding.UTF8.GetByteCount(outStr);
+        if (!KernelMemoryCompatExports.TryReadNullTerminatedBytes(ctx, fmtPtr, 4096, out var format))
+        {
+            format = System.Text.Encoding.UTF8.GetBytes($"<unreadable 0x{fmtPtr:X16}>");
+        }
+
+        var rendered = KernelMemoryCompatExports.FormatBytesFromVarArgs(ctx, format, firstGpArgIndex: 1);
+        string outStr = System.Text.Encoding.UTF8.GetString(rendered);
         if (ShouldWriteGuestPrintf(outStr))
         {
             if (outStr.EndsWith('\n') || outStr.EndsWith('\r'))
@@ -505,7 +509,7 @@ public static class KernelExports
             }
         }
 
-        ctx[CpuRegister.Rax] = (ulong)byteCount;
+        ctx[CpuRegister.Rax] = (ulong)rendered.Length;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
