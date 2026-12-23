@@ -8,8 +8,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <summary>
 /// Whether the game leaves the machine room for the background shader precompile (<see cref="MetalStaticPrecompile"/>).
 /// The precompile's planned units take a performance core and power from a frame that needs both: in Demon's Souls at
-/// 1080p a frame takes about 80 ms without them and 84 ms with them (in-run windows, 2026-12-23), and a lower QoS class
-/// did not change that. So they wait while the frame is short of room.
+/// 1080p a frame takes 68.8 ms while they wait and 75.0 ms while they do not (in-run windows, 2026-12-23), and a lower
+/// QoS class did not change that. So they wait while the frame is short of room.
 /// <para>
 /// The measure is the GPU worker's busy time plus the GPU's, over the time that passed: past 1 the two no longer fit
 /// one after the other into the frame. Games that hold 60 fps measured 0.3 to 0.75; Demon's Souls and a GPU-bound
