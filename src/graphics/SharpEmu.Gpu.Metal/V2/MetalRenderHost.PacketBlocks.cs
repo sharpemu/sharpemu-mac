@@ -47,10 +47,14 @@ internal sealed partial class MetalRenderHost
     private CommandReadToken CurrentCommandReadToken() =>
         new(_cpOverlay.Version, (long)_gpuWrites.Version, _imageCache.ImageSetVersion, _imageCache.Epochs.GpuModified);
 
+    // The range read into destination, when every byte of it is read straight from memory (IsUnowned).
+    private bool TryReadUnownedBytes(ulong address, ulong size, Span<byte> destination) =>
+        IsUnowned(address, size) && _memory.TryRead(address, destination);
+
     // True when every byte of the range would be read straight from memory, without overlay bytes
-    // and without a wait, and the range is read into destination. Every test is an overlap test,
-    // so passing for the range implies passing for each read inside it.
-    private bool TryReadUnownedBytes(ulong address, ulong size, Span<byte> destination)
+    // and without a wait. Every test is an overlap test, so passing for the range implies passing
+    // for each read inside it.
+    private bool IsUnowned(ulong address, ulong size)
     {
         if (_cpOverlay.Count != 0 && OverlayCoverageHinted(address, size) != MetalOverlayCoverage.None)
         {
@@ -58,14 +62,9 @@ internal sealed partial class MetalRenderHost
         }
 
         var mayCover = _gpuWrites.MayCover(address, size);
-        if ((mayCover || _imageCache.MayOwn(address, size)) &&
+        return !((mayCover || _imageCache.MayOwn(address, size)) &&
             (_imageCache.HasGpuModifiedImageBytes(address, size) ||
-             (mayCover && PendingSerialHinted(address, size) != 0)))
-        {
-            return false;
-        }
-
-        return _memory.TryRead(address, destination);
+             (mayCover && PendingSerialHinted(address, size) != 0)));
     }
 
     // SHARPEMU_METAL_V2_SERIAL_HINT=0 asks the GPU for the completed serial at every query, as before.

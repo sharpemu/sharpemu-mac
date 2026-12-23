@@ -452,7 +452,7 @@ public sealed unsafe partial class MetalImageBudgetTests
     }
 
     // One level of a BC1 texture whose level 0 is `side` texels wide, as its 8-byte blocks.
-    private static byte[] ReadBlockLevel(Rig rig, nint texture, uint side, uint level)
+    private static byte[] ReadBlockLevel(Rig rig, nint texture, uint side, uint level, uint layer = 0)
     {
         var texels = Math.Max(side >> (int)level, 1);
         var blocks = (texels + 3) / 4;
@@ -460,7 +460,7 @@ public sealed unsafe partial class MetalImageBudgetTests
         var buffer = rig.Harness.Buffer(rowBytes * blocks);
         var blit = rig.Harness.Tiler.BeginBlit(rig.Harness);
         MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyLevelToBuffer,
-            texture, 0, level, default, new MtlSize { Width = texels, Height = texels, Depth = 1 },
+            texture, layer, level, default, new MtlSize { Width = texels, Height = texels, Depth = 1 },
             buffer, 0, (nuint)rowBytes, (nuint)(rowBytes * blocks), (nuint)MtlBlitOption.None);
         MetalTiler.EndEncoding(blit);
         rig.Harness.Submit();

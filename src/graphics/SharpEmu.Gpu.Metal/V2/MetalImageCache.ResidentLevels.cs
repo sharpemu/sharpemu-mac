@@ -59,14 +59,12 @@ internal sealed partial class MetalImageCache
     /// </summary>
     public bool IsBackedImageRange(GuestSpan data) => GuestImageTexels.IsBackedImageRange(_backing, data);
 
-    /// <summary>Whether the texels an image of this description reads are mapped (the shared rule, GuestImageTexels).</summary>
-    public bool HoldsMappedTexels(in ImageDescription description) => GuestImageTexels.HoldsMappedTexels(_backing, description);
-
     /// <summary>
     /// Whether the cache can make an image of a T# without failing: its texels and the metadata it enables are mapped
     /// (the shared rule, GuestImageTexels; upstream's GuestImageCache.CanMakeImageOf).
     /// </summary>
-    public bool CanMakeImageOf(in ImageRequest request) => GuestImageTexels.CanMakeImageOf(_backing, request);
+    public bool CanMakeImageOf(in ImageRequest request) => 
+        GuestImageTexels.CanMakeImageOf(_backing, request, HoldsMappedTexels(request.Description));
 
     /// <summary>
     /// Whether a lookup of the request would leave every image the GPU writes over its memory as it is: none of them holds

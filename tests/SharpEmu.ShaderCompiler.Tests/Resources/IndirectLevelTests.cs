@@ -8,6 +8,7 @@ using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.ShaderCompiler.Tests.Resources;
 
+[Collection(nameof(ReadProofModeCollection))]
 public sealed class IndirectLevelTests
 {
     private sealed class Reader : MaterializationProgram.ILevelReader
@@ -44,10 +45,10 @@ public sealed class IndirectLevelTests
             return true;
         }
 
-        internal ResourceSnapshot Read(ShaderResourcePlan plan, uint[] user)
+        internal ResourceSnapshot Read(ShaderResourcePlan plan, uint[] user, GuestWordsComparer? compare = null)
         {
             var inputs = new ResourceRuntimeInputs { UserData = user, ReadMemory = Word, ReadCleanMemory = Word,
-                ReadResidentMemory = Resident, PrepareWordReads = Prepare };
+                ReadResidentMemory = Resident, PrepareWordReads = Prepare, CompareGuestWords = compare };
             var previous = MaterializationProgram.IndirectRebind;
             MaterializationProgram.IndirectRebind = true;
             try
@@ -80,6 +81,34 @@ public sealed class IndirectLevelTests
         Assert.Equal(reader.Pointer, Read());
         Assert.True(reader.Prepared > 0);
         Assert.Equal(2 * calls, reader.Reads);
+    }
+
+    // A host that compares recorded words (ResourceMaterializer.ReadProofs) records every evaluation. The words a level
+    // reader read are in the proof as they are without one, so a revalidation still sees any of them change.
+    [Fact]
+    public void ALevelReadInOneGroupIsRecordedLikeItsWords()
+    {
+        var plan = Extract(Program(ScalarLoad(0, 0, 8, 4), ScalarLoad(8, 2, 12, 4), BufferLoad(16, 8),
+            BufferLoad(24, 12), EndProgram(32)), userDataCount: 4);
+        MaterializationProgram.ReadProof Record(Reader reader)
+        {
+            var proof = ResourceMaterializer.ReadProofOf(reader.Read(plan, [0x1000, 0, 0x2000, 0],
+                (addresses, lengths, recorded) => true));
+            Assert.NotNull(proof);
+            return proof;
+        }
+
+        var grouped = new Reader();
+        var words = new Reader { Decline = true };
+        var fromGroup = Record(grouped);
+        var fromWords = Record(words);
+        Assert.Equal(0, grouped.Reads);
+        Assert.True(words.Reads > 0);
+        Assert.Equal([0x1000ul, 0x2000ul], fromGroup.Addresses);
+        Assert.Equal(fromWords.Addresses, fromGroup.Addresses);
+        Assert.Equal(fromWords.Lengths, fromGroup.Lengths);
+        Assert.Equal(fromWords.Bytes, fromGroup.Bytes);
+        Assert.Equal(fromWords.Unreadable, fromGroup.Unreadable);
     }
 
     [Fact]

@@ -592,7 +592,21 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
         public bool TryUnmapBacked(ulong address, ulong size) => false;
         public bool TryClearBacking(ulong offset, ulong size) => false;
         public bool IsBackedView(ulong address) => Contains(address, 1) && Mapped(address, 1);
-        public bool IsBackedRange(ulong address, ulong size) => Contains(address, size) && Mapped(address, size);
+        // Runs once, after the answer to the first question about exactly this range: a guest thread mapping memory
+        // between two questions of an upload.
+        public (ulong Address, ulong Size, Action Run)? AfterQuery { get; set; }
+
+        public bool IsBackedRange(ulong address, ulong size)
+        {
+            var backed = Contains(address, size) && Mapped(address, size);
+            if (AfterQuery is { } query && query.Address == address && query.Size == size)
+            {
+                AfterQuery = null;
+                query.Run();
+            }
+
+            return backed;
+        }
         public (ulong Base, ulong Size) BackingAliasRange => ((ulong)_block, Size);
 
         public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)

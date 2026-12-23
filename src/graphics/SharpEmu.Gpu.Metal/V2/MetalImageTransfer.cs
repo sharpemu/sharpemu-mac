@@ -483,7 +483,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
     // view (SILENT HILL: a 7800x7800 BC3 pool, 60 MiB, out to guest memory and back in on
     // every frame that streamed a tile). Block (x, y) of one is texel (x, y) of the other, the
     // same 8 or 16 bytes untouched on both sides - a BC texture holds the guest's blocks, and
-    // a two- or four-channel 32-bit integer upload converts nothing - so the blocks are copied
+    // an upload of 8 or 16 byte integer texels converts nothing - so the blocks are copied
     // across in a linear staging buffer and neither tiler is involved.
     private static bool IsBlockWordAlias(
         in ImageDescription blockDescription, TransferPlan block,
@@ -521,7 +521,8 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
 
     private static uint WordBytes(MtlPixelFormat format) => format switch
     {
-        MtlPixelFormat.Rg32Uint or MtlPixelFormat.Rg32Sint => 8u,
+        MtlPixelFormat.Rg32Uint or MtlPixelFormat.Rg32Sint or
+            MtlPixelFormat.Rgba16Uint or MtlPixelFormat.Rgba16Sint => 8u,
         MtlPixelFormat.Rgba32Uint or MtlPixelFormat.Rgba32Sint => 16u,
         _ => 0u,
     };
@@ -763,9 +764,35 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         return encoded;
     }
 
+    public bool TryEncodeExpandedBlocks(IMetalSubmissionContext context, in ImageDescription description,
+        SubresourceRange range, MetalGuestRange source, nint texture, ulong guestBase, ulong pieceSize) =>
+        EncodeGuestToTextureCore(
+            context, description, range, source, default, texture, guestBase, pieceSize, 0, expandBlocks: true);
+
+    // Makes the selected transfers read each 256-byte block's first element for the whole block, when all of them can.
+    // They are copies of the plan's, which stay as they are.
+    private bool TryExpandSelectedTiles(ulong guestBase)
+    {
+        var tiles = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_tiles);
+        foreach (ref readonly var transfer in tiles)
+        {
+            if (guestBase % NativeColorClear.DccBlockBytes != 0 || !MetalTiler.CanExpandBlocks(transfer))
+            {
+                return false;
+            }
+        }
+
+        foreach (ref var transfer in tiles)
+        {
+            transfer.ExpandBlocks = true;
+        }
+
+        return true;
+    }
+
     private bool EncodeGuestToTextureCore(IMetalSubmissionContext context, in ImageDescription description,
         SubresourceRange range, MetalGuestRange source, MetalGuestRange stencilSource, nint texture,
-        ulong guestBase, ulong pieceSize, uint textureFirstLevel)
+        ulong guestBase, ulong pieceSize, uint textureFirstLevel, bool expandBlocks = false)
     {
         // Per-sample tiled layouts are not decoded on either backend; the Vulkan cache
         // leaves a multisampled image untouched too.
@@ -775,6 +802,11 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         }
 
         var plan = PlanFor(description);
+        if (expandBlocks && (plan.DepthStencil || !plan.Tiled || plan.Volume))
+        {
+            return false;
+        }
+
         if (plan.DepthStencil)
         {
             if (textureFirstLevel != 0)
@@ -789,6 +821,11 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         }
 
         Select(plan, description, range, guestBase, pieceSize, textureFirstLevel);
+        if (expandBlocks && !TryExpandSelectedTiles(guestBase))
+        {
+            return false;
+        }
+
         if (_copies.Count == 0)
         {
             return true;

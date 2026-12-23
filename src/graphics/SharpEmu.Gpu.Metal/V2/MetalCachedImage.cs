@@ -78,7 +78,7 @@ internal struct MetalImageUses
 
 // One guest image resident on the device: its description, the MTLTexture behind it,
 // the views the shaders bind, and who owns its current contents.
-internal sealed class MetalCachedImage : IDisposable
+internal sealed partial class MetalCachedImage : IDisposable
 {
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelGpuResourceId = MetalNative.Selector("gpuResourceID");
@@ -191,7 +191,19 @@ internal sealed class MetalCachedImage : IDisposable
         // The texture is about to hold something else: chunks whose guest copy it holds get
         // their bytes back from it first (single-copy textures).
         SingleCopyRecord?.Owner.OnContentChanging(this);
+        _heldLevels?.Clear();
         BumpContentVersion();
+    }
+
+    /// <summary>Whether anything was ever put into this image: an upload, a copy or a GPU write.</summary>
+    public bool HasTexels { get; private set; }
+
+    /// <summary>A device copy put texels of another image into this one, which keeps its ownership of guest memory.</summary>
+    public void NoteTexelsReplaced()
+    {
+        HoldsClear = false;
+        HasTexels = true;
+        NoteContentChanged();
     }
 
     private void BumpContentVersion()
@@ -651,6 +663,9 @@ internal sealed class MetalCachedImage : IDisposable
     /// </summary>
     public bool DeviceCopiedSinceRefresh;
 
+    /// <summary>The texture whose levels the guest had unmapped were zeroed (MetalImageCache.UnmappedLevels.cs), or 0.</summary>
+    public nint ZeroedLevelsTexture;
+
     /// <summary>The most stale runs, and the most published runs, an image holds apart with run sets on.</summary>
     public const int MaxRuns = 4;
 
@@ -1083,6 +1098,12 @@ internal sealed class MetalCachedImage : IDisposable
     public void RefreshComplete()
     {
         NoteContentChanged();
+        MarkCurrent();
+    }
+
+    private void MarkCurrent()
+    {
+        HasTexels = true;
         var wasDirty = _cpuDirty;
         _cpuDirty = false;
         _staleCount = 0;
@@ -1103,11 +1124,25 @@ internal sealed class MetalCachedImage : IDisposable
             return;
         }
 
-        NoteContentChanged();
+        NoteRunChanged(start, end);
+        CutStale(start, end);
+    }
+
+    /// <summary>
+    /// <c>[start, end)</c> is not to be uploaded: the texture holds it, or is about to be given it on the device.
+    /// </summary>
+    public void CutStale(ulong start, ulong end)
+    {
+        HasTexels = true;
+        if (!_cpuDirty)
+        {
+            return;
+        }
+
         ForgetNoise(start, end);
         if (start <= DirtyStart && end >= DirtyEnd)
         {
-            RefreshComplete();
+            MarkCurrent();
             return;
         }
 
@@ -1149,7 +1184,7 @@ internal sealed class MetalCachedImage : IDisposable
 
         if (dirtyEnd <= dirtyStart)
         {
-            RefreshComplete();
+            MarkCurrent();
             return;
         }
 
@@ -1231,6 +1266,7 @@ internal sealed class MetalCachedImage : IDisposable
 
     private void MarkGpuModified(bool depthPlaneChanged, bool keepStale)
     {
+        HasTexels = true;
         // Every write path gives a texture held from a later level the whole chain first
         // (MetalImageCache.PromoteLinearView): a writeback of a cut texture would retile its
         // levels into the wrong guest offsets.

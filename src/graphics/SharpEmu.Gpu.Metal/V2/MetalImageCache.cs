@@ -830,7 +830,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         var alone = true;
+        var takesOtherLayouts = !takesGpuOwnership && TakesOtherLayouts(imageIdentifier, image);
         _syncedScratch.Clear();
+        _levelSources.Clear();
+        _resizedSource = null;
         var writtenBefore = _writebackBytes;
         foreach (var otherIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
@@ -842,6 +845,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
             alone = false;
             _syncedScratch.Add(other);
+            if (image.SharesOnlyPaddingWith(other, _transfer))
+            {
+                // Neither reads, writes or publishes a byte of the other's (MetalImageCache.BlockLevels.cs).
+                continue;
+            }
 
             if (takesGpuOwnership && other.IsWindowLinearView)
             {
@@ -868,6 +876,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     other.Description.Data.Address + other.Description.Data.Size);
                 var sharedSize = sharedEnd > sharedStart ? sharedEnd - sharedStart : 0;
                 var (otherStart, otherEnd) = other.OverlapWithin(sharedStart, sharedSize);
+                if (!takesGpuOwnership && TryQueueBlockLevels(image, other))
+                {
+                    // Copied once every other image has given its bytes (MetalImageCache.BlockLevels.cs).
+                    continue;
+                }
+
                 if (otherEnd > otherStart && other.IsStaleOver(otherStart, otherEnd))
                 {
                     // The other image already gave these bytes up to a write through an
@@ -918,6 +932,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
+                if (!replaces && TryQueueResizedSibling(image, other, takesGpuOwnership) && !takesGpuOwnership)
+                {
+                    // Copied after the loop (MetalImageCache.ResizeSiblings.cs); the other keeps its bytes.
+                    _aliasPublishes++;
+                    NoteAliasPublication("resized-sibling", image, other, otherOwedGuestMemory, otherStart, otherEnd);
+                    continue;
+                }
+
                 if ((image.Description.Data.Address != other.Description.Data.Address ||
                      image.Description.Data.Size != other.Description.Data.Size) &&
                     TryPublishAliasLayerSubset(image, other, takesGpuOwnership, otherStart, otherEnd))
@@ -949,9 +971,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
                 var (dirtyStart, dirtyEnd) = image.OverlapWithin(sharedStart, sharedSize);
                 if (!takesGpuOwnership && AliasReadSkipMismatchEnabled &&
+                    !(takesOtherLayouts && !other.Description.IsDepth) &&
                     !SameTexelLayout(in image.Description, in other.Description) &&
                     // A clear reads the same through any layout, and what this image gave up there is all it has instead.
-                    !(other.HoldsClear && image.NoiseOverlaps(dirtyStart, dirtyEnd)))
+                    !(other.HoldsClear && (image.NoiseOverlaps(dirtyStart, dirtyEnd) ||
+                        IsResizeSibling(in image.Description, in other.Description))))
                 {
                     // A read through a layout the written bytes do not fit gets noise on the
                     // console and would get noise here, after a retile of the other image
@@ -1114,9 +1138,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
+        TakeQueuedBlockLevels(image);
+        var taken = TakeResizedSibling(image, reads: !takesGpuOwnership);
         _aliasMovedWritebackBytes += _writebackBytes - writtenBefore;
         image.AlonePageVersions = alone ? pageVersions : -1;
         RecordSync(image, alone, pageVersions, kind);
+        if (!taken)
+        {
+            image.SyncedOthers = null;
+        }
     }
 
     // The kinds of alias sync. A write leaves every other image over the bytes cleared of GPU
@@ -1175,7 +1205,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // Caller holds the lock, after the sync's loop: the others' versions as it left them.
     private void RecordSync(MetalCachedImage image, bool alone, long pageVersions, byte kind)
     {
-        if (alone || !AliasSyncSkipEnabled || _syncedScratch.Count > MaxSyncedOthers)
+        if (alone || !AliasSyncSkipEnabled ||
+            _syncedScratch.Count > (image.HoldsAnyLevels ? MaxSyncedLevelImages : MaxSyncedOthers))
         {
             image.SyncedOthers = null;
             return;
@@ -1515,13 +1546,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     }
 
     // Whether the stencil an 8-bit image over a depth image's stencil bytes holds can be copied into the depth
-    // texture on the device at all (whatever either image owes guest memory).
+    // texture on the device at all (whatever either image owes guest memory). It asks everything
+    // MetalImageTransfer.TryEncodeStencilFromColor does: a copy left for after the reload takes the other image's
+    // ownership first, so one refused then would lose what the GPU wrote (another depth target over the plane).
     private static bool CanCopyStencilOnDevice(MetalCachedImage depth, MetalCachedImage other) =>
         StencilDeviceHandOver && depth.Texture != 0 && other.Texture != 0 &&
         !depth.IsWindowLinearView && !other.IsWindowLinearView &&
         depth.FirstLevel == 0 && other.FirstLevel == 0 &&
         other.Description.Data.Address == depth.Description.Stencil.Address &&
         other.Description.Samples == 1 && depth.Description.Samples == 1 &&
+        !other.Description.IsBlock && other.Description.BytesPerBlock == 1 && other.Description.Resources.Levels == 1 &&
+        other.Description.TransferLayers == 1 && depth.Description.TransferLayers == 1 &&
         other.Description.Extent.Width == depth.Description.Extent.Width &&
         other.Description.Extent.Height == depth.Description.Extent.Height;
 
@@ -1548,6 +1583,14 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             image.MarkCpuDirty(MetalImageDirtyCause.AliasWrite);
             RefreshFromGuestCore(image);
             _stencilPlanePublishes++;
+        }
+        else if (live)
+        {
+            // The bind that left the copy took the source's ownership, so nothing can publish it any more.
+            MetalV2Diagnostics.WarnOnce(
+                "stencil-pending-copy-lost",
+                $"A stencil left to be copied after its depth image's reload could not be: plane=0x{image.Description.Stencil.Address:X16} " +
+                $"source={source.Description.PixelFormat} {source.Description.Extent.Width}x{source.Description.Extent.Height}.");
         }
     }
 
@@ -2923,7 +2966,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // The device copy only claims a 32-bit depth plane and an R32 colour alias, and a
     // 16-bit depth plane and an R16 colour alias either way round (switched off alone by
     // SHARPEMU_METAL_V2_D16_ALIAS_DEVICE=0), and a block-compressed surface and the integer
-    // view of its blocks either way round (SHARPEMU_METAL_V2_BLOCK_ALIAS_DEVICE=0), with the
+    // view of its blocks either way round (SHARPEMU_METAL_V2_BLOCK_ALIAS_DEVICE=0; one level of
+    // a chain: MetalImageCache.BlockLevels.cs), with the
     // same tile mode, pitch and footprint
     // (MetalImageTransfer.TryEncodeTextureToTexture): neither transfer converts anything
     // for those pairs, so texel for texel the target gets exactly the bits the round trip
@@ -3601,7 +3645,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return;
         }
 
-        if (TryRefreshDirtyRun(image, reads))
+        if (TryRefreshHeldLevels(image) || TryRefreshDirtyRun(image, reads))
         {
             return;
         }
@@ -4099,10 +4143,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     private bool EncodeUpload(
         IMetalSubmissionContext context, in ImageDescription description, SubresourceRange range,
         MetalGuestRange source, MetalGuestRange stencil, nint texture, ulong guestBase, ulong pieceSize,
-        uint textureFirstLevel = 0)
+        uint textureFirstLevel = 0, bool expandBlocks = false)
     {
-        if (_transfer.EncodeGuestToTexture(
-                context, in description, range, source, stencil, texture, guestBase, pieceSize, textureFirstLevel))
+        if (expandBlocks
+                ? _transfer.TryEncodeExpandedBlocks(context, in description, range, source, texture, guestBase, pieceSize)
+                : _transfer.EncodeGuestToTexture(
+                    context, in description, range, source, stencil, texture, guestBase, pieceSize, textureFirstLevel))
         {
             return true;
         }
@@ -4545,7 +4591,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // the command buffer has not used the windows beside that edge yet, so a backed byte
     // reaches the texture through a window, and the ring stages only what no window holds
     // now: whole, even a run past the ring's cap.
-    private bool UploadInRuns(IMetalSubmissionContext context, MetalCachedImage image, ulong from, ulong to)
+    private bool UploadInRuns(
+        IMetalSubmissionContext context, MetalCachedImage image, ulong from, ulong to, bool expandBlocks = false)
     {
         ref readonly var description = ref image.Description;
         var address = description.Data.Address;
@@ -4581,7 +4628,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 : default;
             if (!EncodeUpload(
                     context, in description, range, source with { Size = run.Size }, stencil, image.Texture,
-                    run.Offset, run.Size, image.FirstLevel))
+                    run.Offset, run.Size, image.FirstLevel, expandBlocks))
             {
                 uncovered += run.Size;
                 continue;
@@ -4592,7 +4639,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
 
         MetalV2Diagnostics.InfoOnce(
-            "image-upload-runs",
+            expandBlocks ? "block-expansion-runs" : "image-upload-runs",
             $"An image that is not one window-resident span is uploaded in runs: " +
             $"address=0x{address + from:X16} size=0x{Math.Min(to, description.Data.Size) - from:X} " +
             $"runs={runs.Count} staged=0x{staged:X} " +
