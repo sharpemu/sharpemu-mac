@@ -249,7 +249,7 @@ internal sealed partial class MetalImageCache
     private void CompleteDeferredLocked(in DeferredRefresh entry, bool overwritten, bool layerOverwritten = false)
     {
         var image = entry.Image;
-        (MetalImageDirtyCause Cause, (ulong Start, ulong End)[] Runs)? stale = null;
+        (MetalImageDirtyCause Cause, (ulong Start, ulong End)[] Runs, (ulong Start, ulong End)[] Noise)? stale = null;
         if (entry.AliasesPending && (!overwritten || !TryDiscardOverwrittenAliases(entry.Identifier)))
         {
             SynchronizeAliases(entry.Identifier, takesGpuOwnership: true, role: overwritten ? "rt-overwrite" : "rt-load",
@@ -295,6 +295,13 @@ internal sealed partial class MetalImageCache
             foreach (var (start, end) in left.Runs)
             {
                 image.MarkCpuDirty(left.Cause, start, end);
+                foreach (var noise in left.Noise)
+                {
+                    if (noise.Start < end && noise.End > start)
+                    {
+                        image.NoteNoiseRun(Math.Max(noise.Start, start), Math.Min(noise.End, end));
+                    }
+                }
             }
         }
     }
@@ -350,7 +357,7 @@ internal sealed partial class MetalImageCache
     // makes exactly.
     private bool TryLeaveOtherLayersStale(
         in DeferredRefresh entry, bool layerOverwritten,
-        out (MetalImageDirtyCause Cause, (ulong Start, ulong End)[] Runs)? stale)
+        out (MetalImageDirtyCause Cause, (ulong Start, ulong End)[] Runs, (ulong Start, ulong End)[] Noise)? stale)
     {
         stale = null;
         var image = entry.Image;
@@ -408,7 +415,7 @@ internal sealed partial class MetalImageCache
         // The GPU write that follows clears the stale runs; the caller marks what is left again after it.
         if (count > 0)
         {
-            stale = (image.DirtyCause, left[..count].ToArray());
+            stale = (image.DirtyCause, left[..count].ToArray(), image.NoiseRuns.ToArray());
         }
 
         return true;

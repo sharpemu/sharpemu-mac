@@ -41,6 +41,18 @@ internal sealed partial class MetalImageTransfer
             : 0;
     }
 
+    public bool IsOneBlockRow(in ImageDescription description)
+    {
+        if (description.IsVolume)
+        {
+            return false;
+        }
+
+        var plan = PlanFor(description);
+        return plan.Tiles.Count == 1 && TryBandBytes(plan.Tiles[0], out var rowBytes, out _) &&
+            rowBytes >= description.Data.Size;
+    }
+
     public bool CanDiscardAliasForOverwrite(in ImageDescription target, in ImageDescription source)
     {
         if (HasDenseAliasCoverage(target)) return true;

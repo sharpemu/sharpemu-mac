@@ -58,7 +58,8 @@ public sealed unsafe partial class MetalImageAliasTests
         }
     }
 
-    // SHARPEMU_METAL_V2_ALIAS_WRITE_SKIP_LAYOUT on (the default): the target writes over all of the
+    // SHARPEMU_METAL_V2_ALIAS_WRITE_SKIP_LAYOUT alone, with ALIAS_NOISE_RUNS off (with both, a linear image is taken
+    // over: AnImageWithBytesThatMeanSomethingIsTakenOver): the target writes over all of the
     // GPU-written image through a texel layout its bytes do not fit, so that image's contents are dropped
     // when the deferred refresh resolves, proof or not. Without the proof this loses the GPU-written bytes: guest
     // memory keeps what it held before the image was drawn. That is the trade-off the switch makes - the
@@ -67,11 +68,12 @@ public sealed unsafe partial class MetalImageAliasTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void ADeferredAliasThroughAnotherLayoutIsDroppedWithoutAProofInTheDefaultMode(bool overwrite)
+    public void ADeferredAliasThroughAnotherLayoutIsDroppedWithoutAProof(bool overwrite)
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
         rig.Cache.AliasWriteSkipLayout = true;
+        rig.Cache.AliasNoiseRunsEnabled = false;
         var (source, gpu, stale) = GpuWrittenLarge(rig);
         _ = rig.Cache.TakeAliasWritesDiscarded();
         var targetRequest = Rig.Request(ImageAddress, 128, 32, ImageRole.ColorTarget);
@@ -174,6 +176,7 @@ public sealed unsafe partial class MetalImageAliasTests
         using var rig = new Rig(Device.Value);
         rig.Cache.AliasTransitionsEnabled = fused;
         rig.Cache.AliasWriteSkipLayout = skipLayout;
+        rig.Cache.AliasNoiseRunsEnabled = false;
         const uint side = 256;
         const ulong size = side * side * 4;
         var role = storage ? ImageRole.StorageImage : ImageRole.ColorTarget;
@@ -217,7 +220,7 @@ public sealed unsafe partial class MetalImageAliasTests
         }
         else if (skipLayout)
         {
-            // SHARPEMU_METAL_V2_ALIAS_WRITE_SKIP_LAYOUT on (the default): the tiled image writes over all of
+            // SHARPEMU_METAL_V2_ALIAS_WRITE_SKIP_LAYOUT with ALIAS_NOISE_RUNS off: the tiled image writes over all of
             // the linear one through a layout its texels do not fit, so the linear one's contents are dropped,
             // not written back: the tiled one loads what guest memory held before the linear one was drawn.
             // That is the trade-off the switch makes for skipping the round trip.

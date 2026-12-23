@@ -851,6 +851,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
 
             var otherOwedGuestMemory = other.IsGpuModified;
+            var dropsTexels = false;
             if (other.IsGpuModified)
             {
                 // Only the bytes the two actually share change hands. The overlap may be
@@ -873,6 +874,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     // alias and owns only the rest: its texture is stale here, so it has
                     // nothing to publish, and the image that wrote them since - this one,
                     // or one this loop publishes on its own turn - is what holds them.
+                    if (takesGpuOwnership && FitsTexels(in image.Description, in other.Description))
+                    {
+                        // Given up as noise before, perhaps: these texels the other image can read.
+                        other.ForgetNoise(otherStart, otherEnd);
+                    }
+
                     continue;
                 }
 
@@ -940,8 +947,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
+                var (dirtyStart, dirtyEnd) = image.OverlapWithin(sharedStart, sharedSize);
                 if (!takesGpuOwnership && AliasReadSkipMismatchEnabled &&
-                    !SameTexelLayout(in image.Description, in other.Description))
+                    !SameTexelLayout(in image.Description, in other.Description) &&
+                    // A clear reads the same through any layout, and what this image gave up there is all it has instead.
+                    !(other.HoldsClear && image.NoiseOverlaps(dirtyStart, dirtyEnd)))
                 {
                     // A read through a layout the written bytes do not fit gets noise on the
                     // console and would get noise here, after a retile of the other image
@@ -949,13 +959,33 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     // memory its 720p post-process transients reuse and never samples it in
                     // scenes without shadow casters: three such round trips a frame at the
                     // title. The texture keeps what it last held; the other stays
-                    // GPU-modified, so a reader whose layout does fit is still served.
+                    // GPU-modified, so a reader whose layout does fit is still served. What this image gave up
+                    // to such a write stays stale, and its refresh leaves it (KeepsNoiseForRead).
                     _aliasReadsSkipped++;
                     NoteAliasPublication("read-skip-layout", image, other, otherOwedGuestMemory, otherStart, otherEnd);
                     continue;
                 }
 
-                var (dirtyStart, dirtyEnd) = image.OverlapWithin(sharedStart, sharedSize);
+                var noise = takesGpuOwnership && !keepsDepthPlane && IsNoiseToWriter(in image.Description, other);
+                var otherOwnsRun = noise && !other.StaleOverlaps(otherStart, otherEnd);
+                if (noise && TryGiveUpReplacedRun(other, image, otherStart, otherEnd, replacesPadding: true))
+                {
+                    // Bytes the write cannot read as anything but noise (MetalImageCache.AliasNoise.cs).
+                    MarkDropped(other, otherStart, otherEnd);
+                    if (DiffersInRowLengthOnly(in image.Description, in other.Description))
+                    {
+                        _aliasNoiseRowOnly++;
+                    }
+
+                    KeepTexelsOverNoise(image, dirtyStart, dirtyEnd, otherOwnsRun);
+                    _aliasWritesDiscarded++;
+                    _aliasLayoutSkips++;
+                    _aliasNoiseRuns++;
+                    _aliasNoiseBytes += (long)sharedSize;
+                    ClassifyAlias("layout-skip-run", image, other, sharedSize);
+                    continue;
+                }
+
                 var declined = MetalAliasFallbackReason.None;
                 if (takesGpuOwnership && TryHandOverAliasRun(other, otherStart, otherEnd, out declined))
                 {
@@ -971,22 +1001,23 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
-                if (takesGpuOwnership && AliasWriteSkipLayout && declined == MetalAliasFallbackReason.RunPastHalf &&
-                    !other.Description.HasStencil && !SameTexelLayout(in image.Description, in other.Description) &&
+                if (takesGpuOwnership && declined == MetalAliasFallbackReason.RunPastHalf &&
+                    !other.Description.HasStencil && DropsTexels(in image.Description, other) &&
                     !(other.IsCpuDirty && (otherStart < other.DirtyStart || otherEnd > other.DirtyEnd)))
                 {
                     // The same over most of the other image: it keeps GPU ownership of the rest, as a
                     // hand-over leaves it, but nothing publishes the run - its bytes do not fit this layout - and this
                     // image does not reload it. Guest memory there is stale until this image's own write is published.
-                    other.MarkCpuDirty(MetalImageDirtyCause.AliasWrite, otherStart, otherEnd);
+                    MarkDropped(other, otherStart, otherEnd);
                     _aliasWritesDiscarded++;
                     _aliasLayoutSkips++;
                     ClassifyAlias("layout-skip-run", image, other, sharedSize);
                     continue;
                 }
 
+                // Whether the other image is dropped for its layout alone: its own next read keeps what it holds.
                 var discard = takesGpuOwnership && declined == MetalAliasFallbackReason.RunIsWholeOther &&
-                    ((AliasWriteSkipLayout && !SameTexelLayout(in image.Description, in other.Description)) ||
+                    ((dropsTexels = DropsTexels(in image.Description, other)) ||
                      (replaces && ReplacedRunsEnabled && !other.Description.HasStencil &&
                       (replacesPadding || _transfer.CanDiscardAliasForOverwrite(in image.Description, in other.Description))));
                 if (discard)
@@ -996,6 +1027,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     // and the other keeps nothing outside the run, so its contents are dropped instead of
                     // going out through guest memory and back in. The trailing ownership step below still
                     // runs for it.
+                    if (noise)
+                    {
+                        KeepTexelsOverNoise(image, dirtyStart, dirtyEnd, otherOwnsRun);
+                    }
+
                     _aliasWritesDiscarded++;
                     _aliasLayoutSkips++;
                     ClassifyAlias("layout-skip-whole", image, other, sharedSize);
@@ -1055,13 +1091,25 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 var narrow = !other.IsGpuModified && other.IsWatched;
                 other.ClearGpuModified();
                 var (staleStart, staleEnd) = other.OverlapWithin(address, size);
-                if (narrow && staleEnd > staleStart)
+                if (dropsTexels && !other.Description.HasStencil)
                 {
-                    other.MarkCpuDirty(MetalImageDirtyCause.AliasWrite, staleStart, staleEnd);
+                    MarkDropped(other, 0, other.Description.Data.Size);
+                    continue;
+                }
+
+                if (!narrow || staleEnd <= staleStart)
+                {
+                    (staleStart, staleEnd) = (0, other.Description.Data.Size);
+                }
+
+                if (other.NoiseRuns.Length != 0 && DropsTexels(in image.Description, other))
+                {
+                    // Dropped by an earlier write through a layout it does not fit, and written over by one again.
+                    other.MarkUnderNoise(MetalImageDirtyCause.AliasWrite, staleStart, staleEnd, givesUp: false);
                 }
                 else
                 {
-                    other.MarkCpuDirty(MetalImageDirtyCause.AliasWrite);
+                    other.MarkCpuDirty(MetalImageDirtyCause.AliasWrite, staleStart, staleEnd);
                 }
             }
         }
@@ -1912,7 +1960,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false, role: "texture");
             OrderWindowViewAfterHeldWrites(image);
-            RefreshFromGuest(image);
+            RefreshFromGuest(image, reads: true);
             NoteRefusedSampled(image, request.View.BaseLayer, request.View.LayerCount);
             image.Uses.Texture = true;
             image.NoteUse(_owner.CurrentSerial);
@@ -2521,7 +2569,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false);
-            RefreshFromGuest(image);
+            RefreshFromGuest(image, reads: true);
             if (readRole is not null)
             {
                 NoteRefusedRead(image, RefusedRead.Transfer, readRole);
@@ -3513,20 +3561,27 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         return layerBytes != 0;
     }
 
-    // Uploads the guest bytes of a CPU-dirty image through the tiler, then any stencil copy owed on top of them.
-    private void RefreshFromGuest(MetalCachedImage image)
+    // Uploads the guest bytes of a CPU-dirty image through the tiler, then any stencil copy owed on top of them. A use
+    // that only reads the image keeps the texels it gave up as noise (KeepsNoiseForRead); one that writes it, and so
+    // owns every byte afterwards, takes what guest memory holds.
+    private void RefreshFromGuest(MetalCachedImage image, bool reads = false)
     {
-        RefreshFromGuestCore(image);
+        RefreshFromGuestCore(image, reads);
         if (image.PendingStencilSource is not null)
         {
             CompletePendingStencilCopy(image);
         }
     }
 
-    private void RefreshFromGuestCore(MetalCachedImage image)
+    private void RefreshFromGuestCore(MetalCachedImage image, bool reads = false)
     {
         using var censusScope = MetalGpuReferenceCensus.Scope(MetalRefKind.ImageUpload);
         if (!image.IsCpuDirty || image.Texture == 0 || ImageDescription.IsEmptyRange(image.Description.Data))
+        {
+            return;
+        }
+
+        if (reads && KeepsNoiseForRead(image))
         {
             return;
         }
@@ -3543,7 +3598,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return;
         }
 
-        if (TryRefreshDirtyRun(image))
+        if (TryRefreshDirtyRun(image, reads))
         {
             return;
         }
@@ -3658,8 +3713,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // image is then refreshed as before, because a partial refresh that loses bytes would
     // leave the texture disagreeing with guest memory for good.
     // With run sets an image may be stale over several runs: each is refreshed alone, every
-    // one planned before any is encoded, and the half rule counts them all.
-    private bool TryRefreshDirtyRun(MetalCachedImage image)
+    // one planned before any is encoded, and the half rule counts them all. A read leaves what is noise out.
+    private bool TryRefreshDirtyRun(MetalCachedImage image, bool reads)
     {
         ref readonly var description = ref image.Description;
         // Only what the texture's levels read counts: the whole image, or for a texture
@@ -3672,10 +3727,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return false;
         }
 
-        Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[MetalCachedImage.MaxRuns];
+        Span<(ulong Start, ulong End)> wanted = stackalloc (ulong, ulong)[(2 * MetalCachedImage.MaxRuns) + 1];
+        var staleRuns = image.StaleRuns;
+        var leavesNoise = reads && image.NoiseRuns.Length != 0;
+        if (leavesNoise)
+        {
+            staleRuns = wanted[..image.StaleRunsToRead(wanted)];
+        }
+
+        Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[(2 * MetalCachedImage.MaxRuns) + 1];
         var count = 0;
         ulong stale = 0;
-        foreach (var run in image.StaleRuns)
+        foreach (var run in staleRuns)
         {
             var dirtyStart = Math.Max(run.Start, residentStart);
             var dirtyEnd = Math.Min(run.End, residentEnd);
@@ -3703,7 +3766,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             count = 1;
         }
 
-        if (count == 0 || (overHalf && !NarrowRefreshPastHalf(image) && !wholeStale))
+        if (count == 0 || (overHalf && !NarrowRefreshPastHalf(image) && !wholeStale && !leavesNoise))
         {
             _runRefusal = count == 0 ? MetalRunRefusal.NoResidentRun : MetalRunRefusal.OverHalf;
             return false;

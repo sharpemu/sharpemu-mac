@@ -104,6 +104,11 @@ internal sealed partial class MetalImageCache
         NoteRefusedRewrite(image, whole: !image.Description.HasStencil);
         image.RefreshComplete();
         image.MarkGpuModified();
+        if (!image.Description.HasStencil)
+        {
+            image.NoteHoldsClear();
+        }
+
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
         metadata.SetSliceClear(0, false);

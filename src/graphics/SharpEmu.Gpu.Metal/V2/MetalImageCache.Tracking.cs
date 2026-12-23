@@ -265,6 +265,8 @@ internal sealed partial class MetalImageCache
             UnwatchImageLocked(image);
         }
 
+        // A CPU store while nothing watched went unseen: only guest memory has it, whatever was noise there before.
+        image.ForgetNoise(0, ulong.MaxValue);
         image.WatchBegin = begin;
         image.WatchEnd = end;
         _pages.AddWatch(begin, end - begin, blockReads: false);
@@ -2808,6 +2810,11 @@ internal sealed partial class MetalImageCache
             image.NoteLayerWrite(range.BaseLayer, layerCount);
         }
 
+        if (fullImage)
+        {
+            image.NoteHoldsClear();
+        }
+
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
     }
@@ -2919,6 +2926,11 @@ internal sealed partial class MetalImageCache
 
         // Every level and layer (the range above).
         CompleteKernelWriteLocked(image);
+        if (!description.HasStencil)
+        {
+            image.NoteHoldsClear();
+        }
+
         return true;
     }
 
