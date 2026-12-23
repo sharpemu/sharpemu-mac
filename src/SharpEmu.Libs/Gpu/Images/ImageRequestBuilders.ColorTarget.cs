@@ -49,10 +49,16 @@ public static partial class ImageRequestBuilders
     /// <summary>
     /// Whether colour targets and textures carry the native colour-clear metadata: the
     /// DCC flags of a native clear and a CMASK description for a fast-cleared target.
-    /// Process-wide. The Metal backend turns it off: it implements neither and keeps its
-    /// own DCC clear tracking (see MetalGpuBackend.ConfigureSharedGpuCode).
+    /// Process-wide. The Metal backend turns it off: it keeps its own DCC clear tracking
+    /// (see MetalGpuBackend.ConfigureSharedGpuCode) and asks for the CMASK half alone.
     /// </summary>
     public static bool NativeColorClearMetadata { get; set; } = true;
+
+    /// <summary>
+    /// Whether fast-cleared colour targets carry their CMASK description when
+    /// <see cref="NativeColorClearMetadata"/> is off. Process-wide.
+    /// </summary>
+    public static bool CmaskClearMetadata { get; set; }
 
     public static uint SampleCount(uint encodedLog2) => encodedLog2 <= 3 ? 1u << (int)encodedLog2 : 0;
 
@@ -99,6 +105,7 @@ public static partial class ImageRequestBuilders
         public bool Enabled;
         public uint DrawLayerOffset;
         public bool NativeClearMetadata;
+        public bool CmaskMetadata;
         public uint NormalizedDepth;
         public ColorTargetResolution? Result;
     }
@@ -130,6 +137,7 @@ public static partial class ImageRequestBuilders
         // attachments often share the address hash, so retain four requests in each bucket.
         var enabled = words.BaseAddress != 0 && (ignoreTargetMask || (targetMask & 0xF) != 0);
         var nativeClearMetadata = NativeColorClearMetadata;
+        var cmaskMetadata = nativeClearMetadata || CmaskClearMetadata;
         var memos = _colorTargetMemos ??= new ColorTargetMemo[TargetMemoCount * TargetMemoWays];
         var bucket = TargetMemoSlot(words.BaseAddress);
         var start = bucket * TargetMemoWays;
@@ -137,7 +145,7 @@ public static partial class ImageRequestBuilders
         {
             ref var held = ref memos[start + way];
             if (held.Valid && held.Enabled == enabled && held.DrawLayerOffset == drawLayerOffset &&
-                held.NativeClearMetadata == nativeClearMetadata && held.Words.Equals(words))
+                held.NativeClearMetadata == nativeClearMetadata && held.CmaskMetadata == cmaskMetadata && held.Words.Equals(words))
             {
                 if (held.NormalizedDepth != 0) ReportNormalizedSliceRange(held.NormalizedDepth);
                 return held.Result;
@@ -155,6 +163,7 @@ public static partial class ImageRequestBuilders
             Enabled = enabled,
             DrawLayerOffset = drawLayerOffset,
             NativeClearMetadata = nativeClearMetadata,
+            CmaskMetadata = cmaskMetadata,
             NormalizedDepth = normalizedDepth,
             Result = result,
         };
@@ -506,7 +515,7 @@ public static partial class ImageRequestBuilders
             }
         }
         // DCC takes precedence. CMASK register clears apply only to single-sample color targets.
-        if (NativeColorClearMetadata && !words.DccEnabled && words.FastClear && words.CmaskAddress != 0 &&
+        if ((NativeColorClearMetadata || CmaskClearMetadata) && !words.DccEnabled && words.FastClear && words.CmaskAddress != 0 &&
             !words.FmaskCompression && !words.WriteVrsRateHintToCmask &&
             !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget &&
             PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear))

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Xunit;
@@ -68,11 +69,12 @@ public sealed class ColorTargetMemoTests
     [Fact]
     public void NativeMetadataModeIsPartOfTheMemoKey()
     {
-        var previous = ImageRequestBuilders.NativeColorClearMetadata;
+        var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
         var words = RegisterWords.Color(0x32000000, 64, 64, GuestTileMode.RenderTarget);
         words = words with { Info = words.Info | (1u << 13), CmaskAddress = 0x34000000, ClearWord0 = 0xff000000 };
         try
         {
+            ImageRequestBuilders.CmaskClearMetadata = false;
             ImageRequestBuilders.NativeColorClearMetadata = true;
             var enabled = ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value;
             Assert.True(enabled.Request.Description.Metadata.NativeColorClear);
@@ -85,8 +87,41 @@ public sealed class ColorTargetMemoTests
         }
         finally
         {
-            ImageRequestBuilders.NativeColorClearMetadata = previous;
+            (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata) = previous;
         }
+    }
+
+    // The Metal backend: its own DCC tracking, and the CMASK description alone.
+    [Fact]
+    public void CmaskMetadataAloneDescribesTheTileMaskAndIsPartOfTheMemoKey()
+    {
+        var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
+        var words = RegisterWords.Color(0x36000000, 64, 64, GuestTileMode.RenderTarget);
+        words = words with { Info = words.Info | (1u << 13), CmaskAddress = 0x37000000, ClearWord0 = 0xff000000 };
+        try
+        {
+            ImageRequestBuilders.NativeColorClearMetadata = false;
+            ImageRequestBuilders.CmaskClearMetadata = false;
+            Assert.Equal(MetadataKind.None, Metadata(words).Kind);
+
+            ImageRequestBuilders.CmaskClearMetadata = true;
+            var described = Metadata(words);
+            Assert.Equal(MetadataKind.Cmask, described.Kind);
+            Assert.True(described.NativeColorClear);
+            Assert.Equal(new GuestSpan(0x37000000, 0x1000), described.Range);
+            Assert.Equal(1f, described.PackedColorClear.Float32_3);
+
+            // A target the colour block does not fast-clear, and one that has DCC keys, name no tile mask.
+            Assert.Equal(MetadataKind.None, Metadata(words with { Info = words.Info & ~(1u << 13) }).Kind);
+            Assert.NotEqual(MetadataKind.Cmask, Metadata(words with { Info = words.Info | (1u << 28), DccAddress = 0x38000000 }).Kind);
+        }
+        finally
+        {
+            (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata) = previous;
+        }
+
+        static MetadataDescription Metadata(in ColorTargetWords words) =>
+            ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description.Metadata;
     }
 
     [Fact]

@@ -331,12 +331,19 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         long imageWriteSequence;
         // The scanned slices' write order (AdoptDccMetadataLocked); a request with more slices brings its own array.
         Span<long> layerWrites = stackalloc long[DccLayerWriteStackSlices];
+        var hasCmask = TakeCmask(ref request, out var cmask);
         // One hold for the lookup and the DCC metadata the request brings: a texture
         // binding takes the lock once, and only a DCC slice scan takes it again.
         using (var held = _lock.Hold())
         {
             result = LookUpImageLocked(ref request, exactFormat);
             scanDcc = AdoptDccMetadataLocked(result, in request, out imageWriteSequence, ref layerWrites);
+        }
+
+        if (hasCmask)
+        {
+            request.Description.Metadata = cmask;
+            MaterializeCmaskClear(result, in request, in cmask, metadataBaseLayer);
         }
 
         if (scanDcc)

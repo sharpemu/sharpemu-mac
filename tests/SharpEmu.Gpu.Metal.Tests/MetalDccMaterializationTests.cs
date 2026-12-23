@@ -116,7 +116,15 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
             return Pending;
         }
 
-        public void FillGuestRange(ulong address, ulong size, uint value) => Fills++;
+        // Set by a test that wants the fill to reach guest memory.
+        public Action<ulong, ulong, uint>? Filled;
+
+        public void FillGuestRange(ulong address, ulong size, uint value)
+        {
+            Fills++;
+            Filled?.Invoke(address, size, value);
+        }
+
         public void NoteGuestWrite(ulong address, ulong size) { }
         public bool WaitForGpu() => true;
 
