@@ -60,6 +60,94 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
         AssertCleared(rig.Read(TargetAddress));
     }
 
+    // The newer clear covers both layers, which no pass over the first can perform: it is encoded before the pass. The
+    // older one of the first layer alone must not become that pass's load action, over it.
+    [Theory]
+    [InlineData(0u, 2u, 0L, 2L)]
+    // A newer clear of other pixels says nothing about the older one.
+    [InlineData(1u, 1u, 1L, 1L)]
+    public void AnOlderClearIsNotFoldedOverANewerOneOfTheSamePixels(uint newerLayer, uint newerLayers, long folded, long encoded)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        _ = host.TakeClearFolding();
+        using (host.BeginPreparation())
+        {
+            var target = rig.Target(TargetAddress, layers: 2);
+            var attachment = ((IRenderHost)host).AcquireColorAttachment(in target);
+            var texture = rig.TextureOf(TargetAddress, layers: 2);
+            rig.Clear(texture, new SubresourceRange(0, 1, 0, 1), blue: false);
+            rig.Clear(texture, new SubresourceRange(0, 1, newerLayer, newerLayers), blue: true);
+            host.BeginRendering(Rig.PassOver(attachment.View));
+            Assert.Equal(0, host.PendingClearCount);
+            host.EndRendering();
+        }
+
+        Assert.Equal((folded, encoded), host.TakeClearFolding());
+        byte[] expected = newerLayer == 0 ? [0x00, 0x00, 0xFF, 0xFF] : ClearedPixel;
+        Assert.Equal(expected, rig.Read(TargetAddress)[..4]);
+    }
+
+    // A draw whose pipeline is still being built may be left out only if no clear waits for its pass. A clear of a depth
+    // texture it is not attached to waits for another pass either way.
+    [Fact]
+    public void AWaitingDepthClearOfAnotherTextureDoesNotKeepADrawFromBeingLeftOut()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        host.AsynchronousGraphics = true;
+        var depth = NewDepthTexture(Device.Value);
+        try
+        {
+            using (host.BeginPreparation())
+            {
+                var target = rig.Target(TargetAddress);
+                var attachment = ((IRenderHost)host).AcquireColorAttachment(in target);
+                var state = Rig.PassOver(attachment.View);
+                _ = host.TakeLeaveOutCounters();
+                ((IMetalImageCacheOwner)host).ClearTextureDepthStencil(
+                    depth, Depth32Float, new SubresourceRange(0, 1, 0, 1), Width, Height, 1f, 0, clearDepth: true, clearStencil: false);
+                Assert.Equal(1, host.PendingClearCount);
+                _ = host.MayLeaveOutWhileCompiling(in state);
+                Assert.Equal(0, host.TakeLeaveOutCounters().Clears);
+
+                rig.Clear((nint)attachment.View.Handle);
+                Assert.False(host.MayLeaveOutWhileCompiling(in state));
+                Assert.Equal(1, host.TakeLeaveOutCounters().Clears);
+
+                host.BeginRendering(in state);
+                Assert.Equal(0, host.PendingClearCount);
+                host.EndRendering();
+            }
+        }
+        finally
+        {
+            MetalNative.SendVoid(depth, MetalNative.Selector("release"));
+        }
+
+        AssertCleared(rig.Read(TargetAddress));
+    }
+
+    private const ulong Depth32Float = 252;
+
+    private static nint NewDepthTexture(nint device)
+    {
+        var descriptor = MetalNative.Send(
+            MetalNative.Send(MetalNative.Class("MTLTextureDescriptor"), MetalNative.Selector("alloc")), MetalNative.Selector("init"));
+        MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setPixelFormat:"), (nuint)Depth32Float);
+        MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setWidth:"), Width);
+        MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setHeight:"), Height);
+        // MTLStorageModePrivate, MTLTextureUsageRenderTarget.
+        MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setStorageMode:"), 2);
+        MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setUsage:"), 4);
+        var texture = MetalNative.Send(device, MetalNative.Selector("newTextureWithDescriptor:"), descriptor);
+        MetalNative.SendVoid(descriptor, MetalNative.Selector("release"));
+        Assert.NotEqual(0, texture);
+        return texture;
+    }
+
     [Fact]
     public void ATransferOfTheClearedTextureEncodesTheClearFirst()
     {
@@ -272,20 +360,20 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
 
         public (ulong Start, ulong End, ulong Delta) Remap { set => _backing.Remap = value; }
 
-        public static ImageRequest Request(ulong address, ImageRole role)
+        public static ImageRequest Request(ulong address, ImageRole role, uint layers = 1)
         {
             var description = ImageDescription.Create();
-            description.Data = new GuestSpan(address, ImageBytes);
+            description.Data = new GuestSpan(address, ImageBytes * layers);
             description.PixelFormat = GpuFormat.R8G8B8A8Unorm;
             description.GuestFormat = GuestPixelFormat.Bits8_8_8_8UNorm;
             description.Type = GuestImageType.Color2D;
             description.Extent = new GpuExtent3D(Width, Height, 1);
-            description.Resources = new SubresourceCount(1, 1);
+            description.Resources = new SubresourceCount(1, layers);
             description.Pitch = Width;
             description.BytesPerBlock = 4;
             description.Samples = 1;
             description.TileMode = GuestTileMode.Linear;
-            description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = ImageBytes, Pitch = Width, Height = Height };
+            description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = ImageBytes * layers, Pitch = Width, Height = Height };
             var view = ImageViewDescription.Default with
             {
                 Format = GpuFormat.R8G8B8A8Unorm,
@@ -297,30 +385,32 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
             return new ImageRequest(description, view, role);
         }
 
-        public ColorTargetState Target(ulong address)
+        public ColorTargetState Target(ulong address, uint layers = 1)
         {
-            var request = Request(address, ImageRole.ColorTarget);
+            var request = Request(address, ImageRole.ColorTarget, layers);
             var image = Host.ImageCache.FindImage(ref request);
             var resolution = new ColorTargetResolution(
                 request, address, ImageBytes, new GpuExtent2D(Width, Height), 0, 0, 1, default, false, false, default);
             return new ColorTargetState(in resolution, 0, image);
         }
 
-        public nint TextureOf(ulong address)
+        public nint TextureOf(ulong address, uint layers = 1)
         {
-            var request = Request(address, ImageRole.Texture);
+            var request = Request(address, ImageRole.Texture, layers);
             var texture = Host.ImageCache.GetImage(Host.ImageCache.FindImage(ref request)).Texture;
             Assert.NotEqual(0, texture);
             return texture;
         }
 
-        public void Clear(nint texture)
+        public void Clear(nint texture) => Clear(texture, new SubresourceRange(0, 1, 0, 1), blue: false);
+
+        public void Clear(nint texture, SubresourceRange range, bool blue)
         {
             var color = default(GpuClearColor);
-            color.Float32_0 = 1f;
+            color.Float32_0 = blue ? 0f : 1f;
+            color.Float32_2 = blue ? 1f : 0f;
             color.Float32_3 = 1f;
-            ((IMetalImageCacheOwner)Host).ClearTextureColor(
-                texture, (ulong)PixelFormatRgba8Unorm, new SubresourceRange(0, 1, 0, 1), Width, Height, in color);
+            ((IMetalImageCacheOwner)Host).ClearTextureColor(texture, (ulong)PixelFormatRgba8Unorm, in range, Width, Height, in color);
         }
 
         public static RenderingState PassOver(GpuImageHandle view)

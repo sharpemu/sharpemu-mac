@@ -242,6 +242,7 @@ internal sealed class ProgramSourceEntry
     public (ShaderProgram Handle, ShaderStageResources Stage)? PendingPipeline { get; set; }
     public ConstantFill? ConstantFill { get; init; }
     public BoundedFill? BoundedFill { get; init; }
+    public ImageFill? ImageFill { get; init; }
     public HtileMaskShader? HtileMaskShader { get; init; }
     public BoundedCopy? BoundedCopy { get; init; }
     public bool StoresUniformValues { get; init; }
@@ -2595,6 +2596,7 @@ internal sealed partial class ShaderProgramCache
             HasShaderCalls = program.Instructions.Any(instruction => instruction.Opcode == "SSwappcB64"),
             ConstantFill = source.Stage == ShaderStage.Compute ? ConstantFillDetector.Detect(program) : null,
             BoundedFill = source.Stage == ShaderStage.Compute ? BoundedFillDetector.Detect(program) : null,
+            ImageFill = source.Stage == ShaderStage.Compute ? ImageFillDetector.Detect(program) : null,
             HtileMaskShader = source.Stage == ShaderStage.Compute && source.Registered.Frontend is null ? HtileMaskShader.Detect(program) : null,
             BoundedCopy = source.Stage == ShaderStage.Compute ? BoundedFillDetector.DetectCopy(program, source.Hash) : null,
             StoresUniformValues = source.Stage == ShaderStage.Compute && GuardedStoreDetector.StoresOnlyUniformValues(program),
@@ -4046,6 +4048,7 @@ internal sealed partial class ShaderProgramCache
             HasBitwiseExclusiveOr = entry.HasBitwiseExclusiveOr,
             ConstantFill = entry.ConstantFill,
             BoundedFill = entry.BoundedFill,
+            ImageFill = entry.ImageFill,
             HtileMaskShader = entry.HtileMaskShader,
             BoundedCopy = entry.BoundedCopy,
             StoresUniformValues = entry.StoresUniformValues,

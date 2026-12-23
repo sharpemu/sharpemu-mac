@@ -246,7 +246,7 @@ public sealed partial class RenderExecutor
         }
 
         // The host consumers the recorder offers the dispatch to before running it, in this order:
-        // a metadata clear, a constant fill, a bounded fill, a bounded copy and an image clear.
+        // a metadata clear, a constant fill, a bounded fill, a bounded copy, an image clear and an image fill.
         // A retried dispatch was declined by all of them when it suspended.
         record.Retried = retried;
         if (!retried && indirectArgumentsAddress == 0)
@@ -261,6 +261,7 @@ public sealed partial class RenderExecutor
             record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.ImageFill = DecodeImageFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             if (record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
                 _host.TryPostWordCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Modulus, wordCopy.Words))
             {
@@ -320,7 +321,8 @@ public sealed partial class RenderExecutor
         var resources = input.Stage.Resources;
         Diagnostics.DispatchRunTally.NoteResolved(computeProgram.Program.Id, resources.Images, resources.Samplers, program.Bindings?.UsesTableBlock == true,
             program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null,
-            record.MetadataClearCount != 0 || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null || record.ImageClear is not null,
+            record.MetadataClearCount != 0 || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
+            record.ImageClear is not null || record.ImageFill is not null,
             computeProgram.KnownWrite is not null);
         Record(record);
     }
@@ -393,8 +395,9 @@ public sealed partial class RenderExecutor
         record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.ImageFill = DecodeImageFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
-                            record.ImageClear is not null || record.MaskedHtileClear is not null))
+                            record.ImageClear is not null || record.ImageFill is not null || record.MaskedHtileClear is not null))
         {
             _pool.Return(record);
             return null;
@@ -433,7 +436,8 @@ public sealed partial class RenderExecutor
     // starts its pipeline's compile when it resolves. The compiles of the dispatches queued behind one that waits for its
     // module then run on the free compiler slots meanwhile, instead of one at a time as the render thread reaches each.
     // A dispatch decoded as a fill, copy or clear, which the recorder may consume without its pipeline, or that runs no
-    // group starts nothing. (Every direct dispatch carries metadata probes, which match only when the recorder checks them.)
+    // group starts nothing. An image fill starts its own: only a host that holds a depth image over its bytes consumes it.
+    // (Every direct dispatch carries metadata probes, which match only when the recorder checks them.)
     internal void StartComputePipeline(ResolvedDispatch record)
     {
         if (!record.Skipped && record.Program is { Available: true, Consumed: false, ImageCopy: null } computeProgram &&

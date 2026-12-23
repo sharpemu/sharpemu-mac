@@ -87,6 +87,7 @@ internal sealed partial class MetalRenderHost
         try
         {
             EndEncoders(PassEndCause.Other);
+            MaterializePendingClears();
             var encoder = PassProfileEnabled
                 ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.HostCompute, "texture-stats")
                 : MetalNative.Send(EnsureCommandBuffer(), SelLodStatsComputeEncoder);

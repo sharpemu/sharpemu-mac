@@ -190,6 +190,32 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         }
     }
 
+    // A clear waits for a pass that can perform it, or for something that reads its texture. A dispatch does not name the
+    // textures it reaches through the heap, so it has to be taken as reading every one.
+    [Fact]
+    public void ADispatchReadsTheClearOfATextureItReachesThroughTheHeap()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const int textures = 2;
+        const uint layerBytes = 256; // one texel of a linear layer, padded to the pitch
+        var heap = Build(rig, textures, records: textures, tableRecords: textures);
+        var keys = Enumerable.Range(0, Lanes).Select(static lane => lane % textures).ToArray();
+        _ = Pass(rig, heap, keys);
+        var before = Pass(rig, heap, keys);
+        AssertTexel(before[1], Expected(1), "before the clear");
+
+        const uint white = 0xFFFFFFFF;
+        Assert.True(rig.Host.TryClearImageFromKernelFill(heap.Textures[1], 2 * layerBytes, [white]));
+        Assert.Equal(1, rig.Host.PendingClearCount);
+        var after = Pass(rig, heap, keys);
+        Assert.Equal(0, rig.Host.PendingClearCount);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            AssertTexel(after[lane], keys[lane] == 1 ? [1, 1, 1, 1] : Expected(0), $"after the clear, lane {lane}");
+        }
+    }
+
     // Two identical dispatches in one submission are what dispatch replay serves. A program that reads the heap is
     // never replayed: the engine does not seal it (RenderRecorder.IsReplayable) and the host would refuse its capture
     // (MetalRenderHost.Replay.cs), because each dispatch prepares its own heap views. Both read what one alone reads.

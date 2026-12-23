@@ -685,6 +685,14 @@ internal sealed class RecordingRenderHost : IRenderHost
         return KernelFillAccepted;
     }
 
+    public bool ImageFillAccepted { get; set; }
+
+    public bool TryClearImageFromImageFill(in ShaderStageResources stage, in ImageFillCandidate fill)
+    {
+        Calls.Add($"image_fill {fill.Width}x{fill.Height}x{fill.Layers} {fill.Component0:X8},{fill.Component1:X8},{fill.Component2:X8},{fill.Component3:X8}");
+        return ImageFillAccepted;
+    }
+
     public void NoteKernelFillFallback(string reason) => Calls.Add($"kernel_fill_fallback {reason}");
 
     public void NoteWholeWrite(ulong address, ulong size) => Calls.Add($"whole_write {address:X} {size:X}");
