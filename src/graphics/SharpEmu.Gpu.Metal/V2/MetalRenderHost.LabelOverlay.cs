@@ -31,6 +31,17 @@ namespace SharpEmu.Gpu.Metal.V2;
 internal sealed partial class MetalRenderHost
 {
     private readonly MetalPendingWriteOverlay _labelOverlay = new(MetalV2Diagnostics.OverlayPageFilter);
+
+    /// <summary>
+    /// Tests: an entry in the label (or the command-processor) overlay that no GPU write record covers and no completion
+    /// retires, as a label or a held CP store is once its record retired and before its bytes land, so the concurrent
+    /// owner test reports the overlay itself. <see cref="ReleaseOverlayBytesForTest"/> drops it.
+    /// </summary>
+    internal object HoldOverlayBytesForTest(bool label, ulong address, ReadOnlySpan<byte> bytes) =>
+        (label ? _labelOverlay : _cpOverlay).AddHeld(address, bytes);
+
+    internal void ReleaseOverlayBytesForTest(bool label, object handle) =>
+        (label ? _labelOverlay : _cpOverlay).Release(handle);
     private long _labelOverlayHits;
     private readonly MetalPendingWriteOverlay.RawBytesReader _labelBaselineReader;
     private static readonly bool LabelReaderReuse =

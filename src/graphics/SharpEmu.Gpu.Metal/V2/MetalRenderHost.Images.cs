@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
@@ -562,14 +563,17 @@ internal sealed partial class MetalRenderHost
 
     public void NoteHtileCleared(ulong address) => _imageCache.NoteHtileCleared(address);
 
+    // The three stand-ins for a consumed fill or clear dispatch below log the bytes they take the clear of in the GPU write log
+    // (no pending record: what owns them now is the image or the bytes written): a program resolution ahead of the dispatch
+    // that read any of them is refused at its take (IConcurrentResolveHost.ImageClearWritesLogged).
     public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)
     {
         _ = EnsureCommandBuffer();
-        return _imageCache.TryClearImageFromBuffer(address, size, packedClear);
+        return LogHostClear(_imageCache.TryClearImageFromBuffer(address, size, packedClear), address, size);
     }
 
     public bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue) =>
-        _imageCache.TryAbsorbDccFill(address, size, fillValue);
+        LogHostClear(_imageCache.TryAbsorbDccFill(address, size, fillValue), address, size);
 
     public bool TryFillDccMetadata(ulong address, ulong size, uint fillValue)
     {
@@ -580,7 +584,32 @@ internal sealed partial class MetalRenderHost
 
         _imageCache.RecordDccFill(address, size, fillValue);
         FillGuestMemory(address, size, fillValue);
-        return true;
+        return LogHostClear(true, address, size);
+    }
+
+    // A metadata clear changes what the image cache holds about the surface and writes no guest bytes; the ranges the
+    // dispatch would have stored to are logged all the same, so a resolution that read any of them is made again.
+    public void NoteConsumedWrites(ulong address, ulong size) => _ = LogHostClear(true, address, size);
+
+    // SHARPEMU_PREFETCH_EXACT_CLEARS=0 (or off): the prefetch refuses every job resolved ahead of a consumed clear again
+    // (ImageClearWritesLogged false), so the clears log nothing either, as before the log existed: no extra refusals and
+    // no faster log wrap. Tests set it on one host.
+    internal bool LogHostClears
+    {
+        get => _logHostClears ?? LiveSwitches.PrefetchExactClears.Value != 0;
+        set => _logHostClears = value;
+    }
+
+    private bool? _logHostClears;
+
+    private bool LogHostClear(bool taken, ulong address, ulong size)
+    {
+        if (taken && LogHostClears)
+        {
+            _gpuWrites.LogHostWrite(address, size);
+        }
+
+        return taken;
     }
 
     public void PrepareMemoryWritingDraw()

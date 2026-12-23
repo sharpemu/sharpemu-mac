@@ -121,9 +121,25 @@ public interface IConcurrentResolveHost
     // of refused for the effect (ParallelProgramPrefetch.ExactEffects). False keeps the blunt refusal.
     bool KernelFillWritesLogged => false;
 
+    // A dispatch the recorder consumed as a compute image clear (DispatchEffectKind.ImageClear: the host's
+    // TryClearImageFromBuffer, TryAbsorbDccFill, TryFillDccMetadata) logged its destination range where
+    // IsStillCurrentAcrossDispatches finds it, as a kernel fill does, and changed nothing else a program resolution reads
+    // (guest bytes only, through the ownership answers): a job resolved ahead of it is checked instead of refused
+    // (ParallelProgramPrefetch.ExactClears). False keeps the blunt refusal.
+    bool ImageClearWritesLogged => false;
+
+    // On the render thread, right after IsStillCurrent or IsStillCurrentAcrossDispatches accepted the assumptions: the host
+    // decided the take by a shortcut whose verify mode asks the prefetch to resolve the work again and compare
+    // (ParallelProgramPrefetch.VerifyTake). False on a host without such a shortcut.
+    bool TakeVerifies(object assumptions) => false;
+
     // On the render thread, for a dispatch's resolution that may have read guest memory before the dispatches ahead of
     // it ran: the answers hold, and none of the GPU writes those dispatches recorded covers what it read.
     bool IsStillCurrentAcrossDispatches(object assumptions) => IsStillCurrent(assumptions);
+
+    // IsStillCurrentAcrossDispatches asked again for a take already checked (a verify path telling a race from a hole
+    // after a difference): the same answer, without counting the take a second time in the host's diagnostics.
+    bool StillHoldsUncounted(object assumptions) => IsStillCurrentAcrossDispatches(assumptions);
 
     // On the render thread, once a taken resolution's assumptions were checked: the host may reuse
     // them for a later resolution.

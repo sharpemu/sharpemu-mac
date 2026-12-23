@@ -744,6 +744,14 @@ internal sealed partial class RenderRecorder
                     $"constant=0x{program.ConstantStoreValue ?? 0:X8}.");
             }
 
+            foreach (ref readonly var written in probes)
+            {
+                if (written.Written)
+                {
+                    _host.NoteConsumedWrites(written.Address, written.Bytes);
+                }
+            }
+
             return true;
         }
 

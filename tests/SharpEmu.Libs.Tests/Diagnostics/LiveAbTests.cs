@@ -370,4 +370,21 @@ public sealed class LiveAbTests
     public void AFlagRefusesAValueItDoesNotKnow(string value) =>
         Assert.Contains($"SHARPEMU_DIRECT_FINAL_RECORDS={value} is not 0 or 1",
             Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseFlagEnvironment("SHARPEMU_DIRECT_FINAL_RECORDS", value)).Message);
+
+    [Theory]
+    [InlineData(null, false, 1)]
+    [InlineData(null, true, 2)]
+    [InlineData(" ", true, 2)]
+    [InlineData("1", true, 1)]
+    [InlineData("0", true, 0)]
+    [InlineData(" Verify ", false, 2)]
+    public void AVerifiedSwitchTakesItsThirdStateFromTheValueOrTheSharedVerifySwitch(string? value, bool verifiesByDefault, int expected) =>
+        Assert.Equal(expected, LiveSwitches.ParseVerifiedEnvironment("SHARPEMU_TAKE_OWNED_SHORTCUT", value, verifiesByDefault));
+
+    [Theory]
+    [InlineData("2")]
+    [InlineData("check")]
+    public void AVerifiedSwitchRefusesAValueItDoesNotKnow(string value) =>
+        Assert.Contains($"SHARPEMU_TAKE_OWNED_SHORTCUT={value} is not 0, 1 or verify",
+            Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseVerifiedEnvironment("SHARPEMU_TAKE_OWNED_SHORTCUT", value, verifiesByDefault: false)).Message);
 }

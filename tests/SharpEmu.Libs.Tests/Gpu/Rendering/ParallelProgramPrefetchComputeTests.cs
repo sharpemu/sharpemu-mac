@@ -48,6 +48,7 @@ public sealed class ParallelProgramPrefetchComputeTests : IDisposable
         internal int Checks, CrossChecks;
         internal bool FillWritesLogged = true;
         public bool KernelFillWritesLogged => FillWritesLogged;
+        public bool ImageClearWritesLogged => FillWritesLogged;
         public void BeginConcurrentResolve() { }
         public object EndConcurrentResolve() => this;
         public bool IsStillCurrent(object assumptions)
@@ -175,6 +176,12 @@ public sealed class ParallelProgramPrefetchComputeTests : IDisposable
     [InlineData(DispatchEffectKind.KernelFill, true)]
     [InlineData(DispatchEffectKind.KernelCopy, false)]
     [InlineData(DispatchEffectKind.KernelCopy, true)]
+    [InlineData(DispatchEffectKind.ImageClear, false)]
+    [InlineData(DispatchEffectKind.ImageClear, true)]
+    [InlineData(DispatchEffectKind.ConstantFill, true)]
+    [InlineData(DispatchEffectKind.DccFill, false)]
+    [InlineData(DispatchEffectKind.MetadataClear, false)]
+    [InlineData(DispatchEffectKind.MetadataClear, true)]
     public void AKernelFillOrCopyRefusesOnlyAJobWhoseReadsItsLoggedWriteCovers(DispatchEffectKind kind, bool covers)
     {
         var banks = Banks().Snapshot();
@@ -190,7 +197,7 @@ public sealed class ParallelProgramPrefetchComputeTests : IDisposable
         Assert.Equal(0, refused[(int)ParallelProgramPrefetch.ComputeRefusal.Effects]);
         Assert.Equal(covers ? 1 : 0, refused[(int)ParallelProgramPrefetch.ComputeRefusal.Ownership]);
         var report = _prefetch.TakeComputeReport();
-        Assert.Contains($"{(kind == DispatchEffectKind.KernelFill ? "kernel_fill" : "kernel_copy")}=1", report);
+        Assert.Contains($"{kind switch { DispatchEffectKind.KernelFill => "kernel_fill", DispatchEffectKind.KernelCopy => "kernel_copy", DispatchEffectKind.ConstantFill => "constant_fill", DispatchEffectKind.DccFill => "dcc_fill", DispatchEffectKind.MetadataClear => "metadata_clear", _ => "image_clear" }}=1", report);
         Assert.Contains($"exact_effects=(mode=on,refused={(covers ? 1 : 0)},taken={(covers ? 0 : 1)},", report);
     }
 
@@ -204,10 +211,12 @@ public sealed class ParallelProgramPrefetchComputeTests : IDisposable
     [InlineData(DispatchEffectKind.Consumed, true, true)]
     [InlineData(DispatchEffectKind.ImageCopy, true, true)]
     [InlineData(DispatchEffectKind.KnownWrite, true, true)]
-    [InlineData(DispatchEffectKind.MetadataClear, true, true)]
-    [InlineData(DispatchEffectKind.ConstantFill, true, true)]
-    [InlineData(DispatchEffectKind.DccFill, true, true)]
-    [InlineData(DispatchEffectKind.ImageClear, true, true)]
+    [InlineData(DispatchEffectKind.MetadataClear, false, true)]
+    [InlineData(DispatchEffectKind.MetadataClear, true, false)]
+    [InlineData(DispatchEffectKind.ConstantFill, false, true)]
+    [InlineData(DispatchEffectKind.DccFill, true, false)]
+    [InlineData(DispatchEffectKind.ImageClear, false, true)]
+    [InlineData(DispatchEffectKind.ImageClear, true, false)]
     public void TheBluntRuleRefusesEveryOtherKindAndAllOfThemWhenExactEffectsAreOff(DispatchEffectKind kind, bool exact, bool logged)
     {
         _prefetch.ExactEffects = exact;
@@ -223,6 +232,42 @@ public sealed class ParallelProgramPrefetchComputeTests : IDisposable
         Assert.Equal(1, Refused(ParallelProgramPrefetch.ComputeRefusal.Effects));
         Assert.True(Take(banks, behind));
         Assert.Contains($"exact_effects=(mode={(exact && logged ? "on" : "off")},refused=0,taken=0,", _prefetch.TakeComputeReport());
+    }
+
+    // SHARPEMU_PREFETCH_EXACT_CLEARS=0 (the property) puts an image clear back under the blunt rule, kernel fills not.
+    [Fact]
+    public void AnImageClearIsBluntWhenExactClearsAreOff()
+    {
+        _prefetch.ExactClears = ParallelProgramPrefetch.ExactClearMode.Off;
+        var banks = Banks().Snapshot();
+        var ahead = Resolved(banks, gate: 3);
+        _prefetch.NoteDispatchEffect(DispatchEffectKind.ImageClear);
+        _prefetch.AdvanceGate(4);
+        _prefetch.WaitIdle();
+        Assert.False(Take(banks, ahead));
+        Assert.Equal(0, _concurrent.CrossChecks);
+        Assert.Equal(1, Refused(ParallelProgramPrefetch.ComputeRefusal.Effects));
+        Assert.Contains(",clears=off,", _prefetch.TakeComputeReport());
+    }
+
+    // =verify of SHARPEMU_PREFETCH_EXACT_CLEARS resolves a job taken across an image clear again and compares, without
+    // the look-ahead's own =verify; a job taken with no clear after its start is not resolved again.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExactClearsVerifyResolvesAgainOnlyAJobTakenAcrossAClear(bool clear)
+    {
+        _prefetch.ExactClears = ParallelProgramPrefetch.ExactClearMode.Verify;
+        var banks = Banks().Snapshot();
+        var ahead = Resolved(banks, gate: 3);
+        _prefetch.NoteDispatchEffect(clear ? DispatchEffectKind.ImageClear : DispatchEffectKind.KernelFill);
+        _prefetch.AdvanceGate(4);
+        var resolutions = _pipelines.ComputeAheadResolutions;
+        Assert.True(Take(banks, ahead));
+        Assert.Equal(resolutions + (clear ? 1 : 0), _pipelines.ComputeAheadResolutions);
+        var report = _prefetch.TakeComputeReport();
+        Assert.Contains(",clears=verify,", report);
+        Assert.EndsWith($"dispatch_verify=(verified={(clear ? 1 : 0)},raced=0,failed=0)", report);
     }
 
     // =verify resolves a job taken across a kernel fill again and finds the same program.
