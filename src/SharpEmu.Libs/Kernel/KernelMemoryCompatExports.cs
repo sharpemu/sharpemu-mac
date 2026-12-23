@@ -5186,6 +5186,9 @@ public static partial class KernelMemoryCompatExports
 
                 case 's':
                     {
+                        // A string with a precision needs no terminator: what follows it may not be mapped. A wide
+                        // output's narrow string is measured in characters, whose bytes are not known beforehand.
+                        var longest = precision < 0 || (wideOutput && lengthMod != PrintfLength.Long) ? 1_048_576UL : (ulong)precision;
                         var strAddr = argumentSource.NextGpArg();
                         TracePrintfStringArgument(ctx, lengthMod == PrintfLength.Long ? "l" : "", strAddr);
                         if (strAddr == 0)
@@ -5194,7 +5197,7 @@ public static partial class KernelMemoryCompatExports
                         }
                         else if (lengthMod == PrintfLength.Long)
                         {
-                            if (TryReadWideCString(ctx, strAddr, 1_048_576, out var wideUnits))
+                            if (TryReadWideCString(ctx, strAddr, longest, out var wideUnits))
                             {
                                 var str = DecodeWideUnits(wideUnits);
                                 if (!wideOutput)
@@ -5208,7 +5211,7 @@ public static partial class KernelMemoryCompatExports
                                 sb.Append("(null)");
                             }
                         }
-                        else if (TryReadCString(ctx, strAddr, 1_048_576, out var strBytes))
+                        else if (TryReadCString(ctx, strAddr, longest, out var strBytes))
                         {
                             var str = (wideOutput ? Encoding.UTF8 : Encoding.Latin1).GetString(strBytes);
                             if (precision >= 0 && str.Length > precision)

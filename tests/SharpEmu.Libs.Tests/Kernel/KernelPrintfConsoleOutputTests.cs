@@ -211,6 +211,20 @@ public sealed class KernelPrintfConsoleOutputTests
         Assert.Equal(new byte[] { 0xFF, 0xFF, 0xFF, 0xFF, 0, 0xAA }, written);
     }
 
+    // A string with a precision needs no terminator, so the bytes after it may not be mapped.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStringWithAPrecisionIsNotReadPastIt(bool wide)
+    {
+        const ulong end = Base + MemorySize;
+        var text = wide ? Encoding.Unicode.GetBytes("abcd") : Encoding.ASCII.GetBytes("abcd");
+        var (context, memory) = Prepare(Encoding.ASCII.GetBytes(wide ? "[%.*ls]" : "[%.*s]"), [4L, (long)(end - (ulong)text.Length)]);
+        Assert.True(memory.TryWrite(end - (ulong)text.Length, text));
+        KernelMemoryCompatExports.Vsnprintf(context);
+        Assert.Equal("[abcd]", ReadOutput(context, memory));
+    }
+
     private static string Print(string format, params object[] arguments)
     {
         var (context, memory) = Prepare(Encoding.Latin1.GetBytes(format), arguments);
