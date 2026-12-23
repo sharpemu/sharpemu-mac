@@ -70,10 +70,10 @@ public sealed class MetalPassLoadsTests
         Span<bool> blends = [true, false];
         Span<nint> masks = [AllChannels, AllChannels];
         Span<nint> channels = [AllChannels, AllChannels];
-        Assert.Equal(0b10u, MetalPassLoads.OverwriteMask(true, 0b11, 1, blends, masks, channels));
+        Assert.Equal(0b10u, MetalPassLoads.OverwriteMask(true, false, 0b11, 1, blends, masks, channels));
 
         masks[1] = 0x7;
-        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 0b11, 1, blends, masks, channels));
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, false, 0b11, 1, blends, masks, channels));
 
         var draw = FullScreen() with { OverwriteMask = 0b10 };
         Assert.False(MetalPassLoads.OverwritesAttachment(draw, 0, Width, Height));
@@ -95,7 +95,7 @@ public sealed class MetalPassLoadsTests
         Assert.Equal(
             overwrites ? 1u : 0u,
             MetalPassLoads.OverwriteMask(
-                true, 1, 1, [false], [MetalV2Formats.ColorWriteMask(guestMask)], [MetalV2Formats.ColorChannels(format)]));
+                true, false, 1, 1, [false], [MetalV2Formats.ColorWriteMask(guestMask)], [MetalV2Formats.ColorChannels(format)]));
     }
 
     [Fact]
@@ -104,11 +104,13 @@ public sealed class MetalPassLoadsTests
         Span<bool> blends = [false];
         Span<nint> masks = [AllChannels];
         Span<nint> channels = [AllChannels];
-        Assert.Equal(1u, MetalPassLoads.OverwriteMask(true, 1, 1, blends, masks, channels));
-        Assert.Equal(0u, MetalPassLoads.OverwriteMask(false, 1, 1, blends, masks, channels));
+        Assert.Equal(1u, MetalPassLoads.OverwriteMask(true, false, 1, 1, blends, masks, channels));
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(false, false, 1, 1, blends, masks, channels));
         // The program returns nothing for the attachment.
-        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 0, 1, blends, masks, channels));
-        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 1, 4, blends, masks, channels));
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, false, 0, 1, blends, masks, channels));
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, false, 1, 4, blends, masks, channels));
+        // A sample mask or an alpha of the program's own may leave the one sample out.
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, true, 1, 1, blends, masks, channels));
 
         Assert.False(MetalPassLoads.OverwritesAttachment(FullScreen() with { OverwriteMask = 0 }, 0, Width, Height));
     }
@@ -121,6 +123,22 @@ public sealed class MetalPassLoadsTests
 
         var half = new MetalPassLoads.Viewport(0, 0, Width / 2, Height);
         Assert.False(MetalPassLoads.OverwritesAttachment(FullScreen() with { Viewport = half }, 0, Width, Height));
+
+        // The vertices reach past a viewport in the middle of the target and span all of it; only what
+        // lies in the viewport is drawn. Upside down (a negative height) it is the same rectangle.
+        var wide = FullScreen() with
+        {
+            Positions = Positions((-2, 2), (2, 2), (-2, -2), (2, -2), (0, 0), (0, 0)),
+            PrimitiveType = Mtl.PrimitiveTriangleStrip,
+            VertexCount = 4,
+        };
+        Assert.True(MetalPassLoads.OverwritesAttachment(wide, 0, Width, Height));
+        var middle = new MetalPassLoads.Viewport(Width / 4, Height / 4, Width / 2, Height / 2);
+        Assert.False(MetalPassLoads.OverwritesAttachment(wide with { Viewport = middle }, 0, Width, Height));
+        Assert.False(MetalPassLoads.OverwritesAttachment(
+            wide with { Viewport = new MetalPassLoads.Viewport(Width / 4, Height * 3 / 4, Width / 2, -(double)Height / 2) }, 0, Width, Height));
+        Assert.True(MetalPassLoads.OverwritesAttachment(
+            wide with { Viewport = new MetalPassLoads.Viewport(0, Height, Width, -(double)Height) }, 0, Width, Height));
 
         // A scissor beyond the render area is clamped to it, which still covers everything.
         Assert.True(MetalPassLoads.OverwritesAttachment(

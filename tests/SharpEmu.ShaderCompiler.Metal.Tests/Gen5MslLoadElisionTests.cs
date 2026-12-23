@@ -196,6 +196,11 @@ public sealed class Gen5MslLoadElisionTests
             Instruction(0, "VRcpF32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Vector(6)], [Gen5Operand.Vector(6)])))
             .FetchedPosition);
 
+        // Registers swapped by an index of M0: any of them may hold the position now.
+        Assert.Null(CompileFetching(WithBeforeExport(program,
+            Instruction(0, "VSwaprelB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Vector(11)], [Gen5Operand.Vector(12)])))
+            .FetchedPosition);
+
         // More arithmetic than a full-screen program has.
         var many = Enumerable.Range(0, Gen5MslVertexPosition.MaxNodes).Select(static _ =>
             Instruction(0, "VAddF32", Gen5ShaderEncoding.Vop2, [Gen5Operand.Vector(6), Gen5Operand.Vector(6)], [Gen5Operand.Vector(6)]));

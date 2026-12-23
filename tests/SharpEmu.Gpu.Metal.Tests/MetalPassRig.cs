@@ -120,7 +120,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
     public GraphicsPipelineDescription PipelineDescription(
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
         string? discardWhen = null, uint? layer = null, (string Source, Gen5MslMeshInfo Info)? meshProgram = null,
-        Gen5MslVertexPosition? fetchedPosition = null)
+        Gen5MslVertexPosition? fetchedPosition = null, PixelInputInfo? pixelInfo = null)
     {
         var overwrites = knownPositions || fetchedPosition is not null;
         mesh |= meshProgram is not null;
@@ -260,6 +260,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
             VertexProgram = vertex,
             VertexStage = new ShaderProgramInfo { Stage = ShaderStageKind.Vertex, Hash = id },
             PixelProgram = pixel,
+            PixelInfo = pixelInfo,
             PixelStage = new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, Hash = id + 1 },
             StaticParameters = parameters,
         };

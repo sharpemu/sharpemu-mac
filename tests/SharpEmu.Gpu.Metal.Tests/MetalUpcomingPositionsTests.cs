@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Metal;
@@ -147,6 +148,25 @@ public sealed class MetalUpcomingPositionsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void APipelineThatMayLeaveAPixelOutLoadsTheTarget()
+    {
+        using var rig = RequireRig();
+        if (rig is null) return;
+        WriteVertices(rig, UnitQuad, 0, half: false);
+        WriteIndices(rig, GpuIndexType.Uint16, [0, 1, 2, 2, 1, 3]);
+        WriteScale(rig, 2f);
+        void Loads(string why, Action<PipelineStaticParameters>? change = null, PixelInputInfo? pixelInfo = null) =>
+            Assert.True(Draw(rig, Indexed(), change: change, pixelInfo: pixelInfo).Skipped == (0L, 0L), why);
+
+        // The program's own sample mask or alpha decides the one sample; lines fill no triangle.
+        Loads("sample mask", pixelInfo: new PixelInputInfo { SampleMaskExportEnable = true });
+        Loads("alpha to coverage", static parameters => parameters.AlphaToCoverageEnable = true);
+        Loads("lines", static parameters => parameters.PolygonMode = GpuPolygonMode.Line);
+        Loads("write mask", static parameters => parameters.SetColorMask(0, 0x7));
+        Assert.Equal((1L, (long)ImageBytes), Draw(rig, Indexed()).Skipped);
+    }
+
+    [Fact]
     public void SwitchedOffTheTargetIsLoaded()
     {
         using var rig = RequireRig();
@@ -205,11 +225,13 @@ public sealed class MetalUpcomingPositionsTests(ITestOutputHelper output)
 
     // Draws the whole target once, from a CPU-written target whose upload waits for the pass.
     private static ((long Known, long Unknown) Positions, (long Images, long Bytes) Skipped) Draw(
-        MetalPassRig rig, in UpcomingDraw upcoming, GpuPrimitiveTopology topology = GpuPrimitiveTopology.TriangleList)
+        MetalPassRig rig, in UpcomingDraw upcoming, GpuPrimitiveTopology topology = GpuPrimitiveTopology.TriangleList,
+        Action<PipelineStaticParameters>? change = null, PixelInputInfo? pixelInfo = null)
     {
         var host = rig.Host;
-        var description = rig.PipelineDescription([GpuFormat.R8G8B8A8Unorm], ["float4(1, 0, 0, 1)"], fetchedPosition: Scaled);
+        var description = rig.PipelineDescription([GpuFormat.R8G8B8A8Unorm], ["float4(1, 0, 0, 1)"], fetchedPosition: Scaled, pixelInfo: pixelInfo);
         description.StaticParameters.Topology = topology;
+        change?.Invoke(description.StaticParameters);
         var pipeline = host.CreateGraphicsPipeline(description);
         host.ImageCache.InvalidateMemory(TargetAddress, ImageBytes);
         _ = host.TakeFetchedPositions();

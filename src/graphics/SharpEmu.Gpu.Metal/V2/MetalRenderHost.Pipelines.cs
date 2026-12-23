@@ -1168,7 +1168,8 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>The colour attachments every fragment of the pipeline writes whole: the
     /// pixel program returns a value for it and cannot discard, blending is off (as the
-    /// pipeline state below decides it) and the write mask has every channel. One sample.</summary>
+    /// pipeline state below decides it), the write mask has every channel, and neither a sample
+    /// mask the program exports nor its alpha decides the coverage. One sample.</summary>
     private static uint OverwriteMaskOf(GraphicsPipelineDescription description, MetalShaderModule? pixelModule)
     {
         var parameters = description.StaticParameters;
@@ -1187,6 +1188,7 @@ internal sealed partial class MetalRenderHost
 
         return MetalPassLoads.OverwriteMask(
             pixelModule is not null && pixelModule.Shader.CannotDiscard,
+            description.PixelInfo is { SampleMaskExportEnable: true } || parameters.AlphaToCoverageEnable,
             pixelModule?.Shader.ColorOutputMask ?? 0,
             parameters.Samples,
             blends,

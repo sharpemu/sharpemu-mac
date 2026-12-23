@@ -815,7 +815,8 @@ internal sealed partial class MetalRenderHost
         Array.Clear(_elidedLoads);
         if (!MetalV2Diagnostics.ElideLoads || entry is null ||
             (entry.ConstantPositions is null && entry.FetchedPosition is null) ||
-            entry.OverwriteMask == 0 || entry.Mesh is not null || entry.CullsEverything || upcoming.VertexCount == 0)
+            entry.OverwriteMask == 0 || entry.Mesh is not null || entry.CullsEverything ||
+            entry.FillMode != Mtl.TriangleFillModeFill || upcoming.VertexCount == 0)
         {
             return;
         }

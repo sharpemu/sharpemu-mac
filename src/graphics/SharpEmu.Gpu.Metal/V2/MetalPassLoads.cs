@@ -47,17 +47,20 @@ internal static class MetalPassLoads
     /// <summary>
     /// The colour attachments every fragment of a pipeline writes whole: its pixel program
     /// cannot discard and returns a value for the attachment, blending is off and the write
-    /// mask has every channel the attachment's format stores, at one sample per pixel.
+    /// mask has every channel the attachment's format stores, at one sample per pixel. With
+    /// <paramref name="coverageFromProgram"/> the program's outputs decide the coverage too (a
+    /// sample mask, alpha to coverage) and may leave even the one sample out.
     /// </summary>
     public static uint OverwriteMask(
         bool cannotDiscard,
+        bool coverageFromProgram,
         uint colorOutputMask,
         uint samples,
         ReadOnlySpan<bool> blends,
         ReadOnlySpan<nint> writeMasks,
         ReadOnlySpan<nint> channels)
     {
-        if (!cannotDiscard || samples > 1)
+        if (!cannotDiscard || coverageFromProgram || samples > 1)
         {
             return 0;
         }
@@ -111,6 +114,16 @@ internal static class MetalPassLoads
         if (positions is null || draw.VertexCount == 0 ||
             (ulong)draw.FirstVertex + draw.VertexCount > Gen5MslShader.ConstantPositionVertexCount ||
             positions.Length < Gen5MslShader.ConstantPositionVertexCount * 4)
+        {
+            return false;
+        }
+
+        // Nothing is drawn outside the viewport, however far the vertices reach.
+        var viewport = draw.Viewport;
+        if (Math.Min(viewport.OriginX, viewport.OriginX + viewport.Width) > EdgeSlack ||
+            Math.Min(viewport.OriginY, viewport.OriginY + viewport.Height) > EdgeSlack ||
+            !(Math.Max(viewport.OriginX, viewport.OriginX + viewport.Width) >= width - EdgeSlack) ||
+            !(Math.Max(viewport.OriginY, viewport.OriginY + viewport.Height) >= height - EdgeSlack))
         {
             return false;
         }

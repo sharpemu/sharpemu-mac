@@ -224,6 +224,7 @@ public static partial class Gen5MslTranslator
 
                 if (IsBranch(opcode) || IsIndirectControlFlow(opcode) ||
                     opcode.Contains("Movrel", StringComparison.Ordinal) ||
+                    opcode.Contains("Swaprel", StringComparison.Ordinal) ||
                     opcode.Contains("exec", StringComparison.OrdinalIgnoreCase) ||
                     opcode.Contains("Cmpx", StringComparison.Ordinal) ||
                     opcode.Contains("Cmpsx", StringComparison.Ordinal))
