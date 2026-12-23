@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -177,6 +178,18 @@ public static partial class ImageRequestBuilders
         {
             Console.Error.WriteLine(
                 $"[LOADER][INFO] normalized an exclusive 3D color-target slice range to depth={depth} count={normalized}");
+        }
+    }
+
+    private static readonly ConcurrentDictionary<GpuFormat, bool> _ignoredCmaskClears = new();
+
+    private static void ReportIgnoredCmaskClear(GpuFormat format, in ColorTargetWords words)
+    {
+        if (_ignoredCmaskClears.TryAdd(format, true))
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] a colour target's fast clear through its CMASK is ignored: format={format} clear0=0x{words.ClearWord0:X8} " +
+                $"cmask=0x{words.CmaskAddress:X16} address=0x{words.BaseAddress:X16}");
         }
     }
 
@@ -517,13 +530,19 @@ public static partial class ImageRequestBuilders
         // DCC takes precedence. CMASK register clears apply only to single-sample color targets.
         if ((NativeColorClearMetadata || CmaskClearMetadata) && !words.DccEnabled && words.FastClear && words.CmaskAddress != 0 &&
             !words.FmaskCompression && !words.WriteVrsRateHintToCmask &&
-            !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget &&
-            PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear))
+            !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget)
         {
             var sliceSize = NativeColorClear.CmaskSliceSize(width, height);
             var metadataSize = sliceSize * description.TransferLayers;
-            if (sliceSize != 0 && (words.CmaskAddress & 4095) == 0 &&
-                metadataSize <= ulong.MaxValue - words.CmaskAddress)
+            // Zero is every format's zero colour; the second clear word, which a larger texel needs, is not carried here.
+            var decoded = PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear) ||
+                bytesPerElement <= sizeof(uint) && words.ClearWord0 == 0;
+            if (!decoded || sliceSize == 0 || (words.CmaskAddress & 4095) != 0 ||
+                metadataSize > ulong.MaxValue - words.CmaskAddress)
+            {
+                ReportIgnoredCmaskClear(targetFormat.HostFormat, in words);
+            }
+            else
             {
                 description.Metadata.Kind = MetadataKind.Cmask;
                 description.Metadata.Range = new GuestSpan(words.CmaskAddress, metadataSize);

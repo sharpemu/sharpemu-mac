@@ -1908,7 +1908,7 @@ internal sealed partial class MetalRenderHost :
     }
 
     void IMetalImageCacheOwner.FillGuestRange(ulong address, ulong size, uint value) =>
-        FillGuestMemory(address, size, value);
+        FillGuestMemory(address, size, value, allowHost: false);
 
     void IMetalImageCacheOwner.NoteGuestWrite(ulong address, ulong size) =>
         NoteGuestMemoryWrite(address, size, MetalGpuWriteOrigin.ImageWriteback);
@@ -1946,7 +1946,8 @@ internal sealed partial class MetalRenderHost :
 
     private bool TryFillGuestMemoryOnHost(ulong address, ulong size, uint value)
     {
-        if (!CanWriteGuestOnHost(address, size))
+        // Recorded work may still read a colour target's mask as it was before this fill (MetalImageCache.CmaskClears.cs).
+        if (!CanWriteGuestOnHost(address, size) || _imageCache.OverlapsCmask(address, size))
         {
             return false;
         }
@@ -2181,7 +2182,8 @@ internal sealed partial class MetalRenderHost :
         // write, so the poll that usually follows it does not wait for a submission.
         // Not when recorded work still writes the source: the host would have to read it,
         // which waits for that work (a DMA of a count or a query result the GPU produced).
-        if (allowHost && CanWriteGuestOnHost(destination, size) && !HostCopyWouldWait(source, size))
+        if (allowHost && CanWriteGuestOnHost(destination, size) && !HostCopyWouldWait(source, size) &&
+            !_imageCache.OverlapsCmask(destination, size))
         {
             CopyGuestBytesOnHost(destination, source, size);
             _imageCache.InvalidateMemory(destination, size);
@@ -3381,7 +3383,7 @@ internal sealed partial class MetalRenderHost :
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +
             $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} " +
             $"cmask_clears={_imageCache.TakeCmaskClears()} cmask_dropped={_imageCache.TakeCmaskClearsDropped()} " +
-            $"cmask_unsettled={_imageCache.TakeCmaskUnsettled()} " +
+            $"cmask_unsettled={_imageCache.TakeCmaskUnsettled()} cmask_waits={_imageCache.TakeCmaskWaits()} " +
             $"depth_clear_loads_ro={_imageCache.TakeReadOnlyDepthClearLoads()} stencil_planes_moved={_imageCache.TakeMovedStencilPlanes()} " +
             // Shaders whose control flow the structured emitter could express, against
             // the ones that fell back to the PC dispatcher: a dispatcher shader keeps the

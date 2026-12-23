@@ -126,7 +126,18 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
         }
 
         public void NoteGuestWrite(ulong address, ulong size) { }
-        public bool WaitForGpu() => true;
+
+        public int Waits;
+
+        // Set by a test in which a wait changes what is pending.
+        public Action? Waited;
+
+        public bool WaitForGpu()
+        {
+            Waits++;
+            Waited?.Invoke();
+            return true;
+        }
 
         public readonly List<SubresourceRange> ClearRanges = [];
 

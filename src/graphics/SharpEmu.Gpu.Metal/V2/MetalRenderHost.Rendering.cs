@@ -914,7 +914,8 @@ internal sealed partial class MetalRenderHost
         var colors = new System.Text.StringBuilder();
         for (var index = 0; index < state.ColorAttachmentCount && index < MaxColorAttachments; index++)
         {
-            colors.Append(index == 0 ? "" : ",").Append(state.ColorAttachments[index].IsClear ? "clear" : _elidedLoads[index] ? "elided" : "load");
+            colors.Append(index == 0 ? "" : ",").Append(
+                state.ColorAttachments[index].IsClear ? "clear" : _overrideClear[index] ? "folded-clear" : _elidedLoads[index] ? "elided" : "load");
         }
 
         ref readonly var depth = ref state.DepthStencilAttachment;
@@ -3147,11 +3148,13 @@ internal sealed partial class MetalRenderHost
             }
 
             var mapping = target.Resolution.ExportMapping;
-            var color = default(GpuClearColor);
-            color.Float32_0 = logical[(int)mapping.Map(0)];
-            color.Float32_1 = logical[(int)mapping.Map(1)];
-            color.Float32_2 = logical[(int)mapping.Map(2)];
-            color.Float32_3 = logical[(int)mapping.Map(3)];
+            var color = new MtlClearColor
+            {
+                Red = logical[(int)mapping.Map(0)],
+                Green = logical[(int)mapping.Map(1)],
+                Blue = logical[(int)mapping.Map(2)],
+                Alpha = logical[(int)mapping.Map(3)],
+            };
             var view = target.Resolution.Request.View;
             var range = new SubresourceRange(0, 1, 0, Math.Max(view.LayerCount, 1));
             ClearAttachmentTexture(
@@ -3175,8 +3178,7 @@ internal sealed partial class MetalRenderHost
         uint height,
         in GpuClearColor color)
     {
-        _ = pixelFormat;
-        ClearAttachmentTexture(texture, in range, width, height, in color);
+        ClearAttachmentTexture(texture, in range, width, height, MetalClearColor(in color, pixelFormat));
     }
 
     void IMetalImageCacheOwner.ClearTextureDepthStencil(
@@ -3196,7 +3198,7 @@ internal sealed partial class MetalRenderHost
         {
             // Waits for the pass that draws over it, as a colour clear does (ClearAttachmentTexture). A clear that also
             // clears stencil is encoded: a pass that attaches the texture for its depth alone could not perform it.
-            QueueClear(texture, in range, width, height, new GpuClearColor { Float32_0 = depth }, pixelFormat);
+            QueueClear(texture, in range, width, height, new MtlClearColor { Red = depth }, pixelFormat);
             return;
         }
 
@@ -3267,13 +3269,26 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // Metal takes a clear colour in doubles and converts it to the attachment's format: to integers for an integer one,
+    // whose clear value holds integers.
+    internal static MtlClearColor MetalClearColor(in GpuClearColor color, ulong pixelFormat) => pixelFormat switch
+    {
+        MtlFormat.R8Uint or MtlFormat.Rg8Uint or MtlFormat.Rgba8Uint or MtlFormat.R16Uint or MtlFormat.Rg16Uint or
+        MtlFormat.Rgba16Uint or MtlFormat.R32Uint or MtlFormat.Rg32Uint or MtlFormat.Rgba32Uint or MtlFormat.Rgb10A2Uint =>
+            new MtlClearColor { Red = color.Uint32_0, Green = color.Uint32_1, Blue = color.Uint32_2, Alpha = color.Uint32_3 },
+        MtlFormat.R8Sint or MtlFormat.Rg8Sint or MtlFormat.Rgba8Sint or MtlFormat.R16Sint or MtlFormat.Rg16Sint or
+        MtlFormat.Rgba16Sint or MtlFormat.R32Sint or MtlFormat.Rg32Sint or MtlFormat.Rgba32Sint =>
+            new MtlClearColor { Red = color.Int32_0, Green = color.Int32_1, Blue = color.Int32_2, Alpha = color.Int32_3 },
+        _ => new MtlClearColor { Red = color.Float32_0, Green = color.Float32_1, Blue = color.Float32_2, Alpha = color.Float32_3 },
+    };
+
     /// <summary>A clear of one subresource, either folded into a pass or encoded alone.</summary>
     private void ClearAttachmentTexture(
         nint texture,
         in SubresourceRange range,
         uint width,
         uint height,
-        in GpuClearColor color)
+        in MtlClearColor color)
     {
         // An attachment acquired before this clear was asked for is uploaded before it,
         // as its acquire used to, and never over it.
@@ -3298,7 +3313,7 @@ internal sealed partial class MetalRenderHost
     }
 
     private void QueueClear(
-        nint texture, in SubresourceRange range, uint width, uint height, in GpuClearColor color, ulong depthPixelFormat)
+        nint texture, in SubresourceRange range, uint width, uint height, in MtlClearColor color, ulong depthPixelFormat)
     {
         // Retained for as long as it waits. A clear is asked for while its image is
         // being looked up and the lookups that follow can replace that image's
@@ -3316,7 +3331,7 @@ internal sealed partial class MetalRenderHost
             Interlocked.Increment(ref _clearsEncoded);
             EncodeDepthStencilClearPass(
                 pending.Texture, pending.DepthPixelFormat, pending.Range, pending.Width, pending.Height,
-                pending.Color.Float32_0, stencil: 0, clearDepth: true, clearStencil: false);
+                (float)pending.Color.Red, stencil: 0, clearDepth: true, clearStencil: false);
         }
         else
         {
@@ -3340,7 +3355,7 @@ internal sealed partial class MetalRenderHost
         SubresourceRange Range,
         uint Width,
         uint Height,
-        GpuClearColor Color,
+        MtlClearColor Color,
         ulong DepthPixelFormat)
     {
         public bool IsDepth => DepthPixelFormat != 0;
@@ -3591,7 +3606,7 @@ internal sealed partial class MetalRenderHost
                 // a pass that clears its depth itself supersedes them all.
                 if (!state.DepthStencilAttachment.DepthClear && depthClear is null)
                 {
-                    depthClear = pending.Color.Float32_0;
+                    depthClear = (float)pending.Color.Red;
                     folded = true;
                 }
 
@@ -3616,13 +3631,7 @@ internal sealed partial class MetalRenderHost
                 // which is what it would have been, overwritten where it lay. A pass that
                 // clears this attachment itself supersedes all of them the same way.
                 _overrideClear[attachment] = true;
-                _overrideClearColor[attachment] = new MtlClearColor
-                {
-                    Red = pending.Color.Float32_0,
-                    Green = pending.Color.Float32_1,
-                    Blue = pending.Color.Float32_2,
-                    Alpha = pending.Color.Float32_3,
-                };
+                _overrideClearColor[attachment] = pending.Color;
                 folded = true;
             }
 
@@ -3730,7 +3739,7 @@ internal sealed partial class MetalRenderHost
         in SubresourceRange range,
         uint width,
         uint height,
-        in GpuClearColor color)
+        in MtlClearColor color)
     {
         Interlocked.Increment(ref _clearsEncoded);
         _clearPasses++;
@@ -3746,13 +3755,7 @@ internal sealed partial class MetalRenderHost
             var colors = MetalNative.Send(descriptor, SelColorAttachments);
             var attachment = MetalNative.SendAtIndex(colors, SelObjectAtIndex, 0);
             ConfigureClearAttachment(attachment, texture, in range);
-            MetalNative.SendVoidClearColor(attachment, SelSetClearColor, new MtlClearColor
-            {
-                Red = color.Float32_0,
-                Green = color.Float32_1,
-                Blue = color.Float32_2,
-                Alpha = color.Float32_3,
-            });
+            MetalNative.SendVoidClearColor(attachment, SelSetClearColor, color);
             MetalV2Native.SendVoidValue(descriptor, SelSetRenderTargetWidth, Math.Max(width, 1));
             MetalV2Native.SendVoidValue(descriptor, SelSetRenderTargetHeight, Math.Max(height, 1));
             if (range.LayerCount > 1)

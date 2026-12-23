@@ -1594,7 +1594,7 @@ internal sealed partial class MetalImageCache
     /// <summary>Caller holds the lock.</summary>
     private void RecordDccFillLocked(ulong address, ulong size, byte code, bool record)
     {
-        ForgetRecordedDccFillsLocked(address, size);
+        CutRecordedDccFillsLocked(address, size);
         if (record)
         {
             ForgetDccRunMarkersLocked(null, address, size);
@@ -1616,6 +1616,8 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        // One store over a layer of a colour target's mask says nothing about the other layers a fill cleared.
+        var cut = Volatile.Read(ref _cmaskRangeCount) != 0 && OverlapsCmaskLocked(address, size);
         // Enumerated in place, not over a copy: this runs for every GPU store. Removing the
         // current entry and writing a value through its reference leave the enumeration valid.
         foreach (var (start, fill) in _recordedDccFills)
@@ -1630,6 +1632,12 @@ internal sealed partial class MetalImageCache
                 System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_recordedDccFills, start).AwaitingOwnWrite = false;
                 Epochs.NoteDccChanged();
                 continue;
+            }
+
+            if (cut)
+            {
+                CutRecordedDccFillsLocked(address, size);
+                return;
             }
 
             RemoveRecordedDccFillLocked(start);
@@ -1654,6 +1662,59 @@ internal sealed partial class MetalImageCache
                 Epochs.NoteDccChanged();
             }
         }
+    }
+
+    // Ends what recorded fills leave in the range; what they leave around it stays recorded. Caller holds the lock.
+    private void CutRecordedDccFillsLocked(ulong address, ulong size)
+    {
+        if (!MayHoldRecordedDccFill(address, size))
+        {
+            return;
+        }
+
+        var end = address + size;
+        List<(ulong Address, RecordedDccFill Fill)>? around = null;
+        foreach (var (start, fill) in _recordedDccFills)
+        {
+            var fillEnd = start + fill.Size;
+            if (address >= fillEnd || start >= end)
+            {
+                continue;
+            }
+
+            if (start < address)
+            {
+                (around ??= []).Add((start, fill with { Size = address - start }));
+            }
+
+            if (fillEnd > end)
+            {
+                (around ??= []).Add((end, fill with { Size = fillEnd - end }));
+            }
+
+            RemoveRecordedDccFillLocked(start);
+            Epochs.NoteDccChanged();
+        }
+
+        foreach (var (start, fill) in around ?? [])
+        {
+            SetRecordedDccFillLocked(start, fill);
+        }
+    }
+
+    /// <summary>
+    /// A metadata fill recorded with <see cref="RecordDccFill"/> was written. One the host stored, with no GPU work left to
+    /// land over it, is over: its bytes speak for themselves, and the next store there is not the fill's own.
+    /// </summary>
+    public void NoteDccFillWritten(ulong address, ulong size)
+    {
+        if (_owner.HasPendingGpuWrite(address, size))
+        {
+            return;
+        }
+
+        using var held = _lock.Hold();
+        CutRecordedDccFillsLocked(address, size);
     }
 
     /// <summary>
@@ -2734,6 +2795,7 @@ internal sealed partial class MetalImageCache
         }
 
         var texture = image.Texture;
+        var pixelFormat = shape.PixelFormat;
         var clearRange = range;
         if (reinterprets)
         {
@@ -2741,13 +2803,14 @@ internal sealed partial class MetalImageCache
             if (view != image.Texture)
             {
                 texture = view;
+                pixelFormat = MetalV2Formats.PixelFormat(viewFormat);
                 clearRange = new SubresourceRange(0, 1, 0, layerCount);
             }
         }
 
         var width = Math.Max(image.Description.Extent.Width >> (int)range.BaseLevel, 1);
         var height = Math.Max(image.Description.Extent.Height >> (int)range.BaseLevel, 1);
-        _owner.ClearTextureColor(texture, image.Shape.PixelFormat, in clearRange, width, height, in clear);
+        _owner.ClearTextureColor(texture, pixelFormat, in clearRange, width, height, in clear);
         NoteRefusedRewrite(image, fullImage);
         image.RefreshComplete();
         image.MarkGpuModified();
@@ -2779,6 +2842,12 @@ internal sealed partial class MetalImageCache
         }
 
         using var held = _lock.Hold();
+        // A colour target's mask is read back from its bytes, so its fill is written there, not kept in an image over it.
+        if (IsCmaskLocked(address, size))
+        {
+            return false;
+        }
+
         var selected = ResourceSlotIdentifier.Invalid;
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {

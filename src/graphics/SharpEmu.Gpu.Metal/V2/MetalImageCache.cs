@@ -134,7 +134,7 @@ internal interface IMetalImageCacheOwner
         return any;
     }
 
-    // Fills a guest byte range with a repeating dword on the GPU.
+    // Fills a guest byte range that is metadata with a repeating dword, in the order of recorded work.
     void FillGuestRange(ulong address, ulong size, uint value);
 
     // Recorded work stores into this guest range, so a later read of these bytes
@@ -171,6 +171,7 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // The colour's components are integers where the texture's pixel format is one.
     void ClearTextureColor(nint texture, ulong pixelFormat, in SubresourceRange range, uint width, uint height, in GpuClearColor color);
 
     void ClearTextureDepthStencil(

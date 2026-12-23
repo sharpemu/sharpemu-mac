@@ -225,6 +225,7 @@ internal sealed partial class MetalRenderHost
         }
 
         _imageCache.InvalidateMemoryFromGpu(address, size);
+        _imageCache.NoteFillRecorded(address, size, value);
         NoteGuestMemoryWrite(address, size, MetalGpuWriteOrigin.Fill);
         Interlocked.Increment(ref _gpuFills);
     }

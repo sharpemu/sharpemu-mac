@@ -584,6 +584,7 @@ internal sealed partial class MetalRenderHost
 
         _imageCache.RecordDccFill(address, size, fillValue);
         FillGuestMemory(address, size, fillValue);
+        _imageCache.NoteDccFillWritten(address, size);
         return LogHostClear(true, address, size);
     }
 

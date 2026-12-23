@@ -2879,7 +2879,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             return;
         }
 
-        if (size <= MaxStagedCommandProcessorFillBytes && size % sizeof(uint) == 0)
+        // A colour target's mask is filled as metadata, which keeps what the fill leaves there (MetalImageCache.CmaskClears.cs).
+        if (size <= MaxStagedCommandProcessorFillBytes && size % sizeof(uint) == 0 && !_imageCache.OverlapsCmask(address, size))
         {
             Span<uint> pattern = stackalloc uint[(int)(MaxStagedCommandProcessorFillBytes / sizeof(uint))];
             pattern = pattern[..(int)(size / sizeof(uint))];
