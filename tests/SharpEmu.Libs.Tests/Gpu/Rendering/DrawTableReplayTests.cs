@@ -30,7 +30,7 @@ public sealed class DrawTableReplayTests : IDisposable
     public void Dispose() => _fatal.Dispose();
 
     // A program whose bindings are its flattened table and nothing else (or a written buffer, or nothing at all).
-    private static ShaderProgramInfo TableProgram(ShaderStageKind stage, ulong hash, bool table = true, bool writes = false)
+    private static ShaderProgramInfo TableProgram(ShaderStageKind stage, ulong hash, bool table = true, bool writes = false, bool reads = false)
     {
         var info = new ShaderResourceInfo();
         return new ShaderProgramInfo
@@ -38,7 +38,7 @@ public sealed class DrawTableReplayTests : IDisposable
             Stage = stage,
             Hash = hash,
             ParameterExportMask = 1,
-            Buffers = writes ? [new BufferResourceInfo(false, true, false, false, false, 16, 0)] : [],
+            Buffers = writes || reads ? [new BufferResourceInfo(false, writes, false, false, false, 16, 0)] : [],
             Resources = new SpecializedResourceInfo { Info = info },
             Bindings = BindingLayout.Allocate(info, [], usesGlobalDataShare: false, usesFlattenedTable: table, usesShaderBase: false),
         };
@@ -266,5 +266,53 @@ public sealed class DrawTableReplayTests : IDisposable
         Assert.Equal(1, Count("replay_draw"));
         Assert.Equal(2, _pipelines.Calls.Count(call => call == "try_create_graphics_pipeline"));
         Assert.Equal(2, Count("seal_draw"));
+    }
+
+    // A host that binds a stage's buffers and table again (IRenderHost.RebindsReplayedStages) is offered a draw that
+    // differs in those alone. The draw after it is compared with the one the host keeps (KeepsReboundDraw): the third draw
+    // here repeats the first, and only a host that still holds the first may take it as a repeat.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ADrawWithATableOfItsOwnReplaysOnAHostThatRebindsIt(bool keepsRebound)
+    {
+        _host.RebindsReplayedStages = true;
+        _host.KeepsReboundDraw = keepsRebound;
+        Draw([1, 2, 3]);
+        Draw([1, 2, 4]);
+        Draw([1, 2, 3]);
+        Draw([1, 2, 3]);
+
+        Assert.Equal(4, Count("draw 3 1 0 0"));
+        Assert.Equal(1, Count("commit Graphics"));
+        Assert.Equal(keepsRebound ? 2 : 1, Count("replay_rebound vertex=True pixel=False"));
+        Assert.Equal(keepsRebound ? 1 : 2, Count("replay_draw"));
+    }
+
+    [Fact]
+    public void ADrawWithBuffersOfItsOwnReplaysOnAHostThatRebindsThem()
+    {
+        var reading = TableProgram(ShaderStageKind.Vertex, 0x7AB1_E005, reads: true);
+        _host.RebindsReplayedStages = true;
+        Draw([1, 2, 3], reading, writtenBuffers: [BufferDescriptor(VertexBase, 16, 1)]);
+        Draw([1, 2, 5], reading, writtenBuffers: [BufferDescriptor(VertexBase + 0x100, 16, 1)]);
+
+        AssertBothDrawn();
+        Assert.Equal(1, Count("commit Graphics"));
+        Assert.Equal(1, Count("replay_rebound vertex=True pixel=False"));
+        Assert.Equal(0, Count("replay_draw"));
+    }
+
+    // An image word that differs beside the table is not the host's to bind again.
+    [Fact]
+    public void AnImageOfItsOwnBesideTheTableDrawsInFull()
+    {
+        _host.RebindsReplayedStages = true;
+        Draw([1, 2, 3], images: [[0x1000, 0, 0, 0, 0, 0, 0, 0]]);
+        Draw([1, 2, 4], images: [[0x2000, 0, 0, 0, 0, 0, 0, 0]]);
+
+        AssertBothDrawn();
+        Assert.Equal(0, Count("replay_"));
+        Assert.Equal(2, Count("commit Graphics"));
     }
 }

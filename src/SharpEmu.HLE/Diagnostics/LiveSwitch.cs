@@ -277,6 +277,9 @@ public static class LiveSwitches
     // Dispatches with no wait between them share a buffer without an order (DispatchChain.KeepsOverlap).
     public static readonly LiveSwitch OverlapBuffersApart = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART"));
 
+    // A draw with other buffers or another table than the sealed one replays with them bound again (MetalRenderHost.Replay.cs).
+    public static readonly LiveSwitch DrawBufferReplay = Add(Flag("SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY"));
+
     // Whether a mesh draw whose counts the GPU writes may run cached meshlets (MetalRenderHost.IndirectMeshlets.cs).
     public static readonly LiveSwitch IndirectMeshlets = Add(Flag("SHARPEMU_METAL_V2_INDIRECT_MESHLETS"));
 

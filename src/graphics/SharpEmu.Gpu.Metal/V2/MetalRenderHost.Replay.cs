@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -32,7 +33,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// fault-buffer word, or a bindless image table is never captured. The one exception is the flattened table of a dispatch
 /// (FlattenedTableReplay) or a draw (DrawTableReplay): the captured pointer names this submission's upload of the sealed
 /// table, which the serial check keeps to this submission; a dispatch with another table writes the argument buffer again
-/// (TryReplayDispatch's replaceTable), a draw with another table is not replayed (the engine compares the words).</item>
+/// (TryReplayDispatch's replaceTable), and so does a draw stage with another table or other buffers
+/// (TryReplayDrawTables).</item>
 /// <item>The textures: every image binding of the stage was a texture-memo hit or was memoised by its acquire, so
 /// each had a stamp (MetalImageCache.TryStampTextureLocked: no DCC read, no stencil plane, bounded aliases), and
 /// the image cache's binding epoch and image set did not move from the start of the stage's BindResources to the
@@ -43,7 +45,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <item>The read-only storage buffers and vertex streams: each is looked up again in the read-binding memo
 /// (MetalRenderHost.ReadBindingMemo.cs), which answers only while the full chain would do nothing and give the same
 /// window range (remaps, window cuts, single-copy holes and traps, images over the range, deferred fills, label and
-/// staged copies). A miss, or a hit on another range, refuses. A vertex stream's mapped size is clamped again.</item>
+/// staged copies). A miss, or a hit on another range, refuses. A vertex stream's mapped size is clamped again. The
+/// buffers of a draw stage with other descriptors (TryReplayDrawTables) are bound as BindResources binds them, before the
+/// checks: the full path of a draw they refuse binds the same ones again.</item>
 /// <item>Written storage buffers (dispatches only; a replayable draw writes nothing): their invalidation and write
 /// record must run for every dispatch, so the replay takes the same chain BindResources takes
 /// (BindStageStorageBuffer) after every refusal check has passed; a range other than the captured one rewrites the
@@ -81,8 +85,8 @@ internal sealed partial class MetalRenderHost
     /// A draw whose vertex or pixel program reads a flattened resource table is captured too: its table pointer names
     /// this submission's upload of the sealed draw's table words, and the engine replays only a draw with the same words
     /// (RenderRecorder.StageInputMismatch, vertex_table/pixel_table), so the pointer is what the full path would write
-    /// while the submission serial is the same (TryReplayDraw's serial check; a new submission misses). There is no
-    /// table replacement for draws: a draw with other table words takes the full path.
+    /// while the submission serial is the same (TryReplayDraw's serial check; a new submission misses). A draw with other
+    /// table words replays through <see cref="TryReplayDrawTables"/>, or takes the full path.
     /// SHARPEMU_DRAW_TABLE_REPLAY=0 turns this widening off (the engine refuses such draws at seal again and this host
     /// refuses their capture, argument_field); SHARPEMU_DRAW_REPLAY keeps its meaning for all draws.
     /// </summary>
@@ -90,6 +94,18 @@ internal sealed partial class MetalRenderHost
 
     /// <inheritdoc cref="DrawTableReplay"/>
     public bool ReplaysTableDraws => DrawReplayEnabled && DrawTableReplay;
+
+    /// <summary>
+    /// A draw that differs from the sealed one only in a stage's buffers or flattened table is offered to
+    /// <see cref="TryReplayDrawTables"/>. Upstream's rule (its recording worker finds both through a table block); here
+    /// they are fields of the stage's argument buffer, so any captured program will do. Demon's Souls gives nearly every
+    /// draw constants of its own. SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY=0 sends such draws down the full path.
+    /// </summary>
+    public bool RebindsReplayedStages(ShaderProgramInfo? program) =>
+        DrawReplayEnabled && LiveSwitches.DrawBufferReplay.Value != 0;
+
+    /// <summary>The capture takes the stages a replay bound again (RecaptureReboundStage).</summary>
+    public bool KeepsReboundDraw => true;
 
     /// <summary>
     /// Tests: runs when a replay is asked for (true for a dispatch), before any check, as work a completion or another
@@ -246,6 +262,7 @@ internal sealed partial class MetalRenderHost
     private readonly long[] _drawReplayMisses = new long[(int)ReplayMiss.Count];
     private readonly long[] _dispatchReplayMisses = new long[(int)ReplayMiss.Count];
     private long _drawReplaysServed;
+    private long _drawReplaysRebound;
     private long _dispatchReplaysServed;
     private long _drawCaptures;
     private long _dispatchCaptures;
@@ -258,6 +275,9 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>Dispatches the host replayed with a new flattened table, for tests.</summary>
     internal long TableReplays => _dispatchReplaysTable;
+
+    /// <summary>Draws the host replayed with other buffers or another flattened table, for tests.</summary>
+    internal long DrawReplaysRebound => _drawReplaysRebound;
 
     /// <summary>Whether a draw (dispatch) is sealed and captured, for tests.</summary>
     internal bool ReplaySealed(bool dispatch) => (dispatch ? _dispatchReplay : _drawReplay).Sealed;
@@ -297,8 +317,8 @@ internal sealed partial class MetalRenderHost
     {
         var text = string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"replay_host=(draws={_drawReplaysServed},captured={_drawCaptures},capture_refused=[{FormatReplayCounts(_drawCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_drawReplayMisses, ReplayMissNames)}]) dispatch_replay_host=(dispatches={_dispatchReplaysServed},rebound={_dispatchReplaysRebound},table={_dispatchReplaysTable},captured={_dispatchCaptures},capture_refused=[{FormatReplayCounts(_dispatchCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_dispatchReplayMisses, ReplayMissNames)}])");
-        _drawReplaysServed = _drawCaptures = _dispatchReplaysServed = _dispatchCaptures = _dispatchReplaysRebound = _dispatchReplaysTable = 0;
+            $"replay_host=(draws={_drawReplaysServed},captured={_drawCaptures},rebound={_drawReplaysRebound},capture_refused=[{FormatReplayCounts(_drawCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_drawReplayMisses, ReplayMissNames)}]) dispatch_replay_host=(dispatches={_dispatchReplaysServed},rebound={_dispatchReplaysRebound},table={_dispatchReplaysTable},captured={_dispatchCaptures},capture_refused=[{FormatReplayCounts(_dispatchCaptureRefusals, ReplayRefusalNames)}],miss=[{FormatReplayCounts(_dispatchReplayMisses, ReplayMissNames)}])");
+        _drawReplaysServed = _drawReplaysRebound = _drawCaptures = _dispatchReplaysServed = _dispatchCaptures = _dispatchReplaysRebound = _dispatchReplaysTable = 0;
         return text;
     }
 
@@ -520,8 +540,8 @@ internal sealed partial class MetalRenderHost
         // A dispatch's flattened table (its pointer and word count) is the one per-item field a replay writes again: the
         // captured pointer names this submission's upload of the sealed table, which stands for a dispatch with the same
         // table, and a dispatch whose table differs (replaceTable) rewrites the argument buffer with its own upload.
-        // A draw's table (DrawTableReplay) is captured the same way; a draw replays only with the same table words and
-        // in the same submission, and has no replaceTable.
+        // A draw's table (DrawTableReplay) is captured the same way; TryReplayDrawTables writes the argument buffer again
+        // for a draw with another one.
         captured.HasTable = false;
         foreach (var field in ArgumentPlanOf(layout).Fields)
         {
@@ -788,11 +808,17 @@ internal sealed partial class MetalRenderHost
     }
 
     // Each read-only buffer still resolves, by the read-binding memo, to the range it was bound to.
-    private bool ReadBuffersStand(ReplayCapture capture, bool compute)
+    // rebound: the stages whose buffers the replay bound itself (IsRebound).
+    private bool ReadBuffersStand(ReplayCapture capture, bool compute, int rebound = 0)
     {
         for (var position = 0; position < capture.StageCount; position++)
         {
             var stage = capture.Stages[position];
+            if (IsRebound(stage, rebound))
+            {
+                continue;
+            }
+
             for (var read = 0; read < stage.ReadCount; read++)
             {
                 var address = stage.ReadAddress[read];
@@ -895,7 +921,25 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    public bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
+    public bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData) =>
+        ReplayDraw(in pipeline, vertexUserData, pixelUserData, default, default, rebound: 0);
+
+    // vertexTable, pixelTable: the stage differs from the sealed one in its buffers or its flattened table, and in nothing
+    // else but its user data.
+    public bool TryReplayDrawTables(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive,
+        bool vertexTable, bool pixelTable) =>
+        ReplayDraw(in pipeline, vertex.Resources.UserData, pixelActive ? pixel.Resources.UserData : ReadOnlySpan<uint>.Empty, in vertex, in pixel,
+            (vertexTable ? ReboundVertex : 0) | (pixelTable ? ReboundPixel : 0));
+
+    private const int ReboundVertex = 1;
+    private const int ReboundPixel = 2;
+
+    private static bool IsRebound(ReplayStage stage, int rebound) =>
+        (rebound & (stage.StageIndex == StageFragment ? ReboundPixel : ReboundVertex)) != 0;
+
+    // rebound: the stages that take the buffers and the table of vertex or pixel.
+    private bool ReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData,
+        in ShaderStageResources vertex, in ShaderStageResources pixel, int rebound)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawReplayHost);
         var capture = _drawReplay;
@@ -912,19 +956,28 @@ internal sealed partial class MetalRenderHost
         }
 
         capture.Sealed = false;
-        if (_commandBuffer == 0 || capture.Serial != _submissionSerial)
-        {
-            return MissDraw(ReplayMiss.Serial);
-        }
-
-        if (capture.PassSerial != _renderPassSerial || !_renderingActive)
-        {
-            return MissDraw(ReplayMiss.Scope);
-        }
-
-        if (!StagesStand(capture, out var miss))
+        if (!DrawStands(capture, out var miss))
         {
             return MissDraw(miss);
+        }
+
+        if (rebound != 0)
+        {
+            // Binding them can flush an image, end the pass or commit: what the sealed draw stood on is asked again.
+            for (var position = 0; position < capture.StageCount; position++)
+            {
+                var stage = capture.Stages[position];
+                if (IsRebound(stage, rebound) &&
+                    !RebindStageBuffers(stage, in stage.StageIndex == StageFragment ? ref pixel : ref vertex))
+                {
+                    return MissDraw(ReplayMiss.Buffers);
+                }
+            }
+
+            if (!DrawStands(capture, out miss))
+            {
+                return MissDraw(miss);
+            }
         }
 
         for (var position = 0; position < capture.StageCount; position++)
@@ -947,7 +1000,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        if (!ReadBuffersStand(capture, compute: false))
+        if (!ReadBuffersStand(capture, compute: false, rebound))
         {
             return MissDraw(ReplayMiss.Buffers);
         }
@@ -972,7 +1025,12 @@ internal sealed partial class MetalRenderHost
         for (var position = 0; position < capture.StageCount; position++)
         {
             var stage = capture.Stages[position];
-            if (stage.Layout.UsesPushData)
+            if (IsRebound(stage, rebound))
+            {
+                WriteReboundShaderData(stage, in stage.StageIndex == StageFragment ? ref pixel : ref vertex);
+                _readOnlyBufferBinds -= stage.ReadCount;
+            }
+            else if (stage.Layout.UsesPushData)
             {
                 _ = PatchUserData(stage.Bindings.ShaderData, stage.Layout, stage.UserDataBase,
                     stage.StageIndex == StageFragment ? pixelUserData : vertexUserData);
@@ -982,6 +1040,20 @@ internal sealed partial class MetalRenderHost
         }
 
         RestoreUsedResources(capture);
+        if (rebound != 0)
+        {
+            for (var position = 0; position < capture.StageCount; position++)
+            {
+                var stage = capture.Stages[position];
+                if (IsRebound(stage, rebound))
+                {
+                    RecaptureReboundStage(stage);
+                }
+            }
+
+            _drawReplaysRebound++;
+        }
+
         Span<IPreparedBindings> stages = capture.StageCount == 1
             ? [capture.Stages[0].Bindings]
             : [capture.Stages[0].Bindings, capture.Stages[1].Bindings];
@@ -993,6 +1065,89 @@ internal sealed partial class MetalRenderHost
         _vertexBufferCount = capture.VertexCount;
         _drawReplaysServed++;
         return true;
+    }
+
+    // The command buffer, the pass and the stages the sealed draw was bound in still stand.
+    private bool DrawStands(ReplayCapture capture, out ReplayMiss miss)
+    {
+        if (_commandBuffer == 0 || capture.Serial != _submissionSerial)
+        {
+            miss = ReplayMiss.Serial;
+            return false;
+        }
+
+        if (capture.PassSerial != _renderPassSerial || !_renderingActive)
+        {
+            miss = ReplayMiss.Scope;
+            return false;
+        }
+
+        return StagesStand(capture, out miss);
+    }
+
+    // Binds the buffers of a stage that has others than the sealed one, as BindResources does. Only the stage's buffer arrays
+    // change, which a full path after a refusal fills again. False when a range is not in place: the next replay could not be
+    // checked against it (CaptureStage refuses it too).
+    private bool RebindStageBuffers(ReplayStage captured, in ShaderStageResources stage)
+    {
+        var bindings = captured.Bindings;
+        if (!ReferenceEquals(stage.Program, bindings.Program) || stage.ShaderBase != bindings.StageResources.ShaderBase ||
+            stage.Resources.Buffers.Length != bindings.BufferCount)
+        {
+            return false;
+        }
+
+        var info = bindings.Program.Resources!.Info;
+        for (var index = 0; index < bindings.BufferCount; index++)
+        {
+            BindStageStorageBuffer(bindings, index, info, stage.Resources);
+            if (bindings.Buffers[index] is { IsValid: true } range && !_guestMemory.IsInPlace(in range))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // The stage's shader data from its own snapshot, as PrepareBindings builds it: the buffers' strides and formats are in it.
+    private void WriteReboundShaderData(ReplayStage captured, in ShaderStageResources stage)
+    {
+        var bindings = captured.Bindings;
+        var program = bindings.Program;
+        var layout = captured.Layout;
+        var words = bindings.ShaderData.AsSpan(0, (int)layout.ShaderDataDwordCount);
+        bindings.StageResources = stage;
+        words.Clear();
+        if (!WriteStageShaderData(bindings.ShaderData, program, layout, program.Resources!.Info, stage.Resources, stage.ShaderBase))
+        {
+            throw UserRegisterOutsideUserData(program, layout, stage.Resources);
+        }
+
+        stage.WriteDispatchThreadLimits(words);
+        stage.WriteCallData(words);
+        stage.WriteObjectId(words);
+    }
+
+    // Writes the rebound stage's argument buffer, which uploads its table (PointerFieldValue), and captures it: the draw
+    // after this one is compared with this one.
+    private void RecaptureReboundStage(ReplayStage captured)
+    {
+        var bindings = captured.Bindings;
+        var stageIndex = captured.StageIndex;
+        WriteArgumentBuffer(bindings, stageIndex);
+        captured.ArgumentBuffer = _stageArgumentBuffers[stageIndex];
+        captured.ArgumentOffset = _stageArgumentOffsets[stageIndex];
+        captured.ArgumentValid = _stageArgumentValid[stageIndex];
+        captured.ReadCount = 0;
+        for (var index = 0; index < bindings.BufferCount; index++)
+        {
+            if (bindings.Buffers[index] is { IsValid: true } range)
+            {
+                var descriptor = BufferDescriptorWords.From(bindings.StageResources.Resources.Buffers[index]);
+                captured.AddRead(index, descriptor.Address, descriptor.Footprint()!.Value, in range);
+            }
+        }
     }
 
     // replaceTable: the stage differs from the sealed one only in its flattened resource table. The captured argument

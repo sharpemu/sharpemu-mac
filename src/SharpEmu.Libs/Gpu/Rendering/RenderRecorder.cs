@@ -125,9 +125,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private ShaderProgram _replayPixelProgram;
     private bool _replayCanShareRun;
 
-    private static bool OnlyTableInputsDiffer(int mismatch, in ShaderStageResources current, in ShaderStageResources kept) =>
-        mismatch is 3 or 4 && current.Program?.Bindings is { UsesTableBlock: true, UsesPushData: true } &&
-        StageInputMismatchAfterTable(in current, in kept) < 0;
+    private bool OnlyTableInputsDiffer(int mismatch, in ShaderStageResources current, in ShaderStageResources kept) =>
+        mismatch is 3 or 4 && _host.RebindsReplayedStages(current.Program) && StageInputMismatchAfterTable(in current, in kept) < 0;
 
     private static readonly string[] ReplayMissNames =
         ["sequence", "pixel_active", "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras",
@@ -1457,9 +1456,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     // A graphics program whose one replay refusal is its flattened table seals a replay basis when the host keeps the
     // table rule (IRenderHost.ReplaysTableDraws; the Metal host's SHARPEMU_DRAW_TABLE_REPLAY=0 turns it off): a draw
-    // replays it only when everything StageInputMismatch compares is equal, the table's snapshot words included (a
-    // table word that differs stays a vertex_table/pixel_table miss), so the sealed draw's upload is what the full path
-    // would upload. Off, such draws are refused at seal as before (replay_seal_refused vertex/pixel).
+    // replays it when everything StageInputMismatch compares is equal, the table's snapshot words included, so the sealed
+    // draw's upload is what the full path would upload, or when the host binds what differs again (OnlyTableInputsDiffer). Off, such draws are refused at seal as before (replay_seal_refused vertex/pixel).
     private bool IsDrawReplayable(ShaderProgramInfo? program) =>
         IsReplayable(program) || (_host.ReplaysTableDraws && IsTableReplayable(program));
 
@@ -1656,17 +1654,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // The replay's comparisons of the draw with the sealed one: what the record and the resolved programs say, nothing
     // the preparation produces, so they run before it (RecordDrawCommands). The item sequence is asked again once the
     // preparation is open (TryReplayDraw): landing owed stores may run work between the two.
-    // vertexTable, pixelTable: the stage differs from the sealed one only in its table block, which a host that records on its
-    // own worker uploads again for the replay (IRenderHost.TryReplayDrawTables).
+    // vertexTable, pixelTable: the stage differs from the sealed one only in its buffers or flattened table, which the host
+    // binds again for the replay (IRenderHost.RebindsReplayedStages, TryReplayDrawTables).
     private bool IsReplayCandidate(ResolvedDraw record, in DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
         in DrawEmission emission, out bool vertexTable, out bool pixelTable)
     {
         using var phaseScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplay);
         vertexTable = false;
         pixelTable = false;
-        var tables = _host.IsRecordingWorker;
         var offsets = record.IndirectOffsets;
-        if ((offsets is not null && !tables) || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
+        if ((offsets is not null && !_host.IsRecordingWorker) || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
             record.WriteStages != GpuPipelineStage.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
         {
             return false;
@@ -1697,14 +1694,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (StageInputMismatch(vertexInput.Stage, _replayVertex) is var vertexMismatch and >= 0)
         {
-            if (!tables || !OnlyTableInputsDiffer(vertexMismatch, vertexInput.Stage, _replayVertex))
+            if (!OnlyTableInputsDiffer(vertexMismatch, vertexInput.Stage, _replayVertex))
                 return ReplayMiss(2 + vertexMismatch);
             vertexTable = true;
         }
 
         if (state.PixelActive && StageInputMismatch(pixelInput.Stage, _replayPixel) is var pixelMismatch and >= 0)
         {
-            if (!tables || !OnlyTableInputsDiffer(pixelMismatch, pixelInput.Stage, _replayPixel))
+            if (!OnlyTableInputsDiffer(pixelMismatch, pixelInput.Stage, _replayPixel))
             {
                 return ReplayMiss(11 + pixelMismatch);
             }
@@ -1840,6 +1837,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (record.SetAutoDebug)
         {
             SetDrawDebugPhase(submitId, in draw, 0x700);
+        }
+
+        if ((vertexTable || pixelTable) && _host.KeepsReboundDraw)
+        {
+            _replayVertex = vertexInput.Stage;
+            _replayPixel = state.PixelActive ? pixelInput.Stage : default;
         }
 
         _replaySequence = sequence;
