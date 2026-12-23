@@ -734,4 +734,14 @@ public sealed class RegisterWriteTableTests
 
         Assert.Equal(5, banks.Shader.Compute.SharedVectorRegisters);
     }
+
+    // The GE loads these three only when GE_USER_VGPR_EN asks for them, and a draw with that enabled stops.
+    [Fact]
+    public void UserVectorValuesAreAccepted()
+    {
+        var banks = NewBanks();
+
+        Assert.Equal(3u, WriteUserConfig(banks, GeUserVgpr1, 7, 8, 9));
+        RegisterWriteTable.WriteUserConfigEntry(banks, GeUserVgpr1, 7, 0);
+    }
 }
