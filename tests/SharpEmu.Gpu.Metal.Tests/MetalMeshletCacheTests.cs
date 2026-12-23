@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -25,13 +26,21 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
         public readonly MetalGuestWindowGranuleTests.Backing Backing = new();
         public readonly MetalGuestMemory Memory;
         public readonly MetalMeshletCache Cache;
+        private readonly HookedMemory _read;
+
+        /// <summary>Runs before each read of guest memory the cache makes, with how many came before it.</summary>
+        public Action<int>? BeforeRead
+        {
+            set => _read.BeforeRead = value;
+        }
 
         public Rig(int? maxVersions = null, bool? pool = null)
         {
             Memory = new MetalGuestMemory(
                 Device.Value, Backing, new MetalGuestWindowGranuleTests.BackingMemory(Backing),
                 MetalGuestWindowGranuleTests.GranuleBytes, MetalGuestWindowGranuleTests.MaxWindowBytes);
-            Cache = new MetalMeshletCache(Memory, new MetalGuestWindowGranuleTests.BackingMemory(Backing), maxVersions, pool);
+            _read = new HookedMemory(new MetalGuestWindowGranuleTests.BackingMemory(Backing));
+            Cache = new MetalMeshletCache(Memory, _read, maxVersions, pool);
         }
 
         public void Write(uint[] indices, ulong address = RangeAddress)
@@ -54,9 +63,10 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
 
         public MetalMeshletCache.Meshlets Get(
             uint indexCount, ulong serial, ulong completed, ulong address = RangeAddress, bool index32 = true,
-            uint maxVertices = MaxVertices, uint maxPrimitives = MaxPrimitives)
+            uint maxVertices = MaxVertices, uint maxPrimitives = MaxPrimitives, bool ahead = false)
         {
-            Assert.True(Cache.TryGet(address, indexCount, index32, maxVertices, maxPrimitives, serial, completed, out var meshlets));
+            Assert.True(Cache.TryGet(
+                address, indexCount, index32, maxVertices, maxPrimitives, serial, completed, out var meshlets, ahead));
             return meshlets;
         }
 
@@ -65,6 +75,23 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
             Memory.Dispose();
             Backing.Dispose();
         }
+    }
+
+    private sealed class HookedMemory(ICpuMemory inner) : ICpuMemory
+    {
+        private int _reads;
+
+        public Action<int>? BeforeRead { get; set; }
+
+        public bool TryRead(ulong virtualAddress, Span<byte> destination)
+        {
+            BeforeRead?.Invoke(_reads++);
+            return inner.TryRead(virtualAddress, destination);
+        }
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) => inner.TryWrite(virtualAddress, source);
+
+        public bool CanRead(ulong address, ulong size) => inner.CanRead(address, size);
     }
 
     // A triangle list of `triangles` triangles over a vertex pool, shaped by the seed.
@@ -102,6 +129,57 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
         Assert.Equal(expected.VertexBase, meshlets.VertexBase);
         Assert.Equal(expected.PrimitiveBase, meshlets.PrimitiveBase);
         Assert.Equal(expected.Words, Words(meshlets, indices.Length / 3));
+    }
+
+    // A range looked at for a draw that is only expected may still change before the guest submits it: other expected
+    // draws of the submission go by that look, the draw itself looks again, and what a draw found holds for all.
+    [Fact]
+    public void ADrawLooksAgainAtARangeThatWasOnlyExpected()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig();
+        var (a, b) = (Indices(1), Indices(2));
+        var count = (uint)a.Length;
+        rig.Write(a);
+        AssertBuiltFrom(a, rig.Get(count, 1, 0, ahead: true));
+        rig.Write(b);
+        AssertBuiltFrom(a, rig.Get(count, 1, 0, ahead: true));
+        AssertBuiltFrom(b, rig.Get(count, 1, 0));
+        AssertBuiltFrom(b, rig.Get(count, 1, 0, ahead: true));
+        rig.Write(a);
+        AssertBuiltFrom(b, rig.Get(count, 1, 0));
+        AssertBuiltFrom(a, rig.Get(count, 2, 0));
+    }
+
+    // The guest writes the range between the look that found it changed and the read the build is made from: what is
+    // built is found again by the bytes it was built from, not by those before.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ABuildIsKnownByTheBytesItWasMadeFrom(bool index32)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig();
+        var (a, b) = (Indices(1), Indices(2));
+        var count = (uint)a.Length;
+        void Write(uint[] indices)
+        {
+            if (index32) rig.Write(indices);
+            else rig.Write16(indices);
+        }
+
+        Write(a);
+        rig.BeforeRead = read =>
+        {
+            if (read == 1) Write(b);
+        };
+        AssertBuiltFrom(b, rig.Get(count, 1, 0, index32: index32));
+        rig.BeforeRead = null;
+        Write(a);
+        AssertBuiltFrom(a, rig.Get(count, 2, 0, index32: index32));
+        Write(b);
+        AssertBuiltFrom(b, rig.Get(count, 3, 0, index32: index32));
+        Assert.Contains("meshlet_builds=2 ", rig.Cache.TakeCounters());
     }
 
     // Content A, then B, then A again at one range, each under a new submission: the first build

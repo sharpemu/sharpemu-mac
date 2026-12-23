@@ -255,6 +255,7 @@ internal sealed class MetalMeshletCache
         public required uint VertexBase;
         public required uint PrimitiveBase;
         public ulong ValidatedSerial;
+        public ulong AheadSerial;
         public ulong LastUsedSerial;
         public ulong LastUsedTick;
     }
@@ -342,6 +343,9 @@ internal sealed class MetalMeshletCache
     private readonly Dictionary<ulong, Stack<(nint Buffer, nint Contents)>> _free = [];
     private ulong _freeBytes;
     private readonly Dictionary<Key, HashRing> _history = [];
+    // The keys whose build did not fit under _overBudgetSerial: not hashed, read and built again for it.
+    private readonly HashSet<Key> _overBudget = [];
+    private ulong _overBudgetSerial;
     private int _traceLines;
     private ulong _bytes;
     private ulong _tick;
@@ -380,6 +384,8 @@ internal sealed class MetalMeshletCache
     /// <summary>Returns the meshlets of the index range, building them when the range is new
     /// or its bytes changed. The caller has already established that the draw is eligible
     /// (indexed triangle list, a guest-backed index buffer no GPU work is writing).</summary>
+    /// <param name="ahead">The draw is only expected, so the guest may still write the range before it submits it: the
+    /// answer holds for other expected draws of the submission, and the draw itself has to ask again.</param>
     public bool TryGet(
         ulong rangeAddress,
         uint indexCount,
@@ -388,7 +394,8 @@ internal sealed class MetalMeshletCache
         uint maxPrimitives,
         ulong submissionSerial,
         ulong completedSerial,
-        out Meshlets meshlets)
+        out Meshlets meshlets,
+        bool ahead = false)
     {
         meshlets = default;
         ReleaseRetired(completedSerial);
@@ -396,18 +403,25 @@ internal sealed class MetalMeshletCache
         var rangeBytes = indexCount * elementBytes;
         var key = new Key(rangeAddress, indexCount, index32, maxVertices, maxPrimitives);
 
-        // An entry already validated under this submission is not hashed again: the guest
-        // does not rewrite an index range between the draws one command buffer records, and
+        // An entry a draw already validated under this submission is not hashed again: the guest
+        // does not rewrite an index range before the draw that reads it has run, and
         // hashing the bytes on every use was the cost that mattered (tens of milliseconds a
         // frame on the worker). Ranges the GPU writes never get here.
         _slots.TryGetValue(key, out var slot);
-        if (slot?.Validated is { } validated && validated.ValidatedSerial == submissionSerial)
+        if (slot?.Validated is { } validated &&
+            (validated.ValidatedSerial == submissionSerial || (ahead && validated.AheadSerial == submissionSerial)))
         {
             Touch(validated, submissionSerial);
             meshlets = new Meshlets(validated.Buffer, validated.Count, validated.VertexBase, validated.PrimitiveBase);
-            _draws++;
+            _draws += ahead ? 0 : 1;
             _validationsSkipped++;
             return true;
+        }
+
+        if (_overBudgetSerial == submissionSerial && _overBudget.Contains(key))
+        {
+            NoteFallback(Fallback.OverBudget);
+            return false;
         }
 
         var hashStarted = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -438,10 +452,10 @@ internal sealed class MetalMeshletCache
                 }
 
                 slot.Validated = version;
-                version.ValidatedSerial = submissionSerial;
+                Validate(version);
                 Touch(version, submissionSerial);
                 meshlets = new Meshlets(version.Buffer, version.Count, version.VertexBase, version.PrimitiveBase);
-                _draws++;
+                _draws += ahead ? 0 : 1;
                 return true;
             }
 
@@ -463,6 +477,8 @@ internal sealed class MetalMeshletCache
         }
 
         var buildStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        // The entry goes by the hash of the bytes it is built from, read here: the guest may have written the range since
+        // the hash above when the draw is one it has not submitted yet.
         // The index words and the build lists are scratch reused across rebuilds: a dynamic
         // index range is rebuilt every frame, and arrays of its size went to the LOH each time.
         if (_indices.Length < indexCount)
@@ -478,6 +494,8 @@ internal sealed class MetalMeshletCache
                 NoteFallback(Fallback.Unreadable);
                 return false;
             }
+
+            hash = HashOf(System.Runtime.InteropServices.MemoryMarshal.AsBytes(indices));
         }
         else
         {
@@ -490,6 +508,7 @@ internal sealed class MetalMeshletCache
                 return false;
             }
 
+            hash = HashOf(System.Runtime.InteropServices.MemoryMarshal.AsBytes(halves));
             for (var i = 0; i < indices.Length; i++)
             {
                 indices[i] = halves[i];
@@ -504,6 +523,13 @@ internal sealed class MetalMeshletCache
         var size = _pool ? SizeClass((ulong)wordCount * sizeof(uint)) : (ulong)wordCount * sizeof(uint);
         if (!MakeRoom(size, completedSerial))
         {
+            if (_overBudgetSerial != submissionSerial)
+            {
+                _overBudget.Clear();
+                _overBudgetSerial = submissionSerial;
+            }
+
+            _overBudget.Add(key);
             ReleaseRetired(completedSerial);
             NoteFallback(Fallback.OverBudget);
             return false;
@@ -531,8 +557,8 @@ internal sealed class MetalMeshletCache
             Count = built.MeshletCount,
             VertexBase = built.VertexBase,
             PrimitiveBase = built.PrimitiveBase,
-            ValidatedSerial = submissionSerial,
         };
+        Validate(entry);
         // MakeRoom may have evicted the key's last version, so the slot is looked up again.
         if (!_slots.TryGetValue(key, out slot))
         {
@@ -553,9 +579,21 @@ internal sealed class MetalMeshletCache
         _buildBytes += (long)rangeBytes;
         NoteBuild(key, hash, oldHash, submissionSerial);
         _builds++;
-        _draws++;
+        _draws += ahead ? 0 : 1;
         meshlets = new Meshlets(buffer, entry.Count, entry.VertexBase, entry.PrimitiveBase);
         return true;
+
+        void Validate(Entry validatedNow)
+        {
+            if (ahead)
+            {
+                validatedNow.AheadSerial = submissionSerial;
+            }
+            else
+            {
+                validatedNow.ValidatedSerial = submissionSerial;
+            }
+        }
     }
 
     // Counts the build by reason (and traces it) against the key's hash history.
@@ -664,6 +702,13 @@ internal sealed class MetalMeshletCache
     {
         entry.LastUsedSerial = serial;
         entry.LastUsedTick = ++_tick;
+    }
+
+    private ulong HashOf(ReadOnlySpan<byte> bytes)
+    {
+        _hasher.Reset();
+        _hasher.Append(bytes);
+        return _hasher.GetCurrentHashAsUInt64();
     }
 
     private bool TryHash(ulong address, ulong bytes, out ulong hash)

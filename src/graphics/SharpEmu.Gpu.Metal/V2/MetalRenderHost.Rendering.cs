@@ -2695,9 +2695,18 @@ internal sealed partial class MetalRenderHost
 
     private MetalMeshletCache MeshletCache => _meshletCache ??= new MetalMeshletCache(_guestMemory, _memory);
 
-    // The cached meshlets of an indexed triangle-list draw, or false (counted by reason)
+    // The cached meshlets of the bound draw's index range, or false (counted by reason)
     // when it runs as whole-triangle subgroups.
-    private bool TryGetMeshlets(Gen5MslMeshInfo mesh, uint indexCount, uint firstIndex, out MetalMeshletCache.Meshlets meshlets)
+    private bool TryGetMeshlets(Gen5MslMeshInfo mesh, uint indexCount, uint firstIndex, out MetalMeshletCache.Meshlets meshlets) =>
+        TryGetMeshlets(
+            _boundGraphicsPipeline, mesh, _indexGuestAddress, _indexGuestSize, _indexType == Mtl.IndexTypeUInt32,
+            indexCount, firstIndex, out meshlets);
+
+    // The same for a pipeline and an index buffer that need not be the bound ones (a launch written ahead,
+    // MetalRenderHost.MeshIndirect.cs).
+    private bool TryGetMeshlets(
+        MetalPipelineEntry? entry, Gen5MslMeshInfo mesh, ulong indexAddress, ulong indexSize, bool index32,
+        uint indexCount, uint firstIndex, out MetalMeshletCache.Meshlets meshlets, bool ahead = false)
     {
         meshlets = default;
         var cache = MeshletCache;
@@ -2707,29 +2716,23 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        if (_boundGraphicsPipeline?.StaticParameters?.Topology != GpuPrimitiveTopology.TriangleList ||
-            mesh.VerticesPerPrimitive != 3 || mesh.Topology != Gen5MslMeshTopology.Triangle)
+        if (!DrawsTriangleList(entry, mesh))
         {
             cache.NoteFallback(MetalMeshletCache.Fallback.NotTriangleList);
             return false;
         }
 
-        var index32 = _indexType == Mtl.IndexTypeUInt32;
         var elementBytes = index32 ? 4UL : 2UL;
         var rangeBytes = (ulong)indexCount * elementBytes;
         var rangeStart = (ulong)firstIndex * elementBytes;
-        if (_indexGuestAddress == 0 || rangeStart + rangeBytes > _indexGuestSize)
+        if (indexAddress == 0 || rangeStart + rangeBytes > indexSize)
         {
             cache.NoteFallback(MetalMeshletCache.Fallback.NoGuestAddress);
             return false;
         }
 
-        var address = _indexGuestAddress + rangeStart;
-
-        // The same predicate a host-side guest write uses: bytes the GPU is still writing
-        // are not the bytes the draw will read, so they are neither hashed nor cached.
-        if (_gpuWrites.PendingSerial(address, rangeBytes, CompletedSerial) != 0 ||
-            _imageCache.HasGpuModifiedImageBytes(address, rangeBytes))
+        var address = indexAddress + rangeStart;
+        if (GpuStillWritesIndices(address, rangeBytes))
         {
             cache.NoteFallback(MetalMeshletCache.Fallback.GpuWrites);
             return false;
@@ -2743,8 +2746,18 @@ internal sealed partial class MetalRenderHost
             mesh.MaxPrimitives,
             SubmissionSerial,
             CompletedSerial,
-            out meshlets);
+            out meshlets,
+            ahead);
     }
+
+    private static bool DrawsTriangleList(MetalPipelineEntry? entry, Gen5MslMeshInfo mesh) =>
+        entry?.StaticParameters?.Topology == GpuPrimitiveTopology.TriangleList &&
+        mesh.VerticesPerPrimitive == 3 && mesh.Topology == Gen5MslMeshTopology.Triangle;
+
+    // The same predicate a host-side guest write uses: bytes the GPU is still writing
+    // are not the bytes the draw will read, so they are neither hashed nor cached.
+    private bool GpuStillWritesIndices(ulong address, ulong size) =>
+        _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0 || _imageCache.HasGpuModifiedImageBytes(address, size);
 
     private static Gen5MslMeshInputTopology MeshInputTopology(GpuPrimitiveTopology? topology) => topology switch
     {
