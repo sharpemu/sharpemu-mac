@@ -30,6 +30,12 @@ public static class SaveDataExports
     private const int SaveDataTitleIdSize = 10;
     private const int SaveDataDirNameSize = 32;
     private const int SaveDataParamSize = 0x530;
+    private const uint ParamTypeAll = 0;
+    private const uint ParamTypeTitle = 1;
+    private const uint ParamTypeSubTitle = 2;
+    private const uint ParamTypeDetail = 3;
+    private const uint ParamTypeUserParam = 4;
+    private const uint ParamTypeMtime = 5;
     private const int SaveDataSearchInfoSize = 0x30;
     private const ulong ResultHitNumOffset = 0x00;
     private const ulong ResultDirNamesOffset = 0x08;
@@ -452,10 +458,15 @@ public static class SaveDataExports
 
     private static int TransferParam(CpuContext ctx, bool write)
     {
-        // rdi: mount-point string (16 bytes). rsi: paramType. rdx: SceSaveDataParam*. rcx: size.
+        // rdi: mount-point string (16 bytes). rsi: paramType. rdx: buffer. rcx: its size.
+        // r8 (get only): size_t* that receives the number of bytes written, may be null.
+        // Only type 0 transfers the whole SceSaveDataParam; the others name one field.
         var mountPointAddress = ctx[CpuRegister.Rdi];
+        var type = (uint)ctx[CpuRegister.Rsi];
         var paramAddress = ctx[CpuRegister.Rdx];
-        if (mountPointAddress == 0 || paramAddress == 0 ||
+        var size = ctx[CpuRegister.Rcx];
+        if (mountPointAddress == 0 || paramAddress == 0 || type > (write ? ParamTypeUserParam : ParamTypeMtime) ||
+            size < MinimumParamSize(type) ||
             !TryReadFixedAscii(ctx, mountPointAddress, 16, out var mountPoint))
         {
             return SetReturn(ctx, OrbisSaveDataErrorParameter);
@@ -484,26 +495,30 @@ public static class SaveDataExports
             if (write)
             {
                 Span<byte> raw = stackalloc byte[SaveDataParamSize];
+                raw = raw[..(int)Math.Min(size, (ulong)ParamFieldSize(type))];
                 if (!ctx.Memory.TryRead(paramAddress, raw))
                 {
                     return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
                 }
 
-                var metadata = WriteParamMetadata(entry.SlotDir, raw);
-                TraceSaveData($"set_param mount='{mountPoint}' title='{metadata.Title}'");
+                var metadata = WriteParamMetadata(entry.SlotDir, raw, type);
+                TraceSaveData($"set_param mount='{mountPoint}' type={type} title='{metadata.Title}'");
                 return SetReturn(ctx, 0);
             }
 
-            var loaded = SaveDataStorage.ReadMetadata(entry.SlotDir);
-            var param = new byte[SaveDataParamSize];
-            WriteAscii(param.AsSpan(0x00, 128), loaded.Title);
-            WriteAscii(param.AsSpan(0x80, 128), loaded.SubTitle);
-            WriteAscii(param.AsSpan(0x100, 1024), loaded.Detail);
-            BinaryPrimitives.WriteUInt32LittleEndian(param.AsSpan(0x500), loaded.UserParam);
-            BinaryPrimitives.WriteInt64LittleEndian(
-                param.AsSpan(0x508),
-                new DateTimeOffset(SafeLastWriteUtc(entry.SlotDir)).ToUnixTimeSeconds());
-            return ctx.Memory.TryWrite(paramAddress, param)
+            var param = BuildParam(SaveDataStorage.ReadMetadata(entry.SlotDir), SafeLastWriteUtc(entry.SlotDir));
+            var field = param.AsSpan(ParamFieldOffset(type), ParamFieldSize(type));
+            if (type is >= ParamTypeTitle and <= ParamTypeDetail)
+            {
+                // The text is cut to the buffer and always terminated.
+                var length = (int)Math.Min((ulong)field.IndexOf((byte)0), size - 1);
+                field[length] = 0;
+                field = field[..(length + 1)];
+            }
+
+            var gotSizeAddress = ctx[CpuRegister.R8];
+            return ctx.Memory.TryWrite(paramAddress, field) &&
+                (gotSizeAddress == 0 || ctx.TryWriteUInt64(gotSizeAddress, (ulong)field.Length))
                 ? SetReturn(ctx, 0)
                 : SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
@@ -517,6 +532,27 @@ public static class SaveDataExports
             return SetReturn(ctx, OrbisSaveDataErrorInternal);
         }
     }
+
+    private static int ParamFieldOffset(uint type) => type switch
+    {
+        ParamTypeSubTitle => 0x80,
+        ParamTypeDetail => 0x100,
+        ParamTypeUserParam => 0x500,
+        ParamTypeMtime => 0x508,
+        _ => 0,
+    };
+
+    private static int ParamFieldSize(uint type) => type switch
+    {
+        ParamTypeTitle or ParamTypeSubTitle => 0x80,
+        ParamTypeDetail => 0x400,
+        ParamTypeUserParam => sizeof(uint),
+        ParamTypeMtime => sizeof(long),
+        _ => SaveDataParamSize,
+    };
+
+    private static ulong MinimumParamSize(uint type) =>
+        type is >= ParamTypeTitle and <= ParamTypeDetail ? 1 : (ulong)ParamFieldSize(type);
 
     // ---- icons ----
     [SysAbiExport(Nid = "c88Yy54Mx0w", ExportName = "sceSaveDataSaveIcon", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
@@ -933,14 +969,23 @@ public static class SaveDataExports
     public static int SaveDataSetSaveDataMemory(CpuContext ctx) =>
         TransferSaveDataMemoryDirect(ctx, write: true);
 
-    private static SaveDataMetadata WriteParamMetadata(string slotDir, ReadOnlySpan<byte> raw)
+    private static SaveDataMetadata WriteParamMetadata(
+        string slotDir, ReadOnlySpan<byte> raw, uint type = ParamTypeAll)
     {
-        var metadata = SaveDataStorage.ReadMetadata(slotDir) with
+        var metadata = SaveDataStorage.ReadMetadata(slotDir);
+        metadata = type switch
         {
-            Title = ReadAsciiField(raw.Slice(0x00, 128)),
-            SubTitle = ReadAsciiField(raw.Slice(0x80, 128)),
-            Detail = ReadAsciiField(raw.Slice(0x100, 1024)),
-            UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw[0x500..]),
+            ParamTypeTitle => metadata with { Title = ReadAsciiField(raw) },
+            ParamTypeSubTitle => metadata with { SubTitle = ReadAsciiField(raw) },
+            ParamTypeDetail => metadata with { Detail = ReadAsciiField(raw) },
+            ParamTypeUserParam => metadata with { UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw) },
+            _ => metadata with
+            {
+                Title = ReadAsciiField(raw.Slice(0x00, 128)),
+                SubTitle = ReadAsciiField(raw.Slice(0x80, 128)),
+                Detail = ReadAsciiField(raw.Slice(0x100, 1024)),
+                UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw[0x500..]),
+            },
         };
         SaveDataStorage.WriteMetadata(slotDir, metadata);
         return metadata;
@@ -1607,14 +1652,20 @@ public static class SaveDataExports
     private static byte[] BuildParam(SaveEntry entry)
     {
         var metadata = SaveDataStorage.ReadMetadata(entry.Path);
+        return BuildParam(
+            string.IsNullOrEmpty(metadata.Detail) ? metadata with { Detail = entry.Name } : metadata, entry.LastWriteUtc);
+    }
+
+    private static byte[] BuildParam(SaveDataMetadata metadata, DateTime lastWriteUtc)
+    {
         var param = new byte[SaveDataParamSize];
         WriteAscii(param.AsSpan(0x00, 128), metadata.Title);
         WriteAscii(param.AsSpan(0x80, 128), metadata.SubTitle);
-        WriteAscii(param.AsSpan(0x100, 1024), string.IsNullOrEmpty(metadata.Detail) ? entry.Name : metadata.Detail);
+        WriteAscii(param.AsSpan(0x100, 1024), metadata.Detail);
         BinaryPrimitives.WriteUInt32LittleEndian(param.AsSpan(0x500), metadata.UserParam);
         BinaryPrimitives.WriteInt64LittleEndian(
             param.AsSpan(0x508, sizeof(long)),
-            new DateTimeOffset(entry.LastWriteUtc).ToUnixTimeSeconds());
+            new DateTimeOffset(lastWriteUtc).ToUnixTimeSeconds());
         return param;
     }
 
