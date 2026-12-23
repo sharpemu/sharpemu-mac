@@ -2060,6 +2060,11 @@ public static partial class Gen5MslTranslator
                 ((word >> 23) & 0x1F) == 0x17 && ((word >> 16) & 0x7F) == 125 && (word & 0x3F) == 0;
         }
 
+        private IReadOnlySet<uint>? _acquireWaits;
+
+        private IReadOnlySet<uint> AcquireWaits =>
+            _acquireWaits ??= Ir.Gen5ReadOrderAnalysis.AcquireWaits(_request.Program.Instructions);
+
         private bool IsPersistentThreadsKernel() => _persistentThreads ??=
             _stage == Gen5MslStage.Compute &&
             _request.ComputeSystemRegisters is not { WorkGroupXRegister: not null } &&
@@ -2557,6 +2562,10 @@ public static partial class Gen5MslTranslator
                 // after its children's bounds) must not pass them: a device-scope fence over buffer and
                 // texture memory (upstream EmitVectorStoreCompletion). Other counts order nothing.
                 case "SWaitcnt" when IsVectorStoreCompletion(instruction):
+                    Line("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);");
+                    return true;
+                // A read that this wait orders after a GLC load or a returning atomic (Gen5ReadOrderAnalysis): an acquire.
+                case "SWaitcnt" when AcquireWaits.Contains(instruction.Pc):
                     Line("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);");
                     return true;
                 case "SNop":
