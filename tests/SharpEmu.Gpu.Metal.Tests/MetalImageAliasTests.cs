@@ -578,28 +578,48 @@ public sealed unsafe partial class MetalImageAliasTests(ITestOutputHelper output
         Assert.Equal(expected, rig.ReadGuest(ImageAddress, LargeSize));
     }
 
-    // A whole writeback of an image stale over a run reloads the run first, so the bytes
-    // an alias published there are not overwritten by the ones the texture held before.
-    [Fact]
-    public void AWholeWritebackOfAnImageStaleOverARunKeepsTheGuestBytesThere()
+    // A whole writeback of an image stale over a run leaves the run alone, so the bytes an
+    // alias published there are not overwritten by the ones the texture held before.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWholeWritebackOfAnImageStaleOverARunKeepsTheGuestBytesThere(bool replacedRuns)
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
-        var (image, written, _) = GpuWrittenLarge(rig);
+        rig.Cache.ReplacedRunsEnabled = replacedRuns;
+        var (image, written, stale) = GpuWrittenLarge(rig);
         DrawSmallAlias(rig, 0x2000);
         // What the alias publishes over the run, straight into guest memory.
         var published = MetalTileOracle.Pattern((int)SmallSize, 0x99);
         rig.WriteGuest(ImageAddress + 0x2000, published);
 
         // A host read of the large image's first bytes only, which the alias does not reach.
+        var uploads = rig.Cache.Counters.Uploads;
         rig.Cache.FlushGpuWrites(ImageAddress, 0x1000, MetalWritebackCause.HostRead);
         rig.Harness.Submit();
         rig.Harness.Begin();
 
         var expected = (byte[])written.Clone();
         published.CopyTo(expected, 0x2000);
+        if (replacedRuns)
+        {
+            // Those bytes alone go out (MetalImageCache.ReplacedRuns.cs), and the rest when it is read: around the run,
+            // without a reload of it.
+            var partly = (byte[])stale.Clone();
+            expected.AsSpan(0, 0x1000).CopyTo(partly);
+            published.CopyTo(partly, 0x2000);
+            Assert.Equal(partly, rig.ReadGuest(ImageAddress, LargeSize));
+            Assert.True(image.IsGpuModified);
+            rig.Cache.FlushGpuWrites(ImageAddress, 0x2000, MetalWritebackCause.HostRead);
+            rig.Cache.FlushGpuWrites(ImageAddress + 0x2000 + SmallSize, LargeSize - 0x2000 - SmallSize, MetalWritebackCause.HostRead);
+            rig.Harness.Submit();
+            rig.Harness.Begin();
+            Assert.Equal(uploads, rig.Cache.Counters.Uploads);
+        }
+
         Assert.Equal(expected, rig.ReadGuest(ImageAddress, LargeSize));
-        Assert.False(image.IsGpuModified);
+        Assert.True(replacedRuns || !image.IsGpuModified);
         Assert.True(image.IsCpuDirty);
         Assert.Equal(0x2000UL, image.DirtyStart);
         Assert.Equal(0x2000UL + SmallSize, image.DirtyEnd);

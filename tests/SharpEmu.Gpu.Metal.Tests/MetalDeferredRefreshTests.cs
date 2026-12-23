@@ -130,26 +130,31 @@ public sealed unsafe class MetalDeferredRefreshTests(ITestOutputHelper output)
     private const float FirstClear = 0.25f;
     private const float SecondClear = 0.75f;
 
-    public static TheoryData<uint[], int, int> LayerOrders => new()
+    public static TheoryData<uint[], int, int, bool> LayerOrders => new()
     {
-        // order, uploads on (round one + round two), layers dropped on; run sets on (SHARPEMU_METAL_V2_ALIAS_RUN_SETS)
-        { new uint[] { 0, 1, 2, 3 }, 0, 8 },
-        { new uint[] { 3, 2, 1, 0 }, 0, 8 },
+        // order, uploads on (round one + round two), layers dropped on, replaced runs; run sets on
+        // (SHARPEMU_METAL_V2_ALIAS_RUN_SETS)
+        { new uint[] { 0, 1, 2, 3 }, 0, 8, true },
+        { new uint[] { 3, 2, 1, 0 }, 0, 8, true },
         // The first clear cuts the middle: two stale runs are left (run sets), and the later clears drop them.
-        { new uint[] { 2, 0, 3, 1 }, 0, 8 },
-        { new uint[] { 1, 2, 3, 0 }, 0, 8 },
+        { new uint[] { 2, 0, 3, 1 }, 0, 8, true },
+        { new uint[] { 1, 2, 3, 0 }, 0, 8, true },
         // Layers 2 and 3 are never cleared: they are uploaded when the array is read, and only then.
-        { new uint[] { 0, 1 }, 2, 4 },
+        { new uint[] { 0, 1 }, 2, 4, false },
+        // A read by the CPU has them in guest memory already, so only the layers written go out
+        // (MetalImageCache.ReplacedRuns.cs).
+        { new uint[] { 0, 1 }, 0, 4, true },
     };
 
     [Theory]
     [MemberData(nameof(LayerOrders))]
-    public void LayerClearsOfADepthArrayDropOnlyTheUploadsTheyOverwrite(uint[] order, int uploadsOn, int layersDropped)
+    public void LayerClearsOfADepthArrayDropOnlyTheUploadsTheyOverwrite(
+        uint[] order, int uploadsOn, int layersDropped, bool replacedRuns)
     {
         if (!RequireDevice()) return;
         if (!MetalV2Diagnostics.SkipOverwrittenRefresh) return;
-        var off = RunLayerClears(order, layerDefer: false, sampleBeforeClear: null);
-        var on = RunLayerClears(order, layerDefer: true, sampleBeforeClear: null);
+        var off = RunLayerClears(order, layerDefer: false, sampleBeforeClear: null, replacedRuns);
+        var on = RunLayerClears(order, layerDefer: true, sampleBeforeClear: null, replacedRuns);
         output.WriteLine($"order={string.Join(",", order)} on: uploads={on.Uploads} dropped={on.Dropped} " +
             $"off: uploads={off.Uploads} dropped={off.Dropped}");
 
@@ -255,11 +260,12 @@ public sealed unsafe class MetalDeferredRefreshTests(ITestOutputHelper output)
 
     private sealed record LayerOutcome(byte[] Round1, byte[] Round2, long Uploads, long Dropped, List<byte[]> Sampled);
 
-    private LayerOutcome RunLayerClears(uint[] order, bool layerDefer, uint? sampleBeforeClear)
+    private LayerOutcome RunLayerClears(uint[] order, bool layerDefer, uint? sampleBeforeClear, bool replacedRuns = true)
     {
         using var rig = new Rig(Device.Value);
         var host = rig.Host;
         host.ImageCache.LayerDeferEnabled = layerDefer;
+        host.ImageCache.ReplacedRunsEnabled = replacedRuns;
         _ = host.ImageCache.TakeLayerRefreshSkipped();
         var size = ArrayLayerBytes() * ArrayLayers;
         var uploads = host.ImageCache.Counters.Uploads;

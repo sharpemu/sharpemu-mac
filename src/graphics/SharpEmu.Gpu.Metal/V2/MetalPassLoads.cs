@@ -44,20 +44,18 @@ internal static class MetalPassLoads
         uint RenderWidth,
         uint RenderHeight);
 
-    private const nint AllChannels =
-        Mtl.ColorWriteMaskRed | Mtl.ColorWriteMaskGreen | Mtl.ColorWriteMaskBlue | Mtl.ColorWriteMaskAlpha;
-
     /// <summary>
     /// The colour attachments every fragment of a pipeline writes whole: its pixel program
     /// cannot discard and returns a value for the attachment, blending is off and the write
-    /// mask has every channel, at one sample per pixel.
+    /// mask has every channel the attachment's format stores, at one sample per pixel.
     /// </summary>
     public static uint OverwriteMask(
         bool cannotDiscard,
         uint colorOutputMask,
         uint samples,
         ReadOnlySpan<bool> blends,
-        ReadOnlySpan<nint> writeMasks)
+        ReadOnlySpan<nint> writeMasks,
+        ReadOnlySpan<nint> channels)
     {
         if (!cannotDiscard || samples > 1)
         {
@@ -65,9 +63,10 @@ internal static class MetalPassLoads
         }
 
         var mask = 0u;
-        for (var index = 0; index < blends.Length && index < writeMasks.Length && index < 32; index++)
+        for (var index = 0; index < blends.Length && index < writeMasks.Length && index < channels.Length && index < 32; index++)
         {
-            if ((colorOutputMask & (1u << index)) != 0 && !blends[index] && writeMasks[index] == AllChannels)
+            if ((colorOutputMask & (1u << index)) != 0 && !blends[index] &&
+                (writeMasks[index] & channels[index]) == channels[index])
             {
                 mask |= 1u << index;
             }

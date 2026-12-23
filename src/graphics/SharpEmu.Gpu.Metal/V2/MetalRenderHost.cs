@@ -2012,6 +2012,11 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        if (MetalImageCache.TransferTraceActive)
+        {
+            MetalImageCache.TraceTransferLine($"fill 0x{address:X}+0x{size:X} value=0x{value:X}");
+        }
+
         // A stencil plane a pass still owes guest memory goes out before the fill (MetalImageCache.StencilPlaneWrites.cs).
         _imageCache.PublishUnderGpuWrite(address, size);
         // A label held for the commit over these bytes lands first, so the fill overwrites it in stream order.

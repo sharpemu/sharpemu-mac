@@ -136,7 +136,10 @@ internal sealed partial class MetalImageCache
     /// and go stale over the written bytes alone, InvalidateImagesUnderGpuWriteLocked). Off a stale HTile, a plane and
     /// every image's pages this is three lock-free tests.
     /// </summary>
-    public void PublishUnderGpuWrite(ulong address, ulong size)
+    public void PublishUnderGpuWrite(ulong address, ulong size) => PublishUnderGpuWrite(address, size, imagePixels: true);
+
+    // imagePixels: false leaves the images' own pixels to a caller that writes every image back whole.
+    private void PublishUnderGpuWrite(ulong address, ulong size, bool imagePixels)
     {
         // On the PS5 the DB wrote the words while the pass ran, and the write lands over them. Left stale, they would be
         // generated at the next read, over the write that has landed by then.
@@ -147,7 +150,7 @@ internal sealed partial class MetalImageCache
         }
 
         var planes = MayHaveStencilPlane(address, size);
-        var images = _pageOwners.MayHaveOwners(address, size);
+        var images = imagePixels && _pageOwners.MayHaveOwners(address, size);
         if (!planes && !images)
         {
             return;
@@ -156,7 +159,7 @@ internal sealed partial class MetalImageCache
         using var held = _lock.Hold();
         if (planes)
         {
-            PublishStencilPlanesLocked(address, size, written: true, MetalWritebackCause.GuestCopy);
+            PublishStencilPlanesLocked(address, size, written: true, MetalWritebackCause.GuestCopy, replaced: true);
         }
 
         if (images)
@@ -166,6 +169,13 @@ internal sealed partial class MetalImageCache
                 if (_slots.TryGet(imageIdentifier) is { IsGpuModified: true } image &&
                     !ReplacesWholeImage(image, address, size) && !KeepsGpuOwnershipOverGpuWrite(image, address, size))
                 {
+                    // The write stores every byte of its range: the block rows it cuts go out, not the image.
+                    var (start, end) = image.OverlapWithin(address, size);
+                    if (TryGiveUpReplacedRun(image, start, end, start, end, MetalWritebackCause.GuestCopy))
+                    {
+                        continue;
+                    }
+
                     // A writeback that records nothing is counted and warned; the write then drops those pixels.
                     _ = WriteBackToGuest(image, MetalWritebackCause.GuestCopy);
                 }
@@ -182,11 +192,12 @@ internal sealed partial class MetalImageCache
     }
 
     // The stencil planes under an access of the range: a plane whose depth image owes guest memory its stencil (a pass
-    // claimed and wrote it, nothing published it since) goes out now. Upstream publishes only a record the write covers in
-    // part and drops one it covers whole; Metal publishes either way, as FlushGpuWrites does for the page-indexed images
-    // under a written binding (which need not write every byte it names). A written access then marks the plane stale.
+    // claimed and wrote it, nothing published it since) goes out now. As upstream, a write that stores every byte of its
+    // range (replaced) publishes only a plane it covers in part and drops one it covers whole; a written binding, which
+    // need not write every byte it names, publishes either way (FlushGpuWrites). A written access then marks the plane stale.
     // True when a plane was published. Caller holds the lock.
-    private bool PublishStencilPlanesLocked(ulong address, ulong size, bool written, MetalWritebackCause cause)
+    private bool PublishStencilPlanesLocked(
+        ulong address, ulong size, bool written, MetalWritebackCause cause, bool replaced = false)
     {
         var published = false;
         foreach (var ownerIdentifier in _stencilOwners)
@@ -197,7 +208,12 @@ internal sealed partial class MetalImageCache
                 continue;
             }
 
-            if (OwesStencilPlane(depth))
+            if (replaced && OwesStencilPlane(depth) && ReplacesStencilPlane(depth, address, size))
+            {
+                // Every byte of the plane is stored next (a fill clears it): the pending stencil is gone either way.
+                Interlocked.Increment(ref _replacedPlanes);
+            }
+            else if (OwesStencilPlane(depth))
             {
                 if (TryPublishStencilPlaneAloneLocked(depth, written, cause))
                 {

@@ -327,6 +327,21 @@ internal static class MetalV2Formats
         ((guestMask & 4) != 0 ? Mtl.ColorWriteMaskBlue : 0) |
         ((guestMask & 8) != 0 ? Mtl.ColorWriteMaskAlpha : 0);
 
+    // The channels a colour attachment of the format stores: a write mask without the others leaves nothing of it
+    // unwritten. Every format not named has, or may have, all four.
+    public static nint ColorChannels(ulong format) => format switch
+    {
+        MtlFormat.R8Unorm or MtlFormat.R8UnormSrgb or MtlFormat.R8Snorm or MtlFormat.R8Uint or MtlFormat.R8Sint or
+        MtlFormat.R16Unorm or MtlFormat.R16Snorm or MtlFormat.R16Uint or MtlFormat.R16Sint or MtlFormat.R16Float or
+        MtlFormat.R32Uint or MtlFormat.R32Sint or MtlFormat.R32Float => Mtl.ColorWriteMaskRed,
+        MtlFormat.Rg8Unorm or MtlFormat.Rg8UnormSrgb or MtlFormat.Rg8Snorm or MtlFormat.Rg8Uint or MtlFormat.Rg8Sint or
+        MtlFormat.Rg16Unorm or MtlFormat.Rg16Snorm or MtlFormat.Rg16Uint or MtlFormat.Rg16Sint or MtlFormat.Rg16Float or
+        MtlFormat.Rg32Uint or MtlFormat.Rg32Sint or MtlFormat.Rg32Float => Mtl.ColorWriteMaskRed | Mtl.ColorWriteMaskGreen,
+        MtlFormat.Rg11B10Float or MtlFormat.Rgb9E5Float or MtlFormat.B5G6R5Unorm =>
+            Mtl.ColorWriteMaskRed | Mtl.ColorWriteMaskGreen | Mtl.ColorWriteMaskBlue,
+        _ => Mtl.ColorWriteMaskRed | Mtl.ColorWriteMaskGreen | Mtl.ColorWriteMaskBlue | Mtl.ColorWriteMaskAlpha,
+    };
+
     // The vertex format of a buffer descriptor, narrowed to the components the
     // program fetches. Mirrors the Vulkan VertexAttributeFormats table.
     public static MtlVertexFormat VertexFormat(in BufferDescriptorWords descriptor, uint usedComponents)

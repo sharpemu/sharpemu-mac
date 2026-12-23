@@ -12,6 +12,35 @@ internal sealed partial class MetalImageTransfer
         description.Samples == 1 && description.Resources.Levels == 1 &&
         TryDenseAliasSurface(description, PlanFor(description), out _);
 
+    public ulong BytesWithoutPadding(in ImageDescription description)
+    {
+        if (description.IsBlock || description.IsVolume || description.Samples != 1 ||
+            description.Resources.Levels != 1 || description.TransferLayers != 1)
+        {
+            return 0;
+        }
+
+        var plan = PlanFor(description);
+        if (!plan.Tiled && !plan.DepthStencil)
+        {
+            return HasDenseAliasCoverage(description) ? description.Data.Size : 0;
+        }
+
+        // Whole block rows: a surface as wide as its blocks fills all but the last one (1080 rows of the 1152 in nine).
+        if (plan.Volume || plan.Tiles.Count != 1)
+        {
+            return 0;
+        }
+
+        var tile = plan.Tiles[0];
+        return tile.TiledOffset == 0 && tile.SurfaceZ == 0 && tile.BaseY == 0 && tile.Width == description.Extent.Width &&
+            TryBandBytes(tile, out var rowBytes, out var rowHeight) &&
+            TileGeometry.TryGetBlockLayout(tile.Kind, tile.BytesPerElement, out var block) &&
+            rowBytes / block.BlockSize * block.BlockWidth == tile.Width
+            ? Math.Min(tile.Height / rowHeight * rowBytes, description.Data.Size)
+            : 0;
+    }
+
     public bool CanDiscardAliasForOverwrite(in ImageDescription target, in ImageDescription source)
     {
         if (HasDenseAliasCoverage(target)) return true;
