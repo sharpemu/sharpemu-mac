@@ -729,6 +729,8 @@ internal sealed partial class RenderRecorder
             }
         }
 
+        // The dispatch does not run once one surface took the clear, so each one it would have cleared takes it here.
+        var cleared = false;
         foreach (ref readonly var probe in probes)
         {
             if (!probe.Written || !_host.ClearMetadata(probe.Address))
@@ -736,6 +738,7 @@ internal sealed partial class RenderRecorder
                 continue;
             }
 
+            cleared = true;
             if (_loggedMetadataClears.Add((program.Hash, probe.Address)) || RenderExecutor.TraceHtile)
             {
                 Console.Error.WriteLine(
@@ -743,19 +746,22 @@ internal sealed partial class RenderRecorder
                     $"metadata=0x{probe.Address:X16} records={probe.Records} stride={probe.Stride} " +
                     $"constant=0x{program.ConstantStoreValue ?? 0:X8}.");
             }
-
-            foreach (ref readonly var written in probes)
-            {
-                if (written.Written)
-                {
-                    _host.NoteConsumedWrites(written.Address, written.Bytes);
-                }
-            }
-
-            return true;
         }
 
-        return false;
+        if (!cleared)
+        {
+            return false;
+        }
+
+        foreach (ref readonly var probe in probes)
+        {
+            if (probe.Written)
+            {
+                _host.NoteConsumedWrites(probe.Address, probe.Bytes);
+            }
+        }
+
+        return true;
     }
 
     // A dispatch that runs and stores into registered HTILE leaves it holding what it wrote,
