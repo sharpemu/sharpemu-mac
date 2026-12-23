@@ -121,8 +121,9 @@ public interface IConcurrentResolveHost
     // of refused for the effect (ParallelProgramPrefetch.ExactEffects). False keeps the blunt refusal.
     bool KernelFillWritesLogged => false;
 
-    // A dispatch the recorder consumed as a compute image clear (DispatchEffectKind.ImageClear: the host's
-    // TryClearImageFromBuffer, TryAbsorbDccFill, TryFillDccMetadata) logged its destination range where
+    // A dispatch the recorder consumed as an image, constant, DCC or metadata clear (DispatchEffectKind.ImageClear,
+    // ConstantFill, DccFill, MetadataClear: the host's TryClearImageFromBuffer, TryAbsorbDccFill, TryFillDccMetadata and,
+    // for a metadata clear, IRenderHost.NoteConsumedWrites) logged its destination range where
     // IsStillCurrentAcrossDispatches finds it, as a kernel fill does, and changed nothing else a program resolution reads
     // (guest bytes only, through the ownership answers): a job resolved ahead of it is checked instead of refused
     // (ParallelProgramPrefetch.ExactClears). False keeps the blunt refusal.

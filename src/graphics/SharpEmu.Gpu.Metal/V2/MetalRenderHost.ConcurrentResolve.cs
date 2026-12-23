@@ -66,7 +66,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // either intercepted, which does the bookkeeping a storage store into its destination would and logs that write
     // (TryInterceptKernelFill, TryInterceptKernelCopy: NoteGuestMemoryWrite -> MetalGpuWriteRanges.Note -> LogWrite),
     // or found identical, which writes nothing (TakeIdenticalKernel). So IsConcurrentResolveStillCurrent sees it as it
-    // sees a dispatch's store. A DCC or constant fill and an image clear are not logged this way and stay blunt.
+    // sees a dispatch's store.
     bool IConcurrentResolveHost.KernelFillWritesLogged => true;
 
     // TryClearImageFromBuffer, TryAbsorbDccFill, TryFillDccMetadata and NoteConsumedWrites log their destination range when they
